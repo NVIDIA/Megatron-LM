@@ -571,6 +571,42 @@ def _mhc_rand(*shape, dtype=torch.bfloat16, grad=True):
     return t.requires_grad_(grad)
 
 
+@pytest.mark.skipif("cutile" not in _MHC_BACKENDS, reason="requires cuTile")
+def test_mhc_deterministic_cutile_ignores_timed_configs(monkeypatch):
+    """Warm and cold autotune caches must both use the fixed reduction."""
+    seeded()
+    m, n, k = 512, 2, 8192
+    rows = n * n + 2 * n
+
+    def reject_autotune(*args, **kwargs):
+        pytest.fail("deterministic mHC invoked the cuTile autotuner")
+
+    monkeypatch.setattr(fused_mhc_kernels, "_CUTILE_EXPERIMENTAL_AVAILABLE", True)
+    monkeypatch.setattr(
+        fused_mhc_kernels,
+        "ct_experimental",
+        SimpleNamespace(autotune_launch=reject_autotune),
+        raising=False,
+    )
+    # An invalid winner makes accidental reuse of an earlier timed run observable.
+    monkeypatch.setitem(
+        fused_mhc_kernels._fused_grad_x_weight_best_cfg, ("grad_x_weight", m, rows, k), ()
+    )
+
+    def project(*args):
+        return fused_mhc_kernels.fused_proj_rms_compute_h(
+            *args, n, backend="cutile", deterministic=True
+        )
+
+    args = (
+        _mhc_rand(m, k),
+        _mhc_rand(rows, k, dtype=torch.float32),
+        *(_mhc_rand(1, dtype=torch.float32) for _ in range(3)),
+        _mhc_rand(rows, dtype=torch.float32),
+    )
+    assert_replays_bit_exact(project, args, replays=2, what="fixed cuTile projection")
+
+
 @pytest.mark.parametrize("backend", _MHC_BACKENDS)
 def test_mhc_sinkhorn_replays_fwd_bwd(backend):
     if backend == "triton" and not fused_mhc_kernels.is_triton_available():
