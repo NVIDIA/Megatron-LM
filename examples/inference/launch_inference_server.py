@@ -22,6 +22,7 @@ sys.path.append(
 )
 
 from megatron.core.inference.apis import MegatronAsyncLLM, ServeConfig
+from megatron.core.inference.config import AsyncScheduleMode
 from megatron.core.inference.shards import build_inference_pg_collections_for_shards
 from megatron.core.inference.shards_spec import spec_declares_disaggregation
 from megatron.core.utils import configure_nvtx_profiling
@@ -98,6 +99,13 @@ def _build_model_and_inference_config(args):
         )
         inference_config = get_inference_config_from_model_and_args(model, args)
         inference_config.pg_collection = local_shard.pg_collection
+        if local_shard.spec.role == "prefill":
+            # Prefill pools resolve each step's requests in the same step. Every request finishes
+            # right after its prefill, so async scheduling has no decode to overlap; it would
+            # resolve the prefill one call later, and with EP > 1 that call runs a token-free
+            # dummy forward (the EP consensus counted the request as work) before the hand-off
+            # reply goes out.
+            inference_config.async_sched_mode = AsyncScheduleMode.LEGACY
         return model, inference_config
 
     model = get_model_for_inference()
