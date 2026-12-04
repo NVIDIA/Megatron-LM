@@ -120,8 +120,8 @@ class GLM5Bridge(MegatronModelBridge):
     The architecture uses Multi-Latent Attention (MLA), Dynamic Sparse Attention
     (DSA) indexer layers, and Mixture-of-Experts (MoE).
     GLM-5.2/5.3 share the same architecture; the base loader dequantizes the
-    block-scaled FP8 checkpoint weights (``*_scale_inv``) to BF16 on import, and a
-    strict export from such a checkpoint needs an explicit BF16 ``weight_dtype``.
+    block-scaled FP8 checkpoint weights (``*_scale_inv``) to BF16 on import, and
+    export writes BF16 weights without the inverse scales.
     This does not cover GLM-5.3-Flash, which uses a different architecture.
 
     Example:
@@ -131,6 +131,9 @@ class GLM5Bridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = GLM5ModelConfig
+    # The FP8 releases' inverse scales are consumed on import and never exported, so strict saving
+    # does not expect them; the router biases keep their FP32 dtype without an export dtype override.
+    DEQUANTIZED_SOURCE_KEY_SUFFIXES = ("_scale_inv",)
 
     @classmethod
     def megatron_to_hf_config(cls, provider: GLM5ModelConfig) -> dict:

@@ -454,6 +454,11 @@ def test_compound_fp8_checkpoint_weights_use_their_own_scales() -> None:
         )
 
 
+def test_fp8_source_export_does_not_expect_inverse_scales() -> None:
+    """Export writes the dequantized BF16 weights, so strict saving ignores the source's inverse scales."""
+    assert GLM5Bridge.DEQUANTIZED_SOURCE_KEY_SUFFIXES == ("_scale_inv",)
+
+
 @pytest.mark.parametrize(
     "weight_name",
     [
