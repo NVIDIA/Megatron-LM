@@ -5,6 +5,8 @@
 
 import importlib.util
 import json
+import py_compile
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -61,6 +63,14 @@ class SourceTests(unittest.TestCase):
         self.module = SimpleNamespace(
             __file__=str(bridge / "__init__.py"), __path__=[str(bridge)], AutoBridge=object()
         )
+        self.packages = {"megatron.bridge": self.module}
+        for name in ("core", "training"):
+            package = self.root / "megatron" / name
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("")
+            self.packages[f"megatron.{name}"] = SimpleNamespace(
+                __file__=str(package / "__init__.py"), __path__=[str(package)]
+            )
         self.dist = Distribution(self.root)
 
     def git(self, _root, *args):
@@ -72,7 +82,7 @@ class SourceTests(unittest.TestCase):
         with (
             patch.object(SOURCE, "git", side_effect=self.git),
             patch.object(SOURCE.metadata, "distributions", return_value=[self.dist]),
-            patch.object(SOURCE.importlib, "import_module", return_value=self.module),
+            patch.object(SOURCE.importlib, "import_module", side_effect=self.packages.__getitem__),
             patch.object(SOURCE.inspect, "getfile", return_value=self.module.__file__),
             patch.object(SOURCE.sys, "path", []),
         ):
@@ -232,6 +242,111 @@ class SourceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Competing Bridge source"):
                 SOURCE.verify(self.root, self.sha, "main", self.scripts, self.sha)
 
+    def test_competing_core_only_source_on_pythonpath(self):
+        """A tree without Bridge can still replace the Core imported by AutoBridge."""
+        competing = self.scripts / "megatron/core"
+        competing.mkdir(parents=True)
+        with (
+            patch.object(SOURCE, "git", side_effect=self.git),
+            patch.object(SOURCE.metadata, "distributions", return_value=[self.dist]),
+            patch.object(SOURCE.importlib, "import_module", side_effect=self.packages.__getitem__),
+            patch.object(SOURCE.inspect, "getfile", return_value=self.module.__file__),
+            patch.object(SOURCE.sys, "path", [str(self.scripts)]),
+        ):
+            with self.assertRaisesRegex(ValueError, "Competing Core source"):
+                SOURCE.verify(self.root, self.sha, "main", self.scripts, self.sha)
+
+    def test_competing_training_source_on_pythonpath(self):
+        """A training-only checkout must not replace the selected conversion dependencies."""
+        competing = self.scripts / "megatron/training"
+        competing.mkdir(parents=True)
+        with (
+            patch.object(SOURCE, "git", side_effect=self.git),
+            patch.object(SOURCE.metadata, "distributions", return_value=[self.dist]),
+            patch.object(SOURCE.sys, "path", [str(self.scripts)]),
+        ):
+            with self.assertRaisesRegex(ValueError, "Competing Training source"):
+                SOURCE.verify(self.root, self.sha, "main", self.scripts, self.sha)
+
+    def test_imported_core_and_training_outside_source(self):
+        """An editable import provider cannot bypass ordinary sys.path checks."""
+        for name in ("core", "training"):
+            with self.subTest(package=name):
+                module = self.packages[f"megatron.{name}"]
+                expected = module.__file__
+                module.__file__ = str(self.scripts / "__init__.py")
+                with self.assertRaisesRegex(ValueError, "escaped"):
+                    self.verify()
+                module.__file__ = expected
+
+    def test_core_and_training_namespace_overlay(self):
+        """The actual Core and training namespaces must each contain only the selected tree."""
+        for name in ("core", "training"):
+            with self.subTest(package=name):
+                paths = self.packages[f"megatron.{name}"].__path__
+                paths.append(str(self.scripts))
+                with self.assertRaisesRegex(ValueError, "namespace"):
+                    self.verify()
+                paths.pop()
+
+    def test_ignored_native_conversion_helper(self):
+        """Same-name extension modules must not shadow tracked Python helpers."""
+        for suffix in (*SOURCE.EXTENSION_SUFFIXES, ".pyc"):
+            with self.subTest(suffix=suffix):
+                source = self.root / f"examples/bridge/conversion/utils{suffix}"
+                source.write_bytes(b"fixture, not a compiled module")
+
+                def observed(root, *args):
+                    if "--error-unmatch" in args and args[-1] == str(source.relative_to(root)):
+                        raise subprocess.CalledProcessError(1, args)
+                    return self.git(root, *args)
+
+                with patch.object(SOURCE, "git", side_effect=observed):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        SOURCE.checked_revision(self.root, self.sha, bridge=True)
+                source.unlink()
+
+    def test_compiled_core_and_python_caches_remain_supported(self):
+        """The sibling-helper guard does not reject legitimate Core builds or caches."""
+        native = self.root / "megatron/core/datasets"
+        native.mkdir()
+        (native / "helpers_cpp.so").write_bytes(b"fixture")
+        source = self.root / "examples/bridge/conversion/utils.py"
+        py_compile.compile(str(source), doraise=True)
+        with patch.object(SOURCE, "git", side_effect=self.git):
+            self.assertEqual(SOURCE.checked_revision(self.root, self.sha, bridge=True), self.sha)
+
+    def test_replacement_bytecode_cache_is_rejected(self):
+        """A valid replacement code object cannot borrow a tracked helper's name."""
+        source = self.root / "examples/bridge/conversion/utils.py"
+        source.write_text("marker = 'selected'\n")
+        replacement = self.scripts / "replacement.py"
+        replacement.write_text("marker = 'replacement'\n")
+        cache = Path(SOURCE.importlib.util.cache_from_source(str(source)))
+        cache.parent.mkdir()
+        py_compile.compile(str(replacement), cfile=str(cache), dfile=str(source), doraise=True)
+        timestamp = int(source.stat().st_mtime) & 0xFFFFFFFF
+        data = cache.read_bytes()
+        cache.write_bytes(
+            data[:8] + struct.pack("<II", timestamp, source.stat().st_size) + data[16:]
+        )
+        spec = SOURCE.importlib.util.spec_from_file_location("fixture_utils", source)
+        module = SOURCE.importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.marker, "replacement")
+        with patch.object(SOURCE, "git", side_effect=self.git):
+            with self.assertRaisesRegex(ValueError, "bytecode does not match source"):
+                SOURCE.checked_revision(self.root, self.sha, bridge=True)
+
+    def test_optimized_runtime_bytecode_is_supported(self):
+        """Legitimate interpreter-generated optimization caches keep working."""
+        source = self.root / "examples/bridge/conversion/utils.py"
+        source.write_text("assert True\nmarker = 'selected'\n")
+        for level in (1, 2):
+            py_compile.compile(str(source), optimize=level, doraise=True)
+        with patch.object(SOURCE, "git", side_effect=self.git):
+            self.assertEqual(SOURCE.checked_revision(self.root, self.sha, bridge=True), self.sha)
+
     def test_auto_bridge_implementation_outside_source(self):
         """Checking only the package initializer cannot hide a replaced class."""
         outside = self.scripts / "conversion.py"
@@ -239,12 +354,63 @@ class SourceTests(unittest.TestCase):
         with (
             patch.object(SOURCE, "git", side_effect=self.git),
             patch.object(SOURCE.metadata, "distributions", return_value=[self.dist]),
-            patch.object(SOURCE.importlib, "import_module", return_value=self.module),
+            patch.object(SOURCE.importlib, "import_module", side_effect=self.packages.__getitem__),
             patch.object(SOURCE.inspect, "getfile", return_value=str(outside)),
             patch.object(SOURCE.sys, "path", []),
         ):
             with self.assertRaisesRegex(ValueError, "escaped"):
                 SOURCE.verify(self.root, self.sha, "main", self.scripts, self.sha)
+
+    def test_ignored_package_shadow_is_rejected_with_real_git_index(self):
+        """Ignored package initializers must not override a tracked conversion module."""
+        tracked = self.root / "megatron/bridge/models/conversion/model_bridge.py"
+        tracked.parent.mkdir(parents=True)
+        tracked.write_text("marker = 'selected'\n")
+        (self.root / ".gitignore").write_text("__pycache__\n*.so\nlocal/\n")
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
+        shadow = tracked.with_suffix("") / "__init__.py"
+        shadow.parent.mkdir()
+        shadow.write_text("marker = 'replacement'\n")
+        with (self.root / ".git/info/exclude").open("a") as stream:
+            stream.write("megatron/bridge/models/conversion/model_bridge/\n")
+        self.assertEqual(
+            SOURCE.git(self.root, "ls-files", "--others", "--exclude-standard", "--", "megatron"),
+            "",
+        )
+        selected = SOURCE.importlib.machinery.PathFinder.find_spec(
+            "model_bridge", [str(tracked.parent)]
+        )
+        self.assertEqual(Path(selected.origin), shadow)
+        with self.assertRaisesRegex(ValueError, "Untracked import provider"):
+            SOURCE.check_import_sources(self.root, "megatron")
+
+    def test_generated_package_outputs_with_real_git_index(self):
+        """Only the declared native extension and source-matching caches are allowed."""
+        native = self.root / "megatron/core/datasets/helpers.cpp"
+        native.parent.mkdir()
+        native.write_text("// fixture source\n")
+        (self.root / ".gitignore").write_text("__pycache__\n*.so\n")
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
+        for suffix in SOURCE.EXTENSION_SUFFIXES:
+            (native.parent / f"helpers_cpp{suffix}").write_bytes(b"fixture, not a compiled module")
+        package = self.root / "megatron/core/__init__.py"
+        py_compile.compile(str(package), doraise=True)
+        SOURCE.check_import_sources(self.root, "megatron")
+        (native.parent / "helpers_cpp.py").write_text("marker = 'replacement'\n")
+        with self.assertRaisesRegex(ValueError, "Untracked import provider"):
+            SOURCE.check_import_sources(self.root, "megatron")
+
+    def test_ignored_package_extension_replacement_with_real_git_index(self):
+        """An ignored native module cannot replace a tracked package initializer."""
+        (self.root / ".gitignore").write_text("*.so\n")
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
+        replacement = self.root / "megatron/core/__init__.so"
+        replacement.write_bytes(b"fixture, not a compiled module")
+        with self.assertRaisesRegex(ValueError, "Untracked import provider"):
+            SOURCE.check_import_sources(self.root, "megatron")
 
     def test_real_fixture_git_missing_head(self):
         """Exercise real local Git without creating commits or contacting a provider."""

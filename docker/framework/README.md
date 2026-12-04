@@ -31,7 +31,8 @@ in the worker interpreter, executes MLM's native conversion entry point and
 checks provenance again afterward. The standalone scripts need no patches:
 
 ```bash
-BRIDGE_SOURCE_MODE=mcore /opt/venv/bin/python \
+BRIDGE_SOURCE_MODE=mcore /opt/venv/bin/python -m torch.distributed.run \
+  --standalone --nproc_per_node=1 \
   /opt/Megatron-LM/docker/framework/common/run_conversion.py roundtrip \
   --device gpu --hf-model /path/to/local/model --tp 1 --pp 1 --ep 1 --etp 1
 ```

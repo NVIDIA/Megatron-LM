@@ -45,7 +45,7 @@ rm cuda-keyring_1.1-1_all.deb
 apt-get update
 
 if [[ $(apt list --installed | grep libcublas) ]]; then
-  apt-get remove --purge -y --allow-change-held-packages libcublas* libcublaslt*
+  apt-get remove --purge -y --allow-change-held-packages 'libcublas*'
 fi
 
 apt-get install -y --no-install-recommends \

@@ -6,13 +6,16 @@
 import argparse
 import importlib
 import importlib.metadata as metadata
+import importlib.util
 import inspect
 import json
 import logging
+import marshal
 import os
 import re
 import subprocess
 import sys
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -25,6 +28,45 @@ def git(root: Path, *args: str) -> str:
     return subprocess.check_output(
         ["git", "-C", str(root), *args], text=True, stderr=subprocess.PIPE
     ).strip()
+
+
+def check_bytecode_cache(cache: Path) -> None:
+    """Require a runtime cache to contain exactly its tracked Python source code."""
+    try:
+        source = Path(importlib.util.source_from_cache(str(cache)))
+        data = cache.read_bytes()
+        optimization = re.search(r"\.opt-([012])\.pyc$", cache.name)
+        level = int(optimization.group(1)) if optimization else 0
+        expected = compile(
+            source.read_bytes(), str(source), "exec", dont_inherit=True, optimize=level
+        )
+        if data[:4] == importlib.util.MAGIC_NUMBER and data[16:] == marshal.dumps(expected):
+            return
+    except (OSError, EOFError, ValueError, TypeError) as error:
+        raise ValueError(f"Invalid conversion bytecode cache: {cache}") from error
+    raise ValueError(f"Conversion bytecode does not match source: {cache}")
+
+
+def check_import_sources(root: Path, relative: str) -> None:
+    """Reject ignored import providers, allowing only verified generated outputs."""
+    tracked = set(git(root, "ls-files", "-z", "--", relative).split("\0"))
+    untracked = git(root, "ls-files", "--others", "-z", "--", relative).split("\0")
+    for name in filter(None, untracked):
+        source = root / name
+        if not source.name.endswith((".py", ".pyc", *EXTENSION_SUFFIXES)):
+            continue
+        if source.suffix == ".pyc" and "__pycache__" in source.parts:
+            original = Path(importlib.util.source_from_cache(str(source)))
+            if str(original.relative_to(root)) in tracked:
+                check_bytecode_cache(source)
+                continue
+        # setup.py and datasets/Makefile build this extension in the source tree.
+        if (
+            name in {f"megatron/core/datasets/helpers_cpp{suffix}" for suffix in EXTENSION_SUFFIXES}
+            and "megatron/core/datasets/helpers.cpp" in tracked
+        ):
+            continue
+        raise ValueError(f"Untracked import provider: {source}")
 
 
 def checked_revision(root: Path, expected: str, *, bridge: bool = False) -> str:
@@ -59,11 +101,19 @@ def checked_revision(root: Path, expected: str, *, bridge: bool = False) -> str:
             raise ValueError(f"Sparse source exclusions are not supported: {root}")
         if git(root, "ls-files", "--others", "--exclude-standard", "--", "megatron"):
             raise ValueError(f"Untracked package source: {root}")
-        # The worker imports sibling Python modules from this directory. Check
-        # ignored files too, since an ignored helper still participates in imports.
-        for source in (root / "examples/bridge/conversion").rglob("*.py"):
-            name = str(source.relative_to(root))
-            git(root, "ls-files", "--error-unmatch", "--", name)
+        check_import_sources(root, "megatron")
+        # Ignored Python and extension modules also participate in sibling imports.
+        for source in (root / "examples/bridge/conversion").rglob("*"):
+            if not source.is_file():
+                continue
+            if source.suffix == ".pyc" and "__pycache__" in source.relative_to(root).parts:
+                original = Path(importlib.util.source_from_cache(str(source)))
+                git(root, "ls-files", "--error-unmatch", "--", str(original.relative_to(root)))
+                check_bytecode_cache(source)
+                continue
+            if source.name.endswith((".py", ".pyc", *EXTENSION_SUFFIXES)):
+                name = str(source.relative_to(root))
+                git(root, "ls-files", "--error-unmatch", "--", name)
     return observed
 
 
@@ -110,7 +160,7 @@ def require_origin(path: str, expected: Path) -> str:
     """Reject a module imported outside the selected source subtree."""
     resolved = Path(path).resolve()
     if not resolved.is_relative_to(expected) or not resolved.is_file():
-        raise ValueError(f"Bridge import escaped {expected}: {resolved}")
+        raise ValueError(f"Package import escaped {expected}: {resolved}")
     return str(resolved)
 
 
@@ -122,19 +172,35 @@ def verify(root: Path, mcore_sha: str, requested_ref: str, scripts: Path, mbridg
     observed = checked_revision(root, mcore_sha, bridge=True)
     scripts_revision = checked_revision(scripts, mbridge_sha)
     distribution = check_distributions(root)
-    bridge_root = root / "megatron/bridge"
-    # Check ordinary paths before importing. Editable providers are also checked
-    # through distribution records and the namespace paths after import.
+    package_paths = {
+        "bridge": root / "megatron/bridge",
+        "core": root / "megatron/core",
+        "training": root / "megatron/training",
+    }
+    # Bridge imports Core and training as well. Reject their ordinary shadowing
+    # paths before imports, then check actual providers including editable ones.
     for entry in sys.path:
-        candidate = (Path(entry or os.getcwd()) / "megatron/bridge").resolve()
-        if candidate.is_dir() and candidate != bridge_root:
-            raise ValueError(f"Competing Bridge source on sys.path: {candidate}")
+        for name, expected in package_paths.items():
+            candidate = (Path(entry or os.getcwd()) / "megatron" / name).resolve()
+            if candidate.is_dir() and candidate != expected:
+                raise ValueError(f"Competing {name.title()} source on sys.path: {candidate}")
     module = importlib.import_module("megatron.bridge")
-    namespace_paths = {Path(path).resolve() for path in module.__path__}
-    if namespace_paths != {bridge_root}:
-        raise ValueError(f"Competing Bridge namespace paths: {namespace_paths}")
-    module_file = require_origin(module.__file__, bridge_root)
-    git(root, "ls-files", "--error-unmatch", "--", str(Path(module_file).relative_to(root)))
+    package_files = {}
+    for name, expected in package_paths.items():
+        package = module if name == "bridge" else importlib.import_module(f"megatron.{name}")
+        namespace_paths = {Path(path).resolve() for path in package.__path__}
+        if namespace_paths != {expected}:
+            raise ValueError(f"Competing {name.title()} namespace paths: {namespace_paths}")
+        package_files[name] = require_origin(package.__file__, expected)
+        git(
+            root,
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            str(Path(package_files[name]).relative_to(root)),
+        )
+    bridge_root = package_paths["bridge"]
+    module_file = package_files["bridge"]
     auto_bridge_file = require_origin(inspect.getfile(module.AutoBridge), bridge_root)
     git(root, "ls-files", "--error-unmatch", "--", str(Path(auto_bridge_file).relative_to(root)))
     # Imports may execute arbitrary initialization; verify the source again.
@@ -146,6 +212,7 @@ def verify(root: Path, mcore_sha: str, requested_ref: str, scripts: Path, mbridg
             "resolved_sha": mcore_sha,
             "observed_sha": observed,
             "path": str(root),
+            "package_files": package_files,
         },
         "bridge": {
             "repository": PROVIDER,
