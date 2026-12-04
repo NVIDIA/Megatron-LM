@@ -24,6 +24,7 @@ import torch
 
 from megatron.core import dist_checkpointing
 from megatron.core.models.vision.encoder_registry import get_spec
+from megatron.core.parallel_state import get_registered_process_groups
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -527,7 +528,7 @@ def get_model(
     Args:
         is_vlm: Build the vision-language model rather than the GPT backbone.
         pg_collection: Process groups to build and load the model on, e.g. one
-            disaggregated inference shard's groups. Defaults to the MPU globals.
+            disaggregated inference shard's groups. Defaults to the registered groups.
         checkpoint_group: Ranks forming this model replica's complete checkpoint view.
     """
     args = get_args()
@@ -548,7 +549,10 @@ def get_model(
         provider = partial(model_provider, gpt_builder)
     cfg = get_run_config()
     if pg_collection is None:
-        model = _get_model(provider, wrap_with_ddp=False)
+        # The groups of the grid that initialize_megatron() registered.
+        model = _get_model(
+            provider, wrap_with_ddp=False, pg_collection=get_registered_process_groups()
+        )
     else:
         # The providers build every sub-model config from the one passed here.
         model = _get_model(

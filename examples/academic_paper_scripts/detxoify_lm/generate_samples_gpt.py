@@ -19,7 +19,11 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_local_spec,
     get_gpt_layer_with_transformer_engine_spec,
 )
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.parallel_state import get_registered_process_groups
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    global_process_group_fallback,
+)
 from megatron.core.transformer.spec_utils import import_module
 from megatron.training import get_args, get_model, get_tokenizer, print_rank_0
 from megatron.training.argument_utils import inference_cfg_container_from_args
@@ -38,20 +42,26 @@ def model_provider(
         pre_process (bool, optional): Set to true if you need to compute embedings. Defaults to True.
         post_process (bool, optional): Set to true if you need to want to compute output logits/loss. Defaults to True.
         vp_stage: Virtual pipeline stage supplied by get_model.
-        config: Transformer configuration supplied by get_model.
-        pg_collection: Process groups supplied by get_model.
+        config (TransformerConfig, optional): Transformer configuration of the model. Defaults
+            to the one of the arguments.
+        pg_collection (ProcessGroupCollection, optional): Process groups the model is built on;
+            get_model() passes the run's. Omitting it is deprecated: the groups are then built
+            from the global parallel state, with a ProcessGroupFallbackWarning.
 
     Returns:
         GPTModel: The returned model
     """
     args = get_args()
     cfg_container = get_run_config()
+    if pg_collection is None:
+        with global_process_group_fallback(
+            "generate_samples_gpt.model_provider", deprecated_in="0.21", removed_in="0.23"
+        ):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
     print_rank_0('building GPT model ...')
     if config is None:
         config = core_transformer_config_from_args(args)
-    if pg_collection is None:
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
     if args.spec is None:
         if args.transformer_impl == 'local':
@@ -247,8 +257,11 @@ def main():
     set_run_config(inference_cfg_container_from_args(args))
     initialize_megatron()
 
-    # Set up model and load checkpoint
-    model = get_model(model_provider, wrap_with_ddp=False)
+    # Set up model and load checkpoint. The model is built on the groups that
+    # initialize_megatron() registered.
+    model = get_model(
+        model_provider, wrap_with_ddp=False, pg_collection=get_registered_process_groups()
+    )
 
     args = get_args()
 

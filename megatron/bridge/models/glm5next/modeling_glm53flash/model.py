@@ -38,6 +38,7 @@ from megatron.bridge.utils.packed_seq import (
     preprocess_packed_seqs,
 )
 from megatron.core import parallel_state
+from megatron.core.process_groups_config import global_process_group_fallback
 from megatron.core.tensor_parallel import scatter_to_sequence_parallel_region
 from megatron.core.transformer import ModuleSpec
 from megatron.core.transformer.module import MegatronModule
@@ -360,11 +361,15 @@ class GLM53FlashModel(MegatronModule):
     ) -> Optional[Tensor]:
         """Return this CP rank's token indices into a packed stream, or None without CP."""
         pg_collection = self._process_groups()
-        cp_group = (
-            pg_collection.cp
-            if pg_collection is not None
-            else parallel_state.get_context_parallel_group()
-        )
+        if pg_collection is None:
+            pg_collection = parallel_state.get_registered_process_groups()
+        if pg_collection is not None:
+            cp_group = pg_collection.cp
+        else:
+            with global_process_group_fallback(
+                type(self).__name__, "pg_collection", deprecated_in="0.21", removed_in="0.23"
+            ):
+                cp_group = parallel_state.get_context_parallel_group()
         cp_size = cp_group.size()
         if cp_size == 1:
             return None

@@ -82,9 +82,8 @@ class Qwen3VLVisionTransformerBlock(TransformerBlock):
             vp_stage=vp_stage,
             pg_collection=pg_collection,
         )
-        if pg_collection is None:
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        self.pg_collection = pg_collection
+        # TransformerBlock resolved the groups, with a fallback warning if none were passed.
+        pg_collection = self.pg_collection
         self.cp_group = pg_collection.cp
         self.tp_group = pg_collection.tp
         self.pp_group = pg_collection.pp
@@ -512,9 +511,8 @@ class Qwen3VLTransformerBlock(TransformerBlock):
             vp_stage=vp_stage,
             pg_collection=pg_collection,
         )
-        if pg_collection is None:
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        self.pg_collection = pg_collection
+        # TransformerBlock resolved the groups, with a fallback warning if none were passed.
+        pg_collection = self.pg_collection
         self.cp_group = pg_collection.cp
         self.tp_group = pg_collection.tp
         self.pp_group = pg_collection.pp

@@ -22,8 +22,10 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
 )
 from megatron.core.inference.text_generation_server import MegatronServer
 from megatron.core.inference.text_generation_server.run_mcore_engine import run_mcore_engine
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.parallel_state import get_registered_process_groups
+from megatron.core.pipeline_parallel.utils import is_pp_first_stage
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.utils import get_attr_wrapped_model
 from megatron.inference.utils import get_model_builder, inference_config_from_args
 from megatron.post_training.arguments import add_modelopt_args
 from megatron.training import print_rank_0
@@ -40,7 +42,6 @@ sys.path.append(
     os.path.abspath(os.path.join(os.path.dirname(__file__), os.path.pardir, os.path.pardir))
 )
 
-from megatron.core import mpu
 from megatron.training import get_args, get_tokenizer
 from megatron.training.arguments import parse_and_validate_args
 from megatron.training.checkpointing import load_checkpoint
@@ -73,6 +74,20 @@ def get_inference_engine(args: Namespace, model: MegatronModule) -> AbstractEngi
     )
     return StaticInferenceEngine(
         text_generation_controller=text_generation_controller,
+    )
+
+
+def _is_server_rank(model: MegatronModule) -> bool:
+    """Whether this rank runs the HTTP server.
+
+    The server runs on the first rank of the model's tensor- and expert-parallel groups on the
+    first pipeline stage.
+    """
+    pg_collection = get_attr_wrapped_model(model, "pg_collection")
+    return (
+        is_pp_first_stage(pg_collection.pp)
+        and pg_collection.tp.rank() == 0
+        and pg_collection.ep.rank() == 0
     )
 
 
@@ -133,7 +148,9 @@ def main(model_type: str = "gpt"):
         print("Interleaved pipeline schedule is not yet supported for text generation.")
         exit()
 
-    # Set up model and load checkpoint
+    # Set up model and load checkpoint. The model is built on the groups of the grid that
+    # initialize_megatron() registered.
+    pg_collection = get_registered_process_groups()
     load_context = nullcontext()
     if args.fp8:
         from transformer_engine.pytorch.fp8 import fp8_model_init
@@ -145,7 +162,6 @@ def main(model_type: str = "gpt"):
             model = build_inference_models(cfg)
         else:
             builder = get_model_builder(args, cfg.tokenizer, provider=model_type)
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
             model = builder.build_distributed_models(
                 pg_collection=pg_collection, wrap_with_ddp=False
             )
@@ -169,11 +185,7 @@ def main(model_type: str = "gpt"):
             prompts=["Test prompt"], sampling_params=SamplingParams(num_tokens_to_generate=10)
         )
 
-    if (
-        mpu.is_pipeline_first_stage()
-        and mpu.get_tensor_model_parallel_rank() == 0
-        and mpu.get_expert_model_parallel_rank() == 0
-    ):
+    if _is_server_rank(model):
         server = MegatronServer(inference_engine, args)
         server.run("0.0.0.0", port=args.port)
 
