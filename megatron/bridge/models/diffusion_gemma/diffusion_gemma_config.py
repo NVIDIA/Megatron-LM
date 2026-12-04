@@ -1,0 +1,66 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c436ee3a9a484643e40cc6814dcd1e531073ef/src/megatron/bridge/models/diffusion_gemma/diffusion_gemma_provider.py
+# Source license: Apache-2.0.
+
+"""Builder-backed model config for DiffusionGemma block-diffusion checkpoints.
+
+Megatron Bridge builds DiffusionGemma only through ``DiffusionGemmaModelProvider``, which extends
+the Gemma 4 vision-language MoE provider. This config is the builder-backed counterpart: the
+Gemma 4 vision-language MoE config plus the DiffusionGemma fields that the model, its builder and
+the bridge read. The provider's diffusion training-objective settings (``diffusion_*``) belong to
+Megatron Bridge's training step and are not part of this config.
+"""
+
+from dataclasses import dataclass
+from typing import ClassVar
+
+from megatron.bridge.models.gemma_vl.gemma4_vl_config import (
+    Gemma4VLModelConfig,
+    Gemma4VLTransformerConfig,
+)
+from megatron.bridge.models.transformer_config import TransformerConfig
+
+
+@dataclass
+class DiffusionGemmaTransformerConfig(Gemma4VLTransformerConfig):
+    """Gemma 4 vision-language MoE decoder fields plus DiffusionGemma's image attention."""
+
+    global_image_bidirectional_attention: bool = True
+    """Let the tokens of an image attend to each other in global layers too, not only in sliding
+    ones. The DiffusionGemma encoder attends to images this way."""
+
+
+@dataclass(kw_only=True)
+class DiffusionGemmaModelConfig(Gemma4VLModelConfig):
+    """Builder config for DiffusionGemma block-diffusion checkpoints (26B-A4B).
+
+    The language model is the Gemma 4 MoE text stack that the encoder and the decoder share. The
+    Hugging Face checkpoint stores it once under ``model.decoder``.
+    """
+
+    builder: ClassVar[str] = (
+        "megatron.bridge.models.diffusion_gemma.diffusion_gemma_builder.DiffusionGemmaModelBuilder"
+    )
+    transformer_config_class: ClassVar[type[TransformerConfig]] = DiffusionGemmaTransformerConfig
+
+    canvas_length: int = 256
+    """Tokens in each block the decoder denoises; exported to the Hugging Face config."""
+
+    freeze_self_conditioning: bool = False
+    """Freeze the decoder's self-conditioning block."""
+
+
+__all__ = ["DiffusionGemmaModelConfig", "DiffusionGemmaTransformerConfig"]
