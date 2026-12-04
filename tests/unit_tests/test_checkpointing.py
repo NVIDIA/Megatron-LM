@@ -34,6 +34,7 @@ from megatron.training.checkpointing import (
     _maybe_setup_gpt_to_hybrid_load,
     _read_checkpoint_run_config,
     check_checkpoint_args,
+    fix_query_key_value_ordering,
     get_checkpoint_tracker_filename,
     get_checkpoint_version,
     load_args_from_checkpoint,
@@ -1702,6 +1703,35 @@ def test_read_metadata_non_distributed(tmp_path, metadata_content, expected_iter
 
     assert max_iter == expected_iter, f"Expected iteration {expected_iter}, got {max_iter}"
     assert release == expected_release, f"Expected release={expected_release}, got {release}"
+
+
+def test_load_base_checkpoint_raises_on_unreadable_legacy_checkpoint(tmp_path):
+    """An unreadable legacy checkpoint fails the load with an error that names the file."""
+    checkpoint_file = tmp_path / "iter_0000010" / "mp_rank_00" / "model_optim_rng.pt"
+    checkpoint_file.parent.mkdir(parents=True)
+    checkpoint_file.write_bytes(b"truncated")
+
+    with pytest.raises(RuntimeError, match="Unable to load checkpoint") as caught:
+        _load_base_checkpoint(
+            str(tmp_path),
+            args=SimpleNamespace(),
+            rank0=True,
+            checkpoint=CheckpointConfig(load=str(tmp_path), ckpt_step=10),
+        )
+
+    assert str(checkpoint_file) in str(caught.value)
+    assert caught.value.__cause__ is not None
+
+
+@pytest.mark.parametrize("layer_name", ["query_key_value", "key_value"])
+def test_fix_query_key_value_ordering_rejects_unknown_checkpoint_version(layer_name):
+    """An unknown checkpoint version is an error, not a silent exit."""
+    model = torch.nn.Module()
+    model.attention = torch.nn.Module()
+    model.attention.add_module(layer_name, torch.nn.Linear(4, 4))
+
+    with pytest.raises(ValueError, match="Invalid checkpoint version 0.5"):
+        fix_query_key_value_ordering(model, 0.5)
 
 
 def _describe_metadata_run(

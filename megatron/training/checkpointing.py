@@ -2104,8 +2104,7 @@ def fix_query_key_value_ordering(model, checkpoint_version):
                 elif checkpoint_version == 1.0:
                     fixed_param = _transpose_first_dim(param.data, 3, False, model)
                 else:
-                    print_rank_0(f'Invalid checkpoint version {checkpoint_version}.')
-                    sys.exit()
+                    raise ValueError(f"Invalid checkpoint version {checkpoint_version}.")
                 param.data.copy_(fixed_param)
             if name.endswith(('.key_value.weight', '.key_value.bias')):
                 if checkpoint_version == 0:
@@ -2113,8 +2112,7 @@ def fix_query_key_value_ordering(model, checkpoint_version):
                 elif checkpoint_version == 1.0:
                     fixed_param = _transpose_first_dim(param.data, 2, False, model)
                 else:
-                    print_rank_0(f'Invalid checkpoint version {checkpoint_version}.')
-                    sys.exit()
+                    raise ValueError(f"Invalid checkpoint version {checkpoint_version}.")
                 param.data.copy_(fixed_param)
         print_rank_0(
             ' successfully fixed query-key-values ordering for checkpoint version {}'.format(
@@ -2468,9 +2466,7 @@ def _load_base_checkpoint(
         try:
             state_dict = torch.load(checkpoint_name, map_location='cpu')
         except Exception as e:
-            print('could not load the checkpoint')
-            print(e)
-            sys.exit()
+            raise RuntimeError(f"Unable to load checkpoint {checkpoint_name}: {e}") from e
     elif ckpt_format == 'torch_dcp':
         ckpt_type = CheckpointType.TORCH_DCP
 
@@ -3537,13 +3533,11 @@ def load_checkpoint(
         except KeyError:
             try:  # Backward compatible with older checkpoints
                 iteration = state_dict['total_iters']
-            except KeyError:
-                print_rank_0(
-                    'A metadata file exists but unable to load iteration from checkpoint {}, exiting'.format(
-                        checkpoint_name
-                    )
-                )
-                sys.exit()
+            except KeyError as e:
+                raise RuntimeError(
+                    "A metadata file exists but unable to load iteration from checkpoint "
+                    f"{checkpoint_name}"
+                ) from e
 
     if ckpt_train_state is not None:
         num_floating_point_operations_so_far = ckpt_train_state.num_floating_point_operations_so_far
@@ -3863,14 +3857,12 @@ def load_checkpoint(
                     for k, v in state_dict['rng_tracker_states'].items()
                 }
             cuda_rng_tracker.set_states(rng_tracker_states)
-        except KeyError:
-            print_rank_0(
-                'Unable to load rng state from checkpoint {}. '
-                'Specify --no-load-rng or --finetune to prevent '
-                'attempting to load the rng state, '
-                'exiting ...'.format(checkpoint_name)
-            )
-            sys.exit()
+        except KeyError as e:
+            raise RuntimeError(
+                f"Unable to load rng state from checkpoint {checkpoint_name}. "
+                "Specify --no-load-rng or --finetune to prevent "
+                "attempting to load the rng state."
+            ) from e
 
     # Some utilities want to load a checkpoint without distributed being initialized
     if torch.distributed.is_initialized():
