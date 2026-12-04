@@ -128,22 +128,22 @@ class MistralBridge(MegatronModelBridge):
     def megatron_to_hf_config(cls, model_config: BridgeGPTModelConfig) -> dict:
         """Convert a Megatron Mistral model config back to Hugging Face format.
 
-        A per-layer sliding-window pattern is exported as ``layer_types``.
+        ``layer_types`` always states each layer's own attention type, so a config-only export does
+        not keep a reference checkpoint's per-layer pattern.
         """
         hf_config = super().megatron_to_hf_config(model_config)
         window_size = model_config.window_size
         hf_config["sliding_window"] = mcore_to_hf_window_size(window_size)
-        if window_size is not None and model_config.window_attn_skip_freq is not None:
-            hf_config["layer_types"] = [
-                (
-                    "sliding_attention"
-                    if is_layer_window_attention(
-                        window_size, model_config.window_attn_skip_freq, layer_number
-                    )
-                    else "full_attention"
+        hf_config["layer_types"] = [
+            (
+                "sliding_attention"
+                if is_layer_window_attention(
+                    window_size, model_config.window_attn_skip_freq, layer_number
                 )
-                for layer_number in range(1, model_config.num_layers + 1)
-            ]
+                else "full_attention"
+            )
+            for layer_number in range(1, model_config.num_layers + 1)
+        ]
         return hf_config
 
     def mapping_registry(self) -> MegatronMappingRegistry:

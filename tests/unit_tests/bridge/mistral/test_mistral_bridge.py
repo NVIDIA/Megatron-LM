@@ -18,6 +18,7 @@
 """Unit tests for the builder-backed Mistral bridge."""
 
 import json
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -216,13 +217,9 @@ def test_layer_types_map_to_per_layer_sliding_windows(tmp_path):
 
 def test_per_layer_sliding_windows_survive_the_run_config(tmp_path):
     model_config = _ministral_8b_model_config(tmp_path)
-    run_config = tmp_path / "run_config.yaml"
-    InferenceConfigContainer(
-        model=model_config,
-        inference=InferenceSetupConfig(),
-        checkpoint=CheckpointConfig(save=str(tmp_path), save_optim=False, save_rng=False),
-    ).to_yaml(str(run_config))
+    _save_run_config(tmp_path / "checkpoint", model_config)
 
+    run_config = tmp_path / "checkpoint" / "run_config.yaml"
     restored = BridgeGPTModelConfig.from_dict(yaml.safe_load(run_config.read_text())["model"])
 
     assert restored.window_attn_skip_freq == [0, 1, 1, 1] * 9
@@ -251,11 +248,14 @@ def test_layer_types_without_sliding_window_set_no_window():
 
     assert model_config.window_size is None
     assert model_config.window_attn_skip_freq is None
-    assert "layer_types" not in MistralBridge.megatron_to_hf_config(model_config)
+    hf_config = MistralBridge.megatron_to_hf_config(model_config)
+    assert hf_config["layer_types"] == ["full_attention"] * 2
 
 
-@pytest.mark.parametrize("sliding_window", [32, None])
-def test_megatron_to_hf_config_from_model_config(sliding_window):
+@pytest.mark.parametrize(
+    ("sliding_window", "layer_type"), [(32, "sliding_attention"), (None, "full_attention")]
+)
+def test_megatron_to_hf_config_from_model_config(sliding_window, layer_type):
     model_config = MistralBridge().hf_config_to_model_config(
         _mistral_config(sliding_window=sliding_window)
     )
@@ -265,7 +265,59 @@ def test_megatron_to_hf_config_from_model_config(sliding_window):
     assert hf_config["sliding_window"] == sliding_window
     assert hf_config["num_hidden_layers"] == 2
     assert hf_config["architectures"] == ["MistralForCausalLM"]
-    assert "layer_types" not in hf_config
+    assert hf_config["layer_types"] == [layer_type] * 2
+
+
+def _save_run_config(checkpoint_dir: Path, model_config: BridgeGPTModelConfig) -> None:
+    """Write the run config of a Megatron checkpoint, which a config-only export reads."""
+    checkpoint_dir.mkdir()
+    InferenceConfigContainer(
+        model=model_config,
+        inference=InferenceSetupConfig(),
+        checkpoint=CheckpointConfig(save=str(checkpoint_dir), save_optim=False, save_rng=False),
+    ).to_yaml(str(checkpoint_dir / "run_config.yaml"))
+
+
+@pytest.fixture
+def config_only_checkpoint(monkeypatch):
+    """The run-config loader expects a torch_dist checkpoint; these tests use only its config."""
+    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+
+    monkeypatch.setattr(
+        checkpoint_module.dist_checkpointing,
+        "check_is_distributed_checkpoint",
+        lambda *args, **kwargs: True,
+    )
+
+
+def _export_config(tmp_path: Path, model_config: BridgeGPTModelConfig, reference: MistralConfig):
+    """Return the Hugging Face config that an export of ``model_config`` against ``reference`` writes."""
+    _save_run_config(tmp_path / "checkpoint", model_config)
+    reference.save_pretrained(tmp_path / "reference")
+    bridge = AutoBridge.from_auto_config(str(tmp_path / "checkpoint"), str(tmp_path / "reference"))
+    return bridge.hf_pretrained
+
+
+@pytest.mark.parametrize(
+    ("sliding_window", "layer_type"),
+    [(16, "sliding_attention"), (None, "full_attention")],
+    ids=["every_layer_windowed", "no_window"],
+)
+def test_config_only_export_keeps_the_checkpoint_layer_types(
+    tmp_path, config_only_checkpoint, sliding_window, layer_type
+):
+    """A reference's per-layer attention types do not replace the checkpoint's own."""
+    model_config = MistralBridge().hf_config_to_model_config(
+        _mistral_config(sliding_window=sliding_window, num_hidden_layers=4)
+    )
+    reference = _mistral_config(
+        sliding_window=16, num_hidden_layers=4, layer_types=_MINISTRAL_8B_LAYER_TYPES
+    )
+
+    exported = _export_config(tmp_path, model_config, reference)
+
+    assert exported.layer_types == [layer_type] * 4
+    assert exported.sliding_window == sliding_window
 
 
 def test_autobridge_selects_mistral_bridge():
