@@ -355,7 +355,10 @@ class SimplifiedDSGQAIndexer(MegatronModule):
         self.index_rotary_dim -= self.index_rotary_dim % 2
 
         if pg_collection is None:
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+            # The fallback also fetches the amax groups that the TE linears reduce over.
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=["tp", "cp", "tp_cp", "tp_dp_cp"]
+            )
         self.pg_collection = pg_collection
 
         self.rotary_pos_emb = None
@@ -407,6 +410,8 @@ class SimplifiedDSGQAIndexer(MegatronModule):
                 skip_bias_add=False,
                 skip_weight_param_allocation=False,
                 parallel_mode="duplicated",
+                tp_group=self.pg_collection.tp,
+                pg_collection=self.pg_collection,
             )
             self.linear_k = build_module(
                 submodules.linear_k,
@@ -418,6 +423,8 @@ class SimplifiedDSGQAIndexer(MegatronModule):
                 skip_bias_add=False,
                 skip_weight_param_allocation=False,
                 parallel_mode="duplicated",
+                tp_group=self.pg_collection.tp,
+                pg_collection=self.pg_collection,
             )
         if self.pg_collection.tp.size() > 1:
             for param in self.parameters():

@@ -19,6 +19,7 @@ from megatron.core.fusions.fused_bias_geglu import bias_geglu
 from megatron.core.fusions.fused_bias_gelu import bias_gelu
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu
 from megatron.core.parallel_state import create_group
+from megatron.core.process_groups_config import enable_strict_process_group_fallbacks
 from megatron.core.rerun_state_machine import (
     RerunDiagnostic,
     RerunErrorInjector,
@@ -142,6 +143,11 @@ def initialize_megatron(
 
     # set logging level
     setup_logging()
+
+    if getattr(args, "strict_process_group_fallbacks", False):
+        # Ahead of distributed initialization, seeding and model construction, so that any
+        # fallback to the global process groups from here on raises on the rank that reaches it.
+        enable_strict_process_group_fallbacks()
 
     if training and cfg.checkpoint.async_save and cfg.checkpoint.use_persistent_ckpt_worker:
         init_persistent_async_worker(safe_get_rank(), 'forkserver')
