@@ -193,7 +193,8 @@ with a `pg_collection`; without one, it falls back to the global grid with a
   `warnings.filterwarnings()`) after a statement that is only a call of
   `warnings.warn(..., ParallelStateDeprecationWarning)` or of
   `warn_global_process_group_fallback()`, before the `with` in the block that holds it or in a
-  block that contains that block, of the same function (of the module for module-level code).
+  block that contains that block, of the same function (of the module for module-level code); see
+  [the guide](developer/parallel-state-deprecation.md#the-ci-check) for the details.
   It also checks that the code never touches any other private attribute of `parallel_state`; it
   treats the deprecated `_set_global_memory_buffer()` like the other deprecated functions, but
   `tests/unit_tests/test_global_memory_buffer_imports.py` rejects the memory-buffer aliases from
