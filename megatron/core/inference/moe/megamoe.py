@@ -16,7 +16,31 @@ def _logical_scales(weight):
     ).view(torch.float8_e8m0fnu)
 
 
-def run_sm107_megamoe(experts, dispatcher, hidden_states, probs):
+def _kernel_config(device, intermediate_size, top_k):
+    capability = torch.cuda.get_device_capability(device)
+    if capability != (10, 7):
+        raise ValueError(
+            f"FlashInfer MXFP8 MegaMoE supports SM107, got compute capability {capability}."
+        )
+    from flashinfer.moe_ep import Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig
+
+    return Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        activation="clamped_relu2",
+        kernel_variant="genphase",
+        mma_tiler_mnk=(256, 128, 128),
+        cluster_shape_mn=(4, 1),
+        fc2_use_bulk=True,
+        max_sm_count=212,
+        schedule_policy=("decode", None),
+        work_id_mode="atomic_counter",
+        epi_flag_batches=(1, 4),
+        apply_routing_weights_before_fc2=False,
+    )
+
+
+def run_megamoe(experts, dispatcher, hidden_states, probs):
     """Prepare the layer during graph warmup and stage the live routes on every call."""
     from flashinfer.moe_ep import (
         BootstrapConfig,
@@ -25,24 +49,21 @@ def run_sm107_megamoe(experts, dispatcher, hidden_states, probs):
         MoEEpLayer,
         MoEEpTensors,
         PrequantizedMoEWeights,
-        Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
     )
 
-    if experts._sm107_megamoe_plan is None:
-        if torch.cuda.get_device_capability(hidden_states.device) != (10, 7):
-            raise ValueError("SM107 MegaMoE requires a Rubin device.")
+    if experts._megamoe_plan is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Warm up SM107 MegaMoE before CUDA graph capture.")
         group = dispatcher.ep_group
         fc1, fc2 = experts._fc1_weight, experts._fc2_weight
         config = experts.config
-        experts._sm107_megamoe_plan = MoEEpLayer(
+        experts._megamoe_plan = MoEEpLayer(
             bootstrap=BootstrapConfig(
                 rank=group.rank(), world_size=group.size(), process_group=group
             ),
             fleet_params=FleetParams(
                 num_experts=config.num_moe_experts,
-                max_tokens_per_rank=InferenceMode.sm107_megamoe_capacity,
+                max_tokens_per_rank=InferenceMode.megamoe_capacity,
                 token_hidden_size=hidden_states.shape[-1],
             ),
             weights=PrequantizedMoEWeights(
@@ -53,22 +74,11 @@ def run_sm107_megamoe(experts, dispatcher, hidden_states, probs):
             ),
             backend=MegaConfig(
                 quantize_input=True,
-                megakernel=Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
-                    intermediate_size=fc1.logical_rows,
-                    top_k=config.moe_router_topk,
-                    activation="clamped_relu2",
-                    kernel_variant="genphase",
-                    mma_tiler_mnk=(256, 128, 128),
-                    cluster_shape_mn=(4, 1),
-                    fc2_use_bulk=True,
-                    max_sm_count=212,
-                    schedule_policy=("decode", None),
-                    work_id_mode="atomic_counter",
-                    epi_flag_batches=(1, 4),
-                    apply_routing_weights_before_fc2=False,
+                megakernel=_kernel_config(
+                    hidden_states.device, fc1.logical_rows, config.moe_router_topk
                 ),
             ),
         )
-    return experts._sm107_megamoe_plan.forward(
+    return experts._megamoe_plan.forward(
         MoEEpTensors(hidden_states, dispatcher.routing_map.long(), probs.float())
     )

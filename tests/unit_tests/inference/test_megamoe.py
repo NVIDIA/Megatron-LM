@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import torch
 
-from megatron.core.inference.moe.sm107_megamoe import _logical_scales
+from megatron.core.inference.moe.megamoe import _logical_scales
 
 
 def test_megamoe_uses_logical_scale_bytes_for_each_expert():

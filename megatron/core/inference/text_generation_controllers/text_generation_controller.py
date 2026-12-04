@@ -942,9 +942,9 @@ class TextGenerationController(MTPControllerMixin):
             * self.model_config.expert_model_parallel_size
         )
         # The bound covers the tokens of all EP ranks, so every EP rank must be decoding.
-        InferenceMode.sm107_megamoe_capacity = (
+        InferenceMode.megamoe_capacity = (
             context.max_requests * (self.num_speculative_tokens + 1)
-            if self.model_config.inference_sm107_megamoe and context.using_cuda_graph_this_step()
+            if self.model_config.inference_megamoe and context.using_cuda_graph_this_step()
             else 0
         )
         InferenceMode.set_bounded_mxfp8_rows(

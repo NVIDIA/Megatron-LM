@@ -1033,7 +1033,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # are we using the inference_optimized nvls ep dispatcher for MoEs?
         # The NVLS dispatcher gathers over the tp_ep group, so it is also active
         # for EP == 1 with expert tensor parallelism (ETP > 1).
-        self._sm107_megamoe = model_config.inference_sm107_megamoe
+        self._megamoe = model_config.inference_megamoe
         self._nvls_dispatcher = (
             has_moe_layers
             and get_pg_size(self.expert_tensor_and_model_parallel_group) > 1
@@ -1057,7 +1057,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # We only allow non-decode cuda graphs for the nvls dispatcher
         force_disable_non_decode_cuda_graphs = (
-            self._nccl_ep_dispatcher or self._training_ep_dispatcher or self._sm107_megamoe
+            self._nccl_ep_dispatcher or self._training_ep_dispatcher or self._megamoe
         )
 
         self.use_cuda_graphs_for_non_decode_steps = (
@@ -2997,7 +2997,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             strict=self.is_hybrid_model,
             ep_group=self.expert_model_parallel_group,
             match_ep_token_counts=(
-                self._nccl_ep_dispatcher or self._training_ep_dispatcher or self._sm107_megamoe
+                self._nccl_ep_dispatcher or self._training_ep_dispatcher or self._megamoe
             ),
             ep_zmq_communicator=self._ep_zmq_communicator,
         )
