@@ -182,9 +182,9 @@ class CSASparseAttnFunc(torch.autograd.Function):
             q, kv, attn_sink, topk_idxs, out, lse = ctx.saved_tensors
 
         if ctx.q_padding_mask is not None:
-            dO = dO.masked_fill(ctx.q_padding_mask[:, None, None], 0)
             lse = lse.masked_fill(ctx.q_padding_mask[:, None], 0)
-        out, dO = undo_output_rope_for_backward(ctx.out_rope, out, dO)
+        # Zero the padded rows of dO while rebuilding it, not in a separate masked copy.
+        out, dO = undo_output_rope_for_backward(ctx.out_rope, out, dO, ctx.q_padding_mask)
         dq, dkv, d_sink = _csa_sparse_attention_backward(
             q,
             kv,
@@ -607,9 +607,11 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
 
         dO_flat = grad_output.reshape(query.shape[0], query.shape[1], out_flat.shape[-1])
         if ctx.q_padding_mask is not None:
-            dO_flat = dO_flat.masked_fill(ctx.q_padding_mask[:, None, None], 0)
             lse = lse.masked_fill(ctx.q_padding_mask[:, None], 0)
-        out_flat, dO_flat = undo_output_rope_for_backward(ctx.out_rope, out_flat, dO_flat)
+        # Zero the padded rows of dO while rebuilding it, not in a separate masked copy.
+        out_flat, dO_flat = undo_output_rope_for_backward(
+            ctx.out_rope, out_flat, dO_flat, ctx.q_padding_mask
+        )
         nvtx_range_push("dsv4_cp_sparse_attention_backward")
         dq, dkv, d_sink = _csa_sparse_attention_backward(
             query,
