@@ -679,6 +679,7 @@ def test_optimizer_precision_override_is_reported(run_config, caplog):
 @pytest.mark.parametrize("old_recipe", [None, "tensorwise"])
 def test_optimizer_recipe_warning_only_for_conflicts(run_config, caplog, old_recipe):
     run_config.train.micro_batch_size = 1
+    run_config.model.transformer.fp8 = "hybrid"
     run_config.optimizer.fp8_recipe = old_recipe
     with caplog.at_level("WARNING", logger="megatron.training.config.container"):
         run_config.finalize()
@@ -1160,3 +1161,44 @@ def test_unfrozen_training_retains_optimizer_overlap_validation(
         with pytest.raises(AssertionError, match=error):
             run_config.validate()
     assert run_config.to_dict() == before
+
+
+@pytest.mark.parametrize("with_convenience_config", [False, True])
+@pytest.mark.parametrize(
+    "fp8, fp4, expected_recipe",
+    [(None, None, None), ("e4m3", None, "tensorwise"), (None, "e2m1", "tensorwise")],
+    ids=["bf16", "fp8", "nvfp4"],
+)
+def test_container_preserves_effective_optimizer_recipe(
+    run_config, monkeypatch, with_convenience_config, fp8, fp4, expected_recipe
+):
+    cfg = run_config
+    cfg.train.micro_batch_size = 1
+    cfg.optimizer.fp8_recipe = "delayed"
+    monkeypatch.setattr(
+        "megatron.training.config.mixed_precision.is_te_min_version", lambda version: True
+    )
+    if with_convenience_config:
+        cfg.mixed_precision = bf16_mixed()
+        cfg.mixed_precision.fp8 = fp8
+        cfg.mixed_precision.fp4 = fp4
+    else:
+        cfg.model.transformer.bf16 = True
+        cfg.model.transformer.params_dtype = torch.bfloat16
+        cfg.model.transformer.fp8 = fp8
+        cfg.model.transformer.fp4 = fp4
+        cfg.model.transformer.fp8_recipe = "tensorwise"
+    before = copy.deepcopy(cfg.to_dict())
+
+    cfg.validate()
+    assert cfg.to_dict() == before
+    cfg.finalize()
+
+    assert cfg.optimizer.fp8_recipe == expected_recipe
+    if with_convenience_config:
+        assert cfg.model.transformer.fp8_recipe == expected_recipe
+        assert cfg.mixed_precision.fp8_recipe == "tensorwise"
+    else:
+        assert cfg.model.transformer.fp8_recipe == "tensorwise"
+    cfg.finalize()
+    assert cfg.optimizer.fp8_recipe == expected_recipe

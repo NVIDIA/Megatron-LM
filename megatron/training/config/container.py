@@ -391,6 +391,9 @@ class PretrainConfigContainer(ConfigContainerBase):
             name: getattr(self.model.transformer, name)
             for name in ("fp16", "bf16", "params_dtype", "fp8_recipe")
         }
+        # An inactive model recipe must not select the optimizer's quantized path.
+        if not self.model.transformer.fp8 and not self.model.transformer.fp4:
+            precision["fp8_recipe"] = None
         return replace(self.optimizer, **precision)
 
     def _resolve_batch_sizes(

@@ -17,7 +17,7 @@
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/6c0946590e375b3ee207ca26352d768fd7479e14/src/megatron/bridge/training/mixed_precision.py
 
 import logging
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Any, Callable
 
 import torch
@@ -60,7 +60,7 @@ class MixedPrecisionConfig:
     grad_reduce_in_fp32: bool = True
     # fp8 related
     fp8: str | None = None
-    fp8_recipe: str = (
+    fp8_recipe: str | None = (
         "tensorwise"  # "tensorwise", "delayed", "mxfp8" (for Blackwell only), "blockwise" (for Hopper only)
     )
     fp8_quantizer_factory: str | None = None
@@ -126,9 +126,14 @@ class MixedPrecisionConfig:
             optimizer_config: Optional optimizer configuration to update
             ddp_config: Optional DDP configuration to update
         """
+        # Inactive recipes must not select the optimizer's quantized parameter path.
+        effective_config = (
+            replace(self, fp8_recipe=None) if self.fp8 is None and self.fp4 is None else self
+        )
+
         # Update model config
         transformer = model_config.transformer
-        update_config_with_precision_overrides(self, transformer)
+        update_config_with_precision_overrides(effective_config, transformer)
         # Overrides run after Core TransformerConfig post-init; retain its residual-stream dtype invariant.
         # TODO(@maanug): remove this after TransformerConfig post-init is split into validate and finalize
         if transformer.fp32_residual_connection:
@@ -136,11 +141,11 @@ class MixedPrecisionConfig:
 
         # Update optimizer config if provided
         if optimizer_config is not None:
-            optimizer_config = update_config_with_precision_overrides(self, optimizer_config)
+            optimizer_config = update_config_with_precision_overrides(effective_config, optimizer_config)
 
         # Update DDP config if provided
         if ddp_config is not None:
-            ddp_config = update_config_with_precision_overrides(self, ddp_config)
+            ddp_config = update_config_with_precision_overrides(effective_config, ddp_config)
 
 
 def update_config_with_precision_overrides(mixed_precision_config: MixedPrecisionConfig, config):

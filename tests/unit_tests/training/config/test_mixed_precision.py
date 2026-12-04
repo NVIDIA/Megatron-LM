@@ -734,3 +734,57 @@ class TestMixedPrecisionSetupWithModelConfig:
         assert getattr(config.transformer, precision) is True
         assert config.params_dtype == dtype
         assert config.transformer.params_dtype == dtype
+
+
+@pytest.mark.parametrize(
+    "recipe_factory, expected_recipe, precision_aware_path",
+    [
+        (bf16_mixed, None, True),
+        (fp16_mixed, None, True),
+        (bf16_with_fp8_delayed_scaling_mixed, "delayed", True),
+        (bf16_with_fp8_current_scaling_mixed, "tensorwise", False),
+        (bf16_with_mxfp8_mixed, "mxfp8", False),
+        (bf16_with_fp8_subchannel_scaling_mixed, "blockwise", False),
+        (bf16_with_nvfp4_mixed, "tensorwise", False),
+    ],
+)
+def test_setup_selects_optimizer_parameter_handling(
+    recipe_factory, expected_recipe, precision_aware_path
+):
+    precision = recipe_factory()
+    model = _make_gpt_model_config_for_mp()
+    optimizer = OptimizerConfig(
+        fp8_recipe="stale", use_precision_aware_optimizer=True, main_params_dtype=torch.float32
+    )
+
+    original_recipe = precision.fp8_recipe
+    precision.setup(model, optimizer)
+
+    assert precision.fp8_recipe == original_recipe
+    assert optimizer.fp8_recipe == expected_recipe
+    assert optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is precision_aware_path
+    assert model.transformer.fp8_recipe == expected_recipe
+
+
+def test_non_quantized_setup_does_not_log_recipe_overwrite(caplog):
+    optimizer = OptimizerConfig(fp8_recipe=None)
+    with caplog.at_level("DEBUG", logger=mixed_precision_module.__name__):
+        bf16_mixed().setup(_make_gpt_model_config_for_mp(), optimizer)
+    assert optimizer.fp8_recipe is None
+    assert not any("OptimizerConfig.fp8_recipe" in record.message for record in caplog.records)
+
+
+def test_setup_preserves_recipe_for_later_fp8_activation():
+    precision = bf16_mixed()
+    model = _make_gpt_model_config_for_mp()
+    optimizer = OptimizerConfig()
+
+    precision.setup(model, optimizer)
+    assert model.transformer.fp8_recipe is None
+    assert optimizer.fp8_recipe is None
+    assert precision.fp8_recipe == "tensorwise"
+
+    precision.fp8 = "e4m3"
+    precision.setup(model, optimizer)
+    assert model.transformer.fp8_recipe == "tensorwise"
+    assert optimizer.fp8_recipe == "tensorwise"
