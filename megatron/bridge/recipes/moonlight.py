@@ -144,6 +144,8 @@ def moonlight_16b_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.optimizer.exp_avg_dtype = torch.bfloat16
     cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
     cfg.scheduler.lr_warmup_iters = 2000
+    # Bridge fixes the decay horizon when it builds the recipe, so overriding train_iters keeps it.
+    cfg.scheduler.lr_decay_iters = 500_000
     cfg.ddp.use_distributed_optimizer = True
     cfg.ddp.overlap_param_gather = True
     cfg.ddp.grad_reduce_in_fp32 = False
@@ -188,6 +190,7 @@ def moonlight_16b_pretrain_16gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.train.global_batch_size = 1024
     cfg.train.micro_batch_size = 2
     cfg.scheduler.lr_warmup_iters = 40
+    cfg.scheduler.lr_decay_iters = 100
     cfg.checkpoint.save_interval = 50
     cfg.checkpoint.load = None
     return cfg

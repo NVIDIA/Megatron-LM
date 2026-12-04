@@ -174,6 +174,22 @@ def test_recipe_keeps_bridge_convergence_settings(
     assert model.mtp_num_layers is None
 
 
+@pytest.mark.parametrize(
+    "recipe,world_size,decay",
+    [
+        pytest.param(moonlight_16b_pretrain_8gpu_h100_bf16_config, 8, 500_000, id="8gpu"),
+        pytest.param(moonlight_16b_pretrain_16gpu_h100_bf16_config, 16, 100, id="16gpu"),
+    ],
+)
+def test_shorter_runs_keep_the_decay_horizon(recipe, world_size, decay, launch_size):
+    """Bridge fixes lr_decay_iters when it builds the recipe; a train_iters override keeps it."""
+    launch_size(world_size)
+    cfg = recipe()
+    cfg.train.train_iters = 30
+    cfg.finalize()
+    assert cfg.scheduler.lr_decay_iters == decay
+
+
 def test_16gpu_recipe_uses_hybridep_with_expert_overlap(launch_size):
     launch_size(16)
     cfg = moonlight_16b_pretrain_16gpu_h100_bf16_config()
