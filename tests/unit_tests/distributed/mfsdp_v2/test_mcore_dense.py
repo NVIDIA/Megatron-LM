@@ -677,7 +677,6 @@ def test_delayed_wgrad_matches_immediate(
         )
         for layer in (immediate_layer, delayed_layer)
     )
-    sharded_weight = delayed_layer.weight
 
     def train(model, delayed_wgrad_compute: Callable[[], None] | None = None):
         optimizer = get_megatron_optimizer(
@@ -721,12 +720,42 @@ def test_delayed_wgrad_matches_immediate(
         # Delayed wgrad needs the full parameter binding, but not its weight storage.
         assert delayed_layer.weight.untyped_storage().nbytes() == 0
         delayed_layer.backward_dw()
-        # Check the binding before finish_grad_sync() can restore it.
-        assert delayed_layer.weight is sharded_weight
 
     immediate_losses = train(immediate_model)
     delayed_losses = train(delayed_model, backward_dw)
     torch.testing.assert_close(delayed_losses, immediate_losses, rtol=0, atol=0)
+
+
+def test_multiple_queued_delayed_wgrads(process_group_collection, distributed_setup):
+    """Keep TE's gradient destination bound until every delayed gradient is computed."""
+    device = distributed_setup.device
+    config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=4)
+    layer = te.Linear(16, 16, bias=False, device=device, delay_wgrad_compute=True)
+    model = FullyShardedDataParallel(
+        config=config,
+        ddp_config=DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            data_parallel_sharding_strategy="optim_grads_params",
+        ),
+        module=layer,
+        pg_collection=process_group_collection,
+    )
+    sharded_weight = layer.weight
+    inputs = torch.ones(4, 16, device=device, requires_grad=True)
+
+    with model.no_sync():
+        model(inputs).sum().backward()
+    model(2 * inputs).sum().backward()
+
+    with model.no_sync():
+        layer.backward_dw()
+    layer.backward_dw()
+    model.finish_grad_sync()
+
+    assert layer.weight is sharded_weight
+    grad = sharded_weight.grad.full_tensor()
+    torch.testing.assert_close(grad, torch.full_like(grad, 12))
 
 
 @pytest.mark.parametrize("nccl_ub", [False, True], ids=["ordinary", "symmetric"])

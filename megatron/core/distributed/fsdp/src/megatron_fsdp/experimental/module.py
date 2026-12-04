@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import cached_property
 from typing import cast
 from weakref import ref
 
@@ -229,6 +230,7 @@ class FsdpModule:
                 continue
             yield from group.fsdp_parameters
 
+    @cached_property
     def _has_delayed_weight_gradients(self) -> bool:
         """Whether any owned trainable parameter computes its gradient in backward_dw()."""
         return any(
@@ -426,7 +428,7 @@ class FsdpModule:
         if (
             self.context.gradient_finalization_mode
             is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-            and self._has_delayed_weight_gradients()
+            and self._has_delayed_weight_gradients
         ):
             raise RuntimeError(
                 "Delayed weight gradients require "
@@ -449,8 +451,9 @@ class FsdpModule:
         """Finish this module's backward and release weights when safe."""
         if self.phase is not Phase.BACKWARD:
             return
-        if self._has_delayed_weight_gradients():
-            # Transformer Engine's backward_dw() still needs the full parameter binding.
+        if self._has_delayed_weight_gradients:
+            # Multiple backward_dw() calls can still need the full parameter binding.
+            # Keep it until finish_grad_sync(), after the caller drains delayed gradients.
             self.release_unsharded_storage()
         else:
             self.reshard()
@@ -461,9 +464,6 @@ class FsdpModule:
         """Pack completed gradients and immediately launch their reductions."""
         self.context.validate_grad_sync()
         self._reduce_gradient_groups()
-        if self._has_delayed_weight_gradients():
-            # The last delayed gradient is packed, so TE no longer needs the full bindings.
-            self.bind_sharded_parameters()
 
     def _reduce_gradient_groups(self) -> None:
         """Pack gradients and launch their reductions.
