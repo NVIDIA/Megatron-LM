@@ -645,7 +645,10 @@ def test_mla_decode_step_without_absorbed_kernel_replays():
         def fn(hidden_states):
             with torch.no_grad(), InferenceMode.active():
                 output, _ = module(hidden_states, attention_mask=None, inference_context=context)
-            return output
+            # Rows past the active tokens are padding. The padded requests have no query tokens,
+            # so the varlen kernel never writes those rows, and they keep whatever the caching
+            # allocator left in that memory.
+            return output[: context.active_token_count]
 
         def hidden_states():
             return torch.randn(
@@ -675,6 +678,7 @@ def test_mla_decode_step_without_absorbed_kernel_replays():
             contention=True,
             what="MLA decode-only step without an absorbed decode kernel",
         )
-        assert torch.isfinite(out[0]["out"][: len(prompt_lengths)]).all()
+        assert out[0]["out"].shape[0] == len(prompt_lengths)
+        assert torch.isfinite(out[0]["out"]).all()
     finally:
         Utils.destroy_model_parallel()
