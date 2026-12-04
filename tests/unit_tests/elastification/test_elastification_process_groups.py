@@ -10,6 +10,7 @@ import warnings
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -18,6 +19,7 @@ from megatron.core import parallel_state, process_groups_config
 from megatron.core.process_groups_config import ProcessGroupCollection, ProcessGroupFallbackWarning
 from megatron.elastification import flextron_utils
 from megatron.elastification import loss_func as loss_func_module
+from megatron.elastification import pretrain_hybrid_flex
 from megatron.elastification.flextron_elasticity_hooks import (
     FlextronGroupedMLPElasticityManager,
     FlextronMambaElasticityManager,
@@ -68,6 +70,16 @@ def _forbid_global_process_groups(monkeypatch):
 def _use_fake_groups(monkeypatch):
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: group.ranks)
+
+
+def _use_global_fake_groups(monkeypatch, **groups):
+    """Make the global fallback build a collection with ``groups``."""
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(
+        ProcessGroupCollection,
+        "use_mpu_process_groups",
+        staticmethod(lambda required_pgs=None: ProcessGroupCollection(**groups)),
+    )
 
 
 # --------------------------------------------------------------------------- loss function
@@ -251,6 +263,74 @@ def test_forward_returns_the_budget_loss_on_the_last_stage_of_the_model(
     result = model.forward(None, None, None, labels="labels", budget=0.5)
 
     assert result == (("lm-loss", "budget-loss") if returns_budget_loss else "lm-loss")
+
+
+# --------------------------------------------------------------------------- training script
+
+
+@pytest.fixture
+def budget_draw(monkeypatch):
+    """get_grad_acc_based_random_choice with 8 samples per step and micro-batches of 1."""
+    monkeypatch.setattr(pretrain_hybrid_flex, "get_current_global_batch_size", lambda: 8)
+    monkeypatch.setattr(pretrain_hybrid_flex, "get_micro_batch_size", lambda: 1)
+    monkeypatch.setattr(
+        pretrain_hybrid_flex,
+        "get_train_state",
+        lambda: SimpleNamespace(iteration=1, resume_iteration=0),
+    )
+    monkeypatch.setattr(pretrain_hybrid_flex, "_global_choice_counter", 0)
+    return pretrain_hybrid_flex.get_grad_acc_based_random_choice
+
+
+def test_budget_draw_counts_accumulation_steps_over_the_model_data_parallel_group(
+    monkeypatch, budget_draw
+):
+    _forbid_global_process_groups(monkeypatch)
+    _use_fake_groups(monkeypatch)
+    pg_collection = ProcessGroupCollection(dp_gtp_remat=_FakeGroup(rank=1, size=2))
+
+    choice = budget_draw(SimpleNamespace(), pg_collection=pg_collection)
+
+    # 8 samples per step over 2 data-parallel ranks is 4 accumulation steps.
+    assert choice == np.random.RandomState(42 + 4 * 1 * 10).uniform(0, 1)
+    assert pretrain_hybrid_flex._global_choice_counter == 1
+
+
+def test_budget_draw_without_groups_warns(monkeypatch, budget_draw):
+    _use_fake_groups(monkeypatch)
+    _use_global_fake_groups(monkeypatch, dp_gtp_remat=_FakeGroup(rank=0, size=4))
+
+    with pytest.warns(
+        ProcessGroupFallbackWarning,
+        match="get_grad_acc_based_random_choice was called without `pg_collection`",
+    ):
+        choice = budget_draw(SimpleNamespace())
+
+    assert choice == np.random.RandomState(42 + 2 * 1 * 10).uniform(0, 1)
+
+
+def test_forward_step_passes_the_model_groups(monkeypatch):
+    pg_collection = ProcessGroupCollection(tp=_FakeGroup(0, 1))
+    get_batch = Mock(return_value=(None,) * 7)
+    draw = Mock(side_effect=[0.5, 1.0])
+    monkeypatch.setattr(pretrain_hybrid_flex, "get_batch", get_batch)
+    monkeypatch.setattr(pretrain_hybrid_flex, "get_grad_acc_based_random_choice", draw)
+    monkeypatch.setattr(pretrain_hybrid_flex, "_logged_params_norm", True)
+    monkeypatch.setattr(pretrain_hybrid_flex, "get_timers", lambda: Mock())
+    monkeypatch.setattr(
+        pretrain_hybrid_flex,
+        "get_args",
+        lambda: SimpleNamespace(
+            original_model_sample_prob=0.0, budget_list=[1.0], budget_probs=None
+        ),
+    )
+    model = Mock(return_value="output")
+    model.pg_collection = pg_collection
+
+    output, _ = pretrain_hybrid_flex.forward_step(iter([]), model)
+
+    assert output == "output"
+    assert [call.kwargs["pg_collection"] for call in draw.call_args_list] == [pg_collection] * 2
 
 
 # --------------------------------------------------------------------------- GPU tests

@@ -19,7 +19,10 @@ from megatron.core.fusions.fused_bias_geglu import bias_geglu
 from megatron.core.fusions.fused_bias_gelu import bias_gelu
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu
 from megatron.core.parallel_state import create_group
-from megatron.core.process_groups_config import enable_strict_process_group_fallbacks
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    enable_strict_process_group_fallbacks,
+)
 from megatron.core.rerun_state_machine import (
     RerunDiagnostic,
     RerunErrorInjector,
@@ -91,6 +94,7 @@ def initialize_megatron(
     *,
     training: bool = False,
     build_tokenizer: bool = True,
+    seed_pg_collection: Optional[ProcessGroupCollection] = None,
 ):
     """Set global variables, initialize distributed, and
     set autoresume and random seeds.
@@ -102,6 +106,11 @@ def initialize_megatron(
     `training` enables training rerun, checkpoint workers, autoresume and dataset
     compilation in addition to the shared distributed execution and RNG setup.
     `build_tokenizer` is False for workloads that provide their own tokenization.
+    `seed_pg_collection` seeds the random number generators from the process
+    groups of the model being trained. Without it, they are seeded from the
+    collection of the parallel grid that this function builds, or from the mpu
+    globals when it builds none (for example with `skip_model_parallel_init`,
+    or when the grid was initialized before this call).
     Returns the initialized ProcessGroupCollection, or a callback returning it for lazy
     initialization. Returns None when model-parallel setup is skipped or unavailable.
     """
@@ -231,6 +240,9 @@ def initialize_megatron(
                 tp_group=seed_tp_group,
                 ep_group=seed_ep_group,
                 etp_group=seed_etp_group,
+                pg_collection=(
+                    seed_pg_collection if seed_pg_collection is not None else pg_collection
+                ),
             )
 
         # Setup MoE aux loss scale value.
@@ -437,7 +449,12 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                             skip_model_parallel_init=False, *,
                             model_config=None, num_distributed_optimizer_instances=1,
                             expert_num_distributed_optimizer_instances=None):
-    """Initialize torch.distributed and core model parallel."""
+    """Initialize torch.distributed and core model parallel.
+
+    Returns the ProcessGroupCollection of the parallel grid that this call
+    builds, or None when it builds none: model-parallel setup is skipped, the
+    grid is already initialized, or no CUDA device is present.
+    """
     cfg = get_run_config()
     args = get_args()
     if model_config is None:
@@ -542,6 +559,7 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
     # Set the tensor model-parallel, pipeline model-parallel, and
     # data-parallel communicators.
     # (skipped when caller owns model-parallel setup)
+    pg_collection = None
     if device_count > 0 and not skip_model_parallel_init:
         if mpu.model_parallel_is_initialized():
             if cfg.dist.create_separate_param_all_gather_groups:
@@ -589,18 +607,17 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 sharp_enabled_group=cfg.dist.sharp_enabled_group,
             )
             print_rank_0(
-                f"> initialized tensor model parallel with size "
-                f"{mpu.get_tensor_model_parallel_world_size()}"
+                f"> initialized tensor model parallel with size {get_pg_size(pg_collection.tp)}"
             )
             print_rank_0(
                 f"> initialized gtp weight remat with size "
-                f"{mpu.get_gtp_weight_remat_world_size()}"
+                f"{get_pg_size(pg_collection.gtp_remat)}"
             )
             print_rank_0(
                 f"> initialized pipeline model parallel with size "
-                f"{mpu.get_pipeline_model_parallel_world_size()}"
+                f"{get_pg_size(pg_collection.pp)}"
             )
-            return pg_collection
+    return pg_collection
 
 
 def _init_autoresume():
@@ -625,14 +642,39 @@ def _set_random_seed(
     etp_group: Optional[torch.distributed.ProcessGroup] = None,
     gtp_remat_group: Optional[torch.distributed.ProcessGroup] = None,
     egtp_remat_group: Optional[torch.distributed.ProcessGroup] = None,
+    *,
+    pg_collection: Optional[ProcessGroupCollection] = None,
 ):
     """Set random seed for reproducability.
 
     The optional parallel groups let a caller without an initialized mpu
     (e.g. a disjoint-grid run) supply the parallel ranks explicitly; each falls
     back to the mpu group when None.
+
+    `pg_collection`, the process groups of the model being seeded, supplies
+    every group that is not passed explicitly. Its data-parallel group is
+    `dp_gtp_remat`, the data-distribution group that
+    `mpu.get_data_parallel_rank()` uses by default, or `dp` when it does not
+    set `dp_gtp_remat`. The mpu globals are then read only for a group among
+    `tp`, `ep`, `expt_tp`, `gtp_remat` and `expt_gtp_remat` that the
+    collection leaves unset; this is deprecated and warns (see
+    `model_parallel_cuda_manual_seed`).
     """
     if seed_ is not None and seed_ > 0:
+        if pg_collection is not None:
+            if pp_group is None:
+                pp_group = pg_collection.pp
+            if dp_group is None:
+                dp_group = pg_collection.dp_gtp_remat
+            if dp_group is None:
+                # A collection built without the GTP_remat groups: its replicate group holds
+                # every data-parallel rank.
+                dp_group = pg_collection.dp
+            if pp_group is None or (data_parallel_random_init and dp_group is None):
+                raise ValueError(
+                    "pg_collection must set pp, and dp_gtp_remat or dp when "
+                    "data_parallel_random_init is set, to seed the random number generators"
+                )
         # Ensure that different pipeline MP stages get different seeds.
         pp_rank = get_pg_rank(pp_group) if pp_group is not None else mpu.get_pipeline_model_parallel_rank()
         seed = seed_ + (100 * pp_rank)
@@ -669,6 +711,7 @@ def _set_random_seed(
                 egtp_remat_rank=egtp_remat_rank,
                 gtp_remat_world_size=gtp_remat_world_size,
                 egtp_remat_world_size=egtp_remat_world_size,
+                pg_collection=pg_collection,
             )
     else:
         raise ValueError("Seed ({}) should be a positive integer.".format(seed_))
