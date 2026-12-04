@@ -23,3 +23,11 @@ from megatron.bridge.models.nemotron_3.nemotron_3_bridge import Nemotron3Bridge
 from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLBridge
 from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
+
+# isort: split
+from packaging.version import Version as _Version
+from transformers import __version__ as _transformers_version
+
+# Inkling 2's configuration classes ship with Transformers 5.23.
+if _Version(_transformers_version) >= _Version("5.23"):
+    from megatron.bridge.models.inkling.inkling2_bridge import Inkling2Bridge
