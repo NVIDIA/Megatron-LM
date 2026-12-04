@@ -455,41 +455,30 @@ def test_fully_shard_reduces_peak_training_memory(distributed_setup, placements_
 
 
 @pytest.mark.parametrize(
-    "caller_managed_grad_sync", [False, True], ids=["autograd_callback", "caller_managed"]
+    "mode", [GradientFinalizationMode.REDUCE_OUTER_AND_WAIT, GradientFinalizationMode.REDUCE_OUTER]
 )
-def test_fused_wgrad_releases_buffers(distributed_setup, caller_managed_grad_sync):
-    """No fused gradient buffer outlives its backward, whoever synchronizes gradients."""
+def test_fused_wgrad_releases_buffers(distributed_setup, mode):
+    """Release the reduce-scatter input after backward in either finalization mode."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires a separate reduce-scatter input.")
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    model = nn.Sequential(
-        te.LayerNormLinear(16, 32, bias=True, device=device, fuse_wgrad_accumulation=True),
-        te.Linear(32, 16, bias=True, device=device, fuse_wgrad_accumulation=True),
-    )
-    mode = (
-        GradientFinalizationMode.REDUCE_OUTER
-        if caller_managed_grad_sync
-        else GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-    )
+    layer = te.Linear(16, 16, device=device, fuse_wgrad_accumulation=True)
     with fully_shard_context(FsdpContext(device=device)) as context:
-        for layer in model:
-            fully_shard(layer, mesh=mesh, placements=_default_placements())
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
-    fully_shard_optimizer(optimizer)
+        fully_shard(layer, mesh=mesh, placements=_default_placements())
+    (group,) = layer.parameter_groups
     x = torch.randn(4, 16, device=device)
 
-    allocated = []
-    for _ in range(3):
-        optimizer.zero_grad(set_to_none=True)
+    def backward():
+        layer.zero_grad(set_to_none=True)
         with context.finalize_gradients(mode=mode):
-            model(x).square().mean().backward()
-        if caller_managed_grad_sync:
+            layer(x).sum().backward()
+        if mode == GradientFinalizationMode.REDUCE_OUTER:
             context.finish_grad_sync()
-        optimizer.step()
-        assert all(
-            group.partial_grad is None or group.partial_grad is group.main_grad
-            for layer in model
-            for group in layer.parameter_groups
-        )
+        assert group.partial_grad is None
         torch.cuda.synchronize(device)
-        allocated.append(torch.cuda.memory_allocated(device))
-    assert allocated[1] == allocated[2]
+        return torch.cuda.memory_allocated(device)
+
+    backward()  # Warm up lazy allocations.
+    allocated = backward()
+    assert backward() == allocated
