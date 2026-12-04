@@ -110,6 +110,7 @@ from megatron.core.pipeline_parallel.utils import (
 from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
+    global_process_group_fallback,
     warn_global_process_group_fallback,
 )
 from megatron.core.rerun_state_machine import (
@@ -811,13 +812,13 @@ def consume_seqlen_stats_in_iteration(
         torch.distributed.all_reduce(t)
         dedup = pg_collection.tp.size() * pg_collection.cp.size() * pg_collection.pp.size()
     elif torch.distributed.is_initialized() and mpu.model_parallel_is_initialized():
-        warn_global_process_group_fallback(
+        with global_process_group_fallback(
             "consume_seqlen_stats_in_iteration", deprecated_in="0.21", removed_in="0.23"
-        )
+        ):
+            tp_size = max(mpu.get_tensor_model_parallel_world_size(), 1)
+            cp_size = max(mpu.get_context_parallel_world_size(), 1)
+            pp_size = max(mpu.get_pipeline_model_parallel_world_size(), 1)
         torch.distributed.all_reduce(t)
-        tp_size = max(mpu.get_tensor_model_parallel_world_size(), 1)
-        cp_size = max(mpu.get_context_parallel_world_size(), 1)
-        pp_size = max(mpu.get_pipeline_model_parallel_world_size(), 1)
         dedup = tp_size * cp_size * pp_size
     else:
         # No model-parallel state -> treat as a single rank, no reduction.
@@ -1342,12 +1343,12 @@ def _get_train_full_dataset_sample_count(args, dataset_provider, pg_collection=N
         else None
     )
     if pg_collection is None:
-        warn_global_process_group_fallback(
+        with global_process_group_fallback(
             "_get_train_full_dataset_sample_count", deprecated_in="0.21", removed_in="0.23"
-        )
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-            required_pgs=["mp", "dp_gtp_remat", "dp_cp_gtp_remat"]
-        )
+        ):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=["mp", "dp_gtp_remat", "dp_cp_gtp_remat"]
+            )
     total_num_samples = reduce_max_stat_across_model_parallel_group(
         _reduce_sum_across_data_parallel_group(
             local_num_samples,
@@ -2138,10 +2139,10 @@ def wrap_model_chunks_with_ddp(
         )
         if compute_layout is not None:
             if pg_collection is None:
-                warn_global_process_group_fallback(
+                with global_process_group_fallback(
                     "wrap_model_chunks_with_ddp", deprecated_in="0.21", removed_in="0.23"
-                )
-                layout_pgs = ProcessGroupCollection.use_mpu_process_groups()
+                ):
+                    layout_pgs = ProcessGroupCollection.use_mpu_process_groups()
             else:
                 layout_pgs = pg_collection
             assert layout_pgs.dp_cp is not None, (
@@ -2560,8 +2561,8 @@ def _get_data_parallel_group(pg_collection, *, with_context_parallel, owner):
             read distinct data, or does not set the replicate group either.
     """
     if pg_collection is None:
-        warn_global_process_group_fallback(owner, deprecated_in="0.21", removed_in="0.23")
-        return mpu.get_data_parallel_group(with_context_parallel=with_context_parallel)
+        with global_process_group_fallback(owner, deprecated_in="0.21", removed_in="0.23"):
+            return mpu.get_data_parallel_group(with_context_parallel=with_context_parallel)
     if with_context_parallel:
         name, replicate_name = "dp_cp_gtp_remat", "dp_cp"
     else:
@@ -2746,12 +2747,16 @@ def setup_model_and_optimizer(
 
         if cfg.model.transformer.gtp_remat_nccl_ub:
             register_gtp_symm_pool(
-                resolve_gtp_remat_group(pg_collection, is_expert=False),
+                resolve_gtp_remat_group(
+                    pg_collection, is_expert=False, owner="setup_model_and_optimizer"
+                ),
                 collectives=cfg.model.transformer.gtp_remat_nccl_ub,
             )
         if cfg.model.transformer.gtp_expert_remat_nccl_ub:
             register_gtp_symm_pool(
-                resolve_gtp_remat_group(pg_collection, is_expert=True),
+                resolve_gtp_remat_group(
+                    pg_collection, is_expert=True, owner="setup_model_and_optimizer"
+                ),
                 collectives=cfg.model.transformer.gtp_expert_remat_nccl_ub,
             )
 
@@ -3050,12 +3055,12 @@ def dummy_train_step(data_iterator, pg_collection: ProcessGroupCollection | None
     """
     cfg = get_run_config()
     if pg_collection is None:
-        warn_global_process_group_fallback(
+        with global_process_group_fallback(
             "dummy_train_step", deprecated_in="0.21", removed_in="0.23"
-        )
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-            required_pgs=["tp", "pp", "cp", "dynamic_cp"]
-        )
+        ):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=["tp", "pp", "cp", "dynamic_cp"]
+            )
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     tp_rank = pg_collection.tp.rank()
     # Data predicates and model parallelism describe the batch transfer.
@@ -3217,8 +3222,8 @@ def _get_model_pg_collection(
         return model_pg_collection
     if isinstance(pg_collection, ProcessGroupCollection):
         return pg_collection
-    warn_global_process_group_fallback(owner, deprecated_in="0.21", removed_in="0.23")
-    return ProcessGroupCollection.use_mpu_process_groups()
+    with global_process_group_fallback(owner, deprecated_in="0.21", removed_in="0.23"):
+        return ProcessGroupCollection.use_mpu_process_groups()
 
 
 def _reduce_microbatch_losses(losses_reduced, *, is_sft, sft_loss_log_mode, group):
@@ -3730,11 +3735,19 @@ def training_log(
     # pg_collection.dp.
     memory_report_group = None
     if pg_collection is None:
-        warn_global_process_group_fallback("training_log", deprecated_in="0.21", removed_in="0.23")
         # DSA indexer logging also reads dp_cp and gtp_remat.
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-            required_pgs=["mp", "pp", "dp", "dp_cp", "gtp_remat", "dp_gtp_remat", "dp_cp_gtp_remat"]
-        )
+        with global_process_group_fallback("training_log", deprecated_in="0.21", removed_in="0.23"):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=[
+                    "mp",
+                    "pp",
+                    "dp",
+                    "dp_cp",
+                    "gtp_remat",
+                    "dp_gtp_remat",
+                    "dp_cp_gtp_remat",
+                ]
+            )
         # The rank of mpu.get_data_parallel_rank(), which spans the GTP weight-remat axis.
         memory_report_group = pg_collection.dp_gtp_remat
 
@@ -4773,8 +4786,8 @@ def _get_data_parallel_world_size(pg_collection, cfg):
             raise ValueError("The training process groups must include dp_gtp_remat")
         return sample_group.size()
     if mpu.model_parallel_is_initialized():
-        warn_global_process_group_fallback("train", deprecated_in="0.21", removed_in="0.23")
-        return mpu.get_data_parallel_world_size()
+        with global_process_group_fallback("train", deprecated_in="0.21", removed_in="0.23"):
+            return mpu.get_data_parallel_world_size()
     # Bootstrap fallback before process groups are initialized.
     return cfg.get_batch_parallel_size()
 
@@ -6270,10 +6283,10 @@ def build_train_valid_test_data_loaders(
     if is_distributed:
         build_data_pipeline = True
     elif pg_collection is None:
-        warn_global_process_group_fallback(
+        with global_process_group_fallback(
             "build_train_valid_test_data_loaders", deprecated_in="0.21", removed_in="0.23"
-        )
-        build_data_pipeline = mpu.get_tensor_model_parallel_rank() == 0
+        ):
+            build_data_pipeline = mpu.get_tensor_model_parallel_rank() == 0
     else:
         build_data_pipeline = get_pg_rank(pg_collection.tp) == 0
     if build_data_pipeline:
