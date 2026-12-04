@@ -2180,33 +2180,6 @@ def _shared_compact_indexer_workspace_store(config, device: torch.device):
     return store
 
 
-def _indexer_loss_grad_scale(device: torch.device) -> Optional[torch.Tensor]:
-    """The gradient ``DSAIndexerLossAutoScaler`` will hand the indexer loss in backward.
-
-    The fused indexer Functions fold it into the indexer gradients they precompute in
-    forward (``indexer_grad_scale``), which removes the backward rescale. Valid because
-    every fused CSA training path passes its indexer loss only through
-    ``DSAIndexerLossAutoScaler`` (logging uses a detached copy), and the pipeline
-    schedules publish the scale before each micro-batch's forward
-    (``set_experimental_attention_variant_loss_scale_before_forward``) with the value
-    they publish again after it, so forward and backward read the same value.
-
-    The persistent tensor is updated in place and read by the kernels at run time,
-    which keeps captured CUDA graphs current. Anything that would need a converted
-    copy (another dtype or device, more than one element) returns ``None`` to keep
-    the backward-time scaling instead of freezing a snapshot into a graph.
-    """
-    scale = DSAIndexerLossAutoScaler.main_loss_backward_scale
-    if (
-        scale is None
-        or scale.numel() != 1
-        or scale.dtype != torch.float32
-        or scale.device != device
-    ):
-        return None
-    return scale
-
-
 class CompressedSparseAttention(MegatronModule):
     """Sparse core attention for CompressedSparseAttention.
 
@@ -2879,7 +2852,6 @@ class CompressedSparseAttention(MegatronModule):
             deterministic=self.config.deterministic_mode,
             cuda_graph=self.config.cuda_graph_impl != "none",
             out_rope=out_rope,
-            indexer_grad_scale=_indexer_loss_grad_scale(query.device),
         )
         nvtx_range_pop("sparse_attn_kernel")
 
@@ -3461,7 +3433,6 @@ class CompressedSparseAttention(MegatronModule):
             thd_window_size=self.window_size,
             thd_compressed_is_sequence_major=True,
             out_rope=out_rope,
-            indexer_grad_scale=_indexer_loss_grad_scale(query.device),
         )
 
         if indexer_loss_coeff > 0:
@@ -4015,7 +3986,6 @@ class CompressedSparseAttention(MegatronModule):
                     fused_out_rope,
                     self.config.deterministic_mode,
                     self.config.cuda_graph_impl != "none",
-                    _indexer_loss_grad_scale(query.device),
                 )
             else:
                 output, indexer_loss = _unfused_indexer_sparse_attn_from_topk(

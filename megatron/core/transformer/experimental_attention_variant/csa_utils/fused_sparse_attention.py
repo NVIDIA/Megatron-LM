@@ -2981,33 +2981,6 @@ def _scale_indexer_grads(grad_loss: Tensor, *grads: Tensor) -> Tuple[Tensor, ...
     return tuple(scaled_by_index[index] for index in range(len(grads)))
 
 
-def _indexer_precompute_grad_loss(indexer_grad_scale: Optional[Tensor], device) -> Tensor:
-    """``grad_loss`` operand of the indexer-loss backward precomputed in forward.
-
-    Without ``indexer_grad_scale`` the precompute uses a unit gradient and the
-    Function's backward multiplies the saved gradients by the incoming
-    ``grad_loss``. With it, the precompute is scaled up front and the backward
-    returns the saved gradients as they are. The cuDNN wrappers read this tensor
-    from device memory when the kernel runs, so a persistent scale tensor that
-    is updated in place (``DSAIndexerLossAutoScaler.main_loss_backward_scale``)
-    stays valid under CUDA-graph replay.
-
-    Contract for callers passing ``indexer_grad_scale``: the indexer loss returned
-    by the Function must reach autograd only through a node whose backward hands
-    the Function exactly that tensor's value as ``grad_loss``
-    (``DSAIndexerLossAutoScaler``), and the value must not change between this
-    forward and its backward.
-    """
-    if indexer_grad_scale is None:
-        return torch.ones((), device=device, dtype=torch.float32)
-    if indexer_grad_scale.numel() != 1:
-        raise ValueError(
-            "indexer_grad_scale must hold a single element, got shape "
-            f"{tuple(indexer_grad_scale.shape)}"
-        )
-    return indexer_grad_scale.detach().to(device=device, dtype=torch.float32).reshape(())
-
-
 # ---------------------------------------------------------------------------
 # Dense path (``sparse_loss=False``) — full-KV indexer loss
 # ---------------------------------------------------------------------------
@@ -3194,10 +3167,7 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
 
     The indexer backward is eagerly computed in the forward pass with
     ``grad_loss=1.0``; the actual backward simply scales the
-    pre-computed gradients by ``grad_loss``. When ``indexer_grad_scale`` is
-    supplied, the forward precompute uses it as ``grad_loss`` instead and the
-    backward returns the saved gradients unscaled; see
-    :func:`_indexer_precompute_grad_loss` for the contract.
+    pre-computed gradients by ``grad_loss``.
 
     Both variants share the FlashMLA sparse-attention forward + the
     cuDNN sparse-attn backward (both of which are layout-agnostic — the
@@ -3243,7 +3213,6 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         thd_compressed_is_sequence_major: bool = False,
         out_rope: Optional[OutputRopeParams] = None,  # inverse-RoPE fused onto the output
         cuda_graph: bool = False,
-        indexer_grad_scale: Optional[Tensor] = None,  # loss-scale tensor folded into precompute
     ) -> Tuple[Tensor, Tensor]:
         """Fused forward: indexer scoring, sparse attention, KL loss, and indexer backward."""
         _ensure_dsa_namespace()
@@ -3657,21 +3626,19 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
                     calculate_per_token_loss,
                 )
 
-        # ---- 6. Eagerly compute indexer backward. ----------------------------
-        # With ``indexer_grad_scale`` the precompute is already scaled by the
-        # value DSAIndexerLossAutoScaler will hand the backward; otherwise it
-        # uses grad_loss=1 and the scaling is deferred to backward.
+        # ---- 6. Eagerly compute indexer backward (grad_loss=1). ------------
+        # The actual grad_loss scaling is deferred to backward (when
+        # DSAIndexerLossAutoScaler provides the correct scale).
         # Use total_q (not real token count) for the loss coefficient even
         # when padding rows are masked.  The cuDNN kernel divides by total_q
         # internally; since masked rows contribute 0, multiplying back by
         # total_q still yields the correct real-token sum — and avoids a
         # GPU→CPU sync that would break CUDA graph capture.
-        ctx.indexer_grads_prescaled = indexer_grad_scale is not None
         if loss_coeff > 0:
             indexer_loss_coeff = loss_coeff
             if calculate_per_token_loss:
                 indexer_loss_coeff = loss_coeff * (total_q if is_thd else b * sq)
-            precompute_grad_loss = _indexer_precompute_grad_loss(indexer_grad_scale, query.device)
+            unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
 
             if sparse_loss:
                 # No defensive copies: ``indexer_backward_wrapper`` overwrites
@@ -3724,7 +3691,7 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
                         bwd_idx,
                         bwd_topk,
                         loss_coeff=indexer_loss_coeff,
-                        grad_loss=precompute_grad_loss,
+                        grad_loss=unit_grad_loss,
                         sm_scale=indexer_softmax_scale,
                         compute_grad_w=_requires_native_deterministic_indexer_grad_w(bwd_q),
                     )
@@ -3741,7 +3708,7 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
                     bwd_topk,
                     sm_scale=indexer_softmax_scale,
                     loss_coeff=indexer_loss_coeff,
-                    grad_loss=precompute_grad_loss,
+                    grad_loss=unit_grad_loss,
                     block_I=128,
                 )
                 if det_k is not None:
@@ -3780,7 +3747,7 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
                     index_lse_for_bwd,
                     sm_scale=indexer_softmax_scale,
                     loss_coeff=indexer_loss_coeff,
-                    grad_loss=precompute_grad_loss,
+                    grad_loss=unit_grad_loss,
                     ratio=ratio,
                     block_I=128,
                     **dense_bwd_kwargs,
@@ -3913,18 +3880,12 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             grad_kv_full = dkv.reshape(skv, b, d)
 
         # ---- 2. Scale pre-computed indexer grads by grad_loss. ---------------
-        if getattr(ctx, "indexer_grads_prescaled", False):
-            # Already scaled in forward by the value ``grad_loss`` carries.
-            grad_q_indexer = precomputed_grad_q_indexer
-            grad_k_indexer = precomputed_grad_k_indexer
-            grad_weights = precomputed_grad_weights
-        else:
-            grad_q_indexer, grad_k_indexer, grad_weights = _scale_indexer_grads(
-                grad_loss,
-                precomputed_grad_q_indexer,
-                precomputed_grad_k_indexer,
-                precomputed_grad_weights,
-            )
+        grad_q_indexer, grad_k_indexer, grad_weights = _scale_indexer_grads(
+            grad_loss,
+            precomputed_grad_q_indexer,
+            precomputed_grad_k_indexer,
+            precomputed_grad_weights,
+        )
 
         # Grads: query, kv_full, attn_sink, window_idxs, q_indexer, k_indexer,
         #   weights, indexer_topk, ratio, softmax_scale, indexer_softmax_scale,
@@ -3934,8 +3895,7 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         #   max_seqlen_q, max_seqlen_compressed_idx,
         #   compressed_kv, cu_seqlens_q_unpadded, compact_workspace,
         #   indexer_precision, deterministic,
-        #   thd_window_size, thd_compressed_is_sequence_major, out_rope, cuda_graph,
-        #   indexer_grad_scale
+        #   thd_window_size, thd_compressed_is_sequence_major, out_rope, cuda_graph
         return (
             grad_query,
             grad_kv_full,
@@ -3944,7 +3904,6 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             grad_q_indexer,
             grad_k_indexer,
             grad_weights,
-            None,
             None,
             None,
             None,
@@ -4012,14 +3971,8 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         out_rope: Optional[OutputRopeParams] = None,
         deterministic: bool = False,
         cuda_graph: bool = False,
-        indexer_grad_scale: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Tensor]:
-        """Run fused sparse attention using caller-supplied top-k indices.
-
-        ``indexer_grad_scale`` folds the indexer-loss gradient scale into the
-        forward precompute, as in :class:`FusedCSAIndexerSparseAttnFunc`; see
-        :func:`_indexer_precompute_grad_loss` for the contract.
-        """
+        """Run fused sparse attention using caller-supplied top-k indices."""
         _ensure_dsa_namespace()
 
         total_q, np_ = query.shape[:2]
@@ -4055,8 +4008,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             topk_length.masked_fill_(q_padding_mask, 1)
 
         bwd_loss_coeff = loss_coeff * total_q / loss_divisor
-        ctx.indexer_grads_prescaled = indexer_grad_scale is not None
-        precompute_grad_loss = _indexer_precompute_grad_loss(indexer_grad_scale, query.device)
+        unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
 
         if sparse_loss:
             indexer_topk_idxs_for_loss = indexer_topk_idxs
@@ -4118,7 +4070,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
                         bwd_idx,
                         bwd_topk,
                         loss_coeff=bwd_loss_coeff,
-                        grad_loss=precompute_grad_loss,
+                        grad_loss=unit_grad_loss,
                         sm_scale=indexer_softmax_scale,
                         compute_grad_w=_requires_native_deterministic_indexer_grad_w(bwd_q),
                     )
@@ -4135,7 +4087,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
                     bwd_topk,
                     sm_scale=indexer_softmax_scale,
                     loss_coeff=bwd_loss_coeff,
-                    grad_loss=precompute_grad_loss,
+                    grad_loss=unit_grad_loss,
                     block_I=128,
                 )
                 if det_k is not None:
@@ -4216,7 +4168,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
                     index_lse_for_bwd,
                     sm_scale=indexer_softmax_scale,
                     loss_coeff=bwd_loss_coeff,
-                    grad_loss=precompute_grad_loss,
+                    grad_loss=unit_grad_loss,
                     block_I=128,
                     ratio=ratio,
                     cu_seqlens_q=cu_seqlens_q,
@@ -4332,8 +4284,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             ) = ctx.saved_tensors
 
         cp_group = ctx.cp_group
-        prescaled = getattr(ctx, "indexer_grads_prescaled", False)
-        grad_k_indexer = saved_grad_k_indexer if prescaled else saved_grad_k_indexer * grad_loss
+        grad_k_indexer = saved_grad_k_indexer * grad_loss
         grad_k_indexer_rank_major = None
         if cp_group is not None:
             if ctx.indexer_grad_is_sequence_major:
@@ -4427,12 +4378,9 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         # Queue them before either branch-local consumer wait. K stays in the
         # earlier scaling launch so its reduce-scatter is not delayed.
         nvtx_range_push("dsv4_cp_local_indexer_grads")
-        if prescaled:
-            grad_q_indexer, grad_weights = saved_grad_q_indexer, saved_grad_weights
-        else:
-            grad_q_indexer, grad_weights = _scale_indexer_grads(
-                grad_loss, saved_grad_q_indexer, saved_grad_weights
-            )
+        grad_q_indexer, grad_weights = _scale_indexer_grads(
+            grad_loss, saved_grad_q_indexer, saved_grad_weights
+        )
         nvtx_range_pop("dsv4_cp_local_indexer_grads")
 
         if cp_group is not None:
@@ -4464,7 +4412,6 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             None,
             grad_local_k_indexer,
             grad_local_compressed_kv,
-            None,
             None,
             None,
             None,
@@ -4513,7 +4460,6 @@ def fused_csa_indexer_sparse_attn(
     thd_compressed_is_sequence_major: bool = False,
     out_rope: Optional[OutputRopeParams] = None,
     cuda_graph: bool = False,
-    indexer_grad_scale: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Path B (training): fused indexer (+KL loss) + sparse attention.
 
@@ -4608,13 +4554,6 @@ def fused_csa_indexer_sparse_attn(
         out_rope: when supplied, DSv4's inverse RoPE is applied to the attention
             output in place before it is saved, so the returned output is
             already rotated and only one copy of it is live until backward.
-        indexer_grad_scale: optional single-element fp32 device tensor holding
-            the gradient that will reach ``indexer_loss`` in backward (for
-            ``DSAIndexerLossAutoScaler``, its ``main_loss_backward_scale``). It
-            is folded into the indexer gradients precomputed in forward, so
-            backward skips rescaling them. Only pass it when that is the loss's
-            sole gradient path and the value cannot change before backward;
-            ``None`` keeps backward-time scaling.
     """
     if indexer_precision == "mxfp8" and not sparse_loss and loss_coeff > 0:
         raise ValueError("MXFP8 indexer loss supports only sparse indexer loss")
@@ -4670,7 +4609,6 @@ def fused_csa_indexer_sparse_attn(
         thd_compressed_is_sequence_major,
         out_rope,
         cuda_graph,
-        indexer_grad_scale,
     )
 
 
