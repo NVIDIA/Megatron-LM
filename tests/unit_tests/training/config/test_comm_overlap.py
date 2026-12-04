@@ -67,7 +67,8 @@ def _create_model_config(model_type, **kwargs):
         setattr(transformer, name, value)
     if transformer.pipeline_model_parallel_size > 1:
         transformer.pipeline_dtype = torch.float32
-    return model_type(transformer=transformer, vocab_size=1024, seq_length=16)
+    model_kwargs = {"encoder_num_layers": 8} if model_type is T5ModelConfig else {}
+    return model_type(transformer=transformer, vocab_size=1024, seq_length=16, **model_kwargs)
 
 
 def create_gpt_config(**kwargs):
