@@ -1169,8 +1169,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_moe_kernels.py",),
         kind="dispatch",
         training_path=False,
-        notes="Native Nemotron local experts: top-k 10, invalid padding routes, eager and "
-        "CUDA graph replay on SM103 with FlashInfer >=0.7.7rc1. No batch-invariance claim.",
+        notes="FlashInfer Nemotron local experts: top-k 10, invalid padding routes, eager and "
+        "CUDA graph replay and refit on SM103 with FlashInfer Nemotron refit support.",
     ),
     KernelEntry(
         name="inference_flashinfer_nvfp4_moe",

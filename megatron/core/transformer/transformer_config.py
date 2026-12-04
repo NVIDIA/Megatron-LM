@@ -1666,6 +1666,8 @@ class TransformerConfig(ModelParallelConfig):
     Options:
     - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and tanh-clamped
       squared-ReLU MXFP8, and TRT-LLM routed block-scale MoE for unclamped MXFP8.
+      Supported GB300 Nemotron configurations use the Nemotron MXFP8 kernel when FlashInfer
+      exposes its refit API. Refit retains canonical and packed weights across graph replays.
       The MXFP8 paths retain canonical expert weights
       for refit and also store a derived execution copy, increasing
       expert-weight memory relative to the torch backend.

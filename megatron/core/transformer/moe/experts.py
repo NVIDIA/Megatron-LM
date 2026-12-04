@@ -1494,9 +1494,9 @@ class InferenceGroupedMLP(TEGroupedMLP):
         self._nvls_dispatcher = config.inference_moe_token_dispatcher_type == 'nvls'
         self._flashinfer_mxfp8_token_capacity = config.inference_flashinfer_mxfp8_token_capacity
         self._nemotron_experts = None
-        from megatron.core.inference.moe.flashinfer_nemotron import supports_native_nemotron
+        from megatron.core.inference.moe.flashinfer_nemotron import supports_flashinfer_nemotron
 
-        self._use_native_nemotron = supports_native_nemotron(config)
+        self._use_flashinfer_nemotron = supports_flashinfer_nemotron(config)
 
     @torch.inference_mode(False)
     def _build_flashinfer_clamp_limit(self, device: torch.device) -> None:
@@ -1631,11 +1631,11 @@ class InferenceGroupedMLP(TEGroupedMLP):
         use_flashinfer = (
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
         )
-        if getattr(self, "_use_native_nemotron", False):
+        if getattr(self, "_use_flashinfer_nemotron", False):
             from megatron.core.inference.moe.flashinfer_nemotron import FlashInferNemotronExperts
 
             if self.ep_group.size() != 4 or self.num_local_experts != 128:
-                raise ValueError("Native Nemotron requires EP4 and 128 local experts")
+                raise ValueError("FlashInfer Nemotron requires EP4 and 128 local experts")
             canonical = [
                 self._stack_mxfp8_linear_weight(name, "triton")
                 for name, _ in self._EXPERT_WEIGHT_GROUPS

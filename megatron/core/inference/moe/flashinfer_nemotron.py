@@ -1,5 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Native Nemotron local experts using FlashInfer's public fixed-bucket API."""
+"""FlashInfer Nemotron MXFP8 local experts."""
 
 import warnings
 
@@ -10,8 +10,8 @@ from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 
 
-def supports_native_nemotron(config):
-    """Select the native kernel only when it can serve and refit this configuration."""
+def supports_flashinfer_nemotron(config):
+    """Select the FlashInfer Nemotron kernel only when it can serve and refit this configuration."""
     if not (
         config.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
         and config.fp8
@@ -45,7 +45,7 @@ def supports_native_nemotron(config):
         nemotron_mxfp8 = None
     if not callable(getattr(nemotron_mxfp8, "refit_nemotron_mxfp8_weights", None)):
         warnings.warn(
-            "Native Nemotron MXFP8 refit is unavailable in this FlashInfer installation. "
+            "This FlashInfer installation lacks Nemotron MXFP8 refit support. "
             "Refit is targeted for an upcoming FlashInfer release (#10411). "
             "Using the existing FlashInfer backend.",
             stacklevel=2,
@@ -94,7 +94,7 @@ class FlashInferNemotronExperts:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Prepare Nemotron weights before CUDA graph capture")
         if torch.cuda.get_device_capability(fc1.data.device) != (10, 3):
-            raise ValueError("Native Nemotron experts require GB300 / SM103")
+            raise ValueError("FlashInfer Nemotron experts require GB300 / SM103")
         if fc1.backend != "triton" or fc2.backend != "triton":
             raise ValueError("Nemotron experts require canonical Triton/cuBLAS MXFP8 weights")
         self._canonical = (fc1, fc2)
