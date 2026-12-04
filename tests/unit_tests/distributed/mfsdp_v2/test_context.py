@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Unit tests for experimental Megatron-FSDP runtime contexts.
 
@@ -494,6 +494,31 @@ def test_communication_stream_assignment(
     ) == overlap_outer_communication
     if overlap_outer_communication:
         assert context.outer_reduction_stream != context.allgather_stream
+
+
+def test_each_mesh_gets_its_own_inner_reduction_stream(distributed_setup):
+    """Units on different meshes reduce inner gradients on separate streams."""
+    world_size = distributed_setup.world_size
+    if world_size < 2 or world_size % 2:
+        pytest.skip("Requires an even number of ranks for a second, smaller mesh.")
+    device = distributed_setup.device
+    full_mesh = init_device_mesh(device.type, (world_size,))
+    half_mesh = init_device_mesh(device.type, (world_size // 2, 2), mesh_dim_names=("a", "b"))["b"]
+    model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).to(device)
+    context = FsdpContext(device=device)
+    with fully_shard_context(context):
+        fully_shard(model[0], full_mesh, _default_placements())
+        fully_shard(model[1], half_mesh, _default_placements())
+        fully_shard(model, full_mesh, _default_placements())
+    first, second, root = model[0], model[1], model
+    assert first._inner_reduction_stream is context.inner_reduction_stream
+    assert root._inner_reduction_stream is context.inner_reduction_stream
+    assert second._inner_reduction_stream is not context.inner_reduction_stream
+    assert context.inner_reduction_streams() == [
+        context.inner_reduction_stream,
+        second._inner_reduction_stream,
+    ]
+    model(torch.randn(4, 8, device=device)).sum().backward()
 
 
 def test_delayed_wgrad_requires_explicit_grad_wait(distributed_setup):

@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@
 import enum
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 from weakref import WeakKeyDictionary
 
 import torch
@@ -131,6 +132,7 @@ class FsdpContext:
         # Outer all-gather separation is not implemented yet; the outer option
         # currently affects only reduction.
         self.inner_reduction_stream = torch.cuda.Stream(device)
+        self._inner_reduction_streams: dict[tuple, torch.cuda.Stream] = {}
         self.allgather_stream = (
             torch.cuda.Stream(device)
             if overlap_allgather_reduction
@@ -215,6 +217,29 @@ class FsdpContext:
         """Current stream on this context's device."""
         return torch.cuda.current_stream(self.allgather_stream.device)
 
+    def inner_reduction_stream_for(self, mesh: Any) -> torch.cuda.Stream:
+        """Return the inner reduction stream for a mesh's shape and ranks."""
+        if mesh is None:
+            return self.inner_reduction_stream
+        key = (tuple(mesh.mesh.shape), tuple(mesh.mesh.flatten().tolist()))
+        stream = self._inner_reduction_streams.get(key)
+        if stream is None:
+            stream = (
+                self.inner_reduction_stream
+                if not self._inner_reduction_streams
+                else torch.cuda.Stream(self.inner_reduction_stream.device)
+            )
+            self._inner_reduction_streams[key] = stream
+        return stream
+
+    def inner_reduction_streams(self) -> list[torch.cuda.Stream]:
+        """Return every inner reduction stream, with the default stream first."""
+        streams = [self.inner_reduction_stream]
+        for stream in self._inner_reduction_streams.values():
+            if stream is not self.inner_reduction_stream:
+                streams.append(stream)
+        return streams
+
     @contextmanager
     def finalize_gradients(
         self, mode: GradientFinalizationMode = GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
@@ -276,7 +301,8 @@ class FsdpContext:
         # must be complete here.
         for module in self._module_names:
             module.reshard()
-        self.current_stream().wait_stream(self.inner_reduction_stream)
+        for stream in self.inner_reduction_streams():
+            self.current_stream().wait_stream(stream)
         if self.outer_reduction_stream is not self.inner_reduction_stream:
             self.current_stream().wait_stream(self.outer_reduction_stream)
 
@@ -287,7 +313,8 @@ class FsdpContext:
         allocation on the reduce-scatter stream is illegal during capture. The DP-outer
         reduction stream needs no fork: it joins via its wait on the reduce-scatter stream.
         """
-        self.inner_reduction_stream.wait_stream(self.current_stream())
+        for stream in self.inner_reduction_streams():
+            stream.wait_stream(self.current_stream())
 
     def post_backward(self) -> None:
         """Finish backward cleanup and synchronize gradients when finalization is enabled."""
