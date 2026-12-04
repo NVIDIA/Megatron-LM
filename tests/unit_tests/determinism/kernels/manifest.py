@@ -1654,6 +1654,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
     ),
+    # ---------------------------------------------------------------- Ergo bridge blocks
+    KernelEntry(
+        name="ergo_blocks",
+        sources=("megatron/bridge/models/ergo/modeling/blocks.py",),
+        tests=(K + "test_ergo_blocks.py",),
+        kind="torch-op",
+        notes="FP32 TE and Torch RMSNorm behind ergo_norm (BF16 and FP32 inputs and outputs); "
+        "ErgoExpertNorm's per-row expert scale gathered in row chunks, whose weight gradient "
+        "accumulates each chunk's rows into experts with index_put_ (replayed with and without "
+        "deterministic algorithms); ErgoResidualGate's gate gradient reduced over every row with its "
+        "FP32 post-norm.",
+    ),
 )
 
 
