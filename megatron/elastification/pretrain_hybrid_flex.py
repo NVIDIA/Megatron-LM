@@ -7,7 +7,6 @@ from typing import Optional, Union
 
 import torch
 
-from megatron.core import mpu
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -15,10 +14,7 @@ from megatron.core.num_microbatches_calculator import (
     get_current_global_batch_size,
     get_micro_batch_size,
 )
-from megatron.core.parallel_state import (
-    get_context_parallel_group,
-    get_dynamic_data_context_parallel_groups,
-)
+from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     resolve_process_groups,
@@ -36,7 +32,9 @@ from megatron.core.utils import (
     get_attr_wrapped_model,
     get_batch_on_this_cp_rank,
     get_batch_on_this_tp_rank,
+    get_pg_rank,
     get_pg_size,
+    get_pg_src_rank,
 )
 from megatron.elastification.arguments import add_flextron_args
 from megatron.training import (
@@ -212,8 +210,19 @@ BATCH_KEYS = [
 ]
 
 
-def get_batch(data_iterator, vp_stage=None):
-    """Generate a batch."""
+def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroupCollection] = None):
+    """Generate a batch.
+
+    Args:
+        data_iterator: Iterator over this rank's micro-batches, or None on ranks that read
+            no data.
+        vp_stage: Virtual pipeline stage of the model chunk.
+        pg_collection: Process groups of the model. The batch is read on the first rank of
+            its tensor-parallel group, broadcast over that group and sharded over its
+            context-parallel group, or over its ``dynamic_cp`` groups with dynamic context
+            parallelism. None falls back to the global process groups with a deprecation
+            warning.
+    """
 
     cfg = get_run_config()
     # The model section's transformer config (the container builder derives one from the
@@ -221,20 +230,40 @@ def get_batch(data_iterator, vp_stage=None):
     # attention-mask field come from the data section, the sample length from the container.
     config = cfg.model.transformer
 
-    cp_size = config.context_parallel_size
-    tp_rank = mpu.get_tensor_model_parallel_rank()
-    has_cu_seqlens = cfg.data.has_cu_seqlens()
     dynamic_cp = config.dynamic_context_parallel
+    required_group_names = ["tp", "pp", "cp"]
+    if dynamic_cp:
+        required_group_names.append("dynamic_cp")
+    pg_collection = resolve_process_groups(
+        pg_collection,
+        owner="pretrain_hybrid_flex.get_batch",
+        required=required_group_names,
+        deprecated_in="0.21",
+        removed_in="0.23",
+    )
+    # A None group would make torch.distributed use the default (WORLD) group.
+    for group_name in required_group_names:
+        if vars(pg_collection)[group_name] is None:
+            raise ValueError(f"get_batch requires pg_collection.{group_name}")
+    tp_group = pg_collection.tp
+    pp_group = pg_collection.pp
+
+    cp_size = config.context_parallel_size
+    tp_rank = get_pg_rank(tp_group)
+    has_cu_seqlens = cfg.data.has_cu_seqlens()
     mtp_on_this_rank = mtp_on_this_rank_func(
         layout=config.pipeline_model_parallel_layout,
         mtp_num_layers=config.mtp_num_layers,
         ignore_virtual=False,
         vp_stage=vp_stage,
-        pp_group=mpu.get_pipeline_model_parallel_group(),
+        pp_group=pp_group,
         vp_size=config.virtual_pipeline_model_parallel_size or 1,
     )
+    is_first_or_last_stage = is_first_or_last_pipeline_stage(
+        vp_stage, pp_group=pp_group, vp_size=config.virtual_pipeline_model_parallel_size
+    )
 
-    if not is_first_or_last_pipeline_stage(vp_stage) and not mtp_on_this_rank and not has_cu_seqlens:
+    if not is_first_or_last_stage and not mtp_on_this_rank and not has_cu_seqlens:
         return None, None, None, None, None, None, None
 
     batch = {}
@@ -249,8 +278,8 @@ def get_batch(data_iterator, vp_stage=None):
 
     batch = get_batch_on_this_tp_rank(
         batch,
-        broadcast_src_rank=mpu.get_tensor_model_parallel_src_rank(),
-        broadcast_group=mpu.get_tensor_model_parallel_group(),
+        broadcast_src_rank=get_pg_src_rank(tp_group),
+        broadcast_group=tp_group,
         has_cu_seqlens=has_cu_seqlens,
         dynamic_cp=dynamic_cp,
         create_attention_mask_in_dataloader=cfg.data.creates_attention_mask(),
@@ -260,23 +289,23 @@ def get_batch(data_iterator, vp_stage=None):
         seq_length=get_dataset_input_length(cfg.data.dataset),
         mtp_on_this_rank=mtp_on_this_rank,
         pipeline_model_parallel_size=config.pipeline_model_parallel_size,
-        is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
-        is_pipeline_last_stage=mpu.is_pipeline_last_stage(),
+        is_pipeline_first_stage=is_pp_first_stage(pp_group),
+        is_pipeline_last_stage=is_pp_last_stage(pp_group),
     )
 
     batch = flatten_batch_for_packed_sequences(batch)
 
     # Intermediate PP stage under SFT only needs THD metadata (matches the
     # pretrain_hybrid.py PP-SFT shortcut, collapsed to the flex 7-tuple shape).
-    if not is_first_or_last_pipeline_stage(vp_stage) and not mtp_on_this_rank:
+    if not is_first_or_last_stage and not mtp_on_this_rank:
         assert has_cu_seqlens
         return None, None, None, None, None, batch['cu_seqlens'], batch['max_seqlen']
 
     batch = get_batch_on_this_cp_rank(
         batch,
         dynamic_cp=dynamic_cp,
-        cp_group=get_context_parallel_group(),
-        dynamic_cp_group_func=get_dynamic_data_context_parallel_groups,
+        cp_group=pg_collection.cp,
+        dynamic_cp_group_func=lambda group_size: pg_collection.dynamic_cp[group_size],
         use_per_sequence_balancing=cfg.data.use_per_sequence_balancing(),
     )
 
@@ -474,22 +503,16 @@ def forward_step(data_iterator, model: HybridModel):
         for grp, sq in sorted(groups.items()):
             print_rank_0(f"[PARAMS_NORM]   {grp}: {sq**0.5:.2f}")
 
-    # The budget schedule uses the process groups the model was built on.
+    # The batch and the budget schedule use the process groups the model was built on.
     pg_collection = get_attr_wrapped_model(model, "pg_collection")
 
     # Get the batch.
     timers('batch-generator', log_level=2).start()
     global stimer
     with stimer(bdata=True):
-        (
-            tokens,
-            labels,
-            loss_mask,
-            attention_mask,
-            position_ids,
-            cu_seqlens,
-            max_seqlen,
-        ) = get_batch(data_iterator)
+        tokens, labels, loss_mask, attention_mask, position_ids, cu_seqlens, max_seqlen = get_batch(
+            data_iterator, pg_collection=pg_collection
+        )
     timers('batch-generator').stop()
 
     if (
@@ -529,17 +552,38 @@ def forward_step(data_iterator, model: HybridModel):
     return output_tensor, partial(loss_func, loss_mask, model=model, selected_budget=selected_budget)
 
 
-def is_dataset_built_on_rank(vp_stage=None, is_packed_sequence=False):
-    """Whether the dataset should be built on the current rank: the first and last pipeline stages,
-    tensor-parallel rank 0. ``is_packed_sequence`` is the shared provider's call shape and is
-    ignored here: this script builds packed datasets on the same ranks as plain ones, as before."""
-    ignore_virtual = True
-    if vp_stage is not None:
-        ignore_virtual = False
+def is_dataset_built_on_rank(vp_stage=None, is_packed_sequence=False, pg_collection=None):
+    """Whether the dataset should be built on the current rank.
+
+    Args:
+        vp_stage: Virtual pipeline stage of the model chunk. None checks only the pipeline stage
+            of the rank.
+        is_packed_sequence: Part of the shared provider's call shape, ignored here: this script
+            builds packed datasets on the same ranks as plain ones, as before.
+        pg_collection: Process groups of the run. The datasets are built on the first rank of
+            its tensor-parallel group in the first and last stages of its pipeline-parallel
+            group. None falls back to the global process groups with a deprecation warning.
+    """
+    pg_collection = resolve_process_groups(
+        pg_collection,
+        owner="pretrain_hybrid_flex.is_dataset_built_on_rank",
+        required=("tp", "pp"),
+        deprecated_in="0.21",
+        removed_in="0.23",
+    )
+    # A None tensor-parallel group would build the datasets on every rank, and without a
+    # pipeline group is_first_or_last_pipeline_stage reads the global pipeline stage.
+    for group_name in ("tp", "pp"):
+        if vars(pg_collection)[group_name] is None:
+            raise ValueError(f"is_dataset_built_on_rank requires pg_collection.{group_name}")
     return (
-        mpu.is_pipeline_first_stage(ignore_virtual=ignore_virtual, vp_stage=vp_stage)
-        or mpu.is_pipeline_last_stage(ignore_virtual=ignore_virtual, vp_stage=vp_stage)
-    ) and mpu.get_tensor_model_parallel_rank() == 0
+        is_first_or_last_pipeline_stage(
+            vp_stage,
+            pp_group=pg_collection.pp,
+            vp_size=get_args().virtual_pipeline_model_parallel_size,
+        )
+        and get_pg_rank(pg_collection.tp) == 0
+    )
 
 
 def flex_data_config_from_args(args):
@@ -556,15 +600,26 @@ def flex_data_config_from_args(args):
     return gpt_data_config_from_args(args)
 
 
-def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None):
+def train_valid_test_datasets_provider(
+    train_val_test_num_samples, vp_stage=None, pg_collection=None
+):
     """Build the train, validation and test datasets from the run config's ``cfg.data``.
 
     The provider body is ``megatron.training.datasets.providers.build_gpt_datasets``, shared with
     ``pretrain_gpt.py`` and ``pretrain_hybrid.py``; this script passes its own rank predicate.
+
+    Args:
+        train_val_test_num_samples: The number of samples in the train, validation and test
+            splits.
+        vp_stage: Virtual pipeline stage of the model chunk the datasets are built for.
+        pg_collection: Process groups of the run, which decide the ranks that build the
+            datasets (see ``is_dataset_built_on_rank``). None falls back to the global process
+            groups with a deprecation warning.
     """
-    return build_gpt_datasets(
-        train_val_test_num_samples, vp_stage, built_on_rank=is_dataset_built_on_rank
-    )
+    built_on_rank = is_dataset_built_on_rank
+    if pg_collection is not None:
+        built_on_rank = partial(is_dataset_built_on_rank, pg_collection=pg_collection)
+    return build_gpt_datasets(train_val_test_num_samples, vp_stage, built_on_rank=built_on_rank)
 
 
 def mamba_flex_extra_args_provider(parser):

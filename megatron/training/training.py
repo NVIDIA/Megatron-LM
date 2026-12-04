@@ -95,10 +95,7 @@ from megatron.core.optimizer_param_scheduler import (
     get_canonical_lr_for_logging,
 )
 from megatron.core.parallel_state import (
-    destroy_global_memory_buffer,
     destroy_model_parallel,
-    get_context_parallel_group,
-    get_dynamic_data_context_parallel_groups,
     update_pg_timeout,
 )
 from megatron.core.pipeline_parallel import get_forward_backward_func
@@ -134,6 +131,7 @@ from megatron.core.utils import (
     StragglerDetector,
     check_param_hashes_across_dp_replicas,
     configure_nvtx_profiling,
+    destroy_global_memory_buffer,
     get_attr_wrapped_model,
     get_batch_on_this_cp_rank,
     get_batch_on_this_tp_rank,
@@ -1500,8 +1498,8 @@ def pretrain(
     train_state = get_train_state()
     timers = get_timers()
 
-    # initialize_megatron built the global parallel grid; from here on the model and its
-    # optimizer take their process groups from this one collection. The collection
+    # initialize_megatron built the global parallel grid; from here on the model, its optimizer
+    # and the data pipeline take their process groups from this one collection. The collection
     # carries the Gloo groups the distributed optimizer uses for checkpoint I/O
     # (``intra_dp_cp_gloo`` and ``intra_expt_dp_gloo``), or None for those the job did not create.
     # The training and evaluation schedules keep the caller's pg_collection/p2p_communicator pair,
@@ -1822,6 +1820,11 @@ def pretrain(
     # tracing systems are independent.
     app_metrics['app_build_dataiters_start_time'] = one_logger_utils.get_timestamp_in_ms()
     timers('train/valid/test-data-iterators-setup', log_level=0).start(barrier=True)
+    # A MIMO collection holds one collection per module, and MIMO data providers build their
+    # own loaders, so the data pipeline keeps its global defaults there.
+    data_pg_collection = (
+        pg_collection if isinstance(pg_collection, ProcessGroupCollection) else None
+    )
     if next_train_iterator is None or train_valid_test_dataset_provider is not None:
         with _otel_managed_span(
             'data_loading', 'megatron.startup.dataloader', is_goodput_span=True
@@ -1843,6 +1846,7 @@ def pretrain(
                         vp_stage_train_valid_test_dataset_provider.is_distributed = True
                     iterators = build_train_valid_test_data_iterators(
                         vp_stage_train_valid_test_dataset_provider,
+                        pg_collection=data_pg_collection,
                         build_train_dataloader=build_train,
                     )
                     train_data_iterator.append(iterators[0])
@@ -1851,7 +1855,9 @@ def pretrain(
             else:
                 train_data_iterator, valid_data_iterator, test_data_iterator = (
                     build_train_valid_test_data_iterators(
-                        train_valid_test_dataset_provider, build_train_dataloader=build_train
+                        train_valid_test_dataset_provider,
+                        pg_collection=data_pg_collection,
+                        build_train_dataloader=build_train,
                     )
                 )
             if not build_train:
@@ -3033,11 +3039,25 @@ def setup_model_and_optimizer(
     return model, optimizer, opt_param_scheduler
 
 
-def dummy_train_step(data_iterator):
-    """Single dummy training step."""
+def dummy_train_step(data_iterator, pg_collection: ProcessGroupCollection | None = None):
+    """Single dummy training step.
+
+    Args:
+        data_iterator: Training data iterator to advance by one iteration.
+        pg_collection: Process groups of the model the batches are read for. Omitting it is
+            deprecated: they are then read from the global parallel state, with a
+            ProcessGroupFallbackWarning.
+    """
     cfg = get_run_config()
+    if pg_collection is None:
+        warn_global_process_group_fallback(
+            "dummy_train_step", deprecated_in="0.21", removed_in="0.23"
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+            required_pgs=["tp", "pp", "cp", "dynamic_cp"]
+        )
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
-    tp_rank = mpu.get_tensor_model_parallel_rank()
+    tp_rank = pg_collection.tp.rank()
     # Data predicates and model parallelism describe the batch transfer.
     has_cu_seqlens = cfg.data.has_cu_seqlens()
     dataset = cfg.data.dataset
@@ -3071,14 +3091,14 @@ def dummy_train_step(data_iterator):
                 )
                 torch.distributed.broadcast(
                     mask_present,
-                    src=mpu.get_tensor_model_parallel_src_rank(),
-                    group=mpu.get_tensor_model_parallel_group(),
+                    src=torch.distributed.get_process_group_ranks(pg_collection.tp)[0],
+                    group=pg_collection.tp,
                 )
                 create_attention_mask = mask_present.item()
             batch = get_batch_on_this_tp_rank(
                 batch,
-                broadcast_src_rank=mpu.get_tensor_model_parallel_src_rank(),
-                broadcast_group=mpu.get_tensor_model_parallel_group(),
+                broadcast_src_rank=torch.distributed.get_process_group_ranks(pg_collection.tp)[0],
+                broadcast_group=pg_collection.tp,
                 has_cu_seqlens=has_cu_seqlens,
                 dynamic_cp=dynamic_cp,
                 create_attention_mask_in_dataloader=create_attention_mask,
@@ -3088,14 +3108,14 @@ def dummy_train_step(data_iterator):
                 seq_length=sequence_length,
                 mtp_on_this_rank=False,
                 pipeline_model_parallel_size=cfg.model.transformer.pipeline_model_parallel_size,
-                is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
-                is_pipeline_last_stage=mpu.is_pipeline_last_stage(),
+                is_pipeline_first_stage=is_pp_first_stage(pg_collection.pp),
+                is_pipeline_last_stage=is_pp_last_stage(pg_collection.pp),
             )
             batch = get_batch_on_this_cp_rank(
                 batch,
                 dynamic_cp=dynamic_cp,
-                cp_group=get_context_parallel_group(),
-                dynamic_cp_group_func=get_dynamic_data_context_parallel_groups,
+                cp_group=pg_collection.cp,
+                dynamic_cp_group_func=lambda group_size: pg_collection.dynamic_cp[group_size],
             )
 
 
@@ -4818,8 +4838,8 @@ def train(
         take it together with pg_collection.
     pg_collection: process groups that select the schedule and are forwarded to it: the model's
         collection, or a multi-module collection for the cross-grid case. A single-grid
-        collection also sizes the batch accounting, runs the sequence statistics and the
-        GPU sniff test, and serves as the model's groups when
+        collection also sizes the batch accounting, runs the sequence statistics, the
+        skipped-iteration batches and the GPU sniff test, and serves as the model's groups when
         the model carries none. Omitting it is deprecated: the global parallel state is used
         instead, with a ProcessGroupFallbackWarning. A multi-module collection rejects the GPU
         sniff test.
@@ -5285,7 +5305,7 @@ def train(
                 getattr(config, "sequence_packing_scheduler", None) is None
             ), "Sequence packing scheduler is not supported in skip iteration mode"
             # Dummy train_step to fast forward train_data_iterator.
-            dummy_train_step(train_data_iterator)
+            dummy_train_step(train_data_iterator, pg_collection=grid_pg_collection)
             if iteration == start_iteration:
                 start_iteration = iteration + 1
             train_state.iteration += 1
@@ -6181,14 +6201,30 @@ def calculate_train_valid_test_num_samples(
     return (train_samples_in_current_phase, eval_samples, test_samples)
 
 
-def build_train_valid_test_datasets(build_train_valid_test_datasets_provider, train_valid_test_num_samples=None):
-    """Build pretraining datasets."""
+def build_train_valid_test_datasets(
+    build_train_valid_test_datasets_provider, train_valid_test_num_samples=None, pg_collection=None
+):
+    """Build pretraining datasets.
+
+    Args:
+        build_train_valid_test_datasets_provider: Function that builds the train, validation
+            and test datasets from their target sizes. A provider with a ``pg_collection``
+            parameter also receives ``pg_collection``, which decides the ranks that build the
+            datasets; other providers are called with the target sizes alone.
+        train_valid_test_num_samples: Target sizes of the train, validation and test datasets.
+            None computes them from the run configuration.
+        pg_collection: Process groups of the run.
+    """
     if train_valid_test_num_samples is None:
         train_valid_test_num_samples = get_train_valid_test_num_samples()
     print_rank_0(' > datasets target sizes (minimum size):')
     print_rank_0('    train:      {}'.format(train_valid_test_num_samples[0]))
     print_rank_0('    validation: {}'.format(train_valid_test_num_samples[1]))
     print_rank_0('    test:       {}'.format(train_valid_test_num_samples[2]))
+    if "pg_collection" in inspect.signature(build_train_valid_test_datasets_provider).parameters:
+        return build_train_valid_test_datasets_provider(
+            train_valid_test_num_samples, pg_collection=pg_collection
+        )
     return build_train_valid_test_datasets_provider(train_valid_test_num_samples)
 
 
@@ -6201,9 +6237,10 @@ def build_train_valid_test_data_loaders(
         build_train_valid_test_datasets_provider: Function that builds the train, validation
             and test datasets.
         pg_collection: Process groups of the run. Unless the provider is distributed-aware,
-            the first rank of its tensor-parallel group builds the data pipeline, and the
-            loaders shard samples over its data-parallel group. None uses the global
-            parallel state.
+            the first rank of its tensor-parallel group builds the data pipeline. A provider
+            with a ``pg_collection`` parameter receives it, and the loaders shard samples over
+            its data-parallel group. Omitting it is deprecated: the global parallel state is
+            used instead, with a ProcessGroupFallbackWarning.
         build_train_dataloader: Whether to build the training data loader. False leaves the
             training data to a caller-provided iterator.
     """
@@ -6233,13 +6270,18 @@ def build_train_valid_test_data_loaders(
     if is_distributed:
         build_data_pipeline = True
     elif pg_collection is None:
+        warn_global_process_group_fallback(
+            "build_train_valid_test_data_loaders", deprecated_in="0.21", removed_in="0.23"
+        )
         build_data_pipeline = mpu.get_tensor_model_parallel_rank() == 0
     else:
         build_data_pipeline = get_pg_rank(pg_collection.tp) == 0
     if build_data_pipeline:
 
         # Build datasets.
-        train_ds, valid_ds, test_ds = build_train_valid_test_datasets(build_train_valid_test_datasets_provider)
+        train_ds, valid_ds, test_ds = build_train_valid_test_datasets(
+            build_train_valid_test_datasets_provider, pg_collection=pg_collection
+        )
         valid_ds = [valid_ds] if not isinstance(valid_ds, list) else valid_ds
         if cfg.validation.skip_train or not build_train_dataloader:
             train_dataloader = None
@@ -6316,21 +6358,6 @@ def broadcast_data_flags(*, do_train, do_valid, do_test):
     train_state.do_test = train_state.do_test or flags[2].item()
 
 
-def _data_parallel_group_with_cp(pg_collection):
-    """Return the data-parallel group with context-parallel ranks of ``pg_collection``.
-
-    The group includes the GTP weight-remat axis, like the global
-    ``get_data_parallel_group(with_context_parallel=True)``. Collections that predate the GTP
-    weight-remat fields carry only the replicate group. None reads the global parallel state.
-    """
-    if pg_collection is None:
-        return mpu.get_data_parallel_group(with_context_parallel=True)
-    group = pg_collection.dp_cp_gtp_remat or pg_collection.dp_cp
-    if group is None:
-        raise ValueError("pg_collection requires dp_cp_gtp_remat or dp_cp")
-    return group
-
-
 def build_train_valid_test_data_iterators(
     build_train_valid_test_datasets_provider, pg_collection=None, *, build_train_dataloader=True
 ):
@@ -6340,8 +6367,9 @@ def build_train_valid_test_data_iterators(
         build_train_valid_test_datasets_provider: Function that builds the train, validation
             and test datasets.
         pg_collection: Process groups of the run, used to build the data loaders and to agree
-            on the number of full-validation iterations across its data-parallel ranks. None
-            uses the global parallel state.
+            on the number of full-validation iterations across its data-parallel ranks.
+            Omitting it is deprecated: the global parallel state is used instead, with a
+            ProcessGroupFallbackWarning.
         build_train_dataloader: Whether to build the training data loader. False leaves the
             training data to a caller-provided iterator.
     """
@@ -6392,7 +6420,11 @@ def build_train_valid_test_data_iterators(
                     torch.distributed.all_reduce(
                         eval_iters_tensor,
                         op=torch.distributed.ReduceOp.MAX,
-                        group=_data_parallel_group_with_cp(pg_collection),
+                        group=_get_data_parallel_group(
+                            pg_collection,
+                            with_context_parallel=True,
+                            owner="build_train_valid_test_data_iterators",
+                        ),
                     )
                     cfg.validation.eval_iters = eval_iters_tensor.tolist()
             else:
@@ -6401,7 +6433,11 @@ def build_train_valid_test_data_iterators(
                 torch.distributed.all_reduce(
                     eval_iters_tensor,
                     op=torch.distributed.ReduceOp.MAX,
-                    group=_data_parallel_group_with_cp(pg_collection),
+                    group=_get_data_parallel_group(
+                        pg_collection,
+                        with_context_parallel=True,
+                        owner="build_train_valid_test_data_iterators",
+                    ),
                 )
                 cfg.validation.eval_iters = eval_iters_tensor.item()
 
