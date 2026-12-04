@@ -547,6 +547,57 @@ def test_step_matches_duplicated_mode(case):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize('mode', ['layer_sharded', 'auto'])
+def test_persistent_owners_match_local_reference_bitwise(monkeypatch, mode):
+    """Complete owner inputs retain GTP tags but must never enter matrix exchanges."""
+    _require_multi_rank()
+    torch.manual_seed(_SEED)
+    full = [torch.randn(32, 16), torch.randn(16, 32)]
+    indices = [i for i in range(2) if i == dist.get_rank()]
+    params = [_gtp_param(full[i].clone()) for i in indices]
+    for param in params:
+        param.gtp_storage_placement = 'whole_matrix'
+        param.gtp_is_owner = True
+    if mode == 'layer_sharded':
+        opt = _muon([{'params': params}], gtp_remat_group=_world())
+        opt.configure_ns_homes(_pg_stub(gtp_remat=_world()))
+    else:
+        opt = eo_mod.TensorParallelMuon(
+            [{'params': params}],
+            tp_mode=mode,
+            pg_collection=_pg_stub(gtp_remat=_world()),
+            **_MUON_KW,
+        )
+    reference = [param.detach().clone() for param in params]
+    momentum = [torch.zeros_like(param) for param in params]
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('complete owner matrix entered a collective')
+
+    for name in (
+        'all_gather',
+        'all_gather_into_tensor',
+        'all_to_all_single',
+        'all_reduce',
+        'broadcast',
+        'reduce',
+        'reduce_scatter_tensor',
+    ):
+        monkeypatch.setattr(dist, name, forbidden)
+    for _ in range(2):
+        for param, ref, buf in zip(params, reference, momentum):
+            param.grad = torch.randn_like(param)
+            buf.lerp_(param.grad, 1 - 0.95)
+            ns = newton_schulz(
+                param.grad.lerp(buf, 0.95).float(), steps=5, coefficient_type='quintic'
+            )
+            ref.add_(ns * max(ref.shape) ** 0.5 * 1.0, alpha=-1e-2)
+        opt.step()
+        for param, ref, buf in zip(params, reference, momentum):
+            assert torch.equal(param, ref)
+            assert torch.equal(opt.state[param]['momentum_buffer'], buf)
+
+
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize("ns_batch", [1, 32], ids=["ns_batch1", "ns_batch32"])
 def test_2d_domain_matches_full_matrix_reference(ns_batch):
