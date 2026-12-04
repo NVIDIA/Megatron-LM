@@ -292,9 +292,14 @@ class _MegatronLLMBase:
             raise ValueError("start_suspended requires use_coordinator=True")
 
         if not use_coordinator:
-            from megatron.core import parallel_state
-
-            ep_size = parallel_state.get_expert_model_parallel_world_size()
+            # Resolve the process groups as the engine built below does: the configured
+            # collection, else the model's own if it sets every group that inference reads, else
+            # the warned fallback to the global groups. The config stores the result, so the
+            # engine runs on the groups checked here.
+            pg_collection = inference_config.resolve_pg_collection(model)
+            # A None EP group means that expert parallelism is off.
+            ep_group = pg_collection.ep
+            ep_size = 1 if ep_group is None else ep_group.size()
             if ep_size > 1:
                 raise ValueError(
                     f"use_coordinator=True is required when expert_model_parallel_size > 1 "
