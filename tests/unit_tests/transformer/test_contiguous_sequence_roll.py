@@ -7,7 +7,11 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from megatron.core.context_parallel.sequence_roll import roll_contiguous, roll_contiguous_fields
+from megatron.core.context_parallel.sequence_roll import (
+    exchange_neighbor_tokens,
+    roll_contiguous,
+    roll_contiguous_fields,
+)
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.multi_token_prediction import roll_tensor
@@ -23,6 +27,10 @@ def test_roll_tensor_fill_value_contract():
     rolled, total = roll_tensor(tensor, cp_layout="contiguous", fill_value=True, return_sum=False)
     assert torch.equal(rolled, torch.tensor([[False, False, False, True]]))
     assert total is None
+
+
+def _no_p2p(ops):
+    raise AssertionError("Boundary exchanges must not use P2P on the CP group")
 
 
 def _reference_roll(tensor, params, dims=-1, fill_value=0):
@@ -80,13 +88,14 @@ def test_contiguous_roll_matches_whole_pack_and_gradients(
         value = tokens[:, rows]
         padding = value == 0
         calls = []
-        original = dist.batch_isend_irecv
+        original = dist.all_gather_into_tensor
 
-        def record(ops):
-            calls.append(len(ops))
-            return original(ops)
+        def record(output, tensor, group=None, **kwargs):
+            calls.append(group)
+            return original(output, tensor, group=group, **kwargs)
 
-        monkeypatch.setattr(dist, "batch_isend_irecv", record)
+        monkeypatch.setattr(dist, "all_gather_into_tensor", record)
+        monkeypatch.setattr(dist, "batch_isend_irecv", _no_p2p)
         expected, expected_padding = tokens, tokens == 0
         for _ in range(3):
             value, absent, padding = roll_contiguous_fields(
@@ -97,7 +106,7 @@ def test_contiguous_roll_matches_whole_pack_and_gradients(
             expected_padding = _reference_roll(expected_padding, packed, fill_value=True)
             assert torch.equal(value, expected[:, rows])
             assert torch.equal(padding, expected_padding[:, rows])
-        assert len(calls) == (3 if cp_size > 1 else 0)
+        assert calls == ([group] * 3 if cp_size > 1 else [])
         local //= sp_size
         owner = group.rank() * sp_size + sp.rank()
         full = torch.arange(total * 6, device="cuda", dtype=torch.float32).view(total, 2, 3)
@@ -116,6 +125,51 @@ def test_contiguous_roll_matches_whole_pack_and_gradients(
         torch.testing.assert_close(
             hidden.grad, full.grad.narrow(dims, owner * local, local), atol=0, rtol=0
         )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("wrap", [False, True], ids=["no-wrap", "wrap"])
+@pytest.mark.parametrize("cp_size", [2, 4, 8], ids=lambda cp: f"cp{cp}")
+def test_exchange_neighbor_tokens_uses_one_all_gather(cp_size, wrap, monkeypatch):
+    """Each token arrives from the neighbor its direction names, via one CP all-gather."""
+    if Utils.world_size % cp_size:
+        pytest.skip(f"requires a world size divisible by CP{cp_size}")
+    Utils.initialize_model_parallel(context_parallel_size=cp_size)
+    try:
+        group = ProcessGroupCollection.use_mpu_process_groups().cp
+        rank = group.rank()
+        calls = []
+        original = dist.all_gather_into_tensor
+
+        def record(output, tensor, group=None, **kwargs):
+            calls.append(group)
+            return original(output, tensor, group=group, **kwargs)
+
+        monkeypatch.setattr(dist, "all_gather_into_tensor", record)
+        monkeypatch.setattr(dist, "batch_isend_irecv", _no_p2p)
+
+        def tokens(owner):
+            """Boundary tokens unique to their owner, with mixed shapes, dtypes and strides."""
+            hidden = torch.arange(6, device="cuda", dtype=torch.float32).view(2, 1, 3) + 10 * owner
+            return (
+                hidden,
+                torch.arange(5, device="cuda") < owner,
+                torch.tensor([owner, -owner], device="cuda"),
+                hidden.to(torch.bfloat16).transpose(0, 2),
+            )
+
+        directions = (-1, 1, 1, -1)
+        received = exchange_neighbor_tokens(tokens(rank), group, directions, wrap=wrap)
+        assert len(calls) == 1 and calls[0] is group
+        for index, (direction, actual) in enumerate(zip(directions, received)):
+            source = (rank - direction) % cp_size if wrap else rank - direction
+            if not 0 <= source < cp_size:
+                assert actual is None
+                continue
+            expected = tokens(source)[index]
+            assert actual.dtype == expected.dtype and actual.is_contiguous()
+            assert torch.equal(actual, expected)
     finally:
         Utils.destroy_model_parallel()
 
