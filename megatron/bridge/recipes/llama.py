@@ -25,10 +25,11 @@ a NullTokenizer support from-scratch training without downloading weights.
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 
-The ``*_h100_*`` recipes follow the Megatron Bridge H100 recipes of the same
-name. Their architectures are written out as ``LlamaBridge`` converts the
-Llama 3, 3.1 and 3.2 Hugging Face configs, so building a recipe downloads
-nothing, and they keep the 128256-token vocabulary as well.
+The ``*_h100_*`` recipes follow the Bridge H100 Llama recipes of the same name
+(98c436ee3a9a484643e40cc6814dcd1e531073ef). Their architectures are written out
+as ``LlamaBridge`` converts the Llama 3, 3.1 and 3.2 Hugging Face configs, so
+building a recipe downloads nothing, and they keep the 128256-token vocabulary
+as well.
 
 Native configs carry no process environment. Bridge launches the H100 recipes
 with the variables below; export them before launching.
@@ -45,7 +46,6 @@ import torch.nn.functional as F
 from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.bridge.recipes.common import _pretrain_common
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
-from megatron.core.transformer.enums import AttnBackend
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.models.gpt import GPTModelConfig
 
@@ -237,137 +237,63 @@ _USERBUFFERS_BF16_H100_H16384_TP8_CP2_MBS1_SEQLEN8192 = {
 }
 
 
-# =============================================================================
-# Llama 3.2 Pretrain Configs
-# =============================================================================
-
-
 def llama32_1b_pretrain_1gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return a pre-training config for Llama 3.2 1B.
 
     Recommended parallelism: TP=1, PP=1, CP=1.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3.2 1B as LlamaBridge converts meta-llama/Llama-3.2-1B
+    # Llama 3.2 1B as LlamaBridge converts meta-llama/Llama-3.2-1B
     # (revision 4e20de362430cd3b72f300e6b0f18e50e7166e08).
+    transformer = TransformerConfig(
+        num_layers=16,
+        hidden_size=2048,
+        ffn_hidden_size=8192,
+        num_attention_heads=32,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=16,
-            hidden_size=2048,
-            ffn_hidden_size=8192,
-            num_attention_heads=32,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=8192,
         position_embedding_type="rope",
         rotary_base=500000,
-        # Llama 3 RoPE frequency scaling (factor 32, low/high frequency factors 1 and 4,
-        # original context 8192)
+        # Llama 3 RoPE frequency scaling: factor 32, low/high frequency factors 1 and 4,
+        # original context 8192.
         rope_scaling=True,
         rope_scaling_factor=32.0,
         share_embeddings_and_output_weights=True,
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 8192
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.context_parallel_size = 1
-    cfg.model.sequence_parallel = False
-    cfg.model.seq_length = 8192
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP.
-    cfg.optimizer.use_distributed_optimizer = True
-    cfg.optimizer.overlap_param_gather = True
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
+    cfg.scheduler.lr_warmup_iters = 2000
+    cfg.data.dataset.sequence_length = 8192
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
 
 
@@ -376,133 +302,59 @@ def llama32_3b_pretrain_1gpu_h100_bf16_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=1, PP=1, CP=1.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3.2 3B as LlamaBridge converts meta-llama/Llama-3.2-3B
+    # Llama 3.2 3B as LlamaBridge converts meta-llama/Llama-3.2-3B
     # (revision 13afe5124825b4f3751f836b40dafda64c1ed062).
+    transformer = TransformerConfig(
+        num_layers=28,
+        hidden_size=3072,
+        ffn_hidden_size=8192,
+        num_attention_heads=24,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=28,
-            hidden_size=3072,
-            ffn_hidden_size=8192,
-            num_attention_heads=24,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=8192,
         position_embedding_type="rope",
         rotary_base=500000,
-        # Llama 3 RoPE frequency scaling (factor 32, low/high frequency factors 1 and 4,
-        # original context 8192)
+        # Llama 3 RoPE frequency scaling: factor 32, low/high frequency factors 1 and 4,
+        # original context 8192.
         rope_scaling=True,
         rope_scaling_factor=32.0,
         share_embeddings_and_output_weights=True,
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 8192
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.context_parallel_size = 1
-    cfg.model.sequence_parallel = False
-    cfg.model.seq_length = 8192
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP.
-    cfg.optimizer.use_distributed_optimizer = True
-    cfg.optimizer.overlap_param_gather = True
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
+    cfg.scheduler.lr_warmup_iters = 2000
+    cfg.data.dataset.sequence_length = 8192
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
-
-
-# =============================================================================
-# Llama 3 8B Pretrain Configs
-# =============================================================================
 
 
 def llama3_8b_pretrain_2gpu_h100_bf16_config() -> PretrainConfigContainer:
@@ -510,123 +362,55 @@ def llama3_8b_pretrain_2gpu_h100_bf16_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=1, PP=1, CP=2.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3 8B as LlamaBridge converts meta-llama/Meta-Llama-3-8B
+    # Llama 3 8B as LlamaBridge converts meta-llama/Meta-Llama-3-8B
     # (revision 8cde5ca8380496c9a6cc7ef3a8b46a0372a1d920).
+    transformer = TransformerConfig(
+        num_layers=32,
+        hidden_size=4096,
+        ffn_hidden_size=14336,
+        num_attention_heads=32,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        context_parallel_size=2,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=32,
-            hidden_size=4096,
-            ffn_hidden_size=14336,
-            num_attention_heads=32,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=8192,
         position_embedding_type="rope",
         rotary_base=500000,
         share_embeddings_and_output_weights=False,
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 8192
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.context_parallel_size = 2
-    cfg.model.sequence_parallel = False
-    cfg.model.seq_length = 8192
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP.
-    cfg.optimizer.use_distributed_optimizer = True
-    cfg.optimizer.overlap_param_gather = True
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
+    cfg.scheduler.lr_warmup_iters = 2000
+    cfg.data.dataset.sequence_length = 8192
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
 
 
@@ -635,125 +419,60 @@ def llama3_8b_pretrain_16gpu_h100_bf16_16k_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=4, PP=2, CP=2, SP=True.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3 8B as LlamaBridge converts meta-llama/Meta-Llama-3-8B
+    # Llama 3 8B as LlamaBridge converts meta-llama/Meta-Llama-3-8B
     # (revision 8cde5ca8380496c9a6cc7ef3a8b46a0372a1d920).
+    transformer = TransformerConfig(
+        num_layers=32,
+        hidden_size=4096,
+        ffn_hidden_size=14336,
+        num_attention_heads=32,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        tensor_model_parallel_size=4,
+        pipeline_model_parallel_size=2,
+        context_parallel_size=2,
+        sequence_parallel=True,
+        # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
+        deallocate_pipeline_outputs=True,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=32,
-            hidden_size=4096,
-            ffn_hidden_size=14336,
-            num_attention_heads=32,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=16384,
         position_embedding_type="rope",
         rotary_base=500000,
         share_embeddings_and_output_weights=False,
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 16384
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 4
-    cfg.model.pipeline_model_parallel_size = 2
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.context_parallel_size = 2
-    cfg.model.sequence_parallel = True
-    cfg.model.seq_length = 16384
-    # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
-    cfg.model.deallocate_pipeline_outputs = True
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP.
-    cfg.optimizer.use_distributed_optimizer = True
-    cfg.optimizer.overlap_param_gather = True
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
+    cfg.scheduler.lr_warmup_iters = 2000
+    cfg.data.dataset.sequence_length = 16384
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
 
 
@@ -762,125 +481,60 @@ def llama3_8b_pretrain_32gpu_h100_bf16_64k_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=4, PP=2, CP=4, SP=True.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3 8B as LlamaBridge converts meta-llama/Meta-Llama-3-8B
+    # Llama 3 8B as LlamaBridge converts meta-llama/Meta-Llama-3-8B
     # (revision 8cde5ca8380496c9a6cc7ef3a8b46a0372a1d920).
+    transformer = TransformerConfig(
+        num_layers=32,
+        hidden_size=4096,
+        ffn_hidden_size=14336,
+        num_attention_heads=32,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        tensor_model_parallel_size=4,
+        pipeline_model_parallel_size=2,
+        context_parallel_size=4,
+        sequence_parallel=True,
+        # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
+        deallocate_pipeline_outputs=True,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=32,
-            hidden_size=4096,
-            ffn_hidden_size=14336,
-            num_attention_heads=32,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=65536,
         position_embedding_type="rope",
         rotary_base=500000,
         share_embeddings_and_output_weights=False,
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 65536
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 4
-    cfg.model.pipeline_model_parallel_size = 2
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.context_parallel_size = 4
-    cfg.model.sequence_parallel = True
-    cfg.model.seq_length = 65536
-    # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
-    cfg.model.deallocate_pipeline_outputs = True
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP.
-    cfg.optimizer.use_distributed_optimizer = True
-    cfg.optimizer.overlap_param_gather = True
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
+    cfg.scheduler.lr_warmup_iters = 2000
+    cfg.data.dataset.sequence_length = 65536
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
 
 
@@ -889,125 +543,60 @@ def llama3_8b_pretrain_64gpu_h100_bf16_128k_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=4, PP=2, CP=8, SP=True.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3 8B as LlamaBridge converts meta-llama/Meta-Llama-3-8B
+    # Llama 3 8B as LlamaBridge converts meta-llama/Meta-Llama-3-8B
     # (revision 8cde5ca8380496c9a6cc7ef3a8b46a0372a1d920).
+    transformer = TransformerConfig(
+        num_layers=32,
+        hidden_size=4096,
+        ffn_hidden_size=14336,
+        num_attention_heads=32,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        tensor_model_parallel_size=4,
+        pipeline_model_parallel_size=2,
+        context_parallel_size=8,
+        sequence_parallel=True,
+        # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
+        deallocate_pipeline_outputs=True,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=32,
-            hidden_size=4096,
-            ffn_hidden_size=14336,
-            num_attention_heads=32,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=131072,
         position_embedding_type="rope",
         rotary_base=500000,
         share_embeddings_and_output_weights=False,
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 131072
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 4
-    cfg.model.pipeline_model_parallel_size = 2
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.context_parallel_size = 8
-    cfg.model.sequence_parallel = True
-    cfg.model.seq_length = 131072
-    # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
-    cfg.model.deallocate_pipeline_outputs = True
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP.
-    cfg.optimizer.use_distributed_optimizer = True
-    cfg.optimizer.overlap_param_gather = True
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
+    cfg.scheduler.lr_warmup_iters = 2000
+    cfg.data.dataset.sequence_length = 131072
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
 
 
@@ -1016,140 +605,64 @@ def llama3_8b_pretrain_2gpu_h100_fp8cs_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=1, PP=1, CP=2.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3 8B as LlamaBridge converts meta-llama/Meta-Llama-3-8B
+    # Llama 3 8B as LlamaBridge converts meta-llama/Meta-Llama-3-8B
     # (revision 8cde5ca8380496c9a6cc7ef3a8b46a0372a1d920).
+    transformer = TransformerConfig(
+        num_layers=32,
+        hidden_size=4096,
+        ffn_hidden_size=14336,
+        num_attention_heads=32,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        # Bridge's bf16_with_fp8_current_scaling_mixed: FP8 per-tensor current scaling with the
+        # first and last layers in BF16, and parameters gathered in FP8 (ddp.fp8_param_gather).
+        fp8="hybrid",
+        fp8_recipe="tensorwise",
+        first_last_layers_bf16=True,
+        context_parallel_size=2,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=32,
-            hidden_size=4096,
-            ffn_hidden_size=14336,
-            num_attention_heads=32,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=8192,
         position_embedding_type="rope",
         rotary_base=500000,
         share_embeddings_and_output_weights=False,
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 8192
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.context_parallel_size = 2
-    cfg.model.sequence_parallel = False
-    cfg.model.seq_length = 8192
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 768
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 with FP8 per-tensor current scaling, as Bridge's
-    # "bf16_with_fp8_current_scaling_mixed": the first and last layers stay in BF16, and
-    # parameters are gathered in FP8 (finalization copies ddp.fp8_param_gather to the model).
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-    cfg.model.fp8 = "hybrid"
-    cfg.model.fp8_recipe = "tensorwise"
-    cfg.model.first_last_layers_bf16 = True
-    cfg.model.num_layers_at_start_in_bf16 = 1
-    cfg.model.num_layers_at_end_in_bf16 = 1
-    cfg.ddp.fp8_param_gather = True
-
-    # Low precision specific optimizer params
     cfg.optimizer.lr = 6e-4
     cfg.optimizer.min_lr = 6e-6
-    cfg.optimizer.adam_eps = 1e-8
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP.
-    cfg.optimizer.use_distributed_optimizer = True
-    cfg.optimizer.overlap_param_gather = True
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
+    cfg.scheduler.lr_warmup_iters = 2000
+    cfg.ddp.fp8_param_gather = True
+    cfg.data.dataset.sequence_length = 8192
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
-
-
-# =============================================================================
-# Llama 3 70B Pretrain Configs
-# =============================================================================
 
 
 def llama3_70b_pretrain_32gpu_h100_bf16_config() -> PretrainConfigContainer:
@@ -1157,134 +670,71 @@ def llama3_70b_pretrain_32gpu_h100_bf16_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=4, PP=4, VPP=5, CP=2, SP=True with CommOverlap.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3 70B as LlamaBridge converts meta-llama/Meta-Llama-3-70B
+    # Llama 3 70B as LlamaBridge converts meta-llama/Meta-Llama-3-70B
     # (revision c82494877ce7f6d7d317c56ec081328e382c72fe).
+    transformer = TransformerConfig(
+        num_layers=80,
+        hidden_size=8192,
+        ffn_hidden_size=28672,
+        num_attention_heads=64,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        tensor_model_parallel_size=4,
+        pipeline_model_parallel_size=4,
+        virtual_pipeline_model_parallel_size=5,
+        context_parallel_size=2,
+        sequence_parallel=True,
+        # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
+        deallocate_pipeline_outputs=True,
+        # Bridge's communication-overlap settings at this layout: tensor-parallel overlap, and
+        # pipeline sends and receives overlapped with compute across the interleaved stages.
+        tp_comm_overlap=True,
+        overlap_p2p_comm=True,
+        batch_p2p_comm=False,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=80,
-            hidden_size=8192,
-            ffn_hidden_size=28672,
-            num_attention_heads=64,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=8192,
         position_embedding_type="rope",
         rotary_base=500000,
         share_embeddings_and_output_weights=False,
+        # Bridge's userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192 preset.
+        tp_comm_overlap_cfg=copy.deepcopy(_USERBUFFERS_BF16_H100_H8192_TP4_MBS1_SEQLEN8192),
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 8192
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 4
-    cfg.model.pipeline_model_parallel_size = 4
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = 5
-    cfg.model.context_parallel_size = 2
-    cfg.model.sequence_parallel = True
-    cfg.model.seq_length = 8192
-    # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
-    cfg.model.deallocate_pipeline_outputs = True
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP. Bridge's communication-overlap setup turns
-    # data-parallel overlap off at this recipe's data-parallel size of 1.
-    cfg.optimizer.use_distributed_optimizer = True
+    # Bridge turns data-parallel overlap off at this layout's data-parallel size of 1.
     cfg.optimizer.overlap_param_gather = False
+    cfg.scheduler.lr_warmup_iters = 2000
     cfg.ddp.overlap_grad_reduce = False
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
-    # Communication overlap for 70B: tensor-parallel overlap with Bridge's
-    # userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192 preset. Pipeline sends and receives
-    # overlap with compute across the interleaved stages.
-    cfg.model.tp_comm_overlap = True
-    cfg.model.tp_comm_overlap_cfg = copy.deepcopy(_USERBUFFERS_BF16_H100_H8192_TP4_MBS1_SEQLEN8192)
-    cfg.model.overlap_p2p_comm = True
-    cfg.model.batch_p2p_comm = False
-
+    cfg.data.dataset.sequence_length = 8192
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
 
 
@@ -1297,13 +747,11 @@ def llama3_70b_pretrain_32gpu_h100_bf16_deterministic_config() -> PretrainConfig
     deterministic_mode is on.
     """
     cfg = llama3_70b_pretrain_32gpu_h100_bf16_config()
-
-    # Deterministic mode: no fused cross-entropy, and no tensor-parallel communication overlap,
-    # whose NCCL collectives are not deterministic.
+    # No fused cross-entropy, and no tensor-parallel communication overlap, whose NCCL
+    # collectives are not deterministic.
     cfg.model.deterministic_mode = True
     cfg.model.cross_entropy_loss_fusion = False
     cfg.model.tp_comm_overlap = False
-
     return cfg
 
 
@@ -1312,134 +760,67 @@ def llama3_70b_pretrain_32gpu_h100_bf16_16k_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=8, PP=2, CP=2, SP=True with CommOverlap.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3 70B as LlamaBridge converts meta-llama/Meta-Llama-3-70B
+    # Llama 3 70B as LlamaBridge converts meta-llama/Meta-Llama-3-70B
     # (revision c82494877ce7f6d7d317c56ec081328e382c72fe).
+    transformer = TransformerConfig(
+        num_layers=80,
+        hidden_size=8192,
+        ffn_hidden_size=28672,
+        num_attention_heads=64,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        tensor_model_parallel_size=8,
+        pipeline_model_parallel_size=2,
+        context_parallel_size=2,
+        sequence_parallel=True,
+        # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
+        deallocate_pipeline_outputs=True,
+        # Bridge's communication-overlap settings at this layout: tensor-parallel overlap.
+        tp_comm_overlap=True,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=80,
-            hidden_size=8192,
-            ffn_hidden_size=28672,
-            num_attention_heads=64,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=16384,
         position_embedding_type="rope",
         rotary_base=500000,
         share_embeddings_and_output_weights=False,
+        # Bridge's userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192 preset.
+        tp_comm_overlap_cfg=copy.deepcopy(_USERBUFFERS_BF16_H100_H8192_TP4_MBS1_SEQLEN8192),
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 16384
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 8
-    cfg.model.pipeline_model_parallel_size = 2
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.context_parallel_size = 2
-    cfg.model.sequence_parallel = True
-    cfg.model.seq_length = 16384
-    # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
-    cfg.model.deallocate_pipeline_outputs = True
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP. Bridge's communication-overlap setup turns
-    # data-parallel overlap off at this recipe's data-parallel size of 1.
-    cfg.optimizer.use_distributed_optimizer = True
+    # Bridge turns data-parallel overlap off at this layout's data-parallel size of 1.
     cfg.optimizer.overlap_param_gather = False
+    cfg.scheduler.lr_warmup_iters = 2000
     cfg.ddp.overlap_grad_reduce = False
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
-    # Communication overlap for 70B: tensor-parallel overlap with Bridge's
-    # userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192 preset. Pipeline sends and receives
-    # are batched: there are no interleaved stages to overlap them with.
-    cfg.model.tp_comm_overlap = True
-    cfg.model.tp_comm_overlap_cfg = copy.deepcopy(_USERBUFFERS_BF16_H100_H8192_TP4_MBS1_SEQLEN8192)
-    cfg.model.overlap_p2p_comm = False
-    cfg.model.batch_p2p_comm = True
-
+    cfg.data.dataset.sequence_length = 16384
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
 
 
@@ -1448,140 +829,68 @@ def llama3_70b_pretrain_256gpu_h100_bf16_64k_config() -> PretrainConfigContainer
 
     Recommended parallelism: TP=8, PP=4, CP=8, SP=True with CommOverlap.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3 70B as LlamaBridge converts meta-llama/Meta-Llama-3-70B
+    # Llama 3 70B as LlamaBridge converts meta-llama/Meta-Llama-3-70B
     # (revision c82494877ce7f6d7d317c56ec081328e382c72fe).
+    transformer = TransformerConfig(
+        num_layers=80,
+        hidden_size=8192,
+        ffn_hidden_size=28672,
+        num_attention_heads=64,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        tensor_model_parallel_size=8,
+        pipeline_model_parallel_size=4,
+        context_parallel_size=8,
+        sequence_parallel=True,
+        # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
+        deallocate_pipeline_outputs=True,
+        # Bridge's communication-overlap settings at this layout: tensor-parallel overlap.
+        tp_comm_overlap=True,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=80,
-            hidden_size=8192,
-            ffn_hidden_size=28672,
-            num_attention_heads=64,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=65536,
         position_embedding_type="rope",
         rotary_base=500000,
         share_embeddings_and_output_weights=False,
+        # Bridge's userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192 preset.
+        tp_comm_overlap_cfg=copy.deepcopy(_USERBUFFERS_BF16_H100_H8192_TP4_MBS1_SEQLEN8192),
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 65536
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 8
-    cfg.model.pipeline_model_parallel_size = 4
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.context_parallel_size = 8
-    cfg.model.sequence_parallel = True
-    cfg.model.seq_length = 65536
-    # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
-    cfg.model.deallocate_pipeline_outputs = True
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP. Bridge's communication-overlap setup turns
-    # data-parallel overlap off at this recipe's data-parallel size of 1.
-    cfg.optimizer.use_distributed_optimizer = True
+    # Bridge turns data-parallel overlap off at this layout's data-parallel size of 1.
     cfg.optimizer.overlap_param_gather = False
+    cfg.scheduler.lr_warmup_iters = 2000
     cfg.ddp.overlap_grad_reduce = False
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
-    # Communication overlap for 70B: tensor-parallel overlap with Bridge's
-    # userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192 preset. Pipeline sends and receives
-    # are batched: there are no interleaved stages to overlap them with.
-    cfg.model.tp_comm_overlap = True
-    cfg.model.tp_comm_overlap_cfg = copy.deepcopy(_USERBUFFERS_BF16_H100_H8192_TP4_MBS1_SEQLEN8192)
-    cfg.model.overlap_p2p_comm = False
-    cfg.model.batch_p2p_comm = True
-
+    cfg.data.dataset.sequence_length = 65536
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
-
-
-# =============================================================================
-# Llama 3.1 Pretrain Configs
-# =============================================================================
 
 
 def llama31_8b_pretrain_2gpu_h100_bf16_config() -> PretrainConfigContainer:
@@ -1589,127 +898,59 @@ def llama31_8b_pretrain_2gpu_h100_bf16_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=1, PP=1, CP=2.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3.1 8B as LlamaBridge converts meta-llama/Llama-3.1-8B
+    # Llama 3.1 8B as LlamaBridge converts meta-llama/Llama-3.1-8B
     # (revision d04e592bb4f6aa9cfee91e2e20afa771667e1d4b).
+    transformer = TransformerConfig(
+        num_layers=32,
+        hidden_size=4096,
+        ffn_hidden_size=14336,
+        num_attention_heads=32,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        context_parallel_size=2,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=32,
-            hidden_size=4096,
-            ffn_hidden_size=14336,
-            num_attention_heads=32,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=8192,
         position_embedding_type="rope",
         rotary_base=500000,
-        # Llama 3 RoPE frequency scaling (factor 8, low/high frequency factors 1 and 4,
-        # original context 8192)
+        # Llama 3 RoPE frequency scaling: factor 8, low/high frequency factors 1 and 4,
+        # original context 8192.
         rope_scaling=True,
         rope_scaling_factor=8.0,
         share_embeddings_and_output_weights=False,
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 8192
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = None
-    cfg.model.context_parallel_size = 2
-    cfg.model.sequence_parallel = False
-    cfg.model.seq_length = 8192
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP.
-    cfg.optimizer.use_distributed_optimizer = True
-    cfg.optimizer.overlap_param_gather = True
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
+    cfg.scheduler.lr_warmup_iters = 2000
+    cfg.data.dataset.sequence_length = 8192
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
 
 
@@ -1718,138 +959,75 @@ def llama31_70b_pretrain_32gpu_h100_bf16_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=4, PP=4, VPP=5, CP=2, SP=True with CommOverlap, seq=128K.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3.1 70B as LlamaBridge converts meta-llama/Llama-3.1-70B
+    # Llama 3.1 70B as LlamaBridge converts meta-llama/Llama-3.1-70B
     # (revision 349b2ddb53ce8f2849a6c168a81980ab25258dac).
+    transformer = TransformerConfig(
+        num_layers=80,
+        hidden_size=8192,
+        ffn_hidden_size=28672,
+        num_attention_heads=64,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        tensor_model_parallel_size=4,
+        pipeline_model_parallel_size=4,
+        virtual_pipeline_model_parallel_size=5,
+        context_parallel_size=2,
+        sequence_parallel=True,
+        # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
+        deallocate_pipeline_outputs=True,
+        # Bridge's communication-overlap settings at this layout: tensor-parallel overlap, and
+        # pipeline sends and receives overlapped with compute across the interleaved stages.
+        tp_comm_overlap=True,
+        overlap_p2p_comm=True,
+        batch_p2p_comm=False,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=80,
-            hidden_size=8192,
-            ffn_hidden_size=28672,
-            num_attention_heads=64,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=131072,
         position_embedding_type="rope",
         rotary_base=500000,
-        # Llama 3 RoPE frequency scaling (factor 8, low/high frequency factors 1 and 4,
-        # original context 8192)
+        # Llama 3 RoPE frequency scaling: factor 8, low/high frequency factors 1 and 4,
+        # original context 8192.
         rope_scaling=True,
         rope_scaling_factor=8.0,
         share_embeddings_and_output_weights=False,
+        # Bridge's userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192 preset.
+        tp_comm_overlap_cfg=copy.deepcopy(_USERBUFFERS_BF16_H100_H8192_TP4_MBS1_SEQLEN8192),
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 131072
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 4
-    cfg.model.pipeline_model_parallel_size = 4
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = 5
-    cfg.model.context_parallel_size = 2
-    cfg.model.sequence_parallel = True
-    cfg.model.seq_length = 131072
-    # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
-    cfg.model.deallocate_pipeline_outputs = True
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP. Bridge's communication-overlap setup turns
-    # data-parallel overlap off at this recipe's data-parallel size of 1.
-    cfg.optimizer.use_distributed_optimizer = True
+    # Bridge turns data-parallel overlap off at this layout's data-parallel size of 1.
     cfg.optimizer.overlap_param_gather = False
+    cfg.scheduler.lr_warmup_iters = 2000
     cfg.ddp.overlap_grad_reduce = False
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
-    # Communication overlap for 70B: tensor-parallel overlap with Bridge's
-    # userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192 preset. Pipeline sends and receives
-    # overlap with compute across the interleaved stages.
-    cfg.model.tp_comm_overlap = True
-    cfg.model.tp_comm_overlap_cfg = copy.deepcopy(_USERBUFFERS_BF16_H100_H8192_TP4_MBS1_SEQLEN8192)
-    cfg.model.overlap_p2p_comm = True
-    cfg.model.batch_p2p_comm = False
-
+    cfg.data.dataset.sequence_length = 131072
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
 
 
@@ -1858,144 +1036,77 @@ def llama31_405b_pretrain_256gpu_h100_bf16_config() -> PretrainConfigContainer:
 
     Recommended parallelism: TP=8, PP=8, VPP=2, CP=4, SP=True with CommOverlap, seq=128K.
     """
-    cfg = _pretrain_common()
-
-    # Model config: Llama 3.1 405B as LlamaBridge converts meta-llama/Llama-3.1-405B
+    # Llama 3.1 405B as LlamaBridge converts meta-llama/Llama-3.1-405B
     # (revision b906e4dc842aa489c962f9db26554dcfdde901fe).
+    transformer = TransformerConfig(
+        num_layers=126,
+        hidden_size=16384,
+        ffn_hidden_size=53248,
+        num_attention_heads=128,
+        num_query_groups=8,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-5,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        tensor_model_parallel_size=8,
+        pipeline_model_parallel_size=8,
+        virtual_pipeline_model_parallel_size=2,
+        context_parallel_size=4,
+        sequence_parallel=True,
+        account_for_embedding_in_pipeline_split=True,
+        account_for_loss_in_pipeline_split=True,
+        # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
+        deallocate_pipeline_outputs=True,
+        # Bridge's communication-overlap settings at this layout: tensor-parallel overlap, and
+        # pipeline sends and receives overlapped with compute across the interleaved stages.
+        tp_comm_overlap=True,
+        overlap_p2p_comm=True,
+        batch_p2p_comm=False,
+        attention_softmax_in_fp32=False,
+        gradient_accumulation_fusion=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+        masked_softmax_fusion=True,
+        persist_layer_norm=True,
+        apply_rope_fusion=True,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="te",
+    )
+    cfg = _pretrain_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(
-            num_layers=126,
-            hidden_size=16384,
-            ffn_hidden_size=53248,
-            num_attention_heads=128,
-            num_query_groups=8,
-            normalization="RMSNorm",
-            layernorm_epsilon=1e-5,
-            init_method_std=0.02,
-            activation_func=F.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=False,
-            # Fusions
-            gradient_accumulation_fusion=True,
-            bias_activation_fusion=True,
-            bias_dropout_fusion=True,
-            masked_softmax_fusion=True,
-            persist_layer_norm=True,
-            apply_rope_fusion=True,
-        ),
+        transformer=transformer,
         vocab_size=128256,
+        seq_length=131072,
         position_embedding_type="rope",
         rotary_base=500000,
-        # Llama 3 RoPE frequency scaling (factor 8, low/high frequency factors 1 and 4,
-        # original context 8192)
+        # Llama 3 RoPE frequency scaling: factor 8, low/high frequency factors 1 and 4,
+        # original context 8192.
         rope_scaling=True,
         rope_scaling_factor=8.0,
         share_embeddings_and_output_weights=False,
+        # Bridge's userbuffers_bf16_h100_h16384_tp8_cp2_mbs1_seqlen8192 preset.
+        tp_comm_overlap_cfg=copy.deepcopy(_USERBUFFERS_BF16_H100_H16384_TP8_CP2_MBS1_SEQLEN8192),
     )
-
-    # Tokenizer - uses NullTokenizer with model vocab_size
-    cfg.tokenizer.tokenizer_type = "NullTokenizer"
-    cfg.tokenizer.tokenizer_model = None
-    cfg.tokenizer.vocab_size = cfg.model.vocab_size
-
-    # Dataset config - mock data by default. To train on tokenized data, set the blend to
-    # paths and optional weights, e.g. (["path/to/data1", "path/to/data2"], [0.2, 0.8]).
-    cfg.data.dataset.blend = None
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataset.sequence_length = 131072
-
-    # Parallelism settings
-    cfg.model.tensor_model_parallel_size = 8
-    cfg.model.pipeline_model_parallel_size = 8
-    cfg.model.pipeline_model_parallel_layout = None
-    cfg.model.pipeline_dtype = torch.bfloat16
-    cfg.model.virtual_pipeline_model_parallel_size = 2
-    cfg.model.context_parallel_size = 4
-    cfg.model.sequence_parallel = True
-    cfg.model.seq_length = 131072
-    # Free each stage's sent activations, as Bridge's GPT provider and MLM's CLI training do.
-    cfg.model.deallocate_pipeline_outputs = True
-
-    # Large model specific pipeline split configurations
-    cfg.model.account_for_embedding_in_pipeline_split = True
-    cfg.model.account_for_loss_in_pipeline_split = True
-
-    # Training config
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
     cfg.validation.eval_interval = 2000
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-
-    # Scheduler config
-    cfg.scheduler.lr_warmup_iters = 2000
-
-    # Logger config
-    cfg.logger.log_timers_to_tensorboard = True
-
-    # TE (Transformer Engine)
-    cfg.model.transformer_impl = "transformer_engine"
-
-    # CUDA Graph
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
-    # Kernel selections
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-    # Memory saving (recompute & offloading)
-    cfg.model.recompute_granularity = None
-    cfg.model.recompute_modules = None
-    cfg.model.fine_grained_activation_offloading = False
-    cfg.model.offload_modules = None
-
-    # Mixed precision - BF16 parameters and pipeline communication, FP32 gradient reduction.
-    # Native configs keep precision on the model; the optimizer copies it during finalization.
-    cfg.model.bf16 = True
-    cfg.model.params_dtype = torch.bfloat16
-
-    # Optimizer precision settings
-    cfg.optimizer.use_precision_aware_optimizer = False
-    cfg.optimizer.main_grads_dtype = torch.float32
-    cfg.optimizer.main_params_dtype = torch.float32
-    cfg.optimizer.exp_avg_dtype = torch.float32
-    cfg.optimizer.exp_avg_sq_dtype = torch.float32
-    # The scheduler applies this constant weight decay every step (Bridge's scheduler value).
+    # Bridge's scheduler applies this constant weight decay every step.
     cfg.optimizer.weight_decay = 0.033
-
-    # Checkpoint config
-    cfg.checkpoint.save_interval = 500
-    # cfg.checkpoint.save and cfg.checkpoint.load are set in _pretrain_common. To override them, set
-    # them here. Ex: cfg.checkpoint.save = "path/to/save"
-
-    # DDP config. The distributed optimizer and parameter-gather overlap are optimizer
-    # settings; finalization copies them to DDP. Bridge's communication-overlap setup turns
-    # data-parallel overlap off at this recipe's data-parallel size of 1.
-    cfg.optimizer.use_distributed_optimizer = True
+    # Bridge turns data-parallel overlap off at this layout's data-parallel size of 1.
     cfg.optimizer.overlap_param_gather = False
+    cfg.scheduler.lr_warmup_iters = 2000
     cfg.ddp.overlap_grad_reduce = False
-    cfg.ddp.check_for_nan_in_grad = True
-    cfg.ddp.use_megatron_fsdp = False
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "no_shard"
-
-    # Communication overlap for 405B: tensor-parallel overlap with Bridge's
-    # userbuffers_bf16_h100_h16384_tp8_cp2_mbs1_seqlen8192 preset. Pipeline sends and receives
-    # overlap with compute across the interleaved stages.
-    cfg.model.tp_comm_overlap = True
-    cfg.model.tp_comm_overlap_cfg = copy.deepcopy(
-        _USERBUFFERS_BF16_H100_H16384_TP8_CP2_MBS1_SEQLEN8192
-    )
-    cfg.model.overlap_p2p_comm = True
-    cfg.model.batch_p2p_comm = False
-
+    cfg.data.dataset.sequence_length = 131072
+    cfg.data.dataloader.num_workers = 8
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
     return cfg
 
 
@@ -2008,11 +1119,9 @@ def llama31_405b_pretrain_256gpu_h100_bf16_deterministic_config() -> PretrainCon
     deterministic_mode is on.
     """
     cfg = llama31_405b_pretrain_256gpu_h100_bf16_config()
-
-    # Deterministic mode: no fused cross-entropy, and no tensor-parallel communication overlap,
-    # whose NCCL collectives are not deterministic.
+    # No fused cross-entropy, and no tensor-parallel communication overlap, whose NCCL
+    # collectives are not deterministic.
     cfg.model.deterministic_mode = True
     cfg.model.cross_entropy_loss_fusion = False
     cfg.model.tp_comm_overlap = False
-
     return cfg
