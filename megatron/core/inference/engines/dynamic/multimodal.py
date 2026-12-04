@@ -727,9 +727,6 @@ class MultimodalRequestMixin:
 
         if has_images:
             inference_wrapper = self.controller.inference_wrapped_model
-            media_token_id = inference_wrapper.resolve_media_token_id(
-                self.controller.tokenizer, modality
-            )
 
             # Compute per-media embedding counts.
             media_item_embedding_counts = inference_wrapper.get_embedding_tokens_per_media_item(
@@ -742,6 +739,9 @@ class MultimodalRequestMixin:
                 mask_tensor = inference_wrapper.build_preexpanded_media_token_mask(tokens, modality)
                 expected_embedding_count = int((mask_tensor >= 0).sum().item())
             else:
+                media_token_id = inference_wrapper.resolve_media_token_id(
+                    self.controller.tokenizer, modality
+                )
                 prefix_tokens = None
                 suffix_media_metadata = None
                 if prefix_stitching_metadata is not None:

@@ -47,6 +47,8 @@ from .common import (
     build_usage,
     failed_requests_response,
     generation_finish_reason,
+    get_media_token_ids,
+    get_token_id,
     parse_sampling_params,
     parse_stream_options,
     reply_prompt_length,
@@ -700,15 +702,10 @@ def _contains_model_media_token(
     token_ids, tokenizer, multimodal_prompt_config: MultimodalPromptConfig
 ):
     """Whether exact prior model tokens still reference image/video embeddings."""
-    if not isinstance(token_ids, list) or not hasattr(tokenizer, "convert_tokens_to_ids"):
+    if not isinstance(token_ids, list):
         return False
 
-    media_token_ids = set()
-    for modality in ("image", "video"):
-        spec = multimodal_prompt_config.get_spec(modality)
-        token_id = tokenizer.convert_tokens_to_ids(spec.model_token)
-        if token_id is not None and token_id != getattr(tokenizer, "unk_token_id", None):
-            media_token_ids.add(int(token_id))
+    media_token_ids = get_media_token_ids(tokenizer, multimodal_prompt_config)
     return any(type(token_id) is int and token_id in media_token_ids for token_id in token_ids)
 
 
@@ -765,13 +762,7 @@ def _tokenize_with_media_slots(
         )
         # Get the model media token ID.
         spec = multimodal_prompt_config.get_spec(modality)
-        resolved_id = (
-            chat_tok.convert_tokens_to_ids(spec.model_token)
-            if hasattr(chat_tok, "convert_tokens_to_ids")
-            else None
-        )
-        if resolved_id == getattr(chat_tok, "unk_token_id", None):
-            resolved_id = None
+        resolved_id = get_token_id(chat_tok, spec.model_token)
         if resolved_id is None:
             raise ValueError(f"Tokenizer does not define media token {spec.model_token!r}.")
         # Add the media prefix, e.g. <img>.
@@ -1447,6 +1438,10 @@ try:
         # copy, since HF tokenizers are not thread-safe. Callers that build the app config directly
         # register no copy, so the shared tokenizer is the fallback.
         chat_tok = _chat_tokenizer(tokenizer)
+        if multi_modal_data is not None:
+            multi_modal_data["expandable_token_ids"] = get_media_token_ids(
+                chat_tok, multimodal_prompt_config
+            )
         renderer = _TemplateRenderer(
             current_app.config.get('tokenize_executor'),
             _chat_tokenizer(current_app.config.get('tokenizer_copy', tokenizer)),

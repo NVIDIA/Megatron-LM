@@ -17,6 +17,7 @@ from .common import (
     build_usage,
     failed_requests_response,
     generation_finish_reason,
+    get_media_token_ids,
     parse_sampling_params,
     parse_stream_options,
     reply_prompt_length,
@@ -237,6 +238,10 @@ try:
             )
             echo = extras["echo"]
             multi_modal_data = parse_multi_modal_data(req)
+            if multi_modal_data is not None:
+                multi_modal_data["expandable_token_ids"] = get_media_token_ids(
+                    tokenizer, current_app.config['multimodal_prompt_config']
+                )
         except (ValueError, TypeError) as e:
             return f"Invalid sampling parameter: {e}", 400
 

@@ -7,7 +7,7 @@ import struct
 import time
 import uuid
 import warnings
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any, Dict, List, Optional, Protocol, Tuple, Union
@@ -312,6 +312,9 @@ def serialize_multimodal_data(multi_modal_data: Any) -> Optional[Dict[str, Any]]
     Audio:
         Audio does not yet have any supported data preprocessing or modeling
         formats.
+
+    ``"expandable_token_ids"`` optionally lists the compact media token IDs the engine
+    expands, which the client collapses when hashing the prompt for routing.
     """
     if multi_modal_data is None:
         return None
@@ -323,7 +326,12 @@ def serialize_multimodal_data(multi_modal_data: Any) -> Optional[Dict[str, Any]]
     if not isinstance(multi_modal_data, dict):
         raise TypeError(f"multi_modal_data must be a dict or None, got {type(multi_modal_data)}.")
 
-    unsupported = set(multi_modal_data) - {"image", "video", "media_tokens_preexpanded"}
+    unsupported = set(multi_modal_data) - {
+        "image",
+        "video",
+        "media_tokens_preexpanded",
+        "expandable_token_ids",
+    }
     if "media_cache_keychain" in unsupported:
         raise ValueError(
             "multi_modal_data['media_cache_keychain'] is internal and must not be "
@@ -350,6 +358,16 @@ def serialize_multimodal_data(multi_modal_data: Any) -> Optional[Dict[str, Any]]
             f"got {type(media_tokens_preexpanded)}."
         )
     metadata = {"media_tokens_preexpanded": True} if media_tokens_preexpanded else {}
+    expandable_token_ids = multi_modal_data.get("expandable_token_ids")
+    if expandable_token_ids is not None:
+        if not isinstance(expandable_token_ids, Collection) or any(
+            type(token_id) is not int for token_id in expandable_token_ids
+        ):
+            raise TypeError(
+                "multi_modal_data['expandable_token_ids'] must be a collection of ints, "
+                f"got {expandable_token_ids!r}."
+            )
+        metadata["expandable_token_ids"] = sorted(expandable_token_ids)
 
     # Serialize.
     raw_items = _normalize_raw_media_items(modality_data)
@@ -595,6 +613,28 @@ class Status(Enum):
 # =========================================================================
 # Hash computation for prefix caching
 # =========================================================================
+
+
+def compute_routing_block_hashes(
+    tokens: Union[torch.Tensor, Sequence[int]],
+    block_size: int,
+    expandable_token_ids: Optional[Collection[int]] = None,
+) -> List[int]:
+    """Block hashes used for prefix-affinity routing, shared by the client and coordinator.
+
+    Runs of ``expandable_token_ids`` are collapsed to one token.
+    """
+    token_list = tokens.tolist() if isinstance(tokens, torch.Tensor) else list(tokens)
+    if expandable_token_ids:
+        # Remove engine-expandable media placeholder tokens, which appear in subsequent
+        # turns differently than the initial turn when prefix-stitching and ends up
+        # turn-lagging the affinity score.
+        token_list = [
+            token
+            for i, token in enumerate(token_list)
+            if i == 0 or token not in expandable_token_ids or token != token_list[i - 1]
+        ]
+    return compute_block_hashes_batched(torch.tensor(token_list, dtype=torch.int64), block_size)
 
 
 def compute_block_hashes_batched(

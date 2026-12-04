@@ -90,6 +90,7 @@ def make_coordinator_direct(
     coordinator._hash_assignment_counter = 0
     coordinator._media_cache_affinity = OrderedDict()
     coordinator._media_cache_affinity_max_entries = 65536
+    coordinator._media_affinity_expiry = deque()
 
     sorted_identities = sorted(coordinator.identities_of_data_parallel_ranks)
     coordinator.identity_to_rank_index = {

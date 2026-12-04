@@ -217,6 +217,7 @@ class _ToyInferenceService:
         request_id = self._request_id
         try:
             self.last_wire_data = serialize_multimodal_data(multi_modal_data)
+            self.last_wire_data.pop("expandable_token_ids", None)
             media_cache_keychain = self.last_wire_data["media_cache_keychain"]
             request_hashes = self.coordinator.compute_request_hashes(prompt)
             selected_rank = self.coordinator.get_best_data_parallel_rank(

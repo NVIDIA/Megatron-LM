@@ -245,10 +245,8 @@ class NemotronOmniInferenceWrapper(MultimodalInferenceWrapperMixin, GPTInference
         model_attributes = vars(self._model_module)
         if "patch_dim" in model_attributes:
             self._patch_dim = model_attributes["patch_dim"]
-        vision_model = model_attributes.get("vision_model")
-        self._temporal_patch_size = (
-            vars(vision_model).get("temporal_patch_dim", 1) if vision_model is not None else 1
-        )
+        vision_model = getattr(self._model_module, "vision_model", None)
+        self._temporal_patch_size = getattr(vision_model, "temporal_patch_dim", 1)
         self._video_prompt_spec = self.multimodal_prompt_config.video_spec
         self._video_temporal_expansion = self._video_prompt_spec.expansion_mode == "temporal_patch"
 

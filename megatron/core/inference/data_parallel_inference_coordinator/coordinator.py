@@ -25,7 +25,7 @@ from megatron.core.inference.headers import Headers, UnknownHeaderError
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     Status,
-    compute_block_hashes_batched,
+    compute_routing_block_hashes,
 )
 from megatron.core.inference.routing import select_engine
 from megatron.core.inference.sampling_params import SamplingParams
@@ -284,6 +284,7 @@ class DataParallelInferenceCoordinator:
         self._hash_expiry: deque = deque()
         self._media_cache_affinity: OrderedDict[tuple[str, ...], dict[bytes, float]] = OrderedDict()
         self._media_cache_affinity_max_entries = _DEFAULT_MEDIA_CACHE_AFFINITY_MAX_ENTRIES
+        self._media_affinity_expiry: deque = deque()
 
         # Clients that have completed the CONNECT handshake.
         self.known_clients = set()
@@ -316,6 +317,7 @@ class DataParallelInferenceCoordinator:
         assigned_identities = self._media_cache_affinity.pop(media_cache_keychain, {})
         assigned_identities[identity] = now
         self._media_cache_affinity[media_cache_keychain] = assigned_identities
+        self._media_affinity_expiry.append((now, media_cache_keychain, identity))
         if len(self._media_cache_affinity) > self._media_cache_affinity_max_entries:
             self._media_cache_affinity.popitem(last=False)
 
@@ -323,15 +325,17 @@ class DataParallelInferenceCoordinator:
 
     def _expire_media_affinity(self, now):
         """Prune media-engine assignments that exceed the cache TTL."""
-        for media_cache_keychain, assigned_identities in list(self._media_cache_affinity.items()):
-            assigned_identities = {
-                assigned_identity: timestamp
-                for assigned_identity, timestamp in assigned_identities.items()
-                if now - timestamp <= self.prefix_cache_ttl_seconds
-            }
-            if assigned_identities:
-                self._media_cache_affinity[media_cache_keychain] = assigned_identities
-            else:
+        ttl = self.prefix_cache_ttl_seconds
+        while self._media_affinity_expiry:
+            touched, media_cache_keychain, identity = self._media_affinity_expiry[0]
+            if now - touched <= ttl:
+                break
+            self._media_affinity_expiry.popleft()
+            assigned_identities = self._media_cache_affinity.get(media_cache_keychain)
+            if assigned_identities is None or assigned_identities.get(identity) != touched:
+                continue
+            del assigned_identities[identity]
+            if not assigned_identities:
                 del self._media_cache_affinity[media_cache_keychain]
 
     def _register_rank_identity(self, identity):
@@ -546,16 +550,9 @@ class DataParallelInferenceCoordinator:
             tokens = self.tokenizer.tokenize(prompt)
         else:
             tokens = list(prompt)
-        # Remove engine-expandable media placeholder tokens, which appear in subsequent
-        # turns differently than the initial turn when prefix-stitching and ends up
-        # turn-lagging the affinity score.
-        tokens_reduced = [
-            token
-            for i, token in enumerate(tokens)
-            if i == 0 or token not in self.expandable_token_ids or token != tokens[i - 1]
-        ]
-        token_tensor = torch.tensor(tokens_reduced, dtype=torch.int64)
-        return compute_block_hashes_batched(token_tensor, self.block_size_tokens)
+        return compute_routing_block_hashes(
+            tokens, self.block_size_tokens, self.expandable_token_ids
+        )
 
     def get_best_data_parallel_rank(
         self, request_hashes, media_cache_keychain: tuple[str, ...] | None = None
