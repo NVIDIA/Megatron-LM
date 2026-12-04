@@ -36,7 +36,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.quantized_dbu
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
 from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import complete_fsdp_unit_backward
-from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_mse
+from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_model
 
 
 class TinyModel(nn.Module):
@@ -277,6 +277,7 @@ def test_local_accumulation_matches_reference(
     model = nn.Linear(8, 8 * setup.world_size, bias=False, device=setup.device)
     reference = nn.Linear(8, 8 * setup.world_size, bias=False, device=setup.device)
     reference.load_state_dict(model.state_dict())
+    reference.weight.register_hook(lambda grad: grad * grad_scale)
     context = FsdpContext(
         device=setup.device, runtime_policy=RuntimePolicy(overlap_outer_communication=True)
     )
@@ -301,7 +302,7 @@ def test_local_accumulation_matches_reference(
     )
     microbatches = tuple(zip(inputs.unbind(), targets.unbind()))
 
-    actual_losses = train_mse(
+    actual_losses = train_model(
         model,
         optimizer,
         microbatches,
@@ -309,12 +310,11 @@ def test_local_accumulation_matches_reference(
         set_to_none=set_to_none,
         finalization_mode=gradient_finalization_mode,
     )
-    expected_losses = train_mse(
+    expected_losses = train_model(
         reference,
         reference_optimizer,
         microbatches,
         set_to_none=set_to_none,
-        grad_scale=grad_scale,
     )
     torch.testing.assert_close(torch.stack(actual_losses), torch.stack(expected_losses))
 

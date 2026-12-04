@@ -36,7 +36,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement imp
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
 from tests.unit_tests.distributed.mfsdp_v2.profiler_utils import collect_linked_event_groups
-from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_mse
+from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_model
 
 logger = logging.getLogger(__name__)
 
@@ -443,8 +443,8 @@ def test_losses_match_baseline(
     target = torch.randn(num_microbatches, micro_batch_size, dim, device=device)
     microbatches = tuple(zip(x.unbind(), target.unbind()))
 
-    baseline_losses = train_mse(baseline, baseline_optimizer, microbatches, set_to_none=set_to_none)
-    sharded_losses = train_mse(
+    baseline_losses = train_model(baseline, baseline_optimizer, microbatches, set_to_none=set_to_none)
+    sharded_losses = train_model(
         model, optimizer, microbatches, context=context, set_to_none=set_to_none
     )
 
@@ -889,8 +889,8 @@ def test_fully_shard_tensor_atomic_losses_match_baseline(
     target = torch.randn(num_microbatches, 2, 4, device=device)
     microbatches = tuple(zip(x.unbind(), target.unbind()))
 
-    baseline_losses = train_mse(baseline, baseline_optimizer, microbatches)
-    sharded_losses = train_mse(model, optimizer, microbatches, context=context)
+    baseline_losses = train_model(baseline, baseline_optimizer, microbatches)
+    sharded_losses = train_model(model, optimizer, microbatches, context=context)
     torch.testing.assert_close(
         torch.stack(sharded_losses),
         torch.stack(baseline_losses),

@@ -2,7 +2,7 @@
 
 """Training helpers for the standalone MFSDP v2 tests."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 
 import torch
@@ -15,18 +15,18 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 )
 
 
-def train_mse(
+def train_model(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
     microbatches: Sequence[tuple[torch.Tensor, torch.Tensor]],
     *,
+    loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = nn.functional.mse_loss,
     context: FsdpContext | None = None,
     num_steps: int = 5,
     set_to_none: bool = True,
-    grad_scale: float = 1.0,
     finalization_mode: GradientFinalizationMode = GradientFinalizationMode.REDUCE_OUTER_AND_WAIT,
 ) -> list[torch.Tensor]:
-    """Train fixed MSE microbatches and return detached, unscaled losses.
+    """Train on fixed microbatches and return detached, unscaled losses.
 
     This emulates the training loop a standalone MFSDP user would write outside Megatron.
     Without an FSDP context, average reference gradients after the last microbatch.
@@ -45,9 +45,9 @@ def train_mse(
                 context.finalize_gradients(mode=mode) if context is not None else nullcontext()
             )
             with finalization:
-                loss = torch.nn.functional.mse_loss(model(inputs), targets)
+                loss = loss_fn(model(inputs), targets)
                 losses.append(loss.detach())
-                (loss / num_microbatches * grad_scale).backward()
+                (loss / num_microbatches).backward()
         if context is None:
             for parameter in model.parameters():
                 dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG)
