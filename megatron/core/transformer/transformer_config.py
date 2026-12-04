@@ -5527,6 +5527,11 @@ class TransformerConfig(ModelParallelConfig):
                     f"'min-memory-torch', 'reference'); got {self.dsa_kernel_backend!r}. "
                     "'tilelang' and 'cudnn' select fused kernels and are MLA-only."
                 )
+                assert not self.batch_invariant_mode or min_memory_dsa_backend, (
+                    "Batch-invariant DSA over GQA shares its routing and attention kernels "
+                    "with inference through a min-memory dsa_kernel_backend; got "
+                    f"{self.dsa_kernel_backend!r}."
+                )
                 # DSA over MLA supports CP/SP (upstream gates CP on cp_comm_type=allgather
                 # below). The GQA path has no CP support yet; sequence parallelism is supported
                 # in both training (including min-memory backends) and dynamic-batching inference.
