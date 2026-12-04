@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from megatron.core.dist_checkpointing import ShardedTensor, load, save
+from megatron.core.dist_checkpointing import ShardedTensor, load, save, validation
 from megatron.core.dist_checkpointing.core import CheckpointingException
 from megatron.core.dist_checkpointing.validation import (
     save_integrity_manifest,
@@ -133,4 +133,27 @@ class TestIntegrity:
             torch.distributed.barrier()
 
             with pytest.raises(CheckpointingException):
+                verify_integrity_manifest(ckpt_dir)
+
+    def test_verify_integrity_manifest_unexpected_error_on_rank0(
+        self, init_model_parallel, tmp_path_dist_ckpt, monkeypatch
+    ):
+        # A non-CheckpointingException (and non-OSError) raised while hashing on rank 0
+        # must still be broadcast, so every rank raises CheckpointingException.
+        with TempNamedDir(
+            tmp_path_dist_ckpt / 'test_verify_integrity_manifest_unexpected_error', sync=True
+        ) as ckpt_dir:
+            if torch.distributed.get_rank() == 0:
+                with open(Path(ckpt_dir / "metadata.json"), "w") as f:
+                    json.dump({"test_metadata": 1}, f)
+                save_integrity_manifest(ckpt_dir)
+            torch.distributed.barrier()
+
+            def _raise_runtime_error(file_path):
+                raise RuntimeError("simulated hashing failure")
+
+            # Only rank 0 reads the manifest and hashes files, so the patch matters there.
+            monkeypatch.setattr(validation, "_compute_file_hash", _raise_runtime_error)
+
+            with pytest.raises(CheckpointingException, match="simulated hashing failure"):
                 verify_integrity_manifest(ckpt_dir)
