@@ -20,6 +20,7 @@ from ..utils import is_te_min_version
 from .grad_scaler import MegatronGradScaler
 from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
 from .optimizer_config import OptimizerConfig
+from .param_norm_constraints import get_param_norm_recipe
 
 
 def count_replication(tensor: DTensor) -> int:
@@ -132,6 +133,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             raise ValueError(
                 "MFSDP v2 does not currently support layer-wise distributed optimizer."
             )
+        # MFSDP v2 rebinds parameters without the word-embedding marker, as v1 does.
+        if get_param_norm_recipe(config) is not None:
+            raise ValueError("embedding_min_norm is not supported with Megatron FSDP")
 
     @override
     def state_dict(self):

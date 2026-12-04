@@ -51,14 +51,14 @@ from tests.unit_tests.test_utilities import Utils
     ],
 )
 def test_sample_counts_without_model_or_runtime(monkeypatch, overrides, phase, iteration, expected):
-    train = TrainingConfig(train_iters=10, train_samples=80, global_batch_size=8)
+    train = TrainingConfig(
+        train_iters=10, train_samples=80, global_batch_size=8, phase_transition_iterations=phase
+    )
     validation = ValidationConfig(eval_iters=2, eval_interval=5, **overrides)
     for name in ("get_args", "get_run_config", "get_train_state"):
         monkeypatch.setattr(training, name, Mock(side_effect=AssertionError("runtime access")))
     assert (
-        training.calculate_train_valid_test_num_samples(
-            train, validation, phase_transition_iterations=phase, iteration=iteration
-        )
+        training.calculate_train_valid_test_num_samples(train, validation, iteration=iteration)
         == expected
     )
     assert train.train_iters == 10
@@ -69,18 +69,26 @@ def mock_train_valid_test_datasets_provider(train_val_test_num_samples):
     return iter([1]), iter([2]), iter([3])
 
 
-@pytest.mark.parametrize("state", [None, SimpleNamespace(iteration=0)])
-def test_sample_counts_before_training_state(monkeypatch, run_config, state):
+@pytest.mark.parametrize(
+    "state,phases,expected_train",
+    [
+        (None, None, 80),
+        (SimpleNamespace(iteration=0), None, 80),
+        (SimpleNamespace(iteration=6), [5], 40),
+    ],
+)
+def test_sample_counts_before_training_state(
+    monkeypatch, run_config, state, phases, expected_train
+):
     run_config.train.train_iters = 10
     run_config.train.train_samples = 80
     run_config.train.global_batch_size = 8
+    run_config.train.phase_transition_iterations = phases
     run_config.validation.eval_iters = 2
     run_config.validation.eval_interval = 5
-    monkeypatch.setattr(
-        training, "get_args", lambda: SimpleNamespace(phase_transition_iterations=None)
-    )
+    monkeypatch.setattr(training, "get_args", Mock(side_effect=AssertionError("CLI args read")))
     monkeypatch.setattr(training, "get_train_state", lambda: state)
-    assert training.get_train_valid_test_num_samples() == (80, 48, 16)
+    assert training.get_train_valid_test_num_samples() == (expected_train, 48, 16)
 
 
 @pytest.mark.parametrize("enabled", [None, False, True])
@@ -616,16 +624,8 @@ class TestPackedSampleAccounting:
         assert train.train_iters == expected_iters
         assert calculator.get_current_global_batch_size() == (8 if schedule else 16)
 
-    @pytest.mark.parametrize(
-        "args,error,match",
-        [
-            (None, AssertionError, "args is not initialized"),
-            (SimpleNamespace(), AttributeError, "seq_length"),
-        ],
-    )
-    def test_sample_schedule_requires_sequence_length_args(
-        self, sample_schedule_state, args, error, match
-    ):
+    @pytest.mark.parametrize("args", [None, SimpleNamespace()])
+    def test_sample_schedule_uses_explicit_sequence_length(self, sample_schedule_state, args):
         from megatron.training.config import container
 
         set_args(args)
@@ -636,8 +636,8 @@ class TestPackedSampleAccounting:
             step_batch_size_schedule="0:8 32:16",
         )
 
-        with pytest.raises(error, match=match):
-            container.update_train_iters(train)
+        container.update_train_iters(train, seq_length=4)
+        assert train.train_iters == 3
 
     def test_sample_schedule_counts_iterations_before_calculator_init(self, sample_schedule_state):
         """65 samples on 0:8 32:16 is 7 iterations, and startup can still init afterwards."""
@@ -687,7 +687,7 @@ class TestPackedSampleAccounting:
         assert get_current_global_batch_size() == 32
 
     def test_sample_schedule_counts_token_thresholds_from_seq_length(self, sample_schedule_state):
-        """Token thresholds use args.seq_length: 32 tokens at length 4 is 8 samples."""
+        """Token thresholds use the supplied length: 32 tokens at length 4 is 8 samples."""
         from megatron.training.config import container
 
         set_args(SimpleNamespace(seq_length=4))
@@ -697,13 +697,14 @@ class TestPackedSampleAccounting:
             train_samples=32,
             step_batch_size_schedule="0:8 32:16",
         )
-        container.update_train_iters(train)
+        container.update_train_iters(train, seq_length=4)
         # Threshold 32 tokens is 8 samples, then batches of 16: 8 + 16 + 16.
         assert train.train_iters == 3
 
     def test_scheduler_steps_follow_sample_schedule_before_calculator_init(
         self, run_config, sample_schedule_state
     ):
+        run_config.model.transformer.max_seq_length_per_sample = 1
         run_config.train = TrainingConfig(
             micro_batch_size=2,
             global_batch_size=16,
