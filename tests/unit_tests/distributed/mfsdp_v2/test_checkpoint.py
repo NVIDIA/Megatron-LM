@@ -592,6 +592,7 @@ def test_ep_fsdp_checkpoint_roundtrip(
                 ),
                 [model],
                 use_gloo_process_groups=False,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
             return model, optimizer
 

@@ -34,6 +34,7 @@ from .optimizer import (
     MegatronOptimizer,
     _get_param_grad_norm_group,
     _validate_grad_norm_group,
+    _warn_grad_stats_reduced_over_world,
     set_duplicate_filter_groups,
 )
 from .optimizer_config import OptimizerConfig, validate_layer_wise_param_layout
@@ -679,6 +680,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
 
         self.pg_collection = pg_collection
         self.grad_stats_parallel_group = getattr(pg_collection, 'intra_dist_opt', None)
+        if self.grad_stats_parallel_group is None:
+            # The gradient-norm and zero-count reductions of this class read the attribute
+            # directly, so the fallback to WORLD is reported here, once.
+            _warn_grad_stats_reduced_over_world(type(self).__name__)
 
         # DDP owns the parameter-gather schedule. Heterogeneous modules can carry different
         # overlap policies, so use the wrapped chunks' DDP config just like DistributedOptimizer.
@@ -784,7 +789,11 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 ):
                     wrapper = GraphedGradCopyFloat16Optimizer
                 optimizers[i] = wrapper(
-                    opt, config, None, init_state_fn_list[i] if init_state_fn_list else None
+                    opt,
+                    config,
+                    None,
+                    init_state_fn_list[i] if init_state_fn_list else None,
+                    pg_collection=self.pg_collection,
                 )
                 # Whole-param layouts publish quantized params as Q(bf16(master)) (see
                 # allgather_params); the step's master-to-model copy matches that.
