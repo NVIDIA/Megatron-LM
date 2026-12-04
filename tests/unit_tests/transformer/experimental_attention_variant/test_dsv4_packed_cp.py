@@ -10,6 +10,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from megatron.core.extensions.te_batched_linear import TEBatchedLinear
 from megatron.core.extensions.transformer_engine import HAVE_TE, TELinear
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -158,7 +159,13 @@ def _run_attention(model, hidden, grad, packed, *, documents=None, cp_group=None
     """Collect real TE FP32 wgrads, or ordinary grads when fusion is disabled."""
     fused_weights = set()
     for module in model.modules():
-        if isinstance(module, TELinear) and module.fuse_wgrad_accumulation:
+        fused_linear = isinstance(module, TELinear) and module.fuse_wgrad_accumulation
+        fused_batched_linear = (
+            TEBatchedLinear is not None
+            and isinstance(module, TEBatchedLinear)
+            and module._accumulate_into_main_grad
+        )
+        if fused_linear or fused_batched_linear:
             module.weight.main_grad = torch.zeros_like(module.weight, dtype=torch.float32)
             fused_weights.add(id(module.weight))
     hidden = hidden.detach().clone().requires_grad_()
