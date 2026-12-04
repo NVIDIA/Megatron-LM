@@ -15,6 +15,7 @@ from megatron.bridge.recipes.utils.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing_samples,
     distributed_muon_with_cosine_annealing,
 )
+from megatron.core._rank_utils import safe_get_world_size
 from megatron.core.datasets.gpt_dataset import GPTDataset, MockGPTDataset
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.transformer import TransformerConfig
@@ -82,13 +83,15 @@ def test_recipe_edits_survive_validation_serialization_and_finalization(
 @pytest.mark.parametrize("mode", ["adam-iters", "adam-samples", "muon-iters"])
 def test_recipe_scheduler_reaches_warmup_peak_and_decay_floor(mode):
     cfg = make_recipe()
+    # CI runs these config-only checks on every rank; keep the batch valid for that layout.
+    world_size = safe_get_world_size()
     kwargs = dict(weight_decay=0.17, max_lr=1e-3)
     if mode == "adam-samples":
         cfg.optimizer, cfg.scheduler = distributed_fused_adam_with_cosine_annealing_samples(
-            lr_warmup_samples=40, **kwargs
+            lr_warmup_samples=40 * world_size, **kwargs
         )
         cfg.train.train_iters = None
-        cfg.train.train_samples = 400
+        cfg.train.train_samples = 400 * world_size
     elif mode == "muon-iters":
         # The factory's default warmup must leave room for the resolved decay horizon.
         cfg.optimizer, cfg.scheduler = distributed_muon_with_cosine_annealing(**kwargs)
@@ -98,7 +101,7 @@ def test_recipe_scheduler_reaches_warmup_peak_and_decay_floor(mode):
             lr_warmup_iters=10, lr_decay_iters=None, **kwargs
         )
         cfg.train.train_iters = 100
-    cfg.train.global_batch_size = 4
+    cfg.train.global_batch_size = 4 * world_size
     cfg.finalize()
     if mode == "muon-iters":
         assert cfg.optimizer.optimizer == "muon"
@@ -121,9 +124,9 @@ def test_recipe_scheduler_reaches_warmup_peak_and_decay_floor(mode):
         use_checkpoint_opt_param_scheduler=False,
         override_opt_param_scheduler=True,
     )
-    scheduler.step(8000 if mode == "muon-iters" else 40)
+    scheduler.step((8000 if mode == "muon-iters" else 40) * world_size)
     assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
-    scheduler.step(32000 if mode == "muon-iters" else 360)
+    scheduler.step((32000 if mode == "muon-iters" else 360) * world_size)
     assert optimizer.param_groups[0]["lr"] == pytest.approx(0.0 if mode == "muon-iters" else 1e-4)
     assert optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.17)
 
@@ -149,17 +152,18 @@ def test_wsd_recipe_builds_scheduler_and_reaches_min_lr(
         cfg.scheduler.lr_wsd_decay_iters = anneal_iters
     # Set the training horizon after creating the recipe; resolve it only at finalization.
     cfg.train.train_iters = 10000
-    cfg.train.global_batch_size = 4
+    world_size = safe_get_world_size()
+    cfg.train.global_batch_size = 4 * world_size
     cfg.finalize()
     monkeypatch.setattr(training, "get_run_config", lambda: cfg)
     monkeypatch.setattr(training, "get_args", lambda: SimpleNamespace())
     optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=cfg.optimizer.lr)
     scheduler = training.get_optimizer_param_scheduler(optimizer)
-    assert scheduler.lr_decay_steps == expected_decay_steps
-    assert scheduler.wsd_decay_steps == expected_anneal_steps
-    scheduler.step(8000)
+    assert scheduler.lr_decay_steps == expected_decay_steps * world_size
+    assert scheduler.wsd_decay_steps == expected_anneal_steps * world_size
+    scheduler.step(8000 * world_size)
     assert optimizer.param_groups[0]["lr"] == pytest.approx(cfg.optimizer.lr)
-    scheduler.step(expected_decay_steps - 8000)
+    scheduler.step((expected_decay_steps - 8000) * world_size)
     assert optimizer.param_groups[0]["lr"] == pytest.approx(cfg.optimizer.min_lr)
 
 
