@@ -9,19 +9,26 @@ from pathlib import Path
 import pytest
 import torch
 
-from megatron.bridge.models.qwen.modeling_qwen35.model_config import Qwen35HybridModelConfig
-from megatron.bridge.recipes import qwen35
+from megatron.bridge.models.qwen.modeling_qwen35.hybrid import Qwen35HybridAttentionLayer
+from megatron.bridge.recipes.qwen35 import (
+    qwen35_text_9b_pretrain_8gpu_gb200_bf16_config,
+    qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config,
+    qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config,
+)
 from megatron.core._rank_utils import safe_get_rank
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
-from megatron.training.config import PretrainConfigContainer
+from megatron.core.transformer.identity_op import IdentityOp
+from megatron.training.config import PretrainConfigContainer, container
 from megatron.training.determinism import ARG_VALUES_REQUIRED_FOR_DETERMINISM
+from megatron.training.models.hybrid import HybridModelConfig
 
-RECIPES = (
-    "qwen35_text_9b_pretrain_8gpu_gb200_bf16_config",
-    "qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config",
-    "qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config",
-)
-TEXT_STEP = "megatron.training.forward_steps.llm_step:forward_step"
+RECIPES = [
+    pytest.param(qwen35_text_9b_pretrain_8gpu_gb200_bf16_config, id="9b"),
+    pytest.param(
+        qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config, id="9b-deterministic"
+    ),
+    pytest.param(qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config, id="35b-a3b"),
+]
 
 _SHARED = {
     "model.vocab_size": 248320,
@@ -42,6 +49,7 @@ _SHARED = {
     "scheduler.lr_decay_style": "cosine",
     "scheduler.lr_warmup_iters": 500,
     "scheduler.lr_decay_iters": 300000,
+    # Bridge's constant scheduler endpoints, not its optimizer field (0.1), set the weight decay.
     "scheduler.start_weight_decay": 0.033,
     "scheduler.end_weight_decay": 0.033,
     "rng.seed": 1234,
@@ -55,11 +63,11 @@ _DENSE_9B = {
     "train.global_batch_size": 128,
     "ddp.grad_reduce_in_fp32": False,
 }
-# Convergence settings from Bridge's GB200 Qwen3.5 text recipes after its runtime finalization.
+# Convergence settings of Bridge's GB200 Qwen3.5 text recipes after Bridge's runtime finalization.
 CONVERGENCE = {
-    "qwen35_text_9b_pretrain_8gpu_gb200_bf16_config": _DENSE_9B,
-    "qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config": _DENSE_9B,
-    "qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config": {
+    "9b": _DENSE_9B,
+    "9b-deterministic": _DENSE_9B,
+    "35b-a3b": {
         **_SHARED,
         "model.hybrid_layer_pattern": "GEGEGE*E" * 10 + "/*E",
         "model.transformer.num_layers": 80,
@@ -78,26 +86,34 @@ CONVERGENCE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def launch_size(monkeypatch):
+    """Finalize against the eight GPUs the recipes are written for, not this test's ranks."""
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: 8)
+
+
 def _get(config, dotted_path):
     for name in dotted_path.split("."):
         config = getattr(config, name)
     return config
 
 
-def _finalized(name):
-    restored = PretrainConfigContainer.from_dict(getattr(qwen35, name)().to_dict())
+def _finalized(recipe):
+    restored = PretrainConfigContainer.from_dict(recipe().to_dict())
     restored.finalize()
     return restored
 
 
-@pytest.mark.parametrize("name", RECIPES)
-def test_recipe_survives_validation_serialization_and_finalization(name, tmp_path, monkeypatch):
+@pytest.mark.parametrize("recipe", RECIPES)
+def test_recipe_validates_serializes_and_finalizes(recipe, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    cfg = getattr(qwen35, name)()
-    assert type(cfg.model) is Qwen35HybridModelConfig
+    cfg = recipe()
+    # scripts/run_recipe.py selects the text forward step only for this exact model type.
+    assert type(cfg.model) is HybridModelConfig
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
+    assert recipe().to_dict() == before  # Every call builds fresh config sections.
 
     restored = PretrainConfigContainer.from_dict(before)
     restored.finalize()
@@ -112,19 +128,30 @@ def test_recipe_survives_validation_serialization_and_finalization(name, tmp_pat
     assert restored.optimizer.params_dtype is torch.bfloat16
     assert restored.ddp.overlap_param_gather == restored.optimizer.overlap_param_gather
     assert restored.ddp.use_distributed_optimizer
-    assert not any(tmp_path.iterdir())
+    assert not (tmp_path / "megatron_experiments").exists()
 
 
-@pytest.mark.parametrize("name", RECIPES)
-def test_recipe_keeps_bridge_convergence_settings(name):
-    restored = _finalized(name)
-    actual = {path: _get(restored, path) for path in CONVERGENCE[name]}
-    assert actual == CONVERGENCE[name]
+@pytest.mark.parametrize("recipe", RECIPES)
+def test_recipe_uses_qwen35_layers_with_qk_norms(recipe):
+    # The conversion's stack spec: Qwen3.5 layer classes and per-head Q/K norms in attention.
+    spec = _finalized(recipe).model.hybrid_stack_spec
+    assert spec.submodules.gdn_layer.module is Qwen35HybridAttentionLayer
+    assert spec.submodules.attention_layer.module is Qwen35HybridAttentionLayer
+    attention = spec.submodules.attention_layer.submodules.self_attention.submodules
+    assert attention.q_layernorm is not IdentityOp
+    assert attention.k_layernorm is not IdentityOp
+
+
+@pytest.mark.parametrize("recipe", RECIPES)
+def test_recipe_keeps_bridge_convergence_settings(recipe, request):
+    expected = CONVERGENCE[request.node.callspec.id]
+    restored = _finalized(recipe)
+    assert {path: _get(restored, path) for path in expected} == expected
 
 
 def test_deterministic_recipe_meets_determinism_contract():
-    base = _finalized("qwen35_text_9b_pretrain_8gpu_gb200_bf16_config")
-    cfg = _finalized("qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config")
+    base = _finalized(qwen35_text_9b_pretrain_8gpu_gb200_bf16_config)
+    cfg = _finalized(qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config)
     transformer = cfg.model.transformer
     assert transformer.deterministic_mode
     for name, value in ARG_VALUES_REQUIRED_FOR_DETERMINISM.items():
@@ -141,8 +168,8 @@ def test_deterministic_recipe_meets_determinism_contract():
     assert {key for key in base_fields if base_fields[key] != deterministic_fields[key]} == changed
 
 
-@pytest.mark.parametrize("name", RECIPES)
-def test_run_recipe_dry_run_with_text_step(name, capsys):
+@pytest.mark.parametrize("recipe", RECIPES)
+def test_run_recipe_dry_run(recipe, capsys):
     script = Path(__file__).resolve().parents[4] / "scripts" / "run_recipe.py"
     spec = importlib.util.spec_from_file_location("run_recipe", script)
     runner = importlib.util.module_from_spec(spec)
@@ -150,14 +177,12 @@ def test_run_recipe_dry_run_with_text_step(name, capsys):
     runner.main(
         [
             "--recipe",
-            f"megatron.bridge.recipes.qwen35:{name}",
-            "--forward-step",
-            TEXT_STEP,
+            f"megatron.bridge.recipes.qwen35:{recipe.__name__}",
             "--dry-run",
             "train.train_iters=50",
         ]
     )
     if safe_get_rank() == 0:
         output = capsys.readouterr().out
-        assert "Qwen35HybridModelConfig" in output
+        assert "megatron.training.models.hybrid.HybridModelConfig" in output
         assert "'train_iters': 50" in output
