@@ -38,7 +38,10 @@ from megatron.core.extensions.transformer_engine import (
 )
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    global_process_group_fallback,
+)
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 from megatron.core.tensor_parallel.mappings import (
     copy_to_tensor_model_parallel_region,
@@ -113,7 +116,12 @@ class KimiK3Attention(MegatronModule):
         self.cp_comm_type = cp_comm_type
 
         if pg_collection is None:
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
+            with global_process_group_fallback(
+                "KimiK3Attention", deprecated_in="0.21", removed_in="0.23"
+            ):
+                pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                    required_pgs=["tp", "cp"]
+                )
         elif not hasattr(pg_collection, "tp") or not hasattr(pg_collection, "cp"):
             raise ValueError("KimiK3Attention requires TP and CP process groups")
         self.pg_collection = pg_collection
@@ -144,6 +152,8 @@ class KimiK3Attention(MegatronModule):
             skip_bias_add=False,
             skip_weight_param_allocation=False,
             parallel_mode="duplicated",
+            tp_group=self.tp_group,
+            pg_collection=self.pg_collection,
         )
 
     def _column_linear(self, input_size: int, output_size: int) -> TEColumnParallelLinear:

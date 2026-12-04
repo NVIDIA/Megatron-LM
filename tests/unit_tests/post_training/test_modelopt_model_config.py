@@ -411,9 +411,7 @@ class TestModelOptModelConfigFromArgs:
             make_modelopt_test_args(use_cpu_initialization=True)
         )
         with (
-            patch(
-                "megatron.core.process_groups_config.ProcessGroupCollection.use_mpu_process_groups"
-            ),
+            patch("megatron.training.initialize._registered_pg_collection"),
             patch.object(GPTModelBuilder, "build_distributed_models") as build,
             patch.object(model_hooks, "modelopt_setup_hooks", return_value=[]) as setup_hooks,
         ):

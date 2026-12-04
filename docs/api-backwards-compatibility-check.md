@@ -171,8 +171,8 @@ with a `pg_collection`; without one, it falls back to the global grid with a
   from `megatron.core.process_groups_config`. It emits one `ProcessGroupFallbackWarning` for the
   fallback, and the accessors and `use_mpu_process_groups()` it calls do not warn again.
   `tests/unit_tests/test_parallel_state_accessor_uses.py` checks that the code of this
-  repository outside Megatron Core calls the parallel_state accessors only in such a block or
-  in bootstrap code that ignores `ParallelStateDeprecationWarning`.
+  repository outside Megatron Core calls them only in such a block or in bootstrap code that
+  ignores `ParallelStateDeprecationWarning`.
 - **Strict mode** (`--strict-process-group-fallbacks`, `enable_strict_process_group_fallbacks()`)
   turns `ProcessGroupFallbackWarning` into an error. It does not affect
   `ParallelStateDeprecationWarning`.
