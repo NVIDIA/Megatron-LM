@@ -311,11 +311,13 @@ module reference.
 - `phase` tracks the module lifecycle: `RESTING` outside module computation, `FORWARD`
   between its forward hooks, and `BACKWARD` between its backward hooks. Activation
   recomputation preserves `BACKWARD` through its nested forward hooks.
-- Parameter groups partition the module’s owned parameters by dtype and `requires_grad`.
+- Parameter groups partition the module’s owned parameters by storage dtype and
+  `requires_grad`.
 
 ### ParameterGroup
 
-- dtype
+- storage_dtype: the parameters' storage dtype, e.g. uint8 for MXFP8 weights.
+- nominal_dtype: the parameters' `param.dtype`, e.g. BF16 for MXFP8 weights.
 - requires_grad: bool
 - A sharded `nn.Parameter` for every logical parameter. Its `.data` is a DTensor backed
   by `main_weight`, and it is the parameter visible to the optimizer.

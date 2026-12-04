@@ -98,7 +98,10 @@ class FsdpParameterGroup:
     _owning_module: ReferenceType[nn.Module]
     fsdp_parameters: tuple[FsdpParameter, ...]
     mesh: DeviceMesh
-    dtype: torch.dtype
+    # Storage dtype of the parameters, e.g. uint8 for MXFP8 weights.
+    storage_dtype: torch.dtype
+    # Nominal dtype of the parameters (``param.dtype``), e.g. BF16 for MXFP8 weights.
+    nominal_dtype: torch.dtype
     requires_grad: bool
     main_weight: DBuffer
     model_weight: DBuffer | QuantizedDBuffer
@@ -165,9 +168,10 @@ class FsdpParameterGroup:
             shard_layout: Whether RowAtomic/BlockAtomic layouts pad to equal rank segments
                 or pack without padding into generally unequal ones. See ``fully_shard``.
         """
-        parameter_to_fqns, self.dtype, self.requires_grad = self._collect_parameter_metadata(
-            fqn_to_parameter
+        parameter_to_fqns, self.storage_dtype, self.requires_grad = (
+            self._collect_parameter_metadata(fqn_to_parameter)
         )
+        self.nominal_dtype = next(iter(parameter_to_fqns)).dtype
         self._owning_module = ref(owning_module)
         self._unshard_events = {}
         self.mesh = mesh
@@ -225,6 +229,11 @@ class FsdpParameterGroup:
                     f"Expected parameter {fqns!r} to have dtype {dtype}, "
                     f"got {effective_dtype(parameter)}."
                 )
+            if parameter.dtype != first_parameter.dtype:
+                raise ValueError(
+                    f"Expected parameter {fqns!r} to have nominal dtype "
+                    f"{first_parameter.dtype}, got {parameter.dtype}."
+                )
             if parameter.requires_grad != requires_grad:
                 raise ValueError(
                     f"Expected parameter {fqns!r} to have requires_grad={requires_grad}, "
@@ -255,7 +264,7 @@ class FsdpParameterGroup:
             return layout_builder.build_row_atomic_layout(
                 shapes,
                 dp_size=self.mesh.size(),
-                block_size=32 if self.dtype == torch.uint8 else 1,
+                block_size=32 if self.storage_dtype == torch.uint8 else 1,
                 shard_layout=self.shard_layout,
             )
         if _contains_any_placement_type(
@@ -306,7 +315,7 @@ class FsdpParameterGroup:
             device=self.mesh.device_type,
         )
         for index, parameter in enumerate(parameters):
-            if self.dtype == torch.uint8:
+            if self.storage_dtype == torch.uint8:
                 # Use preserved values to initialize optimizer weights without
                 # MXFP8 quantization error, then release TE's extra copy.
                 initial_value = parameter.get_high_precision_init_val()
@@ -327,11 +336,14 @@ class FsdpParameterGroup:
         else:
             self._symm_mem_pool = None
 
-        if main_weight_dtype == self.dtype and main_weight_placements == model_weight_placements:
+        if (
+            main_weight_dtype == self.storage_dtype
+            and main_weight_placements == model_weight_placements
+        ):
             self.model_weight = self.main_weight
         else:
             with self._symmetric_memory_context():
-                if self.dtype == torch.uint8:
+                if self.storage_dtype == torch.uint8:
                     self.model_weight = QuantizedDBuffer(
                         self.mesh, model_weight_placements, layout, self.main_weight.device
                     )
@@ -344,7 +356,7 @@ class FsdpParameterGroup:
                         mesh=self.mesh,
                         placements=model_weight_placements,
                         layout=layout,
-                        dtype=self.dtype,
+                        dtype=self.storage_dtype,
                         device=self.main_weight.device,
                     )
         self.post_optimizer_model_weight = self.model_weight.view(main_weight_placements)
@@ -359,7 +371,7 @@ class FsdpParameterGroup:
                         mesh=self.mesh,
                         placements=unsharded_placements,
                         layout=layout,
-                        dtype=self.dtype,
+                        dtype=self.storage_dtype,
                         device=self.main_weight.device,
                     )
                 else:
@@ -370,7 +382,7 @@ class FsdpParameterGroup:
         self.main_grad = None
         self.pre_optimizer_main_grad = None
         self._main_grad_is_stale = False
-        grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
+        grad_dtype = mixed_precision_policy.main_grads_dtype or self.nominal_dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
             return
@@ -456,7 +468,9 @@ class FsdpParameterGroup:
                 self.post_optimizer_model_weight.dtype, out=self.post_optimizer_model_weight
             )
         else:
-            self.post_optimizer_model_weight.quantize_(self.main_weight)
+            self.post_optimizer_model_weight.quantize_(
+                self.main_weight, source_dtype=self.nominal_dtype
+            )
         self._model_weight_is_stale = (
             self.post_optimizer_model_weight.placements != self.model_weight.placements
         )
