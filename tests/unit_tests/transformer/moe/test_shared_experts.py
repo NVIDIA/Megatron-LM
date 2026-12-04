@@ -367,6 +367,12 @@ def test_fused_grouped_swiglu_no_comm_flattens_and_caches_fused_ops(monkeypatch)
     assert cached_tokens_per_expert is tokens_per_expert
     assert cached_scales.data_ptr() == scales.data_ptr()
 
+    for total_tokens in (512, 256):
+        shared_expert._fused_grouped_swiglu_no_comm(torch.randn(total_tokens, 4))
+        _, resized_tokens, resized_scales, _ = ops.args
+        assert resized_tokens.tolist() == [total_tokens]
+        torch.testing.assert_close(resized_scales, torch.ones(total_tokens))
+
 
 def test_fused_grouped_swiglu_rejects_unaligned_input():
     shared_expert = _fake_shared_expert()
