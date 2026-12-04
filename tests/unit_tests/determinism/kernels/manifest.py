@@ -72,6 +72,7 @@ KERNEL_CONTENT_PATTERNS: Tuple[str, ...] = (
     r"\bcausal_conv1d_(fn|update|update_cuda|varlen_fn|varlen_states|varlen_carry_states|cp)\s*\(",
     r"\b(mamba_chunk_scan_combined\w*|mamba_split_conv1d_scan_combined\w*|selective_state_update|selective_scan_fn)\s*\(",
     r"\b((chunk|fused_recurrent)_gated_delta_(rule|product)\w*|chunk_gdn2|l2_norm|l2norm_(fwd|bwd))\s*\(",
+    r"\b(chunk|fused_recurrent)_kda\w*\s*\(",
     # DeepEP buffers and cuTile kernels.
     r"\bfused_(dispatch|combine)\s*\(|\b\w*buffer\.(low_latency_)?(dispatch|combine)\s*\(",
     r"@ct\.kernel\b|\bct\.launch\s*\(",
@@ -260,6 +261,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "standalone replay is in test_fused_activations. The DSv4 module tests cover static-spec "
         "construction and optional latent norms around the registered TE / RoPE / CSA kernels.",
     ),
+    KernelEntry(
+        name="beam_output_gate_and_router_gemm",
+        sources=("megatron/bridge/models/beam/modeling_beam/model.py",),
+        tests=(K + "test_beam_kernels.py",),
+        kind="torch.compile",
+        notes="Beam's apply_output_gate (jit_fuser) gates the attention output with "
+        "sigmoid(gate + per-head bias) in FP32; the bias gradient reduces over tokens and head width. "
+        "Its router GEMM runs in Torch for an FP32/FP64 router dtype and through TE's general_gemm "
+        "otherwise. test_beam_kernels.py replays both with input, weight and bias gradients.",
+    ),
     # ---------------------------------------------------------------- Megatron Triton fusions
     KernelEntry(
         name="fused_pad_routing_map",
@@ -371,6 +382,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="VocabParallelEmbedding (weight[idx] deterministic branch vs F.embedding, and the main_grad "
         "accumulation of gradient_accumulation_fusion) and local Column/RowParallelLinear "
         "incl. apex fused_weight_gradient_mlp_cuda gradient-accumulation fusion.",
+    ),
+    KernelEntry(
+        name="muse_glimmer_vision_position_table",
+        sources=("megatron/bridge/models/muse_glimmer/modeling_muse_glimmer/model.py",),
+        tests=(K + "test_muse_glimmer_vision.py",),
+        kind="torch-op",
+        notes="The vision patch embedder reads its learned position table (an nn.Embedding module "
+        "call, which KERNEL_CONTENT_PATTERNS does not match) at the four bilinear corners of every "
+        "patch, so embedding backward accumulates repeated rows. The replay covers images larger "
+        "and smaller than the table and a two-frame video, with and without "
+        "torch.use_deterministic_algorithms(True).",
     ),
     KernelEntry(
         name="vocab_parallel_cross_entropy",
@@ -744,6 +766,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "fused_recurrent_gated_delta_rule_update (in-kernel gate), both replayed in "
         "test_ssm_kernels.py. Dynamic-inference prefill runs the GDP chunk scan with a single "
         "Householder update, replayed with M=1 by test_chunk_gated_delta_product_varlen_replays.",
+    ),
+    KernelEntry(
+        name="kimi_k3_kda",
+        sources=("megatron/bridge/models/kimi/modeling_kimi_k3/ops.py",),
+        tests=(K + "test_kimi_k3_kda.py",),
+        kind="dispatch",
+        notes="Dispatches FLA chunk_kda with in-kernel q/k L2 normalization and gate, the safe gate "
+        "with K3's lower bound, the transposed state layout and packed cu_seqlens. On Hopper it "
+        "first drops the BK=32, num_warps=4 config from the chunk_kda_bwd_kernel_wy_dqkg_fused "
+        "autotuner. test_kimi_k3_kda.py replays the forward and every input gradient, batched and "
+        "packed.",
     ),
     KernelEntry(
         name="gdn_pre_gated_delta_rule_fusion",
@@ -1345,6 +1378,35 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "one key more than once, so the sum order follows kernel scheduling. The accumulation runs "
         "in FP32 regardless of the parameter dtype, which "
         "test_sparse_attention_backward_torch_accumulates_repeated_keys_in_fp32 pins.",
+    ),
+    # ---------------------------------------------------------------- Inkling 2 (megatron.bridge)
+    KernelEntry(
+        name="inkling2_compiled_ops",
+        sources=("megatron/bridge/models/inkling/modeling_inkling2/ops.py",),
+        tests=(K + "test_inkling2_kernels.py",),
+        kind="torch.compile",
+        notes="With inkling2_compile_ops, the AttnRes mixture, FP32 residual add, static and dynamic "
+        "short convolutions and L2 clip each run as one full-graph compile. Query, tap and "
+        "clip-scale gradients reduce over every token. The experts' SiTU-GLU is fused_bias_swiglu.",
+    ),
+    KernelEntry(
+        name="inkling2_flex_attention",
+        sources=("megatron/bridge/models/inkling/modeling_inkling2/attention.py",),
+        tests=(K + "test_inkling2_kernels.py",),
+        kind="torch.compile",
+        notes="Compiled FlexAttention with a relative-logit score_mod, sliding-window and document "
+        "block masks, and the sink applied through the returned log-normalizer; with and without "
+        "context parallelism. The backward also produces the relative-logit and sink gradients.",
+    ),
+    KernelEntry(
+        name="inkling2_vision_attention",
+        sources=("megatron/bridge/models/inkling/modeling_inkling2/vision.py",),
+        tests=(K + "test_inkling2_kernels.py",),
+        kind="dispatch",
+        notes="The image encoder calls F.scaled_dot_product_attention once per image (BF16, head width "
+        "64), which PyTorch dispatches to its flash or memory-efficient kernels. The replay covers "
+        "several images with the input and parameter gradients under "
+        "torch.use_deterministic_algorithms(True), as --deterministic-mode sets it.",
     ),
 )
 
