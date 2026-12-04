@@ -15,7 +15,6 @@
 """Shared runtime state for Megatron-FSDP modules."""
 
 import enum
-from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, cast
@@ -24,10 +23,10 @@ from weakref import WeakKeyDictionary
 import torch
 from torch import nn
 
-from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionEventKind, ExecutionOrder
 from .parameter_group import FsdpParameterGroup
 from .phase import Phase
+from .prefetch_queue import PrefetchQueue
 from .runtime_policy import PrefetchOrder, RuntimePolicy
 
 if TYPE_CHECKING:
@@ -121,8 +120,7 @@ class FsdpContext:
         if self.rs_prefetch_window and self.use_symmetric_memory:
             raise ValueError("RS input prefetch requires ordinary buffers.")
         self._recording_gradient_pack_order = self.rs_prefetch_window > 0
-        self._rs_requests: Iterator[FsdpParameterGroup] | None = None
-        self._rs_ready: deque[tuple[FsdpParameterGroup, DBuffer, torch.cuda.Event]] = deque()
+        self.partial_grad_buffers = None
         self.execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
@@ -307,10 +305,15 @@ class FsdpContext:
         if (
             self.rs_prefetch_window
             and not self._recording_gradient_pack_order
-            and self._rs_requests is None
+            and self.partial_grad_buffers is None
         ):
-            self._rs_requests = self._rs_input_requests()
-            self._prefetch_rs_inputs()
+            self.partial_grad_buffers = PrefetchQueue(
+                self.rs_prefetch_window,
+                self._partial_grad_groups(),
+                allocate=lambda group: group.allocate_partial_grad_buffer(),
+                stream=self.inner_reduction_stream,
+            )
+            self.partial_grad_buffers.prefetch()
 
     def record_gradient_pack(self, module: "FsdpModule") -> None:
         """Record each module occurrence that packs an inner reduce-scatter input."""
@@ -324,44 +327,14 @@ class FsdpContext:
                 )
             )
 
-    def _rs_input_requests(self) -> Iterator[FsdpParameterGroup]:
+    def _partial_grad_groups(self) -> Iterator[FsdpParameterGroup]:
+        """Parameter groups that pack a partial gradient, in recorded order."""
         for event in self.execution_order:
             if event.kind is not ExecutionEventKind.GRADIENT_PACK:
                 continue
             for group in cast("FsdpModule", event.module).parameter_groups:
                 if group.requires_grad and group.requires_inner_reduction:
                     yield group
-
-    def _prefetch_rs_inputs(self) -> None:
-        requests = self._rs_requests
-        assert requests is not None
-        stream = self.inner_reduction_stream
-        with torch.cuda.stream(stream):
-            while len(self._rs_ready) < self.rs_prefetch_window:
-                group = next(requests, None)
-                if group is None:
-                    break
-                buffer = group.allocate_partial_grad_buffer()
-                self._rs_ready.append((group, buffer, stream.record_event()))
-
-    def take_prefetched_rs_input(self, group: FsdpParameterGroup) -> DBuffer | None:
-        """Wait for this buffer and refill the queue before submitting its reduction."""
-        if not self._rs_ready:
-            return None
-        if self._rs_ready[0][0] is not group:
-            # Use demand allocations for the rest of a schedule that diverges.
-            self._rs_requests = iter(())
-            self._clear_rs_inputs()
-            return None
-        _, buffer, ready = self._rs_ready.popleft()
-        self.current_stream().wait_event(ready)
-        self._prefetch_rs_inputs()
-        return buffer
-
-    def _clear_rs_inputs(self) -> None:
-        if self._rs_ready:
-            with torch.cuda.stream(self.inner_reduction_stream):
-                self._rs_ready.clear()
 
     def _finish_execution_order(self) -> None:
         """Finish recording or validate replay at the execution-window boundary."""
@@ -372,10 +345,10 @@ class FsdpContext:
     def post_backward(self) -> None:
         """Complete the execution order after all backwards in this schedule."""
         self._finish_execution_order()
-        if self.rs_prefetch_window:
-            self._recording_gradient_pack_order = False
-            self._clear_rs_inputs()
-            self._rs_requests = None
+        self._recording_gradient_pack_order = False
+        if self.partial_grad_buffers is not None:
+            self.partial_grad_buffers.release()
+            self.partial_grad_buffers = None
 
     def post_microbatch(self) -> None:
         """Release deferred module weights after each microbatch backward."""

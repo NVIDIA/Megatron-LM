@@ -521,8 +521,11 @@ class FsdpModule:
         context = self.context
         current_stream = context.current_stream()
         inner_reduction_stream = context.inner_reduction_stream
+        partial_grad_buffers = context.partial_grad_buffers
         partial_grad = (
-            context.take_prefetched_rs_input(group) if context.rs_prefetch_window else None
+            partial_grad_buffers.take(group, current_stream)
+            if partial_grad_buffers is not None
+            else None
         )
         if partial_grad is None:
             with torch.cuda.stream(inner_reduction_stream):
