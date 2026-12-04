@@ -56,7 +56,10 @@ from megatron.core.extensions.transformer_engine import (
 from megatron.core.models.vision.vit_layer_specs import get_vit_layer_with_transformer_engine_spec
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import is_pp_last_stage
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    global_process_group_fallback,
+)
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.training.vocab_utils import calculate_padded_vocab_size
@@ -348,7 +351,10 @@ class Qwen3VLModel(MegatronModule):
         self.share_embeddings_and_output_weights = False
         # process groups
         if pg_collection is None:
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+            with global_process_group_fallback(
+                "Qwen3VLModel", deprecated_in="0.21", removed_in="0.23"
+            ):
+                pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         self.pg_collection = pg_collection
         self.cp_group = pg_collection.cp
         self.tp_group = pg_collection.tp

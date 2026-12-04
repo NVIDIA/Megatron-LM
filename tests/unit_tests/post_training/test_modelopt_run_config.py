@@ -119,7 +119,7 @@ def test_tokenizer_finalizes_same_model_used_for_build():
     cfg.tokenizer.padded_vocab_size = 32768
     resolve_tokenizer_vocab_size(cfg)
     with (
-        patch("megatron.core.process_groups_config.ProcessGroupCollection.use_mpu_process_groups"),
+        patch("megatron.training.initialize._registered_pg_collection"),
         patch.object(GPTModelBuilder, "build_distributed_models") as build,
     ):
         mc.build_inference_models(cfg)

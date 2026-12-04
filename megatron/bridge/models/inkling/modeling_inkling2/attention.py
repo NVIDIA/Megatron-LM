@@ -53,7 +53,10 @@ from megatron.bridge.models.inkling.modeling_inkling2.ops import (
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TERowParallelLinear
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    global_process_group_fallback,
+)
 from megatron.core.ssm.packed_seq_helpers import get_cu_seqlens
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 from megatron.core.tensor_parallel.mappings import (
@@ -388,7 +391,12 @@ class Inkling2Attention(MegatronModule):
         if is_mtp_layer:
             raise ValueError("Inkling2 attention does not support MTP layers")
         if pg_collection is None:
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
+            with global_process_group_fallback(
+                "Inkling2Attention", deprecated_in="0.21", removed_in="0.23"
+            ):
+                pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                    required_pgs=["tp", "cp"]
+                )
         self.tp_group = pg_collection.tp
         self.tp_size = self.tp_group.size()
         self.cp_group = pg_collection.cp

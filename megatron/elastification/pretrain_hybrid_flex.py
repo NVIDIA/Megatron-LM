@@ -17,8 +17,8 @@ from megatron.core.num_microbatches_calculator import (
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
+    global_process_group_fallback,
     resolve_process_groups,
-    warn_global_process_group_fallback,
 )
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.transformer import TransformerConfig
@@ -97,7 +97,10 @@ def _build_modelopt_stage(args, pre_process, post_process, vp_stage, pg_collecti
     if model_config.vocab_size is None:
         model_config.vocab_size = run_config.tokenizer.padded_vocab_size
     if pg_collection is None:
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        with global_process_group_fallback(
+            "pretrain_hybrid_flex._build_modelopt_stage", deprecated_in="0.21", removed_in="0.23"
+        ):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
     builder = model_config.get_builder_cls()(model_config)
     models = [builder.build_model(pg_collection, pre_process, post_process, vp_stage)]
     # Same order as setup_model_and_optimizer: ModelOpt setup, own hooks, KD conversion last.
@@ -125,10 +128,10 @@ def model_provider(pre_process=True, post_process=True, vp_stage: Optional[int] 
         HybridModel: The returned model
     """
     if pg_collection is None:
-        warn_global_process_group_fallback(
+        with global_process_group_fallback(
             "pretrain_hybrid_flex.model_provider", deprecated_in="0.21", removed_in="0.23"
-        )
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        ):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
     args = get_args()
     cfg_container = get_run_config()

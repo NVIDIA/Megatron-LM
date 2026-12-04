@@ -24,7 +24,10 @@ import torch
 from megatron.core.post_training.modelopt.gpt.state_dict_hooks import (
     mcore_gpt_load_te_state_dict_pre_hook,
 )
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    global_process_group_fallback,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.post_training.checkpointing import load_modelopt_state
 from megatron.post_training.optimizer import install_lsq_optimizer_overrides
@@ -212,7 +215,10 @@ def _build_teacher(student_model_config, distillation, model):
     builder = teacher_model_config.get_builder_cls()(teacher_model_config)
     pg_collection = getattr(model, "pg_collection", None)
     if pg_collection is None:
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        with global_process_group_fallback(
+            "_build_teacher", "model.pg_collection", deprecated_in="0.21", removed_in="0.23"
+        ):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
     return builder.build_model(
         pg_collection,
         pre_process=model.pre_process,
