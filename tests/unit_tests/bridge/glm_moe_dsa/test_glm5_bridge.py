@@ -17,7 +17,9 @@
 
 """Unit tests for the GLM-5 MoE DSA bridge."""
 
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -25,11 +27,12 @@ from transformers import GlmMoeDsaConfig
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.common.base import ModelConfig
+from megatron.bridge.models.conversion import checkpoint as checkpoint_module
 from megatron.bridge.models.conversion import quantization_utils
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping, QKVMapping
 from megatron.bridge.models.glm_moe_dsa.glm5_bridge import GLM5Bridge
+from megatron.bridge.models.glm_moe_dsa.glm5_builder import GLM5ModelBuilder
 from megatron.bridge.models.glm_moe_dsa.glm5_config import (
-    GLM5ModelBuilder,
     GLM5ModelConfig,
     glm_hybrid_pattern,
     split_glm_pattern,
@@ -674,18 +677,57 @@ class TestGLM5BridgeModelConfig:
         assert model_config.get_builder_cls() is GLM5ModelBuilder
         assert GLM5ModelBuilder(model_config)._resolve_hybrid_stack_spec().module is GLMHybridStack
 
-    def test_serialized_targets_match_megatron_bridge(self) -> None:
-        """Megatron Bridge GLM-5 checkpoints record these paths, so their run configs load here."""
+    def test_serialized_targets(self) -> None:
         data = GLM5Bridge().hf_config_to_model_config(_glm5_hf_config()).as_dict()
 
         assert data["_target_"] == "megatron.bridge.models.glm_moe_dsa.glm5_config.GLM5ModelConfig"
         assert (
-            data["_builder_"] == "megatron.bridge.models.glm_moe_dsa.glm5_config.GLM5ModelBuilder"
+            data["_builder_"] == "megatron.bridge.models.glm_moe_dsa.glm5_builder.GLM5ModelBuilder"
         )
         assert (
             data["transformer"]["_target_"]
             == "megatron.bridge.models.transformer_config.MLATransformerConfig"
         )
+
+    def test_megatron_bridge_run_config_loads(self, tmp_path) -> None:
+        """Megatron Bridge checkpoints name ``glm5_config.GLM5ModelBuilder``, which still resolves."""
+        from megatron.training.config import (
+            CheckpointConfig,
+            InferenceConfigContainer,
+            InferenceSetupConfig,
+        )
+
+        model_config = GLM5Bridge().hf_config_to_model_config(_glm5_hf_config())
+        model_config.pipeline_model_parallel_size = 4
+        model_config.finalize()
+        run_config_path = checkpoint_module.get_checkpoint_run_config_filename(str(tmp_path))
+        InferenceConfigContainer(
+            model=model_config,
+            inference=InferenceSetupConfig(),
+            checkpoint=CheckpointConfig(save=str(tmp_path), save_optim=False, save_rng=False),
+        ).to_yaml(run_config_path)
+        run_config = Path(run_config_path).read_text()
+        builder = "megatron.bridge.models.glm_moe_dsa.glm5_builder.GLM5ModelBuilder"
+        assert run_config.count(builder) == 1
+        Path(run_config_path).write_text(
+            run_config.replace(
+                builder, "megatron.bridge.models.glm_moe_dsa.glm5_config.GLM5ModelBuilder"
+            )
+        )
+
+        # The loader expects a torch_dist checkpoint; this test only exercises its config path.
+        with patch.object(
+            checkpoint_module.dist_checkpointing,
+            "check_is_distributed_checkpoint",
+            return_value=True,
+        ):
+            loaded, _ = checkpoint_module.load_model_config(str(tmp_path))
+
+        assert isinstance(loaded, GLM5ModelConfig)
+        assert loaded.get_builder_cls() is GLM5ModelBuilder
+        assert loaded.hybrid_layer_pattern == model_config.hybrid_layer_pattern
+        assert (loaded.dsa_indexer_topk_freq, loaded.dsa_indexer_skip_topk_offset) == (4, 3)
+        assert loaded.transformer.rotary_base == 8_000_000
 
     def test_model_config_round_trips(self) -> None:
         model_config = GLM5Bridge().hf_config_to_model_config(_glm5_hf_config())

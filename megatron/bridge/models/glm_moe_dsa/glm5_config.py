@@ -22,11 +22,10 @@
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-from megatron.bridge.models.glm_moe_dsa.modeling_glm5.hybrid_stack import glm_hybrid_stack_spec
-from megatron.bridge.models.hybrid.hybrid_builder import BridgeHybridModelBuilder
+# Megatron Bridge checkpoints record this module's GLM5ModelBuilder as their ``_builder_``.
+from megatron.bridge.models.glm_moe_dsa.glm5_builder import GLM5ModelBuilder
 from megatron.bridge.models.hybrid.model_config import BridgeHybridMLAModelConfig
 from megatron.core.transformer.experimental_attention_variant.dsa import is_dsa_skip_topk_layer
-from megatron.core.transformer.spec_utils import ModuleSpec
 
 
 def glm_hybrid_pattern(*, num_layers: int, first_k_dense_replace: int) -> str:
@@ -202,8 +201,7 @@ class GLM5ModelConfig(BridgeHybridMLAModelConfig):
     MTP pattern and MoE layer schedule before the Hybrid finalization.
     """
 
-    # Checkpoints record this path; it matches Megatron Bridge's, so their run configs load here.
-    builder: ClassVar[str] = "megatron.bridge.models.glm_moe_dsa.glm5_config.GLM5ModelBuilder"
+    builder: ClassVar[str] = "megatron.bridge.models.glm_moe_dsa.glm5_builder.GLM5ModelBuilder"
 
     def validate(self) -> None:
         """Check the Hybrid settings and GLM's physical layout without changing the config."""
@@ -215,18 +213,6 @@ class GLM5ModelConfig(BridgeHybridMLAModelConfig):
         self.validate()
         finalize_glm_hybrid_pattern(self)
         super().finalize()
-
-
-class GLM5ModelBuilder(BridgeHybridModelBuilder):
-    """Build GLM-5 stages from GLM's Hybrid stack spec.
-
-    The spec isolates DSA index-sharing state per forward and replays a whole stage on
-    recomputation. The builder uses it regardless of ``hybrid_stack_spec``.
-    """
-
-    def _resolve_hybrid_stack_spec(self) -> ModuleSpec:
-        """Return GLM's Hybrid stack spec."""
-        return glm_hybrid_stack_spec(self._model_config)
 
 
 __all__ = [
