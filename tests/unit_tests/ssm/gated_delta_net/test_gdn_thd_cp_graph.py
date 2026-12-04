@@ -5,25 +5,27 @@ Run with FLA_DISABLE_TENSOR_CACHE=1 before Python starts, e.g.:
     torchrun --standalone --nproc-per-node=2 -m pytest -vs \
         tests/unit_tests/ssm/gated_delta_net/test_gdn_thd_cp_graph.py
 
-The named A/B/C cases select the recurrence and its native CP layout, not the
-packing. Each case captures once and replays the three packings in order 0,1,2,0.
+The parametrized replay cases (`fla-headwise-cp2`, `te-headwise-cp2`, `fla-cp1`)
+select the recurrence backend and CP size. Each case captures once and replays
+the three packings in order 0,1,2,0.
 """
 
 from contextlib import contextmanager
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 
 import pytest
 import torch
 import torch.distributed as dist
 
 from megatron.core import parallel_state as ps
-from megatron.core.extensions.transformer_engine import TEGatedDeltaNetAttention
+from megatron.core.extensions.transformer_engine import HAVE_TE_GDN, TEGatedDeltaNetAttention
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
     get_experimental_attention_variant_module_spec,
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet, common
+from megatron.core.ssm.gated_delta_net.common import HAVE_FLA
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.ssm.gated_delta_net.test_gdn import _make_gdn_config
 from tests.unit_tests.test_utilities import Utils
@@ -162,7 +164,16 @@ def _global_result(local, ownership, cp):
     return result
 
 
+def _pkg_version(name: str) -> str:
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return 'unknown'
+
+
 @pytest.mark.internal
+@pytest.mark.skipif(not HAVE_FLA, reason='fla is not installed')
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
 @pytest.mark.parametrize(
     'backend,mode,size',
     [
@@ -172,10 +183,15 @@ def _global_result(local, ownership, cp):
     ],
 )
 def test_gdn_thd_replay(backend, mode, size):
-    from fla.utils import FLA_DISABLE_TENSOR_CACHE
-
-    assert FLA_DISABLE_TENSOR_CACHE, 'export FLA_DISABLE_TENSOR_CACHE=1 before torchrun'
-    assert torch.cuda.device_count() >= size, 'Use distinct physical GPUs, one per local rank'
+    if backend == 'transformer_engine' and not HAVE_TE_GDN:
+        pytest.skip('TEGatedDeltaNetAttention is not available in this environment')
+    if backend == 'fla' and not common.FLA_DISABLE_TENSOR_CACHE:
+        pytest.skip('FLA THD CUDA graph replay requires FLA_DISABLE_TENSOR_CACHE=1 before Python starts')
+    if Utils.world_size < size or torch.cuda.device_count() < size:
+        pytest.skip(
+            f'Requires at least {size} distributed ranks and CUDA devices, '
+            f'found world_size={Utils.world_size}, devices={torch.cuda.device_count()}'
+        )
     with _groups(size) as pg:
         cp = pg.cp
         rank = cp.rank()
@@ -196,7 +212,8 @@ def test_gdn_thd_replay(backend, mode, size):
         print(
             f'{tag} cp_members={dist.get_process_group_ranks(cp)} '
             f'device={torch.cuda.current_device()} recurrence={static.gated_delta_rule} '
-            f'flash-linear-attention={version("flash-linear-attention")} fla-core={version("fla-core")}',
+            f'flash-linear-attention={_pkg_version("flash-linear-attention")} '
+            f'fla-core={_pkg_version("fla-core")}',
             flush=True,
         )
 
@@ -277,6 +294,7 @@ def test_reject_headwise_contiguous(backend):
         )
 
 
+@pytest.mark.parametrize('hybrid_layer_pattern', [None, 'G*', 'K*'])
 @pytest.mark.parametrize(
     'cuda_graph_impl,cuda_graph_modules',
     [
@@ -285,24 +303,70 @@ def test_reject_headwise_contiguous(backend):
         pytest.param('full_iteration', [], id='full-iter'),
     ],
 )
-def test_reject_chunkwise_cp_cuda_graph(cuda_graph_impl, cuda_graph_modules):
+def test_reject_chunkwise_cp_cuda_graph(cuda_graph_impl, cuda_graph_modules, hybrid_layer_pattern):
+    overrides = dict(
+        context_parallel_size=2,
+        gdn_kernel_backend='fla',
+        linear_cp_mode='chunkwise',
+        cp_partition_mode='zigzag',
+        linear_cp_layout='contiguous',
+        sequence_packing_scheduler='dp_balanced',
+        thd_max_packed_sequences=_SLOTS,
+        cuda_graph_impl=cuda_graph_impl,
+        cuda_graph_modules=cuda_graph_modules,
+        max_seqlen_per_dp_cp_rank=_T // 2,
+    )
+    if hybrid_layer_pattern is not None:
+        overrides.update(
+            is_hybrid_model=True,
+            hybrid_layer_pattern=hybrid_layer_pattern,
+            experimental_attention_variant=None,
+            linear_attention_freq=None,
+            num_layers=len(hybrid_layer_pattern),
+        )
     with pytest.raises(
         ValueError, match='not supported with GDN/KDA chunkwise context parallelism'
     ):
-        _make_gdn_config(
-            context_parallel_size=2,
-            gdn_kernel_backend='fla',
-            linear_cp_mode='chunkwise',
-            cp_partition_mode='zigzag',
-            linear_cp_layout='contiguous',
-            cuda_graph_impl=cuda_graph_impl,
-            cuda_graph_modules=cuda_graph_modules,
-            max_seqlen_per_dp_cp_rank=_T // 2,
-        )
+        _make_gdn_config(**overrides)
+
+
+@pytest.mark.parametrize(
+    'cuda_graph_impl,cuda_graph_modules',
+    [
+        pytest.param('transformer_engine', ['attn'], id='te-attn'),
+        pytest.param('local', ['attn'], id='local-attn'),
+        pytest.param('full_iteration', [], id='full-iter'),
+    ],
+)
+def test_allow_headwise_zigzag_cp_thd_cuda_graph(cuda_graph_impl, cuda_graph_modules):
+    cfg = _make_gdn_config(
+        context_parallel_size=2,
+        gdn_kernel_backend='fla',
+        linear_cp_mode='headwise',
+        cp_partition_mode='zigzag',
+        attention_cp_layout='zigzag',
+        linear_cp_layout='zigzag',
+        sequence_packing_scheduler='dp_balanced',
+        pad_packed_seq_alignment='max',
+        thd_max_packed_sequences=_SLOTS,
+        cuda_graph_impl=cuda_graph_impl,
+        cuda_graph_modules=cuda_graph_modules,
+        max_seqlen_per_dp_cp_rank=_T // 2,
+    )
+    assert cfg.linear_cp_mode == 'headwise'
+    assert cfg.cp_partition_mode == 'zigzag'
 
 
 @pytest.mark.internal
+@pytest.mark.skipif(not HAVE_FLA, reason='fla is not installed')
+@pytest.mark.skipif(not HAVE_TE_GDN, reason='TEGatedDeltaNetAttention is not available')
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
 def test_reject_te_chunkwise():
+    if Utils.world_size < 2 or torch.cuda.device_count() < 2:
+        pytest.skip(
+            f'Requires at least 2 distributed ranks and CUDA devices, '
+            f'found world_size={Utils.world_size}, devices={torch.cuda.device_count()}'
+        )
     with (
         _groups(2) as pg,
         pytest.raises(ValueError, match='requires static headwise context parallelism'),

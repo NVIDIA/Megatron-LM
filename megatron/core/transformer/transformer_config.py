@@ -6004,19 +6004,22 @@ class TransformerConfig(ModelParallelConfig):
         ):
             warnings.warn(PACKED_DSA_CP_CUDA_GRAPH_WARNING, stacklevel=2)
 
-        if is_te_chunk_graph and self.sequence_packing_scheduler is not None:
-            packed_gated_delta_net_layers = is_gated_delta_net_variant(
-                self.experimental_attention_variant
-            )
-            if self.hybrid_layer_pattern:
-                # A hybrid stack selects GDN / KDA layers per pattern symbol, whatever the
-                # variant says (the captured block re-checks its actual layers).
-                from megatron.core.models.hybrid.layers.utils import Symbols
+        has_gdn_or_kda_layers = is_gated_delta_net_variant(self.experimental_attention_variant)
+        has_kda_or_gdn2_layers = self.experimental_attention_variant in ("gdn2", "kda")
+        if self.hybrid_layer_pattern:
+            # A hybrid stack selects GDN / KDA layers per pattern symbol, whatever the
+            # variant says (the captured block re-checks its actual layers).
+            from megatron.core.models.hybrid.layers.utils import Symbols
 
-                packed_gated_delta_net_layers = packed_gated_delta_net_layers or any(
-                    symbol in self.hybrid_layer_pattern for symbol in (Symbols.GDN, Symbols.KDA)
-                )
-            if packed_gated_delta_net_layers:
+            has_gdn_or_kda_layers = has_gdn_or_kda_layers or any(
+                symbol in self.hybrid_layer_pattern for symbol in (Symbols.GDN, Symbols.KDA)
+            )
+            has_kda_or_gdn2_layers = has_kda_or_gdn2_layers or (
+                Symbols.KDA in self.hybrid_layer_pattern
+            )
+
+        if is_te_chunk_graph and self.sequence_packing_scheduler is not None:
+            if has_gdn_or_kda_layers:
                 # The FLA kernels behind GDN / KDA build their chunk index tensors (and the CP
                 # context) on the host from the *values* of cu_seqlens and cache them by
                 # tensor identity. A captured block graph refreshes the static cu_seqlens
@@ -6033,31 +6036,39 @@ class TransformerConfig(ModelParallelConfig):
                     "fixed-length sequences (no sequence_packing_scheduler) with chunk-wise "
                     "graphs, or run the model without CUDA graphs."
                 )
-        cp_layout_conversion_required = is_gated_delta_net_variant(
-            self.experimental_attention_variant
-        )
         if (
             (self.context_parallel_size > 1 or self.dynamic_context_parallel)
+            and (self.sequence_packing_scheduler is not None or self.dynamic_context_parallel)
             and graph_captures_attention
-            and cp_layout_conversion_required
+            and has_gdn_or_kda_layers
             and self.linear_cp_mode == "chunkwise"
         ):
             raise ValueError(
-                "CUDA graph capture that includes attention is not supported with GDN/KDA "
-                "chunkwise context parallelism (linear_cp_mode='chunkwise', "
-                f"cp_partition_mode={self.cp_partition_mode!r}, "
+                "Packed-sequence (THD) CUDA graph capture that includes attention is not "
+                "supported with GDN/KDA chunkwise context parallelism "
+                f"(linear_cp_mode='chunkwise', cp_partition_mode={self.cp_partition_mode!r}, "
                 f"cuda_graph_impl={self.cuda_graph_impl!r}, "
                 f"cuda_graph_modules={self.cuda_graph_modules!r}): FLA's chunkwise CP training "
                 "kernels rely on host-side document boundary flags for convolution halos and "
                 "recurrent state exchange, which cannot safely replay changing pack layouts. "
                 "Use linear_cp_mode='headwise', disable attention capture, or disable CUDA graphs."
             )
+        # Headwise GDN (GatedDeltaNet) on native zigzag layout performs no module-local
+        # THD CP layout conversion (see GatedDeltaNet._forward_training) and supplies
+        # capture-safe chunk_indices. KDA and GDN2 do not yet wire capture-safe THD
+        # varlen kwargs, so keep them gated along with non-zigzag / chunkwise layouts.
+        cp_layout_conversion_required = has_gdn_or_kda_layers and not (
+            not has_kda_or_gdn2_layers
+            and self.linear_cp_mode == "headwise"
+            and self.cp_partition_mode == "zigzag"
+            and self.linear_cp_layout == "zigzag"
+        )
         # (dsa_cp_balance_indexer does NOT belong in this predicate: the balanced DSA
         # indexer operates natively on the contiguous layout and performs no
         # module-local THD CP layout conversion.)
         if (
             (self.context_parallel_size > 1 or self.dynamic_context_parallel)
-            and self.sequence_packing_scheduler is not None
+            and (self.sequence_packing_scheduler is not None or self.dynamic_context_parallel)
             and graph_captures_attention
             and cp_layout_conversion_required
         ):
@@ -6066,6 +6077,7 @@ class TransformerConfig(ModelParallelConfig):
                 "configuration, but it is not supported by CUDA graph capture that includes "
                 "attention "
                 f"(experimental_attention_variant={self.experimental_attention_variant!r}, "
+                f"hybrid_layer_pattern={self.hybrid_layer_pattern!r}, "
                 f"cuda_graph_impl={self.cuda_graph_impl!r}, "
                 f"cuda_graph_modules={self.cuda_graph_modules!r})."
             )

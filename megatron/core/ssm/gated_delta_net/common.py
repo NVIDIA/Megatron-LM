@@ -30,7 +30,7 @@ from megatron.core.ssm.mamba_context_parallel import (
 from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.cuda_graph_config import cuda_graph_captures_attention
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -63,21 +63,24 @@ try:
 except ImportError:
     build_cp_context = None
 
-try:
-    from fla.utils import FLA_DISABLE_TENSOR_CACHE
-except ImportError:
-    # Guarded separately from the block above: an fla build without this symbol is
-    # still a usable fla, and folding the import into that try would downgrade it to
-    # "FLA is not installed". Assume the cache is disabled so we never block a capture
-    # we cannot actually verify - but say so, because that assumption is exactly what
-    # _GDNBase._check_fla_tensor_cache_disabled exists to avoid making silently.
+if HAVE_FLA:
+    try:
+        from fla.utils import FLA_DISABLE_TENSOR_CACHE
+    except ImportError:
+        # Guarded separately from the block above: an fla build without this symbol is
+        # still a usable fla, and folding the import into that try would downgrade it to
+        # "FLA is not installed". Assume the cache is disabled so we never block a capture
+        # we cannot actually verify - but say so, because that assumption is exactly what
+        # _GDNBase._check_fla_tensor_cache_disabled exists to avoid making silently.
+        FLA_DISABLE_TENSOR_CACHE = True
+        warnings.warn(
+            "fla.utils.FLA_DISABLE_TENSOR_CACHE not found; GDN cannot verify that fla's "
+            "tensor cache is disabled before capturing THD CUDA graphs. Set "
+            "FLA_DISABLE_TENSOR_CACHE=1 manually if you intend to capture.",
+            stacklevel=2,
+        )
+else:
     FLA_DISABLE_TENSOR_CACHE = True
-    warnings.warn(
-        "fla.utils.FLA_DISABLE_TENSOR_CACHE not found; GDN cannot verify that fla's "
-        "tensor cache is disabled before capturing THD CUDA graphs. Set "
-        "FLA_DISABLE_TENSOR_CACHE=1 manually if you intend to capture.",
-        stacklevel=2,
-    )
 
 # Chunk size fla's varlen kernels decompose sequences with. Must track both
 # ``fla.ops.gated_delta_rule.chunk_gated_delta_rule``'s ``chunk_size`` default and
@@ -281,8 +284,6 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
 
         super().__init__(config)
 
-        self._check_fla_tensor_cache_disabled(config)
-
         # Single-entry ``(cu_seqlens, cpu_mirror)`` cache for static
         # (CUDA-graph-capturable) cu_seqlens buffers - see _cu_seqlens_cpu_mirror.
         # The source tensor is kept alive by this reference so ``is`` can never
@@ -369,6 +370,9 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             "gated_delta_rule",
         )
         self._setup_variant_attrs()
+        self._check_fla_tensor_cache_disabled(
+            config, gdn_backend=getattr(self, "gdn_backend", "fla")
+        )
         for attr in attrs_to_check:
             assert hasattr(self, attr), f"Attribute {attr} for the GDN-family variant is not set"
             assert (
@@ -792,6 +796,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         cp_context=None,
         extra_tokens: int = 0,
         cu_seqlens_unpadded: Optional[torch.Tensor] = None,
+        cp_size: Optional[int] = None,
     ) -> dict:
         """Capture-safe varlen metadata to forward to fla's chunked kernels.
 
@@ -823,6 +828,8 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                 non-zero. Passing it lets the CPU mirror be taken from the buffer both
                 call sites share, so the padded variant is host-side arithmetic on a cache
                 hit instead of a second D2H sync that evicts the unpadded entry.
+            cp_size: Active runtime context-parallel group size for the full sequence
+                described by ``cu_seqlens``. Defaults to ``self.config.context_parallel_size``.
         """
         assert extra_tokens == 0 or cu_seqlens_unpadded is not None, (
             "cu_seqlens_unpadded is required when extra_tokens is non-zero, otherwise the "
@@ -832,19 +839,16 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             return {}
 
         # FLA uses cp_context.cu_seqlens but consumes caller-supplied chunk_indices
-        # verbatim. In eager mode let it derive indices from its rank-local table,
-        # never from the global lengths passed here. Static local indices alone do
-        # not make the CP training kernels' halo and state exchanges replay-safe.
+        # verbatim. Let FLA derive indices from its rank-local table, never from the
+        # global lengths passed here. (Packed/THD chunkwise CP capture is rejected
+        # upstream in _forward_training before build_cp_context; fixed-length SBHD
+        # chunkwise CP caches a static cp_context and reaches here without host sync.)
         if cp_context is not None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "GDN: CUDA graph capture is not supported with GDN chunkwise context "
-                    "parallelism. FLA's CP training path uses host-side boundary metadata; "
-                    "providing local chunk_indices alone does not make replay safe."
-                )
             return {}
 
-        chunk_indices = self._fixed_shape_chunk_indices(cu_seqlens, extra_tokens=extra_tokens)
+        chunk_indices = self._fixed_shape_chunk_indices(
+            cu_seqlens, extra_tokens=extra_tokens, cp_size=cp_size
+        )
         if chunk_indices is not None:
             return {"chunk_indices": chunk_indices}
         if cu_seqlens_unpadded is None:
@@ -856,7 +860,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         }
 
     @staticmethod
-    def _check_fla_tensor_cache_disabled(config) -> None:
+    def _check_fla_tensor_cache_disabled(config, gdn_backend: str = "fla") -> None:
         """Reject CUDA graph capture of GDN while fla's tensor cache is live.
 
         ``fla.ops.utils.prepare_chunk_offsets`` is ``@tensor_cache``'d on argument
@@ -882,6 +886,15 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         if FLA_DISABLE_TENSOR_CACHE:
             return
 
+        # Only FLA's recurrence kernels (chunk_gated_delta_rule / chunk_kda) call
+        # @tensor_cache'd prepare_chunk_offsets. FLA's causal_conv1d uses chunk_indices
+        # directly without @tensor_cache, and transformer_engine / torch backends never
+        # invoke FLA's recurrence. Check the resolved per-layer backend (defaulting to
+        # "fla" for variants such as KDA that always use FLA regardless of
+        # config.gdn_kernel_backend).
+        if gdn_backend != "fla":
+            return
+
         # SBHD is unaffected. fla only calls the @tensor_cache'd prepare_chunk_offsets on
         # the varlen branch (``cu_seqlens is None`` -> ``chunk_offsets = None`` in
         # fla/ops/common/chunk_delta_h.py), and with cu_seqlens None it never builds a
@@ -891,11 +904,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         if not is_thd:
             return
 
-        captures_attention = config.cuda_graph_impl == "full_iteration" or (
-            config.cuda_graph_impl in ("local", "transformer_engine")
-            and (not config.cuda_graph_modules or CudaGraphModule.attn in config.cuda_graph_modules)
-        )
-        if not captures_attention:
+        if not cuda_graph_captures_attention(config):
             return
 
         raise RuntimeError(
@@ -946,7 +955,11 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         return cpu_mirror
 
     def _fixed_shape_chunk_indices(
-        self, cu_seqlens: torch.Tensor, extra_tokens: int = 0, chunk_size: int = _FLA_CHUNK_SIZE
+        self,
+        cu_seqlens: torch.Tensor,
+        extra_tokens: int = 0,
+        chunk_size: int = _FLA_CHUNK_SIZE,
+        cp_size: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
         """Device-side, fixed-shape ``chunk_indices`` for fla's varlen kernels.
 
@@ -989,6 +1002,8 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                 under-sizing it silently drops chunks: ``NT`` is the Triton grid, so
                 surplus chunks are simply never launched.
             chunk_size: Must match the chunk size the consuming fla kernel uses.
+            cp_size: Active runtime context-parallel group size for the full sequence
+                described by ``cu_seqlens``. Defaults to ``self.config.context_parallel_size``.
 
         Returns:
             The ``[NT_max, 2]`` table, or ``None`` when the static THD bounds are unknown,
@@ -1014,20 +1029,24 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             return None
 
         # Chunkwise CP never reaches here (see the CP guard in _fla_varlen_kwargs), so
-        # cu_seqlens still spans the full global sequence. Under dynamic CP the runtime
-        # group can be smaller than context_parallel_size, which makes this an
-        # overestimate: NT_max is only an upper bound, so the table stays correct and
-        # merely carries unused trailing slots. Threading the runtime cp size down from
-        # forward() would tighten it; dynamic CP cannot be captured anyway, so this only
-        # costs eager runs. Once chunkwise CP is supported, this becomes the CP-local
-        # token count.
-        total_t = int(max_seqlen) * int(self.config.context_parallel_size) + int(extra_tokens)
+        # cu_seqlens spans the full global sequence across the active CP group. Under
+        # dynamic CP the runtime cp_size can differ from config.context_parallel_size
+        # (including being larger when static CP is 1), so prefer the runtime cp_size
+        # when supplied to avoid under-sizing NT_max and silently dropping chunks.
+        effective_cp_size = (
+            int(self.config.context_parallel_size) if cp_size is None else int(cp_size)
+        )
+        total_t = int(max_seqlen) * effective_cp_size + int(extra_tokens)
         # Each sequence wastes at most one partial chunk, so the total chunk
         # count never exceeds ceil(total_t / chunk_size) + num_sequences.
         nt_max = (total_t + chunk_size - 1) // chunk_size + int(max_num_seqs)
 
         lens = cu_seqlens[1:] - cu_seqlens[:-1]
         n_seq = lens.shape[0]
+        assert 0 < n_seq <= int(max_num_seqs), (
+            f"GDN: cu_seqlens has {n_seq} packed sequences, expected 1..{int(max_num_seqs)}; "
+            f"NT_max would be invalid for chunk_indices."
+        )
         n_chunks = (lens + (chunk_size - 1)).div(chunk_size, rounding_mode='floor').to(torch.int64)
         # offsets[i] = first chunk slot owned by sequence i; offsets[-1] = total.
         # Bit-identical to fla's prepare_chunk_offsets, which the h/dh writer kernels
@@ -1040,10 +1059,8 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         valid = seg_id < n_seq
         seg_id = seg_id.clamp(max=n_seq - 1)
         intra = slot - offsets[seg_id]
-        zero = torch.zeros((), device=cu_seqlens.device, dtype=torch.int64)
-        beyond = torch.full((), nt_max, device=cu_seqlens.device, dtype=torch.int64)
-        seg_id = torch.where(valid, seg_id, zero)
-        intra = torch.where(valid, intra, beyond)
+        seg_id = torch.where(valid, seg_id, 0)
+        intra = torch.where(valid, intra, nt_max)
         return torch.stack([seg_id, intra], 1).to(cu_seqlens)
 
     def _chunk_slot_arange(self, nt_max: int, device: torch.device) -> torch.Tensor:

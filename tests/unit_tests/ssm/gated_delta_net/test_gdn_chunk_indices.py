@@ -9,8 +9,6 @@ element-for-element with fla's own host-built table, and it must preserve fla's
 kernels rely on to index into the chunk-state buffer.
 """
 
-import copy
-
 import pytest
 import torch
 
@@ -116,6 +114,29 @@ def test_returns_none_without_static_bounds():
     assert stub._fixed_shape_chunk_indices(_make_cu_seqlens([2048, 2048])) is None
 
 
+@pytest.mark.skipif(not HAVE_FLA, reason="fla is not installed")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_fixed_shape_chunk_indices_respects_runtime_cp_size_and_max_seqs():
+    """Runtime cp_size scales NT_max (for dynamic CP) and n_seq > max_num_seqs fails fast."""
+    stub = _Stub()
+    # Static config.context_parallel_size is 1, while runtime cp_size is 2 (dynamic CP).
+    cu_seqlens = _make_cu_seqlens([4096, 4096])
+    table = stub._fixed_shape_chunk_indices(cu_seqlens, cp_size=2)
+    reference = prepare_chunk_indices(cu_seqlens, _FLA_CHUNK_SIZE)
+    assert table.shape[0] >= reference.shape[0]
+    assert torch.equal(table[: reference.shape[0]], reference)
+
+    too_many_seqs = torch.arange(
+        _Config.thd_max_packed_sequences + 2, device="cuda", dtype=torch.int32
+    )
+    with pytest.raises(AssertionError, match="expected 1\\.\\."):
+        stub._fixed_shape_chunk_indices(too_many_seqs)
+
+    empty_seqs = torch.zeros(1, device="cuda", dtype=torch.int32)
+    with pytest.raises(AssertionError, match="expected 1\\.\\."):
+        stub._fixed_shape_chunk_indices(empty_seqs)
+
+
 class _KwargsStub(_Stub):
     _fla_varlen_kwargs = _GDNBase._fla_varlen_kwargs
     _cu_seqlens_cpu_mirror = _GDNBase._cu_seqlens_cpu_mirror
@@ -217,6 +238,7 @@ class _CGConfig:
         ("transformer_engine", [CudaGraphModule.moe_router], False),
         ("transformer_engine", None, True),  # unset == every module
         ("full_iteration", None, True),
+        ("chunk_wise", None, True),
         ("local", [CudaGraphModule.attn], True),
     ],
 )
@@ -254,6 +276,14 @@ def test_sbhd_capture_does_not_need_the_env_var(monkeypatch, impl):
     monkeypatch.setattr(common, "FLA_DISABLE_TENSOR_CACHE", False)
     config = _CGConfig(impl, [CudaGraphModule.attn], packing_scheduler=None, dynamic_cp=False)
     _GDNBase._check_fla_tensor_cache_disabled(config)
+
+
+@pytest.mark.parametrize("backend", ["transformer_engine", "torch"])
+def test_non_fla_backends_do_not_need_tensor_cache_env_var(monkeypatch, backend):
+    """Only FLA's recurrence kernels call @tensor_cache'd prepare_chunk_offsets."""
+    monkeypatch.setattr(common, "FLA_DISABLE_TENSOR_CACHE", False)
+    config = _CGConfig("transformer_engine", [CudaGraphModule.attn])
+    _GDNBase._check_fla_tensor_cache_disabled(config, gdn_backend=backend)
 
 
 @pytest.mark.parametrize(
