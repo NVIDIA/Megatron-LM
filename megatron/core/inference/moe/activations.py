@@ -22,6 +22,8 @@ try:
     import triton.language as tl
     from triton.language.extra import libdevice
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
     HAVE_TRITON = True
 except ImportError:
     HAVE_TRITON = False
@@ -69,6 +71,7 @@ def _squared_relu_kernel(
     BLOCK_N: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
     ZERO_PADDING: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Squared ReLU that skips rows beyond n_used and alignment-padding rows (perm_map == -1).
 
@@ -77,6 +80,8 @@ def _squared_relu_kernel(
     MXFP8 quantization and grouped GEMM do not receive ``perm_map``. ZERO_PADDING
     therefore materializes neutral values for dummy rows inside each expert segment.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     n_used = tl.load(n_used_ptr)
     if pid >= n_used:
@@ -131,6 +136,7 @@ def padded_squared_relu(
         BLOCK_N=BLOCK_N,
         NUM_BLOCKS=NUM_BLOCKS,
         ZERO_PADDING=zero_padding,
+        **pdl_kwargs(),
     )
     return out
 
@@ -146,6 +152,7 @@ def _swiglu_kernel(
     BLOCK_N: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,
     ZERO_PADDING: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """SwiGLU: SiLU(gate) * up, skipping rows beyond n_used and padding rows (perm_map == -1).
 
@@ -154,6 +161,8 @@ def _swiglu_kernel(
     MXFP8 quantization and grouped GEMM do not receive ``perm_map``. ZERO_PADDING
     therefore materializes neutral values for dummy rows inside each expert segment.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     n_used = tl.load(n_used_ptr)
     if pid >= n_used:
@@ -213,6 +222,7 @@ def padded_swiglu(
         BLOCK_N=BLOCK_N,
         NUM_BLOCKS=NUM_BLOCKS,
         ZERO_PADDING=zero_padding,
+        **pdl_kwargs(),
     )
     return out
 
@@ -226,12 +236,15 @@ def _silu_mul_bounded_kernel(
     max_rows,
     BLOCK_N: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
+    USE_PDL: tl.constexpr = False,
 ):
     """SiLU(gate) * up on the first n_rows rows; rows beyond are left untouched.
 
     For the flat token-major FC1 layout (no permutation map): rows [0, n_rows) are
     live. n_rows is a device scalar, so the fixed grid stays CUDA-graph compatible.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     n_rows = tl.load(n_rows_ptr)
     if pid >= n_rows:
@@ -265,7 +278,7 @@ def bounded_silu_mul(x: torch.Tensor, n_rows: torch.Tensor) -> torch.Tensor:
     BLOCK_N = min(triton.next_power_of_2(N), 1024)
     NUM_BLOCKS = min(M, 512)
     _silu_mul_bounded_kernel[(NUM_BLOCKS,)](
-        x, out, n_rows, N, M, BLOCK_N=BLOCK_N, NUM_BLOCKS=NUM_BLOCKS
+        x, out, n_rows, N, M, BLOCK_N=BLOCK_N, NUM_BLOCKS=NUM_BLOCKS, **pdl_kwargs()
     )
     return out
 
@@ -286,12 +299,15 @@ def _squared_relu_quantize_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_GROUPS: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
+    USE_PDL: tl.constexpr = False,
 ):
     """Fused squared ReLU + MXFP8 quantize + swizzle in one kernel.
 
     Grid: fixed NUM_BLOCKS CTAs, each iterating over multiple rows.
     Rows beyond n_used and alignment-padding rows (perm_map == -1) are skipped.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     n_used = tl.load(n_used_ptr)
     if pid >= n_used:
@@ -399,6 +415,7 @@ def squared_relu_and_quantize_mxfp8(
         BLOCK_K=BLOCK_K,
         BLOCK_GROUPS=BLOCK_GROUPS,
         NUM_BLOCKS=NUM_BLOCKS,
+        **pdl_kwargs(),
     )
 
     return MXFP8Tensor(

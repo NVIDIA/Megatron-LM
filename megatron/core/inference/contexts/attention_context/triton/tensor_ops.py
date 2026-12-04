@@ -8,6 +8,8 @@ try:
     import triton
     import triton.language as tl
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
     HAVE_TRITON = True
 except ImportError:
     from unittest.mock import MagicMock
@@ -29,8 +31,11 @@ def _tensor_get_slice_after_kernel(
     OUTPUT_BATCH_SIZE,
     ROW_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Kernel to copy rows from INPUT_TENSOR[pos_on_device:] into OUTPUT_TENSOR."""
+    if USE_PDL:
+        gdc_wait()
 
     pid = tl.program_id(0)
     pos_on_device = tl.load(POS_ON_DEVICE)
@@ -61,6 +66,7 @@ def _tensor_merge_kernel(
     BLOCK_SIZE: tl.constexpr,
     OUTPUT_BATCH_SIZE,
     IS_INPLACE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """
     Kernel to merge rows from tensor_a and tensor_b into output_tensor.
@@ -68,6 +74,8 @@ def _tensor_merge_kernel(
     - output[:pos_on_device] = tensor_a[:pos_on_device]
     - output[pos_on_device:pos_on_device + tensor_b_batch] = tensor_b[:tensor_b_batch]
     """
+    if USE_PDL:
+        gdc_wait()
 
     pid = tl.program_id(0)
     pos_on_device = tl.load(POS_ON_DEVICE)
@@ -108,8 +116,11 @@ def _tensor_masked_update_kernel_2d(
     stride_new_d0,
     ROW_SIZE,
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Kernel to update values in a 2D states tensor using a mask."""
+    if USE_PDL:
+        gdc_wait()
     pid_batch = tl.program_id(0).to(tl.int64)
     pid_row_chunk = tl.program_id(1).to(tl.int64)
 
@@ -152,8 +163,11 @@ def _tensor_masked_update_kernel_3d(
     SIZE_D1,  # Dimensions of the non-batch axes
     ROW_SIZE,  # Total elements per batch item (D0 * D1)
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Kernel to update values in a 3D states tensor using a mask."""
+    if USE_PDL:
+        gdc_wait()
     pid_batch = tl.program_id(0).to(tl.int64)
     pid_row_chunk = tl.program_id(1).to(tl.int64)
 
@@ -211,8 +225,11 @@ def _tensor_masked_update_kernel_4d(
     SIZE_D2,  # Dimensions (C, H, W)
     ROW_SIZE,  # Total elements (C * H * W)
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Kernel to update values in a 4D states tensor using a mask."""
+    if USE_PDL:
+        gdc_wait()
     pid_batch = tl.program_id(0).to(tl.int64)
     pid_row_chunk = tl.program_id(1).to(tl.int64)
 
@@ -321,6 +338,7 @@ def tensor_get_slice_after(input_tensor, output_tensor, pos_on_device, check_bou
             OUTPUT_BATCH_SIZE=output_batch_size,
             ROW_SIZE=row_size,
             BLOCK_SIZE=block_size,
+            **pdl_kwargs(),
         )
 
 
@@ -389,6 +407,7 @@ def tensor_merge(
         BLOCK_SIZE=block_size,
         OUTPUT_BATCH_SIZE=output_batch_size,
         IS_INPLACE=is_inplace,
+        **pdl_kwargs(),
     )
 
 
@@ -429,6 +448,7 @@ def tensor_masked_update(states: torch.Tensor, idx: torch.Tensor, new_states: to
             stride_new_d0=new_states.stride(1),
             ROW_SIZE=row_size,
             BLOCK_SIZE=BLOCK_SIZE,
+            **pdl_kwargs(),
         )
 
     elif ndim == 3:
@@ -449,6 +469,7 @@ def tensor_masked_update(states: torch.Tensor, idx: torch.Tensor, new_states: to
             SIZE_D1=states.shape[2],
             ROW_SIZE=row_size,
             BLOCK_SIZE=BLOCK_SIZE,
+            **pdl_kwargs(),
         )
 
     elif ndim == 4:
@@ -472,4 +493,5 @@ def tensor_masked_update(states: torch.Tensor, idx: torch.Tensor, new_states: to
             SIZE_D2=states.shape[3],
             ROW_SIZE=row_size,
             BLOCK_SIZE=BLOCK_SIZE,
+            **pdl_kwargs(),
         )

@@ -36,6 +36,7 @@ try:
     import triton
     import triton.language as tl
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
     from megatron.core.ssm.ops.mamba2.mamba_ssm import softplus
 
     HAVE_TRITON = True
@@ -142,7 +143,10 @@ def _fused_scatter_precompute_kernel(
     BLOCK_SIZE_SPEC: tl.constexpr,
     BLOCK_HL: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
+    if USE_PDL:
+        gdc_wait()
     pid_b = tl.program_id(0)
     pid_g = tl.program_id(1)
     state_batch_idx = tl.load(state_batch_indices_ptr + pid_b * stride_state_indices_batch).to(
@@ -343,7 +347,10 @@ def _replayssm_spec_nf_kernel(
     DSTATE_TILE: tl.constexpr,
     NDS: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
+    if USE_PDL:
+        gdc_wait()
     pid_m = tl.program_id(axis=0)
     pid_b = tl.program_id(axis=1)
     pid_h = tl.program_id(axis=2)
@@ -572,7 +579,10 @@ def _replayssm_spec_fl_kernel(
     DSTATE_TILE: tl.constexpr,
     NDS: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
+    if USE_PDL:
+        gdc_wait()
     pid_m = tl.program_id(axis=0)
     pid_b = tl.program_id(axis=1)
     pid_h = tl.program_id(axis=2)
@@ -768,7 +778,10 @@ def _advance_write_pos_origin_kernel(
     MAX_SPEC_LEN: tl.constexpr,
     CACHE_BUF_LEN: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
+    if USE_PDL:
+        gdc_wait()
     offs = tl.arange(0, BLOCK_SIZE)
     row_mask = offs < batch
     state_batch_idx = tl.load(
@@ -929,6 +942,7 @@ def selective_state_update_replayssm_spec(
         BLOCK_SIZE_SPEC=block_spec,
         BLOCK_HL=block_hl,
         num_warps=4,
+        **pdl_kwargs(),
     )
 
     # views into the circular post-conv cache: x | B on the channel axis
@@ -1014,6 +1028,7 @@ def selective_state_update_replayssm_spec(
         NDS=nds_v,
         num_warps=nw_v,
         num_stages=ns_v,
+        **pdl_kwargs(),
     )
     grid, base = _args(bsm_f)
     _replayssm_spec_fl_kernel[grid](
@@ -1025,6 +1040,7 @@ def selective_state_update_replayssm_spec(
         NDS=nds_f,
         num_warps=nw_f,
         num_stages=ns_f,
+        **pdl_kwargs(),
     )
     return out
 
@@ -1070,6 +1086,7 @@ def commit_replayssm_spec(
         CACHE_BUF_LEN=cache_buf_len,
         BLOCK_SIZE=BLOCK,
         num_warps=1,
+        **pdl_kwargs(),
     )
 
 
