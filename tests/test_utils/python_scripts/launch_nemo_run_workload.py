@@ -524,9 +524,10 @@ def main(
 
     transformer_bucket = "tests/unit_tests/transformer/**/*.py"
     nonblocking_nccl_bucket = "tests/unit_tests/transformer/test_thd_correctness.py"
+    cuda_graphs_bucket = "tests/unit_tests/transformer/test_cuda_graphs.py"
     if (
         scope == "unit-tests"
-        and test_case in (transformer_bucket, nonblocking_nccl_bucket)
+        and test_case in (transformer_bucket, nonblocking_nccl_bucket, cuda_graphs_bucket)
         and environment == "dev"
         and tag == "latest"
         and platform == "dgx_h100"
@@ -538,7 +539,7 @@ def main(
             # Only this bucket needs it; elsewhere it races PyTorch's watchdog against
             # coalesced collectives, which hangs or segfaults a rank.
             executor.env_vars["TORCH_NCCL_USE_COMM_NONBLOCKING"] = "1"
-        # Both buckets keep the NCCL finalization diagnostics.
+        # All three buckets keep the NCCL finalization diagnostics.
         executor.env_vars["PYTEST_ADDOPTS"] = "-o faulthandler_timeout=600"
         executor.env_vars["TORCH_CPP_LOG_LEVEL"] = "INFO"
         executor.env_vars["NCCL_DEBUG_SUBSYS"] = "INIT,BOOTSTRAP,ENV,DESTROY"
