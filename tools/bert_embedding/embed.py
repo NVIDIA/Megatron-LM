@@ -19,6 +19,8 @@ from megatron.core.enums import ModelType
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.process_groups_config import global_process_group_fallback
 from megatron.core.utils import get_attr_wrapped_model
+from megatron.training.global_vars import get_run_config
+from megatron.training.initialize import _registered_pg_collection
 from megatron.training.training import setup_model_and_optimizer
 from pretrain_bert import model_provider, get_batch, loss_func, forward_step
 
@@ -376,9 +378,24 @@ class BertEmbedder:
 
         assert args.output_bert_embeddings
 
-        self.models, optimizer, opt_param_scheduler = \
-            setup_model_and_optimizer(ModelType.encoder_or_decoder,
-                                      model_provider)
+        # Build the model on the grid that initialize_megatron() registered, in the collection
+        # that pretrain() builds from it. The embedder takes no collection, so a grid set up
+        # without registering one warns, as before, that setup_model_and_optimizer() falls back
+        # to the global grid.
+        pg_collection = _registered_pg_collection("setup_model_and_optimizer")
+        if get_run_config().dist.create_separate_param_all_gather_groups:
+            # Like pretrain(), take the separate all-gather groups from the registered
+            # collection. Without one, pass none, so that setup_model_and_optimizer()
+            # still raises that the all-gather groups are missing.
+            registered = parallel_state.get_registered_process_groups()
+            if registered is None:
+                pg_collection = None
+            else:
+                pg_collection.dp_cp_ag = registered.dp_cp_ag
+                pg_collection.expt_dp_ag = registered.expt_dp_ag
+        self.models, optimizer, opt_param_scheduler = setup_model_and_optimizer(
+            ModelType.encoder_or_decoder, model_provider, pg_collection=pg_collection
+        )
         self.batch_size = batch_size
         self.max_bert_seq_length = max_bert_seq_length
 
