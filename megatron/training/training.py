@@ -775,8 +775,9 @@ def consume_seqlen_stats_in_iteration(
 
     Args:
         pg_collection: Process groups of the grid that every rank trains on. Their
-            TP, CP and PP sizes give the deduplication factor. None reads them from
-            the global parallel state.
+            TP, CP and PP sizes give the deduplication factor. Omitting it is
+            deprecated: the sizes are then read from the global parallel state, with a
+            ProcessGroupFallbackWarning.
 
     Returns:
         ``(total_real_tokens, seqlen_squared_sum)`` summed across the whole
@@ -812,6 +813,9 @@ def consume_seqlen_stats_in_iteration(
         torch.distributed.all_reduce(t)
         dedup = pg_collection.tp.size() * pg_collection.cp.size() * pg_collection.pp.size()
     elif torch.distributed.is_initialized() and mpu.model_parallel_is_initialized():
+        warn_global_process_group_fallback(
+            "consume_seqlen_stats_in_iteration", deprecated_in="0.21", removed_in="0.23"
+        )
         torch.distributed.all_reduce(t)
         tp_size = max(mpu.get_tensor_model_parallel_world_size(), 1)
         cp_size = max(mpu.get_context_parallel_world_size(), 1)
@@ -1311,8 +1315,11 @@ def _get_train_full_dataset_sample_count(args, dataset_provider, pg_collection=N
     Opt-in providers must accept ``restore_dataloader_state=False`` and expose
     the finite loader through ``_dataloader`` on ranks that own training data.
     Actual restoration happens after model setup resolves the checkpoint iteration.
-    The sample counts are reduced over the groups of ``pg_collection``, or over
-    the global parallel state when it is None.
+    A provider with a ``pg_collection`` parameter also receives ``pg_collection``,
+    which decides the ranks that own training data.
+    The sample counts are reduced over the groups of ``pg_collection``. Omitting it is
+    deprecated: they are then reduced over the global parallel state, with a
+    ProcessGroupFallbackWarning.
     """
     cfg = get_run_config()
     if not getattr(dataset_provider, 'supports_train_full_dataset', False):
@@ -1325,12 +1332,24 @@ def _get_train_full_dataset_sample_count(args, dataset_provider, pg_collection=N
             "--train-full-dataset cannot be combined with --train-iters or --train-samples"
         )
 
-    train_data_iterator, _, _ = dataset_provider(None, restore_dataloader_state=False)
+    if "pg_collection" in inspect.signature(dataset_provider).parameters:
+        train_data_iterator, _, _ = dataset_provider(
+            None, restore_dataloader_state=False, pg_collection=pg_collection
+        )
+    else:
+        train_data_iterator, _, _ = dataset_provider(None, restore_dataloader_state=False)
     local_num_samples = (
         len(train_data_iterator._dataloader)
         if hasattr(train_data_iterator, '_dataloader')
         else None
     )
+    if pg_collection is None:
+        warn_global_process_group_fallback(
+            "_get_train_full_dataset_sample_count", deprecated_in="0.21", removed_in="0.23"
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+            required_pgs=["mp", "dp_gtp_remat", "dp_cp_gtp_remat"]
+        )
     total_num_samples = reduce_max_stat_across_model_parallel_group(
         _reduce_sum_across_data_parallel_group(
             local_num_samples,
@@ -1339,7 +1358,7 @@ def _get_train_full_dataset_sample_count(args, dataset_provider, pg_collection=N
             ),
             pg_collection=pg_collection,
         ),
-        group=pg_collection.mp if pg_collection is not None else None,
+        group=pg_collection.mp,
     )
     if total_num_samples is None:
         raise ValueError("--train-full-dataset resolved to an empty training dataset")
@@ -1514,11 +1533,18 @@ def pretrain(
         append_to_progress_log(cfg_container.checkpoint.save, "Starting job")
 
     sequence_length = cfg_container.model.transformer.max_seq_length_per_sample
+    # The JIT warmup builds the language model's sequence-parallel shapes. A multi-module run
+    # takes their tensor-parallel size from its model config, which describes the language model
+    # on every rank, including ranks that carry only encoders.
     set_jit_fusion_options(
         cfg_container.model.transformer,
         sequence_length=sequence_length,
         micro_batch_size=cfg_container.train.micro_batch_size,
-        tp_size=cfg_container.model.transformer.tensor_model_parallel_size,
+        tp_size=(
+            get_pg_size(pg_collection.tp)
+            if isinstance(pg_collection, ProcessGroupCollection)
+            else cfg_container.model.transformer.tensor_model_parallel_size
+        ),
     )
 
     # MIMO hands a per-module collection, which holds one ProcessGroupCollection
@@ -2079,7 +2105,8 @@ def wrap_model_chunks_with_ddp(
         pg_collection: Optional :class:`ProcessGroupCollection`. When provided,
             forwarded to standard DDP and Megatron-FSDP, used to pick the DP x CP group
             Torch FSDP2 shards over, and used to source DP world sizes for layout
-            computation.
+            computation. Omitting it is deprecated: the layout is then sized from the global
+            parallel state, with a ProcessGroupFallbackWarning.
         bucket_sizes: Optional per-chunk bucket size override; defaults to
             ``[ddp_config.bucket_size] * len(model_chunks)``.
         disable_bucketing_per_chunk: Optional per-chunk disable_bucketing flag;
@@ -2104,11 +2131,13 @@ def wrap_model_chunks_with_ddp(
             layer_wise_param_layout=layer_wise_param_layout,
         )
         if compute_layout is not None:
-            layout_pgs = (
-                pg_collection
-                if pg_collection is not None
-                else ProcessGroupCollection.use_mpu_process_groups()
-            )
+            if pg_collection is None:
+                warn_global_process_group_fallback(
+                    "wrap_model_chunks_with_ddp", deprecated_in="0.21", removed_in="0.23"
+                )
+                layout_pgs = ProcessGroupCollection.use_mpu_process_groups()
+            else:
+                layout_pgs = pg_collection
             assert layout_pgs.dp_cp is not None, (
                 "wrap_model_chunks_with_ddp requires a dp_cp process group to size "
                 "the distributed-optimizer parameter layout"
@@ -2266,7 +2295,12 @@ def _forward_backward_grad_context(train_config):
 
 
 def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap_with_ddp=True, config=None, pg_collection=None, ddp_config=None):
-    """Build the model using a supplied or registered finalized wrapper configuration."""
+    """Build the model using a supplied or registered finalized wrapper configuration.
+
+    pg_collection: process groups that the model is built and wrapped on. Omitting it is
+        deprecated: they are then built from the global parallel state, with a
+        ProcessGroupFallbackWarning.
+    """
     cfg = get_run_config()
     if ddp_config is None and isinstance(cfg, PretrainConfigContainer):
         ddp_config = cfg.ddp
@@ -2276,6 +2310,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
     if args is not None:
         args.model_type = model_type
     if pg_collection is None:
+        warn_global_process_group_fallback("get_model", deprecated_in="0.21", removed_in="0.23")
         if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
             raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -2591,8 +2626,9 @@ def setup_model_and_optimizer(
 
     pg_collection: process groups that the model and its optimizer are built on. With Gloo
         process groups enabled, a ProcessGroupCollection also supplies them
-        (``intra_dp_cp_gloo`` and ``intra_expt_dp_gloo``). None makes get_model() build the
-        model on the global parallel state, and the optimizer reads it as well.
+        (``intra_dp_cp_gloo`` and ``intra_expt_dp_gloo``). Omitting it is deprecated: one
+        collection is then built from the global parallel state, with a
+        ProcessGroupFallbackWarning, and both the model and the optimizer are built on it.
     """
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use cfg_container; remaining settings still use legacy args.
@@ -2604,6 +2640,17 @@ def setup_model_and_optimizer(
 
     build_optimizer = cfg.builds_optimizer()
     wrap_with_ddp = build_optimizer
+
+    if pg_collection is None:
+        warn_global_process_group_fallback(
+            "setup_model_and_optimizer", deprecated_in="0.21", removed_in="0.23"
+        )
+        # The global parallel state carries no separate all-gather groups: those come with the
+        # collection that initialize_megatron() returns, as get_model() requires.
+        if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
+            raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
+        # Built once, so that the model and its optimizer run on the same groups.
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
     # A typed model config owns inputs without replacing an explicit application callback.
     use_model_builder = (
@@ -2723,32 +2770,35 @@ def setup_model_and_optimizer(
         )
 
     offline_kd_cfg = cfg.offline_distillation
-    if (
-        offline_kd_cfg is not None
-        and offline_kd_cfg.teacher_save is not None
-        and mpu.is_pipeline_last_stage()
+    if offline_kd_cfg is not None and (
+        offline_kd_cfg.teacher_save is not None or offline_kd_cfg.student_load is not None
     ):
-        from megatron.training.distillation import LogitsSaverHooks
-
-        teacher_save_cfg = offline_kd_cfg.teacher_save
-        logits_saver = LogitsSaverHooks(
-            save_dir=teacher_save_cfg.directory,
-            k=teacher_save_cfg.top_k,
-            p=teacher_save_cfg.top_p,
-            min_k=teacher_save_cfg.min_k,
-            save_dtype=teacher_save_cfg.dtype,
+        # The logits hooks attach to the output layer on the model's last pipeline stage, and
+        # the saver runs on the same groups that decide that stage.
+        logits_pg_collection = _get_model_pg_collection(
+            model[0], pg_collection, owner="setup_model_and_optimizer"
         )
-        logits_saver.attach_hooks(unwrapped_model[-1])
+        on_last_stage = is_pp_last_stage(logits_pg_collection.pp)
 
-    if (
-        offline_kd_cfg is not None
-        and offline_kd_cfg.student_load is not None
-        and mpu.is_pipeline_last_stage()
-    ):
-        from megatron.training.distillation import StudentLogitsCapture
+        if offline_kd_cfg.teacher_save is not None and on_last_stage:
+            from megatron.training.distillation import LogitsSaverHooks
 
-        student_logits_capture = StudentLogitsCapture()
-        student_logits_capture.attach_hooks(unwrapped_model[-1])
+            teacher_save_cfg = offline_kd_cfg.teacher_save
+            logits_saver = LogitsSaverHooks(
+                save_dir=teacher_save_cfg.directory,
+                k=teacher_save_cfg.top_k,
+                p=teacher_save_cfg.top_p,
+                min_k=teacher_save_cfg.min_k,
+                save_dtype=teacher_save_cfg.dtype,
+                pg_collection=logits_pg_collection,
+            )
+            logits_saver.attach_hooks(unwrapped_model[-1])
+
+        if offline_kd_cfg.student_load is not None and on_last_stage:
+            from megatron.training.distillation import StudentLogitsCapture
+
+            student_logits_capture = StudentLogitsCapture()
+            student_logits_capture.attach_hooks(unwrapped_model[-1])
 
     one_logger and one_logger.log_metrics({"app_build_optimzer_start_time": one_logger_utils.get_timestamp_in_ms()})
     if not build_optimizer:
@@ -2785,7 +2835,9 @@ def setup_model_and_optimizer(
     # Memory at the setup boundaries. The in-loop report_memory() calls only fire once an
     # iteration has completed, so a run that dies during startup (e.g., an OOM while loading
     # a checkpoint into a grid that fits fine from scratch) otherwise leaves no memory trace.
-    setup_dp_group = _get_memory_report_dp_group(_get_model_pg_collection(model[0], pg_collection))
+    setup_dp_group = _get_memory_report_dp_group(
+        _get_model_pg_collection(model[0], pg_collection, owner="setup_model_and_optimizer")
+    )
     report_memory("(after model and optimizer build)", process_group=setup_dp_group)
 
     if getattr(args, 'moe_use_upcycling', False):
@@ -3391,13 +3443,23 @@ def train_step(
                 pg_collection=pg_collection,
             )
         if save_activations_in_this_iteration:
-            save_activations(iteration + 1)
+            save_activations(
+                iteration + 1,
+                pg_collection=_get_model_pg_collection(
+                    model[0], pg_collection, owner="train_step"
+                ),
+            )
             disable_activation_logging()
         if save_tpe_in_this_iteration:
             save_tokens_per_expert(iteration + 1)
             disable_tokens_per_expert_logging()
         if save_dgrads_in_this_iteration:
-            save_dgrads(iteration + 1)
+            save_dgrads(
+                iteration + 1,
+                pg_collection=_get_model_pg_collection(
+                    model[0], pg_collection, owner="train_step"
+                ),
+            )
             disable_dgrad_logging()
 
         # Advance the router tracer step if active.
@@ -3420,8 +3482,17 @@ def train_step(
                     tensor_on_cpu = getattr(param, attr_name).cpu()
                     state_dict[model_chunk_name][param_name] = tensor_on_cpu
 
-        # iteration is 0-indexed, move to 1-indexed for checkpoint name and logging.
-        save_grads(checkpoint.save, state_dict, iteration + 1, label)
+        # iteration is 0-indexed, move to 1-indexed for checkpoint name and logging. The files
+        # are named by the ranks of the model's process groups.
+        save_grads(
+            checkpoint.save,
+            state_dict,
+            iteration + 1,
+            label,
+            pg_collection=_get_model_pg_collection(
+                model[0], pg_collection, owner="train_step"
+            ),
+        )
 
     # Checkpoint wgrads with parameter names.
     if save_wgrads_in_this_iteration:
@@ -3617,7 +3688,12 @@ def training_log(
     num_microbatches: int | None = None,
     embedding_min_norm_metrics: Dict[str, float] | None = None,
 ):
-    """Log training information such as losses, timing, ...."""
+    """Log training information such as losses, timing, ....
+
+    pg_collection: process groups of the model whose statistics are logged. Omitting it is
+        deprecated: the global parallel state is used instead, with a
+        ProcessGroupFallbackWarning.
+    """
     callback_manager = normalize_callbacks(callback_manager)
     train_state = get_train_state()
     cfg = get_run_config()
@@ -3627,6 +3703,20 @@ def training_log(
     wandb_writer = get_wandb_writer()
     one_logger = get_one_logger()
     energy_monitor = get_energy_monitor()
+    # The MoE metrics tracker gets the caller's argument: without a collection it keeps its own
+    # fallback, which averages over the global data-parallel group without CP.
+    moe_metrics_pg_collection = pg_collection
+    # The memory report prints on rank 0 of this data-parallel group; None selects
+    # pg_collection.dp.
+    memory_report_group = None
+    if pg_collection is None:
+        warn_global_process_group_fallback("training_log", deprecated_in="0.21", removed_in="0.23")
+        # DSA indexer logging also reads dp_cp and gtp_remat.
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+            required_pgs=["mp", "pp", "dp", "dp_cp", "gtp_remat", "dp_gtp_remat", "dp_cp_gtp_remat"]
+        )
+        # The rank of mpu.get_data_parallel_rank(), which spans the GTP weight-remat axis.
+        memory_report_group = pg_collection.dp_gtp_remat
 
     # total_loss_dict sums over a log interval and is reset once printed. The first
     # iteration always prints: under --log-interval 100 that is an extra line inside an
@@ -3709,9 +3799,8 @@ def training_log(
         wandb_writer.log(packed_sequence_stats, iteration)
 
     # learning rate will be None on ranks without trainable params, so we must gather across mp ranks
-    _lr_mp_group = pg_collection.mp if pg_collection is not None else None
     learning_rate: float | None = reduce_max_stat_across_model_parallel_group(
-        learning_rate, group=_lr_mp_group
+        learning_rate, group=pg_collection.mp
     )
     if learning_rate is None and cfg.train.freeze_all_layers:
         learning_rate = 0.0
@@ -3857,7 +3946,7 @@ def training_log(
             num_moe_layers=num_moe_layers,
             moe_layer_freq=cfg.model.transformer.moe_layer_freq,
             num_hash_layers=num_hash_layers,
-            pg_collection=pg_collection,
+            pg_collection=moe_metrics_pg_collection,
             total_loss_dict=total_loss_dict,
         )
 
@@ -3876,12 +3965,6 @@ def training_log(
                 "DSA indexer logging requires a language-model ProcessGroupCollection"
             )
             pg_collection = pg_collection.get_language_model_collection()
-        if pg_collection is None:
-            # Compatibility path for legacy training entrypoints such as tasks/finetune_utils.py.
-            # The core logger still receives explicit groups and does not read MPU globals.
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-                required_pgs=['pp', 'dp', 'dp_cp', 'gtp_remat']
-            )
         assert isinstance(
             pg_collection, ProcessGroupCollection
         ), "DSA indexer logging requires a ProcessGroupCollection"
@@ -4072,7 +4155,9 @@ def training_log(
                 )
             report_memory(
                 f'(after {iteration} iterations)',
-                process_group=pg_collection.dp if pg_collection is not None else None,
+                process_group=(
+                    pg_collection.dp if memory_report_group is None else memory_report_group
+                ),
             )
             reported_memory_in_this_iteration = True
             loaded_iteration = max(get_loaded_iteration() or 0, 0)
@@ -4083,7 +4168,9 @@ def training_log(
             not reported_memory_in_this_iteration:
             report_memory(
                 f'(after {iteration} iterations)',
-                process_group=pg_collection.dp if pg_collection is not None else None,
+                process_group=(
+                    pg_collection.dp if memory_report_group is None else memory_report_group
+                ),
             )
         # Write timers to wandb, don't reset the counts.
         if cfg.logger.log_timers_to_tensorboard:
@@ -4387,7 +4474,8 @@ def _check_gpu_sniff_test_pg_collection(
 def _run_gpu_sniff_test(tag, span_name='megatron.train.sniff_test', pg_collection=None):
     """Run the GPU sniff test over the EP, DP and TP groups of ``pg_collection``.
 
-    None tests the groups of the global parallel state.
+    Omitting it is deprecated: run_gpu_sniff_test() then tests the groups of the global
+    parallel state, with a ProcessGroupFallbackWarning.
     """
     from megatron.training.gpu_sniff_test import run_gpu_sniff_test
 
@@ -4652,9 +4740,10 @@ def _get_data_parallel_world_size(pg_collection, cfg):
     """Return the number of ranks that read distinct sequences.
 
     This independent-sequence degree spans the GTP weight-remat axis, so it can differ from the
-    number of weight replicas. It comes from the ``dp_gtp_remat`` group of ``pg_collection``, or
-    from the global parallel state when ``pg_collection`` is None. ``cfg`` is the run config,
-    whose model settings size a collection without ``dp_gtp_remat`` and the bootstrap fallback.
+    number of weight replicas. It comes from the ``dp_gtp_remat`` group of ``pg_collection``.
+    Without a collection, train() falls back to the global parallel state, with a
+    ProcessGroupFallbackWarning; this fallback is deprecated. ``cfg`` is the run config, whose
+    model settings size a collection without ``dp_gtp_remat`` and the bootstrap fallback.
     """
     if pg_collection is not None:
         sample_group = pg_collection.dp_gtp_remat
@@ -4664,6 +4753,7 @@ def _get_data_parallel_world_size(pg_collection, cfg):
             raise ValueError("The training process groups must include dp_gtp_remat")
         return sample_group.size()
     if mpu.model_parallel_is_initialized():
+        warn_global_process_group_fallback("train", deprecated_in="0.21", removed_in="0.23")
         return mpu.get_data_parallel_world_size()
     # Bootstrap fallback before process groups are initialized.
     return cfg.get_batch_parallel_size()
