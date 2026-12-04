@@ -42,7 +42,7 @@ from megatron.core.tensor_parallel.random import (
     model_parallel_cuda_manual_seed,
 )
 from megatron.core.transformer import wide_residual
-from megatron.core.transformer.residual_streams import ResidualStreamHandoff
+from megatron.core.transformer.residual_connection import ResidualStreamHandoff
 from megatron.core.transformer.streamwise_residual_ops import streamwise_sigmoid_writeback
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.determinism.kernels.harness import (
@@ -1557,24 +1557,41 @@ def test_direct_mxfp8_consumer_selection(monkeypatch, eligible):
     with pytest.raises(RuntimeError, match="at most one") if eligible else nullcontext():
         read(layers[3], linear)
     mixed = read(layers[3], torch.nn.Linear(4, 4), projection())
-    assert mixed.return_two_outputs and mixed.output_format == ("mxfp8_bf16" if eligible else "bf16")
+    assert mixed.return_two_outputs and mixed.output_format == (
+        "mxfp8_bf16" if eligible else "bf16"
+    )
     assert read(layers[4], projection()).output_format == "bf16"
 
     seen = []
     monkeypatch.setattr(wide_residual, "fused_seam", lambda *a, **k: seen.append(k))
     only.num_streams, only.eps, only.weight = 3, 1e-5, None
     only.read_map = lambda return_logits: None
+    only.fp32_residual_connection = True
     only.starts_replay = True
     routed = torch.empty(2048, 2048, device="meta")
     pending = PendingWideResidualWrites(None, routed, None, None, None)
     with torch.enable_grad():
+        if eligible:
+            short = PendingWideResidualWrites(None, routed[:1024], None, None, None)
+            with pytest.raises(ValueError, match="at least 2048 tokens, got 1024"):
+                only.apply_write(short)
         wide_residual.WriteReadNorm.apply_write(only, pending)
     (options,) = seen
     (slot,) = options["columns"]
     assert options["outputs"] == (only.output_format,)
+    assert options["fp32_residual_connection"] is True
     assert options["compact_scales_for_tp"] == (eligible,)
     assert isinstance(options["interval"], ReplayInterval)
     assert (slot is not None) == eligible
+
+    with torch.no_grad():
+        only.apply_write(
+            PendingWideResidualWrites(None, routed[:1], None, None, None),
+            fp32_residual_connection=False,
+        )
+    assert seen[-1]["fp32_residual_connection"] is False
+    assert seen[-1]["outputs"] == ("bf16",)
+    assert seen[-1]["compact_scales_for_tp"] == (False,)
 
 
 @QUALIFIED
@@ -1660,7 +1677,8 @@ def test_gemm_format_follows_precision_overrides(
     gemm_format = wide_residual.WriteReadNorm._gemm_format
     assert gemm_format(config, linear, layer) == ("mxfp8" if takes else "bf16", takes)
     assert gemm_format(config, linear, layer, output_grad=True) == (
-        "mxfp8" if takes_gradients else "bf16", takes_gradients
+        "mxfp8" if takes_gradients else "bf16",
+        takes_gradients,
     )
 
 

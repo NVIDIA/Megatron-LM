@@ -19,6 +19,7 @@ from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
+    WriteReadNorm,
     _unfused_error,
     apply_combined_residual_keys,
     load_residual_state,
@@ -103,6 +104,7 @@ class WideResidualMambaLayer(MambaLayer):
         self.residual_read = build_module(
             submodules.residual_read, config, self.layer_number, "mamba", operation="read"
         )
+        self.fused = isinstance(self.residual_read, WriteReadNorm)
         self.residual_write = build_module(
             submodules.residual_write, config, self.layer_number, "mamba", operation="write"
         )
@@ -152,6 +154,9 @@ class WideResidualMambaLayer(MambaLayer):
         )
         # Validate the carried state before normalization can consume a hook-modified read.
         self.residual_read.residual_stream(connection_state)
+
+        if self.fused:
+            return ResidualBranchInput(hidden_states, connection_state), recompute_context
 
         hidden_states = hidden_states.to(dtype=self.config.params_dtype)
         if recompute_context is not None and not isinstance(self.norm, IdentityOp):
