@@ -9,6 +9,7 @@ from typing import Any, Mapping, Type, TypeVar
 
 from megatron.training.config.comm_overlap import CommOverlapConfig
 from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
+import torch
 
 try:
     import yaml
@@ -63,7 +64,6 @@ from megatron.training.config.utils import (
 from megatron.training.config.yaml_utils import safe_yaml_representers
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 from megatron.training.datasets.utils import get_training_data_sequence_length
-from megatron.training.global_vars import get_args
 from megatron.training.models import (
     BertModelConfig,
     LLaVAModelConfig,
@@ -509,7 +509,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             # We need to set training iters for later use. Technically
             # we need to adjust the training samples too (due to last
             # batch being incomplete) but we leave it as is for now.
-            update_train_iters(self.train)
+            update_train_iters(self.train, seq_length=get_training_data_sequence_length(self))
             if self.scheduler.lr_decay_samples is None:
                 self.scheduler.lr_decay_samples = self.train.train_samples
             self.scheduler.lr_decay_steps = self.scheduler.lr_decay_samples
@@ -527,39 +527,53 @@ class PretrainConfigContainer(ConfigContainerBase):
         if getattr(self.model, "transformer", None) is None:
             raise ValueError("Training requires model.transformer to be configured")
 
-        # If in use, apply convenience configs to copies of model, ddp, and optimizer.
-        # Similar to finalization, this should be done as early as possible.
-        if self.mixed_precision is not None or self.comm_overlap is not None:
-            effective_ddp = copy.deepcopy(self.ddp)
-            effective_model = copy.deepcopy(self.model)
-        else:
-            effective_ddp = self.ddp
-            effective_model = self.model
+        effective = self
+        transformer = self.model.transformer
+        finalize_model = not self._finalized and callable(getattr(transformer, "finalize", None))
+        if self.mixed_precision is not None or self.comm_overlap is not None or finalize_model:
+            # Copy the outer dataclass explicitly: attribute forwarding can delegate
+            # __deepcopy__ to the transformer and return the wrong config type.
+            effective = replace(
+                self,
+                model=replace(self.model, transformer=copy.deepcopy(transformer)),
+                optimizer=copy.deepcopy(self.optimizer),
+                ddp=copy.deepcopy(self.ddp),
+                rng=replace(self.rng),
+            )
+
+        # Apply convenience overrides before resolving deferred model settings.
         if self.mixed_precision is not None:
             effective_mp = copy.copy(get_mixed_precision_config(self.mixed_precision))
             effective_mp.validate()
-            effective_optim = copy.deepcopy(self.optimizer)
-            effective_mp.setup(effective_model, effective_optim, effective_ddp)
-        else:
-            effective_optim = self._optimizer_with_model_precision()
+            effective_mp.setup(effective.model, effective.optimizer, effective.ddp)
         if self.comm_overlap is not None:
             effective_comm = copy.deepcopy(self.comm_overlap)
             effective_comm.finalize()
-            effective_comm.setup(effective_model, effective_optim, effective_ddp)
+            effective_comm.setup(effective.model, effective.optimizer, effective.ddp)
 
+        if finalize_model:
+            # Core post-init also sets this process-wide precision flag. Validation
+            # must leave it alone, including when a config check raises.
+            matmul = torch.backends.cuda.matmul
+            allow_bf16_reduction = matmul.allow_bf16_reduced_precision_reduction
+            try:
+                ConfigContainerBase._finalize(effective)
+            finally:
+                matmul.allow_bf16_reduced_precision_reduction = allow_bf16_reduction
+        effective_optim = effective._optimizer_with_model_precision()
         if self.train.freeze_all_layers:
             # Resolve aliases on the private copy first: Muon derives its layer-wise path
             # from use_distributed_optimizer, which the frozen policy then disables.
             effective_optim.finalize_optimizer_config()
             effective_optim = replace(effective_optim, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
         # Every optimizer check sees the policy that will run; the live config stays unchanged.
-        effective = replace(self, optimizer=effective_optim, model=effective_model, ddp=effective_ddp)
+        effective = replace(effective, optimizer=effective_optim)
         if not self.builds_optimizer():
             effective.checkpoint = replace(self.checkpoint, load_optim=False)
         ConfigContainerBase.validate(effective)
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.
-        transformer = self.model.transformer
+        transformer = effective.model.transformer
         if (
             transformer.max_seq_length_per_sample is not None
             and transformer.max_seq_length_per_sample <= 0
@@ -592,15 +606,15 @@ class PretrainConfigContainer(ConfigContainerBase):
         effective._validate_checkpoint()
         if self.fault_tolerance.enable_ft_package and not self.checkpoint.save:
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")
-        self._validate_distillation()
-        self._validate_offline_distillation()
+        effective._validate_distillation()
+        effective._validate_offline_distillation()
         if self.train.freeze_all_layers and transformer.freeze_base_model_for_mtp:
             raise ValueError("freeze_all_layers cannot be combined with freeze_base_model_for_mtp.")
-        global_batch_size, _, _ = self._resolve_batch_sizes()
+        global_batch_size, _, _ = effective._resolve_batch_sizes()
         effective._validate_ddp_config()
-        self._validate_rl_config(global_batch_size)
+        effective._validate_rl_config(global_batch_size)
         effective_optim.validate_run(
-            ddp_config=effective_ddp,
+            ddp_config=effective.ddp,
             use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
             ckpt_format=self.checkpoint.ckpt_format,
         )
@@ -627,7 +641,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             skip_train=self.validation.skip_train,
             weight_decay=self.optimizer.weight_decay,
         )
-        self._validate_data_section()
+        effective._validate_data_section()
 
     def _validate_distillation(self) -> None:
         """Check distillation against the student model and training settings.
@@ -715,7 +729,11 @@ class PretrainConfigContainer(ConfigContainerBase):
                     "--reuse-grad-buf-for-mxfp8-param-ag: "
                     "parameters share the gradient-buffer storage that offload releases."
                 )
-            assert self.ddp.fp8_param_gather, "Reuse grad buffer only when keeping params in MXFP8."
+            # With fp4_param_gather, the MXFP8 params are linears that the quant_recipe gives
+            # MXFP8 params in an FP4 model.
+            assert (
+                self.ddp.fp8_param_gather or self.ddp.fp4_param_gather
+            ), "Reuse grad buffer only when keeping params in MXFP8."
         transformer = getattr(self.model, "transformer", None)
         if isinstance(self.ddp, TorchFullyShardedDataParallelConfig):
             if self.ddp.use_megatron_fsdp:
@@ -1039,6 +1057,9 @@ class PretrainConfigContainer(ConfigContainerBase):
 
             warn_rank_0('enabling --no-load-optim: the run builds no optimizer.')
             self.checkpoint.load_optim = False
+        # Resolve model-derived topology before dataset and batch-size calculations,
+        # and model precision before deriving the optimizer settings below.
+        super()._finalize()
         dataset = self.data.dataset
         transformer = self.model.transformer
         data_parallel_size = None
@@ -1086,8 +1107,6 @@ class PretrainConfigContainer(ConfigContainerBase):
                     )
         batch_sizes = self._resolve_batch_sizes(self.get_batch_parallel_size())
         self._validate_rl_config(batch_sizes[0])
-        # Resolve RNG and model settings before deriving optimizer precision.
-        super()._finalize()
         optimizer = self._optimizer_with_model_precision()
         changes = {
             name: (getattr(self.optimizer, name), getattr(optimizer, name))
@@ -1276,8 +1295,11 @@ def _get_samples_for_iterations(
     return consumed_samples
 
 
-def update_train_iters(train: TrainingConfig) -> None:
-    """Resolve the sample-based training horizon on the supplied training config."""
+def update_train_iters(train: TrainingConfig, *, seq_length: int | None = None) -> None:
+    """Resolve the sample-based horizon, using seq_length to convert token thresholds.
+
+    Without seq_length, schedule thresholds are interpreted as sample counts.
+    """
     # Imported lazily: megatron.training.utils imports megatron.training.config.
     from megatron.training.utils import print_rank_0
 
@@ -1294,7 +1316,7 @@ def update_train_iters(train: TrainingConfig) -> None:
             data_parallel_size=1,
             decrease_batch_size_if_needed=train.decrease_batch_size_if_needed,
             schedule=train.step_batch_size_schedule,
-            seq_length=get_args().seq_length,
+            seq_length=seq_length,
         )
         iterations = 0
         consumed_samples = 0
