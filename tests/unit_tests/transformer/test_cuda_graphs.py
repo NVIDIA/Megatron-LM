@@ -97,6 +97,27 @@ fp8_available, _ = check_fp8_support()
 mxfp8_available, _ = check_mxfp8_support()
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_make_weakref_failure_keeps_original_tensor(monkeypatch, rank, inplace):
+    """Unsupported weak references keep the original storage on every rank."""
+    tensor = torch.tensor([1.25, -2.5], dtype=torch.float64)
+    tensor.is_from_global_mempool = True
+    expected = tensor.clone()
+
+    def fail_weak_ref(_tensor):
+        raise RuntimeError("Unsupported dtype")
+
+    monkeypatch.setattr(cuda_graphs_module, "HAVE_TE_GRAPHS", True)
+    monkeypatch.setattr(cuda_graphs_module, "make_weak_ref", fail_weak_ref, raising=False)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+
+    result = cuda_graphs_module.make_weakref(tensor, inplace=inplace)
+
+    assert result is tensor
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
 def test_cuda_graph_runner_stream_pool_is_bounded(monkeypatch):
     created_streams = []
 
