@@ -1390,6 +1390,7 @@ def test_fused_q_norm_rope_gating(monkeypatch, apply_rope_fusion, cp_size, expec
 
     monkeypatch.setattr(dsv4, "HAVE_TRITON", True)
     assert dsv4._use_fused_q_norm_rope(apply_rope_fusion, cp_size) is expected
+    assert not dsv4._use_fused_q_norm_rope(apply_rope_fusion, cp_size, deterministic_mode=True)
     monkeypatch.setattr(dsv4, "HAVE_TRITON", False)
     assert dsv4._use_fused_q_norm_rope(apply_rope_fusion, cp_size) is False
 
