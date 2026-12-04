@@ -378,6 +378,11 @@ markers = [
     "launch_on_gb200: mark a unit test to be launched on GB200 hardware (4 GPUs/node)",
     "single_rank: the test needs one rank and no other rank's participation; full CI runs pack these tests as concurrent one-GPU shards (tests/unit_tests/run_ci_test.sh)",
 ]
+filterwarnings = [
+    # Tests set up and read the global parallel grid on purpose; the deprecation of its
+    # parallel_state accessors is aimed at library and training code.
+    "ignore::megatron.core.parallel_state.ParallelStateDeprecationWarning",
+]
 
 [tool.coverage.run]
 # Python 3.12's sys.monitoring tracer: it stops reporting code outside the measured source after
