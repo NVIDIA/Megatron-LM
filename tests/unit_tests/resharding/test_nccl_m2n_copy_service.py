@@ -298,6 +298,20 @@ def test_collapse_2d_dst_specs_merges_nonadjacent_packed_parts_and_preserves_loc
     assert collapsed_stack.dst_mesh == ((2, 3), (4, 5))
     assert collapsed_stack.dst_stack_names == ("row1.e0", "row1.e1")
 
+    # Grouping by src_ranks preserves multi-source balancing: two TP2 sources feeding three rows
+    # collapse only the two rows assigned to the same source replica.
+    balanced = collapse_2d_dst_specs(
+        [
+            _spec(src_ranks=(0, 1), dst_ranks=(4, 5), dst_shard_dim=0),
+            _spec(src_ranks=(2, 3), dst_ranks=(6, 7), dst_shard_dim=0),
+            _spec(src_ranks=(0, 1), dst_ranks=(8, 9), dst_shard_dim=0),
+        ]
+    )
+    assert [(s.src_ranks, s.effective_dst_mesh) for s in balanced] == [
+        ((0, 1), ((4, 5), (8, 9))),
+        ((2, 3), ((6, 7),)),
+    ]
+
 
 def test_model_roles_cannot_change_while_reusing_service():
     service = object.__new__(NCCLM2NCopyService)
@@ -419,15 +433,21 @@ def test_validate_specs_rejects_wrong_side_mesh():
         service._validate_specs(topology, [spec])
 
 
-def test_validate_specs_rejects_2d_dst_mesh():
+def test_validate_specs_rejects_unsupported_dst_mesh():
     service = object.__new__(NCCLM2NCopyService)
     topology = _validate_role_roster(
         [(True, False), (True, False), (False, True), (False, True), (False, True), (False, True)]
     )
-    spec = replace(_spec(src_ranks=(0, 1), dst_ranks=(2, 3, 4, 5)), dst_mesh=((2, 3), (4, 5)))
+    spec_2d = replace(_spec(src_ranks=(0, 1), dst_ranks=(2, 3, 4, 5)), dst_mesh=((2, 3), (4, 5)))
+    with pytest.raises(RuntimeError, match="custom dst_mesh"):
+        service._validate_specs(topology, [spec_2d])
 
-    with pytest.raises(RuntimeError, match="2-D dst_mesh"):
-        service._validate_specs(topology, [spec])
+    spec_reordered = replace(_spec(src_ranks=(0, 1), dst_ranks=(2, 3)), dst_mesh=((3, 2),))
+    with pytest.raises(RuntimeError, match="custom dst_mesh"):
+        service._validate_specs(topology, [spec_reordered])
+
+    spec_matching = replace(_spec(src_ranks=(0, 1), dst_ranks=(2, 3)), dst_mesh=((2, 3),))
+    service._validate_specs(topology, [spec_matching])
 
 
 def test_close_destroys_every_channel_after_one_failure(monkeypatch):
