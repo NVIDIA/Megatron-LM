@@ -27,6 +27,7 @@ from megatron.bridge.models.muse_spark_open.muse_spark_open_bridge import (
 )
 from megatron.bridge.models.nemotron_3.nemotron_3_bridge import Nemotron3Bridge
 from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLBridge
+from megatron.bridge.models.qwen.qwen4_exp_bridge import Qwen4ExpBridge, Qwen4ExpTextBridge
 from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
 
