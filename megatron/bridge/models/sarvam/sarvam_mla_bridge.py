@@ -121,11 +121,31 @@ class SarvamMLABridge(MegatronModelBridge):
         the latent attention head size ``kv_lora_rank + qk_rope_head_dim`` that vLLM's MLA
         reads, and ``q_head_dim`` is ``qk_nope_head_dim + qk_rope_head_dim``. The shared
         mapping would write ``kv_channels`` (``hidden_size // num_attention_heads``) as
-        ``head_dim``.
+        ``head_dim``. ``rope_scaling`` carries the model's MLA rotary settings.
         """
         hf_cfg = super(SarvamMLABridge, cls).megatron_to_hf_config(model_config)
         hf_cfg["head_dim"] = model_config.kv_lora_rank + model_config.qk_pos_emb_head_dim
         hf_cfg["q_head_dim"] = model_config.qk_head_dim + model_config.qk_pos_emb_head_dim
+
+        # MLA attention applies RoPE from the rotary fields of its transformer config, which the base
+        # export leaves out, so a config export would keep the reference model's scaling. Write them in
+        # the release's schema: "deepseek_yarn" applies YaRN (a factor of 1.0 gives plain RoPE) and
+        # "default" plain RoPE. The release's attention, like MLA, also scales its softmax by the factor
+        # and mscale_all_dim, and reads "factor" whenever rope_scaling is set.
+        if model_config.rope_type == "yarn":
+            hf_cfg["rope_scaling"] = {
+                "type": "deepseek_yarn",
+                **{
+                    hf_key: getattr(model_config, megatron_key)
+                    for hf_key, megatron_key in cls.MLA_ROPE_SCALING_MAPPING
+                },
+            }
+        else:
+            hf_cfg["rope_scaling"] = {
+                "type": "default",
+                "factor": model_config.rotary_scaling_factor,
+                "mscale_all_dim": model_config.mscale_all_dim,
+            }
         return hf_cfg
 
     def mapping_registry(self) -> MegatronMappingRegistry:

@@ -469,3 +469,52 @@ class TestSarvamMLABridge:
         m = registry.hf_to_megatron_lookup("model.layers.2.mlp.gate.e_score_correction_bias")
         assert m is not None
         assert m.megatron_param == "decoder.layers.2.mlp.router.expert_bias"
+
+
+class TestSarvamMLARopeScalingExport:
+    """Export writes the model's MLA rotary settings, not the reference model's."""
+
+    @staticmethod
+    def _exported_against_the_release(model_config: BridgeGPTMLAModelConfig) -> dict:
+        """The config AutoBridge builds for ``model_config`` with sarvam-105b's config as the reference."""
+        return conform_config_to_reference(
+            SarvamMLABridge.megatron_to_hf_config(model_config), vars(_sarvam_mla_config())
+        )
+
+    def test_changed_yarn_settings_replace_the_reference_settings(self):
+        rope_scaling = {
+            "type": "deepseek_yarn",
+            "factor": 8,
+            "beta_fast": 16,
+            "beta_slow": 2,
+            "mscale": 0.707,
+            "mscale_all_dim": 0.707,
+            "original_max_position_embeddings": 2048,
+        }
+        model_config = SarvamMLABridge().hf_config_to_model_config(
+            _sarvam_mla_config(rope_scaling=rope_scaling)
+        )
+
+        assert self._exported_against_the_release(model_config)["rope_scaling"] == rope_scaling
+
+    def test_a_model_without_scaling_exports_a_factor_of_one(self):
+        model_config = SarvamMLABridge().hf_config_to_model_config(
+            _sarvam_mla_config(rope_scaling=None)
+        )
+
+        rope_scaling = self._exported_against_the_release(model_config)["rope_scaling"]
+
+        # YaRN with a factor of 1.0 applies plain RoPE, in Megatron and in the release's attention.
+        assert rope_scaling["type"] == "deepseek_yarn"
+        assert rope_scaling["factor"] == 1.0
+        assert rope_scaling["mscale_all_dim"] == 1.0
+
+    def test_plain_rope_exports_the_default_type(self):
+        model_config = SarvamMLABridge().hf_config_to_model_config(_sarvam_mla_config())
+        model_config.rope_type = "rope"
+
+        exported = SarvamMLABridge.megatron_to_hf_config(model_config)
+
+        # MLA still scales its softmax by the factor and mscale_all_dim, as the release's attention does.
+        assert exported["rope_scaling"] == {"type": "default", "factor": 40, "mscale_all_dim": 1.0}
+        assert self._exported_against_the_release(model_config)["rope_scaling"]["type"] == "default"

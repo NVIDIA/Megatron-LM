@@ -28,6 +28,7 @@ from megatron.bridge.models.sarvam.sarvam_mla_bridge import SarvamMLABridge
 from megatron.bridge.models.sarvam.sarvam_moe_bridge import SarvamMoEBridge
 from megatron.core import parallel_state
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from tests.unit_tests.bridge.sarvam.test_sarvam_config import _save_run_config
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -221,6 +222,51 @@ class TestSarvamCheckpointCoverage:
         ]
 
         assert unmapped == []
+
+
+_MLA_ROTARY_FIELDS = (
+    "rope_type",
+    "rotary_scaling_factor",
+    "original_max_position_embeddings",
+    "beta_fast",
+    "beta_slow",
+    "mscale",
+    "mscale_all_dim",
+)
+
+
+class TestSarvamMLAConfigExport:
+    """A config export through AutoBridge keeps the saved model's MLA rotary settings."""
+
+    @pytest.mark.parametrize(
+        ("rotary_scaling_factor", "original_max_position_embeddings"),
+        [(40, 4096), (8.0, 2048), (1.0, 4096)],
+        ids=["release", "changed", "no-scaling"],
+    )
+    def test_auto_config_export_keeps_the_rotary_settings(
+        self,
+        sarvam_config_classes,
+        tmp_path,
+        rotary_scaling_factor,
+        original_max_position_embeddings,
+    ):
+        reference_path = tmp_path / "reference"
+        reference_path.mkdir()
+        (reference_path / "config.json").write_text(json.dumps(_toy_config("mla")))
+        model_config = SarvamMLABridge().hf_config_to_model_config(
+            AutoConfig.from_pretrained(reference_path)
+        )
+        model_config.rotary_scaling_factor = rotary_scaling_factor
+        model_config.original_max_position_embeddings = original_max_position_embeddings
+        megatron_path = tmp_path / "megatron"
+        megatron_path.mkdir()
+        _save_run_config(model_config, megatron_path)
+
+        bridge = AutoBridge.from_auto_config(str(megatron_path), str(reference_path))
+        restored = SarvamMLABridge().hf_config_to_model_config(bridge.hf_pretrained)
+
+        for name in _MLA_ROTARY_FIELDS:
+            assert getattr(restored, name) == getattr(model_config, name), name
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
