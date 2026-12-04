@@ -22,7 +22,12 @@ except ImportError:
 
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
-from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
+from .param_and_grad_buffer import (
+    _param_uses_quantized_storage,
+    _ParamAndGradBuffer,
+    group_params_for_buffers,
+    partition_buckets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +140,33 @@ class DistributedDataParallel(_BaseDataParallel):
                     "the training CLI sets for --fp8-recipe mxfp8 with --fp8-param-gather."
                 )
 
+    @staticmethod
+    def _gtp_weights_quantized_only_at_compute(module: torch.nn.Module) -> list:
+        """Name the GTP weights that a per-module recipe quantizes at compute time only.
+
+        Such a weight is stored in high precision, so GTP all-gathers it in high precision
+        in forward and in backward, and the layer quantizes the gathered weight on every
+        use; Transformer Engine also keeps a quantized copy of it per module. A run-wide
+        quantized recipe cannot reach this state under GTP (the arguments require the
+        matching param gather), but a per-module recipe that leaves out ``fp8_param`` /
+        ``fp4_param`` can.
+        """
+        names = []
+        for module_name, submodule in module.named_modules():
+            quant_params = getattr(submodule, 'te_quant_params', None)
+            recipe = getattr(quant_params, 'training_recipe', None)
+            if recipe is None or (
+                getattr(recipe, 'fp8_quantization_recipe', None) is None
+                and getattr(recipe, 'fp4_quantization_recipe', None) is None
+            ):
+                continue
+            for param_name, param in submodule.named_parameters(recurse=False):
+                if getattr(param, 'is_gtp_weight_remat', False) and not (
+                    _param_uses_quantized_storage(param)
+                ):
+                    names.append(f"{module_name}.{param_name}")
+        return names
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -228,6 +260,25 @@ class DistributedDataParallel(_BaseDataParallel):
 
         # Group parameters by (param_dtype, grad_dtype, is_expert_parallel).
         buffer_groups = group_params_for_buffers(all_params, self.ddp_config.grad_reduce_in_fp32)
+
+        gtp_weights_quantized_at_compute = self._gtp_weights_quantized_only_at_compute(self.module)
+        if gtp_weights_quantized_at_compute:
+            shown = ", ".join(gtp_weights_quantized_at_compute[:3])
+            more = len(gtp_weights_quantized_at_compute) - 3
+            log_single_rank(
+                logger,
+                logging.WARNING,
+                f"{len(gtp_weights_quantized_at_compute)} GTP weight(s) are stored in high "
+                "precision but computed with a quantized per-module recipe: "
+                f"{shown}{f' and {more} more' if more > 0 else ''}. Each one is all-gathered "
+                "in high precision in forward and in backward and quantized again on every "
+                "use, and Transformer Engine keeps a quantized copy of it per module. To "
+                "store and gather these weights quantized, set fp8_param (fp4_param for an "
+                "FP4 recipe) to true in the recipe; MXFP8 weights in a run that uses "
+                "fp4_param_gather also need reuse_grad_buf_for_mxfp8_param_ag "
+                "(--reuse-grad-buf-for-mxfp8-param-ag). An optimizer checkpoint saved "
+                "before this change does not match the resulting buffer layout.",
+            )
 
         # Auto-compute layouts when using distributed optimizer but no layout was provided.
         # This maintains backward compatibility for callers that create DDP directly
