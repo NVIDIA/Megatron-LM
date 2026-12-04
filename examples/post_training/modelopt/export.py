@@ -7,8 +7,9 @@ config and tokenizer with the loaded model's dimensions (e.g. after pruning). It
 weights, or BF16 weights for unquantized checkpoints and ``--export-vllm-fq``. ModelOpt's
 deprecated ``export_mcore_gpt_to_hf`` writes it, at TP=1, only for what Megatron-Bridge can't
 export yet: speculative-decoding (EAGLE / Medusa) modules, GGML / IQ formats (also PP=1),
-KV-cache quantizers and other quantizers or weight formats it can't pack, architectures it has no
-bridge for, ModelOpt older than 0.49, and ``--modelopt-megatron-exporter``. With
+quantizers or weight formats it can't pack, architectures it has no bridge for, ModelOpt older
+than 0.49, unclamped KV-cache scales (``--no-clamp-kv-scales``), and
+``--modelopt-megatron-exporter``. With
 ``--export-vllm-fq``, ModelOpt's ``export_mcore_gpt_to_hf_vllm_fq`` writes it, at TP=1, for
 speculative-decoding modules, architectures with no bridge and ``--modelopt-megatron-exporter``.
 """
@@ -93,7 +94,8 @@ def add_modelopt_export_args(parser):
         dest="clamp_kv_scales",
         default=True,
         help="Preserve FP8 KV-cache scales learned during QAT instead of clamping them to 1.0. "
-        "KV-cache quantizers are exported by ModelOpt's exporter.",
+        "Megatron-Bridge always clamps them, so such checkpoints export with ModelOpt's "
+        "exporter (TP=1).",
     )
     group.add_argument("--export-dir", type=str, help="The target export path.")
     add_modelopt_args(parser)
@@ -146,12 +148,19 @@ def export_route(model: list, args, trust_remote_code: bool) -> ExportRoute:
                 for chunk in model
                 for module in unwrap_model(chunk).modules()
             ),
+            any(
+                isinstance(module, TensorQuantizer)
+                and module.is_enabled
+                and re.search(r"(?:^|\.)[kv]_bmm_quantizer$", name)
+                for chunk in model
+                for name, module in unwrap_model(chunk).named_modules()
+            ),
         ],
         dtype=torch.int,
         device=torch.cuda.current_device(),
     )
     torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
-    speculative, ggml, unpackable, quantized = (bool(flag) for flag in flags.tolist())
+    speculative, ggml, unpackable, quantized, kv_cache = (bool(flag) for flag in flags.tolist())
     if args.modelopt_megatron_exporter:
         reason = "--modelopt-megatron-exporter"
     elif speculative:
@@ -166,6 +175,8 @@ def export_route(model: list, args, trust_remote_code: bool) -> ExportRoute:
         reason = "the checkpoint has GGML / IQ formats"
     elif not MODELOPT_SUPPORTS_BRIDGE_EXPORT:
         reason = "Megatron-Bridge's quantized export needs ModelOpt 0.49 or newer"
+    elif kv_cache and not args.clamp_kv_scales:
+        reason = "--no-clamp-kv-scales, while Megatron-Bridge clamps FP8 KV-cache scales to 1.0"
     elif unpackable:
         reason = f"Megatron-Bridge can't pack {weight or 'a weight on another rank'}"
     else:

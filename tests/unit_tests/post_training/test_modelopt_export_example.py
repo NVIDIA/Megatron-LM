@@ -5,7 +5,9 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 import torch
+from modelopt.torch.quantization.nn import TensorQuantizer
 from safetensors import safe_open
 from tokenizers import Tokenizer, models
 from transformers import LlamaConfig, PreTrainedTokenizerFast
@@ -42,6 +44,34 @@ class TestModelOptExportExample:
         assert route.reason == "the checkpoint has a speculative-decoding module"
         assert route.speculative
         assert not route.quantized
+
+    @pytest.mark.parametrize("clamp_kv_scales", [True, False])
+    def test_kv_cache_quantized_model_routes_to_bridge_unless_unclamped(
+        self, tmp_path, clamp_kv_scales
+    ):
+        LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+        attention = torch.nn.Module()
+        attention.k_bmm_quantizer = TensorQuantizer()
+        attention.v_bmm_quantizer = TensorQuantizer()
+        chunk = torch.nn.Module()
+        chunk.core_attention = attention
+        args = SimpleNamespace(
+            modelopt_megatron_exporter=False,
+            export_extra_modules=False,
+            export_vllm_fq=False,
+            clamp_kv_scales=clamp_kv_scales,
+            pretrained_model_name=str(tmp_path),
+        )
+
+        route = export_example.export_route([chunk], args, trust_remote_code=False)
+
+        assert route.quantized
+        if clamp_kv_scales:
+            # Megatron-Bridge exports the KV-cache scales.
+            assert route.reason is None
+        else:
+            # It always clamps FP8 KV-cache scales, so ModelOpt's exporter keeps them.
+            assert route.reason.startswith("--no-clamp-kv-scales")
 
     def test_bf16_export_drops_quant_config_and_keeps_quantizer_files(self, tmp_path):
         class FakeBridge:
