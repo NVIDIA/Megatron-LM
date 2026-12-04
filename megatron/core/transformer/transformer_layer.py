@@ -1682,7 +1682,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             if replay_topk_idx is not None:
                 chunk_moe_kwargs["replay_topk_idx"] = replay_topk_idx
             if collect_seq_aux:
-                stats = []
+                stats: list[Tensor] = []
                 chunk_moe_kwargs["seq_aux_stats"] = stats
             outputs.append(
                 apply_module(self.mlp)(chunk, padding_mask=padding_mask_chunk, **chunk_moe_kwargs)
@@ -1697,6 +1697,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         # Aggregate chunk outputs, dropping the dummy tokens.
         mlp_output = torch.cat([out for out, _ in outputs], dim=0)[:seq_len]
         if collect_seq_aux:
+            assert router is not None
             mlp_output = router._apply_seq_aux_loss(
                 mlp_output,
                 score_sums,

@@ -104,3 +104,20 @@ def test_chunked_seq_aux_loss(model_parallel, chunks, per_token, lengths, recomp
     chunk_rows, actual = run(chunks)
     assert chunk_rows < full_rows
     torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-6)
+
+    # Different chunk sizes may change reduction order. Replaying the same chunks
+    # must preserve the output, logged loss, and both gradients bit for bit.
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        _, first = run(chunks)
+        for _ in range(2):
+            _, replay = run(chunks)
+            for name, expected in first.items():
+                assert torch.equal(
+                    expected.contiguous().reshape(-1).view(torch.uint8),
+                    replay[name].contiguous().reshape(-1).view(torch.uint8),
+                ), name
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
