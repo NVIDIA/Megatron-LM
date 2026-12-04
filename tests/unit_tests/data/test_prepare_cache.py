@@ -179,6 +179,8 @@ def test_cache_alignment_includes_independent_gtp_samples(tmp_path, gtp, shards,
     args = _build_prepare_cache_args(
         ["prefix-a"],
         tmp_path / "cache",
+        dataloader_fast_cache_load=False,
+        dataloader_defer_npy_index_mmap=False,
         gtp_weight_remat_size=gtp,
         gtp_remat_num_sequence_shards=shards,
         context_parallel_size=shards,
