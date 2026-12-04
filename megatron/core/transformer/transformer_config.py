@@ -1661,6 +1661,15 @@ class TransformerConfig(ModelParallelConfig):
     inference_disable_triton_nvls_kernels: bool = False
     """ If true, disables the use of Triton NVLS kernels during inference. """
 
+    inference_flashinfer_nemotron: bool = False
+    """Opt into FlashInfer >=0.7.7rc1 native Nemotron MXFP8 local experts on GB300.
+
+    Requires TP1/EP4, NVLS, top-k 10, 512 experts and tanh-clamped squared ReLU
+    with scale 16. Plans own per-layer, per-stream, per-bucket workspace; warm
+    every gathered bucket before capture. This is fixed-weight inference only:
+    canonical storage is released after packing, and refit requires rebuilding.
+    """
+
     inference_grouped_gemm_backend: Literal['flashinfer', 'torch', 'vllm'] = "vllm"
     """Specifies the backend to use for grouped GEMM operations during inference.
     Options:
@@ -2460,6 +2469,11 @@ class TransformerConfig(ModelParallelConfig):
         if self.expert_model_parallel_size > 1 and self.num_moe_experts is None:
             raise ValueError("num_moe_experts must be non None to use expert-parallel.")
 
+        if self.inference_flashinfer_nemotron and (
+            self.transformer_impl != "inference_optimized" or self.num_moe_experts is None
+        ):
+            raise ValueError("Native Nemotron requires inference_optimized and an MoE model")
+
         if self.inference_moe_nvfp4_recipe is not None and (
             self.transformer_impl != "inference_optimized" or self.num_moe_experts is None
         ):
@@ -2479,6 +2493,37 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
             mxfp8_enabled = bool(self.fp8) and self.fp8_recipe == Fp8Recipe.mxfp8
+            if self.inference_flashinfer_nemotron:
+                shape = (
+                    self.moe_latent_size or self.hidden_size,
+                    self.moe_ffn_hidden_size or self.ffn_hidden_size,
+                )
+                if not (
+                    self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+                    and mxfp8_enabled
+                    and self.fp8_param
+                    and self.bf16
+                    and self.tensor_model_parallel_size == 1
+                    and self.expert_tensor_parallel_size == 1
+                    and self.expert_model_parallel_size == 4
+                    and self.inference_moe_token_dispatcher_type == 'nvls'
+                    and self.num_moe_experts == 512
+                    and self.moe_router_topk == 10
+                    and self.activation_func == squared_relu
+                    and self.activation_func_tanh_clamp_scale == 16.0
+                    and not self.gated_linear_unit
+                    and not self.add_bias_linear
+                    and not self.batch_invariant_mode
+                    and self.inference_flashinfer_mxfp8_token_capacity is None
+                    and shape in ((768, 4096), (1536, 7168))
+                ):
+                    raise ValueError(
+                        "Native Nemotron requires BF16 activations, FlashInfer MXFP8, "
+                        "TP1/EP4 NVLS, 512 experts, "
+                        "top-k 10, non-gated squared ReLU with tanh clamp 16, no bias, "
+                        "no batch invariance or token-capacity override, and expert dimensions "
+                        "(768, 4096) or (1536, 7168)."
+                    )
             if (
                 self.expert_tensor_parallel_size > 1
                 and self.inference_moe_token_dispatcher_type != "nvls"

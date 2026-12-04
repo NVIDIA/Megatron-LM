@@ -585,4 +585,10 @@ def get_model(
     assert len(model) == 1, "Virtual PP not supported for VLM inference"
     model = model[0]
     model.eval()
+    if getattr(args, "inference_flashinfer_nemotron", False):
+        # Match the GPT loader's canonical MXFP8 conversion before the native
+        # expert adapter derives its packed execution weights.
+        from megatron.core.inference.quantization.utils import quantize_model_to_mxfp8
+
+        quantize_model_to_mxfp8(unwrap_model(model), backend="triton")
     return model

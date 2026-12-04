@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Native quantized reference adapted from FlashInfer (Apache-2.0):
+# https://github.com/flashinfer-ai/flashinfer/blob/52e7da3f4791f059b5840d4ec210c7556b70c421/tests/experimental/nemotron_mxfp8/test_gpu.py
 
 """Bit-exact replay of the MoE kernels in ``megatron/core/transformer/moe/``.
 
@@ -2440,3 +2442,93 @@ def test_ep_invariant_tree_replays(weighted):
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
     )
+
+
+@pytest.mark.parametrize("hidden,intermediate", [(768, 4096), (1536, 7168)])
+def test_flashinfer_nemotron_local_experts_replays(hidden, intermediate, monkeypatch):
+    """Exercise native packing, padded routing and graph replay."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("Native Nemotron requires SM103")
+    pytest.importorskip("flashinfer.fused_moe.nemotron_mxfp8")
+    from megatron.core.inference.moe.flashinfer_nemotron import FlashInferNemotronExperts
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+
+    seeded()
+    weights = []
+    for rows, cols in ((intermediate, hidden), (hidden, intermediate)):
+        parts = [
+            MXFP8Tensor.from_bf16(
+                (torch.randn(rows, cols, device="cuda") / cols**0.5).bfloat16(), backend="triton"
+            )
+            for _ in range(128)
+        ]
+        weights.append(
+            MXFP8Tensor(
+                data=torch.stack([w.data for w in parts]),
+                scale=torch.stack([w.scale for w in parts]),
+                backend="triton",
+            )
+        )
+        del parts
+    owner = FlashInferNemotronExperts(*weights, local_expert_offset=128)
+    x = torch.randn(128, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = (torch.arange(1280, device="cuda").reshape(128, 10) % 512).int()
+    ids[-16:] = -1
+    probs = torch.rand(128, 10, device="cuda")
+    out = torch.empty(128, hidden, device="cuda", dtype=torch.float32)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            owner.run(x, ids, probs, out=out)
+        expected = out.clone()
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+    assert torch.isfinite(expected).all()
+    assert torch.count_nonzero(expected) > 0
+    assert torch.count_nonzero(expected[-16:]) == 0
+    # Follow the native arithmetic contract independently in PyTorch. MCore's
+    # other backend rounds intermediate GEMMs differently, so it is not a
+    # pointwise oracle for this fused path.
+    from megatron.core.inference.moe.flashinfer_nemotron import _raw_scales
+
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+
+    def quantized_values(value):
+        blocks = value.float().reshape(*value.shape[:-1], -1, 32)
+        amax = blocks.abs().amax(-1, keepdim=True)
+        exponent = torch.ceil(torch.log2(amax.clamp_min(1e-30) / 448)).clamp(-127, 127)
+        scale = torch.pow(2.0, exponent)
+        return ((blocks / scale).to(torch.float8_e4m3fn).float() * scale).reshape(value.shape)
+
+    scales = [_raw_scales(weight) for weight in weights]
+    reference = torch.zeros_like(out)
+    for expert in range(128):
+        rows, slots = torch.where(ids == expert + 128)
+        if not rows.numel():
+            continue
+        decoded = [
+            weight.data[expert].float()
+            * torch.pow(2.0, scale[expert].float() - 127).repeat_interleave(32, -1)
+            for weight, scale in zip(weights, scales)
+        ]
+        z = quantized_values(x[rows]) @ decoded[0].T
+        activation = (16 * torch.tanh(z.clamp_min(0) / 16)).square()
+        terms = (quantized_values(activation) @ decoded[1].T).bfloat16().float()
+        reference.index_add_(0, rows, terms * probs[rows, slots, None])
+    error = (expected - reference).norm() / reference.norm()
+    row_error = (expected - reference).norm(dim=-1) / reference.norm(dim=-1).clamp_min(1e-6)
+    assert error < 0.015
+    assert row_error.max() < 0.015
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=side):
+        owner.run(x, ids, probs, out=out)
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, expected)
+    # New routing through the captured pointers must not retain the old local work.
+    ids.fill_(-1)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(out) == 0
