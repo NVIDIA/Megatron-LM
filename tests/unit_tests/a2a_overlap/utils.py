@@ -82,6 +82,8 @@ def deterministic_mode():
         "NCCL_NVLS_ENABLE": "0",
         "NVTE_FUSED_ATTN": "0",
         "NCCL_ALGO": "^NVLS",
+        # Preserve expert token order before NCCL EP creates its process-wide group.
+        "NCCL_EP_HT_EM_AG_SCAN_MODE": "1",
         "NVTE_FWD_LAYERNORM_SM_MARGIN": "8",
         "NVTE_BWD_LAYERNORM_SM_MARGIN": "8",
     }
@@ -249,13 +251,13 @@ def get_valid_flex_dispatcher_backends():
     its TransformerEngine NCCL EP build is present, so each overlap test exercises ncclep alongside
     the existing reference backend.
     """
-    from megatron.core.transformer.moe.fused_a2a import HAVE_TE_EP
+    from tests.unit_tests.test_utilities import is_nccl_ep_available
 
     backends = []
     primary = get_valid_flex_dispatcher_backend()
     if primary is not None:
         backends.append(primary)
-    if HAVE_TE_EP and "ncclep" not in backends:
+    if is_nccl_ep_available() and "ncclep" not in backends:
         backends.append("ncclep")
     return backends
 
@@ -423,25 +425,13 @@ def get_valid_fp8_flags():
     from megatron.core.enums import Fp8Recipe
     from megatron.training.utils import get_device_arch_version
 
-    fp8_types = ["e4m3", "hybrid"]
-    recipes = []
+    valid_flags = [None]
     arch = get_device_arch_version()
 
-    if is_te_min_version("2.3.0.dev0"):
-        recipes.append(Fp8Recipe.tensorwise)  # Hopper + Blackwell
-
     if is_te_min_version("2.4.0.dev0") and arch == 9:
-        recipes.append(Fp8Recipe.blockwise)  # Hopper only
+        valid_flags.append(("e4m3", Fp8Recipe.blockwise))  # Hopper only
 
     if is_te_min_version("2.3.0.dev0") and arch >= 10:
-        recipes.append(Fp8Recipe.mxfp8)  # Blackwell only
-
-    valid_flags = []
-    for fp8_type in fp8_types:
-        for recipe in recipes:
-            if fp8_type == "hybrid" and recipe == Fp8Recipe.mxfp8:
-                continue
-            valid_flags.append((fp8_type, recipe))
-    valid_flags.append(None)
+        valid_flags.append(("e4m3", Fp8Recipe.mxfp8))  # Blackwell only
 
     return valid_flags

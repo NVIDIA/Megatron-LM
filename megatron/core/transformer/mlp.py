@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from __future__ import annotations
 
 import warnings
@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from megatron.core.activations import situlu
+from megatron.core.activations import situ_glu, situlu, squared_relu, tanh_soft_clamp
 from megatron.core.dist_checkpointing import ShardedTensor
 from megatron.core.dist_checkpointing.mapping import (
     ReplicaId,
@@ -24,6 +24,7 @@ from megatron.core.fusions.fused_bias_geglu import (
 )
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
+from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -170,6 +171,24 @@ class MLP(MegatronModule):
      s: sequence length
     """
 
+    @classmethod
+    def estimate_flops(
+        cls,
+        config: TransformerConfig,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+    ) -> float:
+        """Estimate forward projection FLOPs for a dense MLP."""
+        projections = 3 if config.gated_linear_unit else 2
+        return (
+            2
+            * projections
+            * total_real_tokens_in_batch
+            * config.hidden_size
+            * config.ffn_hidden_size
+        )
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -287,6 +306,9 @@ class MLP(MegatronModule):
                         bias_parallel,
                         per_token_scale.unsqueeze(-1),
                         self.config.activation_func_fp8_input_store,
+                        self.config.activation_func_clamp_value,
+                        gate_clamp_scale=self.config.activation_func_tanh_clamp_scale,
+                        linear_clamp_scale=self.config.activation_func_tanh_clamp_scale_linear,
                     )
                 elif self.activation_func == quick_gelu and self.config.gated_linear_unit:
                     intermediate_parallel = weighted_bias_quick_geglu_impl(
@@ -319,28 +341,58 @@ class MLP(MegatronModule):
                         and self.config.cpu_offloading_activations
                         and HAVE_TE,
                         self.config.activation_func_clamp_value,
+                        gate_clamp_scale=self.config.activation_func_tanh_clamp_scale,
+                        linear_clamp_scale=self.config.activation_func_tanh_clamp_scale_linear,
                     )
                 else:
                     raise ValueError("Only support fusion of gelu and swiglu")
         else:
             if bias_parallel is not None:
                 intermediate_parallel = intermediate_parallel + bias_parallel
+            tanh_clamp_scale = self.config.activation_func_tanh_clamp_scale
             if self.config.gated_linear_unit:
-
-                def glu(x):
-                    if self.config.activation_func is situlu:
-                        return situlu(x, self.config.situ_glu_beta1, self.config.situ_glu_beta2)
-                    x_glu, x_linear = torch.chunk(x, 2, dim=-1)
-                    if (val := self.config.activation_func_clamp_value) is not None:
-                        x_glu = x_glu.clamp(min=None, max=val)
-                        x_linear = x_linear.clamp(min=-val, max=val)
-                    return self.config.activation_func(x_glu) * (
-                        x_linear + self.config.glu_linear_offset
+                if self.config.activation_func is situlu:
+                    intermediate_parallel = situlu(
+                        intermediate_parallel,
+                        self.config.situ_glu_beta1,
+                        self.config.situ_glu_beta2,
                     )
+                elif tanh_clamp_scale is not None:
+                    intermediate_parallel = situ_glu(
+                        intermediate_parallel,
+                        tanh_clamp_scale,
+                        self.config.activation_func_tanh_clamp_scale_linear,
+                        self.config.glu_linear_offset,
+                    )
+                else:
 
-                intermediate_parallel = glu(intermediate_parallel)
+                    def glu(x):
+                        x_glu, x_linear = torch.chunk(x, 2, dim=-1)
+                        if (val := self.config.activation_func_clamp_value) is not None:
+                            x_glu = x_glu.clamp(min=None, max=val)
+                            x_linear = x_linear.clamp(min=-val, max=val)
+                        return self.config.activation_func(x_glu) * (
+                            x_linear + self.config.glu_linear_offset
+                        )
+
+                    intermediate_parallel = glu(intermediate_parallel)
             else:
-                intermediate_parallel = self.activation_func(intermediate_parallel)
+                if (
+                    tanh_clamp_scale is not None
+                    and self.activation_func == squared_relu
+                    and self.config.use_fused_weighted_squared_relu
+                ):
+                    # Fused clamp + squared-ReLU saves only the FC1 output for backward
+                    # instead of both the FC1 output and the clamped intermediate.
+                    intermediate_parallel = weighted_squared_relu_impl(
+                        intermediate_parallel, None, tanh_clamp_scale
+                    )
+                else:
+                    if tanh_clamp_scale is not None:
+                        intermediate_parallel = tanh_soft_clamp(
+                            intermediate_parallel, tanh_clamp_scale
+                        )
+                    intermediate_parallel = self.activation_func(intermediate_parallel)
 
             if per_token_scale is not None:
                 original_dtype = intermediate_parallel.dtype
@@ -359,7 +411,11 @@ class MLP(MegatronModule):
         if per_token_scale is not None and output_bias is not None:
             # if this MLP is an expert, and bias is required, we add the bias to output directly
             # without doing bda later.
-            output += output_bias.unsqueeze(0) * per_token_scale.unsqueeze(-1)
+            # TE may return a view from its custom autograd Function. Preserve the
+            # in-place add's output dtype without mutating that view and its history.
+            output = (output + output_bias.unsqueeze(0) * per_token_scale.unsqueeze(-1)).to(
+                output.dtype
+            )
             output_bias = None
 
         return output, output_bias
@@ -374,7 +430,7 @@ class MLP(MegatronModule):
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
         for name, module in self._modules.items():
             sub_sd = sharded_state_dict_default(
-                module, f"{prefix}{name}.", sharded_offsets, metadata
+                module, f"{prefix}{name}.", sharded_offsets, metadata, tp_group=self.tp_group
             )
             if self.config.gated_linear_unit and name == "linear_fc1":
                 for k, v in sub_sd.items():
@@ -404,9 +460,12 @@ class MLP(MegatronModule):
         input_size: int | None = None,
         ffn_hidden_size: int | None = None,
         name: str | None = None,
+        hash_moe_layer_threshold: int | None = None,
     ) -> MLP:
         """Helper function to build an MLP as a TransformerLayer's mlp submodule."""
         del is_mtp_layer
+        if hash_moe_layer_threshold is not None and hash_moe_layer_threshold > 0:
+            raise ValueError("Dense MLP does not support hash MoE routing.")
         assert hasattr(
             pg_collection, 'tp'
         ), 'TP process group is required for MLP in TransformerLayer'
@@ -460,6 +519,15 @@ def apply_swiglu_sharded_factory(
         is_dp_sharded = dp_size > 1
     else:
         is_dp_sharded = False
+
+    source_param = getattr(original_sh_ten.data, "_gtp_dequant_src", original_sh_ten.data)
+    gtp_size = getattr(source_param, "gtp_remat_size", 1)
+    if gtp_size > 1 and not is_dp_sharded:
+        from megatron.core.tensor_parallel.gtp_ckpt_util import make_gtp_swiglu_sharded_factory
+
+        return make_gtp_swiglu_sharded_factory(
+            original_sh_ten, sharded_offsets, singleton_local_shards, gtp_size
+        )
 
     @torch.no_grad()
     def sh_ten_build_fn(

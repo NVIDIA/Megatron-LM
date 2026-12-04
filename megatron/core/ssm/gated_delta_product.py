@@ -4,47 +4,65 @@
 # This source code is licensed under the Apache license found in the
 # LICENSE file in the root directory of this source tree.
 
+import inspect
 import logging
 import math
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from megatron.core import tensor_parallel
 from megatron.core.dist_checkpointing import ShardedTensor
-from megatron.core.dist_checkpointing.mapping import ReplicaId, ShardedTensorFactory
+from megatron.core.dist_checkpointing.mapping import (
+    LocalNonpersistentObject,
+    ReplicaId,
+    ShardedTensorFactory,
+)
 from megatron.core.inference.contexts import BaseInferenceContext, DynamicInferenceContext
 from megatron.core.inference.contexts.attention_context.triton.tensor_ops import (
-    tensor_get_slice_after,
     tensor_masked_update,
-    tensor_merge,
+)
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.causal_conv1d import assert_causal_conv1d_deterministic, causal_conv1d_cp
+from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
+from megatron.core.ssm.context_parallel.gdp_common import gdp_chunkwise_context_parallel
 from megatron.core.ssm.gdp_context_parallel import GDPContextParallel
-from megatron.core.ssm.packed_seq_helpers import (
-    build_packed_seq_idx,
-    check_fla_sequence_packing_support,
-    get_cu_seqlens,
-)
+from megatron.core.ssm.packed_seq_helpers import check_fla_sequence_packing_support, get_cu_seqlens
+from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
+from megatron.core.ssm.utils import _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
+from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.module import (
+    MegatronModule,
+    TwoStageAttentionLayer,
+    mark_keep_in_fp32,
+)
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import (
+    ensure_metadata_has_dp_cp_group,
     make_sharded_tensors_for_checkpoint,
     sharded_state_dict_default,
 )
-from megatron.core.utils import deprecate_inference_params, is_using_quantization_scales
+from megatron.core.utils import deprecate_inference_params, get_pg_rank, get_pg_size
+
+if HAVE_GTP:
+    from megatron.core.tensor_parallel.gtp_api import is_gtp_param
+else:
+    is_gtp_param = None
 
 try:
-    from causal_conv1d import causal_conv1d_fn, causal_conv1d_update
-    from causal_conv1d.causal_conv1d_varlen import causal_conv1d_varlen_states
+    from causal_conv1d import causal_conv1d_fn
 except ImportError:
     causal_conv1d_fn = None
-    causal_conv1d_update = None
-    causal_conv1d_varlen_states = None
 
 try:
     from mamba_ssm.ops.triton.layernorm_gated import RMSNorm as RMSNormGated
@@ -64,15 +82,72 @@ except ImportError:
     HAVE_EINOPS = False
 
 try:
+    from fla.modules.l2norm import l2_norm
     from fla.ops.gated_delta_product import chunk_gated_delta_product
-    from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
 
     HAVE_FLA = True
 except ImportError:
     HAVE_FLA = False
 
+try:
+    from megatron.core.ssm.context_parallel.gdp import FLAGatedDeltaProductCPBackend
+
+    HAVE_FLA_GDP_CP = True
+except ImportError:
+    FLAGatedDeltaProductCPBackend = None
+    HAVE_FLA_GDP_CP = False
+
+try:
+    from gdp_attn import chunk_gated_delta_product as cutedsl_chunk_gated_delta_product
+
+    HAVE_CUTEDSL_GDP = True
+except ImportError:
+    HAVE_CUTEDSL_GDP = False
+
+try:
+    from megatron.core.ssm.context_parallel.gdp_cutedsl import CuTeDSLGatedDeltaProductCPBackend
+
+    HAVE_CUTEDSL_GDP_CP = True
+except ImportError:
+    CuTeDSLGatedDeltaProductCPBackend = None
+    HAVE_CUTEDSL_GDP_CP = False
+
+# Dynamic-batching inference runs the in-tree fork of these kernels rather than
+# the pip `flash-linear-attention` / `causal_conv1d` ones. The fork is
+# forward-only and CUDA-graph safe, so training (which owns the backward pass)
+# keeps calling upstream.
+from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
+from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
+    causal_conv1d_varlen_carry_states,
+    causal_conv1d_varlen_fn,
+)
+from megatron.core.ssm.ops.common.intermediate_extraction import (
+    scatter_intermediate_conv,
+    scatter_intermediate_ssm,
+)
+from megatron.core.ssm.ops.gdp import (
+    chunk_gated_delta_product_varlen,
+    fused_recurrent_gated_delta_rule_update,
+    gdp_decode_prepare,
+    gdp_prefill_prepare,
+)
+from megatron.core.ssm.ops.gdp.common import CHUNK_SIZE as GDP_INFERENCE_CHUNK_SIZE
 
 logger = logging.getLogger(__name__)
+
+
+def _kernel_accepts_kwarg(kernel, name: str) -> bool:
+    """Return True if `kernel` explicitly declares a keyword argument called `name`."""
+    try:
+        parameters = inspect.signature(kernel).parameters
+    except (TypeError, ValueError):
+        # Builtins / C extensions without introspectable signatures.
+        return False
+    parameter = parameters.get(name)
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 class ExtendedRMSNorm(RMSNormGated):
@@ -82,23 +157,39 @@ class ExtendedRMSNorm(RMSNormGated):
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         """Sharding along axis 0, bias not sharded"""
+        metadata = ensure_metadata_has_dp_cp_group(metadata)
         state_dict = self.state_dict(prefix="", keep_vars=True)
         return make_sharded_tensors_for_checkpoint(
-            state_dict, prefix, {"weight": 0}, sharded_offsets
+            state_dict,
+            prefix,
+            {"weight": 0},
+            sharded_offsets,
+            tp_group=self.tp_group,
+            dp_cp_group=metadata["dp_cp_group"],
         )
 
 
 @dataclass
 class GatedDeltaProductMixerSubmodules:
-    """
-    Contains the module specs for the input and output linear layers.
-    """
+    """Contains the module specs for the input and output projections."""
 
     in_proj: Union[ModuleSpec, type] = None
     out_proj: Union[ModuleSpec, type] = None
 
 
-class GatedDeltaProductMixer(MegatronModule):
+@dataclass(frozen=True)
+class _GDPRuntimeCP:
+    """Forward-local GDP context-parallel geometry."""
+
+    group: torch.distributed.ProcessGroup
+    helper: GDPContextParallel | None
+    chunkwise: bool
+    d_inner: int
+    nheads: int
+    ngroups: int
+
+
+class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLayer):
     """Gated Delta Product (GDP) sequence mixer for hybrid models.
 
     The mixer accepts hidden states with shape ``[sequence, batch, hidden]`` and returns
@@ -108,9 +199,9 @@ class GatedDeltaProductMixer(MegatronModule):
 
     GDP projects each token into an output gate and the ``V``, ``K``, ``Q``, beta, and decay
     terms used by a sequence of Householder updates. A depthwise causal convolution mixes
-    local context in ``V/K/Q``; the FLA GDP recurrence then updates a matrix-valued state,
-    and gated RMS normalization plus the output projection map the result back to the
-    model hidden size.
+    local context in ``V/K/Q``; the selected GDP kernel then updates a matrix-valued state,
+    and gated RMS normalization plus the output projection map the result back to the model
+    hidden size.
 
     The module shards projections and recurrent parameters across tensor-parallel ranks,
     redistributes sequence and head dimensions for context parallelism, handles packed
@@ -140,6 +231,30 @@ class GatedDeltaProductMixer(MegatronModule):
         name: Module instance name passed top-down from its parent module.
     """
 
+    @classmethod
+    def estimate_flops(
+        cls,
+        config: TransformerConfig,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+    ) -> float:
+        """Estimate forward FLOPs with the existing recurrent GDP lower bound."""
+        tokens = total_real_tokens_in_batch
+        hidden = config.hidden_size
+        heads = config.mamba_num_heads
+        inner = 2 * hidden if heads is None else heads * config.mamba_head_dim
+        heads = inner // config.mamba_head_dim if heads is None else heads
+        householder = config.gdp_num_householder
+        grouped_state = config.mamba_num_groups * config.mamba_state_dim
+        in_projection = (inner + grouped_state + heads) * (1 + householder)
+        convolution = inner * householder + grouped_state * (1 + householder)
+        # The existing estimate uses the mixer's default convolution width of four.
+        projections = 2 * tokens * (hidden * in_projection + 4 * convolution + inner * hidden)
+        # FLA chunk kernels may additionally perform score/solve/WY work.
+        recurrence = (4 * householder + 3) * tokens * inner * config.mamba_state_dim
+        return projections + recurrence
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -168,14 +283,17 @@ class GatedDeltaProductMixer(MegatronModule):
                 "MambaSSM is not installed. Please install it with `pip install mamba-ssm`."
             )
 
-        if not HAVE_FLA:
+        if config.gdp_cutedsl_kernel:
+            if not HAVE_CUTEDSL_GDP:
+                raise ImportError("gdp_attn (CuTeDSL GatedDeltaProduct) is not installed")
+        elif not HAVE_FLA:
             raise ImportError("FLA is not installed")
 
         super().__init__(config)
 
-        # Inference-time contract: ``MambaInferenceStateConfig.from_model`` in
-        # megatron/core/inference/config.py reads ``layer.mixer.chunk_size`` to
-        # size the SSM scan blocks.
+        # Training-path chunk size, handed to the pip FLA kernels. The dynamic
+        # inference path does NOT run at this size: the forked prefill kernels
+        # chunk at a fixed 64, which `ssm_inference_chunk_size` reports.
         self.chunk_size = chunk_size
 
         # Check that the causal_conv1d version is new enough or fail
@@ -183,6 +301,26 @@ class GatedDeltaProductMixer(MegatronModule):
         assert ok, reason
 
         self.num_householder = config.gdp_num_householder
+
+        # Select the chunked gated delta product kernel once. The CuTeDSL and FLA
+        # implementations share the main call surface but are imported under distinct
+        # names; checkpoint-keyword differences are normalized below.
+        self.gdp_kernel = (
+            cutedsl_chunk_gated_delta_product
+            if config.gdp_cutedsl_kernel
+            else chunk_gated_delta_product
+        )
+
+        # CuTeDSL releases have used two names for checkpoint coarsening. Probe once and
+        # prefer the current API spelling while retaining compatibility with older releases.
+        self.gdp_kernel_extra_kwargs = {}
+        if config.gdp_cutedsl_kernel:
+            for recompute_kwarg in ("recompute_chunk_num", "num_chunk_states_to_recompute"):
+                if _kernel_accepts_kwarg(self.gdp_kernel, recompute_kwarg):
+                    self.gdp_kernel_extra_kwargs[recompute_kwarg] = (
+                        config.gdp_num_chunk_states_to_recompute
+                    )
+                    break
 
         self.config = config
         self.d_model = d_model
@@ -193,6 +331,31 @@ class GatedDeltaProductMixer(MegatronModule):
         self.norm_before_gate = norm_before_gate
         assert pg_collection is not None, "pg_collection must be provided for MambaMixer"
         self.pg_collection = pg_collection
+        self.chunkwise_context_parallel = (
+            self.config.linear_cp_mode == "chunkwise" and self.pg_collection.cp.size() > 1
+        )
+        may_use_chunkwise_context_parallel = self.config.linear_cp_mode == "chunkwise" and (
+            self.pg_collection.cp.size() > 1 or self.config.dynamic_context_parallel
+        )
+        self.chunkwise_cp_backend = None
+        if may_use_chunkwise_context_parallel:
+            if self.config.gdp_cutedsl_kernel:
+                if not HAVE_CUTEDSL_GDP_CP:
+                    raise ImportError(
+                        "CuTeDSL GDP chunkwise CP requires a gdp_attn build exposing "
+                        "cp_forward_prepare/apply and cp_backward_prepare/apply"
+                    )
+                self.chunkwise_cp_backend = build_module(
+                    CuTeDSLGatedDeltaProductCPBackend,
+                    recompute_chunk_num=config.gdp_num_chunk_states_to_recompute,
+                )
+            else:
+                if not HAVE_FLA_GDP_CP:
+                    raise ImportError(
+                        "GDP chunkwise CP requires Triton and an FLA build with "
+                        "fla.ops.cp.chunk_delta_h"
+                    )
+                self.chunkwise_cp_backend = build_module(FLAGatedDeltaProductCPBackend)
 
         self.d_state = self.config.mamba_state_dim
         self.headdim = self.config.mamba_head_dim
@@ -205,11 +368,34 @@ class GatedDeltaProductMixer(MegatronModule):
         self.pp_layer_offset = pp_layer_offset
         self.cached_batch_size = None
 
+        self.recompute_in_proj = (
+            self.config.recompute_granularity == "selective"
+            and "gdp_in_proj" in self.config.recompute_modules
+        )
+
+        self.recompute_qkv = (
+            self.config.recompute_granularity == "selective"
+            and "gdp_qkv" in self.config.recompute_modules
+        )
+
+        self.offload_gdp_qkv = (
+            self.config.fine_grained_activation_offloading
+            and "gdp_qkv" in self.config.offload_modules
+        )
+
         tp_size = self.pg_collection.tp.size()
 
         self.nheads_local_tp = self.nheads // tp_size
         self.d_inner_local_tp = self.d_inner // tp_size
         self.ngroups_local_tp = self.ngroups // tp_size
+
+        if self.config.linear_cp_mode != "chunkwise":
+            _validate_dynamic_cp_head_geometry(
+                config,
+                self.pg_collection,
+                head_counts={"GDP heads": self.nheads_local_tp},
+                group_count=self.ngroups_local_tp,
+            )
 
         # Assume sequence parallelism: input is already partitioned along the sequence dimension
         self.in_proj = build_module(
@@ -226,6 +412,7 @@ class GatedDeltaProductMixer(MegatronModule):
             is_expert=False,
             tp_comm_buffer_name="fc1",
             tp_group=self.pg_collection.tp,
+            pg_collection=self.pg_collection,
             name=(name + f".in_proj") if name is not None else None,
         )
         setattr(self.in_proj.weight, "use_muon", False)
@@ -277,24 +464,27 @@ class GatedDeltaProductMixer(MegatronModule):
             if self.conv_init is not None:
                 nn.init.uniform_(self.conv1d.weight, -self.conv_init, self.conv_init)
 
+        # _prepare_qkv feeds the conv channel-last; see assert_causal_conv1d_deterministic.
+        assert_causal_conv1d_deterministic(config.deterministic_mode)
+
         self.activation = "silu"
         self.act = nn.SiLU()
 
         with get_cuda_rng_tracker().fork():
             # MCore Mamba2 initialization
             # Initialize dt bias so that F.softplus(dt_bias) is between dt_min and dt_max
+            # Compute and retain the decay parameter in FP32.
             dt = torch.exp(
                 torch.rand(
-                    self.nheads_local_tp,
-                    device=torch.cuda.current_device(),
-                    dtype=config.params_dtype,
+                    self.nheads_local_tp, device=torch.cuda.current_device(), dtype=torch.float32
                 )
                 * (math.log(dt_max) - math.log(dt_min))
                 + math.log(dt_min)
             ).clamp(min=dt_init_floor)
             # Inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
             inv_dt = dt + torch.log(-torch.expm1(-dt))
-            self.dt_bias = nn.Parameter(inv_dt)
+            # Kept in FP32 for the same reason as A_log below.
+            self.dt_bias = mark_keep_in_fp32(nn.Parameter(inv_dt))
 
             # Our initialization would set all Linear.bias to zero,
             # need to mark this one as _no_reinit
@@ -311,7 +501,12 @@ class GatedDeltaProductMixer(MegatronModule):
                 self.nheads_local_tp, dtype=torch.float32, device=torch.cuda.current_device()
             ).uniform_(*A_init_range)
             A_log = torch.log(A)  # Keep A_log in fp32
-            self.A_log = nn.Parameter(A_log)
+            # Float16Module casts every floating-point parameter to BF16 unless it is marked.
+            # A_log and dt_bias set each head's decay, exp(-exp(A_log) * softplus(x + dt_bias)),
+            # and BF16 rounding of these per-head scalars shifts the decay rate of the whole
+            # head. Every consumer already upcasts them to FP32, so keeping them in FP32 only
+            # removes that rounding.
+            self.A_log = mark_keep_in_fp32(nn.Parameter(A_log))
             self.A_log._no_weight_decay = True
             setattr(self.A_log, "tensor_model_parallel", True)
 
@@ -328,6 +523,8 @@ class GatedDeltaProductMixer(MegatronModule):
                 device=torch.cuda.current_device(),
                 dtype=config.params_dtype,
             )
+            self.norm.weight.is_rmsnorm_weight = True
+            self.norm.tp_group = self.pg_collection.tp
             setattr(self.norm.weight, 'tensor_model_parallel', True)
 
         # Assume sequence parallelism: input is partitioned along d_inner and
@@ -344,16 +541,47 @@ class GatedDeltaProductMixer(MegatronModule):
             is_expert=False,
             tp_comm_buffer_name="fc2",
             tp_group=self.pg_collection.tp,
+            pg_collection=self.pg_collection,
             name=(name + f".out_proj") if name is not None else None,
         )
 
-        # Regarding `conv1d`.{`weight`, `bias`}, `dt_bias`, `A_log`, and `D`: these are the
-        # trainable variables for the current tensor parallel rank, with each tensor parallel rank
-        # having indepdendent trainable variables. All context parallel ranks in a tensor parallel
-        # rank store the same trainable variables, but only use and update their unique/independent
-        # slice of them.
-        self.cp = GDPContextParallel(
-            cp_group=self.pg_collection.cp,
+        # Chunkwise CP keeps every TP-local head, so headwise divisibility constraints
+        # must not be applied. Runtime CP1 helpers can be created lazily when needed.
+        self.cp = None
+        if not self.chunkwise_context_parallel:
+            self.cp = self._make_headwise_cp_helper(self.pg_collection.cp)
+            self.d_inner_local_cp = self.cp.d_inner_local_tpcp
+            self.nheads_local_cp = self.cp.nheads_local_tpcp
+            self.ngroups_local_cp = self.cp.ngroups_local_tpcp
+        else:
+            self.d_inner_local_cp = self.d_inner_local_tp
+            self.nheads_local_cp = self.nheads_local_tp
+            self.ngroups_local_cp = self.ngroups_local_tp
+
+    def forward_pre_attn_and_core_attn(
+        self,
+        hidden_states,
+        *,
+        packed_seq_params=None,
+        packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
+    ):
+        """Run the training pre-attention and core-attention stage."""
+        return self._gdp_chunk_forward(
+            hidden_states,
+            packed_seq_params=packed_seq_params,
+            packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+        )
+
+    def forward_post_core_attn(self, y):
+        """Apply GDP's output projection to a recurrence output."""
+        return self.out_proj(y)
+
+    def _make_headwise_cp_helper(
+        self, cp_group: torch.distributed.ProcessGroup
+    ) -> GDPContextParallel:
+        """Build headwise geometry sharing this mixer's TP-local parameters."""
+        return GDPContextParallel(
+            cp_group=cp_group,
             d_inner_local_tp=self.d_inner_local_tp,
             nheads_local_tp=self.nheads_local_tp,
             ngroups_local_tp=self.ngroups_local_tp,
@@ -365,6 +593,37 @@ class GatedDeltaProductMixer(MegatronModule):
             A_log_cp1=self.A_log,
             D_cp1=self.D,
             D_has_hdim=self.D_has_hdim,
+            sequence_is_contiguous=self.config.linear_cp_layout == "contiguous",
+        )
+
+    def _resolve_runtime_cp(self, packed_seq_params: PackedSeqParams | None) -> _GDPRuntimeCP:
+        """Resolve the CP mode and dimensions for one microbatch."""
+        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        assert cp_group is not None, "GDP requires a context-parallel process group"
+        chunkwise = self.config.linear_cp_mode == "chunkwise" and cp_group.size() > 1
+        if chunkwise:
+            if self.chunkwise_cp_backend is None:
+                raise RuntimeError("GDP chunkwise CP backend was not initialized")
+            d_inner = self.d_inner_local_tp
+            nheads = self.nheads_local_tp
+            ngroups = self.ngroups_local_tp
+            cp_helper = None
+        else:
+            cp_helper = (
+                self.cp.for_context_parallel_group(cp_group)
+                if self.cp is not None
+                else self._make_headwise_cp_helper(cp_group)
+            )
+            d_inner = cp_helper.d_inner_local_tpcp
+            nheads = cp_helper.nheads_local_tpcp
+            ngroups = cp_helper.ngroups_local_tpcp
+        return _GDPRuntimeCP(
+            group=cp_group,
+            helper=cp_helper,
+            chunkwise=chunkwise,
+            d_inner=d_inner,
+            nheads=nheads,
+            ngroups=ngroups,
         )
 
     def forward(
@@ -374,14 +633,44 @@ class GatedDeltaProductMixer(MegatronModule):
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params=None,
+        packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
     ):
-        """Run the gated delta product mixer on hidden states."""
-        seq_len, batch_size, dim = hidden_states.shape
+        """Run GDP's recurrence followed by its output projection."""
+        inference_context = deprecate_inference_params(inference_context, inference_params)
+        runtime_cp = self._resolve_runtime_cp(packed_seq_params)
+
+        if runtime_cp.chunkwise and inference_context is not None:
+            raise NotImplementedError(
+                "GDP chunkwise context parallelism does not support inference."
+            )
+
+        _, batch_size, _ = hidden_states.shape
 
         conv_state, ssm_state = None, None
         if inference_context is not None:
+            # Only decode is actually incompatible: it runs
+            # fused_recurrent_gated_delta_rule, which needs the batched layout, while
+            # _prepare_qkv and _compute_gating emit the CuTeDSL varlen layout whenever
+            # gdp_cutedsl_kernel is set. Checked once here, ahead of the static/dynamic
+            # split, so a run fails at the entry rather than part way through
+            # generation: both batching modes prefill and then decode the same request.
+            assert (
+                not self.config.gdp_cutedsl_kernel
+            ), "gdp_cutedsl_kernel is only supported for training, not inference."
+            # This mixer has neither of MambaMixer's batch-invariance mechanisms:
+            # boundary-chunk state retention on prefill and decode tail replay.
+            # Asserted here rather than in DynamicInferenceContext so callers that
+            # only want batch-invariant attention and GEMMs can still run GDP.
+            assert (
+                not self.config.batch_invariant_mode
+            ), "batch_invariant_mode is not supported for Gated Delta Product layers."
             if inference_context.is_dynamic_batching():
-                return self._dynamic_inference(hidden_states, inference_context)
+                ok, reason = check_fla_sequence_packing_support()
+                assert ok, reason
+                assert (
+                    runtime_cp.group.size() == 1
+                ), "Context parallel is not supported for GDP dynamic inference"
+                return self.ssm_dynamic_inference(hidden_states, inference_context)
             assert (
                 inference_context.is_static_batching()
             ), "GDP inference must be either static or dynamic batching."
@@ -391,476 +680,861 @@ class GatedDeltaProductMixer(MegatronModule):
                 "Packing is only wired through the training/prefill (chunk) path."
             )
             conv_state, ssm_state = self._get_states_from_cache(inference_context, batch_size)
+            if inference_context.seqlen_offset > 0:
+                # The states are updated in place.
+                return self._static_decode(hidden_states, conv_state, ssm_state)
 
-        # Build cu_seqlens for the chunked recurrence (FLA) when running with
-        # packed (THD) sequences on the training/prefill path.
-        cu_seqlens_packed = None
+        y = self._gdp_chunk_forward(
+            hidden_states,
+            conv_state=conv_state,
+            ssm_state=ssm_state,
+            packed_seq_params=packed_seq_params,
+            packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            runtime_cp=runtime_cp,
+        )
+        return self.out_proj(y)
+
+    def _packed_metadata(
+        self, packed_seq_params: PackedSeqParams | None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Return sequence indices and cumulative lengths for packed input."""
+        if packed_seq_params is None:
+            return None, None
+        return packed_seq_params.seq_idx, get_cu_seqlens(packed_seq_params)
+
+    def _make_uniform_cutedsl_cu_seqlens(
+        self, VKQ: torch.Tensor, runtime_cp: _GDPRuntimeCP
+    ) -> torch.Tensor:
+        """Build uniform sequence boundaries for an unpacked CuTeDSL input.
+
+        Under chunkwise CP, ``sequence_length`` is the rank-local shard length, so these
+        boundaries describe only this rank. The CP metadata determines which boundary
+        sequence continues on adjacent ranks.
+        """
+        batch_size, sequence_length = VKQ.shape[:2]
+        if runtime_cp.chunkwise and batch_size != 1:
+            raise ValueError(
+                "CuTeDSL GDP chunkwise CP requires a single flattened token stream; "
+                f"got batch size {batch_size}"
+            )
+        return torch.arange(
+            0,
+            (batch_size + 1) * sequence_length,
+            sequence_length,
+            device=VKQ.device,
+            dtype=torch.int32,
+        )
+
+    def _gdp_chunk_forward(
+        self,
+        hidden_states,
+        conv_state=None,
+        ssm_state=None,
+        packed_seq_params=None,
+        packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
+        runtime_cp: _GDPRuntimeCP | None = None,
+    ):
+        """Chunked-kernel forward, shared by training and static-batching prefill: input
+        projection, causal conv, QKV preparation, and the chunked gated delta product
+        kernel, with optional in_proj/QKV recompute and fine-grained activation
+        offloading of the causal conv input.
+
+        Prefill passes conv_state and ssm_state so the trailing conv window and the final
+        recurrent state are cached for the decode steps.
+        """
         if packed_seq_params is not None:
             # ``hidden_states`` is [seq_len, batch, dim]; THD requires batch=1.
+            _, batch_size, _ = hidden_states.shape
             assert batch_size == 1, "Packed sequences require batch=1 (THD/varlen format)."
-            cu_seqlens_packed = get_cu_seqlens(packed_seq_params)
+        if runtime_cp is None:
+            runtime_cp = self._resolve_runtime_cp(packed_seq_params)
 
-        zVKQba, _ = self.in_proj(hidden_states)
-
-        zVKQba = self.cp.pre_conv_ssm(zVKQba, packed_seq_params=packed_seq_params)
-
-        # Build seq_idx *after* in_proj's SP all-gather and pre_conv_ssm's CP
-        # all-to-all. ``zVKQba.shape[0]`` is now the true pack_length, so the
-        # helper produces a seq_idx matching the conv1d's input length
-        # regardless of SP/CP/TP upstream-slicing. Mirrors mamba_mixer.py
-        # which calls _create_packed_seq_idx after the same gather points.
-        seq_idx_packed = None
-        if packed_seq_params is not None:
-            seq_idx_packed = build_packed_seq_idx(packed_seq_params, zVKQba.shape[0])
-
-        zVKQba = rearrange(zVKQba, "l b d -> b l d").contiguous()
-
-        z, VKQ, ba = torch.split(
-            zVKQba,
-            [
-                self.cp.d_inner_local_tpcp,
-                self.cp.d_inner_local_tpcp * self.num_householder
-                + (self.num_householder + 1) * self.cp.ngroups_local_tpcp * self.d_state,
-                self.cp.nheads_local_tpcp * (self.num_householder + 1),
-            ],
-            dim=-1,
-        )
-
-        # ``causal_conv1d_fn`` expects a ``[B, D, L]`` tensor.
-        # But the expected memory layout varies depending on whether seq_idx is set.
-        if seq_idx_packed is None:
-            # Default path: channels-first contiguous, stride(2) == 1.
-            VKQ = rearrange(VKQ, "b l d -> b d l").contiguous()
-        else:
-            # ``causal_conv1d_fn(seq_idx=...)`` requires channels-last memory but [B, D, L]
-            # logical shape. This keeps the channels contiguous in memory.
-            VKQ = VKQ.contiguous()
-            VKQ = rearrange(VKQ, "b l d -> b d l")
-
-        # Decode
-        if inference_context is not None and inference_context.seqlen_offset > 0:
-            VKQ = causal_conv1d_update(
-                VKQ,
-                conv_state,
-                rearrange(self.conv1d.weight, "d 1 w -> d w"),
-                self.conv1d.bias,
-                self.activation,
+        if self.recompute_in_proj:
+            # Checkpoint the input projection and its preprocessing, discard the z, VKQ,
+            # and ba outputs after the forward pass, and recompute them in the backward
+            # pass to save memory. Only the (much smaller) hidden_states input is kept.
+            #
+            # Quantized replay is safe for the same reason as in MLASelfAttention:
+            # CheckpointWithoutOutput records the forward recipe and amax state and
+            # replays under the recorded fp8_autocast, and the only quantized op inside
+            # _in_proj_preprocess is in_proj itself. Everything downstream of it (causal
+            # conv, gated delta product kernel) runs unquantized.
+            quantization = self.config.fp8 or self.config.fp4
+            in_proj_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=quantization)
+            # ``packed_seq_params`` is bound rather than passed through ``checkpoint`` so
+            # that only tensors reach ``ctx.save_for_backward``.
+            z, VKQ, ba = in_proj_checkpoint.checkpoint(
+                partial(
+                    self._in_proj_preprocess,
+                    packed_seq_params=packed_seq_params,
+                    runtime_cp=runtime_cp,
+                ),
+                hidden_states,
             )
         else:
-            # Prefill
-            if conv_state is not None:
-                # If we just take x[:, :, -self.d_conv :], it will error if seqlen < self.d_conv
-                # Instead F.pad will pad with zeros if seqlen < self.d_conv, and truncate otherwise.
-                conv_state.copy_(
-                    F.pad(VKQ, (self.d_conv - VKQ.shape[-1], 0))
-                )  # Update state (B D W)
-            # Train
-            # causal_conv1d uses seq_idx_packed to reset the convolution boundaries
-            VKQ = causal_conv1d_fn(
-                x=VKQ,
-                weight=rearrange(self.cp.get_conv1d_weight(), "d 1 w -> d w"),
-                bias=self.cp.get_conv1d_bias(),
-                activation=self.activation,
-                seq_idx=seq_idx_packed,
+            z, VKQ, ba = self._in_proj_preprocess(
+                hidden_states, packed_seq_params=packed_seq_params, runtime_cp=runtime_cp
             )
 
-        VKQ = rearrange(VKQ, "b d l ->  b l d").contiguous()
+        conv_seq_idx, kernel_cu_seqlens = self._packed_metadata(packed_seq_params)
+        preceding_rank_start = 0
+        following_rank_stop = runtime_cp.group.size()
+        if runtime_cp.chunkwise:
+            chunkwise_packed_metadata = self._chunkwise_packed_metadata(
+                packed_seq_params, VKQ.shape[1], packed_sequence_cp_metadata
+            )
+            if chunkwise_packed_metadata is not None:
+                kernel_cu_seqlens = chunkwise_packed_metadata.local_cu_seqlens
+                preceding_rank_start = chunkwise_packed_metadata.preceding_rank_start
+                following_rank_stop = chunkwise_packed_metadata.following_rank_stop
+        if self.config.gdp_cutedsl_kernel and kernel_cu_seqlens is None:
+            kernel_cu_seqlens = self._make_uniform_cutedsl_cu_seqlens(VKQ, runtime_cp)
 
-        value, key, query = torch.split(
+        # The offload group captures the tensors saved for backward inside the causal
+        # conv and QKV preparation: the checkpoint's saved input VKQ when QKV recompute
+        # is enabled, or the conv/QKV-prep internal saves otherwise.
+        qkv_manager = off_interface(self.offload_gdp_qkv, VKQ, "gdp_qkv")
+        with qkv_manager as VKQ:
+            if self.recompute_qkv:
+                # Checkpoint the causal conv and QKV preparation, discard the
+                # query/key/value outputs after the forward pass, and recompute them
+                # in the backward pass to save memory.
+                qkv_checkpoint = tensor_parallel.CheckpointWithoutOutput()
+                query, key, value = qkv_checkpoint.checkpoint(
+                    partial(
+                        self._prepare_qkv,
+                        conv_state=conv_state,
+                        seq_idx=conv_seq_idx,
+                        l2_norm_in_kernel=self.config.gdp_cutedsl_kernel,
+                        runtime_cp=runtime_cp,
+                    ),
+                    VKQ,
+                )
+            else:
+                # _prepare_qkv also seeds conv_state during prefill
+                query, key, value = self._prepare_qkv(
+                    VKQ,
+                    conv_state=conv_state,
+                    seq_idx=conv_seq_idx,
+                    l2_norm_in_kernel=self.config.gdp_cutedsl_kernel,
+                    runtime_cp=runtime_cp,
+                )
+
+        beta, g = self._compute_gating(ba, runtime_cp=runtime_cp)
+
+        core_attn_out, last_recurrent_state = self._run_gdp_kernel(
+            query,
+            key,
+            value,
+            g,
+            beta,
             VKQ,
-            [
-                self.cp.d_inner_local_tpcp * self.num_householder,
-                self.cp.ngroups_local_tpcp * self.d_state * self.num_householder,
-                self.cp.ngroups_local_tpcp * self.d_state,
-            ],
-            dim=-1,
+            output_final_state=(ssm_state is not None),
+            cu_seqlens=kernel_cu_seqlens,
+            preceding_rank_start=preceding_rank_start,
+            following_rank_stop=following_rank_stop,
+            runtime_cp=runtime_cp,
         )
-
-        b, a = torch.split(
-            ba,
-            [self.cp.nheads_local_tpcp * self.num_householder, self.cp.nheads_local_tpcp],
-            dim=-1,
-        )
-
-        z = rearrange(z, "b l (h p) -> b l h p", p=self.headdim).contiguous()
-        value = rearrange(
-            value, "b l (m h p) -> b (l m) h p", m=self.num_householder, p=self.headdim
-        ).contiguous()
-        key = rearrange(
-            key, "b l (m g n) -> b (l m) g n", m=self.num_householder, n=self.d_state
-        ).contiguous()
-        query = rearrange(query, "b l (g n) -> b l g n", n=self.d_state).contiguous()
-
-        b, a = b.contiguous(), a.contiguous()
-        beta = b.sigmoid()
-        beta = rearrange(beta, "b l (m h) -> b (l m) h", m=self.num_householder).contiguous()
-
-        # If the model is loaded in fp16, without the .float() here, A might be -inf
-        g = -self.cp.get_A_log().float().exp() * F.softplus(a.float() + self.cp.get_dt_bias())
-
-        if self.cp.nheads_local_tpcp // self.cp.ngroups_local_tpcp > 1:
-            query = query.repeat_interleave(
-                self.cp.nheads_local_tpcp // self.cp.ngroups_local_tpcp, dim=2
-            )
-            key = key.repeat_interleave(
-                self.cp.nheads_local_tpcp // self.cp.ngroups_local_tpcp, dim=2
-            )
-
-        # Decode
-        if inference_context is not None and inference_context.seqlen_offset > 0:
-
-            g_new = g.new_zeros(g.shape[0], g.shape[1], self.num_householder, g.shape[2])
-            g_new[:, :, 0] = g
-            g = rearrange(g_new, '... t n h -> ... (t n) h')
-
-            query_new = query.new_zeros(
-                query.shape[0], query.shape[1], self.num_householder, query.shape[2], query.shape[3]
-            )
-            query_new[:, :, -1] = query
-            query = rearrange(query_new, '... t n h d-> ... (t n) h d')
-
-            core_attn_out, last_recurrent_state = fused_recurrent_gated_delta_rule(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=ssm_state,
-                output_final_state=True,
-                use_qk_l2norm_in_kernel=True,
-            )
-            core_attn_out = rearrange(
-                core_attn_out, '... (t n) h d -> ... t n h d', n=self.num_householder
-            )[..., -1, :, :].contiguous()
-        # Train or Prefill
-        else:
-            core_attn_out, last_recurrent_state = chunk_gated_delta_product(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=None,
-                output_final_state=(ssm_state is not None),
-                num_householder=self.num_householder,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=cu_seqlens_packed,
-            )
 
         if ssm_state is not None:
             ssm_state.copy_(last_recurrent_state)
 
+        if self.recompute_qkv:
+            qkv_checkpoint.discard_output_and_register_recompute(core_attn_out)
+
+        y = self._postprocess(
+            core_attn_out, z, packed_seq_params=packed_seq_params, runtime_cp=runtime_cp
+        )
+
+        # Commit the offload group downstream of core_attn_out: the commit node's
+        # backward, which waits on the reload event, then runs before the recompute
+        # hook on core_attn_out unpacks the saved conv input.
+        y = qkv_manager.group_offload(y, forced_released_tensors=[])
+
+        if self.recompute_in_proj:
+            # Hook on the mixer output so the recompute runs at the very start of this
+            # mixer's backward: z is needed by the output norm, and VKQ is needed by the
+            # causal conv backward or by the QKV recompute hook on core_attn_out, all of
+            # which come later in the backward pass.
+            in_proj_checkpoint.discard_output_and_register_recompute(y)
+
+        return y
+
+    def _run_gdp_kernel(
+        self,
+        query,
+        key,
+        value,
+        g,
+        beta,
+        VKQ,
+        output_final_state,
+        cu_seqlens=None,
+        preceding_rank_start=0,
+        following_rank_stop=None,
+        *,
+        runtime_cp: _GDPRuntimeCP,
+    ):
+        """Run the selected chunked gated delta product kernel and return
+        (core_attn_out, final_state).
+
+        The CuTeDSL kernel uses a flattened token axis described by ``cu_seqlens`` and
+        applies the query/key L2 norm itself. Its output is restored to ``(b, l, h, p)``
+        here. The FLA kernel uses the batched layout and receives query/key tensors already
+        normalized by ``_prepare_qkv``. Unpacked FLA leaves ``cu_seqlens`` unset."""
+        if runtime_cp.chunkwise:
+            assert self.chunkwise_cp_backend is not None
+            core_attn_out = gdp_chunkwise_context_parallel(
+                q=query,
+                k=key,
+                v=value,
+                g=g,
+                beta=beta,
+                cu_seqlens=cu_seqlens,
+                num_householder=self.num_householder,
+                scale=self.d_state**-0.5,
+                cp_group=runtime_cp.group,
+                backend=self.chunkwise_cp_backend,
+                preceding_rank_start=preceding_rank_start,
+                following_rank_stop=following_rank_stop,
+            )
+            final_state = None
+        else:
+            core_attn_out, final_state = self.gdp_kernel(
+                q=query,
+                k=key,
+                v=value,
+                g=g,
+                beta=beta,
+                num_householder=self.num_householder,
+                initial_state=None,
+                output_final_state=output_final_state,
+                use_qk_l2norm_in_kernel=self.config.gdp_cutedsl_kernel,
+                cu_seqlens=cu_seqlens,
+                **self.gdp_kernel_extra_kwargs,
+            )
+        if self.config.gdp_cutedsl_kernel:
+            core_attn_out = rearrange(
+                core_attn_out, "(b l) (h p) -> b l h p", b=VKQ.shape[0], p=self.headdim
+            )
+        return core_attn_out, final_state
+
+    def _chunkwise_packed_metadata(
+        self,
+        packed_seq_params: PackedSeqParams | None,
+        local_sequence_length: int,
+        metadata: PackedSequenceCPMetadata | None,
+    ) -> PackedSequenceCPMetadata | None:
+        """Validate and return cached rank-local packed-sequence metadata."""
+        if packed_seq_params is None:
+            return None
+
+        if packed_seq_params.seq_idx is None:
+            raise ValueError("Packed GDP chunkwise CP requires packed_seq_params.seq_idx")
+        if metadata is None:
+            raise ValueError(
+                "Packed GDP chunkwise CP requires cached PackedSequenceCPMetadata from "
+                "HybridStack"
+            )
+        expected_shape = (1, local_sequence_length)
+        if metadata.local_seq_idx.shape != expected_shape:
+            raise ValueError(
+                "Packed sequence CP metadata has local_seq_idx shape "
+                f"{tuple(metadata.local_seq_idx.shape)}, expected {expected_shape}"
+            )
+
+        return metadata
+
+    def _in_proj_preprocess(
+        self, hidden_states, packed_seq_params=None, *, runtime_cp: _GDPRuntimeCP
+    ):
+        """Run the input projection, gather its output across CP ranks, switch to
+        (b, l, d) layout, and split it into the z, VKQ, and ba groups.
+
+        Kept as a single function so that it can be checkpointed as one unit: the in_proj
+        output and the intermediate CP-gathered/transposed copies of it are then freed
+        inside the checkpoint, leaving only hidden_states saved for the backward pass.
+        """
+
+        zVKQba, _ = self.in_proj(hidden_states)
+
+        if not runtime_cp.chunkwise:
+            assert runtime_cp.helper is not None
+            zVKQba = runtime_cp.helper.pre_conv_ssm(zVKQba, packed_seq_params=packed_seq_params)
+
+        return self._preprocess(zVKQba, runtime_cp=runtime_cp)
+
+    def _preprocess(self, zVKQba, *, runtime_cp: _GDPRuntimeCP):
+        """Switch the (l, b, proj_dim) input projection to the batch-first layout the
+        causal conv and the kernels expect, and split it into the z, VKQ, and ba groups.
+        """
+
+        zVKQba = rearrange(zVKQba, "l b d -> b l d").contiguous()
+
+        return torch.split(
+            zVKQba,
+            [
+                runtime_cp.d_inner,
+                runtime_cp.d_inner * self.num_householder
+                + (self.num_householder + 1) * runtime_cp.ngroups * self.d_state,
+                runtime_cp.nheads * (self.num_householder + 1),
+            ],
+            dim=-1,
+        )
+
+    def _prepare_qkv(
+        self,
+        x,
+        conv_state=None,
+        seq_idx=None,
+        l2_norm_in_kernel=False,
+        *,
+        runtime_cp: _GDPRuntimeCP,
+    ):
+        """Run the causal conv on the VKQ slice and split/reshape it into query, key,
+        and value.
+
+        x: (b, l, d). Keep the transposes to the conv layout inside this function so that
+        the checkpointed subgraph takes the (b, l, d) slice as input and hands back a
+        gradient that is already contiguous in (b, l, d) for the split backward's concat.
+
+        Dynamic batching does not come through here: decode runs ``_decode_conv`` and
+        prefill runs ``_prefill_conv``, each followed by a fused kernel
+        (``gdp_decode_prepare`` / ``gdp_prefill_prepare``) that produces the same query,
+        key, and value -- plus the ``_compute_gating`` outputs -- in one launch.
+
+        ``l2_norm_in_kernel`` leaves the query/key L2 norm to the caller's kernel, which
+        every caller whose kernel normalizes internally must set, such as the CuTeDSL
+        path (``use_qk_l2norm_in_kernel``).
+        """
+
+        if runtime_cp.chunkwise:
+            assert (
+                conv_state is None
+            ), "GDP chunkwise context parallelism does not support inference."
+            x = causal_conv1d_cp(
+                x=x,
+                weight=rearrange(self.conv1d.weight, "d 1 w -> d w"),
+                bias=self.conv1d.bias,
+                activation=self.activation,
+                cp_group=runtime_cp.group,
+                global_seq_idx=seq_idx,
+            )
+        else:
+            assert runtime_cp.helper is not None
+            # ``causal_conv1d_fn`` expects a ``[B, D, L]`` tensor in channels-last memory,
+            # which is also what it requires when ``seq_idx`` is set. ``x`` is a view into
+            # the channels-last ``zVKQba``, so the transpose alone already gives
+            # stride(1) == 1 and no copy is needed on either path.
+            x = rearrange(x, "b l d -> b d l")
+            if conv_state is not None:
+                # Static-batching prefill: seed the conv state from the prompt's tail.
+                # If we just take x[:, :, -self.d_conv :], it errors if seqlen < d_conv.
+                # Instead F.pad pads with zeros if seqlen < d_conv, and truncates otherwise.
+                conv_state.copy_(F.pad(x, (self.d_conv - x.shape[-1], 0)))  # state (B D W)
+            if causal_conv1d_fn is None:
+                seqlen = x.size(2)
+                x = self.act(runtime_cp.helper.conv1d(x)[..., :seqlen])
+            else:
+                # causal_conv1d uses seq_idx to reset the convolution boundaries
+                x = causal_conv1d_fn(
+                    x=x,
+                    weight=rearrange(runtime_cp.helper.get_conv1d_weight(), "d 1 w -> d w"),
+                    bias=runtime_cp.helper.get_conv1d_bias(),
+                    activation=self.activation,
+                    seq_idx=seq_idx,
+                )
+            x = rearrange(x, "b d l ->  b l d")
+
+        value, key, query = torch.split(
+            x,
+            [
+                runtime_cp.d_inner * self.num_householder,
+                runtime_cp.ngroups * self.d_state * self.num_householder,
+                runtime_cp.ngroups * self.d_state,
+            ],
+            dim=-1,
+        )
+
+        if self.config.gdp_cutedsl_kernel:
+            # value is not GQA-expanded, so flatten it straight to the kernel layout.
+            # Keep query/key's group axis (g) separate so it can be GQA-expanded below;
+            # they are collapsed to the flat (b l) (...) layout afterwards.
+            value = rearrange(
+                value, "b l (m h p) -> (b l) (m h p)", m=self.num_householder, p=self.headdim
+            )
+            if runtime_cp.chunkwise:
+                # The CuTeDSL CP backward suffix merge requires a uniform token-row pitch.
+                # Keep this copy inside _prepare_qkv so selective QKV recompute owns it.
+                value = value.contiguous()
+            key = rearrange(key, "b l (m g n) -> b l m g n", m=self.num_householder, n=self.d_state)
+            query = rearrange(query, "b l (g n) -> b l g n", n=self.d_state)
+        else:
+            value = rearrange(
+                value, "b l (m h p) -> b (l m) h p", m=self.num_householder, p=self.headdim
+            ).contiguous()
+            key = rearrange(
+                key, "b l (m g n) -> b (l m) g n", m=self.num_householder, n=self.d_state
+            ).contiguous()
+            query = rearrange(query, "b l (g n) -> b l g n", n=self.d_state).contiguous()
+
+        if not l2_norm_in_kernel:
+            # Apply the L2 norm here so that it falls inside the QKV recompute boundary.
+            query = l2_norm(query)
+            key = l2_norm(key)
+
+        if runtime_cp.nheads // runtime_cp.ngroups > 1:
+            query = query.repeat_interleave(runtime_cp.nheads // runtime_cp.ngroups, dim=-2)
+            key = key.repeat_interleave(runtime_cp.nheads // runtime_cp.ngroups, dim=-2)
+
+        if self.config.gdp_cutedsl_kernel:
+            # Collapse batch/seq and the feature axes into the flat layout the kernel wants.
+            key = rearrange(key, "b l m g n -> (b l) (m g n)")
+            query = rearrange(query, "b l g n -> (b l) (g n)")
+
+        return query, key, value
+
+    def _decode_conv(self, x, conv_state, conv_state_indices, intermediate_conv_state=None):
+        """Step the cached short conv over this step's tokens per request, in place.
+
+        Indexed conv update: reads/writes the per-request conv state rows selected by
+        ``conv_state_indices``. Unlike ``causal_conv1d_fn``, the Triton
+        ``causal_conv1d_update`` takes ``x`` as (batch, seq_len, dim) -- a 2-D
+        (batch, dim) input is unsqueezed at dim 1 -- so decode keeps the (b, l, d)
+        layout rather than transposing to [B, D, L]. Here l is 1 plus the number of
+        speculative draft tokens, and the kernel walks them in one launch.
+
+        ``intermediate_conv_state`` is the speculative-decoding snapshot buffer: the
+        kernel writes the conv state after each of those tokens so that verification
+        can roll back to an accepted prefix.
+        """
+        assert self.cp is not None
+        return causal_conv1d_update(
+            x,
+            conv_state,
+            rearrange(self.cp.get_conv1d_weight(), "d 1 w -> d w"),
+            self.cp.get_conv1d_bias(),
+            self.activation,
+            conv_state_indices=conv_state_indices,
+            intermediate_conv_states=intermediate_conv_state,
+        )
+
+    def _prefill_conv(self, x, cu_seqlens, seq_idx, seq_start, initial_states):
+        """Run the short conv over a dynamic-batching prefill step's packed requests.
+
+        Forked varlen conv: it reads the precomputed per-token request ids
+        (``seq_idx``) and start offsets (``seq_start``) rather than deriving them,
+        which is what makes the step replayable from a CUDA graph. Stays in the
+        (b, l, d) layout like ``_decode_conv``: the kernel takes a packed ``(T, d)``
+        sequence, so squeeze the batch dim rather than transposing to [B, D, L].
+        ``initial_states`` carries each request's left boundary: zeros for a fresh
+        prefill, the previous chunk's tail under chunked prefill.
+        """
+        assert self.cp is not None
+        return causal_conv1d_varlen_fn(
+            x=x.squeeze(0).contiguous(),
+            weight=rearrange(self.cp.get_conv1d_weight(), "d 1 w -> d w"),
+            bias=self.cp.get_conv1d_bias(),
+            cu_seqlens=cu_seqlens,
+            initial_states=initial_states,
+            activation=self.activation,
+            precomputed_seq_idx=seq_idx,
+            precomputed_seq_start=seq_start,
+        ).unsqueeze(0)
+
+    def _clamp_g(self, g: torch.Tensor) -> torch.Tensor:
+        """Optionally bound per-token log decay before any kernel prefix sums."""
+        if self.config.gdp_g_clamp_value is None:
+            return g
+        return g.clamp_min(-self.config.gdp_g_clamp_value)
+
+    def _compute_gating(
+        self, ba: torch.Tensor, *, runtime_cp: _GDPRuntimeCP
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute the beta and g gating tensors from the ba slice."""
+        b, a = torch.split(
+            ba, [runtime_cp.nheads * self.num_householder, runtime_cp.nheads], dim=-1
+        )
+
+        b, a = b.contiguous(), a.contiguous()
+        # Save FP32 sigmoid values for backward, retaining the kernel's input dtype.
+        beta = b.float().sigmoid().to(b.dtype)
+
+        # If the model is loaded in fp16, without the .float() here, A might be -inf
+        if runtime_cp.chunkwise:
+            A_log = self.A_log
+            dt_bias = self.dt_bias
+        else:
+            assert runtime_cp.helper is not None
+            A_log = runtime_cp.helper.get_A_log()
+            dt_bias = runtime_cp.helper.get_dt_bias()
+        g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
+
+        # Clamp out of place, so the caller's g and the zero-decay Householder copies
+        # stay unchanged.
+        g = self._clamp_g(g)
+
+        if self.config.gdp_cutedsl_kernel:
+            beta = rearrange(beta, "b l d -> (b l) d")
+            g = rearrange(g, "b l h -> (b l) h")
+        else:
+            beta = rearrange(beta, "b l (m h) -> b (l m) h", m=self.num_householder).contiguous()
+
+        return beta, g
+
+    def _postprocess(self, core_attn_out, z, packed_seq_params=None, *, runtime_cp: _GDPRuntimeCP):
+        """Switch back to (l, b, d) layout, scatter across CP ranks, and apply the
+        gated output norm."""
         y = rearrange(core_attn_out, "b l h p -> l b (h p)").contiguous()
-        y = self.cp.post_conv_ssm(y, packed_seq_params=packed_seq_params)
+        if not runtime_cp.chunkwise:
+            assert runtime_cp.helper is not None
+            y = runtime_cp.helper.post_conv_ssm(y, packed_seq_params=packed_seq_params)
         if self.rmsnorm:
-            z = rearrange(z, "b l h p -> l b (h p)").contiguous()
-            z = self.cp.post_conv_ssm(z, packed_seq_params=packed_seq_params)
+            z = rearrange(z, "b l d -> l b d")
+            # CP1 and chunkwise CP leave z in projection storage. At batch size one,
+            # the gated norm's flattening preserves this unit-column-stride view,
+            # so in_proj recompute can discard and restore the norm's saved gate.
+            # Headwise CP and larger batches keep their existing materialization.
+            keep_gate_view = (
+                self.recompute_in_proj
+                and (runtime_cp.group.size() == 1 or runtime_cp.chunkwise)
+                and z.shape[1] == 1
+            )
+            if not keep_gate_view:
+                z = z.contiguous()
+            if not runtime_cp.chunkwise:
+                assert runtime_cp.helper is not None
+                z = runtime_cp.helper.post_conv_ssm(z, packed_seq_params=packed_seq_params)
             y = self.norm(y, z)
+        return y
 
-        out, out_bias = self.out_proj(y)
+    # ==================================================================
+    # Static / eager inference
+    #
+    # ``_static_decode`` implements legacy static-batching decode. It is
+    # deliberately kept separate from the dynamic inference hooks below so that
+    # static-batching bookkeeping does not pollute the interface defined by
+    # ``SSMDynamicInferenceMixin``. Static-batching prefill instead shares
+    # ``_gdp_chunk_forward`` with training, seeding the conv/SSM state when the
+    # caches are present. Mirrors ``MambaMixer._static_decode``.
+    # ==================================================================
+    def _static_decode(
+        self, hidden_states: torch.Tensor, conv_state: torch.Tensor, ssm_state: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Single-token static-batching decode step (updates state in place)."""
+        assert hidden_states.shape[0] == 1, "Only support decoding with 1 token at a time for now"
+        assert (
+            self.cp is not None and self.cp.cp_size == 1
+        ), "Context parallel not supported for GDP inference decode"
 
-        return out, out_bias
+        # (1, b, d_model) -> (1, b, proj_dim)
+        zVKQba, _ = self.in_proj(hidden_states)
+
+        # The decode kernels are batch-first: (1, b, proj_dim) -> (b, 1, proj_dim).
+        # Static batching has no slot remapping, so batch_indices is None.
+        y = self.ssm_decode(
+            zVKQba.transpose(0, 1), conv_state=conv_state, ssm_state=ssm_state, batch_indices=None
+        )
+
+        # (b, 1, d_inner) -> (1, b, d_inner), which is what out_proj expects.
+        return self.out_proj(y.transpose(0, 1))
 
     # ------------------------------------------------------------------
     # Dynamic-batching inference.
     #
-    # Mirrors ``MambaMixer._dynamic_inference`` / ``_ssm_decode`` / ``_ssm_prefill``
-    # (same ``_ssm_`` naming and the same request-level control flow), but runs
-    # the Gated Delta Product kernels instead of the Mamba2 scan. The per-request
-    # recurrent state (short-conv state + matrix-valued SSM state) is read/written
-    # through the slot-indexed caches owned by ``DynamicInferenceContext``.
+    # These are the two hooks required by ``SSMDynamicInferenceMixin``; the
+    # mixin owns the surrounding decode/prefill partitioning and merge. They run
+    # the Gated Delta Product kernels instead of the Mamba2 scan. The
+    # per-request recurrent state (short-conv state + matrix-valued SSM state)
+    # is read/written through the slot-indexed caches owned by
+    # ``DynamicInferenceContext``.
     #
-    # MVP scope: this path does not yet support context parallelism (cp_size > 1),
-    # speculative decoding, chunked prefill, Mamba prefix caching, or CUDA-graph
-    # capture. The reshapes mirror the static ``forward`` math with batch/seq
-    # repurposed for the packed dynamic layout.
+    # Both hooks are CUDA-graph capturable. They run the forked Triton kernels
+    # under `megatron/core/ssm/ops/gdp` (plus the forked conv kernels in
+    # `ops/common`), which take precomputed metadata instead of deriving it with
+    # a device-to-host sync, and which treat a `-1` entry in `batch_indices` as
+    # a padding request: zero output, no state access. A graph captured at a
+    # rounded-up batch shape therefore replays correctly for any smaller real
+    # batch, for decode-only and mixed steps alike.
+    #
+    # Remaining unsupported: context parallelism (cp_size > 1). The reshapes
+    # mirror the static ``forward`` math with batch/seq repurposed for the
+    # packed dynamic layout.
     # ------------------------------------------------------------------
-    def _dynamic_inference(
-        self, hidden_states: torch.Tensor, context: DynamicInferenceContext
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Execute one dynamic inference step by separating decode and prefill
-        requests, running each through the GDP kernels independently, and merging
-        the results back into packed token order."""
-        ok, reason = check_fla_sequence_packing_support()
-        assert ok, reason
-        assert self.cp.cp_size == 1, "Context parallel is not supported for GDP dynamic inference"
-        assert (
-            not context.is_chunked_prefill_enabled()
-        ), "GDP dynamic inference does not support chunked prefill yet."
-
-        # GDP-style layers register as Mamba layers, so the same (conv_state,
-        # ssm_state) accessor and per-layer slab layout apply.
-        conv_state, ssm_state = context.mamba_states_cache(self.layer_number - self.pp_layer_offset)
-
-        padded_dims = context.padded_batch_dimensions
-        token_count = padded_dims.token_count
-        decode_req_count = padded_dims.decode_req_count
-        prefill_req_count = padded_dims.prefill_req_count
-        metadata = context.mamba_metadata
-
-        # Input projection over the full packed batch.
-        zVKQba, _ = self.in_proj(hidden_states)
-
-        y_decode = None
-        y_prefill = None
-
-        # --- Decode partition (placed first in the packed batch) ---------
-        if decode_req_count > 0:
-            # MVP: exactly one token per decode request (no speculative tokens).
-            zVKQba_decode = zVKQba[:decode_req_count] if prefill_req_count > 0 else zVKQba
-            y_decode = self._ssm_decode(
-                zVKQba_decode.transpose(0, 1), conv_state, ssm_state, metadata.batch_indices_decode
-            ).transpose(0, 1)
-
-        # --- Prefill partition -------------------------------------------
-        if prefill_req_count > 0:
-            if decode_req_count > 0:
-                # Mixed batch: gather the prefill tokens out of the packed tensor.
-                zVKQba_prefill = torch.empty_like(zVKQba)
-                tensor_get_slice_after(
-                    zVKQba, zVKQba_prefill, metadata.device_decode_prefill, check_bounds=False
-                )
-            else:
-                zVKQba_prefill = zVKQba
-            y_prefill = self._ssm_prefill(
-                zVKQba_prefill,
-                conv_state=conv_state,
-                ssm_state=ssm_state,
-                seq_idx=metadata.seq_idx,
-                cu_seqlens=metadata.cu_seqlens,
-                batch_indices=metadata.batch_indices_prefill,
-            )
-
-        # --- Merge back into packed token order --------------------------
-        if y_decode is not None and y_prefill is not None:
-            y = torch.empty(
-                [token_count, 1, y_prefill.shape[-1]],
-                dtype=y_prefill.dtype,
-                device=y_prefill.device,
-            )
-            tensor_merge(y_decode, y_prefill, metadata.device_decode_prefill, output_tensor=y)
-        elif y_decode is not None:
-            y = y_decode
-        elif y_prefill is not None:
-            y = y_prefill
-        else:
-            raise RuntimeError("Dynamic inference called with 0 decode and 0 prefill requests")
-
-        # Zero padding positions to avoid corrupting quantization amax calculations.
-        if is_using_quantization_scales(self.config):
-            y[context.padding_slice] = 0.0
-
-        out, out_bias = self.out_proj(y)
-        return out, out_bias
-
-    def _ssm_decode(
+    def ssm_decode(
         self,
         zVKQba: torch.Tensor,
         conv_state: torch.Tensor,
         ssm_state: torch.Tensor,
         batch_indices: Optional[torch.Tensor] = None,
+        intermediate_conv_state: Optional[torch.Tensor] = None,
+        intermediate_ssm_state: Optional[torch.Tensor] = None,
+        replay_context: Optional[DynamicInferenceContext] = None,
     ) -> torch.Tensor:
-        """Single-token-per-request decode. ``zVKQba`` is ``[1, decode_req_count,
-        proj_dim]``; returns ``[1, decode_req_count, d_inner]``. The conv and SSM
-        states are read/written in place at the slots named by ``batch_indices``
-        (``-1`` marks padding slots)."""
-        seq_len, _, _ = zVKQba.shape
-        assert seq_len == 1, "GDP decode supports one token per request"
-        zVKQba = zVKQba.squeeze(0)  # [n, proj_dim]
-        M = self.num_householder
+        """Decode step of ``seq_len`` tokens per request. ``zVKQba`` is ``[n,
+        seq_len, proj_dim]``; returns ``[n, seq_len, d_inner]``. ``seq_len`` is
+        1 plus the number of speculative draft tokens. The conv and SSM states
+        are read/written in place at the slots named by ``batch_indices``
+        (``-1`` marks padding slots, whose outputs are zeroed);
+        ``batch_indices=None`` means static batching, where the caches are
+        already in request order.
 
-        z, VKQ, ba = torch.split(
-            zVKQba,
-            [
-                self.cp.d_inner_local_tpcp,
-                self.cp.d_inner_local_tpcp * M
-                + (M + 1) * self.cp.ngroups_local_tpcp * self.d_state,
-                self.cp.nheads_local_tpcp * (M + 1),
-            ],
-            dim=-1,
+        Under speculative decoding the two ``intermediate_*`` buffers receive
+        the conv and SSM state after each draft token, so that verification can
+        roll each request's recurrence back to its accepted prefix. Both come
+        from the inference context and are slot-indexed like the caches they
+        shadow; they are passed as a pair or not at all. ``replay_context`` must
+        be None: ReplaySSM supports only Mamba-2 mixers.
+
+        Every op here is CUDA-graph safe: no host synchronization, no
+        data-dependent shapes, and the state caches are addressed by device-side
+        indices rather than gathered and scattered."""
+        assert (intermediate_conv_state is None) == (intermediate_ssm_state is None), (
+            "the speculative-decoding conv and SSM snapshot buffers must be passed together; "
+            "a rollback needs both halves of the recurrent state"
         )
+        assert replay_context is None, "ReplaySSM supports only Mamba-2 mixers."
+        assert self.cp is not None, "Headwise geometry is required for GDP inference"
 
-        # Indexed conv update: reads/writes the per-request conv state rows
-        # selected by ``batch_indices``, in place. ``self.activation`` must be the
-        # activation *string* so the kernel enables SiLU (a bool would disable it).
-        VKQ = causal_conv1d_update(
-            VKQ,
-            conv_state,
-            rearrange(self.conv1d.weight, "d 1 w -> d w"),
-            self.conv1d.bias,
-            self.activation,
-            conv_state_indices=batch_indices,
+        # Keep the sequence dimension so the shared helpers apply: their (b, l, ...)
+        # reshapes give exactly the layouts the fla recurrent kernel wants here, i.e.
+        # "b (l m) h p" is "n (s m) h p". ``_preprocess`` takes the sequence-first
+        # layout that in_proj produces, so hand it back the (seq_len, n, proj_dim)
+        # view.
+        runtime_cp = self._resolve_runtime_cp(None)
+        z, VKQ, ba = self._preprocess(zVKQba.transpose(0, 1), runtime_cp=runtime_cp)
+
+        # Decode runs the forked Triton `causal_conv1d_update` (not the pip
+        # `causal_conv1d` used by the training path): it treats a `-1` index as
+        # padding, zeroing that row's output without touching the cache, which is
+        # what makes a replayed CUDA graph with a partially filled batch match an
+        # eager run. `batch_indices=None` is static batching, where the cache is
+        # already in request order.
+        x_conv = self._decode_conv(VKQ, conv_state, batch_indices, intermediate_conv_state)
+
+        # Everything between the conv and the recurrence is one kernel: the
+        # value/key/query split, the GQA expansion, the householder interleave
+        # (query on the last copy, decay on the first, matching static decode),
+        # and the beta/g gating. Each of those is a separate elementwise or copy
+        # kernel in PyTorch, and at one token per request their launch overhead
+        # outweighs the work they do.
+        query, key, value, beta, g = gdp_decode_prepare(
+            x_conv,
+            ba,
+            A_log=self.cp.get_A_log(),
+            dt_bias=self.cp.get_dt_bias(),
+            num_householder=self.num_householder,
+            num_heads=self.nheads_local_cp,
+            num_groups=self.ngroups_local_cp,
+            head_dim=self.headdim,
+            state_dim=self.d_state,
         )
+        # Match training/prefill. Zero-decay Householder copies remain zero.
+        g = self._clamp_g(g)
 
-        value, key, query = torch.split(
-            VKQ,
-            [
-                self.cp.d_inner_local_tpcp * M,
-                self.cp.ngroups_local_tpcp * self.d_state * M,
-                self.cp.ngroups_local_tpcp * self.d_state,
-            ],
-            dim=-1,
-        )
-        b, a = torch.split(ba, [self.cp.nheads_local_tpcp * M, self.cp.nheads_local_tpcp], dim=-1)
-
-        # Reshape to the fla layout with batch=n requests, seq length 1, and the
-        # householder copies folded into the sequence dimension (static path, l=1).
-        value = rearrange(value, "n (m h p) -> n m h p", m=M, p=self.headdim).contiguous()
-        key = rearrange(key, "n (m g s) -> n m g s", m=M, s=self.d_state).contiguous()
-        query = rearrange(query, "n (g s) -> n 1 g s", s=self.d_state).contiguous()
-        z = rearrange(z, "n (h p) -> n 1 h p", p=self.headdim).contiguous()
-        beta = rearrange(b.sigmoid(), "n (m h) -> n m h", m=M).contiguous()
-        g = -self.cp.get_A_log().float().exp() * F.softplus(a.float() + self.cp.get_dt_bias())
-        g = rearrange(g, "n h -> n 1 h").contiguous()
-
-        if self.cp.nheads_local_tpcp // self.cp.ngroups_local_tpcp > 1:
-            rep = self.cp.nheads_local_tpcp // self.cp.ngroups_local_tpcp
-            query = query.repeat_interleave(rep, dim=2)
-            key = key.repeat_interleave(rep, dim=2)
-
-        # Interleave the (length-1) query / decay with householder zeros so the
-        # recurrent kernel sees an (1 * M)-length sequence (matches static decode).
-        g_new = g.new_zeros(g.shape[0], g.shape[1], M, g.shape[2])
-        g_new[:, :, 0] = g
-        g = rearrange(g_new, "n t m h -> n (t m) h")
-        query_new = query.new_zeros(
-            query.shape[0], query.shape[1], M, query.shape[2], query.shape[3]
-        )
-        query_new[:, :, -1] = query
-        query = rearrange(query_new, "n t m h d -> n (t m) h d")
-
-        # Gather this step's per-request initial states. ``.clamp`` (NOT in-place)
-        # returns a new tensor, so ``batch_indices`` keeps its -1 padding sentinels
-        # for the scatter below; the padding rows' outputs are never scattered back.
-        gather_idx = batch_indices.clamp(min=0)
-        initial_state = ssm_state[gather_idx]
-
-        core_attn_out, last_recurrent_state = fused_recurrent_gated_delta_rule(
+        # Forked recurrent kernel: reads and writes `ssm_state` in place at the
+        # slots named by `batch_indices`, so there is no gather of the initial
+        # state and no scatter of the final state. Padding slots (-1) produce
+        # zero output and leave the cache untouched. `batch_indices=None` maps
+        # batch position `i` to slot `i`, which is the static-batching layout.
+        # `ssm_state` is updated in place, so the returned final state is that
+        # same tensor and is discarded here.
+        #
+        # The Householder copies are folded into the sequence dimension, so the
+        # kernel takes `num_householder` steps per draft token; it snapshots the
+        # state into `intermediate_ssm_state` on the last of each group, which
+        # is the per-draft-token state a rollback restores.
+        core_attn_out, _ = fused_recurrent_gated_delta_rule_update(
             query,
             key,
             value,
+            state=ssm_state,
             g=g,
             beta=beta,
-            initial_state=initial_state,
-            output_final_state=True,
+            state_indices=batch_indices,
             use_qk_l2norm_in_kernel=True,
+            intermediate_states=intermediate_ssm_state,
+            steps_per_token=self.num_householder,
+            compact_output=True,
         )
-        core_attn_out = rearrange(core_attn_out, "n (t m) h d -> n t m h d", m=M)[
-            ..., -1, :, :
-        ].contiguous()  # [n, 1, h, d]
+        # The recurrent kernel stores just the final Householder result per token,
+        # directly in the contiguous [request, token, head, dim] decode layout.
 
-        # Scatter updated states back into the cache (skips -1 padding slots).
-        tensor_masked_update(ssm_state, batch_indices, last_recurrent_state)
+        # No scatter: the kernel above already wrote each request's final state into
+        # its cache slot in place.
+        #
+        # Decode has no CP exchange. Keep speculative output batch-first so the
+        # shared dynamic path can flatten it without copying a transposed result.
+        if zVKQba.shape[1] > 1:
+            y = rearrange(core_attn_out, "n t h d -> n t (h d)")
+            return self.norm(y, z.contiguous()) if self.rmsnorm else y
 
-        y = rearrange(core_attn_out, "n t h p -> t n (h p)").contiguous()  # [1, n, d_inner]
-        if self.rmsnorm:
-            z = rearrange(z, "n t h p -> t n (h p)").contiguous()
-            y = self.norm(y, z)
-        return y
+        # ``_postprocess`` returns sequence-first; the transpose is free at l == 1.
+        return self._postprocess(core_attn_out, z, runtime_cp=runtime_cp).transpose(0, 1)
 
-    def _ssm_prefill(
+    def ssm_prefill(
         self,
         zVKQba: torch.Tensor,
-        conv_state: Optional[torch.Tensor] = None,
-        ssm_state: Optional[torch.Tensor] = None,
-        seq_idx: Optional[torch.Tensor] = None,
-        cu_seqlens: Optional[torch.Tensor] = None,
-        batch_indices: Optional[torch.Tensor] = None,
+        conv_state: torch.Tensor,
+        ssm_state: torch.Tensor,
+        context: DynamicInferenceContext,
     ) -> torch.Tensor:
         """Variable-length prefill over all prefill requests in one varlen call.
-        ``zVKQba`` is ``[l, 1, proj_dim]``; returns ``[l, 1, d_inner]``. Fresh
-        requests start from a zero recurrent state (no prefix caching in the MVP);
-        the resulting final conv/SSM states are written back into the caches."""
-        is_dynamic_batching = seq_idx is not None
-        M = self.num_householder
+        ``zVKQba`` is ``[l, 1, proj_dim]``; returns ``[l, 1, d_inner]``.
 
-        # l b d -> b l d
-        zVKQba = rearrange(zVKQba, "l b d -> b l d").contiguous()
+        Each request enters carrying whatever conv/SSM state its cache slot
+        holds and leaves having written the slot back, which is the whole of
+        the chunked-prefill contract: ``cu_seqlens`` describes only the slice of
+        the prompt scheduled this step, and the state cache is the only thing
+        that carries across steps. A fresh request's slot was zeroed at
+        allocation, so the same code path serves first and continuation chunks.
 
-        z, VKQ, ba = torch.split(
-            zVKQba,
-            [
-                self.cp.d_inner_local_tpcp,
-                self.cp.d_inner_local_tpcp * M
-                + (M + 1) * self.cp.ngroups_local_tpcp * self.d_state,
-                self.cp.nheads_local_tpcp * (M + 1),
-            ],
-            dim=-1,
+        The whole step is CUDA-graph capturable: it runs on the in-tree kernels,
+        which take precomputed chunk descriptors and per-token conv metadata and
+        so need neither a host synchronization nor a data-dependent shape.
+        Padding requests are zero-length sequences with a `-1` state slot; they
+        produce zero output and touch no state."""
+        assert self.cp is not None, "Headwise geometry is required for GDP inference"
+        metadata = context.mamba_metadata
+        cu_seqlens = metadata.cu_seqlens
+        batch_indices = metadata.batch_indices_prefill
+
+        # Per-layer intermediate extraction buffers. Present only when prefix caching is enabled.
+        intermediate_ssm_out = None
+        intermediate_conv_out = None
+        if metadata.intermediate_ssm_out is not None:
+            gdp_layer_idx = context.layer_map[self.layer_number - self.pp_layer_offset - 1]
+            intermediate_ssm_out = metadata.intermediate_ssm_out[gdp_layer_idx]
+            intermediate_conv_out = metadata.intermediate_conv_out[gdp_layer_idx]
+
+        # No batch-invariant term, unlike MambaMixer's equivalent flag: `forward`
+        # already rejects batch_invariant_mode for this mixer outright.
+        extract_intermediates = (
+            intermediate_ssm_out is not None and metadata.gdp_intermediate_chunk_indices is not None
         )
 
-        if conv_state is not None and is_dynamic_batching:
-            assert batch_indices is not None
-            # Capture per-request final conv states (before the conv consumes the
-            # inputs) and write them into the prefill requests' cache rows.
-            conv_varlen_states = causal_conv1d_varlen_states(
-                VKQ.squeeze(0), cu_seqlens, state_len=conv_state.shape[-1]
-            )
-            tensor_masked_update(conv_state, batch_indices, conv_varlen_states)
-            # Maintain channels-last memory layout so causal_conv1d_fn can use seq_idx.
-            VKQ = VKQ.transpose(1, 2)
-        else:
-            VKQ = rearrange(VKQ, "b l d -> b d l").contiguous()
+        runtime_cp = self._resolve_runtime_cp(None)
+        z, VKQ, ba = self._preprocess(zVKQba, runtime_cp=runtime_cp)
 
-        seqlen = VKQ.size(2)
-        if causal_conv1d_fn is None:
-            VKQ = self.act(self.cp.conv1d(VKQ)[..., :seqlen])
-        else:
-            VKQ = causal_conv1d_fn(
-                x=VKQ,
-                weight=rearrange(self.cp.get_conv1d_weight(), "d 1 w -> d w"),
-                bias=self.cp.get_conv1d_bias(),
-                activation=self.activation,
-                seq_idx=seq_idx,
-            )
-        VKQ = rearrange(VKQ, "b d l -> b l d").contiguous()
+        # Read the incoming conv history BEFORE overwriting the cache rows below.
+        # On a continuation chunk these are the tail tokens of the previous chunk;
+        # on a first chunk the slot is zeroed, which is the correct left boundary.
+        # Reading after the write would feed a request its own freshly-computed
+        # state and corrupt the convolution.
+        #
+        # A `-1` padding row indexes the last cache slot rather than erroring. The
+        # gathered values are never used: a padding request is zero-length, so the
+        # carry below reproduces the state it read, `tensor_masked_update` skips the
+        # `-1` rows on the write back, and the forked kernels emit zeros for them.
+        previous_conv_states = conv_state[batch_indices]
+        initial_conv_states = previous_conv_states[:, :, 1:]
 
-        value, key, query = torch.split(
+        # Fold this step's slice into each request's conv state, before the conv
+        # consumes the inputs, and write the result into the prefill cache rows.
+        # Done here rather than via _prepare_qkv's conv_state argument, which
+        # seeds a single static-batching window with F.pad instead of one row per
+        # request. `cu_seqlens` describes only the slice scheduled this step, so a
+        # request whose slice is shorter than d_conv keeps the columns it arrived
+        # with; see `causal_conv1d_varlen_carry_states` for the column-by-column
+        # rule.
+        conv_varlen_states = causal_conv1d_varlen_carry_states(
+            VKQ.squeeze(0), cu_seqlens, previous_conv_states
+        )
+        tensor_masked_update(conv_state, batch_indices, conv_varlen_states)
+
+        # The conv snapshot is a window of the pre-convolution inputs, so hold on
+        # to them before the convolution consumes them.
+        VKQ_pre_conv = VKQ if extract_intermediates else None
+
+        # The precomputed conv metadata makes the forked varlen conv replayable from a
+        # graph.
+        x_conv = self._prefill_conv(
             VKQ,
-            [
-                self.cp.d_inner_local_tpcp * M,
-                self.cp.ngroups_local_tpcp * self.d_state * M,
-                self.cp.ngroups_local_tpcp * self.d_state,
-            ],
-            dim=-1,
+            cu_seqlens=cu_seqlens,
+            seq_idx=metadata.conv_seq_idx,
+            seq_start=metadata.conv_seq_start,
+            initial_states=initial_conv_states,
         )
-        b, a = torch.split(ba, [self.cp.nheads_local_tpcp * M, self.cp.nheads_local_tpcp], dim=-1)
 
-        # batch = 1 packed sequence of length T; householder folded into seq.
-        value = rearrange(value, "b l (m h p) -> b (l m) h p", m=M, p=self.headdim).contiguous()
-        key = rearrange(key, "b l (m g s) -> b (l m) g s", m=M, s=self.d_state).contiguous()
-        query = rearrange(query, "b l (g s) -> b l g s", s=self.d_state).contiguous()
-        z = rearrange(z, "b l (h p) -> b l h p", p=self.headdim).contiguous()
-        beta = rearrange(b.sigmoid(), "b l (m h) -> b (l m) h", m=M).contiguous()
-        g = -self.cp.get_A_log().float().exp() * F.softplus(a.float() + self.cp.get_dt_bias())
-        g = g.contiguous()
+        # Everything between the conv and the chunked recurrence is one kernel: the
+        # value/key/query split, the Householder interleave of value/key, the GQA
+        # expansion and the beta/g gating -- otherwise ~14 copy and elementwise kernels,
+        # three of them strided copies of most of the post-conv tensor. It produces
+        # bitwise the tensors `_prepare_qkv` (L2 norm left to the kernel) and
+        # `_compute_gating` would, in their non-CuTeDSL layouts; inference asserts
+        # gdp_cutedsl_kernel is off.
+        query, key, value, beta, g = gdp_prefill_prepare(
+            x_conv,
+            ba,
+            A_log=self.cp.get_A_log(),
+            dt_bias=self.cp.get_dt_bias(),
+            num_householder=self.num_householder,
+            num_heads=self.nheads_local_cp,
+            num_groups=self.ngroups_local_cp,
+            head_dim=self.headdim,
+            state_dim=self.d_state,
+        )
+        # Match training/decode. Zero-decay Householder copies remain zero.
+        g = self._clamp_g(g)
 
-        if self.cp.nheads_local_tpcp // self.cp.ngroups_local_tpcp > 1:
-            rep = self.cp.nheads_local_tpcp // self.cp.ngroups_local_tpcp
-            query = query.repeat_interleave(rep, dim=2)
-            key = key.repeat_interleave(rep, dim=2)
+        # batch = 1 packed sequence of length T; householder folded into seq. The shapes
+        # and the GQA expansion come from gdp_prefill_prepare above, which emits exactly
+        # the layout this kernel wants. The query/key L2 norm is left to the kernel
+        # (use_qk_l2norm_in_kernel below), so it is applied exactly once. This
+        # calls the in-tree fork rather than _run_gdp_kernel because dynamic batching is
+        # forward-only, and the fork resumes each request's recurrence from its cached
+        # state and writes the final state straight back into the cache at
+        # `batch_indices` (skipping -1 padding slots), so no scatter follows.
+        # `initial_state` is passed unconditionally -- it selects a `tl.constexpr`
+        # branch in the state kernel, so making it depend on the batch content would
+        # respecialize the kernel underneath a captured graph.
+        initial_ssm_state = ssm_state[batch_indices]
 
-        core_attn_out, last_recurrent_state = chunk_gated_delta_product(
+        chunk_scan_result = chunk_gated_delta_product_varlen(
             query,
             key,
             value,
             g=g,
             beta=beta,
-            initial_state=None,
-            output_final_state=ssm_state is not None,
-            num_householder=M,
-            use_qk_l2norm_in_kernel=True,
+            num_householder=self.num_householder,
             cu_seqlens=cu_seqlens,
+            chunk_indices=metadata.gdp_chunk_indices,
+            chunk_indices_dp=metadata.gdp_chunk_indices_dp,
+            chunk_offsets=metadata.gdp_chunk_offsets,
+            state=ssm_state,
+            state_indices=batch_indices,
+            initial_state=initial_ssm_state,
+            use_qk_l2norm_in_kernel=True,
+            return_chunk_states=extract_intermediates,
         )
+        if extract_intermediates:
+            core_attn_out, _, chunk_states = chunk_scan_result
+        else:
+            core_attn_out, _ = chunk_scan_result
 
-        # Write per-request final SSM states into the cache for subsequent decode.
-        if ssm_state is not None and is_dynamic_batching:
-            tensor_masked_update(ssm_state, batch_indices, last_recurrent_state)
+        if extract_intermediates:
+            # Fused gather+conditional-scatter, the same kernels MambaMixer uses:
+            # row `gdp_intermediate_chunk_indices[i]` of the per-chunk states into
+            # `intermediate_ssm_out[i]`, and a length-d_conv window ending at
+            # `intermediate_abs_positions[i]` into `intermediate_conv_out[i]`,
+            # both only for i < real_count.
+            scatter_intermediate_ssm(
+                chunk_states,
+                metadata.gdp_intermediate_chunk_indices,
+                metadata.intermediate_real_count,
+                intermediate_ssm_out,
+            )
+            scatter_intermediate_conv(
+                VKQ_pre_conv,
+                metadata.intermediate_abs_positions,
+                metadata.intermediate_real_count,
+                intermediate_conv_out,
+                d_conv=intermediate_conv_out.shape[-1],
+            )
 
-        y = rearrange(core_attn_out, "b l h p -> l b (h p)").contiguous()
-        if self.rmsnorm:
-            z = rearrange(z, "b l h p -> l b (h p)").contiguous()
-            y = self.norm(y, z)
-        return y
+        # post_conv_ssm inside _postprocess is a no-op here: dynamic inference asserts
+        # cp_size == 1.
+        return self._postprocess(core_attn_out, z, runtime_cp=runtime_cp)
 
     def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None):
         """
@@ -888,6 +1562,17 @@ class GatedDeltaProductMixer(MegatronModule):
         conv_states_shape = (self.conv1d.weight.shape[0], self.d_conv)
         ssm_states_shape = (self.nheads_local_tp, self.d_state, self.headdim)
         return (conv_states_shape, ssm_states_shape)
+
+    @property
+    def ssm_inference_chunk_size(self) -> int:
+        """Chunk length the dynamic-inference prefill kernels actually run at.
+
+        The forked GDP kernels chunk at a fixed 64, independent of the
+        training-path `chunk_size`. Scheduling decisions that must land on a
+        chunk boundary (batch-invariant chunked prefill, recurrent-state
+        extraction for prefix caching) align to this, not to `chunk_size`.
+        """
+        return GDP_INFERENCE_CHUNK_SIZE
 
     def _get_states_from_cache(self, inference_context, batch_size, *, inference_params=None):
         """Initializes or retrieves the SSM state tensors from the cache.
@@ -932,6 +1617,9 @@ class GatedDeltaProductMixer(MegatronModule):
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         """Provide a sharded state dictionary for distributed checkpointing."""
+        # Guard for cases metadata is not provided
+        metadata = ensure_metadata_has_dp_cp_group(metadata)
+
         sharded_state_dict = {}
         # Parameters
         self._save_to_state_dict(sharded_state_dict, "", keep_vars=True)
@@ -944,6 +1632,8 @@ class GatedDeltaProductMixer(MegatronModule):
                 "D": 0,
             },  # parameters sharded across TP
             sharded_offsets=sharded_offsets,
+            tp_group=self.pg_collection.tp,
+            dp_cp_group=metadata["dp_cp_group"],
         )
         # Submodules
         for name, module in self.named_children():
@@ -951,12 +1641,21 @@ class GatedDeltaProductMixer(MegatronModule):
                 # Add TP sharding for Conv1d
                 module_sd = module.state_dict(prefix="", keep_vars=True)
                 module_sharded_sd = make_sharded_tensors_for_checkpoint(
-                    module_sd, f"{prefix}{name}.", {f"weight": 0, f"bias": 0}, sharded_offsets
+                    module_sd,
+                    f"{prefix}{name}.",
+                    {"weight": 0, "bias": 0},
+                    sharded_offsets,
+                    tp_group=self.pg_collection.tp,
+                    dp_cp_group=metadata["dp_cp_group"],
                 )
 
             else:
                 module_sharded_sd = sharded_state_dict_default(
-                    module, f"{prefix}{name}.", sharded_offsets, metadata
+                    module,
+                    f"{prefix}{name}.",
+                    sharded_offsets,
+                    metadata,
+                    tp_group=self.pg_collection.tp,
                 )
 
             sharded_state_dict.update(module_sharded_sd)
@@ -968,10 +1667,19 @@ class GatedDeltaProductMixer(MegatronModule):
             + (1 + self.num_householder) * self.ngroups_local_tp * self.d_state
             + self.nheads_local_tp * (1 + self.num_householder)
         )
-        assert sharded_state_dict[f"{prefix}in_proj.weight"].data.size(0) == in_proj_dim, (
-            in_proj_dim,
-            sharded_state_dict[f"{prefix}in_proj.weight"],
+        # Under GTP, in_proj.weight is GTP-sliced along axis 0 and padded at the tail, so its
+        # shard boundaries don't line up with the [z|V*|K*|Q|b*|a] split boundaries. Each rank
+        # saves the pieces of the split sections that its own rows cover (see
+        # _gtp_split_tensor_factory), so the checkpoint matches a non-GTP run without gathering.
+        in_proj_gtp_remat_size = getattr(self.in_proj.weight, "gtp_remat_size", 1)
+        in_proj_is_gtp = (
+            in_proj_gtp_remat_size > 1 and HAVE_GTP and is_gtp_param(self.in_proj.weight)
         )
+        if not in_proj_is_gtp:
+            assert sharded_state_dict[f"{prefix}in_proj.weight"].data.size(0) == in_proj_dim, (
+                in_proj_dim,
+                sharded_state_dict[f"{prefix}in_proj.weight"],
+            )
 
         # V, K, and b are laid out householder-major on every TP rank:
         #
@@ -994,7 +1702,18 @@ class GatedDeltaProductMixer(MegatronModule):
         )
         for in_proj_param in ["in_proj.weight", "in_proj.bias"]:
             key = f"{prefix}{in_proj_param}"
-            if key in sharded_state_dict:
+            if key not in sharded_state_dict:
+                continue
+            if in_proj_is_gtp and in_proj_param == "in_proj.weight":
+                sharded_state_dict[key] = _gtp_split_tensor_factory(
+                    sharded_state_dict[key],
+                    in_proj_split_sections,
+                    in_proj_split_names,
+                    gtp_remat_rank=torch.distributed.get_rank(self.in_proj.weight.group),
+                    tp_rank=get_pg_rank(self.pg_collection.tp),
+                    tp_size=get_pg_size(self.pg_collection.tp),
+                )
+            else:
                 sharded_state_dict[key] = _split_tensor_factory(
                     sharded_state_dict[key], in_proj_split_sections, in_proj_split_names, 0
                 )
@@ -1118,4 +1837,101 @@ def _split_tensor_factory(
 
     return ShardedTensorFactory(
         orig_sh_ten.key, orig_sh_ten.data, sh_ten_build_fn, sh_ten_merge_fn, orig_sh_ten.replica_id
+    )
+
+
+def _gtp_split_tensor_factory(
+    orig_sh_ten: ShardedTensor,
+    split_sections: List[int],
+    split_names: List[str],
+    gtp_remat_rank: int,
+    tp_rank: int,
+    tp_size: int,
+) -> ShardedTensorFactory:
+    """Split a GTP shard of a TP-local tensor along dim 0 without gathering it.
+
+    ``orig_sh_ten.data`` holds rows ``[gtp_remat_rank * R, (gtp_remat_rank + 1) * R)`` of the
+    TP-local tensor (R = local rows), zero-padded past ``sum(split_sections)``. Each split section
+    is a contiguous block of TP-local rows, so this rank saves, as views of its shard, the parts of
+    every section its rows cover, at their offsets within the section. The keys and global shapes
+    match ``_split_tensor_factory`` in a non-GTP run, so the checkpoint is the same either way;
+    shard boundaries are uneven, which DCP stores as-is. Pad rows are not saved.
+    """
+    assert isinstance(orig_sh_ten, ShardedTensor), type(orig_sh_ten)
+    orig_sh_ten_no_data = orig_sh_ten.without_data()  # remove `data` reference
+    prepend_axis_num = orig_sh_ten_no_data.prepend_axis_num
+    prepend_shape = orig_sh_ten_no_data.global_shape[:prepend_axis_num]
+    prepend_offset = orig_sh_ten_no_data.global_offset[:prepend_axis_num]
+    local_rows, *trailing_shape = orig_sh_ten_no_data.local_shape
+    trailing_shape = tuple(trailing_shape)
+    shard_start = gtp_remat_rank * local_rows
+    shard_end = min(shard_start + local_rows, sum(split_sections))
+    valid_rows = max(0, shard_end - shard_start)
+    assert len(split_sections) == len(split_names), (len(split_sections), len(split_names))
+
+    # (name, rows of this shard, offset in the section's global dim 0, section's global dim 0).
+    pieces = []
+    section_start = 0
+    for section_size, section_name in zip(split_sections, split_names):
+        piece_start = max(section_start, shard_start)
+        piece_end = min(section_start + section_size, shard_end)
+        if piece_start < piece_end:
+            pieces.append(
+                (
+                    section_name,
+                    slice(piece_start - shard_start, piece_end - shard_start),
+                    tp_rank * section_size + piece_start - section_start,
+                    tp_size * section_size,
+                )
+            )
+        section_start += section_size
+
+    @torch.no_grad()
+    def sh_ten_build_fn(
+        key: str, t: torch.Tensor, replica_id: ReplicaId, flattened_range: Optional[slice]
+    ):
+        assert flattened_range is None, "flattened_range is not supported"
+        if not pieces:
+            # An empty list is dropped by checkpoint preprocessing, leaving the factory
+            # without a value to merge on load. Keep a local-only, zero-element tensor
+            # so the key and device survive without saving padding or retaining shard data.
+            return [LocalNonpersistentObject(t.new_empty((0,) + trailing_shape))]
+        chunk_sh_tens = []
+        for section_name, rows, section_offset, section_global_rows in pieces:
+            chunk = t[rows]
+            chunk_sh_tens.append(
+                ShardedTensor(
+                    key=f"{key}.{section_name}",
+                    data=chunk,
+                    dtype=chunk.dtype,
+                    local_shape=tuple(chunk.shape),
+                    global_shape=prepend_shape + (section_global_rows,) + trailing_shape,
+                    global_offset=prepend_offset + (section_offset,) + (0,) * len(trailing_shape),
+                    axis_fragmentations=None,
+                    replica_id=replica_id,
+                    prepend_axis_num=prepend_axis_num,
+                )
+            )
+        return chunk_sh_tens
+
+    @torch.no_grad()
+    def sh_ten_merge_fn(sub_state_dict):
+        # Rebuild the live shard: the loaded pieces, then zeros for the pad rows, as at init.
+        # Pad rows share MXFP8 scaling blocks with real rows, so they must not hold garbage.
+        merged = torch.empty(
+            (local_rows,) + trailing_shape,
+            dtype=orig_sh_ten_no_data.dtype,
+            device=sub_state_dict[0].device,
+        )
+        if valid_rows:
+            torch.cat(sub_state_dict, out=merged[:valid_rows])
+        merged[valid_rows:].zero_()
+        return merged
+
+    # A fresh view, so the optimizer's identity match against the live param (or against the
+    # ``_gtp_dequant_src`` backlink of a dequantized copy) does not pick up this factory; the
+    # optimizer keeps saving its per-shard GTP state (see _backfill_gtp_sharded_param_map).
+    data = orig_sh_ten.data.view_as(orig_sh_ten.data)
+    return ShardedTensorFactory(
+        orig_sh_ten.key, data, sh_ten_build_fn, sh_ten_merge_fn, orig_sh_ten.replica_id
     )

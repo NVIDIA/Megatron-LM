@@ -2,16 +2,19 @@
 
 """Utilities for transformer layers."""
 
+import functools
 import gc
 import logging
+import os
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Optional, Tuple, Union
 
 import torch
 
-from megatron.core import parallel_state
+from megatron.core import parallel_state, tensor_parallel
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict, StateDict
 from megatron.core.jit import jit_fuser
+from megatron.core.transformer.enums import AttnBackend
 from megatron.core.utils import (
     get_pg_rank,
     get_tensor_model_parallel_group_if_none,
@@ -23,6 +26,60 @@ if TYPE_CHECKING:
     from megatron.core.transformer import TransformerConfig
 
 logger = logging.getLogger(__name__)
+
+
+def set_attention_backend(config: 'TransformerConfig') -> None:
+    """Configure Transformer Engine attention backends from a transformer config."""
+    attention_backend = config.attention_backend
+    if isinstance(attention_backend, str):
+        try:
+            attention_backend = AttnBackend[attention_backend]
+        except KeyError as exc:
+            choices = ", ".join(backend.name for backend in AttnBackend)
+            raise ValueError(
+                f"Unknown attention backend {attention_backend!r}; expected one of: {choices}"
+            ) from exc
+
+    if config.batch_invariant_mode:
+        from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+            assert_te_supports_batch_invariant_attention,
+        )
+
+        assert_te_supports_batch_invariant_attention()
+
+    def check_and_set_env_variable(
+        env_variable_name: str, expected_value: int, attn_type: AttnBackend
+    ) -> None:
+        current_value = os.getenv(env_variable_name)
+        assert current_value is None or current_value == str(expected_value), (
+            f'{env_variable_name} is set to {current_value}, but attention_backend='
+            f'{attn_type.name!r} and flash_attention_version='
+            f'{config.flash_attention_version!r} require {expected_value}. Transformer Engine '
+            'attention backend and FlashAttention version controls are process-wide; all models '
+            'constructed in one process must use compatible settings. Unset the NVTE attention '
+            'environment variables before model construction to let the configs set them.'
+        )
+        os.environ[env_variable_name] = str(expected_value)
+
+    backend_flags = {
+        AttnBackend.local: (0, 0, 0),
+        AttnBackend.flash: (1, 0, 0),
+        AttnBackend.fused: (0, 1, 0),
+        AttnBackend.unfused: (0, 0, 1),
+        AttnBackend.auto: (1, 1, 1),
+    }
+    flash, fused, unfused = backend_flags[attention_backend]
+    check_and_set_env_variable('NVTE_FLASH_ATTN', flash, attention_backend)
+    check_and_set_env_variable('NVTE_FUSED_ATTN', fused, attention_backend)
+    check_and_set_env_variable('NVTE_UNFUSED_ATTN', unfused, attention_backend)
+
+    if config.flash_attention_version is not None:
+        for version in (2, 3, 4):
+            check_and_set_env_variable(
+                f'NVTE_FLASH_ATTN_V{version}',
+                int(version == config.flash_attention_version),
+                attention_backend,
+            )
 
 
 def get_linear_layer(rows, columns, init_method, perform_initialization=True):
@@ -400,7 +457,7 @@ def set_model_to_sequence_parallel(model, set_to=False, exclude_modules=None):
     if _sequence_parallel_attr_cache is None or model_id not in _sequence_parallel_attr_cache:
         _init_sequence_parallel_cache(model, exclude_modules)
 
-    model.config.sequence_parallel = set_to
+    set_model_config_attribute(model, "sequence_parallel", set_to)
 
     # Set all cached attributes to desired value
     for attr, modules in _sequence_parallel_attr_cache[model_id].items():
@@ -484,7 +541,7 @@ def toggle_cuda_graphs(model, set_to="none"):
         init_cuda_graph_cache(model)
 
     assert set_to in ["none", "local"], f"Invalid CUDA graph implementation: {set_to}"
-    model.config.cuda_graph_impl = set_to
+    set_model_config_attribute(model, "cuda_graph_impl", set_to)
 
     # Collect all modules that have any of the CUDA graph attributes
     for attribute, modules in cuda_graph_attr_cache[model_id].items():
@@ -545,3 +602,103 @@ def is_layer_window_attention(
         f"Invalid `window_attn_skip_freq`: {type(window_attn_skip_freq)}, "
         f"{window_attn_skip_freq}"
     )
+
+
+def use_te_checkpoint(config: 'TransformerConfig') -> bool:
+    """Whether activation checkpointing goes through Transformer Engine's ``checkpoint``.
+
+    Quantized (FP8/FP4) recompute of the MLP / MoE / MTP regions uses TE's checkpoint
+    (``precision_aware_checkpoint``). Chunk-wise Transformer Engine CUDA graphs
+    (``cuda_graph_impl == "chunk_wise"``) use it for every precision: the captured block contains
+    the checkpointed forward and its recompute as one unit, whereas ``tensor_parallel.checkpoint``
+    runs the function without a checkpoint node while a graph is warmed up or captured, which
+    would keep every activation of the block alive inside the graph.
+
+    TE's checkpoint does not skip graph warm-up / capture and restores graph-safe RNG states from
+    live handles (no rewind), so paths that must work with per-layer graphs and dropout keep
+    Megatron's ``tensor_parallel.checkpoint`` outside chunk-wise graphs; see
+    ``use_te_checkpoint_for_core_attention``.
+    """
+    if config.fp8 or config.fp4:
+        return True
+    return getattr(config, "cuda_graph_impl", "none") == "chunk_wise"
+
+
+def use_te_checkpoint_for_core_attention(config: 'TransformerConfig') -> bool:
+    """Whether the selective core-attention recompute goes through TE's ``checkpoint``.
+
+    Only under chunk-wise CUDA graphs, where the recompute has to be captured with the block.
+    Everywhere else the core attention keeps ``tensor_parallel.checkpoint`` for every precision:
+    it records and re-enters the FP8/FP4 autocast of the forward, it skips itself while a
+    per-layer graph is warmed up or captured (TE's checkpoint would raise in the local warm-up's
+    ``torch.autograd.grad`` and capture a second recompute), and it clones the graph-safe RNG
+    states before the recompute so attention dropout draws the forward's mask again (TE's
+    checkpoint restores from live generator handles, a no-op with ``te_rng_tracker``).
+    """
+    return getattr(config, "cuda_graph_impl", "none") == "chunk_wise"
+
+
+def core_attention_checkpoint(
+    function: Callable[..., Any],
+    config: 'TransformerConfig',
+    tp_group: Optional[torch.distributed.ProcessGroup],
+    /,
+    *args: Any,
+) -> Any:
+    """Checkpoint the core attention with the implementation chunk-wise graphs need.
+
+    See ``use_te_checkpoint_for_core_attention``; ``distribute_saved_activations`` is always
+    False here, as it was for the core attention before.
+    """
+    if use_te_checkpoint_for_core_attention(config):
+        from megatron.core.extensions.transformer_engine import te_checkpoint
+
+        return te_checkpoint(
+            function, False, tensor_parallel.random.get_cuda_rng_tracker, tp_group, *args
+        )
+    return tensor_parallel.checkpoint(function, False, *args)
+
+
+def precision_aware_checkpoint(
+    function: Callable[..., Any],
+    config: 'TransformerConfig',
+    tp_group: Optional[torch.distributed.ProcessGroup],
+    /,
+    *args: Any,
+    distribute_saved_activations: bool = False,
+    **kwargs: Any,
+) -> Any:
+    """Activation-checkpoint ``function`` with the implementation its precision requires.
+
+    FP8 and FP4 recompute must go through Transformer Engine's checkpoint, because FP4 is
+    also implemented with TE's ``fp8_autocast`` (see ``fp4_utils.get_fp4_context``); so does
+    every precision inside chunk-wise CUDA graphs (see ``use_te_checkpoint``). Other
+    configurations use ``tensor_parallel.checkpoint``.
+
+    Args:
+        function: Callable to checkpoint.
+        config: Transformer config whose ``fp8``, ``fp4`` and ``cuda_graph_impl`` fields select
+            the implementation.
+        tp_group: Tensor-parallel group for Transformer Engine's checkpoint.
+        *args: Positional arguments for ``function``.
+        distribute_saved_activations: Passed through to the checkpoint implementation.
+        **kwargs: Keyword arguments for ``function``.
+
+    Returns:
+        The output of ``function``.
+    """
+    if use_te_checkpoint(config):
+        # Imported lazily to avoid a circular import.
+        from megatron.core.extensions.transformer_engine import te_checkpoint
+
+        return te_checkpoint(
+            function,
+            distribute_saved_activations,
+            tensor_parallel.random.get_cuda_rng_tracker,
+            tp_group,
+            *args,
+            **kwargs,
+        )
+    if kwargs:
+        function = functools.partial(function, **kwargs)
+    return tensor_parallel.checkpoint(function, distribute_saved_activations, *args)

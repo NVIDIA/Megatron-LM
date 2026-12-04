@@ -11,21 +11,6 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import parse_args, validate_args
 
 
-def test_te_cross_entropy_loss_fusion_warns_in_model_parallel_config():
-    with pytest.warns(UserWarning, match="known stability issues"):
-        config = ModelParallelConfig(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='te')
-
-    assert config.cross_entropy_loss_fusion
-    assert config.cross_entropy_fusion_impl == 'te'
-
-
-def test_native_cross_entropy_loss_fusion_is_allowed():
-    config = ModelParallelConfig(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='native')
-
-    assert config.cross_entropy_loss_fusion
-    assert config.cross_entropy_fusion_impl == 'native'
-
-
 def test_invalid_thd_tail_padding_policy_is_rejected_during_config_initialization():
     with pytest.raises(ValueError, match="thd_tail_padding_policy must be"):
         ModelParallelConfig(thd_tail_padding_policy="bogus")
@@ -195,6 +180,18 @@ def test_pipeline_p2p_fixed_shape_warns_for_layout_derived_standalone_mtp(monkey
     assert config.mtp_standalone
 
 
+def test_invalid_strict_runtime_validation_frequency_is_rejected():
+    with pytest.raises(ValueError, match="strict_runtime_validation_frequency must be"):
+        ModelParallelConfig(strict_runtime_validation_frequency="sometimes")
+
+
+def test_disabling_strict_runtime_validation_warns():
+    with pytest.warns(UserWarning, match="Strict runtime validation is disabled"):
+        config = ModelParallelConfig(strict_runtime_validation_frequency="never")
+
+    assert config.strict_runtime_validation_frequency == "never"
+
+
 def test_contiguous_context_parallel_rejects_bshd_inputs():
     with pytest.raises(
         ValueError,
@@ -209,7 +206,77 @@ def test_contiguous_context_parallel_rejects_bshd_inputs():
         )
 
 
-def test_te_cross_entropy_loss_fusion_is_disabled_by_training_args(monkeypatch):
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, None),
+        (False, None),
+        (True, ["ag", "rs"]),
+        ([], ["ag", "rs"]),
+        (["rs", "ag", "rs"], ["ag", "rs"]),
+    ],
+)
+def test_gtp_nccl_ub_is_normalized(value, expected):
+    config = ModelParallelConfig(gtp_remat_nccl_ub=value, gtp_expert_remat_nccl_ub=value)
+
+    assert config.gtp_remat_nccl_ub == expected
+    assert config.gtp_expert_remat_nccl_ub == expected
+
+
+def test_dynamic_cp_selects_default_scheduler_and_variable_lengths():
+    config = ModelParallelConfig(dynamic_context_parallel=True, max_seqlen_per_dp_cp_rank=4096)
+
+    assert config.sequence_packing_scheduler == "default_dynamic_cp"
+    assert config.variable_seq_lengths is True
+
+
+def test_dynamic_cp_rejects_non_dynamic_scheduler():
+    with pytest.raises(ValueError, match="requires.*default_dynamic_cp"):
+        ModelParallelConfig(
+            dynamic_context_parallel=True,
+            sequence_packing_scheduler="dp_balanced",
+            max_seqlen_per_dp_cp_rank=4096,
+        )
+
+
+# NOTE(nightly-sync 26_10_2026): main's test_default_dynamic_cp_scheduler_requires_dynamic_cp is
+# intentionally not carried over. See the matching NOTE in megatron/core/model_parallel_config.py:
+# dev supports sequence_packing_scheduler='default_dynamic_cp' under static CP, so the restriction
+# main added in ea99fdfce is not adopted here.
+
+
+def test_dynamic_cp_rejects_deterministic_mode():
+    with pytest.raises(ValueError, match="does not support deterministic_mode"):
+        ModelParallelConfig(
+            dynamic_context_parallel=True, deterministic_mode=True, max_seqlen_per_dp_cp_rank=4096
+        )
+
+
+def test_static_packing_preserves_deterministic_mode():
+    config = ModelParallelConfig(
+        sequence_packing_scheduler="dp_balanced",
+        deterministic_mode=True,
+        max_seqlen_per_dp_cp_rank=4096,
+    )
+
+    assert config.deterministic_mode
+    assert not config.dynamic_context_parallel
+
+
+@pytest.mark.parametrize("alignment", [None, "32", "max"])
+def test_packed_padding_cli_normalizes_alignment(monkeypatch, alignment):
+    argv = ["test_model_parallel_config.py"]
+    if alignment is not None:
+        argv += ["--pad-packed-seq-alignment", alignment]
+    monkeypatch.setattr(sys, "argv", argv)
+    args = parse_args()
+    config = ModelParallelConfig(
+        pad_packed_seq_alignment=args.pad_packed_seq_alignment, max_seqlen_per_dp_cp_rank=128
+    )
+    assert config.pad_packed_seq_alignment == (32 if alignment == "32" else alignment)
+
+
+def _te_cross_entropy_training_args(monkeypatch):
     monkeypatch.setattr(sys, 'argv', ['test_model_parallel_config.py'])
     args = parse_args()
     args.num_layers = 2
@@ -226,6 +293,65 @@ def test_te_cross_entropy_loss_fusion_is_disabled_by_training_args(monkeypatch):
     args.vocab_size = 1024
     args.cross_entropy_loss_fusion = True
     args.cross_entropy_fusion_impl = 'te'
+    return args
 
-    with pytest.raises(AssertionError, match="Transformer Engine cross entropy loss fusion"):
+
+def test_te_cross_entropy_loss_fusion_is_allowed_in_model_parallel_config():
+    config = ModelParallelConfig(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='te')
+
+    assert config.cross_entropy_loss_fusion
+    assert config.cross_entropy_fusion_impl == 'te'
+
+
+def test_native_cross_entropy_loss_fusion_is_allowed():
+    config = ModelParallelConfig(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='native')
+
+    assert config.cross_entropy_loss_fusion
+    assert config.cross_entropy_fusion_impl == 'native'
+
+
+def test_te_cross_entropy_loss_fusion_is_allowed_by_training_args(monkeypatch):
+    args = _te_cross_entropy_training_args(monkeypatch)
+    monkeypatch.setattr('megatron.training.arguments.is_te_min_version', lambda version: True)
+
+    validated_args = validate_args(args)
+
+    assert validated_args.cross_entropy_loss_fusion
+    assert validated_args.cross_entropy_fusion_impl == 'te'
+
+
+def test_te_cross_entropy_loss_fusion_requires_te_2_19(monkeypatch):
+    args = _te_cross_entropy_training_args(monkeypatch)
+    monkeypatch.setattr('megatron.training.arguments.is_te_min_version', lambda version: False)
+
+    with pytest.raises(AssertionError, match="disabled due to stability issues"):
         validate_args(args)
+
+
+@pytest.mark.parametrize("cp_size", [1, 2])
+@pytest.mark.parametrize(
+    "alignment,capacity,valid",
+    [("max", 18, False), ("max", 24, True), (6, 24, True), (8, 24, True)],
+)
+def test_packed_padding_preserves_sequence_parallel_divisibility(
+    cp_size, alignment, capacity, valid
+):
+    kwargs = dict(
+        tensor_model_parallel_size=4,
+        context_parallel_size=cp_size,
+        sequence_packing_scheduler="dp_balanced",
+        pad_packed_seq_alignment=alignment,
+        max_seqlen_per_dp_cp_rank=capacity,
+    )
+    # Without sequence parallelism, TP does not constrain the padded token length.
+    ModelParallelConfig(**kwargs)
+    if valid:
+        config = ModelParallelConfig(sequence_parallel=True, **kwargs)
+        from megatron.core.datasets.data_schedule_utils import get_packed_sequence_alignment
+
+        effective_alignment, _ = get_packed_sequence_alignment(config, 4)
+        assert effective_alignment % 4 == 0
+        assert capacity % effective_alignment == 0
+    else:
+        with pytest.raises(AssertionError, match="sequence-parallel TP divisibility"):
+            ModelParallelConfig(sequence_parallel=True, **kwargs)

@@ -1,6 +1,7 @@
 # Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
 
 """Shared utilities for modelopt post-training scripts."""
+
 import os
 import sys
 from typing import Any
@@ -46,8 +47,10 @@ def get_eos_token_id(hf_tokenizer=None):
         tokenizer_size = getattr(hf_tokenizer, "vocab_size", None)
 
     def _valid_token_id(token_id):
-        return token_id is not None and token_id >= 0 and (
-            tokenizer_size is None or token_id < tokenizer_size
+        return (
+            token_id is not None
+            and token_id >= 0
+            and (tokenizer_size is None or token_id < tokenizer_size)
         )
 
     known_chat_eos_ids = {
@@ -85,7 +88,7 @@ def build_lm_batch(
     eod_mask_loss: bool = False,
     pad_mask_loss: bool = False,
     cp_group: torch.distributed.ProcessGroup | None = None,
-    is_hybrid_cp: bool = False,
+    dynamic_cp: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Build causal-LM training tensors from packed or padded ``input_ids``.
 
@@ -107,7 +110,7 @@ def build_lm_batch(
         eod_mask_loss: Passed through to ``get_ltor_masks_and_position_ids``.
         pad_mask_loss: Passed through to ``get_ltor_masks_and_position_ids``.
         cp_group: When set, slice the batch for context parallelism.
-        is_hybrid_cp: Passed through to ``get_batch_on_this_cp_rank``.
+        dynamic_cp: Passed through to ``get_batch_on_this_cp_rank``.
 
     Returns:
         Dict with ``tokens``, ``labels``, ``loss_mask``, ``attention_mask``, and
@@ -146,7 +149,7 @@ def build_lm_batch(
     }
 
     if cp_group is not None:
-        batch = get_batch_on_this_cp_rank(batch, is_hybrid_cp=is_hybrid_cp, cp_group=cp_group)
+        batch = get_batch_on_this_cp_rank(batch, dynamic_cp=dynamic_cp, cp_group=cp_group)
 
     return batch
 
@@ -161,7 +164,7 @@ def build_lm_batch_from_input_ids(
     eod_mask_loss: bool = False,
     pad_mask_loss: bool = False,
     cp_group: torch.distributed.ProcessGroup | None = None,
-    is_hybrid_cp: bool = False,
+    dynamic_cp: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Build an LM batch dict from a dataloader batch containing ``input_ids``.
 
@@ -187,5 +190,5 @@ def build_lm_batch_from_input_ids(
         eod_mask_loss=eod_mask_loss,
         pad_mask_loss=pad_mask_loss,
         cp_group=cp_group,
-        is_hybrid_cp=is_hybrid_cp,
+        dynamic_cp=dynamic_cp,
     )

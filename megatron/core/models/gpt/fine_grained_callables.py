@@ -9,13 +9,19 @@ import torch
 from torch import Tensor
 
 from megatron.core import tensor_parallel
+from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
+from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
+from megatron.core.fusions.fused_moe_residual_add import (
+    can_use_fused_moe_residual_add,
+    fused_moe_residual_add,
+)
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.pipeline_parallel.utils import ScheduleNode, StageDispatchBwdGrad, make_viewless
 from megatron.core.transformer.enums import CudaGraphModule
-from megatron.core.transformer.module import GraphableMegatronModule, float16_to_fp32
+from megatron.core.transformer.module import float16_to_fp32
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionLayer,
@@ -397,9 +403,12 @@ class TransformerLayerNode(ScheduleNode):
 
         Under full recompute only each segment's input survives the forward->backward
         gap; the same node is later re-run with grad enabled to rebuild its state.
+        ``_output_edges`` are the backward roots recorded by ``ScheduleNode.forward``;
+        ``output`` is retained only for scheduled tensor release.
         """
         self.inputs = None
         self.output = None
+        self._output_edges = None
         self.detached = tuple()
         self.before_detached = tuple()
 
@@ -499,69 +508,6 @@ class TransformerLayerNode(ScheduleNode):
         self.submodule = None
 
 
-class _BackwardDWWrapper:
-    """Wrapper for managing backward weight gradient computation of attn module.
-
-    This class handles the execution of weight gradient computations for transformer layers,
-    coordinating between CUDA graphed and non-graphed components. It is used when
-    overlap_moe_expert_parallel_comm and delay_wgrad_compute are enabled to manage
-    the delayed weight gradient computation in MoE models.
-
-    The wrapper stores references to the attention and shared expert backward weight gradient
-    callables, and determines which components should be executed based on whether CUDA graphs
-    are being replayed and which scopes are covered by the graphs.
-    """
-
-    def __init__(self, layer):
-        assert isinstance(
-            layer, GraphableMegatronModule
-        ), "cuda graphed ep overlap only supports GraphableMegatronModule."
-        assert isinstance(
-            layer, TransformerLayer
-        ), "cuda graphed ep overlap only supports TransformerLayer for now."
-        self.layer = layer
-        self.graphed_backward_dw_callable = None
-        self.attn_dw_callable = layer.self_attention.backward_dw
-        self.submodules = [layer.self_attention]
-        if layer.is_moe_layer:
-            self.shared_expert_dw_callable = partial(
-                layer.mlp.backward_dw, routed_experts=False, shared_experts=True
-            )
-            if layer.mlp.use_shared_expert:
-                self.submodules.append(layer.mlp.shared_experts)
-        else:
-            self.shared_expert_dw_callable = None
-        self.cuda_graph_modules = layer.config.cuda_graph_modules
-
-    def backward_dw(self):
-        """Execute weight gradients, skipping CUDA graphed components during replay."""
-        is_replay = hasattr(self.layer, 'cuda_graphs') and self.layer.cuda_graphs
-        if self.shared_expert_dw_callable is not None and (
-            not is_replay or CudaGraphModule.moe_router not in self.cuda_graph_modules
-        ):
-            self.shared_expert_dw_callable()
-        if not is_replay or CudaGraphModule.attn not in self.cuda_graph_modules:
-            self.attn_dw_callable()
-        if is_replay and self.graphed_backward_dw_callable is not None:
-            self.graphed_backward_dw_callable()
-        self.layer = None
-
-    def set_graphed_backward_dw_callable(self, graphed_backward_dw_callable):
-        """Store the CUDA graphed backward weight gradient callable."""
-        self.graphed_backward_dw_callable = graphed_backward_dw_callable
-
-    def parameters(self):
-        """Returns an iterator over module parameters.
-
-        This method mimics the behavior of torch.nn.Module.parameters() by yielding
-        all parameters from the submodules managed by this wrapper. It is used to
-        collect parameters that require gradient computation during the backward pass.
-        """
-        for module in self.submodules:
-            for param in module.parameters():
-                yield param
-
-
 def build_transformer_layer_callables(layer: TransformerLayer):
     """Create callables for transformer layer nodes.
 
@@ -625,9 +571,10 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             mhc_recompute_manager.is_last_layer_in_recompute_block = is_last_in_mhc_recompute_group
 
         using_cuda_graph_replay = (
-            isinstance(layer, GraphableMegatronModule)
-            and hasattr(layer, 'cuda_graphs')
-            and layer.cuda_graphs
+            getattr(layer.config, 'cuda_graph_impl', None) == "transformer_engine"
+            and isinstance(layer, TECudaGraphMixin)
+            and hasattr(layer, 'te_cuda_graphs')
+            and layer.te_cuda_graphs
         )
         if using_cuda_graph_replay:
             layer.set_te_cuda_graph_backward_dw_wrapper()
@@ -652,25 +599,28 @@ def build_transformer_layer_callables(layer: TransformerLayer):
                 packed_seq_params: Optional[PackedSeqParams] = None,
                 sequence_len_offset: Optional[Tensor] = None,
                 mhc_recompute_manager=None,
+                padding_mask: Optional[Tensor] = None,
             ):
                 attention_kwargs = dict(
-                    hidden_states=hidden_states,
                     attention_mask=attention_mask,
                     rotary_pos_emb=rotary_pos_emb,
                     rotary_pos_cos=rotary_pos_cos,
                     rotary_pos_sin=rotary_pos_sin,
                     packed_seq_params=packed_seq_params,
                     sequence_len_offset=sequence_len_offset,
+                    padding_mask=padding_mask,
                 )
                 if is_hyper_connection_layer:
                     attention_kwargs["mhc_recompute_manager"] = mhc_recompute_manager
-                hidden_states, _ = layer._forward_attention(**attention_kwargs)
+                hidden_states, _ = layer._forward_attention(hidden_states, **attention_kwargs)
                 if not isinstance(layer.mlp, MoELayer):
                     return hidden_states, None, None, None
                 if is_mhc_layer:
                     nvtx_range_push(suffix="mlp_hyper_connection")
                     hidden_states, mlp_h_res, mlp_hc_h_post, residual = layer.mlp_hyper_connection(
-                        hidden_states, mhc_recompute_manager=mhc_recompute_manager
+                        hidden_states,
+                        mhc_recompute_manager=mhc_recompute_manager,
+                        return_residual=True,
                     )
                     nvtx_range_pop(suffix="mlp_hyper_connection")
                 else:
@@ -683,7 +633,8 @@ def build_transformer_layer_callables(layer: TransformerLayer):
                 )
                 if checkpoint_pre_mlp_layernorm:
                     layer.pre_mlp_norm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
-                        ckpt_manager=mhc_recompute_manager
+                        ckpt_manager=mhc_recompute_manager,
+                        retain_input_tensors=layer._pre_mlp_layernorm_returns_residual,
                     )
                     with mlp_norm_manager as hidden_states:
                         pre_mlp_layernorm_output = layer.pre_mlp_norm_checkpoint.checkpoint(
@@ -698,23 +649,23 @@ def build_transformer_layer_callables(layer: TransformerLayer):
                 # When using fused residual norm (e.g. TEFusedResidualRMSNorm),
                 # the layernorm returns (normalized_output, residual). Unpack
                 # and use the fused residual for the downstream BDA connection.
-                if isinstance(pre_mlp_layernorm_output, tuple):
-                    if len(pre_mlp_layernorm_output) != 2:
-                        raise ValueError(
-                            f"When the output of pre_mlp_layernorm is a tuple, it is "
-                            f"expected to have 2 elements (output, residual), but "
-                            f"got {len(pre_mlp_layernorm_output)}"
-                        )
+                if layer._pre_mlp_layernorm_returns_residual:
                     pre_mlp_layernorm_output, hidden_states = pre_mlp_layernorm_output
                     if not is_mhc_layer:
                         residual = hidden_states
 
                 shared_expert_output = layer.mlp.shared_experts_compute(pre_mlp_layernorm_output)
+                # Same routing inputs as the eager MoELayer.forward path: the padding mask is
+                # consumed by the router (dropless HybridEP excludes padded tokens).
                 probs, routing_map = layer.mlp.route(
-                    pre_mlp_layernorm_output, padding_mask=node.chunk_state.padding_mask
+                    pre_mlp_layernorm_output, padding_mask, packed_seq_params=packed_seq_params
                 )
                 local_tokens, probs = layer.mlp.preprocess(
-                    pre_mlp_layernorm_output, probs, routing_map
+                    pre_mlp_layernorm_output,
+                    probs,
+                    routing_map,
+                    padding_mask,
+                    packed_seq_params=packed_seq_params,
                 )
                 if is_mhc_layer:
                     return (
@@ -728,13 +679,13 @@ def build_transformer_layer_callables(layer: TransformerLayer):
                 return hidden_states, local_tokens, probs, shared_expert_output
 
         forward_kwargs = dict(
-            hidden_states=hidden_states,
             attention_mask=node.chunk_state.attention_mask,
             rotary_pos_emb=node.chunk_state.rotary_pos_emb,
             rotary_pos_cos=node.chunk_state.rotary_pos_cos,
             rotary_pos_sin=node.chunk_state.rotary_pos_sin,
             packed_seq_params=node.chunk_state.packed_seq_params,
             sequence_len_offset=node.chunk_state.sequence_len_offset,
+            padding_mask=getattr(node.chunk_state, "padding_mask", None),
         )
         if is_hyper_connection_layer and (
             not using_cuda_graph_replay
@@ -753,7 +704,7 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             # while on SBHD TE reads only the keys it captured and ignores the
             # rest, so leaving it in kwargs is safe on both layouts.
             forward_kwargs["padding_mask"] = node.chunk_state.padding_mask
-        forward_outputs = forward_func(**forward_kwargs)
+        forward_outputs = forward_func(hidden_states, **forward_kwargs)
         if is_mhc_layer:
             hidden_states, local_tokens, probs, shared_expert_output, mlp_h_res, mlp_hc_h_post = (
                 forward_outputs
@@ -841,10 +792,28 @@ def build_transformer_layer_callables(layer: TransformerLayer):
         residual = node.layer_state.residual
         shared_expert_output = getattr(node.layer_state, 'shared_expert_output', None)
         output = layer.mlp.combine(output)
-        output = layer.mlp.postprocess(output, shared_expert_output)
+        # Without dropout, the shared-expert add of `postprocess` and the residual add of
+        # `mlp_bda` run as one kernel that is bit-identical to the two adds.
+        fuse_residual_add = (
+            not is_mhc_layer
+            and shared_expert_output is not None
+            and layer.mlp_bda is get_bias_dropout_add
+            and (layer.hidden_dropout == 0.0 or not layer.training)
+        )
+        output = layer.mlp.postprocess(output, None if fuse_residual_add else shared_expert_output)
+        # Check the kernel's requirements on the postprocessed output: `postprocess` restores the
+        # token order and the [s, b, h] shape of the combined tokens.
+        should_fuse_residual_add = fuse_residual_add and can_use_fused_moe_residual_add(
+            output, shared_expert_output, residual
+        )
+        if fuse_residual_add and not should_fuse_residual_add:
+            output = output + shared_expert_output
 
-        if hasattr(layer, 'cuda_graphs') and layer.cuda_graphs:
-            layer.mlp.cudagraph_tensor_store.clear()
+        if (
+            getattr(layer.config, 'cuda_graph_impl', None) == "transformer_engine"
+            and layer.te_cuda_graphs
+        ):
+            layer.mlp.te_cuda_graph_tensor_store.clear()
 
         if shared_expert_output is not None:
             shared_expert_output.record_stream(torch.cuda.current_stream())
@@ -863,10 +832,12 @@ def build_transformer_layer_callables(layer: TransformerLayer):
 
         mlp_output_with_bias = (output, None)
         with layer.bias_dropout_add_exec_handler():
-            hidden_states = layer.mlp_bda(layer.training, layer.config.bias_dropout_fusion)(
-                mlp_output_with_bias, residual, layer.hidden_dropout
-            )
-
+            if should_fuse_residual_add:
+                hidden_states = fused_moe_residual_add(output, shared_expert_output, residual)
+            else:
+                hidden_states = layer.mlp_bda(layer.training, layer.config.bias_dropout_fusion)(
+                    (output, None), residual, layer.hidden_dropout
+                )
         # Delay the offload of the mlp norm until after the mlp_bda has been computed
         # because the residual is needed in the mlp_bda.
         mlp_norm_manager = getattr(node.layer_state, 'mlp_norm_manager', None)
@@ -1006,19 +977,23 @@ def build_mtp_layer_callables(layer):
             else:
                 hidden_states = node.chunk_state.mtp_hidden_states[offset]
 
-        input_ids, position_ids, padding_mask, decoder_input, hidden_states = layer._get_embeddings(
-            input_ids=node.chunk_state.input_ids,
-            position_ids=node.chunk_state.position_ids,
-            embedding=node.chunk_state.model.embedding,
-            hidden_states=hidden_states,
-            packed_seq_params=node.chunk_state.packed_seq_params,
-            padding_mask=node.chunk_state.padding_mask,
+        input_ids, position_ids, padding_mask, mtp_input_mask, decoder_input, hidden_states = (
+            layer._get_embeddings(
+                input_ids=node.chunk_state.input_ids,
+                position_ids=node.chunk_state.position_ids,
+                embedding=node.chunk_state.model.embedding,
+                hidden_states=hidden_states,
+                packed_seq_params=node.chunk_state.packed_seq_params,
+                padding_mask=node.chunk_state.padding_mask,
+                mtp_input_mask=getattr(node.chunk_state, "mtp_input_mask", None),
+            )
         )
         node.chunk_state.input_ids = input_ids
         node.chunk_state.position_ids = position_ids
         node.chunk_state.padding_mask = padding_mask
 
         # MTP Layer Preprocess
+        node.chunk_state.mtp_input_mask = mtp_input_mask
         # norm, linear projection and transformer
         assert (
             node.chunk_state.context is None
@@ -1043,13 +1018,19 @@ def build_mtp_layer_callables(layer):
             hidden_states if layer.config.enable_hyper_connections else None
         )
         hidden_states = layer._postprocess(hidden_states)
-        node.chunk_state.mtp_hidden_states.append(hidden_states)
         if node.is_last_layer:
-            hidden_states = torch.cat(node.chunk_state.mtp_hidden_states, dim=0)
+            hidden_states = torch.cat(node.chunk_state.mtp_hidden_states + [hidden_states], dim=0)
             node.chunk_state.mtp_hidden_states = None
             node.chunk_state.mhc_multistream = None
-        elif pre_contraction_hidden_states is not None:
-            hidden_states = pre_contraction_hidden_states
+        else:
+            # This depth's output feeds both the next depth and the torch.cat in the last
+            # depth's mtp_post_process. Hand the cat a detached copy: otherwise the last
+            # depth's backward would run through this node's graph and free it before this
+            # node's own backward. ``node.detach`` keeps the loss-side gradient that lands
+            # on the copy and adds it back during this node's backward (main #8799).
+            node.chunk_state.mtp_hidden_states.append(node.detach(hidden_states))
+            if pre_contraction_hidden_states is not None:
+                hidden_states = pre_contraction_hidden_states
         return hidden_states
 
     def rng_context_wrapper(func, *args, **kwargs):

@@ -1,9 +1,11 @@
 # Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
 
 import atexit
+import csv
 import math
 from collections import Counter
-from typing import Any, Dict, List, Optional, Union
+from dataclasses import dataclass
+from typing import Any, Dict, List, Literal, Optional, Union
 
 import numpy as np
 import torch
@@ -12,9 +14,29 @@ from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.core.datasets.indexed_dataset import IndexedDataset
 from megatron.core.datasets.megatron_dataset import LowLevelDataset, MegatronDataset
 from megatron.core.datasets.utils import Split
-from megatron.training.datasets.utils import load_json_arg
+from megatron.training.datasets.utils import get_dataset_input_length, load_json_arg
 
 IGNORE_INDEX = -100
+
+
+@dataclass
+class SFTDatasetConfig(GPTDatasetConfig):
+    """SFT dataset settings and physical pack width."""
+
+    packed_sequence_length: Optional[int] = None
+    """Physical output width, including alignment padding. The training container derives this
+    from the model execution bound, falling back to ``sequence_length`` when unset.
+    Both real and mock SFT retain their existing pack-level truncation behavior."""
+
+    sft_loss_log_mode: Literal["token-weighted", "microbatch"] = "token-weighted"
+    """Report loss over all trainable tokens or average valid per-microbatch losses.
+    This does not change gradient normalization."""
+
+    def validate_without_tokenizer(self) -> None:
+        """Validate SFT settings without requiring a tokenizer."""
+        super().validate_without_tokenizer()
+        if self.sft_loss_log_mode not in ("token-weighted", "microbatch"):
+            raise ValueError("sft_loss_log_mode must be 'token-weighted' or 'microbatch'")
 
 
 class SFTLowLevelDataset:
@@ -62,13 +84,15 @@ class SFTDataset(MegatronDataset):
         config: GPTDatasetConfig,
     ) -> None:
         super().__init__(dataset, dataset_path, indices, num_samples, index_split, config)
+        # Pre-calculate padding divisor to avoid redundant computation in get_item
+        self.padding_divisor = self._calculate_padding_divisor()
 
     @staticmethod
     def numel_low_level_dataset(low_level_dataset: LowLevelDataset) -> int:
         return len(low_level_dataset)
 
     @staticmethod
-    def build_low_level_dataset(dataset_path: str, config: GPTDatasetConfig) -> LowLevelDataset:
+    def build_low_level_dataset(dataset_path: str, config: SFTDatasetConfig) -> LowLevelDataset:
         return SFTLowLevelDataset(dataset_path)
 
     def __len__(self) -> int:
@@ -116,7 +140,7 @@ class SFTDataset(MegatronDataset):
     def __getitem__(self, idx: int) -> Dict[str, Any]:
 
         tokenizer = self.config.tokenizer
-        pack_length = self.config.sequence_length
+        pack_length = get_dataset_input_length(self.config)
 
         merged_conversations = self.dataset[int(self.indices[idx % len(self.indices)])]
         split_conversations = self._split_conversations(merged_conversations)
@@ -148,7 +172,7 @@ class SFTDataset(MegatronDataset):
             assert not self.config.reset_position_ids
             pack_positions.extend(range(len(tokens_list)))
 
-            pad_granularity = self._calculate_padding_divisor()
+            pad_granularity = self.padding_divisor
             mod_token_count = len(pack_tokens) % pad_granularity
             if mod_token_count != 0:
                 pad_len = pad_granularity - mod_token_count
@@ -223,7 +247,11 @@ class SFTDataset(MegatronDataset):
 
 
 class MockSFTLowLevelDataset:
-    """The low-level mock dataset for SFT
+    """The low-level mock dataset for SFT.
+
+    Sequence lengths count content tokens, excluding the EOD appended by the
+    high-level dataset. The next-token shift therefore preserves the configured
+    length before truncation and padding.
 
     Args:
         mode (str): One of 'file', 'distribution', or 'verification'.
@@ -260,9 +288,21 @@ class MockSFTLowLevelDataset:
             )
 
         if mode == "file":
-            import pandas as pd
-
-            self.sequence_lengths = np.array(pd.read_csv(kwargs["path"])).flatten()
+            # One sequence length per CSV line; non-numeric cells (e.g. a
+            # header row) are skipped. Stdlib csv keeps pandas out of the
+            # package's import-time dependencies.
+            lengths = []
+            with open(kwargs["path"], newline="") as f:
+                for row in csv.reader(f):
+                    for cell in row:
+                        cell = cell.strip()
+                        if not cell:
+                            continue
+                        try:
+                            lengths.append(int(float(cell)))
+                        except ValueError:
+                            continue
+            self.sequence_lengths = np.array(lengths)
             self.size = len(self.sequence_lengths)
         elif mode == "distribution":
             min_seq_len = kwargs["min_seq_len"]
@@ -302,11 +342,11 @@ class MockSFTLowLevelDataset:
         return self.size
 
     def __getitem__(self, idx: int) -> np.ndarray:
-        # The returned sample has 'length-1' tokens; an EOD token is appended
-        # later in MockSFTDataset.__getitem__, making the total 'length' tokens.
+        # Return the configured number of content tokens. The high-level
+        # dataset appends EOD to supply the extra target for the next-token shift.
         length = int(self.sequence_lengths[idx % self.size])
         if hasattr(self, 'indexed_dataset'):
-            target = length - 1
+            target = length
             num_docs = len(self.indexed_dataset)
             doc_idx = idx % num_docs
             raw = self.indexed_dataset[doc_idx]
@@ -328,7 +368,7 @@ class MockSFTLowLevelDataset:
             return sample.astype(np.int64)
         else:
             assert self.vocab_size is not None and self.vocab_size >= 2
-            sample = np.arange(1, length, dtype=np.int64)
+            sample = np.arange(1, length + 1, dtype=np.int64)
             # Preserve the original positive-token invariant while bounding IDs to the
             # tokenizer vocabulary. In particular, do not synthesize token 0, which is
             # commonly used as EOD/padding and therefore masked out of the loss.
@@ -351,7 +391,7 @@ class MockSFTDataset(SFTDataset):
         super().__init__(dataset, dataset_path, indices, num_samples, index_split, config)
 
     @staticmethod
-    def build_low_level_dataset(dataset_path: str, config: GPTDatasetConfig) -> LowLevelDataset:
+    def build_low_level_dataset(dataset_path: str, config: SFTDatasetConfig) -> LowLevelDataset:
         if config.sft_mock_dataset_config_json is None:
             mock_config = {
                 "mode": "distribution",
@@ -372,22 +412,23 @@ class MockSFTDataset(SFTDataset):
     def __getitem__(self, idx: int) -> Dict[str, Any]:
 
         tokenizer = self.config.tokenizer
-        pack_length = self.config.sequence_length
+        pack_length = get_dataset_input_length(self.config)
         eod = tokenizer.eod
         pad = tokenizer.pad
 
         tokens = self.dataset[int(self.indices[idx % len(self.indices)])]
 
-        # Convert tokens to list and always append EOD to ensure length consistency.
-        # The low-level dataset returns length-1 tokens, and we add EOD to make it length tokens.
+        # Add the extra target needed to preserve the content length after shift.
         tokens_list = tokens.tolist()
         tokens_list.append(eod)
+        if len(tokens_list) > pack_length + 1:
+            tokens_list = tokens_list[:pack_length] + [eod]
+        valid_len = len(tokens_list) - 1
 
-        if self.dataset.format == "sbhd":
+        # Any indexable low-level dataset is accepted; only MockSFTLowLevelDataset carries a
+        # layout, so a dataset without one uses the default THD packing.
+        if getattr(self.dataset, "format", "thd") == "sbhd":
             # SBHD format: single padded sequence without cu_seqlens.
-            # Long sequences are truncated to pack_length tokens (including EOD).
-            if len(tokens_list) >= pack_length + 1:
-                tokens_list = tokens_list[: pack_length - 1] + [eod]
             # Pad to pack_length + 1 (offset by 1 for input/label split).
             pad_len = pack_length + 1 - len(tokens_list)
             if pad_len > 0:
@@ -399,7 +440,7 @@ class MockSFTDataset(SFTDataset):
             # matching GPTDataset behavior for standard (non-packed) training.
             position_ids = torch.arange(pack_length, dtype=torch.int64)
             loss_mask = torch.ones(pack_length, dtype=torch.float32)
-            loss_mask[labels == pad] = 0.0
+            loss_mask[valid_len:] = 0.0
             return {
                 'tokens': input_ids,
                 'labels': labels,
@@ -412,13 +453,8 @@ class MockSFTDataset(SFTDataset):
             tokens.extend([pad] * pad_len)
             positions.extend(range(positions[-1] + 1, positions[-1] + 1 + pad_len))
 
-        pack_tokens = list(tokens_list) + [pad]
+        pack_tokens = list(tokens_list)
         pack_positions = list(range(len(pack_tokens)))
-
-        # Truncate if sequence exceeds pack_length + 1 (need +1 for shift).
-        if len(pack_tokens) > pack_length + 1:
-            pack_tokens = pack_tokens[: pack_length - 1] + [eod, pad]
-            pack_positions = pack_positions[: pack_length + 1]
 
         # Pad to pad_granularity alignment (tp * cp * 2).
         # We need final length (after shift) to be divisible by pad_granularity.
@@ -437,9 +473,9 @@ class MockSFTDataset(SFTDataset):
         seq_len = len(input_ids)
         cu_seqlens = [0, seq_len]
 
-        # Loss mask: mask padding tokens
+        # Mask padding by position so a real EOD target stays valid when pad == eod.
         loss_mask = torch.ones(seq_len, dtype=torch.float32)
-        loss_mask[labels == pad] = 0.0
+        loss_mask[valid_len:] = 0.0
 
         cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32)
         max_seqlen = torch.tensor(seq_len, dtype=torch.int32)

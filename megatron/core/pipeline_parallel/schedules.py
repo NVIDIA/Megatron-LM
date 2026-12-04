@@ -2,7 +2,7 @@
 
 import contextlib
 from functools import partial
-from itertools import zip_longest
+from itertools import chain, zip_longest
 from typing import Callable, Dict, Iterator, List, Optional, Union
 
 import torch
@@ -40,6 +40,11 @@ from .combined_1f1b import (
     combined_1f1b_schedule_for_interleaved_pipelining,
     combined_1f1b_schedule_for_no_pipelining,
 )
+
+try:
+    from nemo.lens.helpers import trace_fn as _otel_trace_fn
+except ImportError:
+    from megatron.core.telemetry.fallbacks import trace_fn as _otel_trace_fn
 
 # Types
 Shape = Union[List[int], torch.Size]
@@ -271,13 +276,24 @@ def _get_mtp_loss_scale(config, device: torch.device) -> torch.Tensor:
     return _compute_loss_scale(config, device)
 
 
+def _set_mtp_loss_scale(config, device: torch.device, num_microbatches: int) -> None:
+    """Publish the MTP loss scale so MTP backward (deferred or early) matches the main loss."""
+    from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler
+
+    loss_scale = _get_mtp_loss_scale(config, device)
+    if config.calculate_per_token_loss:
+        MTPLossAutoScaler.set_loss_scale(loss_scale)
+    else:
+        MTPLossAutoScaler.set_loss_scale(loss_scale / num_microbatches)
+
+
 def _get_experimental_attention_variant_loss_scale_func(config):
     """Get the loss scale hook for experimental attention variants."""
     loss_scale_func = getattr(config, 'experimental_attention_variant_loss_scale_func', None)
     if loss_scale_func is not None:
         return loss_scale_func
 
-    if getattr(config, 'experimental_attention_variant', None) == 'dsa':
+    if getattr(config, 'experimental_attention_variant', None) in ('dsa', 'dsv4_hybrid'):
         from megatron.core.transformer.experimental_attention_variant.dsa import (
             DSAIndexerLossAutoScaler,
         )
@@ -300,8 +316,6 @@ def forward_step_calc_loss(
     is_last_stage=None,
 ):
     """Calculate the loss and number of tokens for forward_step()"""
-
-    from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler
 
     model_vp_stage = getattr(model, "vp_stage", None)
     if vp_stage is not None and model_vp_stage is not None:
@@ -350,7 +364,9 @@ def forward_step_calc_loss(
     # Set the loss scale for the auxiliary loss of the MoE layer.
     # Since we use a trick to do backward on the auxiliary loss, we need to set the scale
     # explicitly.
-    if hasattr(config, 'num_moe_experts') and config.num_moe_experts is not None:
+    if (hasattr(config, 'num_moe_experts') and config.num_moe_experts is not None) or getattr(
+        config, '_hybrid_has_moe_layers', False
+    ):
         device = get_tensor_device(output_tensor)
         loss_scale = _get_moe_loss_scale(config, device)
         # Set the loss scale
@@ -366,13 +382,7 @@ def forward_step_calc_loss(
     if hasattr(config, 'mtp_num_layers') and config.mtp_num_layers is not None:
         # Calculate the loss scale based on mtp_grad_scale_func if available,
         # else fall back to grad_scale_func, else default to 1.
-        device = get_tensor_device(output_tensor)
-        loss_scale = _get_mtp_loss_scale(config, device)
-        # Set the loss scale
-        if config.calculate_per_token_loss:
-            MTPLossAutoScaler.set_loss_scale(loss_scale)
-        else:
-            MTPLossAutoScaler.set_loss_scale(loss_scale / num_microbatches)
+        _set_mtp_loss_scale(config, get_tensor_device(output_tensor), num_microbatches)
 
     # Set the loss scale for any experimental attention-variant auxiliary loss.
     experimental_attention_variant_loss_scale_func = (
@@ -384,10 +394,6 @@ def forward_step_calc_loss(
         if config.calculate_per_token_loss:
             experimental_attention_variant_loss_scale_func(loss_scale)
         else:
-            # TODO: This path assumes static CP across outstanding pipeline microbatches.
-            # Hybrid/dynamic CP currently requires per-token loss and no PP; if that
-            # changes, carry the scale per autograd context instead of via a
-            # process-wide scaler hook.
             cp_size_for_scaling = cp_group_size if cp_group_size is not None else 1
             experimental_attention_variant_loss_scale_func(
                 loss_scale * cp_size_for_scaling / num_microbatches
@@ -396,6 +402,7 @@ def forward_step_calc_loss(
     return output_tensor, num_tokens
 
 
+@_otel_trace_fn('microbatch', 'megatron.microbatch.forward')
 def forward_step(
     forward_step_func,
     data_iterator,
@@ -484,7 +491,6 @@ def forward_step(
         Tensor or list[Tensor]: The output object(s) from the forward step.
         Tensor: The number of tokens.
     """
-    from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler
 
     if config.timers is not None:
         config.timers('forward-compute', log_level=2).start()
@@ -501,6 +507,18 @@ def forward_step(
 
     set_input_tensor = get_attr_wrapped_model(model, "set_input_tensor")
     set_input_tensor(input_tensor)
+
+    # With mtp_loss_early_backward the MTP heads run their backward inside the forward pass,
+    # so the MTP loss scale must already be current before the model is called. The scale is
+    # refreshed again after the forward (below) for the deferred path.
+    if (
+        getattr(config, 'mtp_num_layers', None) is not None
+        and getattr(config, 'mtp_loss_early_backward', False)
+        and torch.cuda.is_available()
+    ):
+        _set_mtp_loss_scale(
+            config, torch.device('cuda', torch.cuda.current_device()), num_microbatches
+        )
 
     if config.enable_autocast:
         context_manager = torch.autocast("cuda", dtype=config.autocast_dtype)
@@ -531,6 +549,7 @@ def forward_step(
     return [output_tensor], num_tokens
 
 
+@_otel_trace_fn('microbatch', 'megatron.microbatch.backward')
 def backward_step(input_tensor, output_tensor, output_tensor_grad, config):
     """Backward step through passed-in output tensor.
 
@@ -704,6 +723,17 @@ def _build_default_pg_collection() -> ProcessGroupCollection:
     return pg_collection
 
 
+def _reset_activation_offload(
+    pg_collection: Union[ProcessGroupCollection, MultiModuleProcessGroupCollection],
+) -> None:
+    """Reset activation offload state for single-model and MIMO language ranks."""
+    if isinstance(pg_collection, MultiModuleProcessGroupCollection):
+        if not pg_collection.has_language_model():
+            return
+        pg_collection = pg_collection.get_language_model_collection()
+    off_interface.reset(process_group=pg_collection.tp_dp_cp)
+
+
 def forward_backward_no_pipelining(
     *,
     forward_step_func,
@@ -748,6 +778,10 @@ def forward_backward_no_pipelining(
 
     if getattr(config, "moe_paged_stash", False):
         paged_stash_reset(enabled=not forward_only, config=config)
+    if getattr(config, 'enable_attention_residuals', False):
+        from megatron.core.transformer.attention_residual import attn_res_source_cache_reset
+
+        attn_res_source_cache_reset()
 
     no_sync_func = config.no_sync_func
     if no_sync_func is None:
@@ -823,6 +857,10 @@ def forward_backward_no_pipelining(
         total_num_tokens += num_tokens
 
         if not forward_only:
+            if config.gtp_weight_remat_size > 1:
+                from megatron.core.tensor_parallel.gtp_api import finalize_gtp_forward_counts
+
+                finalize_gtp_forward_counts(model)
             backward_step(input_tensor, output_tensor, output_tensor_grad, config)
             del output_tensor
 
@@ -837,7 +875,7 @@ def forward_backward_no_pipelining(
         )
 
     if getattr(config, 'fine_grained_activation_offloading', False):
-        off_interface.reset()
+        _reset_activation_offload(pg_collection)
     # Reset all_gather_pipeline bucket status before next validation iteration
     if forward_only:
         for model_chunk in [model]:
@@ -1178,6 +1216,10 @@ def forward_backward_pipelining_with_interleaving(
 
     if getattr(config, "moe_paged_stash", False):
         paged_stash_reset(enabled=not forward_only, config=config)
+    if getattr(config, 'enable_attention_residuals', False):
+        from megatron.core.transformer.attention_residual import attn_res_source_cache_reset
+
+        attn_res_source_cache_reset()
 
     if config.overlap_p2p_comm and config.batch_p2p_comm:
         raise ValueError("Can not use both overlap_p2p_comm and batch_p2p_comm")
@@ -1277,13 +1319,8 @@ def forward_backward_pipelining_with_interleaving(
 
     model_type = get_model_type(model[0])
 
-    # Determine hidden dimension for P2P communication
-    # For hyper connections with multiple PP stages, use n-stream dimension
-    hidden_dim = config.hidden_size
-    if getattr(config, 'enable_hyper_connections', False) and pipeline_parallel_size > 1:
-        # For interleaved PP with hyper connections, all intermediate communications use n-stream
-        # Note: This is a simplified approach - proper VPP support may need more complex logic
-        hidden_dim = config.hidden_size * getattr(config, 'num_residual_streams', 1)
+    # Every logical PP edge carries the expanded residual stream, including VPP wraparound.
+    hidden_dim = _get_pipeline_hidden_size(config)
 
     if config.variable_seq_lengths and config.pipeline_p2p_fixed_shape:
         # Packed THD batches are padded to max_seqlen_per_dp_cp_rank and flattened to batch 1
@@ -1295,6 +1332,16 @@ def forward_backward_pipelining_with_interleaving(
         tensor_shape[0] = tensor_shape[0] // cp_group.size()
     if config.sequence_parallel:
         tensor_shape[0] = tensor_shape[0] // tp_group.size()
+
+    # Attention residuals: every boundary carries a delta of depth sources plus
+    # the running partial sum, padded to one uniform slice count so the single
+    # tensor_shape used by all interleaved p2p call sites stays valid. The rest
+    # of the depth prefix is reconstructed from a rank-local source cache (see
+    # attention_residual.AttnResStageSources).
+    if getattr(config, 'enable_attention_residuals', False) and pipeline_parallel_size > 1:
+        from megatron.core.transformer.attention_residual import attn_res_uniform_payload_slices
+
+        tensor_shape[0] = tensor_shape[0] * attn_res_uniform_payload_slices(config)
 
     # Compute number of warmup and remaining microbatches.
     # seems only used for vpp
@@ -2207,7 +2254,7 @@ def forward_backward_pipelining_with_interleaving(
         )
 
     if getattr(config, 'fine_grained_activation_offloading', False):
-        off_interface.reset()
+        _reset_activation_offload(pg_collection)
     # Restore config.grad_sync_func and config.param_sync_func.
     if forward_only:
         config.grad_sync_func, config.param_sync_func = grad_sync_func, param_sync_func
@@ -2220,6 +2267,21 @@ def forward_backward_pipelining_with_interleaving(
     nvtx_range_pop(suffix="misc")
 
     return forward_data_store
+
+
+def _get_pipeline_hidden_size(config) -> int:
+    """Return the residual width carried across every logical pipeline boundary.
+
+    Supported mHC layouts expand at pre_process and contract at post_process.
+    GPTModel keeps mHC MTP with its final decoder layer in the same pipeline chunk,
+    preserving the multistream payload until the local MTP block consumes it.
+    All communicating stages therefore carry every residual stream, including
+    the last physical rank sending to the next virtual chunk on the first rank.
+    """
+    hidden_size = config.hidden_size
+    if config.pipeline_model_parallel_size > 1 and getattr(config, "enable_mhc_connections", False):
+        hidden_size *= config.mhc_num_residual_streams
+    return hidden_size
 
 
 def get_tensor_shapes(
@@ -2272,28 +2334,41 @@ def get_tensor_shapes(
     if config.sequence_parallel:
         effective_seq_length = effective_seq_length // tp_group.size()
 
-    # Determine hidden dimension based on hyper connections and pipeline stage
-    hidden_size = config.hidden_size
-    # TODO: make this more robust, including flexible VPP layout
-    if getattr(config, 'enable_hyper_connections', False) and pp_group is not None:
+    # Attention residuals: intermediate stages exchange all depth sources plus the
+    # running partial sum, concatenated along the sequence dimension. The slice
+    # count is static per boundary and derived from the pipeline layer layout.
+    if getattr(config, 'enable_attention_residuals', False) and pp_group is not None:
+        from megatron.core.transformer.attention_residual import attn_res_payload_slices_for_pp_rank
+
         pp_rank = pp_group.rank()
         pp_size = pp_group.size()
-        # For hyper connections:
-        # - recv: stages with rank > 0 receive n-stream (n*C) from previous stage
-        # - send: stages with rank < pp_size-1 send n-stream (n*C) to next stage
-        use_nstream = False
+        # The boundary is identified by the rank that RECEIVES the payload.
+        boundary_recv_rank = None
         if is_recv and pp_rank > 0:
-            # Receiving from previous stage (which sends n*C)
-            use_nstream = True
+            boundary_recv_rank = pp_rank
         elif not is_recv and pp_rank < pp_size - 1:
-            # Sending to next stage (send n*C)
-            use_nstream = True
+            boundary_recv_rank = pp_rank + 1
+        if boundary_recv_rank is not None:
+            effective_seq_length = effective_seq_length * attn_res_payload_slices_for_pp_rank(
+                config, boundary_recv_rank
+            )
 
-        if use_nstream:
-            hidden_size = hidden_size * getattr(config, 'num_residual_streams', 1)
-
-    tensor_shapes.append((effective_seq_length, effective_micro_batch_size, hidden_size))
+    tensor_shapes.append(
+        (effective_seq_length, effective_micro_batch_size, _get_pipeline_hidden_size(config))
+    )
     return tensor_shapes
+
+
+def _prepare_forward_data_iterator(data_iterator, p2p_communicator, *, is_multimodule: bool):
+    """Prepare a batch-derived bridge shape without advancing the logical batch."""
+    if not is_multimodule or not p2p_communicator.has_receiver_derived_bridge_shapes:
+        return data_iterator
+    if data_iterator is None:
+        raise RuntimeError("batch-derived bridge shapes require a data iterator")
+
+    batch = next(data_iterator)
+    p2p_communicator.prepare_bridge_recv_shapes(batch)
+    return chain((batch,), data_iterator)
 
 
 def forward_backward_pipelining_without_interleaving(
@@ -2328,7 +2403,6 @@ def forward_backward_pipelining_without_interleaving(
             len(data_iterator) == 1
         ), "non-interleaved pipeline-parallel schedule does not support model chunking"
         data_iterator = data_iterator[0]
-
     config = get_model_config(model)
     if config.overlap_p2p_comm:
         raise ValueError(
@@ -2395,6 +2469,9 @@ def forward_backward_pipelining_without_interleaving(
     else:
         raise ValueError("Provide both p2p_communicator and pg_collection, or neither")
 
+    if is_multimodule:
+        p2p_communicator.set_forward_only(forward_only)
+
     # Needed only when gradients are finalized in M-Core
     if config.finalize_model_grads_func is not None and not forward_only:
         embedding_module = clear_embedding_activation_buffer(
@@ -2406,6 +2483,10 @@ def forward_backward_pipelining_without_interleaving(
 
     if getattr(config, "moe_paged_stash", False):
         paged_stash_reset(enabled=not forward_only, config=config)
+    if getattr(config, 'enable_attention_residuals', False):
+        from megatron.core.transformer.attention_residual import attn_res_source_cache_reset
+
+        attn_res_source_cache_reset()
 
     # Disable async grad reductions
     no_sync_func = config.no_sync_func
@@ -2428,6 +2509,13 @@ def forward_backward_pipelining_without_interleaving(
             no_sync_context = None
 
     disable_grad_sync()
+
+    grad_sync_first_stage = p2p_communicator.is_pp_first_stage
+    if isinstance(p2p_communicator, MultiModulePipelineCommunicator):
+        grad_sync_first_stage = all(
+            p2p_communicator.is_module_pp_first_stage(module_name)
+            for module_name in p2p_communicator.rank_module_map
+        )
 
     # Compute number of warmup microbatches.
     num_warmup_microbatches = p2p_communicator.total_stages - p2p_communicator.current_stage - 1
@@ -2501,12 +2589,15 @@ def forward_backward_pipelining_without_interleaving(
         else:
             checkpoint_activations_microbatch = None
 
+        forward_data_iterator = _prepare_forward_data_iterator(
+            data_iterator, p2p_communicator, is_multimodule=is_multimodule
+        )
         input_tensor = p2p_communicator.recv_forward(
             recv_tensor_shapes, p2p_communicator.is_pp_first_stage
         )
         output_tensor, num_tokens = forward_step(
             forward_step_func,
-            data_iterator,
+            forward_data_iterator,
             model,
             num_microbatches,
             input_tensor,
@@ -2531,6 +2622,9 @@ def forward_backward_pipelining_without_interleaving(
     # If all microbatches are run in warmup / cooldown phase, then no need to
     # receive this tensor here.
     if num_microbatches_remaining > 0:
+        forward_data_iterator = _prepare_forward_data_iterator(
+            data_iterator, p2p_communicator, is_multimodule=is_multimodule
+        )
         input_tensor = p2p_communicator.recv_forward(
             recv_tensor_shapes, p2p_communicator.is_pp_first_stage
         )
@@ -2549,7 +2643,7 @@ def forward_backward_pipelining_without_interleaving(
 
         output_tensor, num_tokens = forward_step(
             forward_step_func,
-            data_iterator,
+            forward_data_iterator,
             model,
             num_microbatches,
             input_tensor,
@@ -2569,6 +2663,9 @@ def forward_backward_pipelining_without_interleaving(
         if forward_only:
             p2p_communicator.send_forward(output_tensor, p2p_communicator.is_pp_last_stage)
             if not last_iteration:
+                forward_data_iterator = _prepare_forward_data_iterator(
+                    data_iterator, p2p_communicator, is_multimodule=is_multimodule
+                )
                 input_tensor = p2p_communicator.recv_forward(
                     recv_tensor_shapes, p2p_communicator.is_pp_first_stage
                 )
@@ -2590,7 +2687,7 @@ def forward_backward_pipelining_without_interleaving(
             # Enable grad sync for the last microbatch in the batch if the full
             # backward pass completes in the 1F1B stage.
             if num_warmup_microbatches == 0 and last_iteration:
-                if config.grad_sync_func is None or p2p_communicator.is_pp_first_stage:
+                if config.grad_sync_func is None or grad_sync_first_stage:
                     enable_grad_sync()
 
             input_tensor_grad = backward_func(
@@ -2603,6 +2700,9 @@ def forward_backward_pipelining_without_interleaving(
                     input_tensor_grad, p2p_communicator.is_pp_first_stage
                 )
             else:
+                forward_data_iterator = _prepare_forward_data_iterator(
+                    data_iterator, p2p_communicator, is_multimodule=is_multimodule
+                )
                 input_tensor = p2p_communicator.send_backward_recv_forward(
                     input_tensor_grad, recv_tensor_shapes, p2p_communicator.is_pp_first_stage
                 )
@@ -2617,7 +2717,7 @@ def forward_backward_pipelining_without_interleaving(
             # pipeline stages do grad reduction during pipeline
             # bubble.
             if i == num_warmup_microbatches - 1:
-                if config.grad_sync_func is None or p2p_communicator.is_pp_first_stage:
+                if config.grad_sync_func is None or grad_sync_first_stage:
                     enable_grad_sync()
 
             input_tensor = input_tensors.pop(0)
@@ -2658,7 +2758,7 @@ def forward_backward_pipelining_without_interleaving(
         )
 
     if getattr(config, 'fine_grained_activation_offloading', False):
-        off_interface.reset()
+        _reset_activation_offload(pg_collection)
 
     if config.timers is not None:
         config.timers('forward-backward').stop()

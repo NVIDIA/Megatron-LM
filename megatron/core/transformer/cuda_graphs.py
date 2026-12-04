@@ -8,7 +8,8 @@ import math
 import os
 import time
 from collections import defaultdict
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
 from enum import Enum
@@ -16,49 +17,60 @@ from functools import partial
 from itertools import chain, zip_longest
 from math import ceil
 from typing import Any, Dict, List
+from weakref import WeakKeyDictionary, WeakSet
 
 import torch
+from torch.utils._pytree import tree_flatten as tree_flatten_pyt
 from torch.utils._pytree import tree_map as tree_map_pyt
 
 from megatron.core import parallel_state
+from megatron.core.extensions.te_cuda_graphs import (
+    TECudaGraphMixin,
+    set_te_cuda_graph_current_microbatch,
+)
 from megatron.core.num_microbatches_calculator import (
     get_current_running_global_batch_size,
     get_global_batch_size_upper_bound,
     get_num_microbatches,
 )
-from megatron.core.packed_seq_params import resolve_thd_tail_padding_policy
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_thd_tail_padding_policy
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CudaRNGStatesTracker,
+    cudagraph_needs_generator_registration,
     get_all_rng_states,
     get_cuda_rng_tracker,
     is_checkpointing,
 )
+from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.cuda_graph_config import (
     is_whole_moe_cuda_graph_scope,
     validate_moe_cuda_graph_support,
 )
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.experimental_attention_variant import dsa_logging
-from megatron.core.transformer.module import GraphableMegatronModule, MegatronModule
+from megatron.core.transformer.experimental_attention_variant.dsa_layer_config import DSALayerConfig
+from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config import (
+    CSALayerConfig,
+)
+from megatron.core.transformer.mla_layer_config import MLALayerConfig
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import (
+    ensure_params_ready,
     get_attr_wrapped_model,
     get_torch_version,
     is_te_min_version,
     log_on_each_pipeline_stage,
     log_single_rank,
+    make_viewless_tensor,
 )
 
 try:
     import transformer_engine as te  # pylint: disable=unused-import
     from transformer_engine.pytorch.distributed import is_fp8_activation_recompute_enabled
     from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
-    from transformer_engine.pytorch.graph import (
-        make_graphed_callables,
-        restore_fp8_tensors,
-        save_fp8_tensors,
-    )
+    from transformer_engine.pytorch.graph import restore_fp8_tensors, save_fp8_tensors
     from transformer_engine.pytorch.graph import set_capture_end as te_set_capture_end
     from transformer_engine.pytorch.graph import set_capture_start as te_set_capture_start
     from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
@@ -78,10 +90,10 @@ except ImportError:
 if HAVE_GTP:
     from megatron.core.tensor_parallel.gtp_api import (
         GTP_CONFIG,
-        GTPChain,
-        get_ag_stream,
         get_rs_stream,
         initialize_graph_wgrad_rings,
+        is_graphed_chain,
+        preserve_gtp_prefetch_state,
         set_cuda_graph_mempool,
         track_gtp_capture_comms,
         wait_async_comms,
@@ -90,11 +102,11 @@ else:
     # Placeholders so static analysis does not flag these GTP-only symbols as
     # possibly-used-before-assignment; every use site is guarded by HAVE_GTP /
     # gtp_remat at runtime.
-    GTPChain = None
+    is_graphed_chain = None
     GTP_CONFIG = None
-    get_ag_stream = None
     get_rs_stream = None
     initialize_graph_wgrad_rings = None
+    preserve_gtp_prefetch_state = None
     set_cuda_graph_mempool = None
     track_gtp_capture_comms = None
     wait_async_comms = None
@@ -108,10 +120,60 @@ except:
 
 _IS_GRAPH_CAPTURING = False
 _IS_GRAPH_WARMUP = False
+_CUDA_GRAPH_STREAM_POOL_SIZE = 3
+_CUDA_GRAPH_STREAM_POOLS = None
+_CUDA_GRAPH_STREAM_NEXT_SLOT = 0
 logger = logging.getLogger(__name__)
 
 _DSA_GRAPH_LAYOUT_BUFFER_KWARG = "dsa_cp_graph_layout_buffer"
 _DSA_GRAPH_ROUTE_BUFFER_KWARG = "dsa_cp_graph_route_buffer"
+
+
+def _get_cuda_graph_stream() -> torch.cuda.Stream:
+    """Assign local CUDA-graph runners across a bounded set of distinct streams.
+
+    PyTorch obtains streams from a bounded pool, so repeatedly constructing
+    ``torch.cuda.Stream`` objects can eventually return the same underlying CUDA stream.
+    Assigning capture and replay streams explicitly makes that sharing intentional.
+
+    ``CUDA_DEVICE_MAX_CONNECTIONS`` controls how CUDA maps logical streams to hardware work
+    queues. It does not make PyTorch stream handles unique and cannot prevent stream aliasing.
+    """
+    global _CUDA_GRAPH_STREAM_POOLS, _CUDA_GRAPH_STREAM_NEXT_SLOT
+
+    pool = _CUDA_GRAPH_STREAM_POOLS
+    if pool is None:
+        # CUDA recommends at least as many connections as independently active streams. GTP can
+        # concurrently use graph, GTP/EGTP AG and RS, EP, DDP, and activation-offload streams, so
+        # CUDA's default of eight connections can introduce false dependencies between them.
+        max_connections = os.getenv("CUDA_DEVICE_MAX_CONNECTIONS")
+        warning_reason = None
+        if max_connections is None:
+            warning_reason = "is unset (CUDA defaults to 8)"
+        else:
+            try:
+                max_connections_value = int(max_connections)
+            except ValueError:
+                warning_reason = f"must be an integer from 1 to 32, but is {max_connections!r}"
+            else:
+                if max_connections_value < 16:
+                    warning_reason = f"is {max_connections_value}"
+
+        if warning_reason is not None:
+            logger.warning(
+                "CUDA_DEVICE_MAX_CONNECTIONS %s. For GTP workloads, consider setting it to "
+                "16 or 32 before process startup to avoid implicit stream aliasing.",
+                warning_reason,
+            )
+
+        pool = tuple(torch.cuda.Stream() for _ in range(_CUDA_GRAPH_STREAM_POOL_SIZE))
+        if len({stream.cuda_stream for stream in pool}) != len(pool):
+            raise RuntimeError("CUDA graph stream pool contains aliased streams")
+        _CUDA_GRAPH_STREAM_POOLS = pool
+
+    slot = _CUDA_GRAPH_STREAM_NEXT_SLOT
+    _CUDA_GRAPH_STREAM_NEXT_SLOT = (slot + 1) % len(pool)
+    return pool[slot]
 
 
 def _get_tensor_alias_chain(tensor):
@@ -273,14 +335,17 @@ class CudagraphBufferMetadata:
 class ArgMetadata:
     """Arg meta."""
 
-    def __init__(self, arg):
+    def __init__(self, arg, keep_values: bool = False):
         self.type = type(arg)
+        self.values = None
         if isinstance(arg, torch.Tensor):
             self.shape = arg.shape
             self.dtype = arg.dtype
             self.device = arg.device
             self.value = arg.data_ptr()
             self.requires_grad = arg.requires_grad
+            if keep_values:
+                self.values = arg.detach().clone()
             if hasattr(arg, "cg_buffer_metadata"):
                 # Its important this is a reference copy
                 self.cg_buffer_metadata = arg.cg_buffer_metadata
@@ -303,6 +368,10 @@ def alloc_tensor_from_graph_mempool(meta: ArgMetadata):
         torch.cuda.current_device(), CudaGraphManager.global_mempool
     )
     out = meta.zeros_like()
+    if meta.values is not None:
+        # Warmup runs the layer on this buffer before capture.
+        # Sequence metadata (cu_seqlens) must hold real values until TransfomerEngine#3205.
+        out.copy_(meta.values)
     out.is_from_global_mempool = True
     out.requires_grad_(meta.requires_grad)
 
@@ -352,6 +421,7 @@ def _check_supported_type(meta):
 
     _SUPPORTED_TYPES = {
         torch.Tensor,
+        torch.distributed.ProcessGroup,
         type(None),
         bool,
         int,
@@ -438,11 +508,12 @@ def make_weakref(ten, inplace=True):
         # Fallback to keeping a strong reference. There is a known bug where some
         # dtypes (e.g. torch.float64) are not mapped to a representation in
         # transformer_engine/pytorch/utils.py.
-        if torch.distributed.get_rank() == 0:
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
             logger.warning(
-                f"Could not create weak ref for tensor with dtype {arg.dtype}; "
+                f"Could not create weak ref for tensor with dtype {ten.dtype}; "
                 f"keeping strong ref with a potential memory overhead."
             )
+        return ten
 
     return wr
 
@@ -465,19 +536,18 @@ fwd_buffer_reuse_ref_count = 0
 bwd_buffer_reuse_ref_count = 0
 
 
-def _backup_grads_before_capture(runner):
-    """Snapshot main_grad so create_fwd_graph's eager warmup can't corrupt the finalized grads;
-    restore with '_restore_grads_after_capture'.
-    """
+def _backup_grads_before_capture(runner, parameters=None):
+    """Snapshot main_grad so CUDA-graph capture cannot corrupt finalized gradients."""
     backup = {}
-    for p in runner.base_module.parameters():
+    parameters = tuple(runner.base_module.parameters() if parameters is None else parameters)
+    for p in parameters:
         mg = getattr(p, "main_grad", None)
         if mg is not None:
             backup[id(p)] = (p, mg.clone())
 
     if runner.gtp_remat:
         # GTP only: also protect the cross-graph next_w the cascade accumulates into.
-        for p in runner.base_module.parameters():
+        for p in parameters:
             nw = getattr(p, "next_w", None) if getattr(p, "is_gtp_weight_remat", False) else None
             if nw is None:
                 continue
@@ -495,6 +565,38 @@ def _restore_grads_after_capture(backup):
         p.main_grad.copy_(saved)
 
 
+@contextmanager
+def _preserve_parameter_grads_during_backward_capture(runner):
+    """Give each backward runner fresh accumulation state without changing the training step."""
+
+    parameters = tuple(runner.params_to_backprop)
+    main_grad_backup = _backup_grads_before_capture(runner, parameters=parameters)
+    missing = object()
+    parameter_state = [
+        (param, param.grad, getattr(param, "grad_added_to_main_grad", missing))
+        for param in parameters
+    ]
+
+    # A module can back multiple runners, as with a repeated MTP layer. Each runner must capture
+    # its own contribution instead of inheriting another runner's accumulation flag or stale grad.
+    for param, _, _ in parameter_state:
+        param.grad = None
+        if hasattr(param, "grad_added_to_main_grad"):
+            param.grad_added_to_main_grad = False
+
+    try:
+        yield
+    finally:
+        _restore_grads_after_capture(main_grad_backup)
+        for param, grad, grad_added_to_main_grad in parameter_state:
+            param.grad = grad
+            if grad_added_to_main_grad is missing:
+                if hasattr(param, "grad_added_to_main_grad"):
+                    delattr(param, "grad_added_to_main_grad")
+            else:
+                param.grad_added_to_main_grad = grad_added_to_main_grad
+
+
 class _CudagraphGlobalRecord:
     """A global datastructure that records of the ordering of all _CudaGraphRunner's
     first fwd or bwd passes. 'create_cudagraphs' will use this to create
@@ -509,6 +611,17 @@ class _CudagraphGlobalRecord:
     cudagraph_record: list[tuple] = []
     cudagraph_inference_record: list[tuple] = []
     _saved_tensors_observer = None
+    _te_capture_started = False
+
+    # Owners are local/full-iteration graphs or TE graph callables.
+    # Weak keys avoid extending their lifetimes merely to retain their constants.
+    capture_constants: WeakKeyDictionary[torch.cuda.CUDAGraph, dict[int, torch.Tensor]] = (
+        WeakKeyDictionary()
+    )
+    active_capture_constants: dict[int, torch.Tensor] | None = None
+    # Without a graph owner these references cannot be released safely before process exit.
+    unowned_capture_constants: dict[int, torch.Tensor] = {}
+    captured_runners: WeakSet["_CudaGraphRunner"] = WeakSet()
 
     @classmethod
     def _enable_saved_tensors_observer(cls):
@@ -552,9 +665,21 @@ class _CudagraphGlobalRecord:
     @classmethod
     def create_cudagraphs(cls):
         """Create recorded CUDA graphs, then remove the saved-tensor observer."""
+        # Forward-only schedules can reach this before training records any graphs.
+        # Keep observing saved tensors until there is a capture to complete.
+        if not cls.cudagraph_created and not cls.cudagraph_record:
+            return
+
         try:
             return cls._create_cudagraphs()
         finally:
+            # A failed capture must not leave DDP hooks disabled for subsequent backwards.
+            if is_graph_capturing():
+                _set_warmup_end()
+                _set_capture_end()
+                if cls._te_capture_started:
+                    te_set_capture_end()
+                    cls._te_capture_started = False
             cls._disable_saved_tensors_observer()
 
     @classmethod
@@ -610,9 +735,20 @@ class _CudagraphGlobalRecord:
             GTP_CONFIG.check_param_states = False
             initialize_graph_wgrad_rings()
 
+        # Recording/warmup can keep AccumulateGrad nodes alive on the default stream.
+        # Match full-iteration capture: let autograd redirect those stale references to
+        # the capturing stream rather than introduce an illegal default-stream dependency.
+        # Intentionally leave this process-global setting enabled, as full-iteration capture
+        # does. The API has no getter for restoring its previous value; resetting it to False
+        # could disable an override enabled by another caller. It only affects capture-time
+        # stream handling, not ordinary eager backward.
+        if hasattr(torch.autograd.graph, 'set_override_stale_capture_stream'):
+            torch.autograd.graph.set_override_stale_capture_stream(True)
+
         _set_capture_start()
         if has_te_modules:
             te_set_capture_start()
+            cls._te_capture_started = True
 
         global bwd_buffer_reuse_ref_count, fwd_buffer_reuse_ref_count
 
@@ -684,8 +820,12 @@ class _CudagraphGlobalRecord:
         _set_capture_end()
         if has_te_modules:
             te_set_capture_end()
+            cls._te_capture_started = False
 
-        torch.cuda.set_stream(torch.cuda.default_stream())
+        # Train on the default stream from here on (see CudaGraphManager.__init__).
+        default_stream = torch.cuda.default_stream()
+        default_stream.wait_stream(torch.cuda.current_stream())
+        torch.cuda.set_stream(default_stream)
 
         # Return capture time and memory usage.
         return capture_stats
@@ -704,30 +844,82 @@ def create_cudagraphs():
     return _CudagraphGlobalRecord.create_cudagraphs()
 
 
+@contextmanager
+def capture_constants(owner_graph: torch.cuda.CUDAGraph) -> Iterator[None]:
+    """Retain constants for a graph owner until teardown or owner destruction.
+
+    Wrap the capture context, not replay. For APIs that capture several graphs at
+    once (TE), the owner must outlive every graph and release its constants only
+    after destroying all of them. Failed captures discard their registrations.
+    """
+    previous = _CudagraphGlobalRecord.active_capture_constants
+    constants = {}
+    _CudagraphGlobalRecord.active_capture_constants = constants
+    try:
+        yield
+        _CudagraphGlobalRecord.capture_constants[owner_graph] = constants
+    finally:
+        _CudagraphGlobalRecord.active_capture_constants = previous
+
+
+def register_capture_constant(tensor: torch.Tensor) -> None:
+    """Retain a capture constant for its graph, or process lifetime when no owner is known."""
+    if not torch.cuda.is_current_stream_capturing():
+        return
+
+    constants = _CudagraphGlobalRecord.active_capture_constants
+    if constants is None:
+        constants = _CudagraphGlobalRecord.unowned_capture_constants
+        if not constants:
+            logger.warning(
+                "CUDA graph captured outside capture_constants(); cached positional "
+                "embeddings it reads are retained for the process lifetime."
+            )
+    constants[id(tensor)] = tensor
+
+
+def release_capture_constants(owner_graph: torch.cuda.CUDAGraph) -> None:
+    """Release an owner's constants after all of its graphs have been destroyed."""
+    _CudagraphGlobalRecord.capture_constants.pop(owner_graph, None)
+
+
 def delete_cuda_graphs():
     """Delete all CUDA graphs."""
 
     _CudagraphGlobalRecord._disable_saved_tensors_observer()
 
     # Reset runners.
+    runners = set(_CudagraphGlobalRecord.captured_runners)
     for record in [
         *_CudagraphGlobalRecord.cudagraph_record,
         *_CudagraphGlobalRecord.cudagraph_inference_record,
     ]:
-        runner = record[0]
+        runners.add(record[0])
+    if runners:
+        # Replay can still be using external constants when graph destruction is requested.
+        torch.cuda.synchronize()
+    for runner in runners:
         assert isinstance(runner, _CudaGraphRunner)
 
+        # Some callers (e.g., test_cuda_graphs.py) delete graph attributes
+        # before the global teardown runs.
+        for graph in (getattr(runner, "fwd_graph", None), getattr(runner, "bwd_graph", None)):
+            if graph is not None:
+                graph.reset()
+                release_capture_constants(graph)
         runner.cudagraph_created = False
         runner.fwd_graph_recorded = False
         runner.bwd_graph_recorded = False
         runner.fwd_graph = None
         runner.bwd_graph = None
         runner.mempool = None
+        runner._gtp_fwd_params_to_ensure_ready = ()
 
     # Reset global tracking state
     _CudagraphGlobalRecord.cudagraph_created = False
     _CudagraphGlobalRecord.cudagraph_record = []
     _CudagraphGlobalRecord.cudagraph_inference_record = []
+    _CudagraphGlobalRecord.captured_runners.clear()
     _GTP_RUNNER_STREAMS.clear()
 
     # TODO: Optional?: Force garbage collection to clean up memory
@@ -878,6 +1070,8 @@ class _CudagraphReplayNode(torch.autograd.Function):
         runner.bwd_graph_replay_complete_event.record(torch.cuda.current_stream())
         for param in runner.params_to_backprop:
             param._cudagraph_wgrad_ready_event = runner.bwd_graph_replay_complete_event
+            if hasattr(param, 'grad_added_to_main_grad'):
+                param.grad_added_to_main_grad = True
         runner.status = _GraphStatus.FWD_READY
 
         # Update FP8 scale factors if needed
@@ -894,8 +1088,6 @@ class _CudagraphReplayNode(torch.autograd.Function):
                 with torch.cuda.stream(gtp_rs_stream):
                     for param in params:
                         param.grad = None
-                        if hasattr(param, 'grad_added_to_main_grad'):
-                            param.grad_added_to_main_grad = True
                         hook = getattr(param, '_grad_accum_hook', None)
                         if hook is not None:
                             hook()
@@ -947,19 +1139,20 @@ class _CudaGraphRunner(torch.nn.Module):
         self.fp4_runtime_enabled = None
         self.deallocate_pipeline_outputs = False
         self.num_warmup_steps = 0
+        self.needs_recompute_param_discovery = False
         self.use_stream = False
         self.gtp_remat = False
-        self.fwd_side_streams = []
-        self.bwd_side_streams = []
-        # Populated by create_bwd_graph: GTP params whose main_grad.add_ was captured in THIS
-        # graph.  Used in Graphed.backward's post-replay hook loop to fire DDP hooks only in the
-        # graph whose replay populates main_grad.
+        # Populated by create_bwd_graph: one entry per captured GTP wgrad-finalization occurrence.
+        # Repeated parameters intentionally appear more than once so replay matches eager DDP
+        # grad-ready accounting.
         self.finalized_during_bwd_capture = []
         # (rs_stream, params) DDP grad-ready hook plan; built in create_bwd_graph.
         self._gtp_finalize_hook_plan = []
         # Persistent wgrad slots written by this graph. Replay waits for each slot's previous RS
         # reader before launching the graph.
         self._gtp_wgrad_ring_slots = []
+        # GTP weights read by this forward graph before their owning module pre-hooks execute.
+        self._gtp_fwd_params_to_ensure_ready = ()
 
         self.grad_enabled = need_backward and torch.is_grad_enabled()
         self.func = super(MegatronModule, self.base_module).__call__ if func is None else func
@@ -978,6 +1171,9 @@ class _CudaGraphRunner(torch.nn.Module):
             self.backward_retain_grad = self.base_module.config.cuda_graph_retain_backward_graph
             self.deallocate_pipeline_outputs = self.base_module.config.deallocate_pipeline_outputs
             self.num_warmup_steps = self.base_module.config.cuda_graph_warmup_steps
+            self.needs_recompute_param_discovery = (
+                self.grad_enabled and self.base_module.config.recompute_granularity is not None
+            )
             self.fp8_enabled = self.base_module.config.fp8 is not None
             self.fp4_enabled = self.base_module.config.fp4 is not None
             self.fp8_runtime_enabled = None
@@ -990,21 +1186,9 @@ class _CudaGraphRunner(torch.nn.Module):
                 self.num_warmup_steps = max(self.num_warmup_steps, 2)
 
                 self.use_stream = True
-                self.stream = torch.cuda.Stream()
+                self.stream = _get_cuda_graph_stream()
                 self.fwd_completion_event = torch.cuda.Event(external=True, interprocess=True)
                 self.bwd_completion_event = torch.cuda.Event(external=True, interprocess=True)
-                # Register (chain, group) side streams before the first forward.
-                # Dense for mamba/attn/shared_experts; expert (below) for routed
-                # experts captured when "moe" is in cuda_graph_modules.
-                pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-                    required_pgs=["gtp_remat", "expt_gtp_remat"]
-                )
-                self._register_gtp_side_streams(pg_collection.gtp_remat)
-                # EGTP_remat streams: required so _wait/_sync_side_streams drain EGTP_remat
-                # NCCL into runner_stream before bwd_completion_event fires.
-                egtp_remat_group = pg_collection.expt_gtp_remat
-                if egtp_remat_group is not None and egtp_remat_group.size() > 1:
-                    self._register_gtp_side_streams(egtp_remat_group)
                 # Registered for finalize_model_grads to wait on (Phase 2 fence).
                 _GTP_RUNNER_STREAMS.append(self.stream)
 
@@ -1018,57 +1202,26 @@ class _CudaGraphRunner(torch.nn.Module):
                 self.fp4_recipe = get_fp4_recipe(self.base_module.config)
                 _set_skip_fp8_weight_update_tensor(False)
 
-    def _register_gtp_side_streams(self, group):
-        """Register static streams used by forward capture and GTP warmup.
-
-        Backward capture dynamically discovers exact owned streams via track_gtp_capture_comms().
-        """
-        ag = get_ag_stream(GTPChain.GRAPHED.value, group)
-        rs = get_rs_stream(GTPChain.GRAPHED.value, group)
-        self.fwd_side_streams.append(ag)
-        self.bwd_side_streams.append(ag)
-        self.bwd_side_streams.append(rs)
-
-    def _sync_against_side_streams(self, side_streams):
-        """Make registered side streams wait for the current stream.
-        Also injects a dummy kernel into each stream to ensure it is non-empty,
-        which is required for CUDA graph capture (joining an empty captured
-        stream is a CUDA error)."""
-        for s in side_streams:
-            s.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(s):
-                torch.cuda._sleep(1)
-
     def _wait_side_streams(self, side_streams):
-        """Make the current stream wait for all registered side streams."""
+        """Wait for side streams that carried work owned by one capture tracker.
+
+        Joining only streams discovered by ``track_gtp_capture_comms`` avoids waiting on an empty
+        captured stream.
+        """
         for s in side_streams:
             torch.cuda.current_stream().wait_stream(s)
 
-    def _compute_finalized_during_bwd_capture(self):
-        """Return GTP params whose DDP grad-ready hook fires post-replay
-        of THIS bwd_graph.
+    def _set_gtp_finalize_hook_plan(self, finalized_params):
+        """Build the replay hook plan from captured GRAPHED finalization occurrences."""
+        self.finalized_during_bwd_capture = list(finalized_params) if self.gtp_remat else []
+        self._gtp_finalize_hook_plan = []
+        if not self.finalized_during_bwd_capture:
+            return
 
-        A param's hook must fire in the graph that physically populates its
-        main_grad. Rules, given the cascade walk in wgrad_reduce_scatter
-        finalizes p.next_w on behalf of p:
-          - p.prev_w is None → p is sync-finalized in p's own graph; add p.
-          - p.next_w is not None → p.next_w's main_grad.add_ is captured here
-            via p's cascade; add p.next_w. (For cross-graph chain tails the
-            wait was captured in the producer's Phase 2, but the add lives
-            here regardless, bridged by external rs_event.)
-        """
-        finalized = {}  # id → param
-        for p in self.params_to_backprop:
-            if not getattr(p, 'is_gtp_weight_remat', False):
-                continue
-            if getattr(p, "prev_w", None) is None:
-                for w in getattr(p, "_weights", [p]):
-                    finalized[id(w)] = w
-            next_w = getattr(p, "next_w", None)
-            if next_w is not None:
-                for w in getattr(next_w, "_weights", [next_w]):
-                    finalized[id(w)] = w
-        return list(finalized.values())
+        params_by_stream = defaultdict(list)
+        for param in self.finalized_during_bwd_capture:
+            params_by_stream[get_rs_stream(param.chain_id, param.group)].append(param)
+        self._gtp_finalize_hook_plan = list(params_by_stream.items())
 
     def __str__(self):
         return "%s; hid %s" % (
@@ -1222,14 +1375,15 @@ class _CudaGraphRunner(torch.nn.Module):
                 cached_aux_losses[name] = entry.values.clone()
 
         self.fwd_graph = torch.cuda.CUDAGraph()
+        _CudagraphGlobalRecord.captured_runners.add(self)
 
         # For cases with multiple active RNG states, e.g. TP.
         rng_states = get_all_rng_states()
         with torch.inference_mode(mode=False):
             for gen in rng_states.values():
-                self.fwd_graph.register_generator_state(
-                    _ensure_generator_state_is_cudagraph_safe(gen)
-                )
+                gen = _ensure_generator_state_is_cudagraph_safe(gen)
+                if cudagraph_needs_generator_registration():
+                    self.fwd_graph.register_generator_state(gen)
 
         args_to_clear_buffers = []
 
@@ -1290,74 +1444,111 @@ class _CudaGraphRunner(torch.nn.Module):
             self.fwd_graph_input_args, self.fwd_graph_input_kwargs
         )
 
-        ctx = torch.no_grad() if not self.grad_enabled else nullcontext()
-        with ctx:
-            # warmup again as case graph capture mode may execute a different codepath
+        grad_context = torch.no_grad() if not self.grad_enabled else nullcontext()
+        warmup_comm_context = track_gtp_capture_comms() if self.gtp_remat else nullcontext()
+        with grad_context, warmup_comm_context as warmup_comms:
+            # Warm up again because CUDA graph capture mode may execute a different codepath
             _set_warmup_start()
-            for _ in range(self.num_warmup_steps):
-                with self.get_quantization_context():
 
-                    def clone_ten(ten):
-                        if not torch.is_tensor(ten):
-                            return ten
-                        return torch.clone(ten).detach().requires_grad_(ten.requires_grad)
+            # Recompute parameter discovery needs one warmup output: graph warmup bypasses
+            # CheckpointWithoutOutput, making parameters hidden by its nested backward reachable
+            # from that output's autograd graph. Force this pass even when configured warmup is 0.
+            num_warmup_steps = max(self.num_warmup_steps, int(self.needs_recompute_param_discovery))
+            for _ in range(num_warmup_steps):
+                preserve_prefetch_context = (
+                    preserve_gtp_prefetch_state(self.base_module.parameters())
+                    if self.gtp_remat
+                    else nullcontext()
+                )
+                with preserve_prefetch_context:
+                    with self.get_quantization_context():
 
-                    warmup_args = tree_map(clone_ten, self.fwd_graph_input_args)
-                    warmup_kwargs = tree_map(clone_ten, self.fwd_graph_input_kwargs)
-                    warmup_outputs = self.func(*warmup_args, **warmup_kwargs)
+                        def clone_ten(ten):
+                            if not torch.is_tensor(ten):
+                                return ten
+                            return torch.clone(ten).detach().requires_grad_(ten.requires_grad)
 
-                if self.grad_enabled:
-                    warmup_outputs = self.get_tensors(warmup_outputs)
-                    warmup_outputs = tuple(o for o in warmup_outputs if o.requires_grad)
-                    input_tensors = self.get_tensors(warmup_args, warmup_kwargs)
-                    torch.autograd.grad(
-                        outputs=warmup_outputs,
-                        inputs=tuple(i for i in input_tensors if i.requires_grad),
-                        grad_outputs=tuple(torch.zeros_like(o) for o in warmup_outputs),
-                        only_inputs=True,
-                        allow_unused=True,
-                    )
+                        warmup_args = tree_map(clone_ten, self.fwd_graph_input_args)
+                        warmup_kwargs = tree_map(clone_ten, self.fwd_graph_input_kwargs)
+                        warmup_outputs = self.func(*warmup_args, **warmup_kwargs)
 
-                if self.gtp_remat:
-                    wait_async_comms(GTPChain.GRAPHED.value)
-                    self._sync_against_side_streams(self.bwd_side_streams)
+                    if self.grad_enabled:
+                        warmup_outputs = self.get_tensors(warmup_outputs)
+                        warmup_outputs = tuple(o for o in warmup_outputs if o.requires_grad)
+                        input_tensors = self.get_tensors(warmup_args, warmup_kwargs)
+                        torch.autograd.grad(
+                            outputs=warmup_outputs,
+                            inputs=tuple(i for i in input_tensors if i.requires_grad),
+                            grad_outputs=tuple(torch.zeros_like(o) for o in warmup_outputs),
+                            only_inputs=True,
+                            allow_unused=True,
+                        )
 
+                    if self.gtp_remat:
+                        # Join only GRAPHED-chain communication issued by this runner. Selecting
+                        # by both capture ownership and chain keeps UNGRAPHED work on its eager
+                        # lifecycle instead of turning it into a cross-graph handoff.
+                        warmup_params, warmup_ag_streams, warmup_rs_streams = (
+                            warmup_comms.get_comms_for_chains(is_graphed_chain)
+                        )
+                        wait_async_comms(graphed_only=True, params=warmup_params)
+                        self._wait_side_streams(warmup_ag_streams)
+                        self._wait_side_streams(warmup_rs_streams)
             _set_warmup_end()
 
+        with grad_context:
             with self.get_quantization_context():
                 torch.cuda.synchronize()
                 # Register default CUDA generators ourselves (fixed in-place to have normal tensors)
                 # before capture begins, to avoid inference-tensor state issues during capture.
                 with torch.inference_mode(mode=False):
                     for device_idx in range(torch.cuda.device_count()):
-                        default_gen = torch.cuda.default_generators[device_idx]
-                        self.fwd_graph.register_generator_state(
-                            _ensure_generator_state_is_cudagraph_safe(default_gen)
+                        default_gen = _ensure_generator_state_is_cudagraph_safe(
+                            torch.cuda.default_generators[device_idx]
                         )
+                        if cudagraph_needs_generator_registration():
+                            self.fwd_graph.register_generator_state(default_gen)
 
                 # Freeze GC, to speed up capture time ~15-20x.
                 if FREEZE_GC:
                     gc.freeze()
 
-                with torch.cuda.graph(
-                    self.fwd_graph, pool=self.mempool, capture_error_mode="thread_local"
+                capture_comm_context = (
+                    track_gtp_capture_comms() if self.gtp_remat else nullcontext(None)
+                )
+                with (
+                    capture_comm_context as capture_comms,
+                    capture_constants(self.fwd_graph),
+                    torch.cuda.graph(
+                        self.fwd_graph,
+                        pool=self.mempool,
+                        stream=CudaGraphManager.global_capture_stream,
+                        capture_error_mode="thread_local",
+                    ),
                 ):
-
-                    self._sync_against_side_streams(self.fwd_side_streams)
 
                     fwd_graph_outputs = self.func(
                         *self.fwd_graph_input_args, **self.fwd_graph_input_kwargs
                     )
 
-                    if self.gtp_remat:
-                        # Forward only issues AG prefetches (no wgrad RS), so drain AG and skip RS.
-                        wait_async_comms(GTPChain.GRAPHED.value, skip_rs=True)
-
-                    if self.fwd_side_streams:
-                        self._wait_side_streams(self.fwd_side_streams)
-
                     if self.use_stream:
+                        # Release the caller before joining outgoing GTP prefetches. The next local
+                        # graph can launch while this graph's tail AG runs, then wait on that AG's
+                        # external event before reading the prefetched weight.
                         self.fwd_completion_event.record()
+
+                    if self.gtp_remat:
+                        # Forward only issues AG prefetches. Drain the operations directly.
+                        captured_params, captured_ag_streams, _ = (
+                            capture_comms.get_comms_for_chains(is_graphed_chain)
+                        )
+                        wait_async_comms(graphed_only=True, skip_rs=True, params=captured_params)
+                        self._wait_side_streams(captured_ag_streams)
+
+                if self.gtp_remat:
+                    self._gtp_fwd_params_to_ensure_ready = tuple(
+                        capture_comms.params_to_ensure_ready
+                    )
 
                 # Unfreeze GC.
                 if FREEZE_GC:
@@ -1403,7 +1594,10 @@ class _CudaGraphRunner(torch.nn.Module):
             # Preserve only forward buffers whose lifetime crosses into backward capture.
             self._weakref_forward_buffers(preserve_forward_to_backward_lifetimes=True)
 
-            self.params_to_backprop = self.get_connected_params(fwd_graph_outputs)
+            if self.needs_recompute_param_discovery:
+                self.params_to_backprop = self.get_connected_params(warmup_outputs)
+            else:
+                self.params_to_backprop = self.get_connected_params(fwd_graph_outputs)
             self.num_dgrads = len(self.fwd_graph_input_surface)
             self.fwd_graph_input_surface = self.fwd_graph_input_surface + self.params_to_backprop
 
@@ -1435,8 +1629,9 @@ class _CudaGraphRunner(torch.nn.Module):
         self.bwd_graph = torch.cuda.CUDAGraph()
 
         # For cases with multiple active RNG states, e.g. TP.
-        for _, state in get_all_rng_states().items():
-            self.bwd_graph.register_generator_state(state)
+        if cudagraph_needs_generator_registration():
+            for _, state in get_all_rng_states().items():
+                self.bwd_graph.register_generator_state(state)
 
         self.static_grad_outputs = []
         args_to_clear_buffers = []
@@ -1465,7 +1660,11 @@ class _CudaGraphRunner(torch.nn.Module):
         capture_comm_context = track_gtp_capture_comms() if self.gtp_remat else nullcontext(None)
         with (
             capture_comm_context as capture_comms,
-            torch.cuda.graph(self.bwd_graph, pool=self.mempool),
+            _preserve_parameter_grads_during_backward_capture(self),
+            capture_constants(self.bwd_graph),
+            torch.cuda.graph(
+                self.bwd_graph, pool=self.mempool, stream=CudaGraphManager.global_capture_stream
+            ),
         ):
 
             grad_inputs = torch.autograd.grad(
@@ -1481,8 +1680,14 @@ class _CudaGraphRunner(torch.nn.Module):
                 1 for i in self.fwd_graph_input_surface[: self.num_dgrads] if i.requires_grad
             )
             for param, wgrad in zip(self.params_to_backprop, grad_inputs[n_act_grads:]):
-                if wgrad is not None and not getattr(param, 'grad_added_to_main_grad', False):
+                grad_already_accumulated = getattr(param, 'grad_added_to_main_grad', False)
+                if wgrad is not None and not grad_already_accumulated:
                     param.main_grad.add_(wgrad)
+                if param.grad is not None and not grad_already_accumulated:
+                    # A nested backward can accumulate directly into param.grad instead of
+                    # returning that contribution through the outer autograd.grad call.
+                    param.main_grad.add_(param.grad)
+                param.grad_added_to_main_grad = True
 
             # GTP cross-graph RS overlap, two phases:
             #   Phase 1 — drain AG, fence runner_stream past ag_stream's tail,
@@ -1493,50 +1698,37 @@ class _CudaGraphRunner(torch.nn.Module):
             #             consumer's cascade; for within-graph tails both
             #             happen here (see wait_async_comms).
             if self.gtp_remat:
+                captured_params, captured_ag_streams, captured_rs_streams = (
+                    capture_comms.get_comms_for_chains(is_graphed_chain)
+                )
                 # Phase 1: drain AG
-                wait_async_comms(GTPChain.GRAPHED.value, skip_rs=True, params=capture_comms.params)
-                self._wait_side_streams(capture_comms.ag_streams)
+                wait_async_comms(graphed_only=True, skip_rs=True, params=captured_params)
+                self._wait_side_streams(captured_ag_streams)
 
                 # Release the next runner after AG drain but before RS drain.
                 self.bwd_completion_event.record()
 
                 # Phase 2: in-graph RS drain + finalize.
                 wait_async_comms(
-                    GTPChain.GRAPHED.value, finalize_after_drain=True, params=capture_comms.params
+                    graphed_only=True, finalize_after_drain=True, params=captured_params
                 )
-                self._wait_side_streams(capture_comms.rs_streams)
+                self._wait_side_streams(captured_rs_streams)
 
             if self.use_stream and not self.gtp_remat:
                 # Non-GTP path: record after the side-stream join.
                 self.bwd_completion_event.record()
 
+        # Backward reads saved forward constants without calling the embedding again.
+        _CudagraphGlobalRecord.capture_constants[self.bwd_graph].update(
+            _CudagraphGlobalRecord.capture_constants.get(self.fwd_graph, {})
+        )
+
         # Unfreeze GC.
         if FREEZE_GC:
             gc.unfreeze()
 
-        # See _compute_finalized_during_bwd_capture for what's in this set and why.
-        self.finalized_during_bwd_capture = (
-            self._compute_finalized_during_bwd_capture() if self.gtp_remat else []
-        )
         self._gtp_wgrad_ring_slots = list(capture_comms.wgrad_ring_slots) if self.gtp_remat else []
-
-        # Precompute the (rs_stream, params) DDP grad-ready hook plan once — it's
-        # replay-invariant — so Graphed.backward avoids per-replay group lookups.
-        self._gtp_finalize_hook_plan = []
-        if self.gtp_remat and self.finalized_during_bwd_capture:
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-                required_pgs=["gtp_remat", "expt_gtp_remat"]
-            )
-            dense_group = pg_collection.gtp_remat
-            expert_group = pg_collection.expt_gtp_remat
-            params_by_group = defaultdict(list)
-            for param in self.finalized_during_bwd_capture:
-                is_expert = not getattr(param, 'allreduce', True)
-                params_by_group[expert_group if is_expert else dense_group].append(param)
-            self._gtp_finalize_hook_plan = [
-                (get_rs_stream(GTPChain.GRAPHED.value, group), params)
-                for group, params in params_by_group.items()
-            ]
+        self._set_gtp_finalize_hook_plan(capture_comms.finalized_params if self.gtp_remat else ())
 
         for arg in args_to_clear_buffers:
             arg.cg_buffer_metadata.bwd_cudagraph_buffer = None
@@ -1592,6 +1784,23 @@ class _CudaGraphRunner(torch.nn.Module):
         for t in self.get_tensors(outputs):
             _apply_cudagraph_buffer_metadata(t, is_output=True)
 
+    def _make_pipeline_output_viewless(self, output):
+        """Make a last-layer record or replay output safe for pipeline deallocation."""
+
+        # A cross-module pipeline stage may have module-local PP size 1 while its output is still
+        # sent and pseudo-deallocated, so deallocation—not local PP size—is the required signal.
+        if not (self.is_last_layer and self.deallocate_pipeline_outputs):
+            return output
+
+        return tree_map(
+            lambda value: (
+                make_viewless_tensor(inp=value, requires_grad=value.requires_grad, keep_graph=True)
+                if torch.is_tensor(value)
+                else value
+            ),
+            output,
+        )
+
     def record_graph_capture(self, args, kwargs):
         """Records the data needed to create this runner's forward cudagraph.
         The first pass records a graph and appends the runner to _CudagraphGlobalRecord.
@@ -1615,14 +1824,28 @@ class _CudaGraphRunner(torch.nn.Module):
                 for i, o in enumerate(out)
             ]
         )
+        # Custom autograd Function outputs are views. Pipeline schedules may pseudo-deallocate
+        # this first-pass output before create_cudagraphs() switches the runner to replay mode.
+        out = self._make_pipeline_output_viewless(out)
 
         if not self.fwd_graph_recorded:
             logger.debug(f"Recording forward graph creation...")
 
             self.apply_cudagraph_record_metadata(args, kwargs, out)
 
+            # Sequence metadata (cu_seqlens) must hold real values until TransfomerEngine#3205.
+            warmup_value_ids = {
+                id(value)
+                for leaf in tree_flatten_pyt((args, kwargs))[0]
+                if isinstance(leaf, PackedSeqParams)
+                for value in vars(leaf).values()
+                if torch.is_tensor(value)
+            }
+
             def _replace_with_meta(arg):
-                return ArgMetadata(arg) if torch.is_tensor(arg) else arg
+                if not torch.is_tensor(arg):
+                    return arg
+                return ArgMetadata(arg, keep_values=id(arg) in warmup_value_ids)
 
             m_args = tree_map(_replace_with_meta, args)
             m_kwargs = tree_map(_replace_with_meta, kwargs)
@@ -1660,6 +1883,9 @@ class _CudaGraphRunner(torch.nn.Module):
             error_msg = "CUDA graph argument mismatch:\n" + "\n".join(mismatch_errors)
             raise AssertionError(error_msg)
 
+        if self._gtp_fwd_params_to_ensure_ready:
+            ensure_params_ready(self._gtp_fwd_params_to_ensure_ready)
+
         inp_tensors = self.get_tensors(args, kwargs, check_types=False)
         if self.grad_enabled:
             func_args = inp_tensors + self.params_to_backprop
@@ -1667,6 +1893,8 @@ class _CudaGraphRunner(torch.nn.Module):
             func_args = inp_tensors
 
         out = _CudagraphReplayNode.apply(self, is_first_microbatch, *func_args)
+        # The replay node has the same custom-autograd output-view behavior as the record node.
+        out = self._make_pipeline_output_viewless(out)
 
         out_iter = iter(self.to_list(out))
         fwd_outputs = self.to_list(self.fwd_graph_outputs)
@@ -1794,6 +2022,9 @@ class CudaGraphManager(torch.nn.Module):
     """A global mempool for when 'cuda_graph_use_single_mempool' is used."""
     global_mempool = None
 
+    """The stream local CUDA graphs warm up and capture on."""
+    global_capture_stream = None
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -1862,20 +2093,33 @@ class CudaGraphManager(torch.nn.Module):
         # Therefore modules will always execute in the same order, so cudagraphs
         # can both be reused and share a single mempool.
         self.reuse_cudagraphs = self.pg_collection.pp.size() == 1
+        self._initialize_mempool()
+        if CudaGraphManager.global_capture_stream is None:
+            # Capture on the stream DDP is initialized on, so the AccumulateGrad nodes DDP retains
+            # carry the capturing stream.
+            from megatron.core.full_cuda_graph import get_shared_capture_stream
+
+            CudaGraphManager.global_capture_stream = get_shared_capture_stream()
+            # Run the rest of model, optimizer and DDP construction, the eager iterations and the
+            # warmup before capture on this stream. Training returns to the default stream after
+            # capture, whose allocator cache then holds no long-lived state to fragment it.
+            CudaGraphManager.global_capture_stream.wait_stream(torch.cuda.current_stream())
+            torch.cuda.set_stream(CudaGraphManager.global_capture_stream)
+
+        # Enable one hook for the eager recording phase. Repeated manager construction is
+        # idempotent, and graph creation removes the hook before capture begins.
+        if need_backward:
+            _CudagraphGlobalRecord._enable_saved_tensors_observer()
+
+    @staticmethod
+    def _initialize_mempool() -> None:
+        """Create and register the graph pool without changing the current CUDA stream."""
         if CudaGraphManager.global_mempool is None:
             CudaGraphManager.global_mempool = torch.cuda.graph_pool_handle()
             # Register the pool so GTP allocates GRAPHED-chain buffers + quantized
             # storage directly into it (created before the first graphed forward).
             if HAVE_GTP:
                 set_cuda_graph_mempool(torch.cuda.current_device(), CudaGraphManager.global_mempool)
-            # Cudagraph stream capture requires no operations on the default stream prior to the
-            # capture, so change to a side stream.
-            torch.cuda.set_stream(torch.cuda.Stream())
-
-        # Enable one hook for the eager recording phase. Repeated manager construction is
-        # idempotent, and graph creation removes the hook before capture begins.
-        if need_backward:
-            _CudagraphGlobalRecord._enable_saved_tensors_observer()
 
     def call_ddp_preforward_hook(self, module):
         """Call any DDP pre-forward hooks which are used to launch async data parallel
@@ -1899,6 +2143,11 @@ class CudaGraphManager(torch.nn.Module):
         length of 'self.cudagraph_runners'.
         Otherwise, we assign a mempool per microbatch, which allows cudagraphs to be reused
         over different microbatches by tracking their respective fwd and bwd passes.'''
+
+        self._initialize_mempool()
+        if self.need_backward and not _CudagraphGlobalRecord.cudagraph_created:
+            _CudagraphGlobalRecord._enable_saved_tensors_observer()
+
         if reuse_cudagraphs:
             if cache_key is not None:
                 runner = self.custom_cudagraphs_lookup_table[cache_key]
@@ -1957,6 +2206,8 @@ class CudaGraphManager(torch.nn.Module):
                 )
                 self.cudagraph_runners.append(runner)
 
+        if runner.mempool is None:
+            runner.mempool = CudaGraphManager.global_mempool
         return runner
 
     def __call__(self, megatron_module, args, kwargs, cache_key=None):
@@ -1976,7 +2227,8 @@ class CudaGraphManager(torch.nn.Module):
         if cache_key is None and is_inference_mode:
             inference_context = kwargs['inference_context']
             if inference_context.is_static_batching():
-                batch_size = kwargs['hidden_states'].shape[0]
+                hidden_states = args[0] if args else kwargs['hidden_states']
+                batch_size = hidden_states.shape[0]
                 cache_key = (batch_size, inference_context.is_decode_only())
             else:
                 cache_key = inference_context.padded_batch_dimensions
@@ -2019,13 +2271,17 @@ class CudaGraphManager(torch.nn.Module):
                                     getattr(r[0].base_module, 'layer_number', None)
                                     == runner.base_module.layer_number - 1
                                     and r[0].fwd_graph is not None
-                                    and ArgMetadata(r[3]['hidden_states'])
-                                    == ArgMetadata(kwargs['hidden_states'])
+                                    and ArgMetadata(r[2][0] if r[2] else r[3]['hidden_states'])
+                                    == ArgMetadata(args[0] if args else kwargs['hidden_states'])
                                 )
                             )
                             # Replace the hidden states from previous layer's output buffer
-                            local_kwargs = dict(kwargs)
-                            local_kwargs['hidden_states'] = previous_runner[0].fwd_graph_outputs[0]
+                            previous_output = previous_runner[0].fwd_graph_outputs[0]
+                            if args:
+                                local_args = (previous_output, *args[1:])
+                            else:
+                                local_kwargs = dict(kwargs)
+                                local_kwargs['hidden_states'] = previous_output
                         except StopIteration:
                             # No match found for previous layer, continue with no buffer reuse
                             pass
@@ -2068,78 +2324,62 @@ class CudaGraphManager(torch.nn.Module):
 
 
 # The following functions are for capturing CUDA Graphs using TE make_graphed_callables().
-def _layer_is_graphable(layer, config):
+def is_chunk_wise_cuda_graph(config) -> bool:
+    """Whether ``config`` selects chunk-wise (whole decoder block) TE CUDA graphs."""
+    return getattr(config, 'cuda_graph_impl', 'none') == "chunk_wise"
+
+
+def _te_cuda_graph_layer_is_graphable(layer, config):
+    """Check whether a module registered a TE graph for the requested scope."""
+    return (
+        config.cuda_graph_impl == "transformer_engine"
+        and isinstance(layer, TECudaGraphMixin)
+        and layer.config.cuda_graph_impl == "transformer_engine"
+        and layer.is_graphable_for_scope(config.cuda_graph_modules)
+    )
+
+
+def _dsa_topk_layers_the_mtp_reuses(model_chunk):
+    """Decoder layers whose DSA top-k indices an MTP layer of ``model_chunk`` reuses.
+
+    With ``dsa_indexer_topk_freq > 1`` a DSA layer reuses the top-k indices of an earlier
+    layer of its model chunk. MTP layers continue the decoder's layer numbering, so the first
+    of them may reuse a decoder layer's indices, across the boundary of the decoder block's
+    graph (``ChunkCudaGraphBlockMixin._keep_dsa_topk_for_layers_outside_this_graph``).
     """
-    Check if a layer is graphable.
+    mtp = getattr(model_chunk, 'mtp', None)
+    if mtp is None:
+        return ()
+    reused, computed = set(), set()
+    for module in mtp.modules():
+        if not getattr(module, 'index_share', False):
+            continue
+        if module.skip_topk:
+            reused.add(module.source_layer)
+        else:
+            computed.add(module.layer_number)
+    return tuple(sorted(reused - computed))
+
+
+def _forget_what_earlier_graphs_addressed(callables):
+    """Chunk callables drop the tensors they kept for the graphs of a previous capture (shared
+    DSA top-k indices, cached quantized weights)."""
+    for block in callables:
+        if getattr(block, 'is_cuda_graph_chunk_callable', False):
+            block.forget_what_earlier_graphs_addressed()
+
+
+def _chunk_cuda_graph_block_is_graphable(block, config):
+    """Check whether a decoder block registered a chunk-wise TE graph.
+
+    Chunk granularity graphs the decoder block (and the post-process block) as a whole
+    (``ChunkCudaGraphBlockMixin``); the per-layer module scopes do not describe those callables.
     """
-
-    # Only GraphableMegatronModule can be graphed.
-    if not isinstance(layer, GraphableMegatronModule):
-        return False
-
-    # If cuda_graph_modules is not set, every layer is graphed.
-    if not config.cuda_graph_modules:
-        return True
-
-    # import modules here to avoid a circular import
-    from megatron.core.models.hybrid.hybrid_block import HyperConnectionHybridLayer
-    from megatron.core.ssm.mamba_layer import MambaLayer
-    from megatron.core.transformer.identity_op import IdentityOp
-    from megatron.core.transformer.mlp import MLP
-    from megatron.core.transformer.moe.moe_layer import MoELayer
-    from megatron.core.transformer.transformer_layer import TransformerLayer
-
-    # mHC wrapper: graphability is decided by the inner layer's type/scope. Non-MoE
-    # inner layers are captured as one whole-wrapper graph (mHC aggregate + inner + BDA).
-    # MoE inner layers use partial capture: the wrapper graphs the deterministic prefix
-    # (mHC aggregate + router/preprocess) and runs the expert all-to-all + mHC BDA eagerly
-    # (the all-to-all is not graph-safe), mirroring the GPT HyperConnectionTransformerLayer.
-    if isinstance(layer, HyperConnectionHybridLayer):
-        inner = layer.inner_layer
-        if isinstance(inner, MambaLayer) and CudaGraphModule.mamba in config.cuda_graph_modules:
-            return True
-        if isinstance(inner, TransformerLayer):
-            if isinstance(inner.mlp, MoELayer):
-                # MoE inner: graphable via partial (router/preprocess) capture.
-                if (
-                    CudaGraphModule.moe in config.cuda_graph_modules
-                    or CudaGraphModule.moe_router in config.cuda_graph_modules
-                    or CudaGraphModule.moe_preprocess in config.cuda_graph_modules
-                ):
-                    return True
-                # attn-only scope on an MoE inner: the (identity) attention prefix has
-                # nothing graph-worthy, so leave eager.
-                return False
-            if CudaGraphModule.attn in config.cuda_graph_modules and not (
-                isinstance(inner.self_attention, IdentityOp)
-                and isinstance(inner.cross_attention, IdentityOp)
-            ):
-                return True
-            if CudaGraphModule.mlp in config.cuda_graph_modules and isinstance(inner.mlp, MLP):
-                return True
-        return False
-
-    if isinstance(layer, MambaLayer) and CudaGraphModule.mamba in config.cuda_graph_modules:
-        # mamba layer.
-        return True
-    if isinstance(layer, TransformerLayer):
-        if CudaGraphModule.attn in config.cuda_graph_modules and not (
-            isinstance(layer.self_attention, IdentityOp)
-            and isinstance(layer.cross_attention, IdentityOp)
-        ):
-            # attn layer.
-            return True
-        if (
-            CudaGraphModule.moe in config.cuda_graph_modules
-            or CudaGraphModule.moe_router in config.cuda_graph_modules
-            or CudaGraphModule.moe_preprocess in config.cuda_graph_modules
-        ) and isinstance(layer.mlp, MoELayer):
-            # moe layer.
-            return True
-        if CudaGraphModule.mlp in config.cuda_graph_modules and isinstance(layer.mlp, MLP):
-            # mlp layer.
-            return True
-    return False
+    return (
+        is_chunk_wise_cuda_graph(config)
+        and isinstance(block, TECudaGraphMixin)
+        and bool(getattr(block, 'is_cuda_graph_chunk_callable', False))
+    )
 
 
 def _get_graphable_te_callables(layers, config):
@@ -2148,7 +2388,7 @@ def _get_graphable_te_callables(layers, config):
     layer_number = 0
     while layer_number < len(layers):
         layer = layers[layer_number]
-        if not _layer_is_graphable(layer, config):
+        if not _te_cuda_graph_layer_is_graphable(layer, config):
             layer_number += 1
             continue
 
@@ -2157,7 +2397,7 @@ def _get_graphable_te_callables(layers, config):
             can_group = getattr(layer, '_can_group_te_cuda_graph_with', None)
             if (
                 can_group is not None
-                and _layer_is_graphable(next_layer, config)
+                and _te_cuda_graph_layer_is_graphable(next_layer, config)
                 and can_group(next_layer)
             ):
                 layer._set_te_cuda_graph_group_tail(next_layer)
@@ -2209,11 +2449,13 @@ class TECudaGraphHelper:
         optimizers=[],
         pg_collection=None,
         thd_sequence_length_upper_bound=None,
+        forward_only=False,
     ):
+        assert config.cuda_graph_impl in (
+            "transformer_engine",
+            "chunk_wise",
+        ), "Option cuda_graph_impl=transformer_engine or chunk_wise not enabled."
         assert HAVE_TE_GRAPHS, "CUDA Graphs are not supported without TE."
-        assert (
-            config.cuda_graph_impl == "transformer_engine"
-        ), "Option cuda_graph_impl=transformer_engine not enabled."
         assert (
             "expandable_segments:True" not in os.getenv("PYTORCH_CUDA_ALLOC_CONF", "")
             or os.getenv("NCCL_GRAPH_REGISTER", "") == "0"
@@ -2221,8 +2463,12 @@ class TECudaGraphHelper:
             "Setting NCCL_GRAPH_REGISTER=0 to avoid illegal memory access when using "
             "CUDA Graph with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True."
         )
+        if getattr(config, "sequence_packing_scheduler", None) is not None:
+            assert micro_batch_size == 1, "Scheduler THD graphs require micro_batch_size=1."
         self.model = model
         self.config = config
+        # The training loop runs every step under torch.no_grad() (freeze_all_layers).
+        self.forward_only = forward_only
         self.seq_length = seq_length
         self.thd_sequence_length_upper_bound = thd_sequence_length_upper_bound
         self.micro_batch_size = micro_batch_size
@@ -2591,6 +2837,41 @@ class TECudaGraphHelper:
             if hasattr(block, "clear_te_cuda_graph_route_metadata_arenas"):
                 block.clear_te_cuda_graph_route_metadata_arenas()
 
+    @contextmanager
+    def _te_capture_scope(self):
+        """Bracket the Transformer Engine capture with the state that has to outlive a failure.
+
+        A whole-block capture records the fine-grained activation offloads into the graphs,
+        so the offload manager is told when the capture starts and whether it produced graphs.
+        A capture that raises is over all the same: later eager forwards must not take the
+        capture path (``TECudaGraphMixin._should_call_te_cudagraph``).
+        """
+        block_offload_capture = (
+            self.config.fine_grained_activation_offloading and is_chunk_wise_cuda_graph(self.config)
+        )
+        if block_offload_capture:
+            from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+                FineGrainedActivationOffloadingInterface as off_interface,
+            )
+
+        captured = False
+        entered_block_capture = False
+        try:
+            if block_offload_capture:
+                # Inside the try: a refusal here (no warm-up policy recorded) ends the capture
+                # like any other failure.
+                off_interface.enter_block_capture(
+                    keep_last_group=self.config.fine_grained_offloading_graph_keep_last_group
+                )
+                entered_block_capture = True
+            yield
+            captured = True
+        finally:
+            if entered_block_capture:
+                off_interface.exit_block_capture(captured=captured)
+            if not captured:
+                _set_capture_end()
+
     def _validate_mhc_static_hidden_inputs(self, sample_args):
         """Ensure aliased static inputs have disjoint [fwd, bwd] liveness windows.
 
@@ -2636,6 +2917,22 @@ class TECudaGraphHelper:
                         "corrupt the recompute direct-write replay"
                     )
 
+    def _decoder_runs_without_autograd(self) -> bool:
+        """Whether the training forward runs the decoder blocks under ``torch.no_grad()``.
+
+        ``freeze_base_model_for_mtp``: the models wrap the decoder call (``GPTModel.forward``,
+        ``HybridModel.forward``). ``forward_only``: the training loop runs the whole step
+        without autograd (``freeze_all_layers``) and says so when it builds the helper. Both
+        hold for every pipeline stage alike. A decoder that is merely frozen while something
+        upstream of it trains (``--freeze-LM`` of a VLM with a trainable projection, also on a
+        stage that holds frozen layers only) takes part in the backward and is captured.
+        """
+        return bool(
+            getattr(self.config, "freeze_base_model_for_mtp", False)
+            # getattr: unit tests build the helper without its constructor.
+            or getattr(self, "forward_only", False)
+        )
+
     def _discover_layers(self):
         """Discover captureable layers from the model and populate internal data structures."""
         self.chunks_with_decoder = []
@@ -2649,6 +2946,9 @@ class TECudaGraphHelper:
                 chunk_with_decoder = get_attr_wrapped_model(
                     model_chunk, 'decoder', allow_none=False, return_model_obj=True
                 )
+                # unwrap the language model for vlm models, such as qwen3-vl.
+                if hasattr(chunk_with_decoder, 'language_model'):
+                    chunk_with_decoder = chunk_with_decoder.language_model
             except RuntimeError:
                 num_graphable_layers = 0
                 log_on_each_pipeline_stage(
@@ -2665,15 +2965,78 @@ class TECudaGraphHelper:
                     num_mtp_layers = len(chunk_with_decoder.mtp.layers)
                 else:
                     num_mtp_layers = 0
-                callables = _get_graphable_te_callables(
-                    chunk_with_decoder.decoder.layers, self.config
-                )
-                callables_is_mtp = [False] * len(callables)
-                for layer_number in range(num_mtp_layers):
-                    mtp_model_layer = chunk_with_decoder.mtp.layers[layer_number].mtp_model_layer
-                    mtp_callables = _get_mtp_te_callables(mtp_model_layer, self.config)
-                    callables.extend(mtp_callables)
-                    callables_is_mtp.extend([True] * len(mtp_callables))
+                if is_chunk_wise_cuda_graph(self.config):
+                    # The decoder block is the callable (exactly the PP/VPP chunk boundary the
+                    # schedule drives). On the last stage the post-process block (which runs MTP,
+                    # so the MTP layers are not separate callables) follows it in the same
+                    # capture order, so both share the graph memory pool.
+                    callables, callables_is_mtp = [], []
+                    if num_decoder_layers > 0 and _chunk_cuda_graph_block_is_graphable(
+                        chunk_with_decoder.decoder, self.config
+                    ):
+                        if not self._decoder_runs_without_autograd():
+                            callables.append(chunk_with_decoder.decoder)
+                            callables_is_mtp.append(False)
+                            chunk_with_decoder.decoder._chunk_graph_dsa_topk_shared_layers = (
+                                _dsa_topk_layers_the_mtp_reuses(chunk_with_decoder)
+                            )
+                        else:
+                            # The training forward runs this block under torch.no_grad() and
+                            # keeps none of its activations. A graph would record them with a
+                            # backward that is never replayed, and offload or stash them in
+                            # every forward.
+                            log_on_each_pipeline_stage(
+                                logger=logger,
+                                tp_group=self.tp_group,
+                                dp_cp_group=self.dp_cp_group,
+                                level=logging.WARNING,
+                                msg=f'Rank {torch.distributed.get_rank()}: chunk-wise CUDA '
+                                'graphs: the decoder block runs eagerly because the training '
+                                'forward runs it without autograd (freeze_base_model_for_mtp '
+                                'or freeze_all_layers).',
+                            )
+                    postprocess_block = getattr(chunk_with_decoder, 'postprocess_block', None)
+                    if postprocess_block is not None:
+                        if not callables:
+                            eager_reason = (
+                                "its pipeline stage owns no decoder layer"
+                                if num_decoder_layers == 0
+                                else "the decoder block of its stage is not captured"
+                            )
+                        else:
+                            eager_reason = postprocess_block.eager_only_reason()
+                        if eager_reason is None:
+                            callables.append(postprocess_block)
+                            callables_is_mtp.append(False)
+                            # A plain reference: the decoder is not a child of this block.
+                            object.__setattr__(
+                                postprocess_block,
+                                '_chunk_graph_dsa_topk_source_block',
+                                chunk_with_decoder.decoder,
+                            )
+                        else:
+                            # The post-process lives on the last pipeline stage.
+                            log_on_each_pipeline_stage(
+                                logger=logger,
+                                tp_group=self.tp_group,
+                                dp_cp_group=self.dp_cp_group,
+                                level=logging.WARNING,
+                                msg=f'Rank {torch.distributed.get_rank()}: chunk-wise CUDA '
+                                'graphs: the post-process (MTP block, LM head, loss) runs '
+                                f'eagerly because {eager_reason}.',
+                            )
+                else:
+                    callables = _get_graphable_te_callables(
+                        chunk_with_decoder.decoder.layers, self.config
+                    )
+                    callables_is_mtp = [False] * len(callables)
+                    for layer_number in range(num_mtp_layers):
+                        mtp_model_layer = chunk_with_decoder.mtp.layers[
+                            layer_number
+                        ].mtp_model_layer
+                        mtp_callables = _get_mtp_te_callables(mtp_model_layer, self.config)
+                        callables.extend(mtp_callables)
+                        callables_is_mtp.extend([True] * len(mtp_callables))
                 num_graphable_layers = len(callables)
                 log_on_each_pipeline_stage(
                     logger=logger,
@@ -2753,8 +3116,8 @@ class TECudaGraphHelper:
 
         Args:
             order (List[int]): The forward/backward execution order from
-                convert_schedule_table_to_order(). Positive integers represent forward passes
-                (1-indexed chunk ID), negative integers represent backward passes.
+                convert_te_cuda_graph_schedule_table_to_order(). Positive integers represent
+                forward passes (1-indexed chunk ID), negative integers represent backward passes.
             chunk_id_list (List[Tuple[int, int]]): The list of chunk IDs and layer IDs in the
                 order. This is useful only when overlap_moe_expert_parallel_comm is enabled,
                 the order maps each layers' idx to their original chunk id.
@@ -2801,28 +3164,135 @@ class TECudaGraphHelper:
 
         def _get_layer_static_inputs(layer, chunk_of_the_layer):
             """
-            Get the static inputs for a layer.
+            Get the static inputs for a layer, a decoder block or a post-process block.
             """
-            assert layer in chunk_of_the_layer.decoder.layers or _is_mtp_te_callable(
-                layer, chunk_of_the_layer
+            is_chunk_callable = layer is chunk_of_the_layer.decoder
+            is_postprocess_callable = getattr(layer, 'is_cuda_graph_postprocess_callable', False)
+            assert (
+                is_chunk_callable
+                or is_postprocess_callable
+                or layer in chunk_of_the_layer.decoder.layers
+                or _is_mtp_te_callable(layer, chunk_of_the_layer)
             ), "Layer is not in the chunk"
 
+            is_block_callable = is_chunk_callable or is_postprocess_callable
+
+            def get_block_rotary_pos_emb(transformer_module, transformer_input):
+                # A block callable is the whole training forward, and TE flattens only the
+                # keyword tensors that were captured, so its sample must carry a table of the
+                # runtime shape for every rotary type the runtime hands the block: 'rope' and
+                # 'yarn' tables depend only on the sequence length; mRoPE is built from
+                # position_ids, so it gets a sample built from a fixed-shape arange that the
+                # runtime table overwrites at replay.
+                uses_mla = self.config.multi_latent_attention
+                if getattr(transformer_module, "hybrid_layer_config_list", None) is not None:
+                    # A block callable carries the model's root config; the runtime hands the
+                    # decoder / MTP a RoPE table iff its own section is not MLA
+                    # (HybridModel.forward: decoder_rotary_pos_emb, _postprocess_after_decoder).
+                    uses_mla = (
+                        transformer_module._decoder_uses_mla
+                        if is_chunk_callable
+                        else transformer_module._mtp_uses_mla
+                    )
+                position_embedding_type = transformer_module.position_embedding_type
+                rotary_module = getattr(transformer_module, 'rotary_pos_emb', None)
+                if (
+                    uses_mla
+                    or rotary_module is None
+                    or position_embedding_type not in ('rope', 'yarn', 'mrope')
+                ):
+                    return None
+
+                # The packing scheduler builds the full packed table (indexed by global packed
+                # position) rather than the per-CP-rank slice.
+                packed_seq = getattr(self.config, "sequence_packing_scheduler", None) is not None
+                if position_embedding_type == 'mrope':
+                    if packed_seq:
+                        # The packing scheduler (data_schedule.py) carries position_ids as a
+                        # single [1, tokens] row, while MultimodalRotaryEmbedding needs the
+                        # [3, batch, seq] (T/H/W) layout, so no runtime table exists to copy
+                        # into the sample and the replayed attention would run without RoPE.
+                        raise ValueError(
+                            "cuda_graph_impl='chunk_wise' cannot capture position_embedding_type="
+                            "'mrope' together with packed (THD) sequences: the sequence packing "
+                            "scheduler provides position_ids as one [1, tokens] row, but mRoPE "
+                            "needs [3, batch, seq] position ids. Use fixed-length (non-packed) "
+                            "batches with mRoPE, or disable chunk-wise CUDA graphs."
+                        )
+                    # MultimodalRotaryEmbedding has no get_rotary_seq_len; mirror
+                    # RotaryEmbedding.get_rotary_seq_len for a static (non-inference) sample.
+                    rotary_seq_len = transformer_input.size(0)
+                    if self.config.sequence_parallel:
+                        rotary_seq_len *= self.config.tensor_model_parallel_size
+                    rotary_seq_len *= self.config.context_parallel_size
+                    # Runtime position_ids are [3, batch, seq] int64 (GPTModel.forward); the
+                    # values only matter for the shape here, the runtime table replaces them at
+                    # replay. Mirror the runtime's raw-vs-materialized choice, which decides
+                    # the table layout ([3, batch, seq, dim/2] raw frequencies for the fused
+                    # mRoPE kernel, else [seq, batch, 1, dim]).
+                    position_ids = torch.arange(
+                        rotary_seq_len, dtype=torch.long, device=transformer_input.device
+                    )
+                    position_ids = position_ids[None, None, :].expand(
+                        3, transformer_input.size(1), -1
+                    )
+                    use_raw_mrope_freqs = (
+                        self.config.apply_rope_fusion
+                        and not self.config.rotary_interleaved
+                        and not self.config.fused_single_qkv_rope
+                    )
+                    use_fused_mrope = use_raw_mrope_freqs and bool(
+                        getattr(transformer_module, '_fused_mrope_available', False)
+                    )
+                    # Not cached: the table follows each microbatch's position_ids and the
+                    # rotation's backward reads it again, so every slot needs its own buffer (a
+                    # later microbatch's forward replay would overwrite a shared one before this
+                    # slot's backward ran). The rope / yarn tables below are constants.
+                    return rotary_module(
+                        position_ids,
+                        transformer_module.mrope_section,
+                        return_raw_freqs=use_fused_mrope,
+                        packed_seq=packed_seq,
+                    )
+
+                rotary_seq_len = rotary_module.get_rotary_seq_len(
+                    None, transformer_module.decoder, transformer_input, self.config, None
+                )
+                if rotary_seq_len not in rotary_pos_emb_cache:
+                    # [seq, 1, 1, dim] (CP-sliced unless packed_seq), float32.
+                    table = rotary_module(rotary_seq_len, packed_seq=packed_seq)
+                    if position_embedding_type == 'yarn':
+                        # YarnRotaryEmbedding.forward returns (emb, mscale); the runtime
+                        # (GPTModel._preprocess / HybridModel.forward) hands the block emb only.
+                        table, _ = table
+                    rotary_pos_emb_cache[rotary_seq_len] = table
+                return rotary_pos_emb_cache[rotary_seq_len]
+
             def get_rotary_pos_emb(transformer_module, transformer_input):
+                if is_block_callable:
+                    return get_block_rotary_pos_emb(transformer_module, transformer_input)
                 # The TE sample builder currently materializes only the regular RoPE
                 # contract. Yarn and mRoPE need different runtime inputs, while packed
                 # THD with CP>1 needs a full (not CP-sliced) RoPE table. Keep the legacy
                 # sample behavior unchanged here and warn below when one of those
                 # unsupported contracts is actually captured.
-                if (
-                    transformer_module.position_embedding_type == 'rope'
-                    and not self.config.multi_latent_attention
-                ):
+                uses_mla = self.config.multi_latent_attention
+                if getattr(transformer_module, "hybrid_layer_config_list", None) is not None:
+                    # Config types select the layer implementation; copied flags may differ.
+                    config_type = type(layer.config)
+                    if config_type is AttentionLayerConfig:
+                        uses_mla = False
+                    elif config_type in (MLALayerConfig, DSALayerConfig, CSALayerConfig):
+                        uses_mla = True
+                if transformer_module.position_embedding_type == 'rope' and not uses_mla:
                     rotary_seq_len = transformer_module.rotary_pos_emb.get_rotary_seq_len(
                         None, transformer_module.decoder, transformer_input, self.config, None
                     )
                     if rotary_seq_len not in rotary_pos_emb_cache:
                         rotary_pos_emb_cache[rotary_seq_len] = transformer_module.rotary_pos_emb(
-                            rotary_seq_len
+                            rotary_seq_len,
+                            packed_seq=getattr(self.config, "sequence_packing_scheduler", None)
+                            is not None,
                         )
                     return rotary_pos_emb_cache[rotary_seq_len]
                 else:
@@ -2830,7 +3300,11 @@ class TECudaGraphHelper:
 
             static_inputs = layer.get_layer_static_inputs(self.seq_length, self.micro_batch_size)
 
-            if self._needs_full_local_padding_mask(layer, chunk_of_the_layer, static_inputs):
+            # (A block callable captures the mask in its own token frame on every stage and
+            # shards the runtime mask to it at replay.)
+            if not is_block_callable and self._needs_full_local_padding_mask(
+                layer, chunk_of_the_layer, static_inputs
+            ):
                 local_slen = self.config.max_seqlen_per_dp_cp_rank
                 static_inputs["padding_mask"] = torch.zeros(
                     1, local_slen, dtype=torch.bool, device=torch.cuda.current_device()
@@ -2850,6 +3324,11 @@ class TECudaGraphHelper:
                     or CudaGraphModule.attn in self.config.cuda_graph_modules
                 )
             )
+            if is_block_callable:
+                # Not a layer: the per-layer sample-contract warning below does not apply (a
+                # block's sample carries the rope / yarn / mRoPE table of the runtime shape,
+                # get_block_rotary_pos_emb). Set for the block after the warning.
+                contains_self_attn = False
 
             if contains_self_attn and not self.config.multi_latent_attention:
                 position_embedding_type = getattr(
@@ -2897,12 +3376,25 @@ class TECudaGraphHelper:
                         'sample-input path is fixed.',
                     )
 
+            if is_chunk_callable:
+                # A hybrid stack hands the table to its custom layers as well.
+                contains_self_attn = getattr(layer, '_has_custom_layers', False) or any(
+                    isinstance(module, TransformerLayer)
+                    and not isinstance(module.self_attention, IdentityOp)
+                    for module in layer.modules()
+                )
+            elif is_postprocess_callable:
+                # The post-process runs the MTP transformer layer(s).
+                contains_self_attn = bool(getattr(chunk_of_the_layer, 'mtp_process', False))
+
             _sample_kwargs = {}
             if is_te_min_version("1.10.0"):
                 # te.make_graphed_callables() accepts keyword arguments since 1.10.0.
                 hidden_states = static_inputs.pop("hidden_states")
                 _sample_args = (hidden_states,)
-                if contains_self_attn:
+                # A layer may provide its own rotary input (e.g. batch-dependent mRoPE in VLMs that
+                # report "rope" for the language model); keep it instead of a static embedding.
+                if contains_self_attn and "rotary_pos_emb" not in static_inputs:
                     rotary_pos_emb = get_rotary_pos_emb(chunk_of_the_layer, hidden_states)
                     if rotary_pos_emb is not None:
                         static_inputs["rotary_pos_emb"] = rotary_pos_emb
@@ -3219,6 +3711,13 @@ class TECudaGraphHelper:
                 and resolve_thd_tail_padding_policy(self.config) == 'append_dummy_seq'
             ):
                 max_num_seqs -= 1
+        elif getattr(self.config, 'cuda_graph_thd_max_packed_sequences', None) is not None:
+            # This capacity includes the dummy padding document, which the packing scheduler
+            # reserves whenever padding is enabled (data_schedule.wrap_data_iterator).
+            from megatron.core.datasets.data_schedule_utils import get_packed_sequence_alignment
+
+            _, pad_enabled = get_packed_sequence_alignment(self.config, 1)
+            max_num_seqs = int(self.config.cuda_graph_thd_max_packed_sequences) - int(pad_enabled)
 
         return (
             self._get_dp_balanced_thd_max_num_microbatches(
@@ -3267,6 +3766,63 @@ class TECudaGraphHelper:
             capture_mode,
         )
 
+    def _agree_on_dynamic_microbatch_slots(self, microbatch_group_size_per_vp_stage):
+        """Return the topology-only slot floor, agreed over the pipeline group.
+
+        The floor is the largest number of microbatches a PP / VPP schedule keeps in flight for
+        one chunk. It is reduced over the pipeline group, so every pipeline rank of a run with
+        dynamic microbatch slots has to call this exactly once per capture: also a rank that owns
+        no graphable layer (:meth:`_join_capture_collectives`).
+        """
+        from megatron.core.pipeline_parallel.schedules import (
+            get_pp_rank_microbatches,
+            get_schedule_table,
+        )
+
+        probe_num_microbatches = self._get_probe_num_microbatches_for_dynamic_slots()
+        _, _, probe_warmup, _ = get_pp_rank_microbatches(
+            probe_num_microbatches,
+            self.num_model_chunks,
+            microbatch_group_size_per_vp_stage,
+            False,
+            overlap_moe_expert_parallel_comm=self.config.overlap_moe_expert_parallel_comm,
+        )
+        probe_schedule_table = get_schedule_table(
+            probe_num_microbatches, self.num_model_chunks, microbatch_group_size_per_vp_stage
+        )
+        probe_order = convert_te_cuda_graph_schedule_table_to_order(
+            probe_warmup, self.num_model_chunks, probe_schedule_table
+        )
+        auto_num_slots = self._get_required_num_microbatch_slots_from_order(
+            probe_order, self.num_model_chunks
+        )
+        if self.pp_group is not None and self.pp_group.size() > 1:
+            auto_num_slots_tensor = torch.tensor(
+                [auto_num_slots], dtype=torch.int32, device=torch.cuda.current_device()
+            )
+            torch.distributed.all_reduce(
+                auto_num_slots_tensor, op=torch.distributed.ReduceOp.MAX, group=self.pp_group
+            )
+            auto_num_slots = int(auto_num_slots_tensor.item())
+        return auto_num_slots
+
+    def _join_capture_collectives(self):
+        """Take part in the collectives of a capture on a rank that has nothing to capture.
+
+        A pipeline stage can own no graphable layer (an embedding-only first stage, a loss-only
+        last stage). Its peers still run :meth:`_get_cuda_graph_input_data`, whose dynamic slot
+        inference reduces over the pipeline group; a rank that skipped the reduction would pair
+        its next pipeline-group collective (the packing scheduler's) with it.
+        """
+        if self.pp_group.size() == 1 and not self.config.overlap_moe_expert_parallel_comm:
+            return
+        if not self._should_use_dynamic_microbatch_slots():
+            return
+        microbatch_group_size_per_vp_stage = self.config.microbatch_group_size_per_vp_stage
+        if microbatch_group_size_per_vp_stage is None:
+            microbatch_group_size_per_vp_stage = self.pp_group.size()
+        self._agree_on_dynamic_microbatch_slots(microbatch_group_size_per_vp_stage)
+
     def _get_cuda_graph_input_data(self):
         """
         Create the CUDA Graph capturing input data.
@@ -3292,39 +3848,9 @@ class TECudaGraphHelper:
             ), "If PP is not enabled, there should be only one model chunk."
             self.num_microbatches = 1
         elif self._should_use_dynamic_microbatch_slots():
-            probe_num_microbatches = self._get_probe_num_microbatches_for_dynamic_slots()
-            from megatron.core.pipeline_parallel.schedules import (
-                get_pp_rank_microbatches as _probe_get_pp,
+            auto_num_slots = self._agree_on_dynamic_microbatch_slots(
+                microbatch_group_size_per_vp_stage
             )
-            from megatron.core.pipeline_parallel.schedules import (
-                get_schedule_table as _probe_get_st,
-            )
-
-            _, _, _probe_warmup, _ = _probe_get_pp(
-                probe_num_microbatches,
-                self.num_model_chunks,
-                microbatch_group_size_per_vp_stage,
-                False,
-                overlap_moe_expert_parallel_comm=self.config.overlap_moe_expert_parallel_comm,
-            )
-            _probe_st = _probe_get_st(
-                probe_num_microbatches, self.num_model_chunks, microbatch_group_size_per_vp_stage
-            )
-            _probe_order = convert_schedule_table_to_order(
-                _probe_warmup, self.num_model_chunks, _probe_st
-            )
-            auto_num_slots = self._get_required_num_microbatch_slots_from_order(
-                _probe_order, self.num_model_chunks
-            )
-            pp_group = parallel_state.get_pipeline_model_parallel_group()
-            if pp_group is not None and pp_group.size() > 1:
-                auto_num_slots_tensor = torch.tensor(
-                    [auto_num_slots], dtype=torch.int32, device=torch.cuda.current_device()
-                )
-                torch.distributed.all_reduce(
-                    auto_num_slots_tensor, op=torch.distributed.ReduceOp.MAX, group=pp_group
-                )
-                auto_num_slots = int(auto_num_slots_tensor.item())
             (
                 dynamic_capture_num_microbatches,
                 runtime_num_microbatches,
@@ -3359,6 +3885,10 @@ class TECudaGraphHelper:
                 + (f', fallback_reason={fallback_reason}' if fallback_reason else ''),
             )
         else:
+            # Keep the source-batch bound when dp_balanced produces fewer packs.
+            # With a fixed source batch and MBS=1, each aligned packed schedule is
+            # a subsequence of this capture order, preserving the existing input
+            # buffer lifetimes without wrapping around the captured graph list.
             self.num_microbatches = get_num_microbatches()
 
         _, _, num_warmup_microbatches, _ = get_pp_rank_microbatches(
@@ -3371,7 +3901,7 @@ class TECudaGraphHelper:
         schedule_table = get_schedule_table(
             self.num_microbatches, self.num_model_chunks, microbatch_group_size_per_vp_stage
         )
-        order = convert_schedule_table_to_order(
+        order = convert_te_cuda_graph_schedule_table_to_order(
             num_warmup_microbatches, self.num_model_chunks, schedule_table
         )
         log_on_each_pipeline_stage(
@@ -3381,6 +3911,36 @@ class TECudaGraphHelper:
             level=logging.DEBUG,
             msg=f'Rank {torch.distributed.get_rank()}: ORDER {order}',
         )
+        if getattr(self.config, "moe_paged_stash", False) and is_chunk_wise_cuda_graph(self.config):
+            # The stash sized its page buffers from the first eager iteration, which may have
+            # kept fewer microbatches in flight than the order the graphs are captured for:
+            # compare the capture order with the order of the same schedule for the
+            # microbatches that iteration ran.
+            from megatron.core.transformer.moe.paged_stash import (
+                PagedStashManager,
+                paged_stash_reserve_for_capture_order,
+            )
+
+            discovery_order = None
+            discovered_microbatches, _ = PagedStashManager.get_instance().discovered_microbatches()
+            if discovered_microbatches > 0:
+                _, _, discovery_warmup_microbatches, _ = get_pp_rank_microbatches(
+                    discovered_microbatches,
+                    self.num_model_chunks,
+                    microbatch_group_size_per_vp_stage,
+                    forward_only=False,
+                    p2p_communicator=self.p2p_communicator,
+                )
+                discovery_order = convert_te_cuda_graph_schedule_table_to_order(
+                    discovery_warmup_microbatches,
+                    self.num_model_chunks,
+                    get_schedule_table(
+                        discovered_microbatches,
+                        self.num_model_chunks,
+                        microbatch_group_size_per_vp_stage,
+                    ),
+                )
+            paged_stash_reserve_for_capture_order(order, discovery_order, self.config)
         chunk_id_list = None
         if self.config.overlap_moe_expert_parallel_comm:
             wgrad_in_graph_scope = CudaGraphModule.attn in self.config.cuda_graph_modules or (
@@ -3389,7 +3949,7 @@ class TECudaGraphHelper:
                 and not self.config.moe_shared_expert_overlap
             )
             capture_wgrad_graph = self.config.delay_wgrad_compute and wgrad_in_graph_scope
-            order, chunk_id_list = get_overlap_moe_expert_parallel_comm_order(
+            order, chunk_id_list = get_te_cuda_graph_overlap_moe_expert_parallel_comm_order(
                 order, self.num_layers_per_chunk, capture_wgrad_graph
             )
             self.num_layers_per_chunk = [1] * sum(self.num_layers_per_chunk)
@@ -3449,6 +4009,33 @@ class TECudaGraphHelper:
                 # _validate_mhc_static_hidden_inputs() enforces the window-disjointness
                 # invariant after capture.
                 kwargs['_reuse_graph_input_output_buffers'] = True
+            if is_te_min_version("2.19.0"):
+                # MCore consumes parameter gradients through its accumulation hooks during each
+                # replay, before TE can overwrite the static buffers on a later replay.
+                kwargs['clone_param_grads_on_return'] = False
+
+            if is_chunk_wise_cuda_graph(self.config):
+                from transformer_engine.pytorch.graph import make_graphed_callables
+
+                te_parameters = inspect.signature(make_graphed_callables).parameters
+                # One process-wide pool: the optimizer step graph (optimizer_cuda_graph) is
+                # captured into the same pool and reuses the blocks the chunk graphs leave idle.
+                # Pool blocks are keyed by the allocating stream, so create_cudagraphs runs
+                # TE's capture on the same stream as that graph. Only the optimizer graph's
+                # transient tensors live in the pool: the optimizer's first step, which
+                # allocates its state, always runs eagerly (OptimizerCudaGraphWrapper).
+                if 'pool' in te_parameters and getattr(
+                    self.config, "cuda_graph_use_single_mempool", True
+                ):
+                    from megatron.core.full_cuda_graph import (
+                        get_shared_graph_pool,
+                        release_shared_graph_pool,
+                    )
+
+                    # A capture round is the first user of its pool: never capture into the
+                    # handle of an earlier round, whose graphs may be gone.
+                    release_shared_graph_pool()
+                    kwargs['pool'] = get_shared_graph_pool()
 
             if sample_kwargs:
                 kwargs['sample_kwargs'] = sample_kwargs
@@ -3461,6 +4048,14 @@ class TECudaGraphHelper:
                 # since TE currently uses fp8_autocast for both FP8 and FP4 quantization
 
                 def _get_fp8_enabled():
+                    if is_chunk_wise_cuda_graph(self.config):
+                        # Per-layer FP8/BF16 selection happens inside the block forward; the
+                        # outer TE context only enables the quantization bookkeeping. A
+                        # post-process block without quantized modules gets none, as in eager.
+                        return tuple(
+                            callable._chunk_graph_has_quantized_modules()
+                            for callable in self.flattened_callables
+                        )
                     if is_te_min_version("2.8.0"):
                         from megatron.core.fp8_utils import is_first_last_bf16_layer
 
@@ -3539,6 +4134,23 @@ class TECudaGraphHelper:
         # TE executes real eager warmups before recording its graphs. Discard any metric writes
         # while retaining the fixed storage and process-group metadata used by graph replay.
         dsa_logging.DSAIndexerLossLoggingHelper.clean_loss_in_tracker(preserve_groups=True)
+        if is_chunk_wise_cuda_graph(self.config):
+            # A captured post-process block accumulated the MTP loss of those warmups as well.
+            from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+
+            MTPLossLoggingHelper.clean_loss_in_tracker()
+            # The warmups also ran the MoE dispatch on the constant sample inputs, where every
+            # token takes the same route: a rank capacity that real batches respect can
+            # overflow there, and the dispatcher's over-budget flag accumulates until reset.
+            for model_chunk in self.model:
+                for module in model_chunk.modules():
+                    token_dispatcher = getattr(module, "token_dispatcher", None)
+                    if hasattr(token_dispatcher, "reset_over_budget"):
+                        token_dispatcher.reset_over_budget()
+                    if getattr(module, "_accumulate_max_attn_logits_in_place", False):
+                        # The max attention logit that QK clipping reads after the next step
+                        # must not include the constant sample inputs of the capture.
+                        module.current_max_attn_logits = None
         reset_model_temporary_tensors(self.config, self.model)
 
     def _finish_capturing(self, start_time):
@@ -3581,12 +4193,17 @@ class TECudaGraphHelper:
             self.config.moe_paged_stash
             and is_whole_moe_cuda_graph_scope(self.config.cuda_graph_modules)
             and has_local_moe_layer
+            # Chunk callables capture with the runtime-keyed stash instead of TE's per-layer
+            # capture order (see paged_stash_prepare_for_cuda_graph_capture).
+            and not is_chunk_wise_cuda_graph(self.config)
         )
 
     def create_cudagraphs(self):
         """
         Capture CUDA Graphs per TransformerLayer per microbatch.
         """
+        from transformer_engine.pytorch.graph import make_graphed_callables
+
         validate_moe_cuda_graph_support(self.config)
         if self._captures_dsa_metric_writes:
             dsa_metric_tracker = dsa_logging.DSAIndexerLossLoggingHelper.tracker
@@ -3594,6 +4211,13 @@ class TECudaGraphHelper:
                 raise RuntimeError(
                     "DSA metric tracker must be initialized before CUDA Graph capture."
                 )
+        # getattr: unit tests drive this entry point with stand-in configs.
+        if getattr(self.config, "moe_paged_stash", False) and is_chunk_wise_cuda_graph(self.config):
+            from megatron.core.transformer.moe.paged_stash import (
+                paged_stash_prepare_for_cuda_graph_capture,
+            )
+
+            paged_stash_prepare_for_cuda_graph_capture(self.config)
         start_time = self._start_capturing()
 
         if not self.flattened_callables:
@@ -3602,9 +4226,15 @@ class TECudaGraphHelper:
             logger.warning(
                 'TECudaGraphHelper: No graphable layers found. Skipping CUDA graph capture.'
             )
+            self._join_capture_collectives()
         else:
             # Prepare CUDA Graph capturing input data and call `make_graphed_callables`.
-            sample_args, kwargs = self._get_cuda_graph_input_data()
+            try:
+                sample_args, kwargs = self._get_cuda_graph_input_data()
+            except BaseException:
+                # A callable that cannot be captured is refused while its sample is built.
+                _set_capture_end()
+                raise
             sample_kwargs = kwargs.get('sample_kwargs', [])
             route_arenas = self._canonicalize_graph_dynamic_route_inputs(sample_kwargs)
             if self.config.sequence_parallel:
@@ -3613,8 +4243,28 @@ class TECudaGraphHelper:
                 rng_context = nullcontext()
             from megatron.core.transformer.moe.paged_stash import paged_stash_te_graph_capture
 
+            if 'pool' in kwargs:
+                from megatron.core.full_cuda_graph import capture_te_graphs_on_shared_stream
+
+                shared_stream_context = capture_te_graphs_on_shared_stream()
+            else:
+                shared_stream_context = nullcontext()
+            if is_chunk_wise_cuda_graph(self.config) and hasattr(
+                torch.autograd.graph, 'set_override_stale_capture_stream'
+            ):
+                # The eager warm-up steps can keep AccumulateGrad nodes alive on their stream
+                # (any tensor of an earlier forward that a module still references keeps that
+                # forward's autograd graph), and a whole-block capture runs the backward of
+                # every parameter of the block. As in the local and full-iteration captures,
+                # let autograd redirect those stale references to the capturing stream; the
+                # process-global setting stays enabled for the same reason as there.
+                torch.autograd.graph.set_override_stale_capture_stream(True)
+            _forget_what_earlier_graphs_addressed(self.flattened_callables)
             with (
+                self._te_capture_scope(),
                 rng_context,
+                shared_stream_context,
+                capture_constants(self),
                 paged_stash_te_graph_capture(
                     self._should_enable_paged_stash_capture(),
                     order=kwargs['_order'],
@@ -3626,6 +4276,12 @@ class TECudaGraphHelper:
                 )
             self._validate_mhc_static_hidden_inputs(sample_args)
 
+            # The returned callables can outlive this helper. Share the capture's
+            # constants with those actual graph owners instead of retaining them here.
+            constants = _CudagraphGlobalRecord.capture_constants.pop(self)
+            for graph in graphs:
+                _CudagraphGlobalRecord.capture_constants[graph] = constants
+
             # Push the captured graphs to the corresponding TransformerBlock.
             # Only the direct-write arena consumes these handles. Every other
             # configuration would retain num_microbatches static input tensors
@@ -3634,7 +4290,7 @@ class TECudaGraphHelper:
             num_layers_accumulated = 0
             for layers in self.callables_per_chunk:
                 for layer_number, layer in enumerate(layers):
-                    layer.cuda_graphs = []
+                    layer.te_cuda_graphs = []
                     static_hidden_inputs = []
                     for batch_number in range(self.num_microbatches):
                         if self.config.overlap_moe_expert_parallel_comm:
@@ -3647,7 +4303,7 @@ class TECudaGraphHelper:
                                 + batch_number * len(layers)
                                 + layer_number
                             )
-                        layer.cuda_graphs.append(graphs[graph_idx])
+                        layer.te_cuda_graphs.append(graphs[graph_idx])
                         # TE may rebind sample inputs while optimizing
                         # graph-buffer reuse, so retain the final fixed-address
                         # surface only after make_graphed_callables() has
@@ -3665,6 +4321,10 @@ class TECudaGraphHelper:
             # pair for each chunk/slot, while rejecting a split pair or cross-slot alias,
             # before exposing the fixed addresses to eager block-level staging.
             self._attach_graph_dynamic_route_arenas(sample_kwargs, route_arenas)
+
+            for block in self.flattened_callables:
+                if getattr(block, 'is_cuda_graph_chunk_callable', False):
+                    block.keep_what_the_graphs_address()
 
             self._graphs_created = True
 
@@ -3686,20 +4346,38 @@ class TECudaGraphHelper:
         """
         assert self._graphs_created, "No CUDA Graphs were created to delete."
 
+        torch.cuda.synchronize()
+
         graph_resettable = is_te_min_version("2.10.0")
         graphs_reset, graphs_not_reset = 0, 0
         for layers in self.callables_per_chunk:
             for layer in layers:
-                for graph in layer.cuda_graphs:
+                for graph in layer.te_cuda_graphs:
                     if graph_resettable:
                         graph.reset()
+                        release_capture_constants(graph)
                         graphs_reset += 1
                     else:
                         graphs_not_reset += 1
-                layer.cuda_graphs = []
-                layer.cuda_graph_manual_hooks = []
+                layer.te_cuda_graphs = []
+                layer.te_cuda_graph_manual_hooks = []
                 layer.clear_te_cuda_graph_static_hidden_inputs()
+                layer._after_te_cuda_graphs_deleted()
+            _forget_what_earlier_graphs_addressed(layers)
         self._clear_graph_dynamic_route_arenas()
+        if is_chunk_wise_cuda_graph(self.config):
+            # The chunk graphs were captured into the process-wide shared pool; a later capture
+            # round must not reuse that pool id (see release_shared_graph_pool).
+            from megatron.core.full_cuda_graph import release_shared_graph_pool
+
+            release_shared_graph_pool()
+            if self.config.fine_grained_activation_offloading:
+                from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+                    FineGrainedActivationOffloadingInterface as off_interface,
+                )
+
+                # The deleted graphs carried the offloads; eager forwards drive them again.
+                off_interface.release_block_capture()
 
         log_on_each_pipeline_stage(
             logger=logger,
@@ -3713,7 +4391,9 @@ class TECudaGraphHelper:
         self._graphs_created = False
 
 
-def convert_schedule_table_to_order(num_warmup_microbatches, num_model_chunks, schedule_table):
+def convert_te_cuda_graph_schedule_table_to_order(
+    num_warmup_microbatches, num_model_chunks, schedule_table
+):
     """Convert a tunable schedule lookup table to the te.make_graphed_callables() accepted
     order format. For example, the tunable schedule table for PP2 N3M5 with VP2 is as below:
     virtual_microbatch_id | 0 1 2 3 4 5 6 7 8 9
@@ -3739,7 +4419,9 @@ def convert_schedule_table_to_order(num_warmup_microbatches, num_model_chunks, s
     return order
 
 
-def get_overlap_moe_expert_parallel_comm_order(order, num_layers_per_chunk, capture_wgrad_graph):
+def get_te_cuda_graph_overlap_moe_expert_parallel_comm_order(
+    order, num_layers_per_chunk, capture_wgrad_graph
+):
     """
     This functions gets the order for overlap_moe_expert_parallel_comm schedule for the original
     chunk-wise order list. Each chunk is transformered to chunks with only 1 layer so that
@@ -3844,16 +4526,19 @@ def get_overlap_moe_expert_parallel_comm_order(order, num_layers_per_chunk, capt
 
 
 # ---------------------------------------------------------------------------
-# set_current_microbatch: sets per-layer microbatch index for TE graph replay
+# set_current_microbatch: sets the generic per-layer microbatch index
 # ---------------------------------------------------------------------------
 
 
 def set_current_microbatch(model, microbatch_id):
-    """Set the current microbatch on all layers that use TE CUDA graph replay.
+    """Set the current microbatch on decoder blocks and layers, then on TE graph layers.
 
-    current_microbatch is read by _te_cuda_graph_replay to select the
-    correct graph index.  This helper is called from the pipeline-parallel
-    schedule before each forward step.
+    ``current_microbatch`` is backend-independent: attention-residual VPP source caching
+    reads it from the first local layer, and the graph-dynamic TE CUDA Graph route-metadata
+    arenas read it from the owning block. It is therefore set on every decoder, MTP and
+    vision-decoder layer and on their blocks. This helper then calls
+    ``set_te_cuda_graph_current_microbatch`` so TE graph replay selects the same graph index.
+    It is called from the pipeline-parallel schedule before each forward step.
     """
     decoder_exists = True
     model_with_decoder = None
@@ -3864,6 +4549,12 @@ def set_current_microbatch(model, microbatch_id):
     except RuntimeError:
         decoder_exists = False
     if decoder_exists and model_with_decoder is not None:
+        if is_chunk_wise_cuda_graph(
+            getattr(model_with_decoder.decoder, 'config', None)
+        ) and hasattr(model_with_decoder, 'language_model'):
+            # A wrapper around the language model (TECudaGraphHelper captures the wrapped
+            # model's callables): its post-process block has to follow the microbatch as well.
+            model_with_decoder = model_with_decoder.language_model
         model_with_decoder.decoder.current_microbatch = microbatch_id
         for layer in model_with_decoder.decoder.layers:
             layer.current_microbatch = microbatch_id
@@ -3876,13 +4567,9 @@ def set_current_microbatch(model, microbatch_id):
                 mtp_model_layer.current_microbatch = microbatch_id
                 for inner_layer in getattr(mtp_model_layer, 'layers', []):
                     inner_layer.current_microbatch = microbatch_id
+        if getattr(model_with_decoder, 'postprocess_block', None) is not None:
+            model_with_decoder.postprocess_block.current_microbatch = microbatch_id
 
-    # Also set current_microbatch on vision encoder layers so that
-    # _te_cuda_graph_replay selects the correct graph index. Without this,
-    # vision layers always use graph 0 (since current_microbatch defaults to 0),
-    # causing all microbatch forwards to overwrite the same static buffers.
-    # When backward runs for earlier microbatches, the buffers contain stale
-    # data from later forwards, producing NaN gradients.
     try:
         model_with_vision = get_attr_wrapped_model(
             model, "vision_model", allow_none=True, return_model_obj=True
@@ -3896,13 +4583,15 @@ def set_current_microbatch(model, microbatch_id):
             for layer in vision_model.decoder.layers:
                 layer.current_microbatch = microbatch_id
 
+    set_te_cuda_graph_current_microbatch(model, microbatch_id)
+
 
 # ---------------------------------------------------------------------------
 # Vision encoder CUDA graph helpers
 # ---------------------------------------------------------------------------
 
 
-def _wrap_graph_for_vision(graph_fn):
+def _wrap_te_cuda_graph_for_vision(graph_fn):
     """Wrap a graphed callable to filter out None outputs.
 
     During make_graphed_callables warmup, vision encoder layers go through their
@@ -3924,7 +4613,7 @@ def _wrap_graph_for_vision(graph_fn):
     return wrapped
 
 
-def get_vision_cuda_graph_seq_length(vision_config, default_seq_length: int = 4096) -> int:
+def get_vision_te_cuda_graph_seq_length(vision_config, default_seq_length: int = 4096) -> int:
     """Calculate the sequence length for vision encoder CUDA graphs.
 
     For vision encoders, the sequence length depends on:
@@ -4025,7 +4714,7 @@ class VisionTECudaGraphHelper(TECudaGraphHelper):
                 self.vision_model.decoder, 'layers'
             ):
                 for layer in self.vision_model.decoder.layers:
-                    if _layer_is_graphable(layer, self.config):
+                    if _te_cuda_graph_layer_is_graphable(layer, self.config):
                         vision_layers.append(layer)
 
         if vision_layers:
@@ -4070,13 +4759,15 @@ class VisionTECudaGraphHelper(TECudaGraphHelper):
     def _finish_capturing(self, start_time):
         """
         Before calling super()._finish_capturing, wrap the captured graphs with
-        _wrap_graph_for_vision to filter None from (output, None) tuples so that
+        _wrap_te_cuda_graph_for_vision to filter None from (output, None) tuples so that
         _te_cuda_graph_replay's len == 1 assertion passes.
         """
         # Wrap the captured graphs before finishing
         for layer in self.flattened_callables:
-            if hasattr(layer, 'cuda_graphs'):
-                layer.cuda_graphs = [_wrap_graph_for_vision(g) for g in layer.cuda_graphs]
+            if hasattr(layer, 'te_cuda_graphs'):
+                layer.te_cuda_graphs = [
+                    _wrap_te_cuda_graph_for_vision(g) for g in layer.te_cuda_graphs
+                ]
 
         super()._finish_capturing(start_time)
 

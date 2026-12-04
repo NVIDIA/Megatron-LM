@@ -31,6 +31,7 @@ from .api import (
 from .pass_at_evaluation_agent import PassAtEvaluationAgent
 
 
+@EvaluationResponse.register_subclass
 class RewardOnlyEvaluationResponse(EvaluationResponse[RewardEvaluationResult]):
     type_name: str = 'RewardOnlyEvaluationResponse'
 
@@ -191,9 +192,7 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
                 ],
                 env_id=self.env_id,
                 problem_id=problem_id,
-                policy_epoch=[r.policy_epoch for r in responses],
-                kv_cache_epoch=[r.kv_cache_epoch for r in responses],
-                num_evictions=[r.num_evictions for r in responses],
+                completion_ids=[r.completion_id for r in responses],
             )
         else:
             return Rollout(
@@ -201,9 +200,6 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
                 reward=reward,
                 env_id=self.env_id,
                 problem_id=problem_id,
-                policy_epoch=[r.policy_epoch for r in responses],
-                kv_cache_epoch=[r.kv_cache_epoch for r in responses],
-                num_evictions=[r.num_evictions for r in responses],
             )
 
     async def get_rollout_response(
@@ -227,7 +223,16 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
     async def prepare_group_rollout(self, request: GroupedRolloutRequest) -> GroupRolloutParams:
 
         prompt, golden = await self.get_prompt(validation=request.validation)
+        return self.group_rollout_params(request, prompt=prompt, golden=golden)
 
+    def group_rollout_params(
+        self,
+        request: RolloutRequest | GroupedRolloutRequest,
+        *,
+        prompt: str | list[LLMChatMessage],
+        golden: Any,
+    ) -> GroupRolloutParams:
+        """The params for one group's rollouts on an already sampled prompt."""
         # Every rollout runs as a (possibly multi-turn) episode over the group's shared prompt.
         return GroupRolloutParams(
             run_episode=functools.partial(self._run_episode, request, prompt=prompt, golden=golden),

@@ -1,4 +1,4 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
 """Megatron optimizer."""
 
@@ -7,6 +7,7 @@ import logging
 import math
 import warnings
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from itertools import chain
 from logging import getLogger
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -39,14 +40,18 @@ except ImportError:
 
 from .. import parallel_state, tensor_parallel
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
-from ..dist_checkpointing.mapping import ShardedStateDict
+from ..dist_checkpointing.mapping import LocalNonpersistentObject, ShardedStateDict
 from ..dist_checkpointing.optimizer import (
     get_param_id_to_sharded_param_map,
     make_sharded_optimizer_tensor,
     optim_state_to_sharding_state,
 )
 from ..dist_checkpointing.utils import add_prefix_for_sharding
-from ..fp8_utils import copy_back_gathered_bf16_into_fp8_param, is_float8tensor
+from ..fp8_utils import (
+    is_blockwise_float8tensor,
+    is_mxfp8tensor,
+    requantize_whole_params_from_high_precision,
+)
 from ..optimizer_param_scheduler import ParamGroupOverride as _ParamGroupOverride
 from ..transformer.module import param_is_not_shared
 from ..utils import log_single_rank
@@ -97,17 +102,180 @@ def _multi_tensor_copy_this_to_that(
             that_.copy_(this_)
 
 
+# Per-group keys used to uniquely identify a param_group during save/load matching.
+# Used by ``DistributedOptimizer.load_state_dict`` and
+# ``MegatronOptimizer._filter_and_reorder_param_groups`` to map saved param_groups
+# onto current param_groups by behavioral equivalence.
+#
+# This MUST cover every per-group field that influences scheduler or optimizer behavior;
+# otherwise two groups that differ only in a missing key (e.g. ``max_lr``) will collide
+# in the matching dict and one will silently overwrite the other on load. That's a
+# correctness bug: the load returns silently but the LR/WD applied at the next
+# optimizer step is wrong, leading to loss explosion on a converged-enough model.
+#
+# Source of truth for the user-overridable fields is
+# :class:`megatron.core.optimizer_param_scheduler.ParamGroupOverride` (the keys the
+# scheduler reads from each param_group via ``param_group.get(...)``):
+# ``max_lr``, ``min_lr``, ``start_wd``, ``end_wd``, ``wd_mult``, ``optimizer``.
+# We pull those keys directly from that TypedDict's annotations so future
+# additions to ``ParamGroupOverride`` automatically extend the identifier.
+#
+# The remaining keys (``lr_mult``, ``is_expert_parallel``, ``is_decoupled_lr``) are
+# structural flags set by ``_get_param_groups`` (in this module's ``__init__.py``)
+# on every param_group at construction time. They aren't part of ``ParamGroupOverride``
+# (users don't override them directly; they're implied by ``decoupled_lr`` config and
+# expert-parallel sharding), so we list them explicitly.
 def _param_group_override_keys() -> tuple[str, ...]:
-    """Return every field declared on ``ParamGroupOverride``."""
+    """Return every field declared on ``ParamGroupOverride``.
+
+    For any TypedDict, ``__annotations__.keys() == __required_keys__ | __optional_keys__``
+    - the (required, optional) pair is just a *partition* of the declared set
+    based on the TypedDict's totality choice and any ``Required[]`` /
+    ``NotRequired[]`` wrappers. We want the whole declared set, regardless of
+    how it's partitioned, so we read ``__annotations__`` directly. Reading just
+    one side of the partition would silently miss fields if a future maintainer
+    flipped totality or introduced wrappers:
+
+        total=False (current):  optional={max_lr, min_lr, ...}, required={}
+        total=True:             required={max_lr, min_lr, ...}, optional={}
+        mixed Required/NotRequired:  fields split between the two sides
+    """
     return tuple(sorted(_ParamGroupOverride.__annotations__.keys()))
 
 
 param_group_identifier_keys = (
+    # Per-group user-overridable keys (single source of truth: ParamGroupOverride).
+    # The scheduler reads ``max_lr``/``min_lr`` in ``get_lr`` and ``start_wd``/``end_wd``
+    # in ``get_wd``; ``wd_mult`` is multiplied into ``weight_decay`` in ``step``;
+    # ``optimizer`` selects per-group optimizer class.
     *_param_group_override_keys(),
+    # Optimizer-side structural flags (not user-overridable via ParamGroupOverride):
     'lr_mult',
     'is_expert_parallel',
     'is_decoupled_lr',
+    # DSA: indexer groups must not collide with non-indexer groups on load.
+    'is_dsa_indexer',
 )
+
+
+def get_param_group_identifier_value(param_group: Dict, key: str):
+    """Return a parameter-group identifier value with backward-compatible defaults."""
+    if key in param_group:
+        return param_group[key]
+    pre_key = f"pre_{key}"
+    if pre_key in param_group:
+        return param_group[pre_key]
+    if key == 'is_dsa_indexer':
+        # Pre-DSA checkpoints lack the key; False keeps them matching non-indexer groups.
+        return False
+    # Upstream treats missing and explicit None as equivalent when matching groups.
+    return None
+
+
+def get_param_group_identifier_tuple(param_group: Dict) -> tuple:
+    """Return the tuple used to match optimizer parameter groups across checkpoints."""
+    return tuple(
+        get_param_group_identifier_value(param_group, key) for key in param_group_identifier_keys
+    )
+
+
+_IS_DSA_INDEXER_INDEX = param_group_identifier_keys.index('is_dsa_indexer')
+
+_PRE_SPLIT_CHECKPOINT_HINT = (
+    "\n\nThis looks like a checkpoint written before the DSA indexer was given its own "
+    "parameter group: it has one group where there are now two, so the indexer group "
+    "matches nothing. The distributed optimizer loads these by letting both of today's "
+    "groups inherit the single saved one; this optimizer cannot, because it also takes the "
+    "saved group's parameter *ordering*, and the saved ordering interleaves indexer and "
+    "backbone parameters that are now partitioned. Load with --use-distributed-optimizer, "
+    "or start from fresh optimizer state."
+)
+
+
+def _is_dsa_indexer_identifier(identifier: tuple) -> bool:
+    """Whether this identifier names the indexer half of the DSA parameter-group split."""
+    return bool(identifier[_IS_DSA_INDEXER_INDEX])
+
+
+def _missing_param_group_message(identifier: tuple, saved_groups: Dict[tuple, Dict]) -> str:
+    """The 'no such group' error, listing what the checkpoint did contain."""
+    available_keys = '\n'.join(str(k) for k in saved_groups.keys())
+    return (
+        f"Could not find parameter group with key {identifier} in loaded checkpoint.\n"
+        f"Available keys:\n{available_keys}\n"
+        f"Parameter group key definition: {param_group_identifier_keys}"
+    )
+
+
+PRE_SPLIT_PARAM_INDEX_ATTR = 'pre_split_param_index'
+
+
+def _expand_pre_split_param_groups(
+    current_groups: List[Dict], needed_groups: List[tuple], saved_groups: Dict[tuple, Dict]
+) -> List[Dict]:
+    """Rebuild the one saved group into the several the optimizer now has.
+
+    A checkpoint written before the indexer split numbered its parameters over a grouping
+    that no longer exists, and torch matches saved state to live parameters by flattened
+    position. Handing each of today's groups the saved numbers of *its own* parameters makes
+    those positions agree again, so every parameter is given back its own state.
+
+    The numbers are read off the parameters, where ``_tag_pre_split_param_index`` put them
+    when the groups were built -- see there for why they cannot be derived at this point.
+    """
+    final_groups = []
+    for group, identifier in zip(current_groups, needed_groups):
+        source = find_saved_param_group(identifier, saved_groups)
+        if source is None:
+            message = _missing_param_group_message(identifier, saved_groups)
+            if _is_dsa_indexer_identifier(identifier):
+                message += _PRE_SPLIT_CHECKPOINT_HINT
+            raise ValueError(message)
+
+        indices = [getattr(p, PRE_SPLIT_PARAM_INDEX_ATTR, None) for p in group['params']]
+        if any(index is None for index in indices):
+            raise ValueError(
+                _missing_param_group_message(identifier, saved_groups)
+                + "\n\nThis checkpoint has fewer parameter groups than the optimizer, which "
+                "needs each parameter's index under the earlier grouping to pair the saved "
+                "state back up. These parameters were not tagged with one, so the checkpoint "
+                "cannot be matched; start from fresh optimizer state."
+            )
+        final_groups.append({**source, 'params': indices})
+
+    assigned = [index for group in final_groups for index in group['params']]
+    if sorted(assigned) != list(range(len(assigned))):
+        raise ValueError(
+            f"Pre-split parameter indices do not form a contiguous numbering "
+            f"(got {len(set(assigned))} distinct of {len(assigned)}); they do not describe "
+            "a single earlier grouping and would pair the saved state up wrongly."
+        )
+    return final_groups
+
+
+def find_saved_param_group(identifier: tuple, saved_groups: Dict[tuple, Dict]) -> Optional[Dict]:
+    """Find the saved group for ``identifier``, falling back across the DSA indexer split.
+
+    A checkpoint written before the indexer had its own parameter group holds one group where
+    there are now two. Both of today's groups were carved out of that one and had identical
+    settings by construction, so either may inherit it -- including ``step``, which the
+    distributed optimizer asserts is uniform and which a group matched to nothing would
+    otherwise restart from zero.
+
+    Returns None when there is no match even after the fallback, leaving the caller to raise;
+    the parameters themselves are never taken from here, only the group's settings.
+    """
+    group = saved_groups.get(identifier)
+    if group is not None:
+        return group
+    if _is_dsa_indexer_identifier(identifier):
+        pre_split = (
+            identifier[:_IS_DSA_INDEXER_INDEX] + (False,) + identifier[_IS_DSA_INDEXER_INDEX + 1 :]
+        )
+        return saved_groups.get(pre_split)
+    return None
+
+
 MTP_GRAD_NORM_GROUP = 'mtp'
 GRAD_NORM_GROUP_ATTR = 'grad_norm_group'
 SEPARATE_GRAD_NORM_GROUPS = (MTP_GRAD_NORM_GROUP,)
@@ -137,12 +305,16 @@ def _is_separate_grad_norm_group(grad_norm_group: Optional[str]) -> bool:
 
 def copy_optimizer_param_metadata(destination: torch.Tensor, source: torch.Tensor) -> None:
     """Copy optimizer-relevant metadata when creating param views/copies."""
+    if hasattr(source, "muon_matrix_shape"):
+        destination.muon_matrix_shape = source.muon_matrix_shape
     if hasattr(source, 'allreduce'):
         destination.allreduce = source.allreduce
     if hasattr(source, 'shared'):
         destination.shared = source.shared
     if hasattr(source, GRAD_NORM_GROUP_ATTR):
         setattr(destination, GRAD_NORM_GROUP_ATTR, getattr(source, GRAD_NORM_GROUP_ATTR))
+    if hasattr(source, "is_word_embedding_parameter"):
+        destination.is_word_embedding_parameter = source.is_word_embedding_parameter
 
 
 class MegatronOptimizer(ABC):
@@ -182,6 +354,7 @@ class MegatronOptimizer(ABC):
         self._optimizer_state_offloader: ChunkedOptimizerStateOffloader | None = None
         self._defer_optimizer_state_prefetch_to_step = False
         self._defer_optimizer_master_offload_for_param_sync = False
+        self._last_dsa_split_grad_norms = None
 
     def enable_chunked_optimizer_state_offload(
         self,
@@ -254,7 +427,10 @@ class MegatronOptimizer(ABC):
     def prefetch_optimizer_state_for_gradient_finalization(self) -> None:
         """Start the optimizer prefetch that may overlap gradient finalization."""
 
-        self.prefetch_optimizer_state_for_step()
+        if self._defer_optimizer_state_prefetch_to_step:
+            self.prefetch_optimizer_master_weights_for_step()
+        else:
+            self.prefetch_optimizer_state_for_step()
 
     def prefetch_optimizer_master_weights_for_step(self) -> None:
         """Prefetch master weights without restoring an optimizer-state chunk."""
@@ -312,8 +488,65 @@ class MegatronOptimizer(ABC):
                     params.append(param)
         return params
 
+    def get_dsa_split_parameters(self) -> Tuple[List[torch.nn.Parameter], List[torch.nn.Parameter]]:
+        """Get optimizer-owned parameters split into DSA indexer and non-indexer buckets."""
+        indexer_params = []
+        non_indexer_params = []
+        if hasattr(self.optimizer, 'param_groups'):
+            for param_group in self.optimizer.param_groups:
+                target_params = (
+                    indexer_params
+                    if param_group.get('is_dsa_indexer', False)
+                    else non_indexer_params
+                )
+                target_params.extend(param_group['params'])
+        return indexer_params, non_indexer_params
+
     def prepare_model_params_for_param_sync(self) -> None:
-        """Stage optimizer-owned model params before an explicit DDP param sync."""
+        """Stage optimizer-owned model params before an explicit DDP param sync.
+
+        Non-DistOpt LayerWise children stage fp8 weights from their fp32 masters inside
+        the DDP all-gather, so any master offloaded to CPU must be resident before the
+        caller's ``start_param_sync(force_sync=True)``. No-op without an offloader.
+        """
+        self.ensure_master_weights_for_param_sync()
+
+    def _stage_model_params_from_main_params(self) -> None:
+        """Re-derive this optimizer's model params from its FP32 main params.
+
+        Does not zero any shared buffer and does not all-gather; both are the caller's
+        responsibility so that optimizers sharing a DDP model chunk can be staged together.
+        See :meth:`quantize_and_sync_model_params_from_main_params`.
+        """
+        return
+
+    @torch.no_grad()
+    def quantize_and_sync_model_params_from_main_params(self) -> None:
+        """Re-derive the model params from the main params, then all-gather them.
+
+        Runs the same main-to-model copy an optimizer step performs, quantizing where the
+        model params are quantized, and follows it with a *synchronous* param all-gather.
+        Exposed so it can be run after the main params are restored from a checkpoint.
+
+        Not for use inside the training loop: the all-gather is forced synchronous and would
+        defeat the overlapped param gather. The training loop reaches the same copy through
+        :meth:`step_with_ready_grads`.
+
+        Quantized model params (MXFP8, NVFP4) are stored dequantized and carry no block
+        scales, so loading them re-quantizes a value that has already been through one
+        quantization round trip, which need not land on the same block scales the saving job
+        chose from its main params. Re-deriving the model params from those main params
+        reproduces the saved weights exactly.
+        """
+        self._stage_model_params_from_main_params()
+
+    def _sync_unbuffered_model_params(self) -> None:
+        """Gather the model params that this optimizer publishes without DDP bucket groups.
+
+        :meth:`ChainedOptimizer.quantize_and_sync_model_params_from_main_params` calls this
+        temporary hook after every member has staged its params. Compact LayerWise then
+        publishes the params DDP skips in ``_ParamAndGradBucketGroup.param_sync_via_bucket_group``.
+        """
         return
 
     def _filter_grads_for_norm(
@@ -331,6 +564,7 @@ class MegatronOptimizer(ABC):
           - should not be a replica due to tensor model parallelism.
           - should not be a replica due to (expert) generalized tensor parallelism.
         """
+
         grads_for_norm = []
         for param in params:
             if param_filter is not None and not param_filter(param):
@@ -360,7 +594,11 @@ class MegatronOptimizer(ABC):
                 tp_group=getattr(self, 'tp_group', None),
                 expert_tp_group=getattr(self, 'expert_tp_group', None),
             )
-            is_not_gtp_duplicate = tensor_parallel.param_is_not_gtp_duplicate(param)
+            is_not_gtp_duplicate = tensor_parallel.param_is_not_gtp_duplicate(
+                param,
+                gtp_group=getattr(self, 'gtp_group', None),
+                expert_gtp_group=getattr(self, 'expert_gtp_group', None),
+            )
             if grad_not_none and is_not_shared and is_not_tp_duplicate and is_not_gtp_duplicate:
                 grads_for_norm.append(grad)
         return grads_for_norm
@@ -407,6 +645,25 @@ class MegatronOptimizer(ABC):
             cache[grad_norm_group] = bool(flag.item() > 0)
         return cache[grad_norm_group]
 
+    @torch.no_grad()
+    def get_dsa_split_grad_norms(self) -> Tuple[float, float]:
+        """Compute pre-clip grad norms for DSA indexer and non-indexer buckets."""
+        indexer_params, non_indexer_params = self.get_dsa_split_parameters()
+        indexer_grads = self._filter_grads_for_norm(indexer_params)
+        non_indexer_grads = self._filter_grads_for_norm(non_indexer_params)
+        grad_stats_parallel_group = self.get_grad_stats_parallel_group()
+        indexer_grad_norm = get_grad_norm_fp32(
+            indexer_grads, grad_stats_parallel_group=grad_stats_parallel_group
+        )
+        non_indexer_grad_norm = get_grad_norm_fp32(
+            non_indexer_grads, grad_stats_parallel_group=grad_stats_parallel_group
+        )
+        return indexer_grad_norm, non_indexer_grad_norm
+
+    def get_last_dsa_split_grad_norms(self) -> Optional[Tuple[float, float]]:
+        """Return the last pre-clip DSA split grad norms, if separate clipping computed them."""
+        return self._last_dsa_split_grad_norms
+
     def get_grad_stats_parallel_group(self) -> torch.distributed.ProcessGroup:
         """Process group for reducing gradient statistics (num_zeros & norm).
 
@@ -438,8 +695,8 @@ class MegatronOptimizer(ABC):
         return True
 
     @torch.no_grad()
-    def get_grad_norm(self):
-        """Compute and return grad norm."""
+    def get_grad_norm(self) -> Union[float, torch.Tensor]:
+        """Return the gradient norm as a float or a single-element device tensor."""
         grads_for_norm = self.get_grads_for_grad_norm()
         total_norm = get_grad_norm_fp32(
             grads_for_norm, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
@@ -459,6 +716,20 @@ class MegatronOptimizer(ABC):
                 self.grad_norms_by_group[grad_norm_group] = group_grad_norm
         return self.grad_norms_by_group
 
+    def _uses_decoupled_grad(self, param_list) -> bool:
+        """Whether clip_grad_norm/count_zeros should read `.decoupled_grad` instead of `.grad`."""
+        if hasattr(param_list[0], "_mfsdp_parameter_group"):
+            # MFSDP v2 always reduces directly into `.grad`.
+            return False
+        if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            return True
+        if self.config.use_precision_aware_optimizer and getattr(
+            param_list[0], "__fsdp_param__", False
+        ):
+            # MFSDP v1 always uses decoupled_grad with FusedAdam.
+            return True
+        return False
+
     def clip_grad_norm(self, clip_grad: float) -> float:
         """Compute and return grad norm, also clip grads.
 
@@ -466,25 +737,12 @@ class MegatronOptimizer(ABC):
         norm and clipped independently using their group norm.
         """
         self.grad_norms_by_group = {}
-        params = self.get_parameters()
-        if params:
-            grads_for_norm = self.get_grads_for_grad_norm()
-        else:
-            grads_for_norm = []
-        grad_norm = get_grad_norm_fp32(
-            grads_for_norm, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
-        )
+        grad_norm = self.get_grad_norm()
 
+        params = self.get_parameters()
         if clip_grad > 0.0 and params:
             # Only reduce group grad norms when clipping can use them.
             self._compute_grad_norms_by_group()
-
-            def use_decoupled_grad(param_list):
-                return self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8 or (
-                    # Megatron-FSDP always uses decoupled_grad with FusedAdam.
-                    self.config.use_precision_aware_optimizer
-                    and getattr(param_list[0], "__fsdp_param__", False)
-                )
 
             main_params = []
             params_by_grad_norm_group = {}
@@ -499,7 +757,7 @@ class MegatronOptimizer(ABC):
                     main_params,
                     clip_grad,
                     grad_norm,
-                    use_decoupled_grad=use_decoupled_grad(main_params),
+                    use_decoupled_grad=self._uses_decoupled_grad(main_params),
                 )
             for grad_norm_group, grouped_params in params_by_grad_norm_group.items():
                 group_grad_norm = self.grad_norms_by_group.get(grad_norm_group)
@@ -509,9 +767,45 @@ class MegatronOptimizer(ABC):
                     grouped_params,
                     clip_grad,
                     group_grad_norm,
-                    use_decoupled_grad=use_decoupled_grad(grouped_params),
+                    use_decoupled_grad=self._uses_decoupled_grad(grouped_params),
                 )
         return grad_norm
+
+    def _maybe_store_dsa_split_grad_norms(self) -> None:
+        """Store pre-clip split grad norms for consistent logging when DSA groups exist."""
+        if not hasattr(self.optimizer, 'param_groups'):
+            return
+        if any(
+            param_group.get('is_dsa_indexer', False) for param_group in self.optimizer.param_groups
+        ):
+            self._last_dsa_split_grad_norms = self.get_dsa_split_grad_norms()
+
+    def clip_grad_norm_separate_dsa_indexer(self, clip_grad: float) -> float:
+        """Clip non-indexer and DSA indexer gradients with independent norms."""
+        indexer_params, non_indexer_params = self.get_dsa_split_parameters()
+        indexer_grad_norm, non_indexer_grad_norm = self.get_dsa_split_grad_norms()
+        self._last_dsa_split_grad_norms = (indexer_grad_norm, non_indexer_grad_norm)
+
+        indexer_clip_grad = self.config.dsa_indexer_clip_grad
+
+        # Per group: _uses_decoupled_grad reads param_list[0], so the answer belongs to the
+        # parameters rather than to the config alone.
+        if non_indexer_params and clip_grad > 0.0:
+            clip_grad_by_total_norm_fp32(
+                non_indexer_params,
+                clip_grad,
+                non_indexer_grad_norm,
+                self._uses_decoupled_grad(non_indexer_params),
+            )
+        if indexer_params and indexer_clip_grad > 0.0:
+            clip_grad_by_total_norm_fp32(
+                indexer_params,
+                indexer_clip_grad,
+                indexer_grad_norm,
+                self._uses_decoupled_grad(indexer_params),
+            )
+
+        return math.sqrt(indexer_grad_norm**2 + non_indexer_grad_norm**2)
 
     def count_zeros(self) -> float:
         """Count number of zeros in model's gradients."""
@@ -519,14 +813,11 @@ class MegatronOptimizer(ABC):
         return count_zeros_fp32(
             params,
             grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
-            use_decoupled_grad=self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
-            or (
-                # Megatron-FSDP always uses decoupled_grad with FusedAdam.
-                self.config.use_precision_aware_optimizer
-                and getattr(params[0], "__fsdp_param__", False)
-            ),
+            use_decoupled_grad=self._uses_decoupled_grad(params),
             tp_group=getattr(self, 'tp_group', None),
             expert_tp_group=getattr(self, 'expert_tp_group', None),
+            gtp_group=getattr(self, 'gtp_group', None),
+            expert_gtp_group=getattr(self, 'expert_gtp_group', None),
         )
 
     @abstractmethod
@@ -682,9 +973,10 @@ class MegatronOptimizer(ABC):
     def _filter_and_reorder_param_groups(
         current_groups: List[Dict], state_dict_groups: List[Dict]
     ) -> List[Dict]:
-        """Filter and reorder state_dict parameter groups to match current optimizer groups.
-        Keys used for matching align with those from _get_param_groups:
-        (wd_mult, lr_mult, is_expert_parallel, is_decoupled_lr)
+        """Pair each current param_group with its saved counterpart by identifier tuple.
+
+        Construction order isn't part of the checkpoint, so we match by a tuple of
+        per-group config (``param_group_identifier_keys``) rather than by position.
 
         Args:
             current_groups (List[Dict]): Parameter groups from the current optimizer instance.
@@ -698,30 +990,59 @@ class MegatronOptimizer(ABC):
         """
 
         def _identifier_for(group: dict) -> tuple:
-            identifier = []
+            out = []
             for key in param_group_identifier_keys:
+                # NeMo aliases ``wd_mult``/``lr_mult`` as ``pre_wd_mult``/``pre_lr_mult``.
                 if key in group:
-                    identifier.append(group[key])
+                    out.append(group[key])
                 elif f"pre_{key}" in group:
-                    identifier.append(group[f"pre_{key}"])
+                    out.append(group[f"pre_{key}"])
                 else:
-                    identifier.append(None)
-            return tuple(identifier)
+                    # Defer to the shared accessor, which the distributed optimizer also uses,
+                    # so the two paths cannot disagree about what a key absent from the
+                    # checkpoint means. It still treats a missing value as None in general --
+                    # but ``is_dsa_indexer`` reads as False, matching the group that has it
+                    # False. Returning None here instead meant every checkpoint written before
+                    # that key existed stopped matching on this path, including checkpoints of
+                    # models with no indexer at all, while matching fine on the other.
+                    out.append(get_param_group_identifier_value(group, key))
+            return tuple(out)
 
-        needed_groups = [_identifier_for(group) for group in current_groups]
-        params_in_state_dict_order = [group['params'] for group in state_dict_groups]
+        needed_groups = [_identifier_for(g) for g in current_groups]
+        params_in_state_dict_order = [g['params'] for g in state_dict_groups]
+        # Duplicate identifiers here silently clobber: two saved groups with the same tuple
+        # collapse to whichever was inserted last, and one current group inherits the wrong
+        # override state (``max_lr`` etc.). Params are unaffected — they come from the
+        # current optimizer below — but the next step runs at the wrong LR / WD. Adding the
+        # distinguishing field to ``param_group_identifier_keys`` is the fix. See
+        # ``test_filter_reorder_distinguishes_groups_by_max_lr``.
         loaded_groups_map = {_identifier_for(group): group for group in state_dict_groups}
+
+        # A pre-split checkpoint is missing one specific thing: the indexer group. Both of
+        # today's groups were carved out of a single group written before ``is_dsa_indexer``
+        # existed, so that saved group reads as False for the key and the indexer half of the
+        # split matches nothing. Ask for that group rather than comparing group counts: a
+        # count says only that something is absent, not what, and would send an unrelated
+        # mismatch down the reconstruction path.
+        if any(
+            _is_dsa_indexer_identifier(key) and key not in loaded_groups_map
+            for key in needed_groups
+        ):
+            return _expand_pre_split_param_groups(current_groups, needed_groups, loaded_groups_map)
+
+        # Every current group has to be in the checkpoint, and that is checked here rather
+        # than inside the loop below because the loop zips against the saved groups: a group
+        # missing from the checkpoint but positioned after the ones it does have would never
+        # be visited, and the short result would be rejected by torch several frames away
+        # with "loaded state dict has a different number of parameter groups" and no clue as
+        # to which group or why. A checkpoint with MORE groups is fine and intended -- the
+        # loop filters down to the ones the current optimizer has.
+        for key in needed_groups:
+            if key not in loaded_groups_map:
+                raise ValueError(_missing_param_group_message(key, loaded_groups_map))
 
         final_groups = []
         for key, params in zip(needed_groups, params_in_state_dict_order):
-            if key not in loaded_groups_map:
-                available_keys = '\n'.join(str(k) for k in loaded_groups_map.keys())
-                raise ValueError(
-                    f"Could not find parameter group with key {key} in loaded checkpoint.\n"
-                    f"Available keys:\n{available_keys}\n"
-                    f"Parameter group key definition: {param_group_identifier_keys}"
-                )
-
             # Update group's parameters to preserve state dict ordering
             group = loaded_groups_map[key]
             group['params'] = params
@@ -757,9 +1078,6 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
         super().__init__(optimizer, config, init_state_fn)
         self.grad_scaler = grad_scaler
 
-        # Tagged True by LayerWiseDistributedOptimizer on its non-DistOpt children.
-        self._layer_wise_non_distopt_child = False
-
         # None grad scaler is only supported for bf16.
         if self.grad_scaler is None:
             assert not self.config.fp16, 'fp16 expects a grad scaler.'
@@ -791,6 +1109,12 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
     def reload_model_params(self, state_dict=None):
         if self.param_groups:
             self._copy_model_params_to_main_params(state_dict=state_dict)
+
+    @override
+    def _stage_model_params_from_main_params(self) -> None:
+        if getattr(self, 'is_stub_optimizer', False):
+            return
+        self._copy_main_params_to_model_params()
 
     def _unscale_main_grads_and_check_for_nan(self):
 
@@ -881,6 +1205,9 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
         if timers is not None:
             timers('optimizer-inner-step').stop()
 
+        if not self.is_stub_optimizer:
+            self._post_optimizer_step()
+
         # Update params from main params.
         if timers is not None:
             timers('optimizer-copy-main-to-model-params', log_level=1).start(
@@ -888,30 +1215,27 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
             )
         if not self.is_stub_optimizer:
             # The reuse_grad_buf (fp8-param-gather) path stages master params into the DDP
-            # param buffer, which only DistributedOptimizer owns. Non-DistOpt LayerWise
-            # children (tagged ``_layer_wise_non_distopt_child``) and optimizers without the
-            # staging method must instead copy master -> model params so the forward sees the
-            # update.
-            if (
-                self.config.reuse_grad_buf_for_mxfp8_param_ag
-                and not self._layer_wise_non_distopt_child
-                and hasattr(self, "_copy_main_params_to_param_buffer")
+            # param buffer, which only DistributedOptimizer owns. Optimizers without it
+            # (e.g. LayerWiseDistributedOptimizer's Float16 base opts) must instead copy
+            # master -> model params so the forward sees the update.
+            if self.config.reuse_grad_buf_for_mxfp8_param_ag and hasattr(
+                self, "_copy_main_params_to_param_buffer"
             ):
                 # In the case of overlap_param_gather,
                 # copy is manually called in the training loop
                 if not self.config.overlap_param_gather:
                     self._copy_main_params_to_param_buffer()
             else:
-                # Non-DistOpt LayerWise children have no byte-shard param buffer to stage into
-                # (``_copy_main_params_to_param_buffer`` would raise), so even under reuse_grad_buf
-                # they copy fp32 master straight into model ``param.data`` (fp8 re-quantized in
-                # place, or bf16); the grad-buffer reuse applies to the later param-gather staging.
                 self._copy_main_params_to_model_params()
 
         if timers is not None:
             timers('optimizer-copy-main-to-model-params').stop()
 
         return True
+
+    def _post_optimizer_step(self) -> None:
+        """Apply transforms to updated main parameters before staging model copies."""
+        pass
 
     @torch.no_grad()
     def step(self):
@@ -928,7 +1252,12 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
                 barrier=self.config.barrier_with_L1_time
             )
         grad_norm = 0.0
-        if self.config.clip_grad > 0.0:
+        self._last_dsa_split_grad_norms = None
+        if self.config.dsa_indexer_clip_grad is not None:
+            if self.config.clip_grad > 0.0 or self.config.dsa_indexer_clip_grad > 0.0:
+                grad_norm = self.clip_grad_norm_separate_dsa_indexer(self.config.clip_grad)
+        elif self.config.clip_grad > 0.0:
+            self._maybe_store_dsa_split_grad_norms()
             grad_norm = self.clip_grad_norm(self.config.clip_grad)
         if timers is not None:
             timers('optimizer-clip-main-grad').stop()
@@ -1076,6 +1405,10 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         init_state_fn (Callable, optional): function to initialize state in the optimizer.
     """
 
+    # Temporary compact LayerWise policy: its children stage through BF16 so their local
+    # updates use the same rounding as the subsequent whole-parameter gather.
+    quantize_from_bf16_master = False
+
     def __init__(
         self,
         optimizer: torch.optim.Optimizer,
@@ -1109,16 +1442,22 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                         # float16 params:
                         if param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
                             float16_params_this_group.append(param)
-                            # Seed the fp32 master from the high-precision pre-quantization init
-                            # for fp8 params (not the lossy fp8 dequant), matching DistOpt so
-                            # fp8_param_gather ON/OFF hold an identical master at iter 0.
-                            if hasattr(param, 'get_high_precision_init_val'):
-                                main_param = (
-                                    param.get_high_precision_init_val()
-                                    .detach()
-                                    .clone()
-                                    .to(param.device)
-                                    .float()
+                            # Native quantized parameters may retain their pre-quantization
+                            # BF16/FP16 initializer on CPU. Build the FP32 master from that value
+                            # so primary-weight and non-primary-weight runs start identically.
+                            # Falling back to the model parameter is correct for ordinary
+                            # BF16/FP16 parameters and older quantized-tensor implementations.
+                            get_high_precision_init_val = getattr(
+                                param, 'get_high_precision_init_val', None
+                            )
+                            high_precision_init_val = (
+                                get_high_precision_init_val()
+                                if get_high_precision_init_val is not None
+                                else None
+                            )
+                            if high_precision_init_val is not None:
+                                main_param = high_precision_init_val.to(
+                                    device=param.device, dtype=torch.float32, copy=True
                                 )
                                 param.clear_high_precision_init_val()
                             else:
@@ -1225,33 +1564,8 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
     def _copy_main_params_to_model_params(self):
         self.ensure_master_weights_for_param_sync()
         self.assert_master_weights_resident("_copy_main_params_to_model_params")
-
-        # Non-DistOpt LayerWise fp8: route master->model through bf16 (Q(bf16(master))) to match the
-        # fp8-param-gather-OFF baseline (a direct fp32->fp8 copy would write Q(fp32 master)). This
-        # also covers MoE expert weights at expt_dp==1, which are not gathered.
-        if self._layer_wise_non_distopt_child:
-            other_model_data, other_main_data = [], []
-            for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
-                for model_param, main_param in zip(model_group, main_group):
-                    if is_float8tensor(model_param):
-                        # Gathered fp8 params get ``Q(bf16(master))`` written into ``param.data``
-                        # by the fp8 all-gather's requantize (``_allgather_helper_fp8``), which
-                        # would overwrite this copy -- so skip it for them. Non-gathered fp8 params
-                        # (e.g. MoE experts at expt_dp == 1, which the all-gather skips) are not
-                        # tagged and still get their ``Q(bf16(master))`` written here.
-                        if not getattr(model_param, '_layer_wise_fp8_gathered', False):
-                            copy_back_gathered_bf16_into_fp8_param(
-                                model_param, main_param.detach().to(torch.bfloat16)
-                            )
-                    else:
-                        other_model_data.append(model_param.data)
-                        other_main_data.append(main_param.data)
-            if other_model_data:
-                _multi_tensor_copy_this_to_that(
-                    this=other_main_data,
-                    that=other_model_data,
-                    overflow_buf=self._dummy_overflow_buf,
-                )
+        if self.quantize_from_bf16_master:
+            self._copy_main_params_to_model_params_via_bf16()
             return
         # Only needed for the float16 params.
         model_data, main_data = self._get_model_and_main_params_data_float16()
@@ -1259,15 +1573,30 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
         )
 
-    def _copy_main_params_to_param_buffer(self):
-        """Only ``DistributedOptimizer`` has the byte-shard buffer for this; non-DistOpt LayerWise
-        children route to ``_copy_main_params_to_model_params`` instead."""
-        raise NotImplementedError(
-            "_copy_main_params_to_param_buffer is only implemented for DistributedOptimizer "
-            "(byte-shard staging). Reached it on a plain "
-            f"{type(self).__name__} with reuse_grad_buf_for_mxfp8_param_ag set, which is "
-            "unsupported."
-        )
+    def _copy_main_params_to_model_params_via_bf16(self):
+        """Master-to-model copy of a LayerWise child on the compact layout.
+
+        That layout publishes plain MXFP8 / blockwise FP8 params by requantizing the gathered
+        BF16 values on every rank, owner included. The gathered params are skipped here (the
+        gather overwrites them); a param no rank gathers (a single-rank data-parallel group) gets
+        the same Q(bf16(master)) here. Other params are copied as usual.
+        """
+        model_data, main_data, quantized_params, values = [], [], [], []
+        for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
+            for model_param, main_param in zip(model_group, main_group):
+                if is_mxfp8tensor(model_param) or is_blockwise_float8tensor(model_param):
+                    if not getattr(model_param, 'requantized_by_layer_wise_gather', False):
+                        quantized_params.append(model_param)
+                        values.append(main_param.detach().to(torch.bfloat16))
+                    continue
+                model_data.append(model_param.data)
+                main_data.append(main_param.data)
+        if model_data:
+            _multi_tensor_copy_this_to_that(
+                this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
+            )
+        if quantized_params:
+            requantize_whole_params_from_high_precision(quantized_params, values)
 
     def _copy_model_params_to_main_params(self, state_dict=None):
         assert state_dict is None, "Initialize main params from state dict is not supported"
@@ -1366,6 +1695,16 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                 state_dict['fp32_from_fp16_params'], float16_param_ids_per_group, strict=True
             )
         ]
+        # Key the groups by index and keep empty ones out of the checkpoint. Param groups are
+        # aligned across ranks (see ``_get_param_groups``), so a group can be empty here and
+        # populated elsewhere, e.g. the DSA indexer groups on a pipeline stage without indexer
+        # layers. An empty list would be saved as common state, which only rank 0 writes and
+        # every rank loads, and splitting a list into sharded and common values drops element
+        # positions, so a list mixing empty and populated groups cannot be merged back on load.
+        state_dict['fp32_from_fp16_params'] = {
+            group_index: group if group else LocalNonpersistentObject(group)
+            for group_index, group in enumerate(state_dict['fp32_from_fp16_params'])
+        }
 
         step = self._extract_common_per_param_step(state_dict['optimizer'])
 
@@ -1378,7 +1717,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         )
         # save step as a shared step among all parameters. Separate per-parameter
         # steps are not supported
-        if step:
+        if step is not None:
             state_dict['optimizer']['state']['common_step'] = step
         return state_dict
 
@@ -1421,11 +1760,73 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         fp32_from_float16_params_key = 'fp32_from_fp16_params'
         if fp32_from_float16_params_key not in state_dict:
             fp32_from_float16_params_key = 'fp32_from_fp16'
-        for current_group, saved_group in zip(
-            self.fp32_from_float16_groups, state_dict[fp32_from_float16_params_key]
+        saved_groups = state_dict[fp32_from_float16_params_key]
+        if isinstance(saved_groups, dict):
+            # Sharded checkpoints key the groups by index; see ``sharded_state_dict``.
+            saved_groups = [saved_groups[i] for i in range(len(self.fp32_from_float16_groups))]
+        for group_index, (current_group, saved_group) in enumerate(
+            zip(self.fp32_from_float16_groups, saved_groups)
         ):
-            for current_param, saved_param in zip(current_group, saved_group):
-                current_param.data.copy_(saved_param.data)
+            if len(saved_group) == len(current_group):
+                for current_param, saved_param in zip(current_group, saved_group):
+                    current_param.data.copy_(saved_param.data)
+            else:
+                self._load_main_params_saved_before_fp32_marking(group_index, saved_group)
+
+    def _load_main_params_saved_before_fp32_marking(self, group_index, saved_group):
+        """Restore main params saved while some of today's native FP32 params were float16.
+
+        Checkpoints store one main param per float16 param of a group, in group order.
+        When a parameter is later kept in FP32 (see ``mark_keep_in_fp32``), its saved main
+        param is still in that list, so positional matching would shift every later entry
+        onto the wrong parameter. This walks the group in order and assigns each surplus
+        saved main param to the native FP32 parameter it was saved for. That parameter was
+        just loaded from the float16 model weights, so it must match the saved main param
+        in shape and after rounding to the float16 dtype.
+        """
+        float16_dtype = torch.float16 if self.config.fp16 else torch.bfloat16
+        main_param_ids = {id(param) for param in self.fp32_from_float16_groups[group_index]}
+        # Main params are detached copies that never require grad, so keep them by identity.
+        trainable_params = [
+            param
+            for param in self.optimizer.param_groups[group_index]['params']
+            if id(param) in main_param_ids or param.requires_grad
+        ]
+        surplus = len(saved_group) - sum(id(param) in main_param_ids for param in trainable_params)
+        saved_index = 0
+        for param in trainable_params:
+            if saved_index == len(saved_group):
+                break
+            saved_param = saved_group[saved_index]
+            if id(param) in main_param_ids:
+                if saved_param.shape != param.shape:
+                    break
+                param.data.copy_(saved_param.data)
+                saved_index += 1
+            elif (
+                surplus > 0
+                and saved_param.shape == param.shape
+                and torch.equal(
+                    saved_param.data.to(device=param.device, dtype=float16_dtype),
+                    param.data.to(float16_dtype),
+                )
+            ):
+                param.data.copy_(saved_param.data)
+                saved_index += 1
+                surplus -= 1
+        if saved_index != len(saved_group) or surplus != 0:
+            raise RuntimeError(
+                f'Cannot match the {len(saved_group)} saved main params of optimizer param '
+                f'group {group_index} to its {len(self.fp32_from_float16_groups[group_index])} '
+                'float16 params. The checkpoint was saved with different parameter dtypes; '
+                'load it without optimizer state or with a sharded checkpoint format.'
+            )
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            f'Optimizer param group {group_index}: restored {len(saved_group)} main params '
+            'saved before some float16 params were kept in FP32.',
+        )
 
 
 class FP32Optimizer(MegatronOptimizer):
@@ -1520,7 +1921,12 @@ class FP32Optimizer(MegatronOptimizer):
                 barrier=self.config.barrier_with_L1_time
             )
         grad_norm = None
-        if self.config.clip_grad > 0.0:
+        self._last_dsa_split_grad_norms = None
+        if self.config.dsa_indexer_clip_grad is not None:
+            if self.config.clip_grad > 0.0 or self.config.dsa_indexer_clip_grad > 0.0:
+                grad_norm = self.clip_grad_norm_separate_dsa_indexer(self.config.clip_grad)
+        elif self.config.clip_grad > 0.0:
+            self._maybe_store_dsa_split_grad_norms()
             grad_norm = self.clip_grad_norm(self.config.clip_grad)
         if timers is not None:
             timers('optimizer-clip-main-grad').stop()
@@ -1577,7 +1983,7 @@ class FP32Optimizer(MegatronOptimizer):
         optim_state_to_sharding_state(state_dict, id_to_sharded_param_map, exclude_keys="step")
         # save step as a shared step among all parameters. Separate per-parameter
         # steps are not supported
-        if step:
+        if step is not None:
             state_dict['state']['common_step'] = step
         return state_dict
 
@@ -1650,27 +2056,82 @@ class ChainedOptimizer(MegatronOptimizer):
         else:
             self.is_stub_optimizer = True
         self.chained_optimizers = chained_optimizers
+        self._last_dsa_split_grad_norms = None
         self._share_optimizer_state_offload_streams()
+        self._defer_later_children_state_prefetch()
+
+    def _defer_later_children_state_prefetch(self) -> None:
+        """Bound the chain's tensor-state staging to one manager's two slots.
+
+        Children step one after another. Only the first offloading child restores its first
+        state chunk ahead of the update, where the copy overlaps gradient clipping. Each later
+        child restores its own when its step begins, into the staging windows the previous
+        child handed over, instead of holding a chunk through every earlier child's update.
+        """
+
+        # A nested chain such as LayerWise counts through the manager of its child.
+        offloading_children = [
+            child
+            for child in self.chained_optimizers
+            if any(self._iter_optimizer_state_offloaders(child))
+        ]
+        for child in offloading_children[1:]:
+            self._defer_state_prefetch_to_step(child)
+
+    @classmethod
+    def _defer_state_prefetch_to_step(cls, optimizer: MegatronOptimizer) -> None:
+        """Move ``optimizer``'s first state-chunk restore from gradient finalization to its step.
+
+        A nested chain is marked too, because LayerWise prefetches its managed child through
+        its own gradient-finalization policy rather than the child's.
+        """
+
+        if getattr(optimizer, '_optimizer_state_offloader', None) is not None:
+            optimizer.set_optimizer_state_offload_deferred_lifecycle(
+                state_prefetch_to_step=True,
+                master_offload_for_param_sync=(
+                    optimizer._defer_optimizer_master_offload_for_param_sync
+                ),
+            )
+            return
+        optimizer._defer_optimizer_state_prefetch_to_step = True
+        for child in getattr(optimizer, 'chained_optimizers', ()):
+            if any(cls._iter_optimizer_state_offloaders(child)):
+                cls._defer_state_prefetch_to_step(child)
+
+    @staticmethod
+    def _iter_optimizer_state_offloaders(optimizer: MegatronOptimizer):
+        """Yield every chunked offload manager in ``optimizer``, nested chains included."""
+
+        manager = getattr(optimizer, '_optimizer_state_offloader', None)
+        if manager is not None:
+            yield manager
+        for child in getattr(optimizer, 'chained_optimizers', ()):
+            yield from ChainedOptimizer._iter_optimizer_state_offloaders(child)
 
     def _share_optimizer_state_offload_streams(self) -> None:
-        """Serialize all nested offload managers on one D2H/H2D stream pair."""
+        """Serialize all nested offload managers on one D2H/H2D stream pair and one pair of
+        staging windows."""
 
-        managers = []
-
-        def collect(current_optimizer: MegatronOptimizer) -> None:
-            manager = getattr(current_optimizer, '_optimizer_state_offloader', None)
-            if manager is not None:
-                managers.append(manager)
-            for child in getattr(current_optimizer, 'chained_optimizers', ()):
-                collect(child)
-
-        collect(self)
+        managers = list(self._iter_optimizer_state_offloaders(self))
         if len(managers) < 2:
             return
 
         d2h_stream, h2d_stream = managers[0].transfer_streams
         for manager in managers[1:]:
             manager.use_transfer_streams(d2h_stream, h2d_stream)
+            manager.use_staging_pool(managers[0].staging_pool)
+
+    def _hold_optimizer_state_staging(self):
+        """Keep the shared staging windows alive while the children step one after another.
+
+        Each child then hands its windows to the next instead of freeing them while its last
+        D2H copies are still in flight; see ``_StagingSlotPool``. Only the children loop holds
+        them, so post-step parameter staging does not run beside two idle windows.
+        """
+
+        manager = next(self._iter_optimizer_state_offloaders(self), None)
+        return manager.staging_pool.hold() if manager is not None else nullcontext()
 
     @property
     def optimizer(self):
@@ -1698,6 +2159,17 @@ class ChainedOptimizer(MegatronOptimizer):
             params.extend(optimizer.get_parameters())
         return params
 
+    @override
+    def get_dsa_split_parameters(self) -> Tuple[List[torch.nn.Parameter], List[torch.nn.Parameter]]:
+        """Get optimizer-owned parameters split into DSA indexer and non-indexer buckets."""
+        indexer_params = []
+        non_indexer_params = []
+        for optimizer in self.chained_optimizers:
+            child_indexer_params, child_non_indexer_params = optimizer.get_dsa_split_parameters()
+            indexer_params.extend(child_indexer_params)
+            non_indexer_params.extend(child_non_indexer_params)
+        return indexer_params, non_indexer_params
+
     @property
     def state(self) -> ProxyDict:
         """
@@ -1717,15 +2189,13 @@ class ChainedOptimizer(MegatronOptimizer):
             optimizer.offload_optimizer_state_for_forward(offload_master=offload_master)
 
     def prefetch_optimizer_state_for_step(self) -> None:
-        """Eagerly prefetch state/master data for every optimizer in the chain.
+        """Prefetch for the next chained step without exceeding the chain's staging bound.
 
-        This general-purpose entry can exceed a configured chunk staging bound because every
-        child may hold a prefetched window concurrently. LayerWise uses a dedicated
-        gradient-finalization policy for its single managed Muon child.
+        This is the gradient-finalization policy: children deferred to their own step restore
+        only master weights here, so at most one child holds a prefetched state chunk.
         """
 
-        for optimizer in self.chained_optimizers:
-            optimizer.prefetch_optimizer_state_for_step()
+        self.prefetch_optimizer_state_for_gradient_finalization()
 
     def prefetch_optimizer_state_for_gradient_finalization(self) -> None:
         """Start each child's gradient-finalization prefetch policy."""
@@ -1825,19 +2295,47 @@ class ChainedOptimizer(MegatronOptimizer):
         for idx, optimizer in enumerate(self.chained_optimizers):
             optimizer.reload_model_params(state_dict=state_dicts[idx])
 
+    @override
+    def _stage_model_params_from_main_params(self) -> None:
+        # A ChainedOptimizer can itself be a member of another chain -- a
+        # LayerWiseDistributedOptimizer is a ChainedOptimizer nested inside the outer one.
+        # Without this the nested chain inherits the base no-op and its params, which are
+        # the quantized weights under Muon, are never re-derived.
+        if self.is_stub_optimizer:
+            return
+        for optimizer in self.chained_optimizers:
+            optimizer._stage_model_params_from_main_params()
+
+    @override
+    @torch.no_grad()
+    def quantize_and_sync_model_params_from_main_params(self) -> None:
+        """Re-derive and all-gather the model params (see MegatronOptimizer)."""
+        # A rank with no trainable parameters gets an empty chain, and __init__ leaves
+        # self.config unset in that case, so nothing here may read it.
+        if self.is_stub_optimizer:
+            return
+        for optimizer in self.chained_optimizers:
+            optimizer._stage_model_params_from_main_params()
+        # Optimizer-owned gathers (e.g. compact LayerWise without overlap) run after every
+        # member has staged its params; DDP below skips their bucket groups.
+        self._sync_unbuffered_model_params()
+        # self.model_chunks, not a walk over the members: __init__ collects chunks only from
+        # members that expose a model_chunks attribute, which Float16OptimizerWithFloat16Params
+        # does not. LayerWiseDistributedOptimizer therefore reassigns self.model_chunks after
+        # super().__init__(), and recomputing here would discard that and gather nothing.
+        for model_chunk in self.model_chunks:
+            model_chunk.start_param_sync(force_sync=True)
+
+    @override
+    def _sync_unbuffered_model_params(self) -> None:
+        for optimizer in self.chained_optimizers:
+            optimizer._sync_unbuffered_model_params()
+
     def state_dict(self):
         if len(self.chained_optimizers) == 1:
             return self.chained_optimizers[0].state_dict()
         else:
             return [optimizer.state_dict() for optimizer in self.chained_optimizers]
-
-    def save_state_dict_to_file(self, filename: str) -> None:
-        """Save this optimizer's per-rank state for torch checkpoints."""
-        torch.save(self.state_dict(), filename)
-
-    def load_state_dict_from_file(self, filename: str) -> None:
-        """Load this optimizer's per-rank state from a torch checkpoint."""
-        self.load_state_dict(torch.load(filename))
 
     def sharded_state_dict(
         self, model_sharded_state_dict: ShardedStateDict, is_loading: bool = False, **kwargs
@@ -1939,13 +2437,14 @@ class ChainedOptimizer(MegatronOptimizer):
     def _step(self) -> bool:
         """Step all optimizers in this chain."""
         success = True
-        for optimizer_idx, optimizer in enumerate(self.chained_optimizers):
-            self._before_child_step(optimizer_idx)
-            success &= optimizer.step_with_ready_grads()
-            if self.config.overlap_param_gather_with_optimizer_step and optimizer_idx == 0:
-                assert success
-                assert len(optimizer.model_chunks) == 1
-                optimizer.model_chunks[0].start_param_sync(force_dispatch=True)
+        with self._hold_optimizer_state_staging():
+            for optimizer_idx, optimizer in enumerate(self.chained_optimizers):
+                self._before_child_step(optimizer_idx)
+                success &= optimizer.step_with_ready_grads()
+                if self.config.overlap_param_gather_with_optimizer_step and optimizer_idx == 0:
+                    assert success
+                    assert len(optimizer.model_chunks) == 1
+                    optimizer.model_chunks[0].start_param_sync(force_dispatch=True)
         return success
 
     def _should_defer_mxfp8_param_sync(self) -> bool:
@@ -1994,9 +2493,7 @@ class ChainedOptimizer(MegatronOptimizer):
                 ):
                     if not bucket_group.buckets:
                         continue
-                    if _bucket_is_managed_by_layer_wise_optimizer(
-                        bucket_group.buckets[0], default_for_untagged=False
-                    ):
+                    if _bucket_is_managed_by_layer_wise_optimizer(bucket_group.buckets[0]):
                         continue
 
                     bucket_group_id = id(bucket_group)
@@ -2047,7 +2544,12 @@ class ChainedOptimizer(MegatronOptimizer):
         return self._step()
 
     def grads_states_parallel_group_is_shared(self):
-        """Check if all optimizers share the same gradient statistics parallel group."""
+        """Whether all optimizers' gradient statistics can share one reduction."""
+        if any(
+            getattr(optimizer, 'requires_individual_grad_stats', False)
+            for optimizer in self.chained_optimizers
+        ):
+            return False
         reference_group = self.chained_optimizers[0].get_grad_stats_parallel_group()
         return all(
             optimizer.get_grad_stats_parallel_group() == reference_group
@@ -2062,7 +2564,13 @@ class ChainedOptimizer(MegatronOptimizer):
         return self.chained_optimizers[0].get_grad_stats_parallel_group()
 
     @torch.no_grad()
-    def get_grad_norm(self):
+    def get_grad_norm(self) -> Union[float, torch.Tensor]:
+        """Return the norm across all children.
+
+        Across distinct grad-stats groups, tensor-valued child norms produce a
+        single-element FP64 device tensor in eager execution and CUDA graphs.
+        Clipping consumes it on the device. Reading it as a Python scalar synchronizes.
+        """
         if len(self.chained_optimizers) == 1:
             return self.chained_optimizers[0].get_grad_norm()
         if self.grads_states_parallel_group_is_shared():
@@ -2073,12 +2581,51 @@ class ChainedOptimizer(MegatronOptimizer):
                 grads_for_norm, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
             )
         else:
-            grad_norms = []
-            for optimizer in self.chained_optimizers:
-                _grad_norm = optimizer.get_grad_norm()
-                grad_norms += [_grad_norm if _grad_norm else 0.0]
-            grad_norm = math.sqrt(sum([x**2 for x in grad_norms]))
+            grad_norms = [
+                _grad_norm
+                for _grad_norm in (opt.get_grad_norm() for opt in self.chained_optimizers)
+                if _grad_norm is not None
+            ]
+            if any(isinstance(x, torch.Tensor) for x in grad_norms):
+                # Same arithmetic as ``math.sqrt(float(sum(x**2)))``, but on the device, so an
+                # optimizer-step CUDA graph capture needs no host synchronization.
+                # clip_grad_by_total_norm_fp32 forms the clip coefficient in float64 and rounds it
+                # once to fp32 for the scale kernel, as the Python-float path does.
+                grad_norm = torch.sqrt(sum(x**2 for x in grad_norms).to(torch.float64))
+            else:
+                grad_norm = math.sqrt(sum(x**2 for x in grad_norms))
         return grad_norm
+
+    @override
+    @torch.no_grad()
+    def get_dsa_split_grad_norms(self) -> Tuple[float, float]:
+        if len(self.chained_optimizers) == 1:
+            return self.chained_optimizers[0].get_dsa_split_grad_norms()
+        if self.grads_states_parallel_group_is_shared():
+            indexer_grads = []
+            non_indexer_grads = []
+            for optimizer in self.chained_optimizers:
+                child_indexer_params, child_non_indexer_params = (
+                    optimizer.get_dsa_split_parameters()
+                )
+                indexer_grads += optimizer._filter_grads_for_norm(child_indexer_params)
+                non_indexer_grads += optimizer._filter_grads_for_norm(child_non_indexer_params)
+            indexer_grad_norm = get_grad_norm_fp32(
+                indexer_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+            )
+            non_indexer_grad_norm = get_grad_norm_fp32(
+                non_indexer_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+            )
+        else:
+            indexer_norm_sq = 0.0
+            non_indexer_norm_sq = 0.0
+            for optimizer in self.chained_optimizers:
+                child_indexer_norm, child_non_indexer_norm = optimizer.get_dsa_split_grad_norms()
+                indexer_norm_sq += child_indexer_norm**2
+                non_indexer_norm_sq += child_non_indexer_norm**2
+            indexer_grad_norm = math.sqrt(indexer_norm_sq)
+            non_indexer_grad_norm = math.sqrt(non_indexer_norm_sq)
+        return indexer_grad_norm, non_indexer_grad_norm
 
     @torch.no_grad()
     def count_zeros(self):
@@ -2097,6 +2644,8 @@ class ChainedOptimizer(MegatronOptimizer):
                 ),
                 tp_group=getattr(self.chained_optimizers[0], 'tp_group', None),
                 expert_tp_group=getattr(self.chained_optimizers[0], 'expert_tp_group', None),
+                gtp_group=getattr(self.chained_optimizers[0], 'gtp_group', None),
+                expert_gtp_group=getattr(self.chained_optimizers[0], 'expert_gtp_group', None),
             )
         else:
             num_zeros_in_grad = 0
@@ -2168,7 +2717,15 @@ class ChainedOptimizer(MegatronOptimizer):
         if found_inf_flag:
             return False, None, None
 
-        grad_norm = self.get_grad_norm()
+        self._last_dsa_split_grad_norms = None
+        if self.config.dsa_indexer_clip_grad is not None:
+            indexer_grad_norm, non_indexer_grad_norm = self.get_dsa_split_grad_norms()
+            self._last_dsa_split_grad_norms = (indexer_grad_norm, non_indexer_grad_norm)
+            grad_norm = math.sqrt(indexer_grad_norm**2 + non_indexer_grad_norm**2)
+        else:
+            if any(param_group.get('is_dsa_indexer', False) for param_group in self.param_groups):
+                self._last_dsa_split_grad_norms = self.get_dsa_split_grad_norms()
+            grad_norm = self.get_grad_norm()
         should_skip_update = False
 
         should_clip = any(
@@ -2187,16 +2744,26 @@ class ChainedOptimizer(MegatronOptimizer):
             if len(parameters) == 0:
                 continue
 
-            use_fsdp_decoupled_grad = (
-                # Megatron-FSDP always uses decoupled_grad with FusedAdam.
-                optimizer.config.use_precision_aware_optimizer
-                and getattr(parameters[0], "__fsdp_param__", False)
-            )
-            use_decoupled_grad = (
-                optimizer.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
-                or use_fsdp_decoupled_grad
-            )
-
+            # All members share this config (asserted in __init__).
+            use_decoupled_grad = self._uses_decoupled_grad(parameters)
+            if optimizer.config.dsa_indexer_clip_grad is not None:
+                indexer_clip_grad = optimizer.config.dsa_indexer_clip_grad
+                indexer_params, non_indexer_params = optimizer.get_dsa_split_parameters()
+                if non_indexer_params and optimizer.config.clip_grad > 0.0:
+                    clip_grad_by_total_norm_fp32(
+                        non_indexer_params,
+                        max_norm=optimizer.config.clip_grad,
+                        total_norm=non_indexer_grad_norm,
+                        use_decoupled_grad=use_decoupled_grad,
+                    )
+                if indexer_params and indexer_clip_grad > 0.0:
+                    clip_grad_by_total_norm_fp32(
+                        indexer_params,
+                        max_norm=indexer_clip_grad,
+                        total_norm=indexer_grad_norm,
+                        use_decoupled_grad=use_decoupled_grad,
+                    )
+                continue
             main_params = []
             params_by_grad_norm_group = {}
             for p in parameters:
@@ -2301,16 +2868,22 @@ class ChainedOptimizer(MegatronOptimizer):
         so we need to align the step across param groups before saving and after loading.
         """
 
+        # Go through the ``param_groups`` property rather than ``.optimizer``: a
+        # chained member can itself be a ChainedOptimizer. LayerWiseDistributedOptimizer
+        # subclasses one and holds more than one inner optimizer whenever the model
+        # mixes optimizers, muon plus AdamW for instance, and ``.optimizer`` asserts on
+        # those. The property aggregates the same param_group dicts, so the writes below
+        # still land on the real groups.
         steps = []
         for optimizer in self.chained_optimizers:
-            for param_group in optimizer.optimizer.param_groups:
+            for param_group in optimizer.param_groups:
                 if len(param_group['params']) > 0 and 'step' in param_group:
                     steps.append(param_group['step'])
         steps = list(set(steps))
         assert len(steps) <= 1, f"steps: {steps}"
         step = steps[0] if len(steps) == 1 else None
         for optimizer in self.chained_optimizers:
-            for param_group in optimizer.optimizer.param_groups:
+            for param_group in optimizer.param_groups:
                 if len(param_group['params']) > 0 and 'step' in param_group:
                     param_group['step'] = step
 

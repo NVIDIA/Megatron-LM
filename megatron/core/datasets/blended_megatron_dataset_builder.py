@@ -1,5 +1,6 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import contextvars
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
@@ -55,6 +56,10 @@ class BlendedMegatronDatasetBuilder(object):
         self.is_built_on_rank = is_built_on_rank
         self.config = config
         self.vp_stage = vp_stage
+
+        # The config may have been completed after construction (its tokenizer bound later):
+        # validate it before it is read.
+        self.config.validate()
 
         log_single_rank(
             logger,
@@ -362,8 +367,17 @@ class BlendedMegatronDatasetBuilder(object):
             with ThreadPoolExecutor(max_workers=num_workers) as executor:
                 all_futures = []
                 for i in range(len(prefixes)):
+                    # Run each task inside a copy of the current contextvars so
+                    # the OTel active span (build_datasets) propagates into the
+                    # worker thread -- otherwise the trace_region spans created
+                    # deeper (build_low_level_dataset, build_document_index, ...)
+                    # orphan, since OTel context is thread-local. A fresh copy
+                    # per task avoids Context.run()'s re-entrancy error across
+                    # parallel threads. Pure stdlib -- no OTel import here.
+                    task_ctx = contextvars.copy_context()
                     all_futures.append(
                         executor.submit(
+                            task_ctx.run,
                             self._build_megatron_dataset_splits,
                             prefixes[i],
                             split,

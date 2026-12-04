@@ -1,7 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import functools
+import inspect
 import logging
 from collections import OrderedDict
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, Literal, Optional
 
 import torch
@@ -11,7 +14,7 @@ from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
-from megatron.core.fp8_utils import is_mxfp8_output_proj_active
+from megatron.core.fp8_utils import get_fp8_recipe, is_mxfp8_output_proj_active
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings import YarnRotaryEmbedding
@@ -27,9 +30,15 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
+from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
-from megatron.core.transformer.enums import ModelType
+from megatron.core.transformer.chunk_cuda_graph import (
+    ChunkCudaGraphPostProcessBlock,
+    build_postprocess_block,
+)
+from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType, ModelType
 from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
+from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
@@ -43,6 +52,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import (
     WrappedTensor,
     deprecate_inference_params,
+    get_pg_rank,
     is_using_quantization_scales,
     log_single_rank,
 )
@@ -50,7 +60,84 @@ from megatron.core.utils import (
 logger = logging.getLogger(__name__)
 
 
-class GPTModel(LanguageModule):
+def _cross_entropy_mxfp8_grad_format(config: TransformerConfig) -> str:
+    """Return the MXFP8 gradient format ('e4m3' or 'e5m2') the MXFP8 LM head expects.
+
+    Read from the recipe the LM head runs under (get_fp8_recipe, with fp8_recipe_attrs applied),
+    so the cross entropy writes the gradient in the format the head's own quantization would use.
+    """
+    from transformer_engine.common.recipe import Format, MXFP8BlockScaling
+
+    if not config.fp8 and getattr(config, "fp4", None):
+        # An FP4 model has no FP8 recipe: its MXFP8 LM head runs under its own
+        # MXFP8BlockScaling(fp8_format=E4M3) autocast, whose backward expects E4M3 gradients.
+        return "e4m3"
+    recipe = get_fp8_recipe(config)
+    if not isinstance(recipe, MXFP8BlockScaling):
+        raise ValueError(
+            "cross_entropy_mxfp8_grad requires the LM head to run under an MXFP8 recipe, got "
+            f"{type(recipe).__name__}."
+        )
+    backward_override = getattr(recipe, "backward_override", None)
+    if backward_override is not None:
+        # TE then runs the LM head backward in high precision, without an MXFP8 gradient.
+        raise ValueError(
+            "cross_entropy_mxfp8_grad requires an MXFP8 LM head backward, but the recipe sets "
+            f"backward_override={backward_override!r}."
+        )
+    grad_formats = {Format.E4M3: "e4m3", Format.HYBRID: "e5m2"}
+    if recipe.fp8_format not in grad_formats:
+        raise ValueError(
+            "cross_entropy_mxfp8_grad supports the E4M3 and HYBRID FP8 formats, got "
+            f"{recipe.fp8_format}."
+        )
+    return grad_formats[recipe.fp8_format]
+
+
+class GPTPostProcessBlock(ChunkCudaGraphPostProcessBlock):
+    """``GPTModel._postprocess`` (MTP block, LM head, loss) as a chunk CUDA graph callable."""
+
+    def eager_only_reason(self):
+        """Also stay eager for the config logger, which dumps the logits of every forward."""
+        if has_config_logger_enabled(self.config):
+            return "config_logger_dir dumps the inputs and logits of every forward"
+        return super().eager_only_reason()
+
+    def forward(
+        self,
+        hidden_states,
+        input_ids=None,
+        position_ids=None,
+        labels=None,
+        loss_mask=None,
+        attention_mask=None,
+        packed_seq_params=None,
+        padding_mask=None,
+        rotary_pos_emb=None,
+        rotary_pos_cos=None,
+        rotary_pos_sin=None,
+        mhc_multistream=None,
+    ):
+        """Run the owner's training post-process on the (static) graph inputs."""
+        owner = self._owner
+        return owner._postprocess(
+            hidden_states=hidden_states,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            labels=labels,
+            rotary_pos_emb=rotary_pos_emb,
+            rotary_pos_cos=rotary_pos_cos,
+            rotary_pos_sin=rotary_pos_sin,
+            mtp_in_postprocess=owner.mtp_process,
+            loss_mask=loss_mask,
+            attention_mask=attention_mask,
+            padding_mask=padding_mask,
+            packed_seq_params=packed_seq_params,
+            mhc_multistream=mhc_multistream,
+        )
+
+
+class GPTModel(LanguageModule, GraphableMegatronModule):
     """GPT Transformer language model.
 
     Args:
@@ -68,6 +155,9 @@ class GPTModel(LanguageModule):
             Include an output layer (used with pipeline parallelism). Defaults to True.
         fp16_lm_cross_entropy (bool, optional):
             Defaults to False.
+        logit_dtype (torch.dtype, optional):
+            Dtype for the output-layer GEMM result. Defaults to None, which uses
+            the hidden-state dtype.
         parallel_output (bool, optional):
             Do not gather the outputs, keep them split across tensor
             parallel ranks. Defaults to True.
@@ -102,6 +192,7 @@ class GPTModel(LanguageModule):
         pre_process: bool = True,
         post_process: bool = True,
         fp16_lm_cross_entropy: bool = False,
+        logit_dtype: Optional[torch.dtype] = None,
         parallel_output: bool = True,
         share_embeddings_and_output_weights: bool = False,
         position_embedding_type: Literal[
@@ -124,8 +215,42 @@ class GPTModel(LanguageModule):
             "features. Please reference the migration guide "
             "`docs/user-guide/hybrid-model-migration.md` for details on how to use `HybridModel`",
         )
+        layout = config.pipeline_model_parallel_layout
+        if (
+            config.enable_hyper_connections
+            and config.mtp_num_layers
+            and config.pipeline_model_parallel_size > 1
+            and layout is not None
+        ):
+            for stage in layout.layout:
+                for chunk in stage:
+                    if LayerType.mtp in chunk and LayerType.decoder not in chunk:
+                        raise ValueError(
+                            "GPT mHC with pipeline parallelism requires MTP and the final "
+                            "decoder layer in the same pipeline chunk; standalone MTP chunks "
+                            "do not carry both contracted and multistream decoder outputs."
+                        )
+        if config.context_parallel_size > 1 and config.attention_cp_layout == "contiguous":
+            raise ValueError("GPTModel does not support contiguous attention CP.")
         super().__init__(config=config, pg_collection=pg_collection)
-
+        # MTP depth is model-wide; non-MTP pipeline stages still freeze their backbone.
+        if self.config.mtp_kl_loss_weight > 0 and (
+            self.config.mtp_num_layers is None or self.config.mtp_num_layers <= 0
+        ):
+            raise ValueError("MTP KL loss requires positive mtp_num_layers")
+        if self.config.freeze_base_model_for_mtp and (
+            self.config.mtp_num_layers is None or self.config.mtp_num_layers < 1
+        ):
+            raise ValueError("freeze_base_model_for_mtp requires mtp_num_layers >= 1.")
+        if self.config.mtp_hsm and (
+            self.config.mtp_num_layers is None or self.config.mtp_num_layers < 2
+        ):
+            raise ValueError("mtp_hsm=True requires mtp_num_layers >= 2.")
+        if self.config.mtp_hybrid_override_pattern is not None:
+            raise ValueError(
+                "mtp_hybrid_override_pattern is not supported by GPTModel. "
+                "For GPT models, define MTP layers through mtp_block_spec."
+            )
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
 
@@ -135,6 +260,7 @@ class GPTModel(LanguageModule):
         self.pre_process = pre_process
         self.post_process = post_process
         self.fp16_lm_cross_entropy = fp16_lm_cross_entropy
+        self.logit_dtype = logit_dtype
         self.parallel_output = parallel_output
         self.share_embeddings_and_output_weights = share_embeddings_and_output_weights
         self.vp_stage = vp_stage
@@ -164,6 +290,8 @@ class GPTModel(LanguageModule):
             mtp_num_layers=self.config.mtp_num_layers,
             ignore_virtual=False,
             vp_stage=vp_stage,
+            pp_group=self.pg_collection.pp,
+            vp_size=self.config.virtual_pipeline_model_parallel_size,
         )
         self._fused_mrope_available = False
 
@@ -180,6 +308,7 @@ class GPTModel(LanguageModule):
                 position_embedding_type=position_embedding_type,
                 scatter_to_sequence_parallel=scatter_embedding_sequence_parallel,
                 tp_group=self.pg_collection.tp,
+                pg_collection=self.pg_collection,
             )
 
         if self.position_embedding_type == 'rope' and not self.config.multi_latent_attention:
@@ -214,6 +343,7 @@ class GPTModel(LanguageModule):
                     self.config, "yarn_correction_range_round_to_int"
                 ),
                 use_cpu_initialization=self.config.use_cpu_initialization,
+                cp_group=self.cp_group,
             )
         elif self.position_embedding_type == 'mrope' and not self.config.multi_latent_attention:
             self.rotary_pos_emb = MultimodalRotaryEmbedding(
@@ -222,6 +352,7 @@ class GPTModel(LanguageModule):
                 rotary_interleaved=self.config.rotary_interleaved,
                 seq_len_interpolation_factor=seq_len_interpolation_factor,
                 rotary_base=rotary_base,
+                cp_group=self.cp_group,
                 interleaved_mrope=self.config.mrope_interleaved,
             )
             self.mrope_section = self.config.mrope_section
@@ -247,7 +378,10 @@ class GPTModel(LanguageModule):
             post_process=self.post_process,
             pg_collection=self.pg_collection,
             vp_stage=vp_stage,
+            name="decoder" if self.config.quant_recipe is not None else None,
         )
+        if hasattr(self, 'cudagraph_manager') and hasattr(self.decoder, 'cudagraph_manager'):
+            del self.decoder.cudagraph_manager
 
         if self.mtp_process:
             self.mtp = MultiTokenPredictionBlock(
@@ -255,6 +389,7 @@ class GPTModel(LanguageModule):
                 spec=self.mtp_block_spec,
                 vp_stage=vp_stage,
                 pg_collection=self.pg_collection,
+                name="mtp",
             )
 
             self._setup_mtp_cuda_graphs()
@@ -299,7 +434,34 @@ class GPTModel(LanguageModule):
                 embedding_activation_buffer=self.embedding_activation_buffer,
                 grad_output_buffer=self.grad_output_buffer,
                 tp_group=self.pg_collection.tp,
+                pg_collection=self.pg_collection,
+                output_dtype=self.logit_dtype,
             )
+            if config.cross_entropy_mxfp8_grad and isinstance(
+                self.output_layer, TELMHeadColumnParallelLinear
+            ):
+                # The cross entropy returns the gradient of the logits in MXFP8, in the format
+                # the LM head's recipe uses for gradients, and the MXFP8 LM head uses it without
+                # quantizing. The MTP heads share this output layer and loss, so they get it too.
+                grad_fp8_format = _cross_entropy_mxfp8_grad_format(config)
+                if (
+                    "grad_fp8_format"
+                    not in inspect.signature(self.vocab_parallel_cross_entropy).parameters
+                ):
+                    raise ValueError(
+                        "cross_entropy_mxfp8_grad needs Transformer Engine's fused cross "
+                        "entropy, but the backend selected a cross entropy without an MXFP8 "
+                        "gradient."
+                    )
+                self.vocab_parallel_cross_entropy = functools.partial(
+                    self.vocab_parallel_cross_entropy, grad_fp8_format=grad_fp8_format
+                )
+            if self.mtp_process and hasattr(self.output_layer, 'is_first_microbatch'):
+                # The LM head also projects every MTP depth: several calls per microbatch add
+                # into the same main_grad. Transformer Engine writes over main_grad when it is
+                # told the microbatch is the first one, so one of those calls would erase what
+                # the others added.
+                self.output_layer.is_repeated_layer = True
 
         if self.pre_process or self.post_process or self.mtp_process:
             self.setup_embeddings_and_output_layer()
@@ -312,6 +474,10 @@ class GPTModel(LanguageModule):
             if hasattr(module, 'finish_init'):
                 quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
                 module.finish_init(quant_config)
+
+        # Chunk CUDA graphs of packed-sequence (THD) runs also capture the post-process of the
+        # last pipeline stage.
+        self.postprocess_block = build_postprocess_block(self, GPTPostProcessBlock)
 
     def set_input_tensor(self, input_tensor: Tensor) -> None:
         """Sets input tensor to the model.
@@ -406,15 +572,19 @@ class GPTModel(LanguageModule):
                 # Flash decoding uses precomputed cos and sin for RoPE
                 if self.config.flash_decode:
                     rotary_pos_cos, rotary_pos_sin = self.rotary_pos_emb_cache.setdefault(
-                        inference_context.max_sequence_length,
-                        self.rotary_pos_emb.get_cos_sin(inference_context.max_sequence_length),
+                        inference_context.max_sequence_length_for_model,
+                        self.rotary_pos_emb.get_cos_sin(
+                            inference_context.max_sequence_length_for_model
+                        ),
                     )
                 elif use_flash_infer_fused_rope:
                     assert not self.mtp_process, "MTP not tested with flashinfer_fused_rope"
                     rotary_pos_cos_sin = self.rotary_pos_emb_cache.setdefault(
-                        inference_context.max_sequence_length,
+                        inference_context.max_sequence_length_for_model,
                         torch.cat(
-                            self.rotary_pos_emb.get_cos_sin(inference_context.max_sequence_length),
+                            self.rotary_pos_emb.get_cos_sin(
+                                inference_context.max_sequence_length_for_model
+                            ),
                             -1,
                         ),
                     )
@@ -491,13 +661,20 @@ class GPTModel(LanguageModule):
 
         if in_inference_mode:
             # Clear the outputs for padding tokens when using dynamic batching with
-            # quantization scales to avoid corrupting amax calculations
+            # quantization scales to avoid corrupting amax calculations. Under sequence
+            # parallelism, decoder_input holds this rank's shard of the tokens.
             if (
-                inference_context is not None
+                decoder_input is not None
+                and inference_context is not None
                 and inference_context.is_dynamic_batching()
                 and is_using_quantization_scales(self.config)
             ):
-                decoder_input[inference_context.padding_slice] = 0.0
+                inference_context.zero_padding_tokens(
+                    decoder_input,
+                    sequence_parallel_rank=(
+                        get_pg_rank(self.pg_collection.tp) if self.config.sequence_parallel else 0
+                    ),
+                )
 
             # Wrap decoder_input to allow the decoder (TransformerBlock) to delete the
             # reference held by this caller function, enabling early garbage collection for
@@ -533,6 +710,7 @@ class GPTModel(LanguageModule):
             delta_offload_bytes_across_pp_ranks=self.config.delta_offload_bytes_across_pp_ranks,
             activation_offload_fraction=self.config.activation_offload_fraction,
             max_inflight_offloads=self.config.fine_grained_offloading_max_inflight_offloads,
+            buffer_size_gib=self.config.fine_grained_offloading_buffer_size_gib,
         )
         if self.disable_param_offloading:
             for param in self.decoder.parameters():
@@ -551,6 +729,42 @@ class GPTModel(LanguageModule):
             vp_size=self.config.virtual_pipeline_model_parallel_size, vp_stage=self.vp_stage
         )
 
+    def _should_call_local_cudagraph(self, *args, **kwargs):
+        """
+        Check if we should call the local cudagraph path.
+        """
+        if (
+            InferenceMode.is_active()
+            and hasattr(self, 'cudagraph_manager')
+            and (
+                kwargs.get('inference_context') is not None
+                or kwargs.get('inference_params') is not None
+            )
+            and self.config.inference_cuda_graph_scope == InferenceCudaGraphScope.block
+        ):
+            if kwargs['inference_context'].is_static_batching():
+                using_cuda_graph = kwargs['inference_context'].is_decode_only()
+            else:
+                using_cuda_graph = kwargs['inference_context'].using_cuda_graph_this_step()
+
+            if using_cuda_graph:
+                return True
+        return False
+
+    def __call__(self, *args, **kwargs):
+        if self._should_call_local_cudagraph(*args, **kwargs):
+            return super().__call__(*args, **kwargs)[0]
+        return super().__call__(*args, **kwargs)
+
+    def create_mcore_cudagraph_manager(self, config):
+        """
+        Create the cudagraph manager for the full iteration inference scope
+        """
+        if config.inference_cuda_graph_scope == InferenceCudaGraphScope.block:
+            from megatron.core.transformer.cuda_graphs import CudaGraphManager
+
+            self.cudagraph_manager = CudaGraphManager(config)
+
     def forward(
         self,
         input_ids: Tensor,
@@ -565,6 +779,7 @@ class GPTModel(LanguageModule):
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         loss_mask: Optional[Tensor] = None,
+        mtp_input_mask: Optional[Tensor] = None,
         padding_mask: Optional[Tensor] = None,
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
@@ -603,45 +818,133 @@ class GPTModel(LanguageModule):
             padding_mask=padding_mask,
         )
 
+        # Under sequence parallelism the pre-process scatters the padding mask along the sequence
+        # for the decoder (whose hidden states are scattered). The post-process keeps the caller's
+        # full-length mask: the MTP rolls it alongside input_ids / position_ids, and its MoE
+        # layers re-align it to their hidden states themselves.
         (
             decoder_input,
             rotary_pos_emb,
             rotary_pos_cos,
             rotary_pos_sin,
             sequence_len_offset,
-            padding_mask,
+            decoder_padding_mask,
         ) = preproc_output[:6]
 
         rotary_pos_cos_sin = preproc_output[6] if len(preproc_output) == 7 else None
 
         # Pass input_ids to decoder for hash-based MoE routing
-        decoder_extra_block_kwargs = extra_block_kwargs or {}
+        decoder_extra_block_kwargs = dict(extra_block_kwargs or {})
         if self.config.moe_n_hash_layers > 0 and input_ids is not None:
             decoder_extra_block_kwargs['input_ids'] = input_ids
 
         # Run decoder.
-        decoder_output = self.decoder(
-            hidden_states=decoder_input,
-            attention_mask=attention_mask,
-            inference_context=inference_context,
-            rotary_pos_emb=rotary_pos_emb,
-            rotary_pos_cos=rotary_pos_cos,
-            rotary_pos_sin=rotary_pos_sin,
-            rotary_pos_cos_sin=rotary_pos_cos_sin,
-            packed_seq_params=packed_seq_params,
-            sequence_len_offset=sequence_len_offset,
-            padding_mask=padding_mask,
-            **decoder_extra_block_kwargs,
+        backbone_context = (
+            torch.no_grad()
+            if self.config.freeze_base_model_for_mtp and self.training
+            else nullcontext()
         )
-        # When mHC + MTP, the decoder returns (contracted, multi-stream).
-        # MTP needs multi-stream; lm_head needs contracted.
+        with backbone_context:
+            decoder_output = self.decoder(
+                hidden_states=decoder_input,
+                attention_mask=attention_mask,
+                inference_context=inference_context,
+                rotary_pos_emb=rotary_pos_emb,
+                rotary_pos_cos=rotary_pos_cos,
+                rotary_pos_sin=rotary_pos_sin,
+                rotary_pos_cos_sin=rotary_pos_cos_sin,
+                packed_seq_params=packed_seq_params,
+                sequence_len_offset=sequence_len_offset,
+                padding_mask=decoder_padding_mask,
+                **decoder_extra_block_kwargs,
+            )
+
+        # Chunk-wise CUDA graphs with fine-grained offloading: the eager warm-up marks on the
+        # microbatch's offload template where the decoder's groups end and where the forward's
+        # groups end (a backward-time recompute appends its groups after that), so each captured
+        # callable's keep-last policy covers its own range only. No-ops once the capture starts.
+        mark_offload_group_ends = (
+            getattr(self.config, "cuda_graph_impl", "none") == "chunk_wise"
+            and getattr(self.config, "fine_grained_activation_offloading", False)
+            and self.training
+        )
+        if mark_offload_group_ends:
+            off_interface.mark_decoder_groups_end()
+
+        # When mHC + MTP, the decoder returns (contracted, multi-stream); when
+        # AttnRes + MTP, it returns (aggregated, depth-source tuple). MTP needs
+        # the extra stream; lm_head needs the first element. mHC and AttnRes are
+        # mutually exclusive, so the config disambiguates the second slot.
+        mhc_multistream = None
+        attn_res_sources = None
         if isinstance(decoder_output, tuple):
-            hidden_states, mhc_multistream = decoder_output
+            if self.config.enable_attention_residuals:
+                hidden_states, attn_res_sources = decoder_output
+            else:
+                # With mHC + MTP, preserve the pre-contraction streams for MTP on
+                # the final decoder stage, including pipeline-parallel models.
+                hidden_states, mhc_multistream = decoder_output
         else:
             hidden_states = decoder_output
-            mhc_multistream = None
 
-        return self._postprocess(
+        postprocess_block = getattr(self, 'postprocess_block', None)
+        if (
+            postprocess_block is not None
+            and self.training
+            and labels is not None
+            and output_processor is None
+            and not InferenceMode.is_active()
+            # The captured post-process takes the tensors below only; a call that conditions
+            # the MTP, the MTP layers or the LM head on anything else runs the eager one.
+            and mtp_input_mask is None
+            and runtime_gather_output is None
+            and not extra_block_kwargs
+            and sequence_len_offset is None
+            # The config logger dumps decoder_input, which the block does not take.
+            and not has_config_logger_enabled(self.config)
+            # A graph cannot be replayed without a tensor it was captured with.
+            and postprocess_block.receives_every_captured_input(
+                labels=labels,
+                loss_mask=loss_mask,
+                packed_seq_params=packed_seq_params,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                padding_mask=padding_mask,
+            )
+        ):
+            # Captured into / replayed from the chunk CUDA graphs.
+            output = postprocess_block(
+                hidden_states,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                labels=labels,
+                loss_mask=loss_mask,
+                attention_mask=attention_mask,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
+                rotary_pos_emb=rotary_pos_emb,
+                rotary_pos_cos=rotary_pos_cos,
+                rotary_pos_sin=rotary_pos_sin,
+                mhc_multistream=mhc_multistream,
+            )
+            if mark_offload_group_ends:
+                off_interface.mark_forward_groups_end()
+            return output
+
+        if (
+            self.post_process
+            and self.training
+            and getattr(self.config, "cuda_graph_impl", "none") == "chunk_wise"
+            and getattr(self.config, "defer_embedding_wgrad_compute", False)
+        ):
+            # The eager LM head keeps its input of every microbatch until the schedule computes
+            # the deferred weight gradient at the end of the step. A replayed decoder block
+            # returns a static output buffer of its graph, which Transformer Engine lends to
+            # later graphs once the block's backward has run: give the LM head its own tensor.
+            # Only the stage that owns the LM head keeps anything.
+            hidden_states = hidden_states.clone()
+
+        output = self._postprocess(
             hidden_states=hidden_states,
             input_ids=input_ids,
             position_ids=position_ids,
@@ -651,6 +954,7 @@ class GPTModel(LanguageModule):
             rotary_pos_sin=rotary_pos_sin,
             mtp_in_postprocess=self.mtp_process,
             loss_mask=loss_mask,
+            mtp_input_mask=mtp_input_mask,
             decoder_input=decoder_input,
             attention_mask=attention_mask,
             padding_mask=padding_mask,
@@ -661,9 +965,13 @@ class GPTModel(LanguageModule):
             extra_block_kwargs=extra_block_kwargs,
             inference_context=inference_context,
             mhc_multistream=mhc_multistream,
+            attn_res_sources=attn_res_sources,
             output_processor=output_processor,
             output_processor_context=output_processor_context,
         )
+        if mark_offload_group_ends:
+            off_interface.mark_forward_groups_end()
+        return output
 
     def _postprocess(
         self,
@@ -676,6 +984,7 @@ class GPTModel(LanguageModule):
         rotary_pos_sin,
         mtp_in_postprocess=None,
         loss_mask=None,
+        mtp_input_mask=None,
         decoder_input=None,
         attention_mask=None,
         padding_mask=None,
@@ -686,6 +995,7 @@ class GPTModel(LanguageModule):
         extra_block_kwargs=None,
         inference_context=None,
         mhc_multistream=None,
+        attn_res_sources=None,
         output_processor=None,
         output_processor_context=None,
     ):
@@ -718,8 +1028,9 @@ class GPTModel(LanguageModule):
             # Build layout-specific metadata once, then fetch every locally owned
             # MTP field's compact successor rows in one grouped operation. The extra
             # row covers RL's initial label derivation before the per-layer rolls.
+            sequence_roll_tokens = input_ids if input_ids is not None else labels
             sequence_roll_context = prepare_mtp_sequence_roll_context(
-                tensor=input_ids if input_ids is not None else labels,
+                tensor=sequence_roll_tokens,
                 cp_group=mtp_cp_group,
                 packed_seq_params=packed_seq_params,
             )
@@ -727,6 +1038,17 @@ class GPTModel(LanguageModule):
                 roll_position_ids = mtp_in_postprocess and getattr(
                     self.embedding, "add_position_embedding", True
                 )
+                roll_padding_mask = padding_mask if mtp_in_postprocess else None
+                if (
+                    roll_padding_mask is not None
+                    and self.config.sequence_parallel
+                    and roll_padding_mask.shape != sequence_roll_tokens.shape
+                ):
+                    roll_padding_mask = tensor_parallel.gather_from_sequence_parallel_region(
+                        roll_padding_mask.transpose(0, 1).contiguous(),
+                        tensor_parallel_output_grad=False,
+                        group=self.pg_collection.tp,
+                    ).transpose(0, 1)
                 sequence_roll_context = sequence_roll_context.prefetch_halos(
                     width=self.config.mtp_num_layers + 1,
                     input_ids=(
@@ -737,7 +1059,8 @@ class GPTModel(LanguageModule):
                     position_ids=position_ids if roll_position_ids else None,
                     labels=labels if self.post_process else None,
                     loss_mask=loss_mask if self.post_process else None,
-                    padding_mask=padding_mask if mtp_in_postprocess else None,
+                    padding_mask=roll_padding_mask,
+                    mtp_input_mask=mtp_input_mask if mtp_in_postprocess else None,
                 )
 
         # logits and loss
@@ -751,6 +1074,7 @@ class GPTModel(LanguageModule):
                 position_ids=position_ids,
                 hidden_states=hidden_states,
                 mhc_multistream=mhc_multistream,
+                attn_res_sources=attn_res_sources,
                 attention_mask=attention_mask,
                 inference_params=None,  # MTP layers don't use KV cache
                 rotary_pos_emb=rotary_pos_emb,
@@ -761,6 +1085,7 @@ class GPTModel(LanguageModule):
                 sequence_len_offset=sequence_len_offset,
                 padding_mask=padding_mask,
                 embedding=self.embedding,
+                mtp_input_mask=mtp_input_mask,
                 **(extra_block_kwargs or {}),
             )
 
@@ -769,11 +1094,18 @@ class GPTModel(LanguageModule):
 
         if self.config.mtp_num_layers:
             assert self.config.mtp_num_layers > 0
-            if in_inference_mode or is_spec_decode:
+            if is_spec_decode:
                 # Cache decoder hidden states for serial MTP computation
                 # after speculative token verification.
-                self._decoder_hidden_states_cache = hidden_states
-            else:
+                assert inference_context is not None
+                if self.config.inference_cuda_graph_scope == InferenceCudaGraphScope.block:
+                    assert inference_context.mtp_decoder_hidden_states is not None
+                    inference_context.mtp_decoder_hidden_states[: hidden_states.shape[0]].copy_(
+                        hidden_states
+                    )
+                else:
+                    inference_context.mtp_decoder_hidden_states = hidden_states
+            elif not in_inference_mode:
                 # In training/eval, use the utility function for processing MTP loss/scaling.
                 hidden_states = process_mtp_loss(
                     hidden_states=hidden_states,
@@ -781,7 +1113,6 @@ class GPTModel(LanguageModule):
                     loss_mask=loss_mask,
                     output_layer=self.output_layer,
                     output_weight=output_weight,
-                    runtime_gather_output=runtime_gather_output,
                     is_training=self.training,
                     compute_language_model_loss=self.compute_language_model_loss,
                     config=self.config,
@@ -792,6 +1123,11 @@ class GPTModel(LanguageModule):
                     sequence_roll_context=sequence_roll_context,
                     scale_logits_fn=self._scale_logits if self.config.use_mup else None,
                     input_ids=input_ids,
+                    mtp_input_mask=mtp_input_mask,
+                    metric_avg_group=(
+                        getattr(self.pg_collection, 'dp_cp_gtp_remat', None)
+                        or self.pg_collection.dp_cp
+                    ),
                 )
         sequence_parallel_override = False
 
@@ -838,15 +1174,50 @@ class GPTModel(LanguageModule):
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
 
-        if has_config_logger_enabled(self.config) or labels is None:
+        if (
+            has_config_logger_enabled(self.config)
+            or labels is None
+            or is_observing_tensor("output_logits")
+        ):
+            # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
+            emit_fp32 = in_inference_mode and self.lm_head_can_emit_fp32
             logits, _ = self.output_layer(
-                hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output
+                hidden_states,
+                weight=output_weight,
+                runtime_gather_output=runtime_gather_output,
+                output_dtype=torch.float32 if emit_fp32 else None,
             )
         else:
+            # Training with labels: the logits are produced (and muP-scaled) below, either by
+            # the fused linear + cross-entropy kernel or by the output layer.
             logits = None
 
-        # Apply MuP output scaling to logits
-        logits = self._scale_logits(logits)
+        if logits is not None:
+            # Apply MuP output scaling to logits
+            logits = self._scale_logits(logits)
+            if in_inference_mode:
+                logits = logits.float()
+            # Dynamic inference under CUDA graphs: write the logits into the controller's
+            # persistent buffer and return a view of it, so no graph pins its own copy.
+            logits_buffer = getattr(inference_context, "logits_output_buffer", None)
+            if logits_buffer is not None:
+                buffer_rows = logits_buffer[0, : logits.shape[0]]
+                buffer_rows.copy_(logits.squeeze(1))
+                logits = buffer_rows.unsqueeze(1)
+            gather_output = (
+                self.output_layer.gather_output
+                if runtime_gather_output is None
+                else runtime_gather_output
+            )
+            observe_tensor(
+                self.output_layer,
+                "output_logits",
+                "output_logits",
+                logits,
+                tp_shard_dim=None if gather_output else -1,
+                sequence_dim=0,
+                batch_dim=1,
+            )
 
         # Restore sequence parallel execution to the output layer if necessary.
         if sequence_parallel_override:
@@ -874,16 +1245,21 @@ class GPTModel(LanguageModule):
             return logits.transpose(0, 1).contiguous()
 
         output_layer_kwargs = dict(
-            input_=hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output
+            weight=output_weight, runtime_gather_output=runtime_gather_output
         )
         if self.fuse_linear_cross_entropy:
+            # The fused kernel never materialises the logits, so muP's output scaling goes on
+            # the layer input (the layer has no bias).
             loss = self.output_layer(
+                input_=self._scale_fused_cross_entropy_input(hidden_states),
                 output_cross_entropy_loss=self.fuse_linear_cross_entropy,
                 labels=labels,
                 **output_layer_kwargs,
             )
         else:
-            logits, _ = self.output_layer(**output_layer_kwargs)
+            if logits is None:
+                logits, _ = self.output_layer(input_=hidden_states, **output_layer_kwargs)
+                logits = self._scale_logits(logits)
             loss = self.compute_language_model_loss(labels, logits)
 
         return loss
@@ -903,6 +1279,7 @@ class GPTModel(LanguageModule):
         loss_mask: Optional[Tensor] = None,
         padding_mask: Optional[Tensor] = None,
         *,
+        mtp_input_mask: Optional[Tensor] = None,
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
     ):
@@ -931,6 +1308,7 @@ class GPTModel(LanguageModule):
                 Parameters for inference. Defaults to None.
             loss_mask (Optional[Tensor], optional): Loss mask. Defaults to None.
             padding_mask (Optional[Tensor], optional): Padding mask. Defaults to None.
+            mtp_input_mask (Optional[Tensor], optional): Mask of valid MTP conditioning tokens.
             output_processor (Callable, optional): Custom postprocess hook to run in the
                 schedule-plan postprocess node instead of the default logits/loss path.
             output_processor_context (Any, optional): User-defined context object forwarded to
@@ -959,6 +1337,7 @@ class GPTModel(LanguageModule):
             runtime_gather_output,
             loss_mask,
             padding_mask,
+            mtp_input_mask=mtp_input_mask,
             output_processor=output_processor,
             output_processor_context=output_processor_context,
         )
@@ -985,8 +1364,9 @@ class GPTModel(LanguageModule):
         # Old GPT checkpoints only stored the output layer weight key. So we remove the
         # _extra_state key but check that it doesn't contain any data anyway
         output_extra_state = sharded_state_dict.pop(output_layer_extra_state_key, None)
-        assert not (
-            output_extra_state and output_extra_state.data
+        data = output_extra_state.data if output_extra_state is not None else None
+        assert data is None or (
+            data.numel() == 0 if isinstance(data, torch.Tensor) else not data
         ), f'Expected output layer extra state to be empty, got: {output_extra_state}'
 
         return sharded_state_dict

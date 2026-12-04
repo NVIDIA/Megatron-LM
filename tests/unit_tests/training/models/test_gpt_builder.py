@@ -1,24 +1,28 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import inspect
+import sys
 from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
 
-from megatron.core.transformer import ModuleSpec
+from megatron.core.transformer import MLATransformerConfig, ModuleSpec
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.heterogeneous.heterogeneous_config import (
     HeterogeneousTransformerConfig,
 )
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.training.argument_utils import gpt_config_from_args
+from megatron.training.arguments import parse_args, validate_args
 from megatron.training.models.gpt import (
     GPTModelBuilder,
     GPTModelConfig,
     default_layer_spec,
     mtp_block_spec,
 )
+from megatron.training.models.transforms import ModelTransformConfig
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -45,6 +49,7 @@ def _make_dispatch_config(**transformer_kwargs):
     """
     config = Mock()
     config.restore_modelopt_state = False
+    config.transformations = None
     config.use_transformer_engine_op_fuser = False
     config.use_arbitrary_attention_mask = None
 
@@ -63,6 +68,8 @@ def _make_dispatch_config(**transformer_kwargs):
     transformer.use_te_activation_func = False
     transformer.enable_hyper_connections = False
     transformer.mla_down_proj_fusion = False
+    transformer.heterogeneous_block_specs = None
+    transformer.context_parallel_size = 1
     for k, v in transformer_kwargs.items():
         setattr(transformer, k, v)
     config.transformer = transformer
@@ -76,6 +83,27 @@ def _make_dispatch_config(**transformer_kwargs):
 
 class TestDefaultLayerSpecDispatch:
     """Tests for ``default_layer_spec`` — branch dispatch on config flags."""
+
+    @patch("megatron.training.models.gpt.get_gpt_modelopt_layer_spec")
+    def test_transform_config_selects_modelopt_spec(self, mock_get_spec):
+        spec = Mock(spec=ModuleSpec)
+        mock_get_spec.return_value = spec
+        config = _make_dispatch_config()
+        config.transformations = ModelTransformConfig(
+            force_local_attention=True, real_quant_cfg="fp8_real_quant", moe_grouped_gemm=False
+        )
+
+        result = default_layer_spec(config, vp_stage=None)
+
+        mock_get_spec.assert_called_once_with(
+            config=config.transformer,
+            local_core_attention=True,
+            remap_te_layernorm=True,
+            real_quant_cfg="fp8_real_quant",
+            use_default_te_spec=False,
+            moe_grouped_gemm=False,
+        )
+        assert result is spec
 
     @patch("megatron.training.models.gpt.get_gpt_modelopt_spec")
     @patch("megatron.core.parallel_state")
@@ -170,6 +198,7 @@ class TestDefaultLayerSpecDispatch:
         transformer.num_moe_experts = None
         config = Mock()
         config.restore_modelopt_state = False
+        config.transformations = None
         config.transformer = transformer
 
         result = default_layer_spec(config, vp_stage=None)
@@ -264,6 +293,7 @@ class TestGPTModelConfigInitialization:
         assert config.should_pad_vocab is False
         assert config.seq_length == 1024
         assert config.fp16_lm_cross_entropy is False
+        assert config.logit_dtype is None
         assert config.parallel_output is True
         assert config.share_embeddings_and_output_weights is False
         assert config.position_embedding_type == "learned_absolute"
@@ -282,6 +312,7 @@ class TestGPTModelConfigInitialization:
             transformer=_make_transformer(),
             seq_length=4096,
             fp16_lm_cross_entropy=True,
+            logit_dtype=torch.float32,
             parallel_output=False,
             share_embeddings_and_output_weights=True,
             position_embedding_type="rope",
@@ -290,6 +321,7 @@ class TestGPTModelConfigInitialization:
         )
         assert config.seq_length == 4096
         assert config.fp16_lm_cross_entropy is True
+        assert config.logit_dtype == torch.float32
         assert config.parallel_output is False
         assert config.share_embeddings_and_output_weights is True
         assert config.position_embedding_type == "rope"
@@ -366,6 +398,24 @@ class TestGPTModelConfigSetAttr:
         self.config.hidden_size = 2048
         assert "hidden_size" not in self.config.__dict__
 
+    def test_rotary_fields_reach_an_mla_transformer_config(self):
+        """rotary_base / rotary_percent exist on both GPTModelConfig and MLATransformerConfig;
+        MLA builds its rotary embeddings from the inner config, so the proxy must forward them."""
+        mla = MLATransformerConfig(
+            num_layers=2,
+            hidden_size=12,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            q_lora_rank=32,
+            kv_lora_rank=32,
+            qk_head_dim=128,
+            v_head_dim=128,
+            qk_pos_emb_head_dim=64,
+        )
+        GPTModelConfig(transformer=mla, vocab_size=32000, rotary_base=500000, rotary_percent=0.5)
+        assert mla.rotary_base == 500000
+        assert mla.rotary_percent == 0.5
+
 
 class TestGPTModelConfigFinalize:
     """Tests for GPTModelConfig.finalize() — validation logic."""
@@ -383,12 +433,13 @@ class TestGPTModelConfigFinalize:
         assert not hasattr(config.transformer, "finalize")
         config.finalize()
 
-    def test_raises_when_cudagraph_without_te_rng_tracker(self):
+    def test_model_finalization_does_not_validate_runtime_rng_policy(self):
         config = _make_gpt_config()
         config.transformer.cuda_graph_impl = "local"
         config.transformer.use_te_rng_tracker = False
-        with pytest.raises(AssertionError, match="RNG tracker"):
-            config.finalize()
+        # The run container propagates RNGConfig before finalizing the model.
+        config.finalize()
+        assert not config.transformer.use_te_rng_tracker
 
     def test_no_error_when_cudagraph_with_te_rng_tracker(self):
         config = _make_gpt_config()
@@ -662,11 +713,11 @@ class TestGPTModelBuilderBuildModel:
         mock_mtp = patches[-1]
         mtp_spec = ModuleSpec(module=object)
         mock_mtp.return_value = mtp_spec
+        self.pg.pp.rank.return_value = 1
 
         self.builder.build_model(self.pg, pre_process=True, post_process=True, vp_stage=1)
 
-        # mtp_block_spec is called with (config, transformer_layer_spec, vp_stage=vp_stage)
-        mock_mtp.assert_called_once_with(self.config, self._default_spec, vp_stage=1)
+        mock_mtp.assert_called_once_with(self.config, self._default_spec, vp_stage=1, pp_rank=1)
         assert mock_model.call_args.kwargs["mtp_block_spec"] is mtp_spec
 
     @patch("megatron.training.models.gpt.mtp_block_spec", return_value=None)
@@ -681,6 +732,7 @@ class TestGPTModelBuilderBuildModel:
             vocab_size=32000,
             seq_length=4096,
             fp16_lm_cross_entropy=True,
+            logit_dtype=torch.float32,
             parallel_output=False,
             share_embeddings_and_output_weights=True,
             position_embedding_type="rope",
@@ -702,6 +754,7 @@ class TestGPTModelBuilderBuildModel:
         assert kw["vocab_size"] == 32000
         assert kw["max_sequence_length"] == 4096
         assert kw["fp16_lm_cross_entropy"] is True
+        assert kw["logit_dtype"] == torch.float32
         assert kw["parallel_output"] is False
         assert kw["share_embeddings_and_output_weights"] is True
         assert kw["position_embedding_type"] == "rope"
@@ -749,38 +802,25 @@ class TestGPTModelBuilderBuildDistributedModels:
 
         assert result is model_list
 
-    @patch("megatron.training.models.gpt.compose_hooks")
     @patch("megatron.training.models.gpt.unimodal_build_distributed_models")
-    def test_pre_wrap_hooks_composed_and_passed(self, mock_unimodal, mock_compose):
-        mock_unimodal.return_value = [Mock()]
-        composed_pre = Mock()
-        composed_post = Mock(return_value=None)
-        mock_compose.side_effect = [composed_pre, composed_post]
-
-        hook1 = Mock()
-        self.config.pre_wrap_hooks = [hook1]
+    def test_pre_wrap_hooks_composed_and_passed(self, mock_unimodal):
+        stages = [Mock()]
+        mock_unimodal.return_value = stages
+        hook = Mock(return_value=stages)
+        self.config.pre_wrap_hooks = [hook]
         self.builder.build_distributed_models(self.pg)
+        composed = mock_unimodal.call_args.args[10]
+        assert composed(stages) is stages
+        hook.assert_called_once_with(stages)
 
-        # First compose_hooks call must be with the pre_wrap_hooks list
-        assert mock_compose.call_args_list[0] == call([hook1])
-        # The composed pre-wrap hook is the 11th positional arg (index 10)
-        unimodal_args = mock_unimodal.call_args.args
-        assert unimodal_args[10] is composed_pre
-
-    @patch("megatron.training.models.gpt.compose_hooks")
     @patch("megatron.training.models.gpt.unimodal_build_distributed_models")
-    def test_post_wrap_hook_applied_to_results(self, mock_unimodal, mock_compose):
-        model_list = [Mock()]
-        wrapped_list = [Mock(), Mock()]
-        mock_unimodal.return_value = model_list
-        composed_pre = Mock()
-        composed_post = Mock(return_value=wrapped_list)
-        mock_compose.side_effect = [composed_pre, composed_post]
-
-        result = self.builder.build_distributed_models(self.pg)
-
-        composed_post.assert_called_once_with(model_list)
-        assert result is wrapped_list
+    def test_post_wrap_hook_applied_to_results(self, mock_unimodal):
+        stages, wrapped = [Mock()], [Mock(), Mock()]
+        mock_unimodal.return_value = stages
+        hook = Mock(return_value=wrapped)
+        self.config.post_wrap_hooks = [hook]
+        assert self.builder.build_distributed_models(self.pg) is wrapped
+        hook.assert_called_once_with(stages)
 
     @patch("megatron.training.models.gpt.compose_hooks")
     @patch("megatron.training.models.gpt.unimodal_build_distributed_models")
@@ -835,10 +875,13 @@ class TestMtpBlockSpec:
 
     def _make_config(self, mtp_num_layers=None, transformer_impl="transformer_engine"):
         config = Mock()
+        config.mtp_layer_spec = None
+        config.transformations = None
         config.transformer.mtp_num_layers = mtp_num_layers
         config.transformer.transformer_impl = transformer_impl
         config.transformer.normalization = "LayerNorm"
         config.transformer.qk_l2_norm = False
+        config.transformer.experimental_attention_variant = None
         return config
 
     def test_returns_none_when_mtp_num_layers_is_none(self):
@@ -847,17 +890,36 @@ class TestMtpBlockSpec:
         result = mtp_block_spec(config, spec)
         assert result is None
 
+    @pytest.mark.parametrize("attention_variant", [None, "gdn", "gdn2", "dsa", "dsv4_hybrid"])
     @patch("megatron.core.models.gpt.gpt_layer_specs.get_gpt_mtp_block_spec")
-    def test_uses_resolved_block_layer_spec(self, mock_get_mtp):
+    def test_reuses_last_resolved_decoder_layer_spec(self, mock_get_mtp, attention_variant):
         config = self._make_config(mtp_num_layers=1)
-        decoder_layer = ModuleSpec(module=object)
-        spec = TransformerBlockSubmodules(layer_specs=[decoder_layer])
+        config.transformer.experimental_attention_variant = attention_variant
+        layer_specs = [ModuleSpec(module=object), ModuleSpec(module=object)]
+        spec = TransformerBlockSubmodules(layer_specs=layer_specs)
         mock_get_mtp.return_value = Mock(spec=ModuleSpec)
 
-        mtp_block_spec(config, spec)
+        result = mtp_block_spec(config, spec, vp_stage=3, pp_rank=7)
 
-        passed_spec = mock_get_mtp.call_args.args[1]
-        assert passed_spec is decoder_layer
+        mock_get_mtp.assert_called_once_with(
+            config.transformer, layer_specs[-1], use_transformer_engine=True, vp_stage=3, pp_rank=7
+        )
+        assert mock_get_mtp.call_args.args[1] is layer_specs[-1]
+        assert result is mock_get_mtp.return_value
+
+    @patch("megatron.training.models.gpt.get_gpt_modelopt_mtp_layer_spec")
+    @patch("megatron.core.models.gpt.gpt_layer_specs.get_gpt_mtp_block_spec")
+    def test_transform_config_selects_standard_mtp_spec(self, mock_get_mtp, mock_modelopt_mtp):
+        config = self._make_config(mtp_num_layers=1)
+        config.transformations = ModelTransformConfig(real_quant_cfg="fp8_real_quant")
+        decoder_spec = ModuleSpec(module=object)
+        standard_mtp_spec = ModuleSpec(module=object)
+        mock_modelopt_mtp.return_value = standard_mtp_spec
+
+        mtp_block_spec(config, decoder_spec)
+
+        mock_modelopt_mtp.assert_called_once_with(config.transformer)
+        assert mock_get_mtp.call_args.args[1] is standard_mtp_spec
 
     @patch("megatron.training.models.gpt._te_or_local_layer_spec")
     @patch("megatron.core.models.gpt.gpt_layer_specs.get_gpt_mtp_block_spec")
@@ -870,11 +932,33 @@ class TestMtpBlockSpec:
         mock_te_or_local.return_value = fallback_spec
         mock_get_mtp.return_value = Mock(spec=ModuleSpec)
 
-        mtp_block_spec(config, spec, vp_stage=4)
+        mtp_block_spec(config, spec, vp_stage=4, pp_rank=7)
 
         mock_te_or_local.assert_called_once_with(config, 4)
         passed_spec = mock_get_mtp.call_args.args[1]
         assert passed_spec is fallback_spec
+        assert mock_get_mtp.call_args.kwargs["pp_rank"] == 7
+
+    @patch("megatron.training.models.gpt._te_or_local_layer_spec")
+    @patch(
+        "megatron.training.models.gpt.get_transformer_layer_with_experimental_attention_variant_spec"
+    )
+    @patch("megatron.core.models.gpt.gpt_layer_specs.get_gpt_mtp_block_spec")
+    def test_experimental_attention_precedes_empty_stage_fallback(
+        self, mock_get_mtp, mock_experimental_specs, mock_te_or_local
+    ):
+        config = self._make_config(mtp_num_layers=7)
+        config.transformer.experimental_attention_variant = "dsa"
+        empty_block = TransformerBlockSubmodules(layer_specs=[])
+        expected_spec = Mock(spec=ModuleSpec)
+        mock_experimental_specs.return_value = [Mock(spec=ModuleSpec), expected_spec]
+        mock_get_mtp.return_value = Mock(spec=ModuleSpec)
+
+        mtp_block_spec(config, empty_block, vp_stage=3)
+
+        mock_experimental_specs.assert_called_once_with(config=config.transformer)
+        mock_te_or_local.assert_not_called()
+        assert mock_get_mtp.call_args.args[1] is expected_spec
 
     @patch("megatron.core.models.gpt.gpt_layer_specs.get_gpt_mtp_block_spec")
     def test_passes_vp_stage_and_use_te_to_get_gpt_mtp_block_spec(self, mock_get_mtp):
@@ -882,11 +966,14 @@ class TestMtpBlockSpec:
         spec = ModuleSpec(module=object)
         mock_get_mtp.return_value = Mock(spec=ModuleSpec)
 
-        mtp_block_spec(config, spec, vp_stage=3)
+        result = mtp_block_spec(config, spec, vp_stage=3, pp_rank=7)
 
+        assert result is mock_get_mtp.return_value
+        assert mock_get_mtp.call_args.args[1] is spec
         call_kwargs = mock_get_mtp.call_args.kwargs
         assert call_kwargs["use_transformer_engine"] is True
         assert call_kwargs["vp_stage"] == 3
+        assert call_kwargs["pp_rank"] == 7
 
     @patch("megatron.core.models.gpt.gpt_layer_specs.get_gpt_mtp_block_spec")
     def test_use_transformer_engine_false_when_impl_not_te(self, mock_get_mtp):
@@ -896,7 +983,21 @@ class TestMtpBlockSpec:
 
         mtp_block_spec(config, spec)
 
+        assert mock_get_mtp.call_args.args[1] is spec
         assert mock_get_mtp.call_args.kwargs["use_transformer_engine"] is False
+
+    @patch("megatron.core.models.gpt.gpt_layer_specs.get_gpt_mtp_block_spec")
+    def test_uses_explicit_spec_when_layer_specs_nonempty(self, mock_get_mtp):
+        config = self._make_config(mtp_num_layers=1)
+        decoder_specs = [ModuleSpec(module=object), ModuleSpec(module=object)]
+        spec = TransformerBlockSubmodules(layer_specs=decoder_specs)
+        mock_get_mtp.return_value = Mock(spec=ModuleSpec)
+
+        mtp_block_spec(config, spec)
+
+        # Use the final resolved decoder spec, preserving caller-selected variants.
+        passed_spec = mock_get_mtp.call_args.args[1]
+        assert passed_spec is decoder_specs[-1]
 
 
 @pytest.mark.parametrize(
@@ -929,3 +1030,49 @@ def test_mtp_block_spec_reuses_experimental_decoder_layer(mock_get_mtp):
     mtp_block_spec(config, decoder_block)
 
     assert mock_get_mtp.call_args.args[1] is decoder_layer
+
+
+# =============================================================================
+# Section 5 — gpt_config_from_args
+# =============================================================================
+
+
+class TestGPTConfigFromArgs:
+    """Tests for argument propagation through ``gpt_config_from_args``."""
+
+    def _make_args(self, **overrides):
+        sys.argv = ['test_gpt_builder.py']
+        args = parse_args()
+        args.num_layers = 2
+        args.hidden_size = 128
+        args.num_attention_heads = 8
+        args.micro_batch_size = 1
+        args.seq_length = 128
+        args.max_position_embeddings = 131072
+        args.padded_vocab_size = 32000
+        args.position_embedding_type = 'rope'
+        args.apply_rope_fusion = False
+        for name, value in overrides.items():
+            setattr(args, name, value)
+        validate_args(args)
+        return args
+
+    def test_forwards_rope_scaling_factor_from_args(self):
+        """--rope-scaling-factor must reach the model config instead of the default."""
+        args = self._make_args(use_rope_scaling=True, rope_scaling_factor=32.0)
+
+        config = gpt_config_from_args(args)
+
+        assert config.rope_scaling is True
+        assert config.rope_scaling_factor == 32.0
+
+    def test_seq_length_and_max_position_embeddings_land_on_different_fields(self):
+        """--seq-length is the per-sample training length that core modules (NCCL EP) size
+        buffers from; --max-position-embeddings is the position-embedding capacity on the
+        model config. They must not be conflated."""
+        args = self._make_args(seq_length=128, max_position_embeddings=131072)
+
+        config = gpt_config_from_args(args)
+
+        assert config.transformer.max_seq_length_per_sample == 128
+        assert config.seq_length == 131072
