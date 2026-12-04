@@ -126,14 +126,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/thd_layout_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/thd_indexer_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/sbhd_lowering_kernels.py",
         ),
         tests=(K + "test_dsv4_dev_replay.py",),
         kind="triton",
         notes="Real CuTe compaction forward/unique-store backward, Triton/compiled integer "
-        "routing metadata, and the cuDNN ``sparse_attn_score_recompute_wrapper`` indexer-loss "
-        "target on strided SBHD->BSHD views (64 heads, no head padding; THD not covered) "
-        "replay. Stock sparse-attention backward is not certified here; numerical "
-        "CP/indexer parity remains in the dev CSA tests.",
+        "routing metadata including the fused SBHD index lowering, and the cuDNN "
+        "``sparse_attn_score_recompute_wrapper`` indexer-loss target on strided SBHD->BSHD "
+        "views (64 heads, no head padding; THD not covered) replay. Stock sparse-attention "
+        "backward is not certified here; numerical CP/indexer parity remains in the dev CSA "
+        "tests.",
     ),
     KernelEntry(
         name="aligned_hca_backward",
