@@ -21,6 +21,10 @@ from megatron.core.model_parallel_config import (
     _parse_pad_packed_seq_alignment,
     normalize_gtp_nccl_ub,
 )
+from megatron.core.optimizer.optimizer_config import (
+    LAYER_WISE_PARAM_LAYOUTS,
+    resolve_layer_wise_distributed_optimizer,
+)
 from megatron.core.quantization.utils import (
     kitchen_quantization_recipe_config,
     load_quantization_recipe,
@@ -1039,6 +1043,20 @@ def validate_args(args, defaults={}):
         "parameters sharded. Use DDP or --use-distributed-optimizer instead."
     )
 
+    if getattr(args, "cuda_graph_impl", "none") == "chunk_wise" and (
+        args.use_megatron_fsdp or args.use_torch_fsdp2
+    ):
+        # FSDP gathers and releases the parameters of a layer in its forward hooks (and
+        # Megatron-FSDP v2 checks the order in which the modules are called). A block graph
+        # replay runs none of the hooks inside the block, and the capture calls the blocks
+        # outside the model forward.
+        raise ValueError(
+            "--cuda-graph-impl chunk_wise does not support Megatron-FSDP or Torch FSDP2: FSDP "
+            "gathers the parameters of a layer in its forward hooks, which a whole-block graph "
+            "replay does not run. Use --cuda-graph-impl full_iteration with FSDP, or the "
+            "distributed optimizer with chunk_wise."
+        )
+
     if args.use_torch_fsdp2:
         assert is_torch_min_version("2.4.0"), 'FSDP2 requires PyTorch >= 2.4.0 with FSDP 2 support.'
         assert args.ckpt_format in (
@@ -1177,9 +1195,8 @@ def validate_args(args, defaults={}):
                 "GroupedTensor param buffers."
             )
         # Optimizer compatibility check.
-        assert args.optimizer in (
-            'sgd',
-            'adam',
+        assert args.optimizer in ('sgd', 'adam') or (
+            args.megatron_fsdp_version == 2 and args.optimizer == 'muon'
         ), f"Megatron-FSDP does not support the {args.optimizer} optimizer yet."
 
         # Expert parameters may be sharded differently from non-expert parameters, in which
@@ -1247,6 +1264,28 @@ def validate_args(args, defaults={}):
             args.use_megatron_fsdp
         ), "FSDP manual registration is only supported with Megatron FSDP."
         assert args.nccl_ub, "FSDP manual registration is only supported with --nccl-ub argument."
+
+    # MXFP8 params cannot be mapped into DDP's param buffer (TE has no replace_raw_data for
+    # MXFP8Tensor), so their all-gather always goes through the grad buffer; FSDP keeps its own
+    # buffers. The flag is therefore derived rather than chosen.
+    if args.reuse_grad_buf_for_mxfp8_param_ag:
+        warn_rank_0(
+            '--reuse-grad-buf-for-mxfp8-param-ag is deprecated and ignored: the grad buffer is '
+            'reused for the MXFP8 parameter all-gather whenever --fp8-param-gather is set.',
+            args.rank,
+        )
+    args.reuse_grad_buf_for_mxfp8_param_ag = (
+        args.fp8 is not None
+        and args.fp8_recipe == 'mxfp8'
+        and args.fp8_param_gather
+        and not (args.use_megatron_fsdp or args.use_torch_fsdp2)
+    )
+    if args.reuse_grad_buf_for_mxfp8_param_ag and args.overlap_param_gather_with_optimizer_step:
+        raise ValueError(
+            "--overlap-param-gather-with-optimizer-step is incompatible with "
+            "--fp8-recipe mxfp8 and --fp8-param-gather because the MXFP8 parameter "
+            "all-gather reuses the gradient buffer."
+        )
 
     # Parameters dtype.
     args.params_dtype = torch.float
@@ -1353,9 +1392,14 @@ def validate_args(args, defaults={}):
         assert args.hidden_size % args.num_attention_heads == 0
         args.kv_channels = args.hidden_size // args.num_attention_heads
 
-    if args.seq_length is not None and args.context_parallel_size > 1:
-        assert args.seq_length % (args.context_parallel_size * 2) == 0, (
-            f"seq-length ({args.seq_length}) must be a multiple of 2 * the resolved "
+    # SFT alignment applies to the physical pack, which can override --seq-length.
+    input_length = args.max_seq_length_per_sample if args.sft else None
+    input_length = input_length if input_length is not None else args.seq_length
+    if input_length is None:
+        input_length = args.encoder_seq_length
+    if input_length is not None and args.context_parallel_size > 1:
+        assert input_length % (args.context_parallel_size * 2) == 0, (
+            f"input sequence length ({input_length}) must be a multiple of 2 * the resolved "
             f"context-parallel group size ({args.context_parallel_size}), "
             "including GTP sequence shards."
         )
@@ -1373,13 +1417,27 @@ def validate_args(args, defaults={}):
         assert args.encoder_seq_length is not None
         args.seq_length = args.encoder_seq_length
 
-    if args.seq_length is not None:
-        assert args.max_position_embeddings >= args.seq_length, (
-            f"max_position_embeddings ({args.max_position_embeddings}) must be greater than "
-            f"or equal to seq_length ({args.seq_length})."
+    # Only learned position tables impose this capacity limit. The legacy RoPE
+    # flag is normalized below and also overrides position_embedding_type.
+    if args.position_embedding_type == 'learned_absolute' and not args.use_rotary_position_embeddings:
+        if args.seq_length is not None:
+            assert args.max_position_embeddings >= args.seq_length, \
+                f"max_position_embeddings ({args.max_position_embeddings}) must be greater than " \
+                f"or equal to seq_length ({args.seq_length})."
+        if args.decoder_seq_length is not None:
+            assert args.max_position_embeddings >= args.decoder_seq_length
+        if args.max_seq_length_per_sample is not None:
+            assert args.max_position_embeddings >= args.max_seq_length_per_sample, \
+                f"max_position_embeddings ({args.max_position_embeddings}) must be greater than " \
+                f"or equal to max_seq_length_per_sample ({args.max_seq_length_per_sample})."
+    elif args.max_position_embeddings < max(
+        args.seq_length or 0, args.decoder_seq_length or 0, args.max_seq_length_per_sample or 0
+    ):
+        warn_rank_0(
+            "--max-position-embeddings is smaller than the run sequence length. RoPE/YaRN "
+            "does not require a learned position table, but checkpoint/export context-length "
+            "metadata retains --max-position-embeddings; set it explicitly for the intended export."
         )
-    if args.decoder_seq_length is not None:
-        assert args.max_position_embeddings >= args.decoder_seq_length
     if args.save is not None and args.save_params_interval is not None:
         assert not args.overlap_param_gather, \
             '--save-params-interval is not supported with --overlap-param-gather'
@@ -1833,7 +1891,7 @@ def validate_args(args, defaults={}):
         else:
             total_cp_ranks = args.data_parallel_size * args.context_parallel_size
         # Match SFTDataset's CP/SP alignment: schedulers pack padded lengths,
-        # which can exceed seq_length even for a single truncated sample.
+        # which can exceed the physical sample length even for one truncated sample.
         cp_divisor = (
             args.data_parallel_size * args.context_parallel_size * 2
             if args.dynamic_context_parallel
@@ -1842,7 +1900,7 @@ def validate_args(args, defaults={}):
         sp_divisor = args.tensor_model_parallel_size if args.sequence_parallel else 1
         padding_divisor = cp_divisor * sp_divisor
         max_padded_length = (
-            (args.seq_length + padding_divisor - 1) // padding_divisor * padding_divisor
+            (input_length + padding_divisor - 1) // padding_divisor * padding_divisor
         )
         if args.max_seqlen_per_dp_cp_rank is None:
             args.max_seqlen_per_dp_cp_rank = getattr(args, "max_seqlen_per_cp_rank", None)
@@ -1916,20 +1974,17 @@ def validate_args(args, defaults={}):
     # Dev keeps resolving the effective LayerWise optimizer (including the deprecated dist_muon
     # alias) on the legacy args namespace for args-based consumers. The rule is identical to
     # OptimizerConfig.finalize_optimizer_config(), so the run config resolves to the same values.
-    args.use_layer_wise_distributed_optimizer = False
-    if args.optimizer not in ('sgd', 'adam'):
-        if args.optimizer == 'dist_muon':
-            warn_rank_0(
-                "optimizer='dist_muon' is deprecated. "
-                "Use --optimizer muon --use-distributed-optimizer instead."
-            )
-            args.optimizer = 'muon'
-            args.use_layer_wise_distributed_optimizer = True
-
-        if args.use_distributed_optimizer:
-            args.use_layer_wise_distributed_optimizer = True
-            args.use_distributed_optimizer = False
-    will_be_layer_wise = args.use_layer_wise_distributed_optimizer
+    if args.optimizer == 'dist_muon':
+        warn_rank_0(
+            "optimizer='dist_muon' is deprecated. "
+            "Use --optimizer muon --use-distributed-optimizer instead."
+        )
+    args.optimizer, will_be_layer_wise = resolve_layer_wise_distributed_optimizer(
+        args.optimizer,
+        args.use_distributed_optimizer,
+        getattr(args, 'use_layer_wise_distributed_optimizer', False),
+    )
+    args.use_layer_wise_distributed_optimizer = will_be_layer_wise
     if args.optimizer not in ('sgd', 'adam'):
         if (
             args.optimizer == 'muon'
@@ -1943,57 +1998,12 @@ def validate_args(args, defaults={}):
             )
 
         assert not args.use_torch_fsdp2, "Emerging optimizer does not support Torch-FSDP2 for now."
-        assert (
-            not args.use_megatron_fsdp
-        ), "Emerging optimizer does not support Megatron-FSDP for now."
-        assert args.ckpt_format in [
-            "torch",
-            "torch_dist",
-        ], "Emerging optimizer supports torch and torch_dist checkpoint format."
-
-    if will_be_layer_wise:
-        if not args.use_layer_wise_param_layout:
-            # Decoupled compact LayerWise: fp8 parameter gather is supported via the FP8-aware
-            # whole-param all-gather. Only mxfp8/blockwise (fp4 out of scope); mxfp8 needs
-            # reuse_grad_buf. fp4 is rejected unconditionally -- the LayerWise gather routes
-            # buckets by is_float8tensor, so an NVFP4 param would silently take the raw
-            # flatten path.
-            assert not getattr(args, 'fp4_param_gather', False), (
-                "Decoupled compact LayerWise DDP layout supports fp8 parameter gather only "
-                "(mxfp8 or blockwise); fp4_param_gather is out of scope."
-            )
-            if args.fp8_param_gather:
-                assert args.fp8_recipe in ('mxfp8', 'blockwise'), (
-                    "fp8 parameter gather on the decoupled compact LayerWise DDP layout requires "
-                    f"fp8_recipe in {{'mxfp8', 'blockwise'}}; got {args.fp8_recipe!r}."
-                )
-                if args.fp8_recipe == 'mxfp8':
-                    assert args.reuse_grad_buf_for_mxfp8_param_ag, (
-                        "mxfp8 + --fp8-param-gather on the decoupled compact LayerWise DDP layout "
-                        "requires --reuse-grad-buf-for-mxfp8-param-ag (or use fp8_recipe='blockwise')."
-                    )
-            assert args.num_distributed_optimizer_instances == 1, (
-                "the decoupled compact LayerWise DDP layout (the default; pass "
-                "--use-layer-wise-param-layout for the padded layout) requires "
-                "num_distributed_optimizer_instances == 1: the non-DistOpt LayerWise (Muon) buffers "
-                "only all-reduce within a single optimizer instance, so partial DistOpt (>1 "
-                "instance) would under-reduce Muon gradients across the full data-parallel domain."
-            )
+        if args.use_megatron_fsdp:
+            # The Megatron-FSDP checks above already cover v2, Muon and fsdp_dtensor checkpoints.
+            assert not args.muon_split_qkv, \
+                "MFSDP v2 Muon requires --muon-no-split-qkv."
         else:
-            assert not getattr(
-                args, 'fp4_param_gather', False
-            ), "Padded LayerWise parameter layout does not support FP4 parameter gather."
-            if args.fp8_param_gather:
-                # Main's padded MXFP8 path stages masters through the BF16 grad buffer
-                # before the fixed-size gather. Other recipes still use dev's compact path.
-                assert args.fp8_recipe == 'mxfp8', (
-                    "Padded LayerWise parameter layout supports FP8 parameter gather only "
-                    "with fp8_recipe='mxfp8'; use the compact layout for blockwise FP8."
-                )
-                assert args.reuse_grad_buf_for_mxfp8_param_ag, (
-                    "Padded LayerWise MXFP8 parameter gather requires "
-                    "--reuse-grad-buf-for-mxfp8-param-ag."
-                )
+            assert args.ckpt_format in ["torch", "torch_dist"], "Emerging optimizer supports torch and torch_dist checkpoint format."
 
     # Make sure all functionality that requires Gloo process groups is disabled.
     if not args.use_gloo_process_groups:
@@ -2007,30 +2017,14 @@ def validate_args(args, defaults={}):
                 'torch format gathers the optimizer state through Gloo.'
             )
 
-            if args.dist_ckpt_optim_fully_reshardable:
-                assert (
-                    not args.distrib_optim_fully_reshardable_mem_efficient
-                ), '--distrib-optim-fully-reshardable-mem-efficient requires -enable-gloo-process-groups'
-
-        # Other optimizers (e.g. Muon) with the distributed optimizer take the layer-wise path,
-        # which builds a separate DistributedOptimizer for their non-matrix parameters unless
-        # --no-use-layer-wise-param-layout is set. Its memory-efficient fully reshardable save
-        # gathers over Gloo as well. The optimizer resolution above has already moved such
-        # runs from use_distributed_optimizer to use_layer_wise_distributed_optimizer.
         if (
-            args.optimizer not in ('sgd', 'adam')
-            and (
-                args.use_distributed_optimizer
-                or getattr(args, 'use_layer_wise_distributed_optimizer', False)
-                or args.optimizer == 'dist_muon'
-            )
-            and getattr(args, 'use_layer_wise_param_layout', True)
-            and args.dist_ckpt_optim_fully_reshardable
+            args.dist_ckpt_optim_fully_reshardable
+            and (args.use_distributed_optimizer or will_be_layer_wise)
         ):
+            # The scalar DistributedOptimizer in both LayerWise layouts also gathers over Gloo.
             assert not args.distrib_optim_fully_reshardable_mem_efficient, (
-                '--distrib-optim-fully-reshardable-mem-efficient needs Gloo process groups for '
-                'the DistributedOptimizer of the layer-wise optimizer. Drop '
-                '--disable-gloo-process-groups or pass --no-use-layer-wise-param-layout.'
+                '--distrib-optim-fully-reshardable-mem-efficient requires Gloo process groups. '
+                'Drop --disable-gloo-process-groups.'
             )
 
     if args.fake_process_group:
@@ -2260,17 +2254,85 @@ def validate_args(args, defaults={}):
     if args.cuda_graph_impl != "none":
         if (
             "transformer_engine" in (args.transformer_impl, args.cuda_graph_impl)
-            and not args.te_rng_tracker
-        ):
+            or args.cuda_graph_impl == "chunk_wise"
+        ) and not args.te_rng_tracker:
             args.te_rng_tracker = True
             warn_rank_0("te_rng_tracker is not enabled, enabling it for CUDA graphs.", args.rank)
-        if args.cuda_graph_impl == "transformer_engine":
+        if args.cuda_graph_impl in ("transformer_engine", "chunk_wise"):
             assert (
                 "expandable_segments:True" not in os.getenv("PYTORCH_CUDA_ALLOC_CONF", "")
                 or os.getenv("NCCL_GRAPH_REGISTER", "") == "0"
             ), (
                 "Setting NCCL_GRAPH_REGISTER=0 to avoid illegal memory access when using "
                 "CUDA Graph with PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True."
+            )
+        if (
+            args.cuda_graph_impl == "chunk_wise"
+            and args.sequence_packing_scheduler is not None
+            and args.micro_batch_size != 1
+        ):
+            # The graph helper is built after the model and the checkpoint load; fail early.
+            raise ValueError(
+                "--cuda-graph-impl chunk_wise with packed (THD) sequences "
+                "(--sequence-packing-scheduler) requires --micro-batch-size 1."
+            )
+        if (
+            args.cuda_graph_impl == "chunk_wise"
+            and args.sequence_packing_scheduler is None
+            and (args.sft or getattr(args, "dataloader_inter_document_masking", False))
+        ):
+            # These data paths pack sequences without the packing scheduler, so the block
+            # graphs are captured for fixed-length batches and the first replay raises.
+            raise ValueError(
+                "--cuda-graph-impl chunk_wise captures packed (THD) sequences only with "
+                "--sequence-packing-scheduler; --sft and --dataloader-inter-document-masking "
+                "pack sequences without it."
+            )
+        if (
+            args.cuda_graph_impl == "chunk_wise"
+            and args.sequence_packing_scheduler is not None
+            and args.pipeline_model_parallel_size > 1
+        ):
+            # With pipeline parallelism every in-flight microbatch owns a graph slot, and the
+            # capture bounds the packed microbatch count from the global batch size, i.e. with
+            # one sequence per dataset item. A real --sft item is itself a pack of
+            # conversations and a --dataloader-inter-document-masking sample holds several
+            # documents; the scheduler takes both apart, so a step can need more slots than
+            # were captured (the replay raises then). Mock --sft data (--mock-data, or no data
+            # source at all) has one sequence per item.
+            declares_data = any(
+                getattr(args, name, None)
+                for name in (
+                    "data_path",
+                    "train_data_path",
+                    "data_args_path",
+                    "per_split_data_args_path",
+                )
+            )
+            real_sft = args.sft and not args.mock_data and declares_data
+            if real_sft or getattr(args, "dataloader_inter_document_masking", False):
+                raise ValueError(
+                    "--cuda-graph-impl chunk_wise with pipeline parallelism and "
+                    "--sequence-packing-scheduler needs one sequence per dataset item "
+                    "(--use-varlen-dataset, or mock --sft data): a real --sft item and a "
+                    "--dataloader-inter-document-masking sample hold several sequences, while "
+                    "the number of graph slots is derived from the global batch size."
+                )
+        if (
+            args.cuda_graph_impl == "chunk_wise"
+            and args.position_embedding_type == "mrope"
+            and not args.multi_latent_attention
+            and args.sequence_packing_scheduler is not None
+        ):
+            # The packing scheduler carries position_ids as one [1, tokens] row, but mRoPE
+            # needs [3, batch, seq] position ids, so the chunk capture has no runtime-shaped
+            # mRoPE table to carry (the block capture itself raises later); fail before the
+            # model is built. Yarn and fixed-length mRoPE tables are materialized at capture.
+            raise ValueError(
+                "--cuda-graph-impl chunk_wise does not support --position-embedding-type mrope "
+                "together with packed (THD) sequences (--sequence-packing-scheduler): the "
+                "packing scheduler provides [1, tokens] position ids while mRoPE needs "
+                "[3, batch, seq]. Use fixed-length batches or disable chunk-wise CUDA graphs."
             )
     assert not (
         args.cuda_graph_impl == "full_iteration" and args.cuda_graph_modules
@@ -2428,7 +2490,8 @@ def _add_inference_args(parser):
         '"moe_preprocess": captures operations in MoELayer.preprocess(). Must be used together with "moe_router". '
         '"mamba": captures the mamba layer. '
         'An empty list means capturing the whole Transformer layer. '
-        'This field is meaningless when --cuda-graph-impl=full_iteration and must be empty. '
+        'This field is meaningless when --cuda-graph-impl=full_iteration or chunk_wise and must '
+        'be empty. '
         'Backward compatibility: "full" is deprecated but kept for backward compatibility; '
         'it is transformed to an empty list in validate_args. The deprecated values '
         '"full_iteration" and "full_iteration_inference" are also accepted and migrated '
@@ -2970,8 +3033,6 @@ def _add_network_size_args(parser):
         "fp4_param",
         # already generated by data args
         "create_attention_mask_in_dataloader",
-        # filled from the explicit --seq-length argument below
-        "max_seq_length_per_sample",
         # incompatible defaults in dataclass
         "gradient_accumulation_fusion",
         "overlap_p2p_comm",
@@ -3836,13 +3897,6 @@ def _add_training_args(parser):
         'CUDA graphs are unsupported.',
     )
     group.add_argument(
-        '--dataloader-type',
-        type=str,
-        default=None,
-        choices=['single', 'cyclic', 'external'],
-        help='Single pass vs multiple pass data loader',
-    )
-    group.add_argument(
         '--no-persist-layer-norm',
         action='store_true',
         help='Disable using persistent fused layer norm kernel. '
@@ -4246,13 +4300,15 @@ def _add_distributed_args(parser):
         help="Overlap outer-DP and inner-DP gradient reductions with Megatron-FSDP v2.",
     )
     group.add_argument(
-        '--no-use-layer-wise-param-layout',
-        action='store_false',
-        dest='use_layer_wise_param_layout',
-        default=False,
-        help='Use the compact decoupled LayerWise parameter layout (the default). '
-        'Muon parameters use compact LayerWise buffers while other parameters remain in '
-        'the sibling optimizer. --use-layer-wise-param-layout selects the padded layout.',
+        '--layer-wise-param-layout',
+        type=str,
+        default='padded',
+        choices=LAYER_WISE_PARAM_LAYOUTS,
+        help='Layout of LayerWise-managed parameters. padded (default) uses equal-size shards '
+        'and reduce-scatters gradients. compact removes shard padding, all-reduces gradients '
+        'and gathers whole parameters from their owners. Blockwise FP8 parameter gather and '
+        'Muon chunked optimizer-state offload require compact. Both layouts load the same '
+        'torch_dist optimizer checkpoints.',
     )
     group.add_argument(
         '--use-nccl-ub',
@@ -4323,7 +4379,8 @@ def _add_distributed_args(parser):
         choices=['no_shard', 'optim'],
         help='Sharding strategy for the outer expert data-parallel group in MFSDP v2. '
         'Valid values are "no_shard" (HSDP) and "optim" (HFSDP). '
-        'Defaults to --outer-dp-sharding-strategy when omitted.',
+        'Defaults to --outer-dp-sharding-strategy, or "no_shard" if only dense parameters have '
+        'an outer axis.',
     )
     group.add_argument(
         '--hfsdp-param-gather-overlap',
@@ -4381,6 +4438,13 @@ def _add_distributed_args(parser):
         help='Number of Distributed Optimizer copies across Data Parallel domain.',
     )
     group.add_argument(
+        '--expert-num-distributed-optimizer-instances',
+        type=int,
+        default=None,
+        help='Number of Distributed Optimizer copies across the expert Data Parallel domain. '
+        'Defaults to --num-distributed-optimizer-instances; only MFSDP v2 supports a different value.',
+    )
+    group.add_argument(
         '--torch-fsdp2-no-reshard-after-forward',
         action='store_false',
         dest='torch_fsdp2_reshard_after_forward',
@@ -4435,21 +4499,6 @@ def _add_distributed_args(parser):
         help="Pad packed THD inputs to a CP-local multiple or 'max'. "
         "MXFP8 additionally aligns to 32 tokens after SP sharding.",
     )
-    group.add_argument(
-        '--use-layer-wise-param-layout',
-        action='store_true',
-        dest='use_layer_wise_param_layout',
-        default=False,
-        help='Opt INTO the padded shard-aligned LayerWise param layout. The default is the compact '
-        'decoupled layout, where LayerWise (Muon 2D) buffers use a no-padding DDP layout and locally '
-        'disable DistributedOptimizer (all-reduce grads + whole-param ping-pong + allgather_params), '
-        'while sibling buffers keep the byte-level DistributedOptimizer; this avoids the persistent '
-        'dp_size * max(shard_load) padding. The compact layout supports --fp8-param-gather (mxfp8 or '
-        'blockwise): the Muon buffers stay non-DistOpt and the param sync runs through the FP8-aware '
-        'allgather_params ping-pong path (stage fp32 master -> bf16, uneven all-gather, requantize '
-        'per rank); mxfp8 requires --reuse-grad-buf-for-mxfp8-param-ag. Pass this flag to restore the '
-        'padded layout (e.g. for bit-for-bit comparison; it uses a different bf16 reduction ordering).',
-    )
     return parser
 
 
@@ -4472,6 +4521,13 @@ def _add_tokenizer_args(parser):
 
 
 def _add_data_args(parser):
+    from megatron.training.config import DataloaderConfig
+
+    # The loader options (--dataloader-type, --num-workers, --no-data-sharding, --no-pin-memory,
+    # --no-persistent-workers) come from DataloaderConfig's fields; drop_last stays config-only
+    # until the loader consumers read it.
+    ArgumentGroupFactory(DataloaderConfig, exclude=["drop_last"]).build_group(parser, "dataloader")
+
     group = parser.add_argument_group(title='data and dataloader')
 
     group.add_argument(
@@ -4603,7 +4659,6 @@ def _add_data_args(parser):
         default=0.1,
         help='Probability of producing a short sequence.',
     )
-    group.add_argument('--num-workers', type=int, default=2, help="Dataloader number of workers.")
     group.add_argument(
         '--reset-position-ids',
         action='store_true',
@@ -4735,12 +4790,6 @@ def _add_vision_args(parser):
         type=float,
         default=1.0,
         help='training with fraction of data per class.',
-    )
-    group.add_argument(
-        '--no-data-sharding',
-        action='store_false',
-        help='Disable data sharding.',
-        dest='data_sharding',
     )
     group.add_argument(
         '--head-lr-mult',

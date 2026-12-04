@@ -32,9 +32,9 @@ class RNGConfig:
         transformer = getattr(model_config, "transformer", model_config)
         if not isinstance(transformer, TransformerConfig):
             return
-        if transformer.cuda_graph_impl != "none" and "transformer_engine" in (
-            transformer.transformer_impl,
-            transformer.cuda_graph_impl,
+        if transformer.cuda_graph_impl != "none" and (
+            "transformer_engine" in (transformer.transformer_impl, transformer.cuda_graph_impl)
+            or transformer.cuda_graph_impl == "chunk_wise"
         ):
             self.te_rng_tracker = True
         # Core retains these fields for standalone use; within a run they are derived.
@@ -108,6 +108,9 @@ class ProfilingConfig:
 @dataclass(kw_only=True)
 class DistributedInitConfig:
     """Configuration settings for distributed training initialization."""
+
+    external_gpu_device_mapping: bool = False
+    """Use device zero when an external launcher exposes exactly one GPU per process."""
 
     distributed_backend: Literal["nccl", "gloo"] = "nccl"
     """Which backend to use for distributed training."""

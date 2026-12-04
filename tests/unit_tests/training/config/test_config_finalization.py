@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.core.rerun_state_machine import RerunStateMachine
 from megatron.core.transformer import TransformerConfig
 from megatron.training import global_vars
@@ -16,6 +17,8 @@ from megatron.training.config import (
     InferenceSetupConfig,
     RLConfig,
 )
+from megatron.training.config.dataset_config import DataConfig
+from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDatasetConfig
 from megatron.training.models import (
     BertModelConfig,
     GPTModelConfig,
@@ -25,6 +28,144 @@ from megatron.training.models import (
     T5ModelConfig,
 )
 from megatron.training.models.base import ModelConfig
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_dataset_content_limit_and_execution_bound_are_distinct(run_config, packed):
+    cfg = run_config
+    cfg.train.micro_batch_size = 1
+    cfg.model.seq_length = 64
+    cfg.model.transformer.max_seq_length_per_sample = 32 if packed else None
+    cfg.data = DataConfig(
+        dataset=(SFTDatasetConfig if packed else GPTDatasetConfig)(
+            random_seed=1234,
+            sequence_length=8,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+        ),
+        dataset_type=MockSFTDataset if packed else MockGPTDataset,
+    )
+    before = copy.deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    if packed:
+        assert cfg.data.dataset.packed_sequence_length is None
+    else:
+        assert not hasattr(cfg.data.dataset, "packed_sequence_length")
+    cfg.finalize()
+    assert cfg.data.dataset.sequence_length == 8
+    assert cfg.model.transformer.max_seq_length_per_sample == (32 if packed else 8)
+    saved = cfg.to_dict()
+    restored = type(cfg).from_dict(saved)
+    restored.finalize()
+    assert type(restored.data.dataset) is (SFTDatasetConfig if packed else GPTDatasetConfig)
+    assert restored.model.transformer.max_seq_length_per_sample == (32 if packed else 8)
+    assert restored.to_dict() == saved
+
+
+@pytest.mark.parametrize("position_embedding_type", ["learned_absolute", "rope", "relative"])
+def test_t5_input_widths_do_not_follow_position_capacity(position_embedding_type):
+    model = T5ModelConfig(
+        transformer=TransformerConfig(
+            num_layers=2, hidden_size=32, num_attention_heads=4, max_seq_length_per_sample=32
+        ),
+        seq_length=128,
+        encoder_num_layers=2,
+        encoder_seq_length=16,
+        decoder_seq_length=32,
+        position_embedding_type=position_embedding_type,
+    )
+    model.validate()
+    model.finalize()
+    assert model.encoder_seq_length == 16
+    assert model.transformer.max_seq_length_per_sample == 32
+    model.seq_length = 16
+    if position_embedding_type == "learned_absolute":
+        with pytest.raises(ValueError, match="position capacity.*decoder_seq_length"):
+            model.validate()
+        model.encoder_seq_length = None
+        with pytest.raises(ValueError, match="position capacity.*encoder_seq_length"):
+            model.validate()
+        model.encoder_seq_length = 16
+    else:
+        model.validate()
+    model.seq_length = 128
+    model.transformer.max_seq_length_per_sample = 16
+    with pytest.raises(ValueError, match="decoder_seq_length"):
+        model.validate()
+
+
+def test_bert_callback_validates_learned_position_capacity(run_config):
+    run_config.model = BertModelConfig(transformer=run_config.model.transformer, seq_length=32)
+    run_config.model.transformer.max_seq_length_per_sample = 64
+    assert run_config.data.dataset is None
+    with pytest.raises(ValueError, match="BERT position capacity"):
+        run_config.validate()
+    run_config.model.seq_length = 128
+    before = copy.deepcopy(run_config.to_dict())
+    run_config.validate()
+    assert run_config.to_dict() == before
+
+
+def test_llava_requires_the_language_execution_width():
+    """The resolved text + image + padding width is an input; the container never derives it
+    from the text-only dataset length."""
+    transformer = TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4)
+    model = LLaVAModelConfig(transformer=transformer, seq_length=32)
+    with pytest.raises(ValueError, match="requires transformer.max_seq_length_per_sample"):
+        model.validate()
+    transformer.max_seq_length_per_sample = 64
+    with pytest.raises(ValueError, match="LLaVA position capacity"):
+        model.validate()
+    model.position_embedding_type = "rope"
+    model.validate()
+
+
+@pytest.mark.parametrize(
+    "bound,capacity,error", [(33, 64, "alignment"), (64, 32, "position capacity"), (32, 64, None)]
+)
+def test_sft_pack_validates_physical_shape(run_config, bound, capacity, error):
+    cfg = run_config
+    cfg.model.seq_length = capacity
+    cfg.model.position_embedding_type = "learned_absolute"
+    cfg.model.transformer.max_seq_length_per_sample = bound
+    cfg.model.transformer.context_parallel_size = 2
+    cfg.data = DataConfig(
+        dataset=SFTDatasetConfig(
+            random_seed=1234,
+            sequence_length=9,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+        ),
+        dataset_type=MockSFTDataset,
+    )
+    if error is None:
+        # Conversation truncation need not align; the emitted pack must.
+        cfg.validate()
+    else:
+        with pytest.raises(ValueError, match=error):
+            cfg.validate()
+
+
+def test_legacy_sft_config_requires_matching_execution_width(run_config):
+    cfg = run_config
+    cfg.model.transformer.max_seq_length_per_sample = 32
+    cfg.data = DataConfig(
+        dataset=GPTDatasetConfig(
+            random_seed=1234,
+            sequence_length=16,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+        ),
+        dataset_type=MockSFTDataset,
+    )
+    with pytest.raises(ValueError, match="Use SFTDatasetConfig"):
+        cfg.validate()
+    cfg.model.transformer.max_seq_length_per_sample = 16
+    cfg.validate()
 
 
 @pytest.mark.parametrize("inference", [False, True])
@@ -185,6 +326,38 @@ def test_optimizer_validation_uses_model_precision(run_config, model_recipe, opt
         assert run_config.to_dict() == before
 
 
+@pytest.mark.parametrize("fp8_recipe, expect_reuse", [("mxfp8", True), (None, False)])
+def test_mxfp8_grad_buffer_reuse_is_derived_without_the_deprecated_flag(
+    monkeypatch, run_config, fp8_recipe, expect_reuse
+):
+    """YAML and native configs bypass ``validate_args``, so the container derives the reuse."""
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
+    transformer = TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4)
+    transformer.fp8 = "hybrid"
+    if fp8_recipe is not None:
+        transformer.fp8_recipe = fp8_recipe
+    run_config.model = GPTModelConfig(transformer=transformer, vocab_size=128, seq_length=16)
+    run_config.train.micro_batch_size = 1
+    run_config.train.global_batch_size = 8
+    run_config.ddp.fp8_param_gather = True
+    assert not run_config.optimizer.reuse_grad_buf_for_mxfp8_param_ag
+
+    # Offload releases the storage the MXFP8 gather stages in. Without the explicit flag,
+    # only the derived reuse can reject the combination.
+    run_config.ddp.grad_buffer_offload = True
+    if expect_reuse:
+        with pytest.raises(ValueError, match="parameters share the gradient-buffer storage"):
+            run_config.validate()
+    else:
+        run_config.validate()
+    assert not run_config.optimizer.reuse_grad_buf_for_mxfp8_param_ag
+
+    run_config.ddp.grad_buffer_offload = False
+    run_config.finalize()
+    assert run_config.optimizer.reuse_grad_buf_for_mxfp8_param_ag is expect_reuse
+    assert run_config.ddp.reuse_grad_buf_for_mxfp8_param_ag is expect_reuse
+
+
 @pytest.mark.parametrize("invalid_policy", ["ddp_offload", "model_pipeline"])
 def test_invalid_configuration_is_not_partially_finalized(monkeypatch, run_config, invalid_policy):
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
@@ -233,7 +406,6 @@ def test_invalid_configuration_is_not_partially_finalized(monkeypatch, run_confi
     assert run_config.rng.te_rng_tracker
 
 
-@pytest.mark.parametrize("use_layer_wise_param_layout", [False, True])
 @pytest.mark.parametrize(
     "optimizer, use_distributed_optimizer, use_layer_wise_distributed_optimizer",
     [
@@ -244,37 +416,27 @@ def test_invalid_configuration_is_not_partially_finalized(monkeypatch, run_confi
         ("muon", False, True),
     ],
 )
-def test_finalization_resolves_layer_wise_ddp_flag(
+def test_finalization_preserves_distributed_optimizer_intent(
     monkeypatch,
     run_config,
-    use_layer_wise_param_layout,
     optimizer,
     use_distributed_optimizer,
     use_layer_wise_distributed_optimizer,
 ):
-    monkeypatch.setattr(
-        global_vars,
-        "_GLOBAL_ARGS",
-        SimpleNamespace(
-            batch_parallel_size=1, use_layer_wise_param_layout=use_layer_wise_param_layout
-        ),
-    )
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", SimpleNamespace(batch_parallel_size=1))
     run_config.train.micro_batch_size = 1
     run_config.optimizer.optimizer = optimizer
     run_config.optimizer.use_distributed_optimizer = use_distributed_optimizer
     run_config.optimizer.use_layer_wise_distributed_optimizer = use_layer_wise_distributed_optimizer
-    run_config.optimizer.use_layer_wise_param_layout = use_layer_wise_param_layout
     run_config.ddp.use_distributed_optimizer = use_distributed_optimizer
 
     run_config.finalize()
 
     layer_wise = optimizer in ("muon", "dist_muon")
     assert run_config.optimizer.use_layer_wise_distributed_optimizer is layer_wise
-    assert run_config.optimizer.use_distributed_optimizer is (not layer_wise)
-    # Resolve the wrapper's reduce-scatter layout before model construction.
-    assert run_config.ddp.use_distributed_optimizer is (
-        not layer_wise or use_layer_wise_param_layout
-    )
+    assert run_config.optimizer.use_distributed_optimizer is use_distributed_optimizer
+    # Both LayerWise layouts retain DistOpt buffers for their scalar sibling.
+    assert run_config.ddp.use_distributed_optimizer is (use_distributed_optimizer or layer_wise)
 
 
 @pytest.mark.parametrize(
@@ -371,6 +533,9 @@ def test_serialization_starts_a_new_lifecycle(
     if isinstance(run_config.model, ModelConfig):
         # Preserve builder metadata without treating it as a constructor keyword.
         run_config.model.builder = "megatron.training.models.gpt.GPTModelBuilder"
+    if model_cls is LLaVAModelConfig:
+        # The application resolves the language execution width before building the container.
+        run_config.model.transformer.max_seq_length_per_sample = 16
     run_config.train.micro_batch_size = 1
     run_config.finalize()
     # Training attaches live objects to the transformer; checkpoint metadata must omit them.

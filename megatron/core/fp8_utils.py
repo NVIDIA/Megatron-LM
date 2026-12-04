@@ -1,4 +1,4 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
 """Utility functions related to FP8 that are used throughout Megatron core"""
 
@@ -62,6 +62,13 @@ try:
 except (ImportError, ModuleNotFoundError):
     # MXFP8Tensor not found
     HAVE_TE_MXFP8TENSOR = False
+
+try:
+    from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockwiseQTensor
+
+    HAVE_TE_BLOCKWISE_FP8TENSOR = True
+except (ImportError, ModuleNotFoundError):
+    HAVE_TE_BLOCKWISE_FP8TENSOR = False
 
 try:
     from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
@@ -135,6 +142,40 @@ def is_float8tensor(tensor: torch.Tensor) -> bool:
 def is_mxfp8tensor(tensor: torch.Tensor) -> bool:
     """Check if a tensor is a Transformer Engine MXFP8Tensor"""
     return HAVE_TE_MXFP8TENSOR and _is_instance_or_param_data(tensor, MXFP8Tensor)
+
+
+def is_blockwise_float8tensor(tensor: torch.Tensor) -> bool:
+    """Check if a tensor is a Transformer Engine Float8BlockwiseQTensor."""
+    return HAVE_TE_BLOCKWISE_FP8TENSOR and _is_instance_or_param_data(
+        tensor, Float8BlockwiseQTensor
+    )
+
+
+def requantize_whole_params_from_high_precision(
+    params: List[torch.Tensor], srcs: List[torch.Tensor]
+) -> None:
+    """Requantize whole high-precision values into plain MXFP8 or blockwise FP8 params.
+
+    Used by parameter gathers that move whole parameters as BF16 staged from FP32 masters
+    (the compact LayerWise layout). Every rank, owner included, requantizes the
+    same values, so all replicas hold identical quantized data. Both rowwise and columnwise
+    data are rebuilt: MXFP8 columnwise data cannot be derived from rowwise data, so its
+    quantizer is set to produce both, and blockwise columnwise data is recreated afterwards.
+
+    Raises:
+        TypeError: For other quantized storage (per-tensor FP8, NVFP4, GroupedTensor), whose
+            quantization depends on state this path does not reproduce.
+    """
+    for param in params:
+        if is_mxfp8tensor(param):
+            _unwrap_parameter_data(param)._get_quantizer().set_usage(rowwise=True, columnwise=True)
+        elif not is_blockwise_float8tensor(param):
+            raise TypeError(
+                "Whole-parameter requantization supports plain MXFP8 and blockwise FP8 "
+                f"parameters only, got {type(_unwrap_parameter_data(param)).__name__}."
+            )
+    copy_tensors_to_quantized_params(params, srcs)
+    post_all_gather_processing(params)
 
 
 def is_grouped_tensor(tensor: torch.Tensor) -> bool:
@@ -324,40 +365,6 @@ def dequantize_fp8_tensor(fp8_tensor: torch.Tensor) -> torch.Tensor:
         return fp8_tensor.dequantize()
     else:
         return fp8_tensor.from_float8()
-
-
-def copy_back_gathered_bf16_into_fp8_param(model_p: torch.Tensor, src_bf16: torch.Tensor) -> None:
-    """Requantize a gathered bf16 whole-param into an fp8 (Float8/MXFP8) model param in place.
-
-    mxfp8 columnwise can't be derived from rowwise, so force columnwise before copy_ (TE rebuilds
-    both directions from the bf16); blockwise/Float8 columnwise is a lossless transpose.
-    """
-    if is_mxfp8tensor(model_p):
-        quantizer = model_p.data._get_quantizer()
-        quantizer.set_usage(rowwise=True, columnwise=True)
-    model_p.data.copy_(src_bf16)
-
-
-def _stage_param_to_bf16(p: torch.Tensor) -> torch.Tensor:
-    """Stage a param to a detached bf16 whole-param for fp8 param-gather transport.
-
-    Prefer the fp32 master (high-precision source); else dequantize an fp8 param; else copy bf16.
-    """
-    main_param = getattr(p, "main_param", None)
-    if main_param is not None:
-        if not main_param.is_cuda:
-            # A CPU-bound master here means chunked optimizer-state offload has already
-            # started (or not yet finished) moving it; its pinned buffer may be an in-flight
-            # D2H/H2D target, so staging from it would silently gather stale weights.
-            raise RuntimeError(
-                "fp8 param-gather staging found a CPU-resident fp32 master; restore the "
-                "optimizer masters (ensure_master_weights_for_param_sync) before dispatching "
-                "a LayerWise parameter all-gather under chunked optimizer-state offload"
-            )
-        return main_param.detach().to(torch.bfloat16)
-    if is_float8tensor(p):
-        return dequantize_fp8_tensor(p).detach().to(torch.bfloat16)
-    return p.detach().to(torch.bfloat16)
 
 
 def _resolve_callable_from_python_import_path(dotted_path: str):
@@ -1088,6 +1095,10 @@ if HAVE_TE:
         module.forward = padded_forward
         _fp8_inference_wrapped_modules.add(module)
 
+    def is_wrapped_for_fp8_inference(module: torch.nn.Module) -> bool:
+        """Whether prepare_model_for_fp8_inference padded this module's sequence dim (dim 0)."""
+        return module in _fp8_inference_wrapped_modules
+
     def prepare_model_for_fp8_inference(model):
         """Prepare a model for FP8 inference by wrapping TE linear layers with padding support.
 
@@ -1111,9 +1122,45 @@ if HAVE_TE:
 
 else:
 
+    def is_wrapped_for_fp8_inference(module: torch.nn.Module) -> bool:
+        """Without TE no module is wrapped for FP8 inference."""
+        return False
+
     def prepare_model_for_fp8_inference(model):
         """If trys using prepare_model_for_fp8_inference without TE we error"""
         raise RuntimeError(
             "prepare_model_for_fp8_inference requires Transformer Engine to be installed. "
             "Please install transformer-engine to use FP8 inference."
         )
+
+
+def get_layer_fp8_context(config: TransformerConfig, layer_no: int, is_mtp_layer: bool = False):
+    """FP8 context for one layer of a block whose enclosing FP8 state cannot be inherited.
+
+    Chunk-wise CUDA graphs capture a whole block under one ``fp8_autocast`` (the outer
+    context enables the quantization bookkeeping for every layer of the block). While it warms
+    up and captures, TE wraps the ``__call__`` of the *class* of every graphed module in that
+    autocast, so an instance of the same class that is not itself one of the graphed callables
+    (the MTP's inner stack, captured as a sub-module of the post-process block's graph) runs
+    with FP8 disabled during the capture, and its graph is recorded in that state. The
+    ``nullcontext`` that ``get_fp8_context`` returns for a layer that needs no context of its own
+    would inherit whichever of the two happens to be active, so under chunk graphs both kinds of
+    layer state their precision explicitly:
+
+    * a BF16 boundary layer (``first_last_layers_bf16``, ``0 <= layer_no < num_layers``) opts
+      out of the block-wide FP8 context;
+    * an MTP layer (``is_mtp_layer``) runs in FP8. Its inner stack numbers layers from 1, so by
+      arithmetic ``is_first_last_bf16_layer`` would take it for a BF16 boundary layer, but its
+      parameters are built under ``fp8_model_init`` (MTP only uses the global FP8 context);
+      running it with FP8 disabled makes TE dequantize the weights and lose the
+      wgrad-accumulation ``main_grad`` binding.
+
+    Outside chunk graphs this is exactly ``get_fp8_context``.
+    """
+    if not config.fp8 or getattr(config, "cuda_graph_impl", "none") != "chunk_wise":
+        return get_fp8_context(config, layer_no)
+    if is_mtp_layer:
+        return get_fp8_context(config)
+    if 0 <= layer_no < config.num_layers and is_first_last_bf16_layer(config, layer_no):
+        return get_fp8_disabled_context(config)
+    return get_fp8_context(config, layer_no)
