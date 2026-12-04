@@ -16,6 +16,8 @@ from megatron.bridge.models.conversion.param_mapping import (
     RowParallelMapping,
 )
 from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
+from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge
+from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge
 from megatron.bridge.models.gpt_oss.gpt_oss_bridge import GPTOSSBridge
 from megatron.bridge.models.kimi.kimi_k3_bridge import KimiK3Bridge
