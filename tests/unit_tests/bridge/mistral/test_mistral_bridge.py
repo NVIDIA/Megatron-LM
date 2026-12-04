@@ -1,0 +1,330 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c436ee3a9a484643e40cc6814dcd1e531073ef/tests/unit_tests/models/mistral/test_mistral_bridge.py
+# Source license: Apache-2.0.
+
+"""Unit tests for the builder-backed Mistral bridge."""
+
+from unittest.mock import Mock
+
+import pytest
+import torch
+import torch.nn.functional as F
+from transformers import MistralConfig, MistralForCausalLM
+
+from megatron.bridge.models import AutoBridge
+from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.mistral.mistral_bridge import MistralBridge
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from tests.unit_tests.dist_checkpointing import TempNamedDir
+from tests.unit_tests.test_utilities import Utils
+
+_YARN = {
+    "rope_type": "yarn",
+    "factor": 4.0,
+    "original_max_position_embeddings": 1024,
+    "beta_fast": 24.0,
+    "beta_slow": 2.0,
+    "mscale": 0.8,
+    "mscale_all_dim": 0.5,
+    "truncate": False,
+}
+
+
+def _mistral_config(**overrides) -> MistralConfig:
+    values = dict(
+        num_hidden_layers=2,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=4096,
+        vocab_size=128,
+        rope_theta=1000000.0,
+        torch_dtype="bfloat16",
+    )
+    values.update(overrides)
+    config = MistralConfig(**values)
+    config.architectures = ["MistralForCausalLM"]
+    return config
+
+
+def test_conversion_uses_builder_config():
+    assert MistralBridge.MODEL_CONFIG_CLASS is BridgeGPTModelConfig
+    assert "provider_bridge" not in MistralBridge.__dict__
+
+
+def test_hf_config_to_model_config_uses_direct_mapping():
+    config = _mistral_config(sliding_window=32, head_dim=32)
+
+    model_config = MistralBridge().hf_config_to_model_config(config)
+
+    assert isinstance(model_config, BridgeGPTModelConfig)
+    assert model_config.normalization == "RMSNorm"
+    assert model_config.activation_func is F.silu
+    assert model_config.gated_linear_unit is True
+    assert model_config.add_bias_linear is False
+    assert model_config.position_embedding_type == "rope"
+    assert model_config.rotary_base == 1000000.0
+    assert model_config.kv_channels == 32
+    assert list(model_config.window_size) == [31, 0]
+    assert model_config.cp_comm_type == "a2a"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        (
+            {"sliding_window": 32},
+            {
+                "window_size": [31, 0],
+                "cp_comm_type": "a2a",
+                "kv_channels": 16,
+                "share_embeddings_and_output_weights": False,
+                "params_dtype": torch.bfloat16,
+            },
+        ),
+        (
+            {"sliding_window": None, "head_dim": 32},
+            {"window_size": None, "cp_comm_type": None, "kv_channels": 32},
+        ),
+        (
+            {"sliding_window": None, "tie_word_embeddings": True, "torch_dtype": "float16"},
+            {
+                "share_embeddings_and_output_weights": True,
+                "fp16": True,
+                "bf16": False,
+                "params_dtype": torch.float16,
+            },
+        ),
+        ({"sliding_window": None, "rope_scaling": _YARN}, {"position_embedding_type": "yarn"}),
+    ],
+    ids=["ministral_like", "nemo_like", "tied_fp16", "yarn"],
+)
+def test_model_config_maps_checkpoint_variants(overrides, expected):
+    model_config = MistralBridge().hf_config_to_model_config(_mistral_config(**overrides))
+
+    assert model_config.num_layers == 2
+    assert model_config.hidden_size == 64
+    assert model_config.ffn_hidden_size == 128
+    assert model_config.num_attention_heads == 4
+    assert model_config.num_query_groups == 2
+    assert model_config.vocab_size == 128
+    assert model_config.seq_length == 4096
+    assert model_config.layernorm_epsilon == 1e-6
+    assert model_config.init_method_std == 0.02
+    assert model_config.attention_dropout == 0.0
+    assert model_config.hidden_dropout == 0.0
+    for field_name, value in expected.items():
+        actual = getattr(model_config, field_name)
+        if field_name == "window_size" and actual is not None:
+            actual = list(actual)
+        assert actual == value, field_name
+
+
+def test_yarn_rope_scaling_maps_to_yarn_fields():
+    """YaRN-scaled checkpoints build with the YaRN fields of the shared mapping."""
+    config = _mistral_config(sliding_window=None, rope_scaling=_YARN)
+
+    built = MistralBridge().hf_config_to_model_config(config)
+
+    assert built.position_embedding_type == "yarn"
+    assert built.yarn_rotary_scaling_factor == 4.0
+    assert built.yarn_original_max_position_embeddings == 1024
+    assert built.yarn_beta_fast == 24.0
+    assert built.yarn_beta_slow == 2.0
+    assert built.yarn_mscale == 0.8
+    assert built.yarn_mscale_all_dim == 0.5
+    assert built.yarn_correction_range_round_to_int is False
+
+
+@pytest.mark.parametrize("sliding_window", [32, None])
+def test_megatron_to_hf_config_from_model_config(sliding_window):
+    model_config = MistralBridge().hf_config_to_model_config(
+        _mistral_config(sliding_window=sliding_window)
+    )
+
+    hf_config = MistralBridge.megatron_to_hf_config(model_config)
+
+    assert hf_config["sliding_window"] == sliding_window
+    assert hf_config["num_hidden_layers"] == 2
+    assert hf_config["architectures"] == ["MistralForCausalLM"]
+
+
+def test_autobridge_selects_mistral_bridge():
+    config = _mistral_config(sliding_window=32)
+
+    bridge = AutoBridge.from_hf_config(config)
+
+    assert AutoBridge.supports(config) is True
+    assert type(bridge._model_bridge) is MistralBridge
+    assert isinstance(bridge.get_model_config(), BridgeGPTModelConfig)
+
+    non_causal_config = Mock()
+    non_causal_config.architectures = ["MistralModel"]
+    assert AutoBridge.supports(non_causal_config) is False
+
+
+@pytest.mark.parametrize(
+    ("megatron_param", "hf_param"),
+    [
+        ("embedding.word_embeddings.weight", "model.embed_tokens.weight"),
+        ("output_layer.weight", "lm_head.weight"),
+        ("decoder.final_layernorm.weight", "model.norm.weight"),
+        (
+            "decoder.layers.0.self_attention.linear_qkv.layer_norm_weight",
+            "model.layers.0.input_layernorm.weight",
+        ),
+        (
+            "decoder.layers.1.mlp.linear_fc1.layer_norm_weight",
+            "model.layers.1.post_attention_layernorm.weight",
+        ),
+        (
+            "decoder.layers.0.self_attention.linear_proj.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+        ),
+        ("decoder.layers.1.mlp.linear_fc2.weight", "model.layers.1.mlp.down_proj.weight"),
+    ],
+)
+def test_one_to_one_mappings(megatron_param, hf_param):
+    mapping = MistralBridge().mapping_registry().megatron_to_hf_lookup(megatron_param)
+
+    assert mapping is not None
+    assert mapping.hf_param == hf_param
+
+
+def test_fused_mappings():
+    registry = MistralBridge().mapping_registry()
+
+    qkv = registry.megatron_to_hf_lookup("decoder.layers.3.self_attention.linear_qkv.weight")
+    assert qkv.hf_param == {
+        "q": "model.layers.3.self_attn.q_proj.weight",
+        "k": "model.layers.3.self_attn.k_proj.weight",
+        "v": "model.layers.3.self_attn.v_proj.weight",
+    }
+    fc1 = registry.megatron_to_hf_lookup("decoder.layers.3.mlp.linear_fc1.weight")
+    assert fc1.hf_param == {
+        "gate": "model.layers.3.mlp.gate_proj.weight",
+        "up": "model.layers.3.mlp.up_proj.weight",
+    }
+
+
+def _bf16_mistral_model(config: MistralConfig) -> MistralForCausalLM:
+    """Return a seeded BF16 model whose norm gains are not all ones, so a swapped norm fails."""
+    torch.manual_seed(1234)
+    model = MistralForCausalLM(config)
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if name.endswith("norm.weight"):
+                parameter.uniform_(0.5, 1.5)
+    return model.to(torch.bfloat16).eval()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
+class TestMistralGPU:
+    """Conversion through Megatron-LM's GPT builder, against Transformers' Mistral model."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(1234)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected_window"),
+        [
+            ({"sliding_window": 16}, [15, 0]),
+            ({"sliding_window": None, "head_dim": 32}, None),
+            ({"sliding_window": None, "tie_word_embeddings": True}, None),
+        ],
+        ids=["sliding_window", "nemo_like_head_dim", "tied"],
+    )
+    def test_hf_weights_round_trip_exactly(self, tmp_path_dist_ckpt, overrides, expected_window):
+        config = _mistral_config(**overrides)
+        hf_model = _bf16_mistral_model(config)
+        expected = {name: tensor.detach().cpu() for name, tensor in hf_model.state_dict().items()}
+        if config.tie_word_embeddings:
+            # The tied head is the embedding; the checkpoint stores it once.
+            expected.pop("lm_head.weight")
+
+        # Transformers saves only on rank 0 once torch.distributed is initialized, so every rank
+        # reads the checkpoint from one shared directory.
+        with TempNamedDir(tmp_path_dist_ckpt / "mistral_round_trip") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                hf_model.save_pretrained(hf_path)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(hf_path)
+            models = bridge.get_model(wrap_with_ddp=False)
+            exported = {
+                name: tensor
+                for name, tensor in bridge.export_hf_weights(models, cpu=True, show_progress=False)
+            }
+
+        transformer = models[0].model_config.transformer
+        window = transformer.window_size
+        assert (list(window) if window is not None else None) == expected_window
+        assert transformer.kv_channels == config.head_dim
+        assert set(exported) == set(expected)
+        for name, tensor in exported.items():
+            assert tensor.dtype == expected[name].dtype, name
+            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
+
+    def test_sliding_window_logits_match_transformers(self, tmp_path_dist_ckpt):
+        """Megatron attends to the same ``sliding_window`` tokens as Transformers.
+
+        The Hugging Face window counts the current token, so it is one more than MCore's left
+        window; a window off by one either way moves the logits far more than BF16 does.
+        """
+        window, seq_length = 4, 32
+        config = _mistral_config(sliding_window=window)
+        hf_model = _bf16_mistral_model(config)
+        input_ids = torch.randint(
+            0, config.vocab_size, (1, seq_length), generator=torch.Generator().manual_seed(0)
+        )
+
+        with TempNamedDir(tmp_path_dist_ckpt / "mistral_sliding_window") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                hf_model.save_pretrained(hf_path)
+            torch.distributed.barrier()
+            model = AutoBridge.from_hf_pretrained(hf_path).get_model(wrap_with_ddp=False)[0]
+
+        model.eval()
+        with torch.no_grad():
+            logits = model(
+                input_ids=input_ids.cuda(),
+                position_ids=torch.arange(seq_length, device="cuda").unsqueeze(0),
+                attention_mask=None,
+            )
+        logits = logits[..., : config.vocab_size].float().cpu()
+
+        # FP32 references on the converted BF16 weights; only the attention window differs.
+        reference_model = hf_model.float()
+        reference_model.config._attn_implementation = "eager"
+
+        def reference_logits(sliding_window):
+            reference_model.config.sliding_window = sliding_window
+            with torch.no_grad():
+                return reference_model(input_ids).logits
+
+        def max_error(reference):
+            # Windows differ from the first position whose context exceeds them.
+            return (logits - reference)[:, window - 1 :].abs().max().item()
+
+        error = max_error(reference_logits(window))
+        off_by_one = min(
+            max_error(reference_logits(window - 1)), max_error(reference_logits(window + 1))
+        )
+        assert error < 0.1 * off_by_one, (error, off_by_one)
