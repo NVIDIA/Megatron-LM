@@ -353,9 +353,6 @@ class FsdpParameterGroup:
         if self.model_weight.can_redistribute_locally(unsharded_placements):
             self._unsharded_model_weight = self.model_weight.view(unsharded_placements)
         else:
-            # The initial storage only establishes Parameter views. A symmetric
-            # pool cannot split this full-weight block when a later shard reuses it.
-            # All-gather reallocates symmetric storage when UB is enabled.
             if isinstance(self.model_weight, DBuffer):
                 self._unsharded_model_weight = DBuffer(
                     mesh=self.mesh,
