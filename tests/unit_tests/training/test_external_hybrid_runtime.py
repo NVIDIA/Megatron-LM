@@ -2,6 +2,7 @@
 
 """Runtime integration for layers implemented outside Megatron Core."""
 
+import math
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -97,7 +98,7 @@ def test_training_forwards_packed_sequence_counts_to_external_estimator(monkeypa
 
 
 @pytest.mark.parametrize("pattern", ["-", None], ids=["pattern", "config-list"])
-def test_training_propagates_missing_layer_estimator(pattern):
+def test_training_continues_without_a_layer_estimator(pattern):
     config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=2)
     layer_config = create_layer_config(config, "-")
     model_config = HybridModelConfig(
@@ -111,8 +112,8 @@ def test_training_propagates_missing_layer_estimator(pattern):
     model.hybrid_layer_config_list = model_config.hybrid_layer_config_list
     chunks = _hybrid_model_chunks_for_runtime_metrics([model], model_config)
 
-    with pytest.raises(NotImplementedError, match="MegatronModule must implement estimate_flops"):
-        _flops(*chunks, model_config=model_config)
+    with pytest.warns(RuntimeWarning, match="FLOPs are unavailable"):
+        assert math.isnan(_flops(*chunks, model_config=model_config))
 
 
 @pytest.mark.parametrize("pattern", ["---", None], ids=["pattern", "config-list"])
@@ -185,7 +186,7 @@ def test_llava_hybrid_decoder_flops(monkeypatch, add_decoder, local_flops):
 
     def add_peer_flops(value, *, group):
         assert group is pp_group
-        value.add_(1000)
+        value[0].add_(1000)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", add_peer_flops)
     decoder = None
@@ -224,8 +225,8 @@ def test_virtual_chunks_are_summed_before_reducing_only_the_pipeline_group(
 
     def reduce_peer(value, *, group):
         assert group is pp_group
-        reductions.append(value.item())
-        value.add_(1000)
+        reductions.append(value[0].item())
+        value[0].add_(1000)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce_peer)
     config = _config()
@@ -250,9 +251,10 @@ def test_estimation_failures_propagate_across_pipeline_ranks(monkeypatch, local_
     def reduce_failure(value, *, group):
         assert group is pp_group
         if local_estimate is not None:
-            assert torch.isnan(value).item()
-        reductions.append(value.item())
-        value.fill_(float("nan"))
+            assert torch.isnan(value[0]).item()
+        reductions.append(value[0].item())
+        value[0] = float("nan")
+        value[1] = 1  # A remote stage has a real estimator error.
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce_failure)
     config = _config()
