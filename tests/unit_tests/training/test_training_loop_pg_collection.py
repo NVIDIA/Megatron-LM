@@ -175,6 +175,57 @@ class TestTrainingLoopPgCollection:
             training._get_data_parallel_world_size(ProcessGroupCollection(dp=group), cfg)
 
     @_needs_4_ranks
+    def test_dummy_train_step_reads_batches_on_the_collection(self, monkeypatch, run_config):
+        tp_group = _subgroup(_pairs())
+        pp_group = _subgroup(_strided_pairs())
+        cp_group = _subgroup(_singletons())
+        pg_collection = ProcessGroupCollection(
+            tp=tp_group, pp=pp_group, cp=cp_group, dynamic_cp={1: cp_group}
+        )
+        args = SimpleNamespace(
+            sft=False,
+            dataloader_inter_document_masking=False,
+            create_attention_mask_in_dataloader=False,
+            seq_length=8,
+        )
+        run_config.model.transformer.dynamic_context_parallel = False
+        run_config.model.transformer.context_parallel_size = 1
+        run_config.model.transformer.pipeline_model_parallel_size = 2
+        run_config.train.micro_batch_size = 1
+        tp_calls, cp_calls = [], []
+        monkeypatch.setattr(training, "get_args", lambda: args)
+        monkeypatch.setattr(training, "get_num_microbatches", lambda: 1)
+        monkeypatch.setattr(training, "get_rerun_state_machine", _RunOnce)
+        monkeypatch.setattr(
+            training,
+            "get_batch_on_this_tp_rank",
+            lambda batch, **kwargs: tp_calls.append(kwargs) or batch,
+        )
+        monkeypatch.setattr(
+            training,
+            "get_batch_on_this_cp_rank",
+            lambda batch, **kwargs: cp_calls.append(kwargs) or batch,
+        )
+        _forbid_global_reads(monkeypatch, training)
+
+        data_iterator = iter([{}])
+        training.dummy_train_step(data_iterator, pg_collection=pg_collection)
+
+        (tp_kwargs,) = tp_calls
+        (cp_kwargs,) = cp_calls
+        assert tp_kwargs["broadcast_group"] is tp_group
+        assert tp_kwargs["broadcast_src_rank"] == (
+            torch.distributed.get_process_group_ranks(tp_group)[0]
+        )
+        assert tp_kwargs["tp_rank"] == tp_group.rank()
+        assert tp_kwargs["is_pipeline_first_stage"] == (pp_group.rank() == 0)
+        assert tp_kwargs["is_pipeline_last_stage"] == (pp_group.rank() == 1)
+        assert cp_kwargs["cp_group"] is cp_group
+        assert cp_kwargs["dynamic_cp_group_func"](group_size=1) is cp_group
+        # Only tensor-parallel rank 0 of the collection reads from the data iterator.
+        assert (next(data_iterator, None) is None) == (tp_group.rank() == 0)
+
+    @_needs_4_ranks
     @pytest.mark.parametrize("deduplicate_across_cp", [False, True])
     def test_full_dataset_length_reduces_over_the_collection(
         self, monkeypatch, run_config, deduplicate_across_cp
@@ -567,6 +618,7 @@ def test_train_passes_the_collection_to_its_helpers(
         monkeypatch.setattr(training, name, recorder)
 
     record("_run_gpu_sniff_test")
+    record("dummy_train_step")
     record("_get_data_parallel_world_size", 1)
     record("consume_seqlen_stats_in_iteration", (None, None))
     record("post_training_step_callbacks", 0.0)
@@ -575,7 +627,7 @@ def test_train_passes_the_collection_to_its_helpers(
         ft_integration write_args_to_tensorboard print_datetime report_memory
         _get_forward_backward_func maybe_finalize_async_save update_num_microbatches
         maybe_verify_choices training_log _end_otel_startup_span _start_otel_train_span
-        _maybe_reroot_otel_interval _end_otel_train_span dummy_train_step"""
+        _maybe_reroot_otel_interval _end_otel_train_span"""
     falsy = """get_one_logger get_tensorboard_writer should_disable_forward_pre_hook
         is_batch_size_transition _should_compute_params_norm _otel_sg_enabled
         checkpoint_and_decide_exit"""
@@ -611,6 +663,7 @@ def test_train_passes_the_collection_to_its_helpers(
 
     assert calls == [
         *([] if multi_module else [("_run_gpu_sniff_test", grid_pg_collection)]),
+        ("dummy_train_step", grid_pg_collection),
         ("_get_data_parallel_world_size", sample_pg_collection),
         ("_get_data_parallel_world_size", sample_pg_collection),
         ("consume_seqlen_stats_in_iteration", grid_pg_collection),
