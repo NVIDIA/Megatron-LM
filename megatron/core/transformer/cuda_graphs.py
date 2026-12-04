@@ -402,20 +402,6 @@ def alloc_tensor_from_graph_mempool(meta: ArgMetadata):
     return out
 
 
-def _warmup_value_ids(args, kwargs) -> set[int]:
-    """Return the ids of recorded tensors whose values graph warmup needs.
-
-    Sequence metadata (cu_seqlens) must hold real values until TransfomerEngine#3205.
-    """
-    return {
-        id(value)
-        for leaf in tree_flatten_pyt((args, kwargs))[0]
-        if isinstance(leaf, PackedSeqParams)
-        for value in vars(leaf).values()
-        if torch.is_tensor(value)
-    }
-
-
 def tree_map(func, tree):
     """
     Wrapper around pytorch's tree_map, but also recurses into dataclasses.
@@ -1418,8 +1404,7 @@ class _CudaGraphRunner(torch.nn.Module):
             grad_backup = _backup_grads_before_capture(self)
 
         if preserve_model_state:
-            # Retain each original buffer: lazy registration can change buffers() ordering.
-            buffer_backup = [(buf, buf.clone()) for buf in self.base_module.buffers()]
+            buffer_backup = [buf.clone() for buf in self.base_module.buffers()]
             saved_fp8_tensors = None
             if self.fp8_enabled:
                 if is_te_min_version("1.13.0"):
@@ -1676,8 +1661,10 @@ class _CudaGraphRunner(torch.nn.Module):
             # restore cached grads
             _restore_grads_after_capture(grad_backup)
         elif not self.grad_enabled and preserve_model_state:
-            # Validation has no backward. Retain outputs, including input aliases, before
-            # releasing input storage for later captures. Inference keeps input ownership.
+            # Validation has no backward, so keep its outputs alive while releasing its inputs
+            # for later captures. make_weakref() swaps `.data` in place, so hold the outputs
+            # through new tensor objects: detach() makes aliases even when an output is the
+            # same object as an input. Inference keeps input ownership.
             outputs = tree_map(
                 lambda value: value.detach() if torch.is_tensor(value) else value,
                 self.fwd_graph_outputs,
@@ -1689,7 +1676,7 @@ class _CudaGraphRunner(torch.nn.Module):
         if preserve_model_state:
             if self.fp8_enabled or self.fp4_enabled:
                 restore_fp8_tensors([self.base_module], saved_fp8_tensors)
-            for buf, buf_copy in buffer_backup:
+            for buf_copy, buf in zip(buffer_backup, self.base_module.buffers()):
                 buf.copy_(buf_copy)
 
         if is_moe:
@@ -1880,11 +1867,12 @@ class _CudaGraphRunner(torch.nn.Module):
 
         return tree_map(make_viewless, output)
 
-    def record_graph_capture(self, args, kwargs):
+    def record_graph_capture(self, args, kwargs, val_runner=None):
         """Records the data needed to create this runner's forward cudagraph.
         The first pass records a graph and appends the runner to _CudagraphGlobalRecord.
         The actual cudagraph will be created when 'create_cudagraphs()` is called. Subsequent
-        passes should replay the graph."""
+        passes should replay the graph. If given, 'val_runner' also records a forward-only
+        graph with the same inputs for eval-mode calls."""
 
         # Run the forward pass as normal in eager mode.
         out = self.func(*args, **kwargs)
@@ -1912,12 +1900,26 @@ class _CudaGraphRunner(torch.nn.Module):
 
             self.apply_cudagraph_record_metadata(args, kwargs, out)
 
-            warmup_value_ids = _warmup_value_ids(args, kwargs)
+            # Sequence metadata (cu_seqlens) must hold real values until TransfomerEngine#3205.
+            warmup_value_ids = {
+                id(value)
+                for leaf in tree_flatten_pyt((args, kwargs))[0]
+                if isinstance(leaf, PackedSeqParams)
+                for value in vars(leaf).values()
+                if torch.is_tensor(value)
+            }
 
-            def _replace_with_meta(arg):
+            def _replace_with_meta(arg, detach=False):
                 if not torch.is_tensor(arg):
                     return arg
-                return ArgMetadata(arg, keep_values=id(arg) in warmup_value_ids)
+                keep_values = id(arg) in warmup_value_ids
+                if detach:
+                    # Forward-only inputs: no grad and no training buffer-reuse metadata.
+                    # Non-CUDA tensors keep their values, as in the original validation record.
+                    arg = arg.detach()
+                    if not arg.is_cuda:
+                        return arg.clone()
+                return ArgMetadata(arg, keep_values=keep_values)
 
             m_args = tree_map(_replace_with_meta, args)
             m_kwargs = tree_map(_replace_with_meta, kwargs)
@@ -1939,6 +1941,17 @@ class _CudaGraphRunner(torch.nn.Module):
                         self.fp8_runtime_enabled = True
 
             self.fwd_graph_recorded = True
+
+            if val_runner is not None and not val_runner.fwd_graph_recorded:
+                val_runner.fp8_runtime_enabled = self.fp8_runtime_enabled
+                val_runner.fp4_runtime_enabled = self.fp4_runtime_enabled
+                if self.fp8_enabled:
+                    val_runner.fp8_recipe = self.fp8_recipe
+                val_args, val_kwargs = tree_map(
+                    partial(_replace_with_meta, detach=True), (args, kwargs)
+                )
+                _CudagraphGlobalRecord.record_val_graph(val_runner, val_args, val_kwargs)
+                val_runner.fwd_graph_recorded = True
 
         if len(out) == 1:
             return out[0]
@@ -2214,35 +2227,6 @@ class CudaGraphManager(torch.nn.Module):
                 # Only hooks from Mcore DDP, which take no args, should be called at this point.
                 hook(module)
 
-    def _record_validation_graph(self, megatron_module, training_runner, args, kwargs):
-        """Record a forward-only graph for eval-mode calls with a training input signature."""
-        # With PP, each microbatch records its own training runner with the same signature.
-        # They share one validation runner, which the lookup returns once it exists.
-        with torch.no_grad():
-            runner = self.get_cudagraph_runner(megatron_module, args, kwargs, True, training=False)
-        if runner.fwd_graph_recorded:
-            return
-
-        runner.fp8_runtime_enabled = training_runner.fp8_runtime_enabled
-        runner.fp4_runtime_enabled = training_runner.fp4_runtime_enabled
-        if training_runner.fp8_enabled:
-            runner.fp8_recipe = training_runner.fp8_recipe
-
-        warmup_value_ids = _warmup_value_ids(args, kwargs)
-
-        def capture_arg(value):
-            if torch.is_tensor(value):
-                keep_values = id(value) in warmup_value_ids
-                # Allocate from the same pool without training's buffer-reuse metadata.
-                value = value.detach()
-                if not value.is_cuda:
-                    return value.clone()
-                return ArgMetadata(value, keep_values=keep_values)
-            return value
-
-        runner.fwd_graph_recorded = True
-        _CudagraphGlobalRecord.record_val_graph(runner, *tree_map(capture_arg, (args, kwargs)))
-
     def get_cudagraph_runner(
         self, megatron_module, args, kwargs, reuse_cudagraphs, cache_key=None, training=None
     ):
@@ -2441,14 +2425,19 @@ class CudaGraphManager(torch.nn.Module):
                 runner = self.get_cudagraph_runner(
                     megatron_module, args, kwargs, self.reuse_cudagraphs, training=True
                 )
-                record_validation = (
+                val_runner = None
+                if (
                     self.capture_eval_graphs
                     and runner.grad_enabled
                     and not runner.fwd_graph_recorded
-                )
-                out = runner.record_graph_capture(args, kwargs)
-                if record_validation:
-                    self._record_validation_graph(megatron_module, runner, args, kwargs)
+                ):
+                    # With PP, each microbatch records its own training runner with the same
+                    # signature. They share one validation runner, found by this lookup.
+                    with torch.no_grad():
+                        val_runner = self.get_cudagraph_runner(
+                            megatron_module, args, kwargs, True, training=False
+                        )
+                out = runner.record_graph_capture(args, kwargs, val_runner=val_runner)
             else:
                 # No cudagraphs were found in training mode with grad disabled, so fallback to
                 # eager since autograd is needed to correctly trace the backward graph.
