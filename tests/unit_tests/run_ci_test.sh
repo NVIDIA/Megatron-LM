@@ -601,8 +601,6 @@ run_large_tests() {
         -p no:cacheprovider -m "$MARKER_ARG" "$target" > "$LOG_DIR/collected.txt" || rc=$?
     if (( rc != 0 )); then
         cat "$LOG_DIR/collected.txt"
-        # Exit 5 means nothing matched, though a file under the bucket is marked large.
-        (( rc != 5 )) || { echo "No case marked large under $target matches -m '$MARKER_ARG'." >&2; rc=1; }
         return "$rc"
     fi
     while IFS= read -r case_id; do
@@ -612,6 +610,12 @@ run_large_tests() {
         fi
         cases+=("$ranks ${case_id% single_rank}")
     done < "$plan"
+    # The conftest runs pytest's "no tests collected" as a success, so an empty plan, not the
+    # exit status, shows that no case matched although a file under the bucket is marked large.
+    if (( ${#cases[@]} == 0 )); then
+        echo "No case marked large under $target matches -m '$MARKER_ARG'." >&2
+        return 1
+    fi
 
     UNIT_RESULTS_DIR="$(cd "$LOG_DIR" && pwd)/unit-results"
     UNIT_RESULTS_MODE=full

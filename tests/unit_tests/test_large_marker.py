@@ -146,7 +146,9 @@ FAKE_UV = r'''
 uv() {
     shift 3
     if [[ "$1 $2" == "-m pytest" ]]; then
-        printf '%s\n' "${CASES[@]}" > "$UNIT_TEST_LARGE_PLAN"
+        # With no case, the plugin writes an empty plan and pytest exits 0 (conftest.py).
+        : > "$UNIT_TEST_LARGE_PLAN"
+        (( ${#CASES[@]} == 0 )) || printf '%s\n' "${CASES[@]}" > "$UNIT_TEST_LARGE_PLAN"
     elif [[ "$1 $2" == "-m torch.distributed.run" ]]; then
         local ranks case_id="${!#}" rank
         ranks=$(printf '%s\n' "$@" | sed -n 's/^--nproc-per-node=//p')
@@ -207,6 +209,29 @@ def test_large_cases_share_the_gpus_one_process_each(tmp_path, failing):
     assert sorted(pair) in (["0", "2"], ["1", "2"])
     last = launches[cases[-1].split(" ")[0]]
     assert last in ("0", "1") and last not in pair
+
+
+def test_large_launch_fails_when_no_marked_case_matches(tmp_path):
+    """A bucket with a file marked large, but no case that the scope's -m selects, fails: a
+    full run in which nothing ran is not a pass."""
+    bucket = tmp_path / "bucket"
+    bucket.mkdir()
+    mark = "large"
+    (bucket / "test_big.py").write_text(f"import pytest\n\npytestmark = pytest.mark.{mark}\n")
+    (tmp_path / "logs").mkdir()
+    result = _run_bash(
+        FAKE_UV
+        + "CASES=()\nNODE_DEVICES=(0 1 2) NODE_GPUS=3 UNIT_TEST_REPEAT=1\n"
+        + _runner_functions("uses_mark", "validate_profile_results", "run_large_tests")
+        + "\nrun_large_tests\n",
+        BUCKET=f"{bucket}/**/*.py",
+        LOG_DIR=str(tmp_path / "logs"),
+        MARKER_ARG="large",
+        PYTHON=sys.executable,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "No case marked large under" in result.stderr
+    assert not (tmp_path / "logs/launches.txt").exists()
 
 
 @pytest.mark.parametrize(
