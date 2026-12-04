@@ -110,7 +110,11 @@ dev = [
     "av",
     "Pillow",
     "flashinfer-python>=0.7.2,<0.8.0",
-    "nvidia-cudnn-frontend[cutedsl]==1.32.0",
+    # FA4 4.0.0b30 and later keep the causal window_size=(-1, 0) that TE 44f31bbe passes
+    # as a literal sliding window, so causal attention returns zeros. Move past b29 only
+    # together with a Transformer Engine revision that passes an unbounded window.
+    "flash-attn-4[cu13]==4.0.0b29",
+    "nvidia-cudnn-frontend[cutedsl]==1.33.0",
     "wget",
     "onnxscript",
     "fastapi~=0.50",                                    # Forcing a little bit more recent version of fastapi to be compatible with pydantic 2.0
@@ -214,7 +218,7 @@ no-build-isolation-package = [
 ]
 link-mode = "copy"
 # The Mamba revision retained from main pins an older TileLang/TVM FFI family.
-# Override those transitive constraints for cuDNN Frontend 1.29 compatibility.
+# Override those transitive constraints for cuDNN Frontend and FlashAttention-4 compatibility.
 # We don't define override-dependencies globally but rather locally where we need it.
 # For instance, when installing into a PyTorch base image, we don't want to install torch,
 # torchvision, and triton.
@@ -222,8 +226,8 @@ override-dependencies = [
     "torch; sys_platform == 'never'",
     "torchvision; sys_platform == 'never'",
     "triton; sys_platform == 'never'",
-    "tilelang==0.1.12",
-    "apache-tvm-ffi==0.1.11",
+    "tilelang==0.1.13",
+    "apache-tvm-ffi==0.1.12",
     # TorchX 0.7.0 caps urllib3 below 1.27; require the fix for GHSA-38jv-5279-wg99.
     "urllib3>=2.6.3",
 ]

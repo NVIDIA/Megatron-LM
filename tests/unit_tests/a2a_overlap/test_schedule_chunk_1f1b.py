@@ -869,6 +869,21 @@ class TestA2AOverlap(_A2AOverlapTestBase):
             layers, extra_kwargs, expected_fill, chunk_kwargs=chunk_kwargs
         )
 
+    @pytest.mark.parametrize("layers", [[2, 1], [1, 2]])
+    def test_1f1b_schedule_model_chunk_unpaired_layer_post_process_scheduled_tensor_release(
+        self, layers
+    ):
+        """The early post-process exports its input to the scheduled tensor release like the
+        usual one, so unequal chunks finalize the forward phase with no unconsumed binding."""
+        extra_kwargs = {
+            "overlap_moe_expert_parallel_comm": True,
+            "ep_overlap_use_scheduled_tensor_release": True,
+        }
+        apply_flex_backend_kwargs(extra_kwargs, "alltoall", None)
+        b_layers, f_layers = layers
+        expected_fill = ("f", 1) if f_layers > b_layers else ("b", b_layers - f_layers)
+        self._check_unpaired_layer_post_process(layers, extra_kwargs, expected_fill)
+
     @pytest.mark.skipif(not is_te_min_version("1.9.0.dev0"), reason="Requires TE >= 1.9.0.dev0")
     @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
     def test_1f1b_schedule_model_chunk_multi_mtp_multi_microbatch(

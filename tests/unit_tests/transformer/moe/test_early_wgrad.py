@@ -74,11 +74,13 @@ class TestEarlyExpertWgrad:
             fused_a2a.reset_hybrid_ep_buffer()
         gc.collect()
         Utils.destroy_model_parallel()
-        # Utils clears NCCL references but only destroys Gloo groups. Explicitly
-        # release this test's NCCL groups so the backend matrix does not retain
-        # thousands of communicator threads in torch.distributed's registry.
+        # destroy_model_parallel() destroys the groups parallel_state created.
+        # Release this test's remaining NCCL groups so the backend matrix does not
+        # retain thousands of communicator threads in torch.distributed's registry.
+        live_groups = torch.distributed.distributed_c10d._world.pg_map
         for group in reversed(nccl_groups):
-            torch.distributed.destroy_process_group(group)
+            if group in live_groups:
+                torch.distributed.destroy_process_group(group)
         torch.cuda.empty_cache()
 
     def make_layer(self, overlap=True, recompute=False, fp8=None, fusion=False):

@@ -23,7 +23,6 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.spec_utils import import_module
-from megatron.inference.text_generation import generate_and_post_process
 from megatron.training import get_args, get_model, get_tokenizer, print_rank_0
 from megatron.training.argument_utils import inference_cfg_container_from_args
 from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args

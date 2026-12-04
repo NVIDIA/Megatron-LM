@@ -1924,8 +1924,9 @@ def num_floating_point_operations(
                 hidden_size * in_proj_dim
                 # conv1d
                 + conv_kernel_dim * (2 * qk_dim + v_dim)
-                # gated delta rule: KK^T, VK^T, S(a(I-bKK^T)), and SQ
-                + num_v_heads * (v_head_dim**2) * 4
+                # gated delta rule: KK^T, VK^T, S(a(I-bKK^T)), and SQ over each value
+                # head's qk_head_dim x v_head_dim state
+                + 4 * qk_head_dim * v_dim
                 # out_proj: v_dim -> hidden_size
                 + hidden_size * v_dim
             )
@@ -2572,7 +2573,9 @@ def num_floating_point_operations(
                         ## conv1d
                         + transformer_cfg.linear_conv_kernel_dim * (2 * qk_dim + v_dim)
                         ## gated delta rule
-                        + num_v_heads * (v_head_dim**2) * 4  # KK^T, VK^T, S(a(I-bKK^T)), and SQ
+                        # KK^T, VK^T, S(a(I-bKK^T)), and SQ over each value head's
+                        # qk_head_dim x v_head_dim state
+                        + 4 * qk_head_dim * v_dim
                         ## out proj
                         + transformer_cfg.hidden_size * v_dim
                     )

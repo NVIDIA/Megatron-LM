@@ -281,7 +281,7 @@ def test_packed_compressor_uses_updated_ape(monkeypatch):
     updated = torch.tensor([[1.0], [3.0]]).log()
     setattr(ape, PARAM_READY_CALLBACK_ATTR, lambda: ape.data.copy_(updated))
     # Isolate pooling from RoPE; the real pooling and parameter readiness paths run.
-    monkeypatch.setattr(csa, "_apply_unfused_rope", lambda x, *args: x)
+    monkeypatch.setattr(csa, "_apply_unfused_rope", lambda x, *args, **kwargs: x)
     module = SimpleNamespace(
         ape=ape,
         compress_ratio=2,

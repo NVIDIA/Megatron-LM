@@ -230,7 +230,12 @@ def test_dense_required_manager_accepts_dense_indices(monkeypatch, manager_cls):
     if isinstance(manager, _DeepepManager):
         manager.capacity_factor = None
     dense_indices = torch.tensor([[0, 2], [3, 1]], dtype=torch.int16)
-    probs = torch.tensor([[0.6, 0.0, 0.4, 0.0], [0.0, 0.3, 0.0, 0.7]])
+    if manager_cls is _DeepepV2Manager:
+        # 'deepepv2' keeps the router's full-width [num_tokens, num_experts] probs.
+        probs = torch.tensor([[0.6, 0.0, 0.4, 0.0], [0.0, 0.3, 0.0, 0.7]])
+    else:
+        # 'deepep' / 'ncclep' get compact [num_tokens, topk] probs aligned with the indices.
+        probs = torch.tensor([[0.6, 0.4], [0.7, 0.3]])
 
     monkeypatch.setattr(
         torch, "topk", lambda *args, **kwargs: pytest.fail("dense routing must not call torch.topk")
@@ -246,9 +251,12 @@ def test_dense_required_manager_accepts_dense_indices(monkeypatch, manager_cls):
 def test_hybridep_dispatch_supports_inferred_and_explicit_dense_apis(
     monkeypatch, explicit_dense_routing
 ):
+    group = object()
+
     class FakeHybridEPBuffer:
         def __init__(self):
             self.kwargs = None
+            self.group = group
 
         def dispatch_with_permute(self, **kwargs):
             self.kwargs = kwargs
@@ -269,7 +277,7 @@ def test_hybridep_dispatch_supports_inferred_and_explicit_dense_apis(
     topk_idx = torch.tensor([[0, 1], [2, 3]], dtype=torch.int16)
 
     fused_a2a.HybridEPDispatch.forward(
-        SimpleNamespace(), hidden, None, probs, object(), 2, topk_idx=topk_idx, num_of_experts=4
+        SimpleNamespace(), hidden, None, probs, group, 2, topk_idx=topk_idx, num_of_experts=4
     )
 
     assert fake_buffer.kwargs["topk_idx"] is topk_idx
