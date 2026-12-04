@@ -215,7 +215,7 @@ def test_comm_overlap_validation_uses_private_effective_configs(
     cfg.model.transformer.batch_p2p_comm = True
     cfg.comm_overlap = CommOverlapConfig(
         tp_comm_overlap=True,  # TP=1 disables this on the private overlap config.
-        data_parallel_size=None,  # DP-dependent updates wait for finalization.
+        data_parallel_size=None,  # Only DP-dependent defaults wait for finalization.
         overlap_param_gather=True,
         overlap_grad_reduce=effective_grad_reduce,
     )
@@ -225,11 +225,42 @@ def test_comm_overlap_validation_uses_private_effective_configs(
     overlap_before = copy.deepcopy(vars(cfg.comm_overlap))
 
     for _ in range(2):
-        cfg.validate()  # Optimizer/DDP overlap overrides are deferred until finalization.
+        if effective_grad_reduce:
+            cfg.validate()
+        else:
+            with pytest.raises(AssertionError, match="overlap-grad-reduce"):
+                cfg.validate()
         assert cfg.to_dict() == before
         # Serialization omits the dynamically captured user overrides.
         assert vars(cfg.comm_overlap) == overlap_before
         assert not cfg._finalized
+
+
+def test_comm_overlap_explicit_disable_overrides_optimizer_during_validation(
+    run_config, monkeypatch
+):
+    cfg = run_config
+    cfg.train.micro_batch_size = 1
+    cfg.optimizer.use_distributed_optimizer = True
+    cfg.optimizer.overlap_param_gather = True
+    cfg.ddp.overlap_grad_reduce = False
+    cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False, overlap_param_gather=False)
+    before = copy.deepcopy(cfg.to_dict())
+    overlap_before = copy.deepcopy(vars(cfg.comm_overlap))
+    monkeypatch.setattr(
+        "megatron.training.config.container.safe_get_world_size",
+        Mock(side_effect=AssertionError("offline validation must not inspect the launch")),
+    )
+
+    cfg.validate()
+    assert cfg.to_dict() == before
+    assert vars(cfg.comm_overlap) == overlap_before
+
+    monkeypatch.setattr("megatron.training.config.container.safe_get_world_size", lambda: 2)
+    cfg.finalize()
+    assert cfg.optimizer.overlap_param_gather is False
+    assert cfg.ddp.overlap_grad_reduce is True
+    assert cfg._finalized
 
 
 @pytest.mark.parametrize("launch_world_size", [1, 4])
@@ -270,13 +301,13 @@ def test_comm_overlap_validates_offline_and_finalizes_against_launch(
 
 
 @pytest.mark.parametrize("launch_world_size", [1, 2])
-def test_comm_overlap_defers_optimizer_checks_until_dp_is_known(
+def test_comm_overlap_defers_derived_optimizer_checks_until_dp_is_known(
     run_config, monkeypatch, launch_world_size
 ):
     cfg = run_config
     cfg.train.micro_batch_size = 1
     cfg.optimizer.use_distributed_optimizer = True
-    cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False, overlap_param_gather=True)
+    cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False, overlap_grad_reduce=False)
     before = copy.deepcopy(cfg.to_dict())
     monkeypatch.setattr(
         "megatron.training.config.container.safe_get_world_size",
@@ -288,14 +319,14 @@ def test_comm_overlap_defers_optimizer_checks_until_dp_is_known(
     monkeypatch.setattr(
         "megatron.training.config.container.safe_get_world_size", lambda: launch_world_size
     )
-    if launch_world_size == 1:
+    if launch_world_size == 2:
         with pytest.raises(AssertionError, match="overlap-grad-reduce"):
             cfg.finalize()
         assert not cfg._finalized
     else:
         cfg.finalize()
-        assert cfg.optimizer.overlap_param_gather is True
-        assert cfg.ddp.overlap_grad_reduce is True
+        assert cfg.optimizer.overlap_param_gather is False
+        assert cfg.ddp.overlap_grad_reduce is False
         assert cfg._finalized
 
 

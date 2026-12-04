@@ -16,6 +16,7 @@
 # Source revision: 6c0946590e375b3ee207ca26352d768fd7479e14
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/6c0946590e375b3ee207ca26352d768fd7479e14/src/megatron/bridge/training/comm_overlap.py
 
+import copy
 import logging
 from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING
@@ -596,8 +597,10 @@ class CommOverlapConfig:
                     or has_cuda_graph_module(transformer_config, "mlp")
                 ), "CUDA graph scope on moe and mlp is not supported with EP overlap"
 
-        if self.user_comm_overlap_cfg.delay_wgrad_compute is True:
-            if ddp_config.overlap_grad_reduce or self.user_comm_overlap_cfg.overlap_grad_reduce:
+        comm_overlap_cfg = self._override_user_cfgs(comm_overlap_cfg)
+        if comm_overlap_cfg.delay_wgrad_compute:
+            # setup supplies DDP settings after resolving defaults and user overrides.
+            if ddp_config.overlap_grad_reduce:
                 assert is_te_min_version("2.7.0"), (
                     f"TE version >= 2.7.0 is required for overlap_grad_reduce when using"
                     f"delay_wgrad_compute. Current TE version: {get_te_version()}"
@@ -609,8 +612,7 @@ class CommOverlapConfig:
                 )
 
             assert (
-                transformer_config.overlap_moe_expert_parallel_comm
-                or self.user_comm_overlap_cfg.overlap_moe_expert_parallel_comm
+                comm_overlap_cfg.overlap_moe_expert_parallel_comm
             ), "overlap_moe_expert_parallel_comm is required for delay_wgrad_compute"
 
             # CUDA graph module-specific validations for delayed wgrad.
@@ -635,7 +637,6 @@ class CommOverlapConfig:
                         "CUDA graph with delay_wgrad_compute does not support attention bias for now."
                     )
 
-        comm_overlap_cfg = self._override_user_cfgs(comm_overlap_cfg)
         if comm_overlap_cfg.defer_embedding_wgrad_compute:
             if comm_overlap_cfg.wgrad_deferral_limit < 0:
                 raise ValueError("wgrad_deferral_limit must be non-negative when deferral is enabled")
@@ -667,11 +668,14 @@ class CommOverlapConfig:
         comm_overlap_cfg = self._override_user_cfgs(comm_overlap_cfg)
         return comm_overlap_cfg
 
-    def _apply_cfgs(self, src_cfg, dest_cfg):
+    def _apply_cfgs(self, src_cfg, dest_cfg, *, skip_none=False):
         # apply optimizations into dest_cfg
         for field in fields(src_cfg):
+            value = getattr(src_cfg, field.name)
+            if skip_none and value is None:
+                continue
             if hasattr(dest_cfg, field.name):
-                setattr(dest_cfg, field.name, getattr(src_cfg, field.name))
+                setattr(dest_cfg, field.name, value)
 
     def _override_user_cfgs(self, comm_overlap_cfg):
         # override default configs with any user provided configs
@@ -698,7 +702,14 @@ class CommOverlapConfig:
             ddp_config: Distributed data parallel configuration
         """
         transformer_config = model_config.transformer
-        comm_overlap_cfg = self._get_model_comm_overlap_cfgs(transformer_config, ddp_config)
+        optimizer_overlap_cfg = self._resolve_optimizer_overlap_cfgs(
+            transformer_config, optimizer_config, ddp_config
+        )
+        skip_none = self.data_parallel_size is None
+        effective_ddp = copy.copy(ddp_config)
+        if optimizer_overlap_cfg is not None:
+            self._apply_cfgs(optimizer_overlap_cfg, effective_ddp, skip_none=skip_none)
+        comm_overlap_cfg = self._get_model_comm_overlap_cfgs(transformer_config, effective_ddp)
         self._apply_cfgs(comm_overlap_cfg, transformer_config)
         # TP tuning belongs to the outer model config, not TransformerConfig.
         model_config.tp_comm_overlap_cfg = comm_overlap_cfg.tp_comm_overlap_cfg
@@ -717,6 +728,17 @@ class CommOverlapConfig:
                     key: value for key, value in model_config.tp_comm_overlap_cfg.items() if value is not None
                 }
 
+        if optimizer_overlap_cfg is not None:
+            self._apply_cfgs(optimizer_overlap_cfg, optimizer_config, skip_none=skip_none)
+            self._apply_cfgs(optimizer_overlap_cfg, ddp_config, skip_none=skip_none)
+
+    def _resolve_optimizer_overlap_cfgs(
+        self,
+        transformer_config: "TransformerConfig",
+        optimizer_config: OptimizerConfig,
+        ddp_config: DistributedDataParallelConfig,
+    ) -> _CommOverlapConfig | None:
+        """Resolve optimizer/DDP settings without modifying destination configs."""
         # Data parallel overlap is only available with the Megatron DDP and Distributed optimizer
         if (
             isinstance(optimizer_config, OptimizerConfig)
@@ -733,10 +755,9 @@ class CommOverlapConfig:
                 raise ValueError(
                     "Cannot specify both ddp.num_buckets and comm_overlap.bucket_size"
                 )
-            # Offline validation has no launch DP. Defer this entire update so
-            # explicit settings are not checked against unresolved default values.
+            # Apply explicit overrides offline; DP-dependent defaults wait until DP size is available.
             if self.data_parallel_size is None:
-                return
+                return self.user_comm_overlap_cfg
             comm_overlap_cfg = self._get_optimizer_overlap_cfgs(transformer_config)
             if optimizer_config.optimizer not in ("adam", "sgd"):
                 # Emerging optimizers use LayerWise distribution, including raw
@@ -758,5 +779,5 @@ class CommOverlapConfig:
             if ddp_config.num_buckets is not None:
                 # DDP owns count-based resolution; retain any previously resolved size.
                 comm_overlap_cfg.bucket_size = ddp_config.bucket_size
-            self._apply_cfgs(comm_overlap_cfg, optimizer_config)
-            self._apply_cfgs(comm_overlap_cfg, ddp_config)
+            return comm_overlap_cfg
+        return None

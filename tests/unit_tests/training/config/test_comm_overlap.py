@@ -1038,3 +1038,75 @@ def test_ep_overlap_recompute_and_mtp_match_core(monkeypatch, overrides, error):
             TransformerConfig(**settings, overlap_moe_expert_parallel_comm=True)
         with pytest.raises(AssertionError, match=error):
             comm.setup(model, OptimizerConfig(), ddp)
+
+
+def test_unknown_dp_applies_only_explicit_optimizer_and_ddp_overrides():
+    overlap = CommOverlapConfig(tp_comm_overlap=False, overlap_param_gather=False, bucket_size=0)
+    optimizer = OptimizerConfig(use_distributed_optimizer=True, overlap_param_gather=True)
+    ddp = DistributedDataParallelConfig(overlap_grad_reduce=True, bucket_size=1024)
+    overlap.finalize()
+
+    overlap.setup(create_gpt_config(), optimizer, ddp)
+
+    assert overlap.data_parallel_size is None
+    assert optimizer.overlap_param_gather is False
+    assert ddp.bucket_size == 0
+    assert ddp.overlap_grad_reduce is True
+
+
+@pytest.mark.parametrize("ep_override", [False, None], ids=["explicit-disable", "default-disable"])
+def test_delay_wgrad_rejects_effective_ep_overlap_disabled(ep_override):
+    model = create_gpt_config(overlap_moe_expert_parallel_comm=True)
+    overlap = CommOverlapConfig(
+        tp_comm_overlap=False,
+        delay_wgrad_compute=True,
+        overlap_moe_expert_parallel_comm=ep_override,
+    )
+    overlap.finalize()
+
+    with pytest.raises(AssertionError, match="overlap_moe_expert_parallel_comm is required"):
+        overlap.setup(model, OptimizerConfig(), DistributedDataParallelConfig())
+
+
+@pytest.mark.parametrize(
+    "dp_size, grad_override, existing_grad_reduce, requires_new_te",
+    [
+        (None, False, True, False),
+        (2, False, True, False),
+        (2, None, False, True),
+        (None, None, True, True),
+        (1, None, True, False),
+    ],
+    ids=["offline-disable", "disable", "derived-enable", "offline-retain", "derived-disable"],
+)
+def test_delay_wgrad_checks_effective_grad_reduce(
+    monkeypatch, dp_size, grad_override, existing_grad_reduce, requires_new_te
+):
+    model = create_gpt_config(
+        expert_model_parallel_size=2,
+        num_moe_experts=2,
+        moe_token_dispatcher_type="alltoall",
+        bf16=True,
+        gradient_accumulation_fusion=False,
+    )
+    optimizer = OptimizerConfig(use_distributed_optimizer=True)
+    ddp = DistributedDataParallelConfig(overlap_grad_reduce=existing_grad_reduce)
+    overlap = CommOverlapConfig(
+        tp_comm_overlap=False,
+        data_parallel_size=dp_size,
+        delay_wgrad_compute=True,
+        overlap_moe_expert_parallel_comm=True,
+        overlap_grad_reduce=grad_override,
+    )
+    overlap.finalize()
+    monkeypatch.setattr(comm_overlap_module, "is_te_min_version", lambda version: False)
+    monkeypatch.setattr(comm_overlap_module, "get_te_version", lambda: "2.6.0")
+
+    if requires_new_te:
+        with pytest.raises(AssertionError, match="required for overlap_grad_reduce"):
+            overlap.setup(model, optimizer, ddp)
+    else:
+        overlap.setup(model, optimizer, ddp)
+        assert ddp.overlap_grad_reduce is False
+        assert model.transformer.delay_wgrad_compute is True
+        assert model.transformer.overlap_moe_expert_parallel_comm is True
