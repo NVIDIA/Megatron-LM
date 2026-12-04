@@ -258,6 +258,16 @@ def test_chaos_picks_differ_by_rank_and_repeat_per_rank(isolated_policy, fake_co
     assert len(set(picks.values())) > 1, picks
 
 
+def _cutile_warnings(caplog):
+    """Warnings from the adapter alone: other tuning modules may warn on the same ``install``
+    (``selection`` does when the environment sets ``MAMBA_DETERMINISTIC=1``, as CI does)."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == cutile.__name__ and r.levelno == logging.WARNING
+    ]
+
+
 def test_a_failing_cutile_import_is_one_warning_not_an_error(
     isolated_policy, failing_import, caplog
 ):
@@ -269,7 +279,7 @@ def test_a_failing_cutile_import_is_one_warning_not_an_error(
         interception.install(AutotunePolicy(mode="pinned", on_miss="error"))
     assert interception.active_policy().on_miss == "error"
     assert failing_import.attempts == 2
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    warnings = _cutile_warnings(caplog)
     assert len(warnings) == 1, warnings
     assert "OSError: libcuda.so.1" in warnings[0] and "neither pin nor observe" in warnings[0]
 
@@ -288,7 +298,7 @@ def test_a_policy_that_intercepts_nothing_never_imports_the_cutile_stack(
         assert failing_import.attempts == 1
         interception.install(AutotunePolicy(mode="auto"))
         assert failing_import.attempts == 2
-    assert sum(r.levelno == logging.WARNING for r in caplog.records) == 1
+    assert len(_cutile_warnings(caplog)) == 1
 
 
 def test_a_hookless_module_warns_only_for_a_policy_that_intercepts(
@@ -297,10 +307,10 @@ def test_a_hookless_module_warns_only_for_a_policy_that_intercepts(
     del fake_common.select_hints, fake_common.record_hint
     with caplog.at_level(logging.WARNING, logger=cutile.__name__):
         interception.install(AutotunePolicy(mode="auto"))
-        assert caplog.records == []
+        assert _cutile_warnings(caplog) == []
         interception.install(AutotunePolicy(mode="pinned"))
         interception.install(AutotunePolicy(mode="record", record_path=str(tmp_path / "rec")))
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    warnings = _cutile_warnings(caplog)
     assert len(warnings) == 1 and "no cuTile autotune hooks" in warnings[0], warnings
     assert not hasattr(fake_common, "select_hints")
 
