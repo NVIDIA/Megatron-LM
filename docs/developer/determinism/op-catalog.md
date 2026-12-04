@@ -36,12 +36,12 @@ Selected by `torch.are_deterministic_algorithms_enabled()` or
 | MoE token unpermute (combine) | `megatron/core/transformer/moe/moe_utils.py` | `index_add_` — deterministic under torch deterministic algorithms and CUDA-graph safe | `scatter_add_` (atomic accumulation) |
 | MoE routing map and probabilities | `megatron/core/transformer/moe/moe_utils.py` | `index_put_(accumulate=False)` row-wise writes | out-of-place `scatter` |
 | Vocab-parallel embedding | `megatron/core/tensor_parallel/layers.py` | direct indexing `weight[idx]` (deterministic backward) | `F.embedding` (non-deterministic atomic backward) |
-| Gated-delta-net kernel | `megatron/core/ssm/gated_delta_net.py` | torch `chunk_gated_delta_rule` | FLA fused kernel |
+| Gated-delta-net kernel | `megatron/core/ssm/gated_delta_net/gdn.py` | `gdn_kernel_backend='transformer_engine'` (cuDNN fused kernel, replays bit-exactly) or `'torch'` (`torch_chunk_gated_delta_rule`); `'fla'` is rejected. The TE backend is accepted when nvidia-cudnn-frontend 1.33.0 or newer is installed (`check_deterministic_gdn_backend`), the first release with deterministic GDN autotune; `torch` remains the fallback | FLA fused kernel |
 | Gated-delta-net causal conv1d | `megatron/core/ssm/gated_delta_net/` | `F.conv1d` (plus transposes) | FLA `causal_conv1d` |
 | Mamba/SSM Triton ops | `megatron/core/tuning` (config selection), `megatron/core/ssm/ops/common/determinism.py` (workspaces) | one fixed autotune config plus a zero-initialized tiled workspace reduced with an ordered `sum` | timing-based autotune, uninitialized workspace |
 | Mamba/GDP causal conv1d | `megatron/core/ssm/causal_conv1d.py` | causal_conv1d >= 1.6.0 — per-block workspace for the weight and bias gradients, reduced with an ordered `sum` | `atomicAdd` accumulation (order varies per launch) |
 | Transformer Engine attention | `megatron/core/extensions/transformer_engine.py` | requires `NVTE_ALLOW_NONDETERMINISTIC_ALGO=0`, under which TE selects only backends that support deterministic execution (including deterministic FlashAttention backward) | TE picks freely, including atomic-accumulation attention backward |
-| Inference DP scheduling and RL rollout order | `megatron/core/inference/engines/dynamic_engine.py`, `megatron/rl/rl_utils.py` | sort by stable key | completion order |
+| Inference DP scheduling and RL rollout order | `megatron/core/inference/engines/dynamic/loop.py`, `megatron/rl/rl_utils.py` | sort by stable key | completion order |
 
 The two conv rows are different kernels. Mamba and GDP call Dao-AILab's
 `causal_conv1d`, which has its own deterministic reduction; gated-delta-net binds

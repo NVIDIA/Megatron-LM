@@ -36,7 +36,7 @@ def test_moe_slots_unflatten_packed_microbatches_like_the_eager_path(monkeypatch
         received["route"] = (hidden_states, padding_mask)
         return hidden_states, None
 
-    def preprocess(hidden_states, probs, routing_map, padding_mask=None):
+    def preprocess(hidden_states, probs, routing_map, padding_mask=None, packed_seq_params=None):
         received["preprocess"] = (hidden_states, padding_mask)
         return hidden_states, probs
 

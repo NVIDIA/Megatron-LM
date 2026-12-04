@@ -12,7 +12,6 @@ import pytest
 
 from megatron.training import arguments, global_vars
 from megatron.training.argument_utils import _default_config_from_args
-from megatron.training.async_utils import build_otel_worker_bootstrap
 from megatron.training.config import LoggerConfig
 from megatron.training.initialize import setup_logging, write_args_to_tensorboard
 from megatron.training.training import _should_compute_params_norm
@@ -39,10 +38,13 @@ def test_cli_aliases_and_native_config_match(run_config):
             '--otel-span-groups',
             'checkpoint',
             '--no-barrier-with-level-1-timing',
+            '--dump-param-to-param-group-map',
+            'param-groups',
         ]
     )
     config = _default_config_from_args(LoggerConfig, args)
     expected = LoggerConfig(
+        dump_param_to_param_group_map='param-groups',
         enable_one_logger=False,
         one_logger_project='project',
         one_logger_run_name='run',
@@ -60,7 +62,7 @@ def test_cli_aliases_and_native_config_match(run_config):
 def test_normalization_does_not_alias_or_mutate_args(monkeypatch, inference):
     from megatron.core.distributed import DistributedDataParallelConfig
     from megatron.core.optimizer import OptimizerConfig
-    from megatron.training import argument_utils, training
+    from megatron.training import argument_utils
 
     parser = ArgumentParser()
     arguments.add_megatron_arguments(parser)
@@ -68,17 +70,21 @@ def test_normalization_does_not_alias_or_mutate_args(monkeypatch, inference):
     args.modules_to_filter = ['module']
     args.log_interval = 7
     monkeypatch.setattr(
-        training, 'get_megatron_optimizer_config', lambda args: (OptimizerConfig(), None)
-    )
-    monkeypatch.setattr(
-        training,
+        argument_utils,
         'get_megatron_ddp_config',
         lambda args, *, use_torch_fsdp2: DistributedDataParallelConfig(),
     )
     if inference:
         cfg = argument_utils.inference_cfg_container_from_args(args, build_model_config=False)
     else:
-        cfg = argument_utils.pretrain_cfg_container_from_args(args)
+        from megatron.core.transformer import TransformerConfig
+        from megatron.training.models import GPTModelConfig
+
+        model = GPTModelConfig(
+            transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
+            seq_length=16,
+        )
+        cfg = argument_utils.pretrain_cfg_container_from_args(args, model_cfg=model)
     config = cfg.logger
     args.modules_to_filter.append('stale')
     assert config.modules_to_filter == ['module']
@@ -101,6 +107,8 @@ def test_native_memory_interval_validation(interval, valid, run_config):
 
 @pytest.mark.parametrize('rank,enabled', [(0, False), (1, True)])
 def test_tensorboard_uses_owned_directory_and_queue(monkeypatch, rank, enabled, run_config):
+    monkeypatch.setattr(global_vars, 'safe_get_rank', lambda: rank)
+    monkeypatch.setattr(global_vars, 'safe_get_world_size', lambda: 2)
     factory = Mock()
     monkeypatch.setitem(
         sys.modules, 'torch.utils.tensorboard', SimpleNamespace(SummaryWriter=factory)
@@ -117,6 +125,8 @@ def test_tensorboard_uses_owned_directory_and_queue(monkeypatch, rank, enabled, 
 
 
 def test_wandb_uses_owned_settings_and_legacy_metadata(monkeypatch, tmp_path, run_config):
+    monkeypatch.setattr(global_vars, 'safe_get_rank', lambda: 0)
+    monkeypatch.setattr(global_vars, 'safe_get_world_size', lambda: 1)
     wandb = SimpleNamespace(init=Mock())
     monkeypatch.setitem(sys.modules, 'wandb', wandb)
     monkeypatch.setattr(global_vars, '_GLOBAL_WANDB_WRITER', None)
@@ -147,6 +157,8 @@ def test_wandb_uses_owned_settings_and_legacy_metadata(monkeypatch, tmp_path, ru
 
 @pytest.mark.parametrize('wandb_project,asynchronous', [(None, False), ('project', True)])
 def test_one_logger_async_policy(monkeypatch, wandb_project, asynchronous, run_config):
+    monkeypatch.setattr(global_vars, 'safe_get_rank', lambda: 0)
+    monkeypatch.setattr(global_vars, 'safe_get_world_size', lambda: 1)
     factory = Mock()
     monkeypatch.setitem(sys.modules, 'one_logger', SimpleNamespace(OneLogger=factory))
     monkeypatch.setattr(global_vars, '_GLOBAL_ONE_LOGGER', None)
@@ -209,7 +221,7 @@ def test_tensorboard_metadata_preserves_legacy_args(monkeypatch):
     args = Namespace(log_interval=99, run_workload_inspector_server=False)
     train_state = TrainState(iteration=13)
     writer = Mock()
-    monkeypatch.setattr(initialize, 'get_args', lambda: args)
+    monkeypatch.setattr(global_vars, '_GLOBAL_ARGS', args)
     monkeypatch.setattr(initialize, 'get_train_state', lambda: train_state)
     monkeypatch.setattr(initialize, 'get_tensorboard_writer', lambda: writer)
     monkeypatch.setattr(global_vars, '_GLOBAL_RUN_CONFIG', None)
@@ -219,28 +231,6 @@ def test_tensorboard_metadata_preserves_legacy_args(monkeypatch):
         writer.add_text.assert_any_call(name, str(value), global_step=13)
     assert args.log_interval == 99
     assert args.run_workload_inspector_server is False
-
-
-def test_async_worker_telemetry_uses_config(monkeypatch, run_config):
-    monkeypatch.delenv('OTEL_SERVICE_NAME', raising=False)
-    attrs = Mock(return_value={'test': 'resource'})
-    monkeypatch.setattr(global_vars, 'build_telemetry_resource_attrs', attrs)
-    args = Namespace(rank=0, world_size=2, otel_enabled=False, otel_service_name='stale')
-    config = LoggerConfig(otel_enabled=True, otel_service_name='owned')
-    run_config.logger = config
-    result = build_otel_worker_bootstrap(args)
-    assert result['enabled'] is True and result['service_name'] == 'owned'
-    assert result['resource_attrs'] == {'test': 'resource'}
-    attrs.assert_called_once_with(args)
-
-
-def test_disabled_async_telemetry_does_not_read_resource_metadata(monkeypatch, run_config):
-    attrs = Mock(side_effect=AssertionError('disabled telemetry must not query NVML'))
-    monkeypatch.setattr(global_vars, 'build_telemetry_resource_attrs', attrs)
-    run_config.logger = LoggerConfig()
-    result = build_otel_worker_bootstrap(Namespace(rank=0, world_size=1))
-    assert result['enabled'] is False and result['resource_attrs'] == {}
-    attrs.assert_not_called()
 
 
 def test_native_parameter_norm_cadence(run_config):
@@ -291,7 +281,6 @@ def test_core_metric_flags_keep_cli_defaults_and_owners(enabled):
     import torch
 
     from megatron.training.argument_utils import core_transformer_config_from_args
-    from megatron.training.training import get_megatron_optimizer_config
 
     parser = ArgumentParser()
     arguments.add_megatron_arguments(parser)
@@ -308,11 +297,8 @@ def test_core_metric_flags_keep_cli_defaults_and_owners(enabled):
     args.main_grads_dtype = args.main_params_dtype = torch.float32
     args.exp_avg_dtype = args.exp_avg_sq_dtype = torch.float32
     transformer = core_transformer_config_from_args(args)
-    optimizer, _ = get_megatron_optimizer_config(args)
     assert transformer.log_max_attention_logit is enabled
     assert transformer.barrier_with_L1_time is (not enabled)
-    assert optimizer.log_num_zeros_in_grad is enabled
-    assert optimizer.barrier_with_L1_time is (not enabled)
     names = {item.name for item in fields(LoggerConfig)}
     assert not names & {'log_max_attention_logit', 'log_num_zeros_in_grad', 'barrier_with_L1_time'}
 
@@ -393,8 +379,6 @@ def test_attention_metric_logging_reads_model_config(
     for getter in ('get_wandb_writer', 'get_one_logger', 'get_energy_monitor', 'get_telemetry'):
         monkeypatch.setattr(training, getter, lambda: None)
     model = [SimpleNamespace(config=transformer)] if supplied_model else None
-    if supplied_model:
-        run_config.model = None  # Legacy and MiMo use the built model's transformer config.
     training.training_log({}, {}, 0.01, 1, 1.0, False, 0, None, None, None, 7.0, model=model)
     logged = [
         call for call in writer.add_scalar.call_args_list if call.args[0] == 'max_attention_logit'
@@ -402,3 +386,49 @@ def test_attention_metric_logging_reads_model_config(
     assert len(logged) == int(enabled)
     if enabled:
         assert logged[0].args == ('max_attention_logit', 7.0, 1)
+
+
+@pytest.mark.parametrize(
+    ('load_balancing_type', 'expected'),
+    [
+        ('aux_loss', ['load_balancing_loss']),
+        ('seq_aux_loss', ['seq_load_balancing_loss']),
+        ('global_aux_loss', ['global_load_balancing_loss']),
+        (['seq_aux_loss', 'aux_loss'], ['load_balancing_loss', 'seq_load_balancing_loss']),
+    ],
+)
+def test_moe_metric_names_match_load_balancing_type(
+    monkeypatch, load_balancing_type, expected, run_config
+):
+    from megatron.training import training
+    from megatron.training.state import TrainState
+
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    args = parser.parse_args(['--micro-batch-size', '1', '--num-layers', '2'])
+    args.data_parallel_size = args.world_size = args.gtp_weight_remat_size = 1
+    args.dsa_indexer_loss_coeff = None
+    run_config.model.transformer.num_moe_experts = 4
+    # validate_args stores a single load balancing type as a string.
+    run_config.model.transformer.moe_router_load_balancing_type = load_balancing_type
+    run_config.logger = LoggerConfig(log_interval=100)
+    run_config.train.micro_batch_size = 1
+    tracker = Mock()
+    tracker.report.return_value = ""
+    monkeypatch.setattr(training, 'get_moe_metrics_tracker', lambda: tracker)
+    monkeypatch.setattr(training, 'get_args', lambda: args)
+    monkeypatch.setattr(training, 'get_train_state', lambda: TrainState())
+    monkeypatch.setattr(training, 'get_timers', Mock())
+    monkeypatch.setattr(training, 'get_num_microbatches', lambda: 1)
+    monkeypatch.setattr(training, 'one_logger_utils', Mock())
+    monkeypatch.setattr(training, 'reduce_max_stat_across_model_parallel_group', lambda x, **kw: x)
+    for getter in (
+        'get_tensorboard_writer',
+        'get_wandb_writer',
+        'get_one_logger',
+        'get_energy_monitor',
+        'get_telemetry',
+    ):
+        monkeypatch.setattr(training, getter, lambda: None)
+    training.training_log({}, {}, 0.01, 1, 1.0, False, 0, None, None, None, None)
+    assert tracker.report.call_args.kwargs['track_names'] == expected

@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Full iteration CUDA graph for training."""
 
@@ -9,12 +9,18 @@ from typing import Optional
 
 import torch
 
+from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.tensor_parallel.gtp_symmetric_memory import symmetric_wgrad_pool
 from megatron.core.tensor_parallel.random import (
     cudagraph_needs_generator_registration,
     get_all_rng_states,
     prime_cuda_rng_states_for_graph_capture,
+)
+from megatron.core.transformer.cuda_graphs import (
+    capture_constants,
+    no_gc_during_capture,
+    release_capture_constants,
 )
 
 logger = logging.getLogger(__name__)
@@ -136,8 +142,11 @@ class FullIterationGradCopy:
         ]
         if self.graph is None:
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(
-                graph, pool=fb_graph.pool(), stream=stream, capture_error_mode="thread_local"
+            with (
+                no_gc_during_capture(),
+                torch.cuda.graph(
+                    graph, pool=fb_graph.pool(), stream=stream, capture_error_mode="thread_local"
+                ),
             ):
                 copy_fn()
             self.outputs = [(main_param, main_param.grad) for _, main_param in pairs]
@@ -230,7 +239,10 @@ class StaticBufferLoader:
                     StaticBufferLoader.static_buffers[stage][microbatch], inputs
                 )
         torch.cuda.current_stream().wait_stream(self.stream)
-        return StaticBufferLoader.static_buffers[stage][microbatch]
+        # Pipeline batch preparation replaces fields that a stage does not consume
+        # with None. Keep that per-call mutation out of the cache: CUDA graph replay
+        # must continue updating the original tensor allocations on every iteration.
+        return StaticBufferLoader.static_buffers[stage][microbatch].copy()
 
 
 class FullCudaGraphWrapper:
@@ -325,6 +337,8 @@ class FullCudaGraphWrapper:
             symmetric_wgrad_pool.reset_completed_reuse_events()
             rerun_state_machine = get_rerun_state_machine()
             with (
+                no_gc_during_capture(),
+                capture_constants(FullCudaGraphWrapper.cuda_graph[training_str]),
                 torch.cuda.graph(
                     FullCudaGraphWrapper.cuda_graph[training_str],
                     stream=capture_stream,
@@ -342,7 +356,16 @@ class FullCudaGraphWrapper:
             torch.distributed.barrier()
             logger.info(f'CUDA graph capture done for {training_str}!!!')
         if FullCudaGraphWrapper.cuda_graph[training_str] is None:
-            FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(*args, **kwargs)
+            # Keep autograd nodes retained during warmup on the eventual capture stream.
+            # Leaves receiving None gradients can bypass PyTorch's stale-stream override.
+            caller_stream = torch.cuda.current_stream()
+            warmup_stream = get_shared_capture_stream()
+            warmup_stream.wait_stream(caller_stream)
+            with torch.cuda.stream(warmup_stream):
+                FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(
+                    *args, **kwargs
+                )
+            caller_stream.wait_stream(warmup_stream)
         else:
             FullCudaGraphWrapper.cuda_graph[training_str].replay()
         self.next_iter(training_str)
@@ -358,23 +381,42 @@ class FullCudaGraphWrapper:
         """Increment current training/validation iteration."""
         FullCudaGraphWrapper.curr_iteration[stage] += 1
 
-    def reset_cuda_graph(self, stage=None):
+    @classmethod
+    def reset_cuda_graph(cls, stage=None):
         """Reset CUDA graph."""
-        captured = any(graph is not None for graph in FullCudaGraphWrapper.cuda_graph.values())
-        if stage is None or stage == 'training':
-            if FullCudaGraphWrapper.cuda_graph['training'] is not None:
-                del FullCudaGraphWrapper.cuda_graph['training']
-                FullCudaGraphWrapper.cuda_graph['training'] = None
-            FullCudaGraphWrapper.result['training'] = None
-            FullCudaGraphWrapper.curr_iteration['training'] = 0
-            get_rerun_state_machine().clear_deferred_validations("training")
-        if stage is None or stage == 'validation':
-            if FullCudaGraphWrapper.cuda_graph['validation'] is not None:
-                del FullCudaGraphWrapper.cuda_graph['validation']
-                FullCudaGraphWrapper.cuda_graph['validation'] = None
-            FullCudaGraphWrapper.result['validation'] = None
-            FullCudaGraphWrapper.curr_iteration['validation'] = 0
-            get_rerun_state_machine().clear_deferred_validations("validation")
+        captured = any(graph is not None for graph in cls.cuda_graph.values())
+        if captured:
+            torch.cuda.synchronize()
+        for graph_stage, graph in cls.cuda_graph.items():
+            if stage is not None and graph_stage != stage:
+                continue
+            if graph is not None:
+                # FullIterationGradCopy can still hold the training graph after reset.
+                graph.reset()
+                release_capture_constants(graph)
+                cls.cuda_graph[graph_stage] = None
+            cls.result[graph_stage] = None
+            cls.curr_iteration[graph_stage] = 0
+            get_rerun_state_machine().clear_deferred_validations(graph_stage)
         if captured:
             symmetric_wgrad_pool.reset_completed_reuse_events()
-        gc.collect()
+            gc.collect()
+
+
+def _release_full_cuda_graphs() -> None:
+    """Release the full-iteration graphs, which keep their captured communicators alive.
+
+    The next model-parallel lifetime warms up and captures again. Deferred validations
+    are recorded only while a graph is captured, so without a graph this resets the
+    iteration state directly: reset_cuda_graph() would initialize the rerun state machine
+    implicitly, and a later explicit initialization would then fail.
+    """
+    if any(graph is not None for graph in FullCudaGraphWrapper.cuda_graph.values()):
+        FullCudaGraphWrapper.reset_cuda_graph()
+        return
+    for stage in FullCudaGraphWrapper.cuda_graph:
+        FullCudaGraphWrapper.result[stage] = None
+        FullCudaGraphWrapper.curr_iteration[stage] = 0
+
+
+register_model_parallel_teardown(TeardownStage.RELEASE_CUDA_GRAPHS, _release_full_cuda_graphs)

@@ -45,13 +45,25 @@ def _model():
     return model
 
 
+def _stub_global_process_groups(monkeypatch):
+    """Stand in for the MPU fallback, since these tests never initialize model parallelism."""
+    monkeypatch.setattr(
+        ProcessGroupCollection,
+        'use_mpu_process_groups',
+        classmethod(lambda cls, required_pgs=None: SimpleNamespace()),
+    )
+
+
 @pytest.mark.parametrize('path', ['muon', 'adam', 'sgd', 'fsdp', 'fsdp_overlap'])
 def test_factory_clears_initializers_after_all_master_weights(monkeypatch, path):
     """Optimizer builders finish before releasing saved initializers."""
+    _stub_global_process_groups(monkeypatch)
     chunks = [_model(), _model()]
     config = OptimizerConfig(
         optimizer=path if path in ('muon', 'adam', 'sgd') else 'adam',
         lr=0.1,
+        use_distributed_optimizer=path == 'fsdp_overlap',
+        overlap_param_gather=path == 'fsdp_overlap',
         overlap_param_gather_with_optimizer_step=path == 'fsdp_overlap',
     )
     built = []
@@ -116,6 +128,7 @@ def test_factory_clears_initializers_after_all_master_weights(monkeypatch, path)
 
 def test_failed_construction_preserves_initializers(monkeypatch):
     """Do not sweep initializers if optimizer construction raises."""
+    _stub_global_process_groups(monkeypatch)
     model = _model()
 
     def fail(**kwargs):
@@ -141,21 +154,25 @@ def test_layer_wise_muon_clears_non_owned_initializers(expert):
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         model = torch.nn.Module()
         model.config = SimpleNamespace(num_attention_heads=1, num_query_groups=1, kv_channels=4)
+        # A model wrapped for the compact LayerWise layout: every weight is a LayerWise matrix.
         model.ddp_config = SimpleNamespace(
-            use_distributed_optimizer=False,
+            use_distributed_optimizer=True,
+            num_distributed_optimizer_instances=1,
             overlap_param_gather=False,
-            param_sync_via_bucket_group=False,
+            reuse_grad_buf_for_mxfp8_param_ag=False,
         )
         model.weights = torch.nn.ParameterList(
             [_parameter(device='cuda') for _ in range(2 * torch.distributed.get_world_size())]
         )
         for index, param in enumerate(model.weights):
             param.allreduce = not (expert and index % 2)
+            param.is_managed_by_layer_wise_optimizer = True
         config = OptimizerConfig(
             optimizer='muon',
             lr=0.01,
             bf16=True,
             use_layer_wise_distributed_optimizer=True,
+            layer_wise_param_layout='compact',
             muon_split_qkv=False,
             clip_grad=0.0,
         )

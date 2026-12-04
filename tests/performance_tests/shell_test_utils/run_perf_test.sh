@@ -76,6 +76,11 @@ rm -f "$RESULTS_JSON"
 
 # ── Read model_config.yaml ────────────────────────────────────────────────────
 
+# Opt in only for configs using trusted legacy CI checkpoints.
+if [[ "$("$YQ" '.ENV_VARS.NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE // 0' "$CONFIG_PATH")" == 1 ]]; then
+    export NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE=1
+fi
+
 MODEL=$("$YQ" '.MODEL' "$CONFIG_PATH")
 TP=$("$YQ" '.TP // 1' "$CONFIG_PATH")
 PP=$("$YQ" '.PP // 1' "$CONFIG_PATH")
@@ -225,9 +230,16 @@ case "$ASYNC_SCHED" in
         ;;
 esac
 
+# On Grace (aarch64), the engine checks that each rank is bound to its GPU's NUMA node.
+NUMA_ARGS=()
+if [[ "$(uname -m)" == "aarch64" ]]; then
+    NUMA_ARGS=(--numa-binding node)
+fi
+
 (
     cd "$ROOT_DIR"
     uv run --no-sync python -m torch.distributed.run \
+        "${NUMA_ARGS[@]}" \
         --nproc-per-node "$WORLD_SIZE" \
         --master_addr "$MASTER_ADDR" \
         --master_port "$MASTER_PORT" \
