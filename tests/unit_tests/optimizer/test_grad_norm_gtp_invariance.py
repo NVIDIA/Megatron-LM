@@ -37,7 +37,6 @@ from megatron.core.optimizer.optimizer import (
     set_duplicate_filter_groups,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection, ProcessGroupFallbackWarning
-from megatron.core.tensor_parallel import layers as tp_layers
 from tests.unit_tests.test_utilities import Utils
 
 # Row count of every logical weight. Must stay divisible by each GTP size under test.
@@ -312,8 +311,8 @@ class _GlobalGridRead(AssertionError):
 
 
 # Every global accessor that the duplicate filters and their group resolution can reach. The
-# filters' fallbacks call rank getters imported into ``tensor_parallel.layers``, so those bound
-# names are patched too.
+# filters' fallbacks read the global grid through ``parallel_state``, not through names imported
+# into ``tensor_parallel.layers``.
 _GLOBAL_GRID_READS = (
     (parallel_state, 'get_tensor_model_parallel_rank'),
     (parallel_state, 'get_tensor_model_parallel_group'),
@@ -322,9 +321,6 @@ _GLOBAL_GRID_READS = (
     (parallel_state, 'get_gtp_weight_remat_group'),
     (parallel_state, 'get_expert_gtp_weight_remat_rank'),
     (parallel_state, 'get_expert_gtp_weight_remat_group'),
-    (tp_layers, 'get_tensor_model_parallel_rank'),
-    (tp_layers, 'get_gtp_weight_remat_rank'),
-    (tp_layers, 'get_expert_gtp_weight_remat_rank'),
 )
 
 
