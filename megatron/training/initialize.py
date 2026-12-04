@@ -15,8 +15,8 @@ import torch
 from megatron.core import mpu, tensor_parallel, tuning
 from megatron.core._rank_utils import safe_get_world_size
 from megatron.core.fusions.fused_bias_dropout import bias_dropout_add_fused_train
-from megatron.core.fusions.fused_bias_geglu import bias_geglu
-from megatron.core.fusions.fused_bias_gelu import bias_gelu
+from megatron.core.fusions.fused_bias_geglu import bias_geglu_impl
+from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu
 from megatron.core.parallel_state import create_group
 from megatron.core.rerun_state_machine import (
@@ -28,7 +28,7 @@ from megatron.core.rerun_state_machine import (
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     enable_batch_invariant_mode,
 )
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import TransformerConfig, is_tanh_gelu
 from megatron.core.utils import (
     get_pg_rank,
     get_pg_size,
@@ -711,14 +711,20 @@ def _warmup_jit_function(
 
     warmup_bias_gelu = (
         not use_te_activation_func
-        and config.activation_func is torch.nn.functional.gelu
+        and (
+            config.activation_func is torch.nn.functional.gelu
+            or is_tanh_gelu(config.activation_func)
+        )
         and not gated_linear_unit
         and config.bias_activation_fusion
     )
 
     warmup_bias_geglu = (
         not use_te_activation_func
-        and config.activation_func is torch.nn.functional.gelu
+        and (
+            config.activation_func is torch.nn.functional.gelu
+            or is_tanh_gelu(config.activation_func)
+        )
         and gated_linear_unit
         and config.bias_activation_fusion
     )
@@ -729,8 +735,8 @@ def _warmup_jit_function(
     # exactly those consumptions, so they must stay UNCONDITIONAL with their
     # historical shapes and order, independent of any argument; otherwise the
     # RNG stream shifts for configs that differ from the golden baselines.
-    # Only the bias_swiglu/bias_gelu/bias_geglu calls are gated on arguments:
-    # they consume no RNG, so skipping them cannot perturb determinism.
+    # Only the bias_swiglu/bias_gelu_impl/bias_geglu_impl calls are gated on
+    # arguments: they consume no RNG, so skipping them cannot perturb determinism.
     bias = torch.rand(
         config.ffn_hidden_size // config.tensor_model_parallel_size, dtype=dtype, device="cuda"
     )
@@ -753,21 +759,26 @@ def _warmup_jit_function(
                 output = bias_swiglu(input, bias)
         del output
     elif warmup_bias_gelu:
+        # Called as MLP.forward calls it, so torch.compile builds the graph the model runs: the
+        # autograd function calls the compiled kernel with grad disabled.
         for bias_grad, input_grad in zip([True, True], [False, True]):
             bias.requires_grad, input.requires_grad = bias_grad, input_grad
             for _ in range(5):
-                output = bias_gelu(bias, input)
+                output = bias_gelu_impl(input, bias)
         del output
     elif warmup_bias_geglu:
-        # bias_geglu splits the last dim into two GLU halves, so its tensors
-        # are 2x ffn-sized. torch.cat consumes no RNG, so doubling the drawn
-        # tensors here keeps the RNG stream identical to the historical code.
-        geglu_bias = torch.cat([bias, bias], dim=-1)
+        # Called as MLP.forward calls it, on FC1's output shape: bias_geglu_impl flattens it and
+        # takes the bias-free kernel when the linear layers have no bias. It splits the last dim
+        # into two GLU halves, so its tensors are 2x ffn-sized. torch.cat consumes no RNG, so
+        # doubling the drawn tensors here keeps the RNG stream identical to the historical code.
+        geglu_bias = torch.cat([bias, bias], dim=-1) if config.add_bias_linear else None
         geglu_input = torch.cat([input, input], dim=-1)
         for bias_grad, input_grad in zip([True, True], [False, True]):
-            geglu_bias.requires_grad, geglu_input.requires_grad = bias_grad, input_grad
+            if geglu_bias is not None:
+                geglu_bias.requires_grad = bias_grad
+            geglu_input.requires_grad = input_grad
             for _ in range(5):
-                output = bias_geglu(geglu_bias, geglu_input)
+                output = bias_geglu_impl(geglu_input, geglu_bias)
         del output, geglu_bias, geglu_input
     del bias, input
 

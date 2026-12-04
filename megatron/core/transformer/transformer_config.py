@@ -6,13 +6,14 @@ import os
 import warnings
 from copy import deepcopy
 from dataclasses import MISSING, dataclass, field, fields
+from functools import partial
 from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union
 
 import torch
 import torch.nn.functional as F
 
 from megatron.core._rank_utils import warn_single_rank
-from megatron.core.activations import squared_relu
+from megatron.core.activations import fast_gelu, squared_relu
 from megatron.core.context_parallel import CPLayout
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
 from megatron.core.inference.moe import InferenceGroupedGemmBackend
@@ -55,6 +56,22 @@ try:
     HAVE_PACKAGING = True
 except ImportError:
     HAVE_PACKAGING = False
+
+
+def is_tanh_gelu(activation_func: Callable) -> bool:
+    """Whether activation_func is the tanh-approximate GELU the fused bias-GELU kernels compute.
+
+    That is `partial(F.gelu, approximate="tanh")` or `megatron.core.activations.fast_gelu`.
+    `bias_gelu_impl` and `bias_geglu_impl` compute it after adding the bias.
+    """
+    if activation_func is fast_gelu:
+        return True
+    return (
+        isinstance(activation_func, partial)
+        and activation_func.func is F.gelu
+        and not activation_func.args
+        and activation_func.keywords == {"approximate": "tanh"}
+    )
 
 
 @dataclass
@@ -287,8 +304,10 @@ class TransformerConfig(ModelParallelConfig):
     used when gated_linear_unit is True"""
 
     activation_func_clamp_value: Optional[float] = None
-    """Clamp the output of the linear_fc1 in the activation function. Only used when activation_func
-    is quick_gelu or SwiGLU (MoE only)."""
+    """Clamp the output of the linear_fc1 in a gated activation: the gate to at most this value and
+    the linear half to [-value, value]. The unfused gated path and the fused SwiGLU and quick-GeGLU
+    kernels apply it; SwiGLU accepts it only in MoE models. The fused GEGLU kernel does not apply
+    it, so it cannot be combined with bias_activation_fusion for gelu."""
 
     activation_func_tanh_clamp_scale: Optional[float] = None
     """If set, precondition the input of the activation function with `s * tanh(x / s)`, where `s`
@@ -3951,19 +3970,28 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if self.bias_activation_fusion:
-            if self.activation_func not in [F.gelu, F.silu, quick_gelu]:
+            is_gelu = self.activation_func == F.gelu or is_tanh_gelu(self.activation_func)
+            if self.activation_func not in [F.silu, quick_gelu] and not is_gelu:
                 raise ValueError(
                     "When bias_activation_fusion is True, activation function should be either "
-                    "gelu, swiglu, or quick_geglu"
+                    "gelu (exact or tanh-approximate), swiglu, or quick_geglu"
                 )
-            if (
-                self.activation_func == F.gelu
-                and not self.gated_linear_unit
-                and not self.add_bias_linear
-            ):
+            if is_gelu and not self.gated_linear_unit and not self.add_bias_linear:
                 raise ValueError(
                     "When bias_activation_fusion is True, gated_linear_unit is False "
                     "and activation function is gelu, add_bias_linear must also be True."
+                )
+            if is_gelu and self.gated_linear_unit and self.activation_func_clamp_value is not None:
+                raise ValueError(
+                    "activation_func_clamp_value is not applied by the fused GEGLU kernel "
+                    "(bias_geglu_impl), so it cannot be combined with bias_activation_fusion "
+                    "for gelu. Set bias_activation_fusion to False to clamp the activation input."
+                )
+            if is_tanh_gelu(self.activation_func) and self.use_transformer_engine_op_fuser:
+                raise ValueError(
+                    "use_transformer_engine_op_fuser builds the dense MLP from Transformer Engine "
+                    "operations, and none of them is mapped to tanh-approximate gelu. Set "
+                    "use_transformer_engine_op_fuser to False."
                 )
             if self.activation_func == quick_gelu and not self.gated_linear_unit:
                 raise ValueError(

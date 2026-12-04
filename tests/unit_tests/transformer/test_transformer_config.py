@@ -2,12 +2,14 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 
 import pytest
 import torch
+import torch.nn.functional as F
 
-from megatron.core.activations import squared_relu
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.activations import fast_gelu, squared_relu
+from megatron.core.transformer.transformer_config import TransformerConfig, is_tanh_gelu
 from megatron.core.utils import is_te_min_version
 
 
@@ -927,3 +929,86 @@ def test_dynamic_cp_rejects_unsupported_config(overrides, message):
             sequence_packing_scheduler="default_dynamic_cp",
             **overrides,
         )
+
+
+@pytest.mark.parametrize(
+    "activation_func, expected",
+    [
+        (partial(F.gelu, approximate="tanh"), True),
+        (fast_gelu, True),
+        (F.gelu, False),
+        (partial(F.gelu), False),
+        (partial(F.gelu, approximate="none"), False),
+        (partial(F.silu), False),
+    ],
+)
+def test_is_tanh_gelu(activation_func, expected):
+    assert is_tanh_gelu(activation_func) is expected
+
+
+def _make_bias_activation_fusion_config(**overrides):
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        activation_func=partial(F.gelu, approximate="tanh"),
+        bias_activation_fusion=True,
+    )
+    kwargs.update(overrides)
+    return TransformerConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"gated_linear_unit": True},
+        {"gated_linear_unit": True, "add_bias_linear": False},
+        {"activation_func": fast_gelu},
+        {"activation_func": fast_gelu, "gated_linear_unit": True},
+    ],
+)
+def test_bias_activation_fusion_accepts_tanh_gelu(overrides):
+    _make_bias_activation_fusion_config(**overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"add_bias_linear": False}, "add_bias_linear must also be True"),
+        (
+            {"activation_func": fast_gelu, "add_bias_linear": False},
+            "add_bias_linear must also be True",
+        ),
+        (
+            {"activation_func": partial(F.gelu, approximate="none")},
+            "gelu \\(exact or tanh-approximate\\)",
+        ),
+        # The fused GEGLU kernel does not clamp, so fusion would drop the clamp of the GLU.
+        (
+            {"gated_linear_unit": True, "activation_func_clamp_value": 1.0},
+            "activation_func_clamp_value is not applied by the fused GEGLU kernel",
+        ),
+        (
+            {
+                "activation_func": F.gelu,
+                "gated_linear_unit": True,
+                "activation_func_clamp_value": 1.0,
+            },
+            "activation_func_clamp_value is not applied by the fused GEGLU kernel",
+        ),
+        # The TE operation fuser builds the dense MLP from TE operations, none of which is
+        # mapped to tanh-approximate gelu.
+        (
+            {"use_transformer_engine_op_fuser": True},
+            "none of them is mapped to tanh-approximate gelu",
+        ),
+        (
+            {"activation_func": fast_gelu, "use_transformer_engine_op_fuser": True},
+            "none of them is mapped to tanh-approximate gelu",
+        ),
+    ],
+)
+def test_bias_activation_fusion_rejects_unfusable_gelu(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        _make_bias_activation_fusion_config(**overrides)
