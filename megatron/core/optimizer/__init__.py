@@ -78,6 +78,7 @@ from .optimizer import (
     FP32Optimizer,
     MegatronOptimizer,
     param_group_identifier_keys,
+    set_duplicate_filter_groups,
 )
 
 # Subclass aliases kept for backward compatibility; all are OptimizerConfig.
@@ -867,16 +868,8 @@ def _get_megatron_optimizer_based_on_param_groups(
         optimizer = FP32Optimizer(optimizer, config, init_state_fn)
         setattr(optimizer, 'grad_stats_parallel_group', model_parallel_group)
 
-    tp_group = pg_collection.tp
-    expert_tp_group = getattr(pg_collection, 'expt_tp', tp_group)
     # TODO(M4): plumb TP groups through optimizer constructors so these setattrs disappear.
-    setattr(optimizer, 'tp_group', tp_group)
-    setattr(optimizer, 'expert_tp_group', expert_tp_group)
-    # The GTP axes this optimizer's params are sharded over. Taken from the collection rather
-    # than MPU because a MIMO module owns its axes through its own grid and leaves the MPU
-    # globals unset, where the duplicate filter would read rank 0 everywhere.
-    setattr(optimizer, 'gtp_group', getattr(pg_collection, 'gtp_remat', None))
-    setattr(optimizer, 'expert_gtp_group', getattr(pg_collection, 'expt_gtp_remat', None))
+    set_duplicate_filter_groups(optimizer, pg_collection)
 
     return optimizer
 
@@ -1177,12 +1170,7 @@ def _get_megatron_emerging_optimizer(
             else:
                 optimizer = FP32Optimizer(optimizer, config, init_state_fn)
             setattr(optimizer, 'grad_stats_parallel_group', model_parallel_group)
-            tp_group = pg_collection.tp
-            expert_tp_group = getattr(pg_collection, 'expt_tp', tp_group)
-            setattr(optimizer, 'tp_group', tp_group)
-            setattr(optimizer, 'expert_tp_group', expert_tp_group)
-            setattr(optimizer, 'gtp_group', getattr(pg_collection, 'gtp_remat', None))
-            setattr(optimizer, 'expert_gtp_group', getattr(pg_collection, 'expt_gtp_remat', None))
+            set_duplicate_filter_groups(optimizer, pg_collection)
             results.append(optimizer)
             continue
         else:
@@ -1322,11 +1310,7 @@ def _get_megatron_fsdp_emerging_optimizer(
             )
             # WORLD is correct: get_grad_norm divides each gradient by its replication factor.
             optimizer.grad_stats_parallel_group = torch.distributed.group.WORLD
-            tp_group = pg_collection.tp
-            optimizer.tp_group = tp_group
-            optimizer.expert_tp_group = getattr(pg_collection, 'expt_tp', tp_group)
-            optimizer.gtp_group = getattr(pg_collection, 'gtp_remat', None)
-            optimizer.expert_gtp_group = getattr(pg_collection, 'expt_gtp_remat', None)
+            set_duplicate_filter_groups(optimizer, pg_collection)
         else:
             fallback_config = copy.copy(config)
             fallback_config.optimizer = opt_name
