@@ -3393,7 +3393,14 @@ def train_step(
     # Part of MuonClip Optimizer step
     log_max_attention_logit = 0
     if cfg.model.transformer.qk_clip or config.log_max_attention_logit:
-        log_max_attention_logit = clip_qk(model, log_max_only=not cfg.model.transformer.qk_clip)
+        # Every rank holding these weights must apply the same clipping, so reduce over the
+        # gtp_remat-inclusive DP x CP group, as the global default does.
+        log_max_attention_logit = clip_qk(
+            model,
+            log_max_only=not cfg.model.transformer.qk_clip,
+            dp_cp_group=getattr(model_pg_collection, 'dp_cp_gtp_remat', None)
+            or model_pg_collection.dp_cp,
+        )
 
     timers('optimizer').stop()
 
