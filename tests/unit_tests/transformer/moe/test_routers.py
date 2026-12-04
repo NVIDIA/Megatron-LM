@@ -321,7 +321,6 @@ def test_shortcut_router_receives_runtime_cp():
     mlp = Mock(spec=MoELayer)
     mlp.route.return_value = (probs, probs.bool())
     block = SimpleNamespace(
-        fused_shortcut_read=False,
         recompute_shortcut_pre_mlp_layernorm=False,
         shortcut_pre_mlp_layernorm=torch.nn.Identity(),
         moe_layer=SimpleNamespace(

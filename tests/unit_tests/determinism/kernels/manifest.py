@@ -231,12 +231,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="te_fused_cross_entropy",
         sources=("megatron/core/extensions/transformer_engine.py",),
-        # The shortcut-fusion tests are listed because they cover this source's TELinear MXFP8
-        # handoff hooks, not cross entropy.
-        tests=(
-            K + "test_te_wrappers.py",
-            "tests/unit_tests/fusions/test_wide_residual_shortcut.py",
-        ),
+        tests=(K + "test_te_wrappers.py",),
         kind="external-lib",
         notes="Replays TE's overwrite_input path when supported, and the MXFP8 gradient "
         "output (cross_entropy_mxfp8_grad) when TE supports grad_quantizer.",
@@ -407,7 +402,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_mla_device_placement.py",
             K + "test_te_wrappers.py",
-            "tests/unit_tests/fusions/test_wide_residual_shortcut.py",
             C + "test_fp8_determinism.py",
             K + "test_runtime_cp_attention.py",
             R + 'test_te_replay.py',

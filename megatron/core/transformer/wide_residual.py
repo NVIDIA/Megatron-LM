@@ -22,11 +22,8 @@ from megatron.core.fusions.wide_residual_shortcut import (
     fused_seam,
     install_columns,
 )
+from megatron.core.fusions.wide_residual_shortcut.api import resolve_handoff_formats
 from megatron.core.fusions.wide_residual_shortcut.residual_replay import column_slot
-from megatron.core.fusions.wide_residual_shortcut.validation import (
-    resolve_handoff_formats,
-    validate_shortcut_fusion_config,
-)
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.residual_connection import (
@@ -35,12 +32,12 @@ from megatron.core.transformer.residual_connection import (
     ResidualConnection,
     ResidualConnectionOperation,
     ResidualConnectionState,
+    ResidualStreamHandoff,
 )
 from megatron.core.transformer.residual_recompute import (
     ResidualStreamRecomputeContext,
     build_recompute_block_end_plan,
 )
-from megatron.core.transformer.residual_streams import ResidualStreamHandoff
 from megatron.core.transformer.streamwise_residual_ops import (
     streamwise_sigmoid_read,
     streamwise_sigmoid_writeback,
@@ -413,7 +410,17 @@ def load_residual_state(
     module, state_dict, prefix, local_metadata, strict, missing, unexpected, errors
 ):
     """Accept existing residual model keys with strict loading."""
-    del module, local_metadata, strict, missing, unexpected, errors
+    # Plain PyTorch checkpoints use the original norm name when saved without fusion.
+    spec = getattr(module, "submodules_config", module)
+    for fused, original in getattr(spec, "sharded_state_dict_keys_map", {}).items():
+        owner, _, parameter = fused.rpartition(".")
+        if parameter == "weight" and isinstance(getattr(module, owner, None), WriteReadNorm):
+            if prefix + original in state_dict and prefix + fused not in state_dict:
+                state_dict[prefix + fused] = state_dict.pop(prefix + original)
+                # A standalone TE norm was replaced by IdentityOp. A projection stays live
+                # and owns its own _extra_state when only its layer_norm_weight moved.
+                if original.endswith(".weight"):
+                    state_dict.pop(prefix + original.removesuffix("weight") + "_extra_state", None)
     for key in list(state_dict):
         for current, legacy in _RESIDUAL_STATE_PREFIXES:
             if key.startswith(prefix + legacy):
@@ -512,6 +519,7 @@ def wide_residual_recompute_enabled(config: TransformerConfig, training: bool) -
     return bool(
         training
         and torch.is_grad_enabled()
+        and not config.moe_shortcut_wide_residual_norm_fusion
         and config.recompute_granularity == "selective"
         and config.recompute_modules is not None
         and "residual_stream" in config.recompute_modules
@@ -544,6 +552,7 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         )
         setattr(self.weight, "sequence_parallel", config.sequence_parallel)
         self.weight.is_rmsnorm_weight = True
+        self.fp32_residual_connection = config.fp32_residual_connection
         self.eps = config.layernorm_epsilon
         self.fuse_wgrad_accumulation = config.gradient_accumulation_fusion
         self.output_format = "bf16"
@@ -585,7 +594,7 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
             )
             return ("mxfp8" if uses_mxfp8 else "bf16"), False
 
-        # Check quant autocast inherited from HybridStack.forward
+        # Match the autocast context selected by HybridStack.forward.
         config = layer.config
         if isinstance(config, KDALayerConfig) and config.kda_disable_fp8:
             layer_recipe = None
@@ -599,7 +608,8 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
             layer_recipe = config.fp4_recipe
         else:
             layer_recipe = None
-        # Now check per module quantization recipe overrides
+
+        # A module can override the enclosing autocast context.
         params = getattr(linear, "te_quant_params", None)
         override = getattr(params, "training_recipe", None)
         if override is not None and (
@@ -634,13 +644,20 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
             and backward_override is None
             and (not output_grad or fp8_format == "e4m3")
         )
-        if can_handoff and params is not None:
+        if (
+            can_handoff
+            and override is not None
+            and config.moe_shortcut_wide_residual_norm_fusion
+            and not (config.fp8 and config.fp8_recipe == Fp8Recipe.mxfp8)
+        ):
             # An override can opt in on a BF16 stack, after initial config validation.
-            validate_shortcut_fusion_config(config, mxfp8_handoff=True)
+            config.validate_shortcut_fusion(mxfp8=True)
         return ("mxfp8", True) if can_handoff else ("bf16", False)
 
     def link_consumers(self, consumers, layer, stack_config) -> None:
         """Bind the seam output to the consumer GEMMs at construction."""
+        from megatron.core.ssm.mamba_mixer import MambaMixer
+
         if not 1 <= len(consumers) <= 2:
             raise RuntimeError("a fused read feeds one or two linked consumers")
         formats = []
@@ -649,6 +666,9 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         for linear in consumers:
             fmt, te_mxfp8 = self._gemm_format(stack_config, linear, layer)
             if te_mxfp8:
+                mixer = getattr(layer, "mixer", None)
+                if isinstance(mixer, MambaMixer) and mixer._use_batch_first_ssm(False):
+                    raise ValueError("Fused MXFP8 reads do not support batch-first Mamba training")
                 self.requires_aligned_rows = True
                 self.compact_scales_for_tp |= (
                     linear.parallel_mode == "column" and linear.sequence_parallel
@@ -686,12 +706,16 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
             raise RuntimeError("an MXFP8 consumer took a fused read emitted without gradients")
         install_columns(output, operand, slot)
 
-    def apply_write(self, pending, shortcut: WriteReadNorm | None = None):
+    def apply_write(
+        self, pending, shortcut: WriteReadNorm | None = None, *, fp32_residual_connection=None
+    ):
         """Apply the write and emit normalized operands for one or two reads."""
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
             is_batch_invariant_mode_enabled,
         )
 
+        if fp32_residual_connection is None:
+            fp32_residual_connection = self.fp32_residual_connection
         reads = (self,) if shortcut is None else (self, shortcut)
         # Inference builds no autograd graph (and uses the inference MXFP8 eligibility) even with
         # gradients enabled.
@@ -716,6 +740,7 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
                 tuple(read.read_map(return_logits=True) for read in reads),
                 tuple(read.weight for read in reads),
                 outputs=outputs,
+                fp32_residual_connection=fp32_residual_connection,
                 return_two_outputs=reads[-1].return_two_outputs,
                 update_formats=self.update_formats,
                 compact_grad_scales_for_tp=self.compact_grad_scales_for_tp,
@@ -738,16 +763,13 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         recompute_context=None,
     ):
         """Apply the write handed to this read with this read and norm."""
-        if fp32_residual_connection and hidden_states.dtype != torch.float32:
-            raise ValueError(
-                f"Fused residual read at layer {self.layer_number} requires an FP32 residual "
-                f"when fp32_residual_connection is enabled, got {hidden_states.dtype}."
-            )
-        del branch_input_dtype, execution_context, recompute_context
+        del hidden_states, branch_input_dtype, execution_context, recompute_context
         item = self.handoff.take()
         if isinstance(item, ResidualBranchInput):
             return item.branch_input, item.state
-        residual, branch_input = self.apply_write(item)
+        residual, branch_input = self.apply_write(
+            item, fp32_residual_connection=fp32_residual_connection
+        )
         return branch_input, (residual,)
 
 
@@ -858,9 +880,7 @@ def link_residual_seams(stack) -> None:
                     raise _unfused_error(physical_layer)
                 read.link_write(prev_write)
                 read.starts_replay = next(replay_starts) if replay_starts is not None else True
-                read.link_producers(
-                    prev_write_owner.seam_write_producers(), prev_layer, config
-                )
+                read.link_producers(prev_write_owner.seam_write_producers(), prev_layer, config)
 
                 if is_shortcut_moe:
                     if layer.fused_shortcut_read:

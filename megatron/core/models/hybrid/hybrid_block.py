@@ -89,10 +89,6 @@ class HybridStackSubmodules:
     mtp_block_spec: ModuleSpec | None = None
     mtp_stack_submodules: "HybridStackSubmodules | None" = None
     final_norm: ModuleSpec | type = TENorm
-    # Submodules for the stack's first and last layers, if they differ (e.g. fused residual seams:
-    # the first layer has no predecessor write to apply, the last no successor read to defer to).
-    first_layer_submodules: "HybridStackSubmodules | None" = None
-    last_layer_submodules: "HybridStackSubmodules | None" = None
 
 
 class HybridStack(MegatronModule):
@@ -149,7 +145,7 @@ class HybridStack(MegatronModule):
     ) -> None:
         """
         Args:
-            name (str | None): module instance name passed top-down from its parent module
+            name (str | None): module instance name passed top-down from its paranet module
         """
         if (layer_type_list is None) == (layer_config_list is None):
             raise ValueError("Exactly one of layer_type_list or layer_config_list must be provided")
@@ -233,13 +229,7 @@ class HybridStack(MegatronModule):
             )
         # Build layers from the pre-selected segment
         self.layers = nn.ModuleList()
-        stack_submodules = submodules
         for i, layer_config in enumerate(self.layer_config_list):
-            submodules = (
-                (i == 0 and stack_submodules.first_layer_submodules)
-                or (i == len(self.layer_config_list) - 1 and stack_submodules.last_layer_submodules)
-                or stack_submodules
-            )
             layer_number = i + 1 + pp_layer_offset
             if layer_config.fp8:
                 quant_init_context = get_fp8_context(
@@ -750,7 +740,6 @@ class HybridStack(MegatronModule):
         mhc_layer_managers, mhc_block_ends = self._build_mhc_recompute_layer_plan(use_mhc_recompute)
         use_residual_stream_recompute = (
             self.uses_wide_residual_stream
-            and not self.config.moe_shortcut_wide_residual_norm_fusion
             and wide_residual_recompute_enabled(self.config, self.training)
         )
         residual_stream_recompute_plan = (

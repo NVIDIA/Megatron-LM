@@ -67,6 +67,7 @@ def _layer(wide, fp32, dropout=0.0):
     layer.mamba_bda = get_bias_dropout_add
     layer.bias_dropout_add_exec_handler = torch.enable_grad
     if wide:
+        layer.fused = False
         layer.residual_read = StreamwiseSigmoidWideResidualConnection(
             layer.config, 1, "mamba", operation="read"
         )

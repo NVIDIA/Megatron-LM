@@ -1,5 +1,5 @@
 # Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
 
 from megatron.core.extensions.transformer_engine import (
@@ -740,6 +740,32 @@ def with_norm_backend(stack_spec: ModuleSpec, norm_backend: str = "te") -> Modul
     return _replace_norm(stack_spec, get_norm_module_spec(norm_backend))
 
 
+@dataclass
+class _ShortcutFusionSubmodules(HybridStackSubmodules):
+    first_layer_submodules: HybridStackSubmodules | None = None
+    last_layer_submodules: HybridStackSubmodules | None = None
+
+
+class _ShortcutFusionStack(HybridStack):
+    """Select the first, interior and last seam specs as the physical layers are built."""
+
+    def __init__(self, config, submodules, *args, **kwargs):
+        # HybridStack looks up each physical layer's ModuleSpec before appending it.
+        # Scope the lookup to this build so shared stack specs can be reused.
+        stack = self
+
+        class LayerSpecs:
+            def __getattr__(self, name):
+                index = len(stack.layers)
+                if index == 0 and stack.layer_config_list:
+                    return getattr(submodules.first_layer_submodules, name)
+                if index == len(stack.layer_config_list) - 1:
+                    return getattr(submodules.last_layer_submodules, name)
+                return getattr(submodules, name)
+
+        super().__init__(config, LayerSpecs(), *args, **kwargs)
+
+
 def _shortcut_fusion_layer_specs(spec: ModuleSpec) -> tuple[ModuleSpec, ModuleSpec, ModuleSpec]:
     """Move the input norm into the residual read and defer writes at interior seams."""
     # The fused kernel performs the layernorm, so first map the linear's layernorm to its
@@ -810,9 +836,9 @@ def register_shortcut_fusion_stack_spec(stack_spec: ModuleSpec) -> ModuleSpec:
             first[name], middle[name], last[name] = _shortcut_fusion_layer_specs(layer)
     fused = replace(
         stack_spec,
-        submodules=replace(
-            submodules,
-            **middle,
+        module=_ShortcutFusionStack,
+        submodules=_ShortcutFusionSubmodules(
+            **(vars(submodules) | middle),
             first_layer_submodules=replace(submodules, **first),
             last_layer_submodules=replace(submodules, **last),
         ),

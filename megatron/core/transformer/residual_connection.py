@@ -39,6 +39,33 @@ class ResidualBranchInput(NamedTuple, Generic[_StateT]):
     state: _StateT
 
 
+class ResidualStreamHandoff:
+    """Pass one value by reference from a producer to the next read in the same forward.
+
+    The caller owns the slot. Forwards that can overlap must use separate slots.
+    The producer and consumer agree on the payload type. Taking a value
+    releases the slot's reference and makes it available for the next producer.
+    """
+
+    def __init__(self):
+        self._pending = None
+
+    def put(self, value):
+        """Store a value until the consumer takes it."""
+        if self._pending is not None:
+            raise RuntimeError("the previous residual stream handoff has not been consumed")
+        if value is None:
+            raise ValueError("a residual stream handoff requires a value")
+        self._pending = value
+
+    def take(self):
+        """Consume the pending value exactly once."""
+        value, self._pending = self._pending, None
+        if value is None:
+            raise RuntimeError("no residual stream handoff is pending")
+        return value
+
+
 class ResidualConnection(nn.Module, ABC):
     """Read one branch input from, then write its update to, a residual stream.
 
