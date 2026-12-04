@@ -49,8 +49,6 @@ from transformers.pytorch_utils import ALL_LAYERNORM_LAYERS, is_torch_greater_or
 from transformers.utils import (
     add_start_docstrings,
     add_start_docstrings_to_model_forward,
-    is_flash_attn_2_available,
-    is_flash_attn_greater_or_equal_2_10,
     logging,
     replace_return_docstrings,
 )
@@ -71,11 +69,6 @@ from transformers.utils import ModelOutput
 from megatron.bridge.models.bailing.modeling_bailing_moe_v2.configuration_bailing_moe_v2 import (
     BailingMoeV2Config,
 )
-
-if is_flash_attn_2_available():
-    from flash_attn import flash_attn_func, flash_attn_varlen_func
-    from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input  # noqa
-
 
 # This makes `_prepare_4d_causal_attention_mask` a leaf function in the FX graph.
 # It means that the function will not be traced through and simply appear as a node in the graph.
@@ -154,14 +147,6 @@ class MoeV2ModelOutputWithPast(MoeModelOutputWithPast):
     def __init__(self, mtp_hidden_states=None, **kwargs):
         super().__init__(**kwargs)
         self.mtp_hidden_states = mtp_hidden_states
-
-
-def _get_unpad_data(attention_mask):
-    seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
-    indices = torch.nonzero(attention_mask.flatten(), as_tuple=False).flatten()
-    max_seqlen_in_batch = seqlens_in_batch.max().item()
-    cu_seqlens = F.pad(torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.torch.int32), (1, 0))
-    return (indices, cu_seqlens, max_seqlen_in_batch)
 
 
 def _expand_mask(mask: torch.Tensor, dtype: torch.dtype, tgt_len: Optional[int] = None):
@@ -631,232 +616,6 @@ class BailingMoeV2Attention(nn.Module):
         return attn_output, attn_weights, past_key_value
 
 
-# Copied from transformers.models.llama.modeling_llama.LlamaFlashAttention2 with Llama->BailingMoeV2
-class BailingMoeV2FlashAttention2(BailingMoeV2Attention):
-    """
-    BailingMoeV2 flash attention module. This module inherits from `BailingMoeV2Attention` as the weights of the module stays
-    untouched. The only required change would be on the forward pass where it needs to correctly call the public API of
-    flash attention and deal with padding tokens in case the input contains any of them.
-    """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        # TODO: Should be removed once Flash Attention for RoCm is bumped to 2.1.
-        # flash_attn<2.1 generates top-left aligned causal mask, while what is needed here is bottom-right alignement, that was made default for flash_attn>=2.1. This attribute is used to handle this difference. Reference: https://github.com/Dao-AILab/flash-attention/releases/tag/v2.1.0.
-        # Beware that with flash_attn<2.1, using q_seqlen != k_seqlen (except for the case q_seqlen == 1) produces a wrong mask (top-left).
-        self._flash_attn_uses_top_left_mask = not is_flash_attn_greater_or_equal_2_10()
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        attention_mask: Optional[torch.LongTensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_value: Optional[Cache] = None,
-        output_attentions: bool = False,
-        use_cache: bool = False,
-        position_embeddings: Optional[
-            Tuple[torch.Tensor, torch.Tensor]
-        ] = None,  # necessary, but kept here for BC
-        **kwargs,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
-        # BailingMoeV2FlashAttention2 attention does not support output_attentions
-        output_attentions = False
-
-        bsz, q_len, _ = hidden_states.size()
-
-        # Flash attention requires the input to have the shape
-        # batch_size x seq_length x head_dim x hidden_dim
-        # therefore we just need to keep the original shape
-
-        qkv = self.query_key_value(hidden_states)
-        qkv = qkv.view(bsz, q_len, self.num_heads + 2 * self.num_key_value_heads, self.head_dim)
-
-        query_states, key_states, value_states = qkv.split(
-            [self.num_heads, self.num_key_value_heads, self.num_key_value_heads], dim=-2
-        )
-        query_states = query_states.transpose(1, 2)
-        key_states = key_states.transpose(1, 2)
-        value_states = value_states.transpose(1, 2)
-
-        if self.config.use_qk_norm:
-            query_states = self.query_layernorm(query_states)
-            key_states = self.key_layernorm(key_states)
-
-        cos, sin = position_embeddings
-        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-
-        if past_key_value is not None:
-            cache_kwargs = {"sin": sin, "cos": cos}
-            key_states, value_states = past_key_value.update(
-                key_states, value_states, self.layer_idx, cache_kwargs
-            )
-
-        # TODO: These transpose are quite inefficient but Flash Attention requires the layout [batch_size, sequence_length, num_heads, head_dim]. We would need to refactor the KV cache
-        # to be able to avoid many of these transpose/reshape/view.
-        query_states = query_states.transpose(1, 2)
-        key_states = key_states.transpose(1, 2)
-        value_states = value_states.transpose(1, 2)
-
-        dropout_rate = self.attention_dropout if self.training else 0.0
-
-        # In PEFT, usually we cast the layer norms in float32 for training stability reasons
-        # therefore the input hidden states gets silently cast in float32. Hence, we need
-        # cast them back in the correct dtype just to be sure everything works as expected.
-        # This might slow down training & inference so it is recommended to not cast the LayerNorms
-        # in fp32. (BailingMoeV2RMSNorm handles it correctly)
-
-        input_dtype = query_states.dtype
-        if input_dtype == torch.float32:
-            # Handle the case where the model is quantized
-            if hasattr(self.config, "_pre_quantization_dtype"):
-                target_dtype = self.config._pre_quantization_dtype
-            elif torch.is_autocast_enabled():
-                target_dtype = torch.get_autocast_gpu_dtype()
-            else:
-                target_dtype = self.query_key_value.weight.dtype
-
-            logger.warning_once(
-                f"The input hidden states seems to be silently casted in float32, this might be related to"
-                f" the fact you have upcasted embedding or layer norm layers in float32. We will cast back the input in"
-                f" {target_dtype}."
-            )
-
-            query_states = query_states.to(target_dtype)
-            key_states = key_states.to(target_dtype)
-            value_states = value_states.to(target_dtype)
-
-        attn_output = self._flash_attention_forward(
-            query_states, key_states, value_states, attention_mask, q_len, dropout=dropout_rate
-        )
-
-        attn_output = attn_output.reshape(bsz, q_len, -1).contiguous()
-        attn_output = self.dense(attn_output)
-
-        if not output_attentions:
-            attn_weights = None
-
-        return attn_output, attn_weights, past_key_value
-
-    def _flash_attention_forward(
-        self,
-        query_states,
-        key_states,
-        value_states,
-        attention_mask,
-        query_length,
-        dropout=0.0,
-        softmax_scale=None,
-    ):
-        """
-        Calls the forward method of Flash Attention - if the input hidden states contain at least one padding token
-        first unpad the input, then computes the attention scores and pad the final attention scores.
-
-        Args:
-            query_states (`torch.Tensor`):
-                Input query states to be passed to Flash Attention API
-            key_states (`torch.Tensor`):
-                Input key states to be passed to Flash Attention API
-            value_states (`torch.Tensor`):
-                Input value states to be passed to Flash Attention API
-            attention_mask (`torch.Tensor`):
-                The padding mask - corresponds to a tensor of size `(batch_size, seq_len)` where 0 stands for the
-                position of padding tokens and 1 for the position of non-padding tokens.
-            dropout (`int`, *optional*):
-                Attention dropout
-            softmax_scale (`float`, *optional*):
-                The scaling of QK^T before applying softmax. Default to 1 / sqrt(head_dim)
-            query_length (`int`):
-                The length of the query sequence in terms of tokens. This represents the number of tokens in the
-                `query_states` tensor along the sequence dimension. It is used to determine the effective sequence
-                length for attention computations.
-        """
-        if not self._flash_attn_uses_top_left_mask:
-            causal = self.is_causal
-        else:
-            # TODO: Remove the `query_length != 1` check once Flash Attention for RoCm is bumped to 2.1. For details, please see the comment in BailingMoeV2FlashAttention2 __init__.
-            causal = self.is_causal and query_length != 1
-
-        # Contains at least one padding token in the sequence
-        if attention_mask is not None:
-            batch_size = query_states.shape[0]
-            query_states, key_states, value_states, indices_q, cu_seq_lens, max_seq_lens = (
-                self._upad_input(
-                    query_states, key_states, value_states, attention_mask, query_length
-                )
-            )
-
-            cu_seqlens_q, cu_seqlens_k = cu_seq_lens
-            max_seqlen_in_batch_q, max_seqlen_in_batch_k = max_seq_lens
-
-            attn_output_unpad = flash_attn_varlen_func(
-                query_states,
-                key_states,
-                value_states,
-                cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_k=cu_seqlens_k,
-                max_seqlen_q=max_seqlen_in_batch_q,
-                max_seqlen_k=max_seqlen_in_batch_k,
-                dropout_p=dropout,
-                softmax_scale=softmax_scale,
-                causal=causal,
-            )
-
-            attn_output = pad_input(attn_output_unpad, indices_q, batch_size, query_length)
-        else:
-            attn_output = flash_attn_func(
-                query_states,
-                key_states,
-                value_states,
-                dropout,
-                softmax_scale=softmax_scale,
-                causal=causal,
-            )
-
-        return attn_output
-
-    def _upad_input(self, query_layer, key_layer, value_layer, attention_mask, query_length):
-        indices_k, cu_seqlens_k, max_seqlen_in_batch_k = _get_unpad_data(attention_mask)
-        batch_size, kv_seq_len, num_key_value_heads, head_dim = key_layer.shape
-
-        key_layer = index_first_axis(
-            key_layer.reshape(batch_size * kv_seq_len, num_key_value_heads, head_dim), indices_k
-        )
-        value_layer = index_first_axis(
-            value_layer.reshape(batch_size * kv_seq_len, num_key_value_heads, head_dim), indices_k
-        )
-        if query_length == kv_seq_len:
-            query_layer = index_first_axis(
-                query_layer.reshape(batch_size * kv_seq_len, self.num_heads, head_dim), indices_k
-            )
-            cu_seqlens_q = cu_seqlens_k
-            max_seqlen_in_batch_q = max_seqlen_in_batch_k
-            indices_q = indices_k
-        elif query_length == 1:
-            max_seqlen_in_batch_q = 1
-            cu_seqlens_q = torch.arange(
-                batch_size + 1, dtype=torch.int32, device=query_layer.device
-            )  # There is a memcpy here, that is very bad.
-            indices_q = cu_seqlens_q[:-1]
-            query_layer = query_layer.squeeze(1)
-        else:
-            # The -q_len: slice assumes left padding.
-            attention_mask = attention_mask[:, -query_length:]
-            query_layer, indices_q, cu_seqlens_q, max_seqlen_in_batch_q = unpad_input(
-                query_layer, attention_mask
-            )
-
-        return (
-            query_layer,
-            key_layer,
-            value_layer,
-            indices_q,
-            (cu_seqlens_q, cu_seqlens_k),
-            (max_seqlen_in_batch_q, max_seqlen_in_batch_k),
-        )
-
-
-# Copied from transformers.models.llama.modeling_llama.LlamaSdpaAttention with Llama->BailingMoeV2
 class BailingMoeV2SdpaAttention(BailingMoeV2Attention):
     """
     BailingMoeV2 attention module using torch.nn.functional.scaled_dot_product_attention. This module inherits from
@@ -891,6 +650,7 @@ class BailingMoeV2SdpaAttention(BailingMoeV2Attention):
                 past_key_value=past_key_value,
                 output_attentions=output_attentions,
                 use_cache=use_cache,
+                position_embeddings=position_embeddings,
             )
 
         bsz, q_len, _ = hidden_states.size()
@@ -953,11 +713,7 @@ class BailingMoeV2SdpaAttention(BailingMoeV2Attention):
         return attn_output, None, past_key_value
 
 
-ATTENTION_CLASSES = {
-    "eager": BailingMoeV2Attention,
-    "flash_attention_2": BailingMoeV2FlashAttention2,
-    "sdpa": BailingMoeV2SdpaAttention,
-}
+ATTENTION_CLASSES = {"eager": BailingMoeV2Attention, "sdpa": BailingMoeV2SdpaAttention}
 
 
 class BailingMoeV2MTPLayer(nn.Module):
@@ -1159,7 +915,6 @@ class BailingMoeV2PreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = True
     _no_split_modules = ["BailingMoeV2DecoderLayer"]
     _skip_keys_device_placement = "past_key_values"
-    _supports_flash_attn_2 = True
     _supports_sdpa = True
     _supports_cache_class = True
 
@@ -1284,7 +1039,6 @@ class BailingMoeV2Model(BailingMoeV2PreTrainedModel):
         self.layers = nn.ModuleList(self.layers)
 
         self._use_sdpa = config._attn_implementation == "sdpa"
-        self._use_flash_attention_2 = config._attn_implementation == "flash_attention_2"
         self.norm = BailingMoeV2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = BailingMoeV2RotaryEmbedding(config=config)
         self.gradient_checkpointing = False
@@ -1362,12 +1116,7 @@ class BailingMoeV2Model(BailingMoeV2PreTrainedModel):
             )
             position_ids = position_ids.unsqueeze(0)
 
-        if self._use_flash_attention_2:
-            # 2d mask is passed through the layers
-            attention_mask = (
-                attention_mask if (attention_mask is not None and 0 in attention_mask) else None
-            )
-        elif self._use_sdpa and not output_attentions:
+        if self._use_sdpa and not output_attentions:
             # output_attentions=True can not be supported when using SDPA, and we fall back on
             # the manual implementation that requires a 4D causal mask in all cases.
             attention_mask = _prepare_4d_causal_attention_mask_for_sdpa(
@@ -1448,7 +1197,10 @@ class BailingMoeV2Model(BailingMoeV2PreTrainedModel):
 
         mtp_hidden_states = None
 
-        if mtp_layers:
+        # The MTP layers predict from whole sequences, so they run only while the cache holds no
+        # tokens, and they keep their keys and values out of it. Generation allocates cache
+        # entries for the decoder layers only, and its decoding steps do not use MTP predictions.
+        if mtp_layers and past_seen_tokens == 0:
             for decoder_layer in mtp_layers:
                 input_ids, _ = roll_tensor(input_ids, shifts=-1, dims=-1)
                 inputs_embeds = self.word_embeddings(input_ids)
@@ -1460,10 +1212,10 @@ class BailingMoeV2Model(BailingMoeV2PreTrainedModel):
                         hidden_states,
                         attention_mask,
                         position_ids,
-                        past_key_values,
+                        None,
                         output_attentions,
                         output_router_logits,
-                        use_cache,
+                        False,
                         position_embeddings,
                     )
                 else:
@@ -1472,10 +1224,10 @@ class BailingMoeV2Model(BailingMoeV2PreTrainedModel):
                         hidden_states,
                         attention_mask=attention_mask,
                         position_ids=position_ids,
-                        past_key_value=past_key_values,
+                        past_key_value=None,
                         output_attentions=output_attentions,
                         output_router_logits=output_router_logits,
-                        use_cache=use_cache,
+                        use_cache=False,
                         position_embeddings=position_embeddings,
                     )
                 if mtp_hidden_states is None:
@@ -1485,9 +1237,6 @@ class BailingMoeV2Model(BailingMoeV2PreTrainedModel):
 
                 if output_hidden_states:
                     all_hidden_states += (hidden_states,)
-
-                if use_cache:
-                    next_decoder_cache = layer_outputs[2 if output_attentions else 1]
 
                 if output_attentions:
                     all_self_attns += (layer_outputs[1],)
@@ -1638,25 +1387,25 @@ class BailingMoeV2ForCausalLM(BailingMoeV2PreTrainedModel, GenerationMixin):
             loss = self.loss_function(logits, labels, self.config.vocab_size, **kwargs)
 
         all_mtp_logits = None
-        if self.num_nextn_predict_layers > 0:
-            mtp_hidden_states = outputs.mtp_hidden_states
-            shift_labels_mtp = None
-            for i in range(self.num_nextn_predict_layers):
-                mtp_hidden_states = mtp_hidden_states[i]
+        # Decoding steps with a cache run no MTP layers, so they have no MTP hidden states.
+        if self.num_nextn_predict_layers > 0 and outputs.mtp_hidden_states is not None:
+            shift_labels_mtp = labels
+            for mtp_hidden_states in outputs.mtp_hidden_states:
                 mtp_logits = self.lm_head(mtp_hidden_states).float()
                 if all_mtp_logits is None:
                     all_mtp_logits = []
                 all_mtp_logits.append(mtp_logits)
                 if labels is not None:
-                    if shift_labels_mtp is None:
-                        shift_labels_mtp = labels.clone()
+                    # Each MTP layer predicts one token further ahead. The loss function shifts
+                    # the labels by one more token itself, so it gets them per sequence: shifting
+                    # flattened labels would move each sequence's first label to the end of the
+                    # sequence before it.
                     shift_labels_mtp, _ = roll_tensor(
                         shift_labels_mtp, shifts=-1, dims=-1, fill_value=-100
                     )
-                    mtp_logits_ = mtp_logits.view(-1, self.config.vocab_size)
                     mtp_loss = self.loss_function(
-                        mtp_logits_,
-                        shift_labels_mtp.to(mtp_logits_.device).view(-1),
+                        mtp_logits,
+                        shift_labels_mtp.to(mtp_logits.device),
                         self.config.vocab_size,
                         **kwargs,
                     )

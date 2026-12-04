@@ -66,15 +66,15 @@ _SUPPORTED_ROPE_TYPES = (None, "default", "yarn")
 
 
 def _check_supported_hf_config(hf_config: PretrainedConfig) -> None:
-    """Reject Ling MoE V2 settings that Megatron Core would compute differently.
+    """Reject Ling MoE V2 settings that this conversion cannot reproduce in Megatron Core.
 
     Args:
         hf_config: Hugging Face Ling MoE V2 configuration.
 
     Raises:
         ValueError: If the checkpoint scales RoPE in a way the conversion does not map, biases the
-            attention output projection, or selects expert groups by more or fewer than their top
-            two experts.
+            attention projections, leaves out the query and key RMSNorm, has other than one shared
+            expert, or selects expert groups by more or fewer than their top two experts.
     """
     rope_scaling = getattr(hf_config, "rope_scaling", None) or {}
     rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
@@ -87,6 +87,22 @@ def _check_supported_hf_config(hf_config: PretrainedConfig) -> None:
         raise ValueError(
             "use_bias=True adds a bias to the attention output projection, which this conversion "
             "neither builds nor maps."
+        )
+    if getattr(hf_config, "use_qkv_bias", False):
+        raise ValueError(
+            "use_qkv_bias=True adds a bias to the query, key and value projection, which this "
+            "conversion neither builds nor maps."
+        )
+    if not getattr(hf_config, "use_qk_norm", True):
+        raise ValueError(
+            "use_qk_norm=False leaves out the query and key RMSNorm, which this conversion builds "
+            "and maps."
+        )
+    num_shared_experts = getattr(hf_config, "num_shared_experts", None)
+    if num_shared_experts != 1:
+        raise ValueError(
+            f"num_shared_experts={num_shared_experts}: this conversion builds and maps one shared "
+            "expert, as wide as a routed expert."
         )
     n_group = getattr(hf_config, "n_group", None) or 1
     if n_group > 1 and hf_config.num_experts_per_tok // hf_config.topk_group != 2:
@@ -149,7 +165,8 @@ class BailingMoeV2Bridge(MegatronModelBridge):
         spec, which honors the dense-first ``moe_layer_freq``.
 
         Raises:
-            ValueError: If the checkpoint uses a setting Megatron Core computes differently.
+            ValueError: If the checkpoint uses a setting this conversion does not map or that
+                Megatron Core computes differently.
         """
         _check_supported_hf_config(hf_config)
         config_kwargs = super().hf_config_to_model_config_kwargs(hf_config)
@@ -159,7 +176,7 @@ class BailingMoeV2Bridge(MegatronModelBridge):
             add_bias_linear=False,
             share_embeddings_and_output_weights=False,
             qk_layernorm=True,
-            add_qkv_bias=getattr(hf_config, "use_qkv_bias", False),
+            add_qkv_bias=False,
             masked_softmax_fusion=True,
             rope_scaling=False,
             rope_scaling_factor=1.0,

@@ -37,6 +37,7 @@ from megatron.bridge.models.bailing.modeling_bailing_moe_v2.modeling_bailing_moe
     BailingMoeV2ForCausalLM,
     BailingMoeV2Gate,
     BailingMoeV2RotaryEmbedding,
+    BailingMoeV2SdpaAttention,
     apply_rotary_pos_emb,
 )
 from megatron.bridge.models.conversion.model_bridge import get_model_bridge
@@ -340,6 +341,97 @@ class TestBailingMoeV2LocalClasses:
             reference = model(input_ids=input_ids, use_cache=False).logits
         assert torch.equal(actual, reference)
 
+    def test_generation_with_mtp_layer_matches_model_without_it(self):
+        """Cached generation runs only the decoder layers, so the MTP layer changes no token."""
+        config = _toy_config(num_nextn_predict_layers=1, torch_dtype="float32")
+        config._attn_implementation = "eager"
+        torch.manual_seed(0)
+        model = BailingMoeV2ForCausalLM(config).eval()
+        reference_config = _toy_config(torch_dtype="float32")
+        reference_config._attn_implementation = "eager"
+        reference = BailingMoeV2ForCausalLM(reference_config).eval()
+        missing, unexpected = reference.load_state_dict(model.state_dict(), strict=False)
+        assert not missing
+        assert unexpected and all(name.startswith("model.layers.4.") for name in unexpected)
+        input_ids = torch.arange(2, 14).reshape(2, 6)
+        generate_kwargs = dict(
+            attention_mask=torch.ones_like(input_ids),
+            max_new_tokens=3,
+            do_sample=False,
+            output_scores=True,
+            return_dict_in_generate=True,
+        )
+
+        with torch.no_grad():
+            generated = model.generate(input_ids, **generate_kwargs)
+            expected = reference.generate(input_ids, **generate_kwargs)
+
+        assert torch.equal(generated.sequences, expected.sequences)
+        assert len(generated.scores) == len(expected.scores) == 3
+        for scores, expected_scores in zip(generated.scores, expected.scores):
+            assert torch.equal(scores, expected_scores)
+
+    def test_mtp_layer_keeps_out_of_the_cache(self):
+        """Without cached tokens the MTP layer runs, but it adds no cache entry of its own."""
+        config = _toy_config(num_nextn_predict_layers=1, torch_dtype="float32")
+        config._attn_implementation = "eager"
+        torch.manual_seed(0)
+        model = BailingMoeV2ForCausalLM(config).eval()
+        input_ids = torch.arange(2, 14).reshape(2, 6)
+
+        with torch.no_grad():
+            cached = model(input_ids=input_ids, use_cache=True)
+            uncached = model(input_ids=input_ids, use_cache=False)
+
+        assert len(cached.past_key_values) == config.num_hidden_layers
+        assert torch.equal(cached.logits, uncached.logits)
+        assert torch.equal(cached.mtp_logits[0], uncached.mtp_logits[0])
+
+    def test_mtp_loss_shifts_labels_within_each_sequence(self):
+        """The MTP layer at position t predicts token t + 2 of the same sequence."""
+        config = _toy_config(
+            num_nextn_predict_layers=1, mtp_loss_scaling_factor=0.3, torch_dtype="float32"
+        )
+        config._attn_implementation = "eager"
+        torch.manual_seed(0)
+        model = BailingMoeV2ForCausalLM(config).eval()
+        input_ids = torch.arange(2, 14).reshape(2, 6)
+
+        with torch.no_grad():
+            output = model(input_ids=input_ids, labels=input_ids, use_cache=False)
+
+        vocab_size = config.vocab_size
+        expected_loss = torch.nn.functional.cross_entropy(
+            output.logits[:, :-1].reshape(-1, vocab_size), input_ids[:, 1:].reshape(-1)
+        )
+        expected_mtp_loss = torch.nn.functional.cross_entropy(
+            output.mtp_logits[0][:, :-2].reshape(-1, vocab_size), input_ids[:, 2:].reshape(-1)
+        )
+        torch.testing.assert_close(output.mtp_loss[0], expected_mtp_loss)
+        torch.testing.assert_close(output.loss, expected_loss + 0.3 * expected_mtp_loss)
+
+    def test_sdpa_returns_attention_weights_through_eager_attention(self):
+        """SDPA cannot return attention weights, so it runs eager attention when asked for them."""
+        config = _toy_config(torch_dtype="float32")
+        config._attn_implementation = "eager"
+        torch.manual_seed(0)
+        eager = BailingMoeV2ForCausalLM(config).eval()
+        sdpa_config = _toy_config(torch_dtype="float32")
+        sdpa_config._attn_implementation = "sdpa"
+        sdpa = BailingMoeV2ForCausalLM(sdpa_config).eval()
+        sdpa.load_state_dict(eager.state_dict())
+        input_ids = torch.arange(2, 14).reshape(2, 6)
+
+        with torch.no_grad():
+            expected = eager(input_ids=input_ids, output_attentions=True, use_cache=False)
+            actual = sdpa(input_ids=input_ids, output_attentions=True, use_cache=False)
+
+        assert type(sdpa.model.layers[0].attention) is BailingMoeV2SdpaAttention
+        assert len(actual.attentions) == config.num_hidden_layers
+        for attention, expected_attention in zip(actual.attentions, expected.attentions):
+            assert torch.equal(attention, expected_attention)
+        assert torch.equal(actual.logits, expected.logits)
+
     def test_rope_matches_megatron_core_partial_rope(self, monkeypatch):
         """Both sides rotate the first rotary_percent of each head and pass the rest through."""
         monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
@@ -475,13 +567,20 @@ class TestBailingMoeV2ModelConfig:
         assert result.moe_router_enable_expert_bias is True
         assert result.position_embedding_type == "rope"
 
-    @pytest.mark.parametrize("use_qkv_bias", [False, True])
-    def test_qkv_bias_follows_config(self, use_qkv_bias):
-        model_config = BailingMoeV2Bridge().hf_config_to_model_config(
-            _toy_config(use_qkv_bias=use_qkv_bias)
-        )
+    def test_rejects_qkv_bias(self):
+        with pytest.raises(ValueError, match="use_qkv_bias=True"):
+            BailingMoeV2Bridge().hf_config_to_model_config(_toy_config(use_qkv_bias=True))
 
-        assert model_config.add_qkv_bias is use_qkv_bias
+    def test_rejects_disabled_qk_norm(self):
+        with pytest.raises(ValueError, match="use_qk_norm=False"):
+            BailingMoeV2Bridge().hf_config_to_model_config(_toy_config(use_qk_norm=False))
+
+    @pytest.mark.parametrize("num_shared_experts", [None, 0, 2])
+    def test_rejects_shared_expert_counts_other_than_one(self, num_shared_experts):
+        config = _toy_config(num_shared_experts=num_shared_experts)
+
+        with pytest.raises(ValueError, match=f"num_shared_experts={num_shared_experts}:"):
+            BailingMoeV2Bridge().hf_config_to_model_config(config)
 
     def test_rejects_rope_scaling_megatron_does_not_apply(self):
         config = _toy_config(rope_scaling={"rope_type": "linear", "factor": 2.0})
