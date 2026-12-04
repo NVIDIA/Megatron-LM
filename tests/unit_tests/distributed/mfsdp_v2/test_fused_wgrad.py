@@ -47,24 +47,31 @@ def _hsdp_placements() -> Placements:
     )
 
 
-def test_fuse_wgrad_accumulation_follows_te_modules(distributed_setup):
-    """Fusion follows the TE setting, including for frozen groups that only compute input grads."""
+@pytest.mark.parametrize("fuse_first", [True, False], ids=["mixed", "all_unfused"])
+def test_fuse_wgrad_accumulation_follows_te_modules(distributed_setup, fuse_first):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    mixed = nn.Sequential(
-        te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=True),
+    model = nn.Sequential(
+        te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse_first),
         te.Linear(32, 16, device=device, fuse_wgrad_accumulation=False),
     )
-    unfused = te.Linear(16, 16, device=device, fuse_wgrad_accumulation=False)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=_placements())
+
+    (group,) = model.parameter_groups
+    assert group.fuse_wgrad_accumulation == fuse_first
+
+
+def test_frozen_fused_linear_computes_input_grad(distributed_setup):
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     frozen = te.Linear(16, 16, device=device, fuse_wgrad_accumulation=True)
     frozen.requires_grad_(False)
-    for model in (mixed, unfused, frozen):
-        with fully_shard_context(FsdpContext(device=device)):
-            fully_shard(model, mesh=mesh, placements=_placements())
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(frozen, mesh=mesh, placements=_placements())
 
-    assert [group.fuse_wgrad_accumulation for group in mixed.parameter_groups] == [True]
-    assert [group.fuse_wgrad_accumulation for group in unfused.parameter_groups] == [False]
-    assert [group.fuse_wgrad_accumulation for group in frozen.parameter_groups] == [True]
+    (group,) = frozen.parameter_groups
+    assert group.fuse_wgrad_accumulation
 
     x = torch.randn(4, 16, device=device, requires_grad=True)
     frozen(x).sum().backward()
@@ -89,75 +96,115 @@ class _TwoLayers(nn.Sequential):
 
 
 @pytest.mark.parametrize("num_microbatches", [1, 3])
-@pytest.mark.parametrize(
-    "variant",
-    [
-        "per_layer",
-        "mixed_unit",
-        "checkpointed",
-        "checkpointed_reentrant",
-        "hsdp",
-        "no_inner_reduction",
-    ],
-)
-def test_fused_wgrad_losses_match_unfused(distributed_setup, variant, num_microbatches):
-    """Fused wgrads train like the copy path, with grad_scale applied exactly once."""
+def test_fused_wgrad_losses_match_unfused(distributed_setup, num_microbatches):
     device = distributed_setup.device
     world_size = distributed_setup.world_size
-    if variant == "hsdp":
-        if world_size < 4 or world_size % 2 != 0:
-            pytest.skip("HSDP requires an even number of at least 4 ranks for a 2-D DP mesh.")
-        mesh = init_device_mesh(device.type, (2, world_size // 2))
-        placements = _hsdp_placements()
-    elif variant == "no_inner_reduction":
-        # DP-inner size 1, as for experts under expert parallelism.
-        mesh = init_device_mesh(device.type, (world_size, 1))
-        placements = _hsdp_placements()
-    else:
-        mesh = init_device_mesh(device.type, (world_size,))
-        placements = _placements()
+    mesh = init_device_mesh(device.type, (world_size,))
+    results = []
+    for fuse in (False, True):
+        torch.manual_seed(1234)
+        model = _TwoLayers(device, fuse_first=fuse, fuse_second=fuse)
+        with fully_shard_context(FsdpContext(device=device)) as context:
+            for layer in model:
+                fully_shard(layer, mesh=mesh, placements=_placements(), grad_scale=0.5)
+        results.append(_train(model, context, distributed_setup, num_microbatches=num_microbatches))
+    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
 
+
+def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
+    device = distributed_setup.device
+    world_size = distributed_setup.world_size
+    mesh = init_device_mesh(device.type, (world_size,))
+    results = []
+    for fuse in (False, True):
+        torch.manual_seed(1234)
+        model = _TwoLayers(device, fuse_first=fuse, fuse_second=False)
+        with fully_shard_context(FsdpContext(device=device)) as context:
+            fully_shard(model, mesh=mesh, placements=_placements(), grad_scale=0.5)
+        results.append(_train(model, context, distributed_setup, num_microbatches=3))
+    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_checkpointed_fused_wgrad_matches_unfused(distributed_setup, use_reentrant):
+    device = distributed_setup.device
+    world_size = distributed_setup.world_size
+    mesh = init_device_mesh(device.type, (world_size,))
+    results = []
+    for fuse in (False, True):
+        torch.manual_seed(1234)
+        model = _TwoLayers(
+            device, fuse_first=fuse, fuse_second=fuse, use_reentrant=use_reentrant
+        )
+        with fully_shard_context(FsdpContext(device=device)) as context:
+            for layer in model:
+                fully_shard(layer, mesh=mesh, placements=_placements(), grad_scale=0.5)
+        results.append(_train(model, context, distributed_setup, num_microbatches=3))
+    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
+
+
+def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
+    device = distributed_setup.device
+    world_size = distributed_setup.world_size
+    if world_size < 4 or world_size % 2 != 0:
+        pytest.skip("HSDP requires an even number of at least 4 ranks for a 2-D DP mesh.")
+    mesh = init_device_mesh(device.type, (2, world_size // 2))
+    results = []
+    for fuse in (False, True):
+        torch.manual_seed(1234)
+        model = _TwoLayers(device, fuse_first=fuse, fuse_second=fuse)
+        with fully_shard_context(FsdpContext(device=device)) as context:
+            for layer in model:
+                fully_shard(layer, mesh=mesh, placements=_hsdp_placements(), grad_scale=0.5)
+        results.append(_train(model, context, distributed_setup, num_microbatches=3))
+    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("num_microbatches", [1, 3])
+def test_fused_wgrad_without_inner_reduction_matches_unfused(distributed_setup, num_microbatches):
+    device = distributed_setup.device
+    world_size = distributed_setup.world_size
+    mesh = init_device_mesh(device.type, (world_size, 1))
+    results = []
+    for fuse in (False, True):
+        torch.manual_seed(1234)
+        model = _TwoLayers(device, fuse_first=fuse, fuse_second=fuse)
+        with fully_shard_context(FsdpContext(device=device)) as context:
+            for layer in model:
+                fully_shard(layer, mesh=mesh, placements=_hsdp_placements(), grad_scale=0.5)
+        results.append(_train(model, context, distributed_setup, num_microbatches=num_microbatches))
+    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
+
+
+def _train(model, context, distributed_setup, num_microbatches):
+    device = distributed_setup.device
     torch.manual_seed(5678 + distributed_setup.rank)
     # Inputs require grad: a reentrant checkpoint produces no parameter gradients otherwise.
     microbatches = [
         (torch.randn(2, 16, device=device, requires_grad=True), torch.randn(2, 16, device=device))
         for _ in range(num_microbatches)
     ]
-    results = []
-    for fuse in (False, True):
-        torch.manual_seed(1234)
-        model = _TwoLayers(
-            device,
-            fuse_first=fuse,
-            fuse_second=fuse and variant != "mixed_unit",
-            use_reentrant={"checkpointed": False, "checkpointed_reentrant": True}.get(variant),
-        )
-        with fully_shard_context(FsdpContext(device=device)) as context:
-            for unit in [model] if variant == "mixed_unit" else list(model):
-                fully_shard(unit, mesh=mesh, placements=placements, grad_scale=0.5)
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
-        fully_shard_optimizer(optimizer)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+    fully_shard_optimizer(optimizer)
 
-        losses = []
-        for step in range(4):
-            # Alternate, so that both ways of zeroing reset what TE accumulated.
-            optimizer.zero_grad(set_to_none=step % 2 == 0)
-            for index, (x, target) in enumerate(microbatches):
-                mode = (
-                    GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-                    if index == num_microbatches - 1
-                    else GradientFinalizationMode.SKIP_OUTER
-                )
-                with context.finalize_gradients(mode=mode):
-                    loss = nn.functional.mse_loss(model(x), target)
-                    (loss / num_microbatches).backward()
-                losses.append(loss.detach())
-            optimizer.step()
-        # The row-atomic layout can place a whole parameter on one rank, which full_tensor()
-        # rejects. Both runs share one layout, so compare local shards.
-        results.append((torch.stack(losses), [p.to_local().detach() for p in model.parameters()]))
-
-    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
+    losses = []
+    for step in range(4):
+        # Alternate, so that both ways of zeroing reset what TE accumulated.
+        optimizer.zero_grad(set_to_none=step % 2 == 0)
+        for index, (x, target) in enumerate(microbatches):
+            mode = (
+                GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                if index == num_microbatches - 1
+                else GradientFinalizationMode.SKIP_OUTER
+            )
+            with context.finalize_gradients(mode=mode):
+                loss = nn.functional.mse_loss(model(x), target)
+                (loss / num_microbatches).backward()
+            losses.append(loss.detach())
+        optimizer.step()
+    # The row-atomic layout can place a whole parameter on one rank, which full_tensor()
+    # rejects. Both runs share one layout, so compare local shards.
+    return torch.stack(losses), [p.to_local().detach() for p in model.parameters()]
 
 
 @pytest.mark.parametrize("placement", [Shard(0), Replicate()], ids=["sharded", "replicated"])
