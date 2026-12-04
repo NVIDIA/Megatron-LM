@@ -6,6 +6,7 @@ import os
 import random
 import time
 import warnings
+from dataclasses import fields
 from datetime import timedelta
 from typing import Optional
 
@@ -66,6 +67,23 @@ from megatron.training.utils import is_rank0, print_rank_0, warn_rank_0
 
 logger = logging.getLogger(__name__)
 
+# --lazy-mpu-init sets rank and size overrides of the global grid, which Megatron Core 0.21
+# deprecates with the accessors that read them, under the N+2 policy in
+# docs/api-backwards-compatibility-check.md.
+_LAZY_MPU_INIT_DEPRECATION = (
+    "megatron.core.parallel_state.set_tensor_model_parallel_world_size() and "
+    "set_tensor_model_parallel_rank() are deprecated since Megatron Core 0.21 and will be removed "
+    "in 0.23. --lazy-mpu-init calls them so that the parallel_state accessors return the "
+    "tensor-model-parallel size and rank before the function that initialize_megatron() returns "
+    "builds the parallel grid. Build the model after calling that function instead, on the "
+    "process groups that it registers: "
+    "megatron.core.parallel_state.get_registered_process_groups()."
+)
+
+# The data-parallel groups that a collection of the parallel grid must set: the parallel_state
+# accessors that ProcessGroupCollection.use_mpu_process_groups() reads them with assert it.
+_REQUIRED_GRID_GROUPS = ("dp", "dp_gtp_remat", "dp_cp", "dp_cp_gtp_remat", "intra_dp_cp")
+
 
 def _get_embedding_ranks(pp_ranks: list[int]) -> list[int]:
     """Include input embeddings, tied output weights, and every MTP pipeline stage."""
@@ -113,7 +131,10 @@ def initialize_megatron(
     initialized before this call, or from the mpu globals when there is no
     grid (for example with `skip_model_parallel_init`).
     Returns the initialized ProcessGroupCollection, or a callback returning it for lazy
-    initialization. Returns None when model-parallel setup is skipped or unavailable.
+    initialization. Returns None when model-parallel setup is skipped or unavailable, and
+    for a parallel grid initialized before this call when `skip_random_seed` is set or
+    `seed_pg_collection` is given (the callback returns None in the same cases); read that
+    grid's groups with megatron.core.parallel_state.get_registered_process_groups().
     """
     if not allow_no_cuda:
         # Make sure cuda is available.
@@ -205,6 +226,8 @@ def initialize_megatron(
             get_position_embedding_ranks,
             store,
             skip_model_parallel_init=skip_model_parallel_init,
+            # Only seeding from the grid reads the groups of a grid set up before this call.
+            read_initialized_grid=not skip_random_seed and seed_pg_collection is None,
             model_config=model_config,
             num_distributed_optimizer_instances=(
                 cfg.ddp.num_distributed_optimizer_instances
@@ -265,8 +288,10 @@ def initialize_megatron(
         model_config.use_cpu_initialization = True
         # delayed initialization of DDP-related stuff
         # We only set basic DDP globals. Until the external DDP manager builds the grid, these
-        # overrides are the only source of the tensor-parallel size and rank; setting them is
-        # part of bootstrap, so the deprecation of the setters does not warn here.
+        # overrides are the only source of the tensor-parallel size and rank that the deprecated
+        # parallel_state accessors return. They are deprecated with those accessors: one warning
+        # reports both setters, which therefore do not warn themselves.
+        warnings.warn(_LAZY_MPU_INIT_DEPRECATION, ParallelStateDeprecationWarning, stacklevel=2)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ParallelStateDeprecationWarning)
             mpu.set_tensor_model_parallel_world_size(model_config.tensor_model_parallel_size)
@@ -450,15 +475,67 @@ def _bind_to_device_numa_node(device_index: int, rank: int) -> None:
         logger.info(f"{prefix} CPU affinity unchanged ({type(error).__name__}: {error})")
 
 
+def _registered_pg_collection(owner, argument="pg_collection"):
+    """Return a new collection of the process groups registered for this run.
+
+    The groups are those of ``parallel_state.get_registered_process_groups()``: the collection
+    that initialize_model_parallel() builds and registers, or that a framework registers with
+    register_process_groups(). The registered collection is not returned itself, so the caller
+    can add groups, such as ``dp_cp_ag``, to the one it gets. Every field is set, as
+    ProcessGroupCollection.use_mpu_process_groups() sets them from the registered groups: a
+    field that the registered collection leaves unset is None, ``dynamic_cp`` and
+    ``dynamic_tp_cp`` are new dictionaries, ``dynamic_tp_cp`` holds the ``dynamic_cp`` groups
+    when the tensor-parallel size is 1, and ``dp_cp_ag`` and ``expt_dp_ag`` are None.
+
+    A grid that was set up without registering a collection is read from the global parallel
+    state, with a ProcessGroupFallbackWarning that names ``owner`` and ``argument``. This
+    fallback is deprecated in Megatron Core 0.21 and removed in 0.23.
+
+    Args:
+        owner: The function whose caller omitted ``argument``, named by the fallback warning.
+        argument: The argument that would have supplied the process groups.
+
+    Raises:
+        ValueError: The registered collection does not set a data-parallel group (``dp``,
+            ``dp_gtp_remat``, ``dp_cp``, ``dp_cp_gtp_remat`` or ``intra_dp_cp``), or, with
+            dynamic context parallelism, the tensor-parallel group.
+    """
+    registered = mpu.get_registered_process_groups()
+    if registered is None:
+        with global_process_group_fallback(
+            owner, argument, deprecated_in="0.21", removed_in="0.23"
+        ):
+            return ProcessGroupCollection.use_mpu_process_groups()
+    dynamic_cp = dict(registered.dynamic_cp or {})
+    required = _REQUIRED_GRID_GROUPS + (("tp",) if dynamic_cp else ())
+    missing = [name for name in required if getattr(registered, name) is None]
+    if missing:
+        raise ValueError(f"The registered process groups must set {missing}")
+    groups = {
+        field.name: getattr(registered, field.name) for field in fields(ProcessGroupCollection)
+    }
+    groups.update(dp_cp_ag=None, expt_dp_ag=None, dynamic_cp=dynamic_cp)
+    if not dynamic_cp:
+        groups["dynamic_tp_cp"] = {}
+    elif registered.tp.size() == 1:
+        # The runtime context-parallel groups are already the TP x runtime-CP groups.
+        groups["dynamic_tp_cp"] = dict(dynamic_cp)
+    else:
+        groups["dynamic_tp_cp"] = dict(registered.dynamic_tp_cp or {})
+    return ProcessGroupCollection(**groups)
+
+
 def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, store,
-                            skip_model_parallel_init=False, *,
-                            model_config=None, num_distributed_optimizer_instances=1,
+                            skip_model_parallel_init=False, read_initialized_grid=True,
+                            *, model_config=None, num_distributed_optimizer_instances=1,
                             expert_num_distributed_optimizer_instances=None):
     """Initialize torch.distributed and core model parallel.
 
     Returns the ProcessGroupCollection of the parallel grid that this call
     builds, or of the grid that the caller already initialized. Returns None
-    when model-parallel setup is skipped or no CUDA device is present.
+    when model-parallel setup is skipped or no CUDA device is present, and,
+    when `read_initialized_grid` is False, for a grid that the caller already
+    initialized.
     """
     cfg = get_run_config()
     args = get_args()
@@ -572,7 +649,12 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                     "Retain the collection from the first initialization and skip model-parallel init when reusing AG groups."
                 )
             print("model parallel is already initialized")
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+            # The groups that the caller registered. Seeding requires each group it reads to be
+            # set, to None when its axis is off, which a framework's collection may leave unset.
+            if read_initialized_grid:
+                pg_collection = _registered_pg_collection(
+                    "initialize_megatron", "seed_pg_collection"
+                )
         else:
             if model_config.gtp_weight_remat_size > 1 or model_config.expert_gtp_weight_remat_size > 1:
                 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
