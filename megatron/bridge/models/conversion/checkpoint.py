@@ -18,6 +18,7 @@ from typing import Any, Iterator
 import torch.distributed as dist
 
 from megatron.core import dist_checkpointing, parallel_state
+from megatron.core.process_groups_config import global_process_group_fallback
 from megatron.core.utils import unwrap_model
 from megatron.training.checkpointing import get_checkpoint_name, get_checkpoint_tracker_filename
 from megatron.training.config import (
@@ -111,7 +112,21 @@ def get_hf_model_id_from_checkpoint(path: str | Path) -> str | None:
 def _model_state_dict(models: list, metadata: dict | None = None) -> dict:
     """Use the same model/modelN envelope as both MLM and Bridge checkpointing."""
     metadata = dict(metadata or {})
-    metadata["dp_cp_group"] = parallel_state.get_data_parallel_group(with_context_parallel=True)
+    # The full data-distribution group, as training checkpoints use: with GTP weight remat it
+    # spans the remat peers as well as data and context parallelism.
+    registered = parallel_state.get_registered_process_groups()
+    dp_cp_group = None
+    if registered is not None:
+        dp_cp_group = registered.dp_cp_gtp_remat or registered.dp_cp
+    if dp_cp_group is not None:
+        metadata["dp_cp_group"] = dp_cp_group
+    else:
+        with global_process_group_fallback(
+            "_model_state_dict", "dp_cp_group", deprecated_in="0.21", removed_in="0.23"
+        ):
+            metadata["dp_cp_group"] = parallel_state.get_data_parallel_group(
+                with_context_parallel=True
+            )
     return {
         "model" if len(models) == 1 else f"model{i}": model.sharded_state_dict(metadata=metadata)
         for i, model in enumerate(unwrap_model(models))

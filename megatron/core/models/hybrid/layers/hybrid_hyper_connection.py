@@ -50,6 +50,9 @@ class HyperConnectionHybridLayer(
             convert_module_to_dtype_except_fp32_marked(self.hyper_connection, config.params_dtype)
         if hasattr(layer, 'tp_group'):
             self.tp_group = layer.tp_group
+            # The mHC weights are replicated across the wrapped layer's tensor-parallel group,
+            # which sets their checkpoint replica ids.
+            self.hyper_connection.tp_group = layer.tp_group
 
     def create_mcore_cudagraph_manager(self, config: TransformerConfig) -> None:
         """Keep the existing local-graph ownership on the inner layer.
