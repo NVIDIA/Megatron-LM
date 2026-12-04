@@ -7,11 +7,14 @@ import contextlib
 import importlib
 import importlib.util
 import logging
+import warnings
 from collections import namedtuple
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
 import torch
+from packaging.version import Version
 
 try:
     import triton
@@ -33,10 +36,37 @@ __all__ = [
     "is_batch_invariant_mode_enabled",
     "disable_batch_invariant_mode",
     "enable_batch_invariant_mode",
+    "assert_te_supports_batch_invariant_attention",
+    "te_supports_batch_invariant_attention",
 ]
 
 
 _LOGGER = logging.getLogger(__name__)
+_TE_BATCH_INVARIANT_COMMIT = "cb4a45fd"
+_TE_BATCH_INVARIANT_MIN_VERSION = Version("2.18")
+
+
+def te_supports_batch_invariant_attention() -> bool:
+    """Return whether TE supports explicit FlashAttention version selection."""
+    import transformer_engine
+
+    te_version = Version(transformer_engine.__version__)
+    te_revision = te_version.local or ""
+    return te_version >= _TE_BATCH_INVARIANT_MIN_VERSION or te_revision.startswith(
+        _TE_BATCH_INVARIANT_COMMIT
+    )
+
+
+def assert_te_supports_batch_invariant_attention() -> None:
+    """Require TE's explicit FlashAttention version selection."""
+    import transformer_engine
+
+    te_version = Version(transformer_engine.__version__)
+    assert te_supports_batch_invariant_attention(), (
+        "Batch-invariant attention requires TransformerEngine PR #3204 "
+        f"({_TE_BATCH_INVARIANT_COMMIT}) or TransformerEngine >= "
+        f"{_TE_BATCH_INVARIANT_MIN_VERSION}; found {te_version}."
+    )
 
 
 def _matmul_launch_metadata(
@@ -312,7 +342,7 @@ def log_softmax(input: torch.Tensor, dim: int = -1) -> torch.Tensor:
     Args:
         input: Input tensor
         dim: Dimension along which to compute log_softmax (only -1 or last dim supported)
-    >> Stashed changes
+
     Returns:
         Tensor with log_softmax applied along the specified dimension
     """
@@ -478,13 +508,33 @@ def mean_dim(
     return output
 
 
+_BATCH_INVARIANT_BACKENDS = ("triton", "te_native")
+# Deprecated: the DeepGEMM dense backend runs as "te_native" (see _resolve_backend).
+_DEPRECATED_BACKENDS = {"deepgemm": "te_native"}
+_BATCH_INVARIANT_BACKEND: str = "te_native"
+
+
+def _resolve_backend(backend: str) -> str:
+    """Map a deprecated backend name to its replacement, with a DeprecationWarning."""
+    replacement = _DEPRECATED_BACKENDS.get(backend)
+    if replacement is None:
+        return backend
+    warnings.warn(
+        f"batch_invariant_backend={backend!r} is deprecated and runs as {replacement!r}: the "
+        f"DeepGEMM dense GEMM backend is removed. Set batch_invariant_backend={replacement!r}.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    return replacement
+
+
 def mm_batch_invariant(a, b):
-    """Batch-invariant replacement for `aten::mm` using a persistent matmul kernel."""
+    """Batch-invariant replacement for `aten::mm` (the "triton" backend)."""
     return matmul_persistent(a, b)
 
 
 def addmm_batch_invariant(bias, a, b):
-    """Batch-invariant replacement for `aten::addmm` using a persistent matmul kernel."""
+    """Batch-invariant replacement for `aten::addmm` (the "triton" backend)."""
     return matmul_persistent(a, b, bias=bias)
 
 
@@ -496,6 +546,9 @@ def _log_softmax_batch_invariant(input, dim, _half_to_float):
 def mean_batch_invariant(input, dim, keepdim=False, dtype: torch.dtype | None = None):
     """Batch-invariant replacement for `aten::mean.dim` over one or more dimensions."""
     assert dtype is None or dtype == torch.float32, f"unsupported dtype: {dtype}"
+    # A full reduction (`x.mean()`, `torch.mean(x)`) arrives with an empty dim list.
+    if dim is None or len(dim) == 0:
+        dim = list(range(input.ndim))
     if len(dim) == 1:
         return mean_dim(input, dim[0], keepdim=keepdim)
     else:
@@ -525,56 +578,79 @@ _TE_RMSNORM_ORIG_FWD = None
 _MEG_TE_GENERAL_GEMM_ORIG = None
 _TE_RMSNORM_FUNC_ORIGS: Dict[str, Any] = {}
 _TE_GEMM_FUNC_ORIGS: Dict[str, Any] = {}
+_TE_APPLY_NORM_ORIGS: Dict[str, Any] = {}
 
 
 def _import_module_if_available(name: str):
-    spec = importlib.util.find_spec(name)
+    try:
+        spec = importlib.util.find_spec(name)
+    except ModuleNotFoundError:
+        # find_spec on a submodule raises when the parent package is absent.
+        return None
     if spec is None:
         return None
     return importlib.import_module(name)
 
 
-def _te_patch_for_batch_invariant():
+def _te_patch_for_batch_invariant(skip_gemm: bool = False, skip_rmsnorm: bool = False):
     """Patch Transformer Engine modules to use batch-invariant GEMM and RMSNorm.
 
     This monkey-patches TE's GEMM and RMSNorm entry points to dispatch to the
     batch-invariant implementations when batch-invariant mode is enabled.
     Safe no-op if TE is unavailable.
+
+    Args:
+        skip_gemm: leave TE's native general_gemm in place (used by the "te_native"
+            backend, where GEMM batch invariance comes from cuBLASLt workspace
+            starvation rather than kernel substitution). TE's grouped GEMMs are never
+            substituted; both backends make them batch-invariant through the same
+            workspace starvation.
+        skip_rmsnorm: leave TE's native normalization in place (RMSNorm
+            class/module functions and the fused-module apply_normalization
+            entry). Used by "te_native", where the norm's M%32 reduction
+            bit-class is held constant by the 64-multiple alignment
+            discipline instead of kernel substitution.
     """
     global _TE_GENERAL_GEMM_ORIG, _TE_RMSNORM_ORIG_FWD, _MEG_TE_GENERAL_GEMM_ORIG
     import transformer_engine.pytorch as te
     import transformer_engine.pytorch.cpp_extensions as te_cpp
 
-    # Patch general_gemm once
-    if _TE_GENERAL_GEMM_ORIG is None and hasattr(te_cpp, "general_gemm"):
-        _TE_GENERAL_GEMM_ORIG = te_cpp.general_gemm
-        te_cpp.general_gemm = _te_general_gemm_patched
+    if not skip_gemm:
+        # Patch general_gemm once
+        if _TE_GENERAL_GEMM_ORIG is None and hasattr(te_cpp, "general_gemm"):
+            _TE_GENERAL_GEMM_ORIG = te_cpp.general_gemm
+            te_cpp.general_gemm = _te_general_gemm_patched
 
-    # Also patch the symbol imported inside TE's module.linear
-    # (from ..cpp_extensions import general_gemm)
-    import transformer_engine.pytorch.module.linear as te_linear_mod
+        # Also patch the symbol imported inside TE's module.linear
+        # (from ..cpp_extensions import general_gemm)
+        import transformer_engine.pytorch.module.linear as te_linear_mod
 
-    if hasattr(te_linear_mod, "general_gemm"):
-        if "module.linear.general_gemm" not in _TE_GEMM_FUNC_ORIGS:
-            _TE_GEMM_FUNC_ORIGS["module.linear.general_gemm"] = te_linear_mod.general_gemm
-            te_linear_mod.general_gemm = _te_general_gemm_patched
+        if hasattr(te_linear_mod, "general_gemm"):
+            if "module.linear.general_gemm" not in _TE_GEMM_FUNC_ORIGS:
+                _TE_GEMM_FUNC_ORIGS["module.linear.general_gemm"] = te_linear_mod.general_gemm
+                te_linear_mod.general_gemm = _te_general_gemm_patched
 
-    # Also patch the symbol imported inside TE's module.layernorm_linear
-    import transformer_engine.pytorch.module.layernorm_linear as te_layernorm_linear_mod
+        # Also patch the symbol imported inside TE's module.layernorm_linear
+        import transformer_engine.pytorch.module.layernorm_linear as te_layernorm_linear_mod
 
-    if hasattr(te_layernorm_linear_mod, "general_gemm"):
-        if "module.layernorm_linear.general_gemm" not in _TE_GEMM_FUNC_ORIGS:
-            _TE_GEMM_FUNC_ORIGS["module.layernorm_linear.general_gemm"] = (
-                te_layernorm_linear_mod.general_gemm
-            )
-            te_layernorm_linear_mod.general_gemm = _te_general_gemm_patched
+        if hasattr(te_layernorm_linear_mod, "general_gemm"):
+            if "module.layernorm_linear.general_gemm" not in _TE_GEMM_FUNC_ORIGS:
+                _TE_GEMM_FUNC_ORIGS["module.layernorm_linear.general_gemm"] = (
+                    te_layernorm_linear_mod.general_gemm
+                )
+                te_layernorm_linear_mod.general_gemm = _te_general_gemm_patched
 
-    # Also patch the symbol imported into Megatron's TE wrapper module
-    import megatron.core.extensions.transformer_engine as meg_te
+        # Also patch the symbol imported into Megatron's TE wrapper module
+        import megatron.core.extensions.transformer_engine as meg_te
 
-    if _MEG_TE_GENERAL_GEMM_ORIG is None and hasattr(meg_te, "general_gemm"):
-        _MEG_TE_GENERAL_GEMM_ORIG = meg_te.general_gemm
-        meg_te.general_gemm = _te_general_gemm_patched
+        if _MEG_TE_GENERAL_GEMM_ORIG is None and hasattr(meg_te, "general_gemm"):
+            _MEG_TE_GENERAL_GEMM_ORIG = meg_te.general_gemm
+            meg_te.general_gemm = _te_general_gemm_patched
+
+    if skip_rmsnorm:
+        # Everything below patches normalization only (RMSNorm class/module
+        # functions and the fused-module apply_normalization entry).
+        return
 
     # Patch RMSNorm.forward once (class may be on te or te.pytorch)
     rms_cls = getattr(te, "RMSNorm", None)
@@ -617,6 +693,34 @@ def _te_patch_for_batch_invariant():
             _TE_RMSNORM_FUNC_ORIGS[name] = orig
             setattr(te_layernorm_mod, name, _make_rmsnorm_patched(orig))
 
+    # Patch the fused-module normalization entry (`apply_normalization`). TE's
+    # fused LayerNormLinear / LayerNormMLP call this instead of RMSNorm.forward,
+    # so without this patch their internal RMSNorm runs TE's tex kernel, whose
+    # within-row reduction strategy depends on the total row count — i.e. it is
+    # NOT batch-invariant (observed: same rows, different output at 928 vs 2274
+    # rows on GB200, 1 bf16 ulp per layer, amplifying across depth).
+    import transformer_engine.pytorch.module._common as te_common
+
+    for mod_name, mod in (
+        ("module._common", te_common),
+        (
+            "module.layernorm_linear",
+            _import_module_if_available("transformer_engine.pytorch.module.layernorm_linear"),
+        ),
+        (
+            "module.layernorm_mlp",
+            _import_module_if_available("transformer_engine.pytorch.module.layernorm_mlp"),
+        ),
+    ):
+        key = f"{mod_name}.apply_normalization"
+        if (
+            mod is not None
+            and hasattr(mod, "apply_normalization")
+            and key not in _TE_APPLY_NORM_ORIGS
+        ):
+            _TE_APPLY_NORM_ORIGS[key] = mod.apply_normalization
+            mod.apply_normalization = _te_apply_normalization_patched
+
 
 def _te_unpatch_for_batch_invariant():
     """Restore original Transformer Engine functions if they were patched."""
@@ -651,6 +755,14 @@ def _te_unpatch_for_batch_invariant():
         _MEG_TE_GENERAL_GEMM_ORIG = None
     elif meg_te is None:
         _MEG_TE_GENERAL_GEMM_ORIG = None
+
+    # Restore fused-module apply_normalization entries
+    for key, orig in list(_TE_APPLY_NORM_ORIGS.items()):
+        mod_name = key.rsplit(".apply_normalization", 1)[0]
+        mod = _import_module_if_available(f"transformer_engine.pytorch.{mod_name}")
+        if mod is not None and hasattr(mod, "apply_normalization"):
+            mod.apply_normalization = orig
+        _TE_APPLY_NORM_ORIGS.pop(key, None)
 
     # Restore TE module-level RMSNorm functions
     te_layernorm_mod = _import_module_if_available("transformer_engine.pytorch.module.layernorm")
@@ -731,7 +843,13 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
         transa = layout[0].upper() == "T"
         transb = layout[1].upper() == "T"
 
-        opA = A.transpose(0, 1).contiguous() if transa else A.contiguous()  # [K, O] or [I, O]
+        opA = A.transpose(0, 1) if transa else A  # [K, O] or [I, O]
+        # Triton's persistent GEMM consumes the operand strides directly. A
+        # contiguous copy here materializes large TE projection weights on
+        # every forward, including each CUDA-graph replay. Non-transposed
+        # layouts retain their existing behavior.
+        if not transa:
+            opA = opA.contiguous()
         opB = B.transpose(0, 1).contiguous() if transb else B.contiguous()  # [..., K]
 
         # Flatten opA to 2D if needed (weight tensors should be 2D, but validate)
@@ -739,7 +857,7 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
             opA = opA.reshape(-1, opA.shape[-1])
         elif opA.dim() < 2:
             raise ValueError(f"opA has insufficient dimensions: {opA.shape}")
-        assert opA.dim() == 2, f"opA must be 2D for matmul_persistent, got shape {opA.shape}"
+        assert opA.dim() == 2, f"opA must be 2D, got shape {opA.shape}"
 
         # Flatten all leading dims of opB except the last feature dim to match TE behavior
         if opB.dim() >= 2:
@@ -751,7 +869,7 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
             opB_2d = opB
 
         # Perform GEMM: (N_total, K) @ (K, O) -> (N_total, O)
-        base_2d = matmul_persistent(opB_2d, opA, bias=None)
+        base_2d = mm_batch_invariant(opB_2d, opA)
 
         # Reshape back to original leading dims with output features at the end
         out = base_2d.reshape(*leading_shape, base_2d.shape[-1])
@@ -827,6 +945,72 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
         return dA, dB, dbias, None, None
 
 
+def _te_apply_normalization_patched(
+    inputmat,
+    ln_out,
+    ln_weight,
+    ln_bias,
+    eps,
+    output_quantizer,
+    output_dtype,
+    normalization,
+    fwd_ln_sm_margin,
+    zero_centered_gamma,
+):
+    """Batch-invariant replacement for TE's fused-module `apply_normalization`.
+
+    Routes RMSNorm through the batch-invariant implementation (fp32 stats via
+    `mean_dim`, deterministic within-row reduction independent of row count).
+    Falls back to the original TE kernel for configurations the BI path does
+    not cover (LayerNorm, fp8 quantized output).
+
+    Returns `(ln_out, mu, rsigma)` like TE: `mu` is None for RMSNorm and
+    `rsigma` is fp32 with shape [rows], which TE's rmsnorm backward consumes.
+    """
+    orig = _TE_APPLY_NORM_ORIGS.get("module._common.apply_normalization")
+    if (
+        not is_batch_invariant_mode_enabled()
+        or normalization != "RMSNorm"
+        or output_quantizer is not None
+        or ln_bias is not None
+    ):
+        assert orig is not None, "TE apply_normalization original not captured"
+        return orig(
+            inputmat,
+            ln_out,
+            ln_weight,
+            ln_bias,
+            eps,
+            output_quantizer,
+            output_dtype,
+            normalization,
+            fwd_ln_sm_margin,
+            zero_centered_gamma,
+        )
+
+    x_fp32 = inputmat.float()
+    w_fp32 = ln_weight.float()
+    if zero_centered_gamma:
+        w_fp32 = w_fp32 + 1.0
+    ms = mean_dim(x_fp32 * x_fp32, dim=-1, keepdim=True)
+    rsigma = torch.rsqrt(ms + eps)
+    out_fp32 = (x_fp32 * rsigma) * w_fp32
+
+    # The fused-module callers (layernorm_linear / layernorm_mlp) pass a torch.dtype
+    # output_dtype (inputmat.dtype); assert that so we never silently ignore a TE
+    # DType or other unexpected value here.
+    assert isinstance(output_dtype, torch.dtype), (
+        "batch-invariant apply_normalization expects a torch.dtype output_dtype, got "
+        f"{type(output_dtype)}"
+    )
+    if ln_out is not None:
+        # copy_ casts to ln_out.dtype in place, avoiding an intermediate allocation.
+        ln_out.copy_(out_fp32)
+    else:
+        ln_out = out_fp32.to(output_dtype)
+    return ln_out, None, rsigma.squeeze(-1)
+
+
 def _te_general_gemm_patched(*args, **kwargs) -> List[torch.Tensor]:
     """
     Batch-invariant replacement for TE general_gemm.
@@ -888,13 +1072,14 @@ class BatchInvariantRMSNormFn(torch.autograd.Function):
             raise RuntimeError("Batch-invariant RMSNorm requires CUDA tensors.")
         if not _is_supported_dtype_for_bik(x.dtype):
             raise RuntimeError(f"Unsupported dtype for batch-invariant RMSNorm: {x.dtype}")
-        weight_eff = weight + 1.0 if zero_centered_gamma else weight
 
         # We do everything in rmsnorm_batch_invariant manually here so that we can
         # save rsigma in full precision for backward to match the TE behavior.
         x_dtype = x.dtype
         x_fp32 = x.float()
         w_fp32 = weight.to(device=x.device, dtype=torch.float32)
+        if zero_centered_gamma:
+            w_fp32 = w_fp32 + 1.0
         ms = mean_dim(x_fp32 * x_fp32, dim=-1, keepdim=True)
         rsigma = torch.rsqrt(ms + eps)
         out_fp32 = (x_fp32 * rsigma) * w_fp32
@@ -916,11 +1101,11 @@ class BatchInvariantRMSNormFn(torch.autograd.Function):
         accumulation and reduction behavior for numerical stability.
         """
         x, weight, rsigma = ctx.saved_tensors
-        w_eff = (weight + 1.0) if ctx.zero_centered_gamma else weight
-
         go_fp32 = grad_output.float()
         x_fp32 = x.float()
-        w_fp32 = w_eff.to(device=x.device, dtype=torch.float32)
+        w_fp32 = weight.to(device=x.device, dtype=torch.float32)
+        if ctx.zero_centered_gamma:
+            w_fp32 = w_fp32 + 1.0
         r = rsigma
         r3 = r * r * r
         D = x.shape[-1]
@@ -929,7 +1114,7 @@ class BatchInvariantRMSNormFn(torch.autograd.Function):
         g_w = (go_fp32 * x_fp32 * r).sum(dim=red_dims).to(weight.dtype)
 
         s = (go_fp32 * x_fp32 * w_fp32).sum(dim=-1, keepdim=True)
-        dx = go_fp32 * (w_fp32 * r) - (w_fp32 * r3) * (s * x_fp32) / D
+        dx = go_fp32 * (w_fp32 * r) - r3 * (s * x_fp32) / D
         dx = dx.to(x.dtype)
 
         return dx, g_w, None, None
@@ -962,20 +1147,219 @@ def is_batch_invariant_mode_enabled():
     return _batch_invariant_MODE
 
 
-def enable_batch_invariant_mode():
-    """Enable global batch-invariant mode and patch Aten/TE kernels."""
-    global _batch_invariant_MODE, _batch_invariant_LIB
+_TE_NATIVE_WORKSPACE_BYTES = 1024
+
+# Originals saved by _enable_te_native_workspace_starvation for restoration.
+_TE_WORKSPACE_SIZE_FN_ORIG = None
+_TE_WORKSPACE_FN_ORIG = None
+_TE_GROUPED_WORKSPACE_FN_ORIG = None
+_TE_NATIVE_ENV_ORIG: dict = {}
+
+
+def te_supports_batch_invariant_grouped_gemm(device: int | None = None) -> bool:
+    """Whether TE device-metadata GEMM has been validated on this GPU/library pair.
+
+    This path cannot use workspace starvation. Keep the numerical validation
+    boundary explicit; aligned expert padding alone does not guarantee invariance.
+    """
+    import transformer_engine_torch as tex
+
+    return (
+        torch.cuda.get_device_capability(device) == (10, 0) and tex.get_cublasLt_version() == 130501
+    )
+
+
+@lru_cache(maxsize=None)
+def _get_te_native_grouped_workspace(device: int, layout: str) -> torch.Tensor:
+    """Keep TE's required full workspace only on the validated grouped-GEMM path."""
+    if not te_supports_batch_invariant_grouped_gemm(device):
+        raise RuntimeError(
+            "Batch-invariant TE device-metadata grouped GEMM requires SM100 and "
+            "cuBLASLt 13.5.1. Use moe_use_grouped_tensor=False on other versions."
+        )
+    # Keep TN/NN/NT allocations separate: cuBLAS retains layout-specific metadata
+    # in this workspace, and sharing it can corrupt forward/backward graph replay.
+    return torch.empty(_TE_WORKSPACE_SIZE_FN_ORIG(), dtype=torch.uint8, device=device)
+
+
+def _enable_te_native_workspace_starvation(workspace_bytes: int = _TE_NATIVE_WORKSPACE_BYTES):
+    """Make the NATIVE cuBLASLt GEMM kernels batch-invariant via workspace starvation.
+
+    cuBLASLt selects split-K reduction variants per M (the co-batch token count),
+    which changes the fp32 accumulation order across batch compositions. Split-K
+    variants require workspace; starving the workspace to ~1KB disqualifies them,
+    pinning every M to the same serial-K reduction recipe — batch-invariant at
+    native kernel speed, with no kernel substitution. (Tile shape selection may
+    still vary with M, but M/N tiling does not affect bits: bf16 products are
+    exact in fp32, so only the K-reduction order matters.)
+
+    Two knobs must both land:
+    - cuBLASLt env pins for kernels that honor them (set before first use).
+    - Transformer Engine's own workspace: TE (<= 2.15 verified) hardcodes 32MiB in
+      get_cublas_workspace_size_bytes() and ignores CUBLASLT_WORKSPACE_SIZE, so the
+      env pin alone never engages for TE-launched GEMMs — patch the size fn and
+      serve starved workspaces from a separate cache. TE's own cache is left intact:
+      TE allocates its full workspaces once per process, and clearing that cache would
+      make TE re-allocate them lazily inside whichever cached segment is free at the
+      next GEMM, pinning that segment for the rest of the process.
+    """
+    import logging
+    import os
+
+    global _TE_GROUPED_WORKSPACE_FN_ORIG, _TE_WORKSPACE_FN_ORIG, _TE_WORKSPACE_SIZE_FN_ORIG
+    logger = logging.getLogger(__name__)
+
+    # CUBLASLT_WORKSPACE_SIZE must be pinned (not setdefault): a preset value
+    # (e.g. from a determinism launcher) large enough for split-K would make
+    # te_native silently non-invariant on the aten GEMM path.
+    for var, pinned in (("CUBLASLT_WORKSPACE_SIZE", "0"),):
+        prev = os.environ.get(var)
+        if prev is not None and prev != pinned:
+            logger.warning(
+                "te_native batch-invariant backend overriding %s=%s with %s "
+                "(split-K disqualification requires a starved workspace).",
+                var,
+                prev,
+                pinned,
+            )
+        _TE_NATIVE_ENV_ORIG[var] = prev
+        os.environ[var] = pinned
+    if torch.cuda.is_initialized():
+        logger.warning(
+            "te_native backend enabled after CUDA initialization; cuBLASLt "
+            "handles created earlier may retain their original workspace and "
+            "remain batch-variant. Enable batch-invariant mode before the "
+            "first GEMM."
+        )
+    try:
+        import transformer_engine.pytorch.cpp_extensions.gemm as _te_gemm_mod
+
+        if _TE_WORKSPACE_SIZE_FN_ORIG is None and hasattr(
+            _te_gemm_mod, "get_cublas_workspace_size_bytes"
+        ):
+            _TE_WORKSPACE_SIZE_FN_ORIG = _te_gemm_mod.get_cublas_workspace_size_bytes
+            _te_gemm_mod.get_cublas_workspace_size_bytes = lambda: workspace_bytes
+            workspace_fn = getattr(_te_gemm_mod, "get_cublas_workspace", None)
+            if hasattr(workspace_fn, "__wrapped__"):
+                _TE_WORKSPACE_FN_ORIG = workspace_fn
+                _te_gemm_mod.get_cublas_workspace = lru_cache(maxsize=None)(
+                    workspace_fn.__wrapped__
+                )
+        # Only device-metadata grouped GEMM needs the full workspace. Gate that
+        # exception at dispatch, including BF16 modules in a mixed recipe; dense
+        # and legacy grouped GEMMs retain their restricted workspace.
+        if _TE_GROUPED_WORKSPACE_FN_ORIG is None and hasattr(
+            _te_gemm_mod, "_get_grouped_cublas_workspace"
+        ):
+            _TE_GROUPED_WORKSPACE_FN_ORIG = _te_gemm_mod._get_grouped_cublas_workspace
+            _get_te_native_grouped_workspace.cache_clear()
+            _te_gemm_mod._get_grouped_cublas_workspace = _get_te_native_grouped_workspace
+    except ImportError:
+        pass
+
+
+def _disable_te_native_workspace_starvation():
+    """Restore the TE workspace function and env pinned by the te_native backend."""
+    import os
+
+    global _TE_GROUPED_WORKSPACE_FN_ORIG, _TE_WORKSPACE_FN_ORIG, _TE_WORKSPACE_SIZE_FN_ORIG
+    if _TE_GROUPED_WORKSPACE_FN_ORIG is not None:
+        _get_te_native_grouped_workspace.cache_clear()
+        try:
+            import transformer_engine.pytorch.cpp_extensions.gemm as _te_gemm_mod
+
+            _te_gemm_mod._get_grouped_cublas_workspace = _TE_GROUPED_WORKSPACE_FN_ORIG
+        except ImportError:
+            pass
+        _TE_GROUPED_WORKSPACE_FN_ORIG = None
+    if _TE_WORKSPACE_SIZE_FN_ORIG is not None:
+        try:
+            import transformer_engine.pytorch.cpp_extensions.gemm as _te_gemm_mod
+
+            _te_gemm_mod.get_cublas_workspace_size_bytes = _TE_WORKSPACE_SIZE_FN_ORIG
+            if _TE_WORKSPACE_FN_ORIG is not None:
+                # Drop the starved cache; TE's full workspaces were never released.
+                _te_gemm_mod.get_cublas_workspace = _TE_WORKSPACE_FN_ORIG
+        except ImportError:
+            pass
+        _TE_WORKSPACE_SIZE_FN_ORIG = None
+        _TE_WORKSPACE_FN_ORIG = None
+    for var, prev in _TE_NATIVE_ENV_ORIG.items():
+        if prev is None:
+            os.environ.pop(var, None)
+        else:
+            os.environ[var] = prev
+    _TE_NATIVE_ENV_ORIG.clear()
+
+
+_BATCH_INVARIANT_COLLECTIVE = "ordered"
+
+
+def get_batch_invariant_collective() -> str:
+    """Return the active batch-invariant cross-rank combine collective."""
+    return _BATCH_INVARIANT_COLLECTIVE
+
+
+def get_batch_invariant_backend() -> str:
+    """Return the active batch-invariant GEMM backend name."""
+    return _BATCH_INVARIANT_BACKEND
+
+
+def enable_batch_invariant_mode(backend: str = "te_native", collective: str = "ordered"):
+    """Enable global batch-invariant mode and patch Aten/TE kernels.
+
+    Args:
+        backend: which kernel to dispatch `aten::mm`/`aten::addmm` through.
+            "te_native" (default) keeps the native cuBLASLt kernels (aten and TE)
+            and obtains invariance via workspace starvation instead of kernel
+            substitution. "triton" routes dense GEMMs through the batch-invariant
+            Triton `matmul_persistent` kernel (works for bf16/fp16/fp32 and on any
+            CUDA device). Both keep TE's native grouped GEMMs under the same
+            workspace starvation. "deepgemm" is deprecated and runs as "te_native".
+    """
+    global _batch_invariant_MODE, _batch_invariant_LIB, _BATCH_INVARIANT_BACKEND
+    global _BATCH_INVARIANT_COLLECTIVE
     if _batch_invariant_MODE:
         return
+    assert collective in ("ordered", "multimem"), f"Unknown collective {collective!r}"
+    _BATCH_INVARIANT_COLLECTIVE = collective
+    backend = _resolve_backend(backend)
+    if backend not in _BATCH_INVARIANT_BACKENDS:
+        raise ValueError(
+            f"Unknown batch-invariant backend {backend!r}; "
+            f"expected one of {_BATCH_INVARIANT_BACKENDS}."
+        )
+    _BATCH_INVARIANT_BACKEND = backend
     dispatch_key = getattr(torch.accelerator.current_accelerator(), "type", "cpu").upper()
     _batch_invariant_MODE = True
     _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
-    _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
-    _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
+    # Native cuBLASLt GEMMs are batch-invariant under a starved workspace (split-K
+    # disqualified => fixed K-reduction recipe at every M). te_native relies on it for
+    # every GEMM; under "triton" it covers the GEMMs not substituted, TE's grouped GEMMs.
+    _enable_te_native_workspace_starvation()
+    if backend != "te_native":
+        _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
+        _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
     _batch_invariant_LIB.impl("aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key)
     _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
-    # Also patch Transformer Engine kernels when available
-    _te_patch_for_batch_invariant()
+    # Also patch Transformer Engine kernels when available. Under te_native
+    # BOTH skips are set, so no TE kernel is substituted: dense GEMMs stay
+    # native under the starved workspace, device-metadata grouped GEMMs keep
+    # their required full workspace only on validated GPU/library versions, and norms
+    # stay native under the 64-multiple alignment discipline. (The TE attention
+    # version gate is a separate standalone assert, not part of this patch.)
+    if backend == "te_native":
+        # te_native also keeps TE's NATIVE RMSNorm: its M%32 reduction
+        # bit-class is held constant by the 64-multiple alignment discipline
+        # (CUDA-graph bucket floor + eager TOKEN_ROUNDER + scoring-side
+        # sequence-length rounding), so no kernel substitution is needed.
+        _te_patch_for_batch_invariant(skip_gemm=True, skip_rmsnorm=True)
+    else:
+        _te_patch_for_batch_invariant()
+    # Pin the Mamba autotuners so rollout and training processes can't end
+    # up on different tile configs (and therefore different fp32 reduction
+    # orders) through autotune timing noise.
+    _pin_mamba_autotuners()
 
 
 def disable_batch_invariant_mode():
@@ -987,33 +1371,136 @@ def disable_batch_invariant_mode():
     _batch_invariant_LIB = None
     # Restore Transformer Engine kernels if previously patched
     _te_unpatch_for_batch_invariant()
+    _disable_te_native_workspace_starvation()
+    _unpin_mamba_autotuners()
+
+
+# (autotuner, original configs list) pairs saved by _pin_mamba_autotuners.
+_PINNED_AUTOTUNERS: list = []
+
+# Rollout uses the repo kernels while training uses mamba_ssm. Pin a config
+# present in both copies so autotune timing cannot change the reduction order.
+_PINNED_MAMBA_CONFIGS = {
+    "_bmm_chunk_fwd_kernel": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32},
+    "_chunk_scan_fwd_kernel": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32},
+    "_chunk_state_fwd_kernel": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32},
+    "_chunk_cumsum_fwd_kernel": {"BLOCK_SIZE_H": 8},
+    "_state_passing_fwd_kernel": {"BLOCK_SIZE": 1024},
+}
+
+
+def _pin_mamba_autotuners():
+    """Pin the Mamba chunked-scan forward kernels to fixed tile configs.
+
+    BLOCK sizes determine the fp32 reduction grouping inside tl.dot loops,
+    so rollout/train parity needs the inference process (repo ssd_* kernels)
+    and the training process (mamba_ssm package kernels) to pick the same
+    config. Triton's autotuner re-benchmarks per process and timing noise
+    can flip the winner; we've seen that break parity in practice. Pinning
+    both sides to the same config removes the benchmark from the loop.
+
+    Only the five forward kernels matter for parity; backward kernels only
+    affect gradients.
+    """
+    global _PINNED_AUTOTUNERS
+    try:
+        from triton.runtime.autotuner import Autotuner
+    except ImportError:
+        return
+
+    kernels = []
+    try:
+        from megatron.core.ssm.ops.mamba2 import ssd_bmm as r_bmm
+        from megatron.core.ssm.ops.mamba2 import ssd_chunk_scan as r_scan
+        from megatron.core.ssm.ops.mamba2 import ssd_chunk_state as r_state
+        from megatron.core.ssm.ops.mamba2 import ssd_state_passing as r_pass
+
+        kernels += [
+            r_bmm._bmm_chunk_fwd_kernel,
+            r_scan._chunk_scan_fwd_kernel,
+            r_state._chunk_cumsum_fwd_kernel,
+            r_state._chunk_state_fwd_kernel,
+            r_pass._state_passing_fwd_kernel,
+        ]
+    except ImportError:
+        pass
+    try:
+        from mamba_ssm.ops.triton import ssd_bmm as p_bmm
+        from mamba_ssm.ops.triton import ssd_chunk_scan as p_scan
+        from mamba_ssm.ops.triton import ssd_chunk_state as p_state
+        from mamba_ssm.ops.triton import ssd_state_passing as p_pass
+
+        kernels += [
+            p_bmm._bmm_chunk_fwd_kernel,
+            p_scan._chunk_scan_fwd_kernel,
+            p_state._chunk_cumsum_fwd_kernel,
+            p_state._chunk_state_fwd_kernel,
+            p_pass._state_passing_fwd_kernel,
+        ]
+    except (ImportError, AttributeError):
+        pass
+
+    for kernel in kernels:
+        if not isinstance(kernel, Autotuner) or len(kernel.configs) <= 1:
+            continue
+        name = getattr(getattr(kernel, "fn", None), "__name__", "")
+        expected = _PINNED_MAMBA_CONFIGS[name]
+        chosen = next(
+            cfg
+            for cfg in kernel.configs
+            if all(cfg.kwargs.get(key) == value for key, value in expected.items())
+        )
+        _PINNED_AUTOTUNERS.append((kernel, kernel.configs))
+        kernel.configs = [chosen]
+        if hasattr(kernel, "cache"):
+            kernel.cache.clear()
+
+
+def _unpin_mamba_autotuners():
+    """Restore the original autotune config lists saved by _pin_mamba_autotuners."""
+    global _PINNED_AUTOTUNERS
+    for kernel, original in _PINNED_AUTOTUNERS:
+        kernel.configs = original
+        if hasattr(kernel, "cache"):
+            kernel.cache.clear()
+    _PINNED_AUTOTUNERS = []
 
 
 @contextlib.contextmanager
-def set_batch_invariant_mode(enabled: bool = True):
+def set_batch_invariant_mode(enabled: bool = True, backend: Optional[str] = None):
     """Context manager to toggle global batch-invariant mode.
 
     When `enabled` is True, batch-invariant kernels are enabled for the duration of
     the context; when False, they are disabled for the duration. This implementation
     is re-entrant and correctly restores the previous state even under nesting.
+    The helper default remains "triton" for tests that exercise non-bf16 operators.
     """
     global _batch_invariant_MODE, _batch_invariant_LIB
     # Save the previous on/off state so we can correctly restore it, even under
     # nested usage or when toggling from True->False inside an outer True scope.
     prev_enabled = _batch_invariant_MODE
+    prev_backend = _BATCH_INVARIANT_BACKEND
+    if backend is not None:
+        backend = _resolve_backend(backend)
 
     # Apply the requested state only if it differs from the current one.
     if enabled and not prev_enabled:
-        enable_batch_invariant_mode()
+        enable_batch_invariant_mode(backend=backend or "triton")
+    elif enabled and prev_enabled and backend is not None and backend != prev_backend:
+        raise RuntimeError(
+            "Cannot switch batch-invariant backend inside an active context "
+            f"(active={prev_backend!r}, requested={backend!r})."
+        )
     elif not enabled and prev_enabled:
         disable_batch_invariant_mode()
 
     try:
         yield
     finally:
-        # Restore the previous state. If we turned BIK on at entry, turn it off here.
-        # If we turned it off at entry (inside an outer True scope), turn it back on.
+        # Restore the previous state. If we turned batch-invariant mode on at
+        # entry, turn it off here. If we turned it off at entry (inside an
+        # outer True scope), turn it back on.
         if enabled and not prev_enabled:
             disable_batch_invariant_mode()
         elif not enabled and prev_enabled:
-            enable_batch_invariant_mode()
+            enable_batch_invariant_mode(backend=prev_backend)

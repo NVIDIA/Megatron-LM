@@ -2,13 +2,73 @@
 
 """Dataclasses for organizing model parallelism and gradient communication process groups."""
 
+import os
+import warnings
 from dataclasses import dataclass, field, fields
 from functools import partial
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set, Union
 
 import torch
 
 from megatron.core import parallel_state
+
+# The fallbacks first warn in Megatron Core 0.21, so the N+2 policy in
+# docs/api-backwards-compatibility-check.md removes them in 0.23.
+_FALLBACK_DEPRECATED_IN = "0.21"
+_FALLBACK_REMOVED_IN = "0.23"
+
+# The fallback is reached through subclass constructors, build_module, nn.Module calls and
+# autograd functions, so no fixed stacklevel finds the caller. Skipping Megatron Core and torch
+# frames attributes the warning to the first frame outside them, i.e. the code that omitted the
+# argument.
+_FALLBACK_WARNING_SKIP_PREFIXES = (
+    os.path.dirname(__file__) + os.sep,
+    os.path.dirname(torch.__file__) + os.sep,
+)
+
+_warned_global_process_group_fallbacks: Set[str] = set()
+
+
+def warn_process_group_deprecation(message: str) -> None:
+    """Emit a ``FutureWarning`` about a deprecated process-group usage, attributed to the caller.
+
+    Skips Megatron Core and torch frames, so the warning points at the first frame outside them,
+    i.e. the code that has to change, however deep the call chain through ``build_module``,
+    ``nn.Module`` and autograd frames is. It is not deduplicated here: Python's warning filters
+    already show it once per location. Use ``warn_global_process_group_fallback`` for a
+    once-per-owner warning.
+
+    The warning is a ``FutureWarning`` because Python hides ``DeprecationWarning`` unless it is
+    attributed to ``__main__``, and the callers to reach are libraries and training scripts built
+    on Megatron Core.
+
+    Args:
+        message: Text of the warning.
+    """
+    warnings.warn(message, FutureWarning, skip_file_prefixes=_FALLBACK_WARNING_SKIP_PREFIXES)
+
+
+def warn_global_process_group_fallback(owner: str, argument: str = "pg_collection") -> None:
+    """Warn, once per ``owner``, that a missing process-group argument uses the global grid.
+
+    Callers that omit ``argument`` keep the previous behavior during the deprecation period: the
+    caller resolves the groups from ``megatron.core.parallel_state``. That global grid belongs to
+    a single model, so the fallback is deprecated and ``argument`` becomes required once the
+    fallback is removed (see the N+2 policy in docs/api-backwards-compatibility-check.md).
+
+    Args:
+        owner: Name of the class or function whose caller omitted ``argument``.
+        argument: Name of the omitted process-group argument.
+    """
+    if owner in _warned_global_process_group_fallbacks:
+        return
+    _warned_global_process_group_fallbacks.add(owner)
+    warn_process_group_deprecation(
+        f"{owner} was called without `{argument}` and falls back to the global process groups "
+        "in megatron.core.parallel_state. This fallback is deprecated since Megatron Core "
+        f"{_FALLBACK_DEPRECATED_IN} and will be removed in {_FALLBACK_REMOVED_IN}; pass the "
+        "owning model's process groups explicitly."
+    )
 
 
 class ProcessGroupHelperMeta(type):
@@ -38,20 +98,34 @@ class ProcessGroupCollection:
         embd: Embedding process group
         pos_embd: Position embedding process group
         cp: Context parallel process group
+        dynamic_cp: Runtime CP groups keyed by CP size; the full DPxCP domain and
+            the singleton CP-off group are included when initialized
+        dynamic_tp_cp: TP x runtime-CP groups keyed by CP size (not TP x CP size)
         tp_cp: Tensor and context parallel group
         hcp: Hierarchical context parallel groups
         ep: Expert model parallel group
         expt_tp: Expert tensor parallel group
         tp_ep: Tensor and expert parallel group
         tp_ep_pp: Tensor, expert, and pipeline parallel group
+        tp_ep_pp_with_egtp_remat: tp_ep_pp merged across EGTP peers (dense ``mp`` analog);
+            identical to ``tp_ep_pp`` when EGTP_remat_size=1
 
         # Data Parallelism Groups
         dp: Data parallel process group
-        dp_cp: Data and context parallel group
+        dp_gtp_remat: Independent sequences, excluding all context partitions
+        dp_cp: Copies of the same dense weight shard, excluding its GTP group
+        dp_cp_gtp_remat: Full data-distribution group, dp_cp x gtp_remat;
+            identical to dp_cp when GTP_remat_size=1
         expt_dp: Expert data parallel group
+        expt_dp_gtp_remat: Full expert data-distribution group, expt_dp x egtp_remat;
+            identical to expt_dp when EGTP_remat_size=1
         intra_dp_cp: Intra partial data parallel group
         intra_expt_dp: Intra partial expert data parallel group
+        intra_dp_cp_gloo: Gloo checkpoint group for dense optimizer shards
+        intra_expt_dp_gloo: Gloo checkpoint group for expert optimizer shards
         inter_dist_opt: Inter distributed optimizer instance group
+        inter_expt_dist_opt: Inter distributed optimizer instance group for expert parameters;
+            same as inter_dist_opt unless the expert instance count differs
 
     Example:
         # Create instance and set needed process groups
@@ -85,6 +159,12 @@ class ProcessGroupCollection:
     # _CONTEXT_PARALLEL_GROUP
     cp: torch.distributed.ProcessGroup = field(init=False)
 
+    # Runtime groups are selected per microbatch without changing the static CP group.
+    dynamic_cp: Dict[int, torch.distributed.ProcessGroup] = field(init=False)
+
+    # The map key is the CP size; each group's size is TP size times that key.
+    dynamic_tp_cp: Dict[int, torch.distributed.ProcessGroup] = field(init=False)
+
     # _TENSOR_AND_CONTEXT_PARALLEL_GROUP
     tp_cp: torch.distributed.ProcessGroup = field(init=False)
 
@@ -104,18 +184,43 @@ class ProcessGroupCollection:
     # _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP
     tp_ep_pp: torch.distributed.ProcessGroup = field(init=False)
 
-    # _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP
+    # _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP_WITH_EGTP — expert "model parallel" group
+    # merged across EGTP peers (analog of dense ``mp`` under GTP). Identical to ``tp_ep_pp``
+    # when EGTP_remat_size=1.
+    tp_ep_pp_with_egtp_remat: torch.distributed.ProcessGroup = field(init=False)
+
+    # _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP (spans gtp_remat, like dp)
     tp_dp_cp: torch.distributed.ProcessGroup = field(init=False)
 
     # Data Parallelism Process Groups
     # _DATA_PARALLEL_GROUP
     dp: torch.distributed.ProcessGroup = field(init=False)
 
-    # _DATA_PARALLEL_GROUP_WITH_CP
+    # _DATA_PARALLEL_GROUP_WITH_GTP_REMAT: independent sample owners. When sequences
+    # are partitioned within GTP_remat groups, only the remaining GTP_remat batch
+    # shards x DP distribute samples; all context partitions are excluded.
+    # Dataloaders shard samples and index their per-rank state by this group.
+    dp_gtp_remat: torch.distributed.ProcessGroup = field(init=False)
+
+    # _DATA_PARALLEL_GROUP_WITH_CP: dense weight replicas. When sequences are
+    # partitioned within GTP_remat groups, this includes only the CP extent
+    # outside the weight-sharding group.
     dp_cp: torch.distributed.ProcessGroup = field(init=False)
+
+    # _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT — the full data-distribution group, DP x CP x
+    # gtp_remat. Used where data is split/aggregated across every rank that holds a distinct
+    # micro-batch (batch split, num_microbatches, loss/metric reductions, non-gtp param broadcast).
+    # Identical to ``dp_cp`` when gtp_remat_size=1.
+    dp_cp_gtp_remat: torch.distributed.ProcessGroup = field(init=False)
 
     # Separate dp_cp communicator for param all-gather (AG/RS overlap)
     dp_cp_ag: torch.distributed.ProcessGroup = field(init=False)
+
+    # _GTP_WEIGHT_REMAT_GROUP
+    gtp_remat: torch.distributed.ProcessGroup = field(init=False)
+
+    # _EXPERT_GTP_WEIGHT_REMAT_GROUP
+    expt_gtp_remat: torch.distributed.ProcessGroup = field(init=False)
 
     # MoE layers need expt_dp group for sharded state dict
     # we need this workaround until distributed checkpoint is refactored
@@ -123,6 +228,11 @@ class ProcessGroupCollection:
     # TODO (Hepteract): remove this once distributed checkpoint is refactored
     # _EXPERT_DATA_PARALLEL_GROUP
     expt_dp: torch.distributed.ProcessGroup = field(init=False)
+
+    # _EXPERT_DATA_PARALLEL_GROUP_WITH_EGTP — full expert data-distribution group, expt_dp x
+    # egtp_remat. Used for non-egtp expert param broadcast / sharded state dict over the full
+    # axis. Identical to ``expt_dp`` when egtp_remat_size=1.
+    expt_dp_gtp_remat: torch.distributed.ProcessGroup = field(init=False)
 
     # _EXPERT_DATA_PARALLEL_GROUP_AG
     expt_dp_ag: torch.distributed.ProcessGroup = field(init=False)
@@ -133,8 +243,21 @@ class ProcessGroupCollection:
     # _INTRA_EXPERT_DATA_PARALLEL_GROUP
     intra_expt_dp: torch.distributed.ProcessGroup = field(init=False)
 
-    # _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
+    # Gloo mirrors of the two groups the distributed optimizer shards over (dp_cp and expt_dp,
+    # or intra_dp_cp and intra_expt_dp with more than one distributed optimizer instance), used
+    # for checkpoint I/O. Each must hold the same ranks, in the same order, as the group it
+    # mirrors. May be None when the job was built without Gloo groups (including GTP remat jobs).
+    # _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO
+    intra_dp_cp_gloo: Optional[torch.distributed.ProcessGroup] = field(init=False)
+
+    # _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO
+    intra_expt_dp_gloo: Optional[torch.distributed.ProcessGroup] = field(init=False)
+
+    # _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
     inter_dist_opt: torch.distributed.ProcessGroup = field(init=False)
+
+    # _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
+    inter_expt_dist_opt: torch.distributed.ProcessGroup = field(init=False)
 
     # _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
     intra_dist_opt: torch.distributed.ProcessGroup = field(init=False)
@@ -146,29 +269,55 @@ class ProcessGroupCollection:
             else:
                 raise ValueError(f"Unknown attribute: {key}")
 
+    def __getattr__(self, name: str):
+        # Return None for any declared field that was not set during partial construction
+        # (e.g. when use_mpu_process_groups is called with a subset of required_pgs).
+        if name in {f.name for f in fields(self.__class__)}:
+            return None
+        raise AttributeError(f"'ProcessGroupCollection' object has no attribute '{name}'")
+
     def __repr__(self):
         """Return a concise representation showing which process groups exist and their sizes."""
         active_pgs = []
         for field_info in fields(self):
-            if hasattr(self, field_info.name):
-                pg = getattr(self, field_info.name)
-                if pg is None:
-                    active_pgs.append(f"{field_info.name}(None)")
-                elif isinstance(pg, list):
-                    sizes = [g.size() for g in pg]
+            if field_info.name not in vars(self):
+                continue
+            pg = getattr(self, field_info.name)
+            if pg is None:
+                continue
+            elif isinstance(pg, list):
+                sizes = [g.size() for g in pg]
+                active_pgs.append(f"{field_info.name}({sizes})")
+            elif isinstance(pg, dict):
+                if pg:
+                    sizes = {key: group.size() for key, group in sorted(pg.items())}
                     active_pgs.append(f"{field_info.name}({sizes})")
-                else:
-                    active_pgs.append(f"{field_info.name}({pg.size()})")
+            else:
+                active_pgs.append(f"{field_info.name}({pg.size()})")
         return (
             f"ProcessGroupCollection({', '.join(active_pgs)})"
             if active_pgs
             else "ProcessGroupCollection(empty)"
         )
 
+    def __deepcopy__(self, memo):
+        """Preserve runtime process-group handles when copying owning configuration objects."""
+        memo[id(self)] = self
+        return self
+
     @classmethod
     def use_mpu_process_groups(cls, required_pgs: Optional[List[str]] = None):
-        """
-        Use the default process groups from parallel_state.
+        """Build a collection from the global process groups in ``parallel_state``.
+
+        .. warning::
+            **This is a backward-compatibility shim, not a migration target.** It reads the
+            single global parallel grid from :mod:`megatron.core.parallel_state`, so it carries
+            the same global dependency as calling ``parallel_state.get_*_group()`` directly.
+            It does not construct or select an independent model's parallel grid.
+
+            New model components should accept a ``ProcessGroupCollection`` from their caller.
+            Keep this shim at bootstrap boundaries or in explicitly commented migration
+            fallbacks for existing callers. See ``docs/developer/parallel-state-deprecation.md``.
 
         Args:
             required_pgs (List[str], optional): List of process group names to initialize.
@@ -195,6 +344,8 @@ class ProcessGroupCollection:
             ),
             'mp': partial(parallel_state.get_model_parallel_group, check_initialized=False),
             'cp': partial(parallel_state.get_context_parallel_group, check_initialized=False),
+            'dynamic_cp': parallel_state.get_dynamic_data_context_parallel_group_map,
+            'dynamic_tp_cp': parallel_state.get_dynamic_tensor_data_context_parallel_group_map,
             'tp_cp': partial(
                 parallel_state.get_tensor_and_context_parallel_group, check_initialized=False
             ),
@@ -212,26 +363,57 @@ class ProcessGroupCollection:
                 parallel_state.get_expert_tensor_model_pipeline_parallel_group,
                 check_initialized=False,
             ),
+            'tp_ep_pp_with_egtp_remat': partial(
+                parallel_state.get_expert_tensor_model_pipeline_parallel_group,
+                check_initialized=False,
+                with_egtp_remat=True,
+            ),
             'embd': partial(parallel_state.get_embedding_group, check_initialized=False),
             'pos_embd': partial(
                 parallel_state.get_position_embedding_group, check_initialized=False
             ),
-            'dp': parallel_state.get_data_parallel_group,
-            'dp_cp': partial(parallel_state.get_data_parallel_group, with_context_parallel=True),
+            'dp': partial(parallel_state.get_data_parallel_group, with_gtp_remat=False),
+            'dp_gtp_remat': partial(parallel_state.get_data_parallel_group, with_gtp_remat=True),
+            'dp_cp': partial(
+                parallel_state.get_data_parallel_group,
+                with_context_parallel=True,
+                with_gtp_remat=False,
+            ),
+            'dp_cp_gtp_remat': partial(
+                parallel_state.get_data_parallel_group, with_context_parallel=True
+            ),
             'dp_cp_ag': lambda: None,
             'intra_dp_cp': partial(
                 parallel_state.get_data_parallel_group,
                 with_context_parallel=True,
+                with_gtp_remat=False,
                 partial_data_parallel=True,
             ),
             'intra_expt_dp': partial(
                 parallel_state.get_expert_data_parallel_group,
                 check_initialized=False,
+                with_gtp_remat=False,
                 partial_expert_data_parallel=True,
+            ),
+            'intra_dp_cp_gloo': partial(
+                parallel_state.get_data_parallel_group_gloo,
+                with_context_parallel=True,
+                partial_data_parallel=True,
+                check_initialized=False,
+            ),
+            'intra_expt_dp_gloo': partial(
+                parallel_state.get_expert_data_parallel_group_gloo,
+                partial_expert_data_parallel=True,
+                check_initialized=False,
             ),
             'inter_dist_opt': partial(
                 parallel_state.get_inter_distributed_optimizer_instance_group,
                 check_initialized=False,
+            ),
+            'inter_expt_dist_opt': partial(
+                parallel_state.get_inter_distributed_optimizer_instance_group,
+                check_initialized=False,
+                expert=True,
             ),
             'intra_dist_opt': partial(
                 parallel_state.get_intra_distributed_optimizer_instance_group,
@@ -239,6 +421,11 @@ class ProcessGroupCollection:
             ),
             # TODO (Hepteract): remove this once distributed checkpoint is refactored
             'expt_dp': partial(
+                parallel_state.get_expert_data_parallel_group,
+                check_initialized=False,
+                with_gtp_remat=False,
+            ),
+            'expt_dp_gtp_remat': partial(
                 parallel_state.get_expert_data_parallel_group, check_initialized=False
             ),
             'expt_dp_ag': lambda: None,
@@ -246,6 +433,12 @@ class ProcessGroupCollection:
                 parallel_state.get_tensor_and_data_parallel_group,
                 check_initialized=False,
                 with_context_parallel=True,
+            ),
+            'gtp_remat': partial(
+                parallel_state.get_gtp_weight_remat_group, check_initialized=False
+            ),
+            'expt_gtp_remat': partial(
+                parallel_state.get_expert_gtp_weight_remat_group, check_initialized=False
             ),
         }
 
@@ -260,6 +453,19 @@ class ProcessGroupCollection:
         return cls(**init_dict)
 
     @staticmethod
+    def is_gtp_remat_active(process_group_dict: Dict) -> bool:
+        """True iff GTP_remat or EGTP_remat is active (a weight-shard group spans >1 rank).
+
+        Reads 'gtp_remat_group'/'expt_gtp_remat_group' from setup_process_groups_for_*
+        builders; a None group means that axis is unused.
+        """
+        gtp_remat = process_group_dict.get('gtp_remat_group')
+        expt_gtp_remat = process_group_dict.get('expt_gtp_remat_group')
+        return (gtp_remat is not None and gtp_remat.size() > 1) or (
+            expt_gtp_remat is not None and expt_gtp_remat.size() > 1
+        )
+
+    @staticmethod
     def setup_process_groups_for_optimizer(
         pg_collection: Optional['ProcessGroupCollection'],
         model_chunks: List,
@@ -272,7 +478,12 @@ class ProcessGroupCollection:
         Args:
             pg_collection: Optional process group collection. If None, uses parallel_state groups.
             model_chunks: List of model chunks to extract configuration from.
-            use_gloo_process_groups: Whether to set up gloo process groups.
+            use_gloo_process_groups: Whether to set up gloo process groups. With a
+                pg_collection, they come from its intra_dp_cp_gloo and intra_expt_dp_gloo fields.
+                A missing intra_dp_cp_gloo, or a supplied Gloo group whose ranks differ from the
+                group it mirrors, raises ValueError. intra_expt_dp_gloo may be absent, in which
+                case intra_expt_dp_group_gloo is None; get_megatron_optimizer requires it only
+                when the model has expert parameters.
 
         Returns:
             Dictionary containing all required process groups:
@@ -294,22 +505,30 @@ class ProcessGroupCollection:
         if pg_collection is None:
             # Use parallel_state groups
             dp_group = parallel_state.get_data_parallel_group(
-                with_context_parallel=False, partial_data_parallel=False
+                with_context_parallel=False, with_gtp_remat=False, partial_data_parallel=False
             )
             dp_cp_group = parallel_state.get_data_parallel_group(
-                with_context_parallel=True, partial_data_parallel=False
+                with_context_parallel=True, with_gtp_remat=False, partial_data_parallel=False
             )
             intra_dp_cp_group = parallel_state.get_data_parallel_group(
-                with_context_parallel=True, partial_data_parallel=True
+                with_context_parallel=True, with_gtp_remat=False, partial_data_parallel=True
             )
-            expt_dp_group = parallel_state.get_expert_data_parallel_group()
+            expt_dp_group = parallel_state.get_expert_data_parallel_group(with_gtp_remat=False)
             intra_expt_dp_group = parallel_state.get_expert_data_parallel_group(
-                partial_expert_data_parallel=True
+                with_gtp_remat=False, partial_expert_data_parallel=True
+            )
+            gtp_remat_group = parallel_state.get_gtp_weight_remat_group(check_initialized=False)
+            expt_gtp_remat_group = parallel_state.get_expert_gtp_weight_remat_group(
+                check_initialized=False
             )
             intra_dist_opt_group = parallel_state.get_intra_distributed_optimizer_instance_group()
 
-            # Gloo groups
-            if use_gloo_process_groups:
+            # Gloo is not built under GTP_remat (the GTP_remat optimizer uses DCP); fetching the
+            # absent group would assert, so gate on gtp_active and leave the Gloo groups None.
+            gtp_active = (gtp_remat_group is not None and gtp_remat_group.size() > 1) or (
+                expt_gtp_remat_group is not None and expt_gtp_remat_group.size() > 1
+            )
+            if use_gloo_process_groups and not gtp_active:
                 intra_dp_cp_group_gloo = parallel_state.get_data_parallel_group_gloo(
                     with_context_parallel=True, partial_data_parallel=True
                 )
@@ -323,6 +542,9 @@ class ProcessGroupCollection:
             # Model communication groups
             mp_group = parallel_state.get_model_parallel_group()
             expt_tp_pp_group = parallel_state.get_expert_tensor_model_pipeline_parallel_group()
+            expt_tp_pp_with_egtp_remat_group = (
+                parallel_state.get_expert_tensor_model_pipeline_parallel_group(with_egtp_remat=True)
+            )
 
             # Inter distributed optimizer group
             if hasattr(model_chunks[0], 'ddp_config'):
@@ -338,14 +560,15 @@ class ProcessGroupCollection:
 
         else:
             # Use provided process group collection with validation and fallbacks
+            pg_set = vars(pg_collection)
 
             # 1. dp group - this is always required
-            if not hasattr(pg_collection, 'dp'):
+            if 'dp' not in pg_set:
                 raise ValueError("dp process group is required but not provided in pg_collection")
             dp_group = pg_collection.dp
 
             # 2. dp_cp group: fallback logic based on context_parallel_size
-            if hasattr(pg_collection, 'dp_cp'):
+            if 'dp_cp' in pg_set:
                 dp_cp_group = pg_collection.dp_cp
             else:
                 model_config = get_model_config(model_chunks[0])
@@ -360,7 +583,7 @@ class ProcessGroupCollection:
                     )
 
             # 3. Handle expert data parallel group
-            if not hasattr(pg_collection, 'expt_dp'):
+            if 'expt_dp' not in pg_set:
                 raise ValueError(
                     "expt_dp process group is required but not provided in pg_collection. "
                     "Please explicitly set it to None if you don't need it."
@@ -373,18 +596,19 @@ class ProcessGroupCollection:
                 if ddp_config.num_distributed_optimizer_instances == 1:
                     # With a single optimizer instance:
                     # - intra_dp_cp is same as dp_cp
-                    # - intra_expt_dp is same as expt_dp
+                    # - intra_expt_dp is same as expt_dp, unless experts have more instances
+                    #   (MFSDP v2), so prefer the collection's
                     # - inter_dist_opt is not needed (set to None)
                     intra_dp_cp_group = dp_cp_group
-                    intra_expt_dp_group = expt_dp_group
+                    intra_expt_dp_group = pg_set.get('intra_expt_dp') or expt_dp_group
                     inter_dist_opt_group = None
                 else:
                     # With multiple optimizer instances, both groups must be provided
                     if not (
-                        hasattr(pg_collection, 'intra_dp_cp')
-                        and hasattr(pg_collection, 'intra_expt_dp')
-                        and hasattr(pg_collection, 'inter_dist_opt')
-                        and hasattr(pg_collection, 'intra_dist_opt')
+                        'intra_dp_cp' in pg_set
+                        and 'intra_expt_dp' in pg_set
+                        and 'inter_dist_opt' in pg_set
+                        and 'intra_dist_opt' in pg_set
                     ):
                         raise ValueError(
                             "intra_dp_cp, intra_expt_dp, inter_dist_opt, and intra_dist_opt "
@@ -396,23 +620,26 @@ class ProcessGroupCollection:
                     inter_dist_opt_group = pg_collection.inter_dist_opt
 
                 if ddp_config.use_distributed_optimizer:
-                    if not hasattr(pg_collection, 'intra_dist_opt'):
+                    if 'intra_dist_opt' not in pg_set:
                         raise ValueError(
                             "intra_dist_opt process group is required but not provided in "
                             "pg_collection. Please explicitly set it to None if you don't need it."
                         )
                     intra_dist_opt_group = pg_collection.intra_dist_opt
                 else:
-                    intra_dist_opt_group = None
+                    # Megatron-FSDP leaves ddp_config.use_distributed_optimizer False but still
+                    # reduces gradient statistics over this group when OptimizerConfig enables
+                    # the distributed optimizer, so pass it through like the parallel_state path.
+                    intra_dist_opt_group = pg_set.get('intra_dist_opt')
             else:
                 # No ddp_config available - use simple fallback
                 intra_dp_cp_group = dp_cp_group
                 intra_expt_dp_group = expt_dp_group
                 inter_dist_opt_group = None
-                intra_dist_opt_group = None
+                intra_dist_opt_group = pg_set.get('intra_dist_opt')
 
             # 5. Model communication groups
-            if not hasattr(pg_collection, 'mp'):
+            if 'mp' not in pg_set:
                 raise ValueError(
                     "mp process group is required but not provided in pg_collection. "
                     "Please explicitly set it to None if you don't need it."
@@ -420,21 +647,54 @@ class ProcessGroupCollection:
             mp_group = pg_collection.mp
 
             # Expert tensor-model-pipeline group for MoE
-            if not hasattr(pg_collection, 'tp_ep_pp'):
+            if 'tp_ep_pp' not in pg_set:
                 raise ValueError(
                     "tp_ep_pp process group is required but not provided in pg_collection. "
                     "Please explicitly set it to None if you don't need it."
                 )
             expt_tp_pp_group = pg_collection.tp_ep_pp
 
-            # Gloo groups - not supported when pg_collection is provided
-            if use_gloo_process_groups:
-                raise ValueError(
-                    "Gloo process groups are not supported when pg_collection is "
-                    "provided. Please set use_gloo_process_groups to False."
+            # EGTP-MERGED variant of tp_ep_pp: includes the egtp axis, so each EGTP peer gets a
+            # distinct rank — used for the distopt ShardedObject keys. Falls back to tp_ep_pp
+            # when not provided.
+            if 'tp_ep_pp_with_egtp_remat' in pg_set:
+                expt_tp_pp_with_egtp_remat_group = pg_collection.tp_ep_pp_with_egtp_remat
+            else:
+                expt_tp_pp_with_egtp_remat_group = expt_tp_pp_group
+
+            # GTP weight-shard groups (None when inactive); used to detect whether GTP is on.
+            gtp_remat_group = getattr(pg_collection, 'gtp_remat', None)
+            expt_gtp_remat_group = getattr(pg_collection, 'expt_gtp_remat', None)
+
+            # Gloo groups come from the collection. GTP_remat jobs build no Gloo groups (their
+            # optimizer uses DCP), so only those may enable Gloo without supplying the groups.
+            gtp_active = (gtp_remat_group is not None and gtp_remat_group.size() > 1) or (
+                expt_gtp_remat_group is not None and expt_gtp_remat_group.size() > 1
+            )
+            if use_gloo_process_groups and not gtp_active:
+                intra_dp_cp_group_gloo = _get_gloo_mirror_group(
+                    pg_set,
+                    'intra_dp_cp_gloo',
+                    intra_dp_cp_group,
+                    "the data-parallel group (dp_cp, or intra_dp_cp with more than one "
+                    "distributed optimizer instance)",
                 )
-            intra_dp_cp_group_gloo = None
-            intra_expt_dp_group_gloo = None
+                # Only expert parameters use the expert Gloo group, and whether the model has
+                # any is not known here, so a missing group is left for the caller to reject
+                # when it builds an expert optimizer. A supplied group must still mirror.
+                if intra_expt_dp_group is None or pg_set.get('intra_expt_dp_gloo') is None:
+                    intra_expt_dp_group_gloo = None
+                else:
+                    intra_expt_dp_group_gloo = _get_gloo_mirror_group(
+                        pg_set,
+                        'intra_expt_dp_gloo',
+                        intra_expt_dp_group,
+                        "the expert data-parallel group (expt_dp, or intra_expt_dp with more "
+                        "than one distributed optimizer instance)",
+                    )
+            else:
+                intra_dp_cp_group_gloo = None
+                intra_expt_dp_group_gloo = None
 
         return {
             'dp_group': dp_group,
@@ -442,8 +702,11 @@ class ProcessGroupCollection:
             'intra_dp_cp_group': intra_dp_cp_group,
             'expt_dp_group': expt_dp_group,
             'intra_expt_dp_group': intra_expt_dp_group,
+            'gtp_remat_group': gtp_remat_group,
+            'expt_gtp_remat_group': expt_gtp_remat_group,
             'mp_group': mp_group,
             'expt_tp_pp_group': expt_tp_pp_group,
+            'expt_tp_pp_with_egtp_remat_group': expt_tp_pp_with_egtp_remat_group,
             'inter_dist_opt_group': inter_dist_opt_group,
             'intra_dist_opt_group': intra_dist_opt_group,
             'intra_dp_cp_group_gloo': intra_dp_cp_group_gloo,
@@ -478,21 +741,29 @@ class ProcessGroupCollection:
             # Use parallel_state groups
             return {
                 'dp_group': parallel_state.get_data_parallel_group(
-                    with_context_parallel=False, partial_data_parallel=False
+                    with_context_parallel=False, with_gtp_remat=False, partial_data_parallel=False
                 ),
                 'dp_cp_group': parallel_state.get_data_parallel_group(
-                    with_context_parallel=True, partial_data_parallel=False
+                    with_context_parallel=True, with_gtp_remat=False, partial_data_parallel=False
                 ),
                 'intra_dp_cp_group': parallel_state.get_data_parallel_group(
-                    with_context_parallel=True, partial_data_parallel=True
+                    with_context_parallel=True, with_gtp_remat=False, partial_data_parallel=True
                 ),
-                'expt_dp_group': parallel_state.get_expert_data_parallel_group(),
+                'expt_dp_group': parallel_state.get_expert_data_parallel_group(
+                    with_gtp_remat=False
+                ),
                 'intra_expt_dp_group': parallel_state.get_expert_data_parallel_group(
-                    partial_expert_data_parallel=True
+                    with_gtp_remat=False, partial_expert_data_parallel=True
                 ),
                 'tp_group': parallel_state.get_tensor_model_parallel_group(),
+                'gtp_remat_group': parallel_state.get_gtp_weight_remat_group(
+                    check_initialized=False
+                ),
                 'pp_group': parallel_state.get_pipeline_model_parallel_group(),
                 'ep_group': parallel_state.get_expert_model_parallel_group(),
+                'expt_gtp_remat_group': parallel_state.get_expert_gtp_weight_remat_group(
+                    check_initialized=False
+                ),
                 'inter_dist_opt_group': (
                     parallel_state.get_inter_distributed_optimizer_instance_group()
                     if ddp_config.num_distributed_optimizer_instances > 1
@@ -507,14 +778,15 @@ class ProcessGroupCollection:
         else:
             # Use provided process group collection with validation and fallbacks
             result = {}
+            pg_set = vars(pg_collection)
 
             # 1. dp group - this is always required
-            if not hasattr(pg_collection, 'dp'):
+            if 'dp' not in pg_set:
                 raise ValueError("dp process group is required but not provided in pg_collection")
             result['dp_group'] = pg_collection.dp
 
             # 2. dp_cp group: fallback logic based on context_parallel_size
-            if hasattr(pg_collection, 'dp_cp'):
+            if 'dp_cp' in pg_set:
                 result['dp_cp_group'] = pg_collection.dp_cp
             else:
                 cp_size = getattr(config, 'context_parallel_size', 1)
@@ -550,9 +822,9 @@ class ProcessGroupCollection:
             else:
                 # With multiple optimizer instances, groups must be provided
                 if not (
-                    hasattr(pg_collection, 'intra_dp_cp')
-                    and hasattr(pg_collection, 'intra_expt_dp')
-                    and hasattr(pg_collection, 'inter_dist_opt')
+                    'intra_dp_cp' in pg_set
+                    and 'intra_expt_dp' in pg_set
+                    and 'inter_dist_opt' in pg_set
                 ):
                     raise ValueError(
                         "intra_dp_cp, intra_expt_dp, and inter_dist_opt "
@@ -564,13 +836,7 @@ class ProcessGroupCollection:
                 result['inter_dist_opt_group'] = pg_collection.inter_dist_opt
 
             # 5. Model parallel groups (DDP-specific: tp, pp, ep instead of mp, expt_tp_pp)
-            if not all(
-                [
-                    hasattr(pg_collection, 'tp'),
-                    hasattr(pg_collection, 'pp'),
-                    hasattr(pg_collection, 'ep'),
-                ]
-            ):
+            if not all(['tp' in pg_set, 'pp' in pg_set, 'ep' in pg_set]):
                 raise ValueError(
                     "tp, pp and ep process groups are required but not provided in pg_collection"
                 )
@@ -578,7 +844,83 @@ class ProcessGroupCollection:
             result['pp_group'] = pg_collection.pp
             result['ep_group'] = pg_collection.ep
 
+            # GTP weight-shard groups (None when inactive); used to detect whether GTP is on.
+            result['gtp_remat_group'] = getattr(pg_collection, 'gtp_remat', None)
+            result['expt_gtp_remat_group'] = getattr(pg_collection, 'expt_gtp_remat', None)
+
             return result
+
+
+def _get_gloo_mirror_group(
+    pg_set: Dict,
+    gloo_group_name: str,
+    group: torch.distributed.ProcessGroup,
+    group_description: str,
+) -> torch.distributed.ProcessGroup:
+    """Return the collection's Gloo group ``gloo_group_name`` after checking it mirrors ``group``.
+
+    The distributed optimizer shards its state over ``group`` and gathers that state over the
+    Gloo group for checkpoint I/O, so both must hold the same ranks in the same order.
+    """
+    # torch resolves a None group to WORLD, which would let a WORLD Gloo group "mirror" a
+    # sharding group that was never supplied.
+    if group is None:
+        raise ValueError(
+            f"use_gloo_process_groups=True requires {group_description}, which the distributed "
+            f"optimizer shards over and pg_collection.{gloo_group_name} mirrors, but it is None."
+        )
+    gloo_group = pg_set.get(gloo_group_name)
+    if gloo_group is None:
+        raise ValueError(
+            f"use_gloo_process_groups=True requires pg_collection.{gloo_group_name}. Build the "
+            "job with Gloo process groups or pass use_gloo_process_groups=False."
+        )
+    gloo_group_ranks = torch.distributed.get_process_group_ranks(gloo_group)
+    group_ranks = torch.distributed.get_process_group_ranks(group)
+    if gloo_group_ranks != group_ranks:
+        raise ValueError(
+            f"pg_collection.{gloo_group_name} has ranks {gloo_group_ranks}, but "
+            f"{group_description}, which the distributed optimizer shards over, has ranks "
+            f"{group_ranks}. The Gloo group must hold the same ranks in the same order."
+        )
+    return gloo_group
+
+
+def resolve_gtp_remat_group(
+    pg_collection: Optional[Union["ProcessGroupCollection", "MultiModuleProcessGroupCollection"]],
+    is_expert: bool,
+) -> Optional[torch.distributed.ProcessGroup]:
+    """Resolve the gtp_remat / expt_gtp_remat group for a weight-owning module.
+
+    Prefers the group carried by ``pg_collection``; falls back to the MPU globals when the
+    caller passed no collection, or one predating the gtp_remat fields. The fallback keeps
+    pre-pg_collection callers working — a collection that does carry the field is always
+    honored, including when it holds a custom (non-MPU) group.
+
+    A ``MultiModuleProcessGroupCollection`` is unwrapped to the language model's collection
+    first: only the per-module collections carry the GTP axes, so the wrapper would
+    otherwise miss the ``vars()`` check below and fall through to MPU globals that a MIMO
+    run never creates.
+
+    Args:
+        pg_collection: Collection supplied by the caller, or None.
+        is_expert: Select the expert axis (``expt_gtp_remat``) instead of the dense one.
+    """
+    attr = 'expt_gtp_remat' if is_expert else 'gtp_remat'
+    if isinstance(pg_collection, MultiModuleProcessGroupCollection):
+        # Ranks outside the language module (a MIMO vision encoder) own no GTP axis, and
+        # get_language_model_collection() raises for them, so answer None directly.
+        if pg_collection.language_model_module_name is None:
+            return None
+        pg_collection = pg_collection.get_language_model_collection()
+    # `vars()`, not hasattr: __getattr__ makes hasattr always True, so the fallback below
+    # would be unreachable.
+    if pg_collection is not None and attr in vars(pg_collection):
+        return getattr(pg_collection, attr)
+    mpu_pgs = ProcessGroupCollection.use_mpu_process_groups(
+        required_pgs=['gtp_remat', 'expt_gtp_remat']
+    )
+    return getattr(mpu_pgs, attr)
 
 
 @dataclass

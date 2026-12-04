@@ -2,6 +2,7 @@
 
 import contextlib
 import math
+from types import SimpleNamespace
 from typing import Optional
 from unittest import mock
 
@@ -9,7 +10,11 @@ import pytest
 import torch
 
 from megatron.core import parallel_state
-from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.distributed import (
+    DistributedDataParallel,
+    DistributedDataParallelConfig,
+    param_and_grad_buffer,
+)
 from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBuffer, partition_buckets
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -79,12 +84,19 @@ def get_model_and_buffers(
     # Wrap with DistributedDataParallel, and get underlying buffer.
     # Use dummy TransformerConfig with mostly default values. Avoid divide-by-zero
     # errors for num_attention_heads and num_layers.
-    # Pre-compute parameter layouts for the distributed optimizer.
+    # Pre-compute parameter layouts for the distributed optimizer. Size the layout by the group
+    # the optimizer shards over, which is the intra-instance group when there are several
+    # optimizer instances. This is the same group DDP hands to the buffer below.
     full_param_layout = None
     if use_distributed_optimizer:
         all_params = [p for p in model.parameters() if p.requires_grad]
         full_param_layout = DistributedOptimizer.compute_full_param_layout(
-            all_params, bucket_size, parallel_state.get_data_parallel_world_size(), ddp_config
+            all_params,
+            bucket_size,
+            parallel_state.get_data_parallel_world_size(
+                with_context_parallel=True, partial_data_parallel=True
+            ),
+            ddp_config,
         )
     model = DistributedDataParallel(
         TransformerConfig(num_attention_heads=1, num_layers=1),
@@ -422,7 +434,7 @@ def test_start_param_sync_dp_size_1():
     """When dp_size == 1 (e.g., expt_dp_size == 1), start_param_sync should set
     param_gather_dispatched=True and return immediately without launching any
     all-gather collective."""
-    world_size = torch.distributed.get_world_size()
+    world_size = Utils.world_size
     Utils.initialize_model_parallel(tensor_model_parallel_size=world_size)
 
     ddp_config = DistributedDataParallelConfig(
@@ -569,7 +581,7 @@ class TestFP32LocalGradAccumulation:
         with pytest.raises(AssertionError):
             DistributedDataParallelConfig(
                 grad_reduce_in_fp32=True, param_name_patterns_for_fp32_local_accumulation=('all',)
-            )
+            ).validate()
 
     def test_pattern_matching_creates_fp32_main_grad(self):
         """Params matching patterns should get a float32 main_grad and a
@@ -671,7 +683,7 @@ class TestFP32LocalGradAccumulation:
         for grad in buf.extra_main_grads:
             grad.fill_(4.0)
 
-        buf.scale_gradients(0.5)
+        buf.scale_gradients(torch.tensor(0.5, device=buf.grad_data.device, dtype=torch.float32))
 
         assert torch.allclose(
             buf.grad_data, torch.tensor(1.0, dtype=buf.grad_data.dtype)
@@ -794,9 +806,6 @@ class TestNVFP4IndexMaps:
                 'megatron.core.distributed.param_and_grad_buffer.modify_nvfp4_rowwise_storage'
             ),
             mock.patch('torch.cuda.current_device', return_value='cpu'),
-            mock.patch(
-                'megatron.core.distributed.param_and_grad_buffer.log_on_each_pipeline_stage'
-            ),
         ):
             buffer = _ParamAndGradBuffer(
                 ddp_config=ddp_config,
@@ -937,6 +946,55 @@ class TestNVFP4IndexMaps:
         assert buffer.param_index_map[params[0]] == (small_unpacked_start, small_unpacked_end, 0)
 
 
+@pytest.mark.parametrize("num_distributed_optimizer_instances", [1, 2])
+def test_optimizer_shards_cover_every_param(num_distributed_optimizer_instances: int):
+    """Every parameter must be owned by exactly one rank of the buffer's data-parallel group.
+
+    ``DistributedOptimizer._build_model_gbuf_range`` splits each bucket into N shards and gives
+    rank ``r`` the r-th one, while the reduce-scatter/all-gather runs over the buffer's
+    ``data_parallel_group``. N must therefore equal that group's size. If N is larger (e.g. taken
+    from a layout sized by the full DP world while the group is intra-optimizer-instance), the
+    trailing shards belong to no rank: those params are never updated by the optimizer and vanish
+    from grad-norm, num-zeros and params-norm, which are summed over owned shards only.
+    """
+    Utils.initialize_model_parallel(
+        num_distributed_optimizer_instances=num_distributed_optimizer_instances
+    )
+
+    _, param_and_grad_buffer, _ = get_model_and_buffers(
+        input_dim=100,
+        output_dim=100,
+        num_layers=2,
+        bias=True,
+        shared_embedding=False,
+        bucket_size=None,
+        use_distributed_optimizer=True,
+        overlap_grad_reduce=False,
+        average_in_collective=False,
+        num_distributed_optimizer_instances=num_distributed_optimizer_instances,
+    )
+
+    # Sum the parameter elements this rank owns across every bucket.
+    owned_numel = 0
+    for bucket_index in range(len(param_and_grad_buffer.buckets)):
+        param_map = DistributedOptimizer._build_model_gbuf_range(
+            param_and_grad_buffer, bucket_index
+        )["param_map"]
+        for param_ranges in param_map.values():
+            owned_numel += param_ranges["param"].size
+
+    owned_total = torch.tensor([owned_numel], dtype=torch.long, device='cuda')
+    torch.distributed.all_reduce(owned_total, group=param_and_grad_buffer.data_parallel_group)
+
+    expected_numel = sum(param.numel() for param in param_and_grad_buffer.params)
+    assert owned_total.item() == expected_numel, (
+        f"Optimizer shards cover {owned_total.item()} of {expected_numel} param elements; "
+        f"{expected_numel - owned_total.item()} elements are owned by no rank"
+    )
+
+    Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("use_distributed_optimizer", [False, True])
 def test_expert_parallel_params_get_separate_buffers(use_distributed_optimizer: bool):
     """Verify that expert-parallel params (allreduce=False) land in separate buffers
@@ -968,7 +1026,12 @@ def test_expert_parallel_params_get_separate_buffers(use_distributed_optimizer: 
     if use_distributed_optimizer:
         all_params = [p for p in model.parameters() if p.requires_grad]
         full_param_layout = DistributedOptimizer.compute_full_param_layout(
-            all_params, bucket_size, parallel_state.get_data_parallel_world_size(), ddp_config
+            all_params,
+            bucket_size,
+            parallel_state.get_data_parallel_world_size(
+                with_context_parallel=True, partial_data_parallel=True
+            ),
+            ddp_config,
         )
 
     ddp_model = DistributedDataParallel(
@@ -1068,6 +1131,9 @@ def test_shared_param_grad_buffer_requires_matching_cpu_backup_disable_flags():
                 param_to_name={param: "weight"},
                 gradient_scaling_factor=1.0,
                 param_indices=[0],
+                param_layout=DistributedOptimizer._compute_per_buffer_param_layout(
+                    [param], None, group.size(), ddp_config, [0]
+                ),
                 nccl_ub=False,
                 pg_collection=pg_collection,
             )
@@ -1120,3 +1186,303 @@ def test_cpu_backup_disable_flags_are_ignored_without_tms():
         Utils.destroy_model_parallel()
 
     assert buffer.grad_data.device.type == "cpu"
+
+
+def _buffer_for_layout_test(param_dtype, layer_wise, num_optimizer_shards, ddp_config, group):
+    params = [torch.nn.Parameter(torch.zeros(4)) for _ in range(2)]
+    for param in params:
+        param.is_managed_by_layer_wise_optimizer = layer_wise
+    return SimpleNamespace(
+        params=params,
+        param_dtype=param_dtype,
+        ddp_config=ddp_config,
+        num_optimizer_shards=num_optimizer_shards,
+        data_parallel_group=group,
+        data_parallel_world_size=group.size(),
+        buckets=[
+            SimpleNamespace(
+                params_list=[param],
+                params_with_extra_main_grads=[],
+                grad_data=torch.arange(4, dtype=torch.float32),
+                gradient_scaling_factor=1.0,
+            )
+            for param in params
+        ],
+    )
+
+
+@pytest.mark.parametrize("compact_first", [True, False])
+@pytest.mark.parametrize("sharded_layer_wise", [True, False])
+def test_bucket_groups_keep_the_layout_of_their_buffer(
+    monkeypatch, compact_first, sharded_layer_wise
+):
+    """Shared config must not merge compact buffers with padded LayerWise or DistOpt buffers."""
+    # Group construction temporarily selects the FP32-accumulating reduce-scatter function.
+    monkeypatch.setattr(
+        param_and_grad_buffer,
+        "dist_reduce_scatter_func",
+        param_and_grad_buffer.dist_reduce_scatter_func,
+    )
+    ddp_config = DistributedDataParallelConfig(
+        use_distributed_optimizer=True, reduce_scatter_with_fp32_accumulation=True
+    )
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+    compact = _buffer_for_layout_test(torch.uint8, True, None, ddp_config, group)
+    sharded = _buffer_for_layout_test(torch.bfloat16, sharded_layer_wise, 1, ddp_config, group)
+    buffers = [compact, sharded] if compact_first else [sharded, compact]
+    bucket_groups = partition_buckets(buffers, reduce_scatter_with_fp32_accumulation=True)
+
+    assert sum(len(bucket_group.buckets) for bucket_group in bucket_groups) == 4
+    for bucket_group in bucket_groups:
+        (bucket,) = bucket_group.buckets
+        (param,) = bucket.params_list
+        assert bucket_group.ddp_config is ddp_config
+        if any(param is candidate for candidate in compact.params):
+            assert bucket_group.num_optimizer_shards is None
+        else:
+            assert bucket_group.num_optimizer_shards == 1
+
+
+@pytest.mark.parametrize(
+    ("num_optimizer_shards", "force_all_reduce", "expected_collective"),
+    [(None, False, "ar"), (1, False, "rs"), (2, False, "rs"), (2, True, "ar")],
+)
+def test_bucket_group_grad_collective_follows_layout(
+    num_optimizer_shards, force_all_reduce, expected_collective
+):
+    """Compact layouts all-reduce despite shared DistOpt config; one-shard layouts still use RS."""
+    ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
+    dp_size = num_optimizer_shards or 2
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: dp_size)
+    buffer = _buffer_for_layout_test(torch.bfloat16, True, num_optimizer_shards, ddp_config, group)
+    bucket_group = partition_buckets([buffer])[0]
+    grad_data = bucket_group.buckets[0].grad_data
+    with (
+        mock.patch.object(torch.cuda, "current_stream"),
+        mock.patch.object(torch.distributed, "get_rank", return_value=0),
+        mock.patch.object(
+            param_and_grad_buffer,
+            "_coalescing_manager",
+            side_effect=lambda *a, **kw: contextlib.nullcontext(),
+        ),
+        mock.patch.object(param_and_grad_buffer, "dist_reduce_scatter_func") as reduce_scatter,
+        mock.patch.object(torch.distributed, "all_reduce") as all_reduce,
+    ):
+        bucket_group.start_grad_sync(force_all_reduce=force_all_reduce)
+
+    if expected_collective == "rs":
+        reduce_scatter.assert_called_once()
+        all_reduce.assert_not_called()
+        output, input_tensor = reduce_scatter.call_args.args
+        assert input_tensor is grad_data
+        assert output.numel() == grad_data.numel() // dp_size
+    else:
+        all_reduce.assert_called_once()
+        reduce_scatter.assert_not_called()
+        assert all_reduce.call_args.args[0] is grad_data
+
+
+@pytest.mark.parametrize(
+    ("num_optimizer_shards", "overlap", "reuse", "dispatch"),
+    [
+        (None, False, False, False),
+        (None, True, False, True),
+        (None, False, True, True),
+        (1, False, False, True),
+    ],
+)
+def test_bucket_group_param_sync_follows_layout(num_optimizer_shards, overlap, reuse, dispatch):
+    """Compact temporary gather stays optimizer-owned; overlap/reuse and sharded layouts dispatch."""
+    ddp_config = DistributedDataParallelConfig(
+        use_distributed_optimizer=True,
+        overlap_grad_reduce=overlap,
+        overlap_param_gather=overlap,
+        fp8_param_gather=reuse,
+        reuse_grad_buf_for_mxfp8_param_ag=reuse,
+    )
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+    buffer = _buffer_for_layout_test(torch.bfloat16, True, num_optimizer_shards, ddp_config, group)
+    bucket_group = partition_buckets([buffer])[0]
+    with (
+        mock.patch.object(bucket_group, "start_param_sync") as start_sync,
+        mock.patch.object(bucket_group, "_post_param_sync") as post_sync,
+    ):
+        DistributedDataParallel._start_bucket_group_param_sync(
+            SimpleNamespace(ddp_config=ddp_config), bucket_group, force_sync=True
+        )
+    if dispatch:
+        start_sync.assert_called_once_with(force_sync=True)
+    else:
+        start_sync.assert_not_called()
+    assert post_sync.call_count == int(dispatch and not overlap)
+
+
+class TestRegisterUbPoolHook:
+    """The buffer hands its pool to each ``needs_nccl_mem`` param it remaps into param_data."""
+
+    def _make_buffer(
+        self,
+        use_distributed_optimizer=True,
+        nccl_ub=False,
+        grad_buffer_offload=False,
+        reuse_grad_buf=False,
+        quantized=(),
+    ):
+        params = [torch.nn.Parameter(torch.randn(16, 16, dtype=torch.bfloat16)) for _ in range(3)]
+        for param in params:
+            param.register_ub_pool = mock.MagicMock()
+        params[0].needs_nccl_mem = True
+        params[1].needs_nccl_mem = True
+        params_with_names = [(param, f"p{i}") for i, param in enumerate(params)]
+        dp_group = mock.MagicMock()
+        dp_group.size.return_value = 1
+        ddp_config = DistributedDataParallelConfig(
+            use_distributed_optimizer=use_distributed_optimizer,
+            overlap_grad_reduce=False,
+            bucket_size=None,
+            average_in_collective=False,
+            grad_buffer_offload=grad_buffer_offload,
+            fp8_param_gather=reuse_grad_buf,
+            reuse_grad_buf_for_mxfp8_param_ag=reuse_grad_buf,
+        )
+        param_layout = None
+        if use_distributed_optimizer:
+            param_layout = DistributedOptimizer._compute_per_buffer_param_layout(
+                params, None, 1, ddp_config, list(range(len(params)))
+            )
+        nccl_pools = iter([object(), object()])
+        pgb = "megatron.core.distributed.param_and_grad_buffer"
+        with (
+            mock.patch("torch.cuda.current_device", return_value="cpu"),
+            mock.patch(
+                "torch.cuda.use_mem_pool", side_effect=lambda pool: contextlib.nullcontext()
+            ),
+            mock.patch(f"{pgb}.vmm_symm_allocator.create_symm_mem_pool", return_value=object()),
+            mock.patch(f"{pgb}.nccl_allocator.init"),
+            mock.patch(
+                f"{pgb}.nccl_allocator.create_nccl_mem_pool",
+                side_effect=lambda **_: next(nccl_pools),
+            ),
+            mock.patch(
+                f"{pgb}.nccl_allocator.nccl_mem",
+                side_effect=lambda *_, **__: contextlib.nullcontext(),
+            ),
+            mock.patch.object(_ParamAndGradBuffer, "_register_nccl_mem_pool"),
+            mock.patch("torch.distributed.barrier"),
+            mock.patch("torch.distributed.all_reduce"),
+            mock.patch(
+                f"{pgb}._param_uses_quantized_storage",
+                side_effect=lambda p: any(p is params[i] for i in quantized),
+            ),
+        ):
+            buffer = _ParamAndGradBuffer(
+                ddp_config=ddp_config,
+                param_dtype=torch.bfloat16,
+                grad_dtype=torch.bfloat16,
+                params_with_names=params_with_names,
+                data_parallel_group=dp_group,
+                bucket_size=None,
+                param_to_name={param: name for param, name in params_with_names},
+                gradient_scaling_factor=1.0,
+                param_indices=list(range(len(params))),
+                nccl_ub=nccl_ub,
+                pg_collection=mock.MagicMock(),
+                param_layout=param_layout,
+            )
+        return buffer, params
+
+    def _assert_hook_calls(self, params, pool):
+        for param in params[:2]:
+            param.register_ub_pool.assert_called_once_with(pool)
+        params[2].register_ub_pool.assert_not_called()
+
+    def test_no_hook_without_distributed_optimizer(self):
+        buffer, params = self._make_buffer(use_distributed_optimizer=False)
+        assert buffer.nccl_mem_pool is None and buffer.param_nccl_mem_pool is None
+        for param in params:
+            param.register_ub_pool.assert_not_called()
+
+    def test_nccl_ub_shared_pool(self):
+        buffer, params = self._make_buffer(nccl_ub=True)
+        self._assert_hook_calls(params, buffer.nccl_mem_pool)
+
+    def test_nccl_ub_offload_hands_persistent_param_pool(self):
+        buffer, params = self._make_buffer(nccl_ub=True, grad_buffer_offload=True)
+        assert buffer.param_nccl_mem_pool is not buffer.nccl_mem_pool
+        self._assert_hook_calls(params, buffer.param_nccl_mem_pool)
+
+    def test_no_hook_for_params_left_in_their_own_storage(self):
+        # With grad-buffer reuse, DDP does not remap quantized params, so it has no pool to hand.
+        buffer, params = self._make_buffer(reuse_grad_buf=True, quantized=(0,))
+        params[0].register_ub_pool.assert_not_called()
+        params[1].register_ub_pool.assert_called_once_with(buffer.param_nccl_mem_pool)
+
+
+def _in_pool(tensor, pool):
+    return any(
+        seg["address"] <= tensor.data_ptr() < seg["address"] + seg["total_size"]
+        for seg in pool.snapshot()
+    )
+
+
+@pytest.mark.parametrize("grad_buffer_offload", [False, True])
+def test_ub_pool_hook_reaches_dense_and_expert_buffers(grad_buffer_offload):
+    """Each buffer, dense and expert, backs only its param_data with its own pool and hands it
+    to its stamped params; a frozen param, which DDP leaves out, gets none. Grads stay outside
+    the pool, so gradient offload works without --use-nccl-ub."""
+    Utils.initialize_model_parallel()
+    ddp_config = DistributedDataParallelConfig(
+        use_distributed_optimizer=True,
+        overlap_grad_reduce=True,
+        bucket_size=None,
+        average_in_collective=False,
+        grad_buffer_offload=grad_buffer_offload,
+    )
+    model = TestModelWithExperts(
+        input_dim=16, output_dim=16, num_dense_layers=2, num_expert_layers=2, bias=True
+    ).bfloat16()
+    for layer in (*model.dense_layers, *model.expert_layers):
+        layer.weight.needs_nccl_mem = True
+        layer.weight.register_ub_pool = mock.MagicMock()
+    frozen = model.dense_layers[0].weight
+    frozen.requires_grad_(False)
+    full_param_layout = DistributedOptimizer.compute_full_param_layout(
+        [p for p in model.parameters() if p.requires_grad],
+        None,
+        parallel_state.get_data_parallel_world_size(
+            with_context_parallel=True, partial_data_parallel=True
+        ),
+        ddp_config,
+    )
+    with mock.patch(
+        "megatron.core.distributed.param_and_grad_buffer.vmm_symm_allocator.create_symm_mem_pool",
+        side_effect=torch.cuda.MemPool,
+    ):
+        ddp_model = DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1),
+            ddp_config=ddp_config,
+            module=model,
+            full_param_layout=full_param_layout,
+        )
+
+    (dense_buffer,) = ddp_model.buffers
+    (expert_buffer,) = ddp_model.expert_parallel_buffers
+    assert dense_buffer.param_nccl_mem_pool is not expert_buffer.param_nccl_mem_pool
+    for buffer in (dense_buffer, expert_buffer):
+        assert buffer.nccl_mem_pool is None
+        assert _in_pool(buffer.param_data, buffer.param_nccl_mem_pool)
+        assert not _in_pool(buffer.grad_data, buffer.param_nccl_mem_pool)
+    frozen.register_ub_pool.assert_not_called()
+    for layer in model.dense_layers[1:]:
+        layer.weight.register_ub_pool.assert_called_once_with(dense_buffer.param_nccl_mem_pool)
+    for layer in model.expert_layers:
+        layer.weight.register_ub_pool.assert_called_once_with(expert_buffer.param_nccl_mem_pool)
+
+    if grad_buffer_offload:
+        ddp_model.offload_grad_buffers()
+        assert dense_buffer.grad_data.untyped_storage().size() == 0
+        ddp_model.restore_grad_buffers()
+        assert dense_buffer.grad_data.untyped_storage().size() > 0
+        assert _in_pool(dense_buffer.param_data, dense_buffer.param_nccl_mem_pool)
+
+    Utils.destroy_model_parallel()

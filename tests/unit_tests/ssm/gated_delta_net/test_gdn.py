@@ -168,7 +168,11 @@ def test_torch_chunk_gated_delta_rule_preserves_public_signature():
         "cu_seqlens",
         "cp_context",
         "scale",
+        "kwargs",
     )
+    assert signature.parameters["kwargs"].kind is inspect.Parameter.VAR_KEYWORD
+    assert signature.parameters["cp_context"].default is None
+    assert signature.parameters["scale"].default is None
 
 
 def test_gdn_headwise_cp_head_divisibility_includes_cp_size():
@@ -459,6 +463,7 @@ class TestGatedDeltaNet:
 
         det_config = copy.deepcopy(self.transformer_config)
         det_config.deterministic_mode = True
+        det_config.gdn_kernel_backend = "torch"
 
         gdn_submodules = get_experimental_attention_variant_module_spec(
             config=det_config
@@ -519,6 +524,11 @@ class TestGatedDeltaNet:
             ), f"Grad not reproducible for {name} ({rank=})"
 
     def test_module_construction(self):
+        # The default GDN projection fuses its norm and has no separate input to save.
+        self.gdn.set_for_recompute_input_layernorm()
+        assert not hasattr(self.gdn.in_proj, "save_original_input")
+        assert not self.gdn.out_proj.save_original_input
+
         gdn = self.gdn
         assert gdn.in_proj_dim == 2 * gdn.qk_dim + 2 * gdn.v_dim + 2 * gdn.num_value_heads
         assert gdn.A_log.shape == (gdn.num_value_heads // self.tp_size,)
@@ -655,8 +665,7 @@ class TestGatedDeltaNet:
             return tuple(torch.empty(0, device=qkvzba_arg.device) for _ in range(6))
 
         with mock.patch(
-            "megatron.core.fusions.fused_pre_gated_delta_rule."
-            "fused_streamed_pre_gated_delta_rule",
+            "megatron.core.ssm.gated_delta_net.gdn.fused_streamed_pre_gated_delta_rule",
             side_effect=fake_fused_streamed_pre_gated_delta_rule,
         ):
             gdn._fused_streamed_pre_gated_delta_rule(qkvzba, cp_group_headwise=gdn.pg_collection.cp)
@@ -844,6 +853,15 @@ class TestGDNCuSeqlensResolve:
         with pytest.raises(ValueError, match="does not match"):
             mock_gdn._resolve_cu_seqlens(None, actual, 1008, "cu_seqlens_q", cp_size=1)
 
+    def test_strict_runtime_validation_can_be_skipped(self, mock_gdn):
+        invalid = torch.tensor([0, 505, 1000], dtype=torch.int32)
+
+        result = mock_gdn._resolve_cu_seqlens(
+            None, invalid, 1008, "cu_seqlens_q", cp_size=2, strict_runtime_validation=False
+        )
+
+        assert result is invalid
+
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("deterministic_mode", [False, True])
@@ -852,6 +870,7 @@ def test_qk_l2_norm_deterministic_mode(dtype, deterministic_mode, use_qk_l2norm)
     """Check normalization dispatch, additive epsilon, and gradients on CPU."""
     gdn = SimpleNamespace(
         config=SimpleNamespace(deterministic_mode=deterministic_mode),
+        cp_size=1,
         use_qk_l2norm=use_qk_l2norm,
         qk_dim_local_tp=2,
         v_dim_local_tp=2,
@@ -892,5 +911,16 @@ def test_qk_l2_norm_deterministic_mode(dtype, deterministic_mode, use_qk_l2norm)
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=1e-6)
 
     actual.float().sum().backward()
-    expected.float().sum().backward()
-    torch.testing.assert_close(qkv.grad, reference.grad.to(dtype), rtol=rtol, atol=1e-6)
+    if use_qk_l2norm and deterministic_mode:
+        # FLA's backward uses the saved, dtype-rounded output, not the derivative
+        # of an unrounded norm. Keep a high-precision oracle for that same contract.
+        values = reference[..., :4].reshape(1, 3, 2, 2)
+        rstd = torch.rsqrt(values.square().sum(-1, keepdim=True) + 1e-6)
+        saved_output = (values * rstd).to(dtype).double()
+        normalized_grad = rstd * (1 - saved_output * saved_output.sum(-1, keepdim=True))
+        expected_grad = torch.zeros_like(reference)
+        expected_grad[..., :4] = normalized_grad.reshape(1, 3, 4)
+    else:
+        expected.float().sum().backward()
+        expected_grad = reference.grad
+    torch.testing.assert_close(qkv.grad, expected_grad.to(dtype), rtol=rtol, atol=1e-6)

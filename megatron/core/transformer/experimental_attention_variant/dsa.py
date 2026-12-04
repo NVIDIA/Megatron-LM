@@ -4,11 +4,13 @@ import copy
 import functools
 import logging
 import math
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
+from typing import Iterator, Optional, Tuple, Union
 
 import torch
+import torch.nn as nn
 
 from megatron.core._rank_utils import log_single_rank
 from megatron.core.extensions.transformer_engine import te_general_gemm
@@ -19,8 +21,11 @@ from megatron.core.models.common.embeddings import (
     apply_rotary_pos_emb,
     should_use_fused_mla_rope,
 )
-from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    warn_global_process_group_fallback,
+)
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant import (
@@ -38,7 +43,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_layout import 
 from megatron.core.transformer.experimental_attention_variant.dsa_logging import (
     DSAIndexerLossLoggingHelper,
 )
-from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import ensure_params_ready, get_pg_size
@@ -60,6 +65,107 @@ try:
     from fast_hadamard_transform import hadamard_transform
 except ImportError:
     hadamard_transform = None
+
+
+class _DSAIndexShareCarrier:
+    """Per-forward DSA index-share carrier for non-packed activation recompute."""
+
+
+_CURRENT_DSA_INDEX_SHARE_CARRIER: ContextVar[Optional[object]] = ContextVar(
+    "current_dsa_index_share_carrier", default=None
+)
+
+
+@contextmanager
+def _dsa_index_share_carrier_scope(carrier: object) -> Iterator[None]:
+    """Expose one non-packed forward's index-share carrier to its checkpoint closures."""
+    token = _CURRENT_DSA_INDEX_SHARE_CARRIER.set(carrier)
+    try:
+        yield
+    finally:
+        _CURRENT_DSA_INDEX_SHARE_CARRIER.reset(token)
+
+
+def _dsa_sparse_core_scale(total_real_tokens, seqlen_squared_sum, dsa_indexer_topk):
+    """Fraction of dense causal (query, key) pairs that DSA actually attends to.
+
+    A DSA layer scores every past position with the indexer but runs attention
+    only over the ``dsa_indexer_topk`` highest-scoring keys, so its core
+    attention cost is ``sum_i(min(i, topk))`` pairs per sequence instead of the
+    dense causal ``L^2 / 2``. Returns the ratio between the two, i.e. the
+    factor the dense core-attention coefficient must be scaled by.
+
+    The caller only has the batch aggregates ``sum_i(L_i)`` and
+    ``sum_i(L_i ** 2)``, not the individual sequence lengths, so the ratio is
+    evaluated at the length-weighted mean ``sum(L^2) / sum(L)``. For equal-length
+    sequences, this aggregation introduces no additional approximation, but
+    the pair counts still use the continuous approximation described below.
+    For ragged batches, it weights toward the long sequences that dominate
+    attention cost. Collapses to ``1.0`` when the sequences are
+    no longer than ``topk``, where top-k selects everything and attention is
+    dense.
+    """
+    if not dsa_indexer_topk or total_real_tokens <= 0 or seqlen_squared_sum <= 0:
+        return 1.0
+    mean_seqlen = seqlen_squared_sum / total_real_tokens
+    # Average attended KV entries per query: ``min(i, topk)`` averaged over the
+    # sequence, approximated as ``eff * (1 - eff / (2 * L))`` with
+    # ``eff = min(topk, floor(L))``. The exact discrete average has ``eff - 1``
+    # in the correction term; the O(1/L) difference is below the precision of
+    # this estimate.
+    eff = min(dsa_indexer_topk, math.floor(mean_seqlen))
+    attended = eff * (1 - eff / (2 * mean_seqlen))
+    # Dense causal attention averages ~``mean_seqlen / 2`` keys per query.
+    return attended / (mean_seqlen / 2)
+
+
+def _dsa_kpool_pairs(mean_seqlen, pool_size, max_pools=None):
+    """Sum complete causal pools per query, optionally capped by selection.
+
+    Interpolate adjacent integer lengths for a fractional length-weighted mean;
+    individual document boundaries cannot be recovered from batch aggregates.
+    """
+    length = math.floor(mean_seqlen)
+    pools, next_pools = length // pool_size, (length + 1) // pool_size
+    if max_pools is not None:
+        pools, next_pools = min(pools, max_pools), min(next_pools, max_pools)
+    return (
+        pool_size * pools * (pools - 1) / 2
+        + pools * (length - pool_size * pools + 1)
+        + (mean_seqlen - length) * next_pools
+    )
+
+
+def _dsa_kpool_attention_scale(
+    total_tokens: float,
+    seqlen_squared_sum: float,
+    topk: int | None,
+    pool_size: int,
+    always_select_tail: bool,
+) -> float:
+    """Return the selected attention-pair fraction for pooled keys.
+
+    Expand at most topk / pool_size complete pools to tokens and optionally
+    append the incomplete tail. Normalize by discrete dense pairs so a dense
+    selection retains the caller's existing L^2 / 2 FLOPs convention.
+    """
+    if topk is None or topk <= 0 or topk % pool_size:
+        raise ValueError("KPool FLOPs require a positive top-k divisible by the pool size.")
+    if total_tokens <= 0 or seqlen_squared_sum <= 0:
+        return 0.0
+    mean_seqlen = seqlen_squared_sum / total_tokens
+    length = math.floor(mean_seqlen)
+    fraction = mean_seqlen - length
+    pools, tail = divmod(length, pool_size)
+    attention_pairs = pool_size * _dsa_kpool_pairs(mean_seqlen, pool_size, topk // pool_size)
+    if always_select_tail:
+        attention_pairs += (
+            pools * pool_size * (pool_size - 1) / 2
+            + tail * (tail + 1) / 2
+            + fraction * ((length + 1) % pool_size)
+        )
+    dense_pairs = length * (length + 1) / 2 + fraction * (length + 1)
+    return attention_pairs / dense_pairs
 
 
 def is_dsa_skip_topk_layer(layer_number: int, skip_topk_offset: int, topk_freq: int) -> bool:
@@ -155,6 +261,7 @@ def _run_sparse_attention(
     varlen_ends: Optional[torch.Tensor],
     key_positions: Optional[torch.Tensor],
     topk_length: Optional[torch.Tensor] = None,
+    all_topk_rows_nonempty: bool = False,
 ) -> torch.Tensor:
     """Run sparse attention for absorbed and non-absorbed MLA paths."""
     if absorbed_mla:
@@ -182,6 +289,7 @@ def _run_sparse_attention(
                 softmax_scale,
                 latent_v_channels,
                 topk_length=topk_length,
+                all_topk_rows_nonempty=all_topk_rows_nonempty,
             )
         # Fused backends may decline unsupported shapes or layouts by returning
         # None, so keep the absorbed PyTorch path as the authoritative fallback.
@@ -253,6 +361,11 @@ def _validate_nonpacked_cp_uniform_length(
     device: torch.device,
 ) -> None:
     """Validate the uniform-length precondition for non-packed allgather CP."""
+    # is_available() first: a CUDA-less torch build raises from the capture query.
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        # The sample of a CUDA graph capture has the static shape that the eager warm-up
+        # forwards validated; the check uploads a host tensor and reads the result back.
+        return
     expected_skv = sq * cp_size
     if (
         cp_group is not None
@@ -440,11 +553,13 @@ def _compute_indexer_teacher_probabilities(
     attention_valid_mask: torch.Tensor,
     non_compressed_lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Normalize selected teacher logits, optionally with omitted attention mass.
+    """Return selected-key teacher mass, optionally including omitted mass.
 
     ``non_compressed_lse`` is a sufficient statistic for teacher logits that
     must participate in the softmax denominator but must not appear in the
-    compressed-key target returned by this helper.
+    compressed-key target returned by this helper. When the absolute compressed
+    mass underflows FP32, all heads in a row receive the same log-domain shift;
+    the returned weights remain proportional and the caller L1-normalizes them.
     """
     b, np, sq, sk = attention_scores.shape
     expanded_valid_mask = attention_valid_mask.unsqueeze(1).expand(b, np, sq, sk)
@@ -467,9 +582,30 @@ def _compute_indexer_teacher_probabilities(
 
     masked_scores = attention_scores.float().masked_fill(~expanded_valid_mask, float("-inf"))
     compressed_lse = torch.logsumexp(masked_scores, dim=-1)
+    row_has_compressed_keys = expanded_valid_mask.any(dim=-1)
+    # Avoid the undefined ``-inf - -inf`` intermediate on fully masked rows.
+    # This is only a [batch, heads, seqlen] tensor, so it does not recreate the
+    # full-size temporary that the log-domain formulation is designed to avoid.
+    safe_compressed_lse = torch.where(
+        row_has_compressed_keys, compressed_lse, torch.zeros_like(compressed_lse)
+    )
+    conditional_probabilities = torch.exp(masked_scores - safe_compressed_lse.unsqueeze(-1))
+    del masked_scores
+
     full_lse = torch.logaddexp(non_compressed_lse.float(), compressed_lse)
-    probabilities = torch.exp(masked_scores - full_lse.unsqueeze(-1))
-    return torch.where(expanded_valid_mask, probabilities, torch.zeros_like(probabilities))
+    log_compressed_mass = (compressed_lse - full_lse).masked_fill(
+        ~row_has_compressed_keys, float("-inf")
+    )
+
+    # The external window/sink mass can put every head's compressed mass below
+    # the FP32 normal range. A common per-row shift across heads
+    # preserves all relative teacher weights and cancels in the downstream L1
+    # normalization. CSA currently requires TP1, so no cross-rank MAX is needed.
+    row_max = log_compressed_mass.amax(dim=1, keepdim=True)
+    needs_rescale = torch.isfinite(row_max) & (row_max < math.log(torch.finfo(torch.float32).tiny))
+    common_shift = torch.where(needs_rescale, row_max, torch.zeros_like(row_max))
+    compressed_mass = torch.exp(log_compressed_mass - common_shift)
+    return conditional_probabilities * compressed_mass.unsqueeze(-1)
 
 
 def _normalize_indexer_teacher_target(
@@ -478,7 +614,12 @@ def _normalize_indexer_teacher_target(
     """L1-normalize teacher mass without changing the legacy DSA path."""
     if non_compressed_lse is None:
         return dsa_indexer_loss.normalize_indexer_target(target)
-    return target / target.sum(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+    row_mass = target.sum(dim=-1, keepdim=True)
+    # External teacher mass can legitimately make the compressed mass smaller
+    # than INDEXER_LOSS_EPS (or even float32 tiny). Only an exactly zero row is
+    # degenerate; keep it zero rather than imposing a numerical floor.
+    safe_row_mass = torch.where(row_mass > 0, row_mass, torch.ones_like(row_mass))
+    return target / safe_row_mass
 
 
 def _compute_index_scores(
@@ -503,25 +644,45 @@ def _compute_index_scores(
     Returns:
         index_scores: FP32 [batch, seqlen_q, seqlen_k], the index scores.
     """
-    # Compute attention scores: q @ k^T
-    # [seqlen_q, batch, index_n_heads, index_head_dim] @ [seqlen_k, batch, index_head_dim]^T
-    #   -> [seqlen_q, batch, index_n_heads, seqlen_k]
-    index_scores = torch.einsum('sbhd,tbd->sbht', q.float(), k.float())
+    sq, batch, n_heads, head_dim = q.shape
+    sk = k.size(0)
+    if sq == 0:
+        return torch.empty(batch, 0, sk, dtype=torch.float32, device=q.device)
+    k_fp32 = k.float()
 
-    # Optionally apply ReLU activation (used by DeepSeek V3.2, not GLM5).
-    if use_relu:
-        index_scores = torch.relu(index_scores)
+    # Chunk over seqlen_q to avoid materializing the full [sq, batch, heads, sk]
+    # fp32 tensor. Target 256 MiB per chunk to leave room for the output.
+    bytes_per_token = batch * n_heads * sk * 4
+    chunk_size = min(sq, max(1, 256 * 1024 * 1024 // max(1, bytes_per_token)))
+    needs_grad = torch.is_grad_enabled() and any(tensor.requires_grad for tensor in (q, weights, k))
+    if needs_grad:
+        score_chunks = []
+    else:
+        index_scores = torch.empty(sq, batch, sk, dtype=torch.float32, device=q.device)
 
-    # Weight each head by attention weights.
-    # [seqlen_q, batch, index_n_heads, seqlen_k] * [seqlen_q, batch, index_n_heads, 1]
-    #   -> [seqlen_q, batch, index_n_heads, seqlen_k]
-    index_scores = index_scores * weights.unsqueeze(-1)
-
-    # Sum across attention heads.
-    # [seqlen_q, batch, index_n_heads, seqlen_k] -> [seqlen_q, batch, seqlen_k]
-    index_scores = index_scores.sum(dim=2)
+    for start in range(0, sq, chunk_size):
+        end = min(start + chunk_size, sq)
+        # [chunk, batch, heads, sk]
+        scores = torch.einsum('sbhd,tbd->sbht', q[start:end].float(), k_fp32)
+        if use_relu:
+            scores.relu_()
+        # Top-k selection runs without gradients and can reuse the score buffer. When autograd
+        # is active, collect chunks so the returned scores retain their computation graph.
+        head_weights = weights[start:end].unsqueeze(-1)
+        if needs_grad:
+            scores = scores * head_weights
+        else:
+            scores.mul_(head_weights)
+        score_chunk = scores.sum(dim=2)
+        if needs_grad:
+            score_chunks.append(score_chunk)
+        else:
+            index_scores[start:end] = score_chunk
+        del scores
 
     # Transpose to [batch, seqlen_q, seqlen_k].
+    if needs_grad:
+        index_scores = torch.cat(score_chunks, dim=0)
     index_scores = index_scores.transpose(0, 1)
 
     return index_scores
@@ -574,6 +735,644 @@ def fused_qk_topk_naive(
         )
 
     return index_scores, topk_indices
+
+
+def _kpool_fp8_input(x: torch.Tensor) -> torch.Tensor:
+    """Match the indexer's FP32 Hadamard, BF16 rounding, and E4M3 power-of-two scale."""
+    if not x.numel():
+        return x.float()
+    assert hadamard_transform is not None, "fast_hadamard_transform is required for FP8 KPool."
+    x = hadamard_transform(x.float(), scale=x.shape[-1] ** -0.5).to(torch.bfloat16).float()
+    absmax = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-4)
+    scale = torch.exp2(torch.ceil(torch.log2(absmax / 448.0)))
+    return (x / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
+
+
+def _kpool_compress_keys(
+    k: torch.Tensor, gate_score: torch.Tensor, ape: torch.Tensor, pool_size: int
+) -> torch.Tensor:
+    """Softmax-weighted pool keys, accumulated in FP32 and returned in BF16.
+
+    Keys and gates are [tokens, batch, head_dim]; ape is [pool_size, head_dim].
+    Only complete pools are compressed. Query-local tails are appended separately.
+    """
+    seqlen, bsz, head_dim = k.shape
+    assert head_dim == ape.shape[1], f"head_dim {head_dim} != ape dim1 {ape.shape[1]}"
+    num_pools = seqlen // pool_size
+    # Drop the trailing incomplete pool from compression; its tokens are appended
+    # later via append_tail_to_topk (always_select_tail).
+    usable = num_pools * pool_size
+    # [num_pools, pool_size, batch, head_dim]
+    k_p = k[:usable].reshape(num_pools, pool_size, bsz, head_dim)
+    # gate_score: [seqlen, batch, head_dim] -> [num_pools, pool_size, batch, head_dim]
+    if gate_score is not None:
+        g = gate_score[:usable].reshape(num_pools, pool_size, bsz, head_dim).float()
+    else:
+        g = torch.zeros((num_pools, pool_size, bsz, head_dim), dtype=torch.float32, device=k.device)
+
+    # Per-dim softmax across the pool's slots: score[slot] = gate_score[slot] + ape[slot].
+    # ape: [pool_size, head_dim] -> broadcast over (num_pools, batch).
+    ape_f = ape.to(dtype=torch.float32, device=k.device)  # [pool_size, head_dim]
+    score = g + ape_f.unsqueeze(0).unsqueeze(2)  # [num_pools, pool_size, batch, head_dim]
+    # Numerically-stable per-dim softmax over dim=1 (the pool slot dim).
+    score_max = score.max(dim=1, keepdim=True).values
+    prob = torch.exp(score - score_max)
+    # weighted sum of k over pool slots: [num_pools, batch, head_dim]. Keep the
+    # numerator 4D ([num_pools, 1, batch, head_dim]) so it broadcasts cleanly
+    # against the 4D denom ([num_pools, 1, 1, head_dim]); a 3D numerator would
+    # left-pad and produce a spurious extra (num_pools) dimension.
+    k_f = k_p.float()
+    k_pooled = (prob * k_f).sum(dim=1, keepdim=True) / prob.sum(dim=1, keepdim=True).clamp(
+        min=1e-12
+    )
+    k_pooled = k_pooled.squeeze(1)  # [num_pools, batch, head_dim]
+    return k_pooled.to(torch.bfloat16)
+
+
+def _expand_pools_to_tokens(
+    pool_ids: torch.Tensor,
+    pool_valid: torch.Tensor,
+    topk_tokens: int,
+    pool_size: int,
+    pool_token_base: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Expand fixed-width pool IDs to token IDs, preserving -1 padding."""
+    assert pool_ids.ndim == 2 and pool_valid.shape == pool_ids.shape
+    assert pool_ids.shape[1] * pool_size == topk_tokens
+    if pool_token_base is None:
+        starts = pool_ids * pool_size
+    elif pool_token_base.numel():
+        starts = pool_token_base[pool_ids.clamp(min=0)]
+    else:
+        starts = torch.zeros_like(pool_ids)
+    offsets = torch.arange(pool_size, device=pool_ids.device)
+    tokens = starts.unsqueeze(-1) + offsets
+    tokens = tokens.masked_fill(~pool_valid.unsqueeze(-1), -1)
+    return tokens.reshape(pool_ids.shape[0], topk_tokens).to(torch.int32)
+
+
+def _append_tail_to_topk(
+    topk_result: torch.Tensor,
+    seq_lens: torch.Tensor,
+    pool_size: int,
+    tail_start_override: Optional[torch.Tensor] = None,
+    tail_count_override: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Append each query's incomplete causal pool, in global token coordinates."""
+    tail_count = (
+        seq_lens.to(torch.int32).remainder(pool_size)
+        if tail_count_override is None
+        else tail_count_override.to(torch.int32)
+    )
+    tail_start = (
+        seq_lens.to(torch.int32) - tail_count
+        if tail_start_override is None
+        else tail_start_override.to(torch.int32)
+    )
+    offsets = torch.arange(pool_size - 1, device=topk_result.device)
+    tail = tail_start[:, None] + offsets
+    tail = tail.masked_fill(offsets >= tail_count[:, None], -1).to(topk_result.dtype)
+    return torch.cat((topk_result, tail), dim=-1)
+
+
+def _fill_kpool_left_boundary(
+    token_topk: torch.Tensor, starts: torch.Tensor, ends: torch.Tensor, pool_size: int
+) -> torch.Tensor:
+    """Use unused expanded-pool slots for a left partial pool from an explicit mask."""
+    rows, width = token_topk.shape
+    complete_start = ((starts + pool_size - 1) // pool_size) * pool_size
+    complete_end = (ends // pool_size) * pool_size
+    has_complete_pool = complete_start < complete_end
+    left_end = torch.where(starts < ends, torch.minimum(complete_start, ends), starts)
+    left_count = (left_end - starts).clamp_min(0)
+    left_count = torch.minimum(
+        left_count,
+        torch.where(
+            has_complete_pool,
+            torch.full_like(left_count, pool_size - 1),
+            torch.full_like(left_count, pool_size),
+        ),
+    )
+
+    offsets = torch.arange(pool_size, device=token_topk.device, dtype=torch.int32)
+    left_tokens = starts[:, None].to(torch.int32) + offsets
+    left_valid = offsets[None, :] < left_count[:, None]
+
+    invalid = token_topk < 0
+    invalid_positions = torch.where(
+        invalid,
+        torch.arange(width, device=token_topk.device, dtype=torch.int32)[None, :],
+        torch.full((rows, width), width, device=token_topk.device, dtype=torch.int32),
+    )
+    fill_positions = invalid_positions.topk(k=min(pool_size, width), dim=-1, largest=False).values
+    fill_positions_safe = fill_positions.clamp_max(width - 1)
+    fill_valid = left_valid[:, : fill_positions.size(1)] & (fill_positions < width)
+    current = token_topk.gather(-1, fill_positions_safe)
+    values = torch.where(fill_valid, left_tokens[:, : fill_positions.size(1)], current)
+    return token_topk.scatter(-1, fill_positions_safe, values.to(token_topk.dtype))
+
+
+def _kpool_compress_keys_per_seg(
+    k: torch.Tensor,
+    gate_score: Optional[torch.Tensor],
+    ape: torch.Tensor,
+    pool_size: int,
+    cu_seqlens_kv: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compress complete pools within each packed segment.
+
+    Return pooled keys and their global starting token indices. Segment boundaries
+    need not be multiples of pool_size; a pool must never span two documents.
+    """
+    cu = cu_seqlens_kv.to(device=k.device, dtype=torch.int64)
+    sk, bsz, head_dim = k.shape
+    n_seg = cu.numel() - 1
+    max_pools = sk // pool_size
+    if max_pools == 0:
+        return (
+            k.new_empty((0, bsz, head_dim), dtype=torch.bfloat16),
+            torch.empty(0, device=k.device, dtype=torch.int64),
+        )
+
+    # Enumerate a fixed upper bound of complete pools and map each pool to its
+    # segment. Invalid slots stay allocated and are excluded from top-k below.
+    pools_per_segment = torch.div(cu[1:] - cu[:-1], pool_size, rounding_mode="floor")
+    pool_offsets = torch.cat(
+        (torch.zeros(1, device=k.device, dtype=torch.int64), pools_per_segment.cumsum(0))
+    )
+    pool_ids = torch.arange(max_pools, device=k.device, dtype=torch.int64)
+    segment_ids = torch.searchsorted(pool_offsets[1:], pool_ids, right=True).clamp_max(n_seg - 1)
+    pool_token_base = cu[segment_ids] + (pool_ids - pool_offsets[segment_ids]) * pool_size
+    pool_valid = pool_ids < pool_offsets[-1]
+    token_positions = pool_token_base.unsqueeze(-1) + torch.arange(pool_size, device=k.device)
+    token_positions = token_positions.clamp(0, sk - 1).reshape(-1)
+    pooled_gate = gate_score[token_positions] if gate_score is not None else None
+    k_pooled = _kpool_compress_keys(k[token_positions], pooled_gate, ape, pool_size)
+    pool_token_base = pool_token_base.masked_fill(~pool_valid, -1)
+    return k_pooled, pool_token_base
+
+
+def _pool_validity_from_token_mask(
+    mask: torch.Tensor, pool_token_base: torch.Tensor, pool_size: int, sk: int
+) -> torch.Tensor:
+    """Map token validity to complete-pool validity for KPool scoring."""
+    if mask.ndim not in (2, 3) or mask.shape[-1] != sk:
+        raise ValueError(
+            "KPool attention mask must have shape [sq, sk] or [batch, sq, sk], "
+            f"got {tuple(mask.shape)} for sk={sk}"
+        )
+    token_positions = pool_token_base.clamp_min(0).unsqueeze(-1) + torch.arange(
+        pool_size, device=mask.device
+    )
+    token_positions = token_positions.clamp_max(sk - 1)
+    if mask.ndim == 2:
+        token_valid = torch.gather(
+            torch.isfinite(mask).unsqueeze(1).expand(-1, pool_token_base.numel(), -1),
+            -1,
+            token_positions.unsqueeze(0).expand(mask.size(0), -1, -1),
+        )
+    else:
+        token_valid = torch.gather(
+            torch.isfinite(mask).unsqueeze(-2).expand(-1, -1, pool_token_base.numel(), -1),
+            -1,
+            token_positions.view(1, 1, -1, pool_size).expand(mask.size(0), mask.size(1), -1, -1),
+        )
+    pool_valid = token_valid.all(dim=-1)
+    return pool_valid & (pool_token_base >= 0)
+
+
+def _query_bounds_from_token_mask(mask: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return global valid key bounds for each query row of an explicit mask."""
+    valid = torch.isfinite(mask)
+    sk = mask.size(-1)
+    key_positions = torch.arange(sk, device=mask.device, dtype=torch.int64)
+    starts = key_positions.masked_fill(~valid, sk).amin(dim=-1)
+    ends = key_positions.masked_fill(~valid, -1).amax(dim=-1) + 1
+    has_valid = valid.any(dim=-1)
+    starts = starts.masked_fill(~has_valid, 0)
+    ends = ends.masked_fill(~has_valid, 0)
+    return starts, ends
+
+
+def _expand_query_bounds_for_batch(bounds: torch.Tensor, batch: int, seqlen: int) -> torch.Tensor:
+    """Normalize explicit-mask bounds to [batch, seqlen] without materializing masks."""
+    if bounds.ndim == 1:
+        if bounds.numel() != seqlen:
+            raise ValueError(f"Expected {seqlen} query bounds, got {bounds.numel()}.")
+        return bounds.unsqueeze(0).expand(batch, -1)
+    if bounds.ndim == 2 and bounds.shape == (batch, seqlen):
+        return bounds
+    raise ValueError(
+        f"Expected query bounds with shape [{seqlen}] or [{batch}, {seqlen}], "
+        f"got {tuple(bounds.shape)}."
+    )
+
+
+def _kpool_explicit_mask_pool_phase(mask: torch.Tensor, pool_size: int) -> torch.Tensor:
+    """Return the pool-grid phase of each sample's first valid key in an explicit mask.
+
+    A key that no query row can see is padding, so the first valid key is the first key
+    visible to any row: one value for a shared [sq, sk] mask, or [batch] for a
+    [batch, sq, sk] mask. The Hugging Face reference KPool indexer starts pools at that
+    key; earlier pools are invalid, so only its offset modulo pool_size matters. Samples
+    without a visible key get phase 0. Computed on device without a host sync.
+    """
+    sk = mask.size(-1)
+    key_visible = torch.isfinite(mask).any(dim=-2)
+    positions = torch.arange(sk, device=mask.device, dtype=torch.int64).expand_as(key_visible)
+    first_key = positions.masked_fill(~key_visible, sk).amin(dim=-1)
+    return first_key.masked_fill(first_key == sk, 0).remainder(pool_size)
+
+
+def _shift_kpool_explicit_mask_inputs(
+    k: torch.Tensor, gate_score: Optional[torch.Tensor], mask: torch.Tensor, phase: torch.Tensor
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    """Shift each sample's key axis left by its pool phase: x'[t] = x[t + phase].
+
+    Keys and gates are [keys, batch, dim]; the mask is [sq, sk] or [batch, sq, sk] and
+    phase matches its leading shape. Positions past the last key get zero keys and
+    gates and are masked, so they only belong to invalid pools. A zero phase is an
+    exact identity.
+    """
+    sk, batch = k.shape[:2]
+    positions = torch.arange(sk, device=k.device, dtype=torch.int64)
+    source = positions + phase.unsqueeze(-1)
+    in_range = source < sk
+    source = source.clamp_max(sk - 1)
+    shifted_mask = torch.gather(mask, -1, source.unsqueeze(-2).expand_as(mask))
+    shifted_mask = shifted_mask.masked_fill(~in_range.unsqueeze(-2), float("-inf"))
+
+    key_source = source.reshape(-1, sk).t().expand(sk, batch).unsqueeze(-1)
+    key_in_range = in_range.reshape(-1, sk).t().expand(sk, batch).unsqueeze(-1)
+
+    def shift(x: torch.Tensor) -> torch.Tensor:
+        shifted = torch.gather(x, 0, key_source.expand(-1, -1, x.size(-1)))
+        return shifted.masked_fill(~key_in_range, 0)
+
+    return shift(k), shift(gate_score) if gate_score is not None else None, shifted_mask
+
+
+_KPOOL_SCORE_CHUNK_BYTES = 2 * 1024 * 1024 * 1024
+
+
+@torch.no_grad()
+def _kpool_topk_from_score_chunks(
+    q: torch.Tensor,
+    k_pooled: torch.Tensor,
+    weights: torch.Tensor,
+    index_topk: int,
+    pool_size: int,
+    pool_exists: Optional[torch.Tensor],
+    mask: Optional[torch.Tensor],
+    varlen_starts: Optional[torch.Tensor],
+    varlen_ends: Optional[torch.Tensor],
+    key_positions: Optional[torch.Tensor],
+    pool_token_base: torch.Tensor,
+    sk: int,
+    use_relu: bool,
+) -> torch.Tensor:
+    """Compute KPool scores and selection in query chunks.
+
+    KPool selection is discrete and runs under ``no_grad``. Only the fixed-width pool IDs
+    are retained, not the full ``[batch, query, pool]`` score tensor.
+    """
+    sq, batch, n_heads, _ = q.shape
+    num_pools = k_pooled.size(0)
+    budget = index_topk // pool_size
+    pool_topk = torch.full((batch, sq, budget), -1, dtype=torch.int64, device=q.device)
+    if sq == 0 or budget == 0 or num_pools == 0:
+        return pool_topk
+
+    bytes_per_token = batch * n_heads * num_pools * 4
+    chunk_size = min(sq, max(1, _KPOOL_SCORE_CHUNK_BYTES // max(1, bytes_per_token)))
+    select_k = min(budget, num_pools)
+    k_fp32 = k_pooled.float()
+    pool_exists_mask = pool_exists.view(1, 1, -1) if pool_exists is not None else None
+
+    for start in range(0, sq, chunk_size):
+        end = min(start + chunk_size, sq)
+        scores = torch.einsum('sbhd,tbd->sbht', q[start:end].float(), k_fp32)
+        if use_relu:
+            scores.relu_()
+        scores.mul_(weights[start:end].unsqueeze(-1))
+        score_chunk = scores.sum(dim=2).transpose(0, 1)
+        del scores
+
+        if varlen_starts is not None:
+            valid = dsa_masking.build_valid_mask_from_starts_ends(
+                varlen_starts[start:end], varlen_ends[start:end], key_positions
+            )
+            score_chunk.masked_fill_(~valid.unsqueeze(0), float('-inf'))
+        elif mask is not None:
+            mask_chunk = mask[start:end] if mask.ndim == 2 else mask[:, start:end]
+            pool_valid = _pool_validity_from_token_mask(mask_chunk, pool_token_base, pool_size, sk)
+            score_chunk.masked_fill_(~pool_valid, float('-inf'))
+        if pool_exists_mask is not None:
+            score_chunk.masked_fill_(~pool_exists_mask, float('-inf'))
+
+        topk_scores, topk_indices = score_chunk.topk(select_k, dim=-1)
+        topk_indices.masked_fill_(topk_scores == float('-inf'), -1)
+        pool_topk[:, start:end, :select_k] = topk_indices
+
+    return pool_topk
+
+
+def _mask_topk_tokens_with_token_mask(
+    topk_indices: torch.Tensor, mask: torch.Tensor
+) -> torch.Tensor:
+    """Remove expanded KPool tokens that are invalid in an explicit token mask."""
+    token_valid = torch.isfinite(mask)
+    if token_valid.ndim == 2:
+        token_valid = token_valid.unsqueeze(0)
+    if token_valid.size(0) == 1 and topk_indices.size(0) != 1:
+        token_valid = token_valid.expand(topk_indices.size(0), -1, -1)
+    token_ids = topk_indices.clamp_min(0).to(torch.long)
+    selected_valid = torch.gather(token_valid, -1, token_ids)
+    return topk_indices.masked_fill((topk_indices < 0) | ~selected_valid, -1)
+
+
+def fused_qk_topk_kpool(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    index_topk: int,
+    pool_size: int,
+    gate_score: torch.Tensor,
+    ape: torch.Tensor,
+    mask: Optional[torch.Tensor] = None,
+    varlen_starts: Optional[torch.Tensor] = None,
+    varlen_ends: Optional[torch.Tensor] = None,
+    key_positions: Optional[torch.Tensor] = None,
+    cu_seqlens_kv: Optional[torch.Tensor] = None,
+    use_relu: bool = True,
+    always_select_tail: bool = True,
+    fp8_indexer: bool = False,
+    rotate_activation_enabled: bool = False,
+    return_index_scores: bool = True,
+):
+    """Select complete causal pools and append each query's incomplete tail.
+
+    q is [queries, batch, heads, dim], k/gate_score are [keys, batch, dim],
+    and weights are [queries, batch, heads]. Packed bounds use global token
+    coordinates. Output indices are [batch, queries, index_topk + pool_size - 1]
+    when always_select_tail is enabled, with -1 for unused slots.
+    Set return_index_scores=False to select in query chunks without retaining scores.
+
+    Without packing, an explicit mask starts the pool grid at each sample's first
+    valid key, as the Hugging Face reference KPool indexer (transformers v5.16.1,
+    Glm5NextTextIndexer) does. That key is the first one visible to any query
+    row of the sample's [batch, sq, sk] mask, or of a shared [sq, sk] mask; earlier
+    keys are padding. Index scores use the same grid: pool c covers keys from
+    phase + c * pool_size, where phase is the first valid key modulo pool_size.
+    Explicit-mask support:
+
+    - Contiguous left and/or right padding with causal rows: HF parity. Padded query
+      rows must be fully masked. A mask that lets padded rows see every key hides
+      the padding, so pools keep the global grid.
+    - Masks with gaps, sliding windows or row-dependent starts: tokens stay inside
+      the mask, but leading partial pools only use unused slots and there is no HF
+      parity claim.
+    - Packed THD (cu_seqlens_kv) restarts pools per document; no mask and varlen
+      bounds use the global grid. Neither is shifted.
+
+    Model-level left padding is unsupported: causal DSA layers ignore the attention
+    mask and treat padded tokens as real keys.
+    """
+    sk = k.size(0)
+    if q.size(0) == 0:
+        # Empty packed-CP ranks still need a fixed-width index tensor; reshape
+        # with an inferred dimension is ambiguous when there are no query rows.
+        width = index_topk + (pool_size - 1 if always_select_tail else 0)
+        scores = q.new_empty((q.size(1), 0, sk // pool_size), dtype=torch.float32)
+        indices = torch.empty((q.size(1), 0, width), dtype=torch.int32, device=q.device)
+        return scores if return_index_scores else None, indices
+
+    # Packed pools restart at each document boundary.
+    use_per_seg = cu_seqlens_kv is not None and cu_seqlens_kv.numel() >= 2
+    # Explicit masks pool from each sample's first valid key. Select on a key axis
+    # shifted by its pool phase, then map tokens back and mask with the caller's mask.
+    token_mask = mask
+    pool_phase = None
+    explicit_mask = mask is not None and mask.ndim in (2, 3) and mask.size(-1) == sk
+    if explicit_mask and not use_per_seg and sk > 0:
+        pool_phase = _kpool_explicit_mask_pool_phase(mask, pool_size)
+        k, gate_score, mask = _shift_kpool_explicit_mask_inputs(k, gate_score, mask, pool_phase)
+    if use_per_seg:
+        k_pooled, pool_token_base = _kpool_compress_keys_per_seg(
+            k, gate_score, ape, pool_size, cu_seqlens_kv
+        )
+        num_pools = k_pooled.size(0)
+    else:
+        num_pools = sk // pool_size
+        k_pooled = _kpool_compress_keys(k, gate_score, ape, pool_size)
+        pool_token_base = torch.arange(num_pools, device=k.device, dtype=torch.int64) * pool_size
+
+    if fp8_indexer:
+        q, k_pooled = _kpool_fp8_input(q), _kpool_fp8_input(k_pooled)
+    elif rotate_activation_enabled:
+        q = rotate_activation(q)
+        if k_pooled.numel():
+            k_pooled = rotate_activation(k_pooled)
+    # A pool is causal only when its final token is within the query's bounds.
+    pool_exists = pool_token_base >= 0
+    pool_positions = pool_token_base.clamp_min(0) + (pool_size - 1)
+    eff_key_positions = (
+        key_positions[pool_positions] if key_positions is not None else pool_positions
+    )
+    v_starts, v_ends, k_pos = dsa_masking.normalize_varlen_bounds(
+        mask=mask,
+        varlen_starts=varlen_starts,
+        varlen_ends=varlen_ends,
+        key_positions=eff_key_positions,
+        sk=num_pools,
+        device=q.device,
+    )
+    if return_index_scores:
+        index_scores = _compute_index_scores(q, weights, k_pooled, use_relu=use_relu)
+        if v_starts is not None:
+            index_scores = dsa_masking.apply_starts_ends_mask_to_scores(
+                index_scores, v_starts, v_ends, k_pos
+            )
+        elif mask is not None:
+            assert mask.dtype == index_scores.dtype, "Mask dtype must match index scores dtype"
+            pool_exists = pool_exists & _pool_validity_from_token_mask(
+                mask, pool_token_base, pool_size, sk
+            )
+        index_scores = index_scores.masked_fill(~pool_exists, float("-inf"))
+
+        # Keep the selection width fixed, including when fewer causal pools exist.
+        budget = index_topk // pool_size
+        select_k = min(budget, num_pools)
+        if select_k > 0:
+            topk_scores, pool_topk = index_scores.topk(select_k, dim=-1)
+            # [batch, seqlen_q, select_k] -> mask invalid pools
+            pool_topk = pool_topk.masked_fill(topk_scores == float("-inf"), -1)
+        else:
+            pool_topk = torch.empty(
+                index_scores.shape[:-1] + (0,), dtype=torch.int64, device=index_scores.device
+            )
+        if pool_topk.shape[-1] < budget:
+            pad = torch.full(
+                index_scores.shape[:-1] + (budget - pool_topk.shape[-1],),
+                -1,
+                dtype=torch.int64,
+                device=index_scores.device,
+            )
+            pool_topk = torch.cat([pool_topk, pad], dim=-1)
+    else:
+        if mask is not None:
+            assert mask.dtype == torch.float32, "mask dtype must be float32"
+        index_scores = None
+        pool_topk = _kpool_topk_from_score_chunks(
+            q=q,
+            k_pooled=k_pooled,
+            weights=weights,
+            index_topk=index_topk,
+            pool_size=pool_size,
+            pool_exists=pool_exists if use_per_seg else None,
+            mask=mask,
+            varlen_starts=v_starts,
+            varlen_ends=v_ends,
+            key_positions=k_pos,
+            pool_token_base=pool_token_base,
+            sk=sk,
+            use_relu=use_relu,
+        )
+
+    # Expand [batch * queries, pools] to a fixed token budget.
+    rows = pool_topk.shape[0] * pool_topk.shape[1]
+    pool_flat = pool_topk.reshape(rows, -1)
+    pool_valid = pool_flat >= 0
+    # Clamp invalid ids to 0 for the arithmetic, restore -1 via the where mask.
+    safe_pool = pool_flat.clamp(min=0)
+    token_topk = _expand_pools_to_tokens(
+        safe_pool,
+        pool_valid,
+        index_topk,
+        pool_size,
+        pool_token_base=pool_token_base if use_per_seg else None,
+    )
+    # token_topk is [rows, index_topk]; reshape back to [batch, seqlen_q, index_topk].
+    token_topk = token_topk.reshape(pool_topk.shape[0], pool_topk.shape[1], index_topk)
+
+    if always_select_tail:
+        # Pool phase is query-local, never the final length of the packed sample.
+        sq, batch = q.shape[:2]
+        if v_ends is not None:
+            ends = v_ends
+        elif mask is not None:
+            mask_starts, ends = _query_bounds_from_token_mask(mask)
+        else:
+            ends = torch.arange(1, sq + 1, device=q.device)
+        if v_starts is not None:
+            starts = v_starts
+        elif mask is not None:
+            starts = mask_starts
+        elif cu_seqlens_kv is not None:
+            cu = cu_seqlens_kv.to(device=q.device, dtype=torch.int64)
+            starts = cu[torch.searchsorted(cu[1:], ends - 1, right=True)]
+        else:
+            starts = torch.zeros_like(ends)
+        lengths = ends - starts
+        if mask is not None and v_starts is None:
+            # Pools are aligned to the shifted key axis. Fill a leading partial pool, which
+            # only a row starting off the grid has, into unused expanded-pool slots, then
+            # append the trailing tail on the same grid.
+            starts = _expand_query_bounds_for_batch(starts, batch, sq).to(
+                device=token_topk.device, dtype=torch.int64
+            )
+            ends = _expand_query_bounds_for_batch(ends, batch, sq).to(
+                device=token_topk.device, dtype=torch.int64
+            )
+            token_topk = _fill_kpool_left_boundary(
+                token_topk.reshape(rows, -1), starts.reshape(-1), ends.reshape(-1), pool_size
+            ).reshape(batch, sq, -1)
+            complete_end = (ends // pool_size) * pool_size
+            tail_starts = complete_end
+            tail_counts = (ends - tail_starts).clamp_min(0).clamp_max(pool_size - 1)
+        else:
+            starts = _expand_query_bounds_for_batch(starts, batch, sq)
+            ends = _expand_query_bounds_for_batch(ends, batch, sq)
+            lengths = ends - starts
+            tail_starts = ends - lengths.remainder(pool_size)
+            tail_counts = None
+        token_topk = _append_tail_to_topk(
+            token_topk.reshape(rows, -1),
+            lengths.reshape(-1),
+            pool_size,
+            tail_start_override=tail_starts.reshape(-1),
+            tail_count_override=tail_counts.reshape(-1) if tail_counts is not None else None,
+        ).reshape(batch, sq, -1)
+
+    if pool_phase is not None:
+        phase = pool_phase.view(-1, 1, 1).to(token_topk.dtype)
+        token_topk = torch.where(token_topk >= 0, token_topk + phase, token_topk)
+    if token_mask is not None:
+        token_topk = _mask_topk_tokens_with_token_mask(token_topk, token_mask)
+
+    return index_scores, token_topk
+
+
+def _merge_topk_scores(
+    running_scores: Optional[torch.Tensor],
+    running_indices: Optional[torch.Tensor],
+    block_scores: torch.Tensor,
+    block_indices: torch.Tensor,
+    topk_k: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Merge two candidate top-k sets into an exact top-k set."""
+    if running_scores is None or running_indices is None:
+        return block_scores, block_indices
+
+    merged_scores = torch.cat((running_scores, block_scores), dim=-1)
+    merged_indices = torch.cat((running_indices, block_indices), dim=-1)
+    keep_k = min(topk_k, merged_scores.size(-1))
+    keep = merged_scores.topk(keep_k, dim=-1)[1]
+    running_scores = torch.gather(merged_scores, -1, keep)
+    running_indices = torch.gather(merged_indices, -1, keep)
+    return running_scores, running_indices
+
+
+def fused_qk_topk_chunked(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    index_topk: int,
+    mask: Optional[torch.Tensor] = None,
+    key_chunk_size: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact top-k routing over key chunks.
+
+    Returns the exact same top-k result as the dense implementation, but avoids materializing the
+    full score tensor when `key_chunk_size` is set.
+    """
+    sk = k.size(0)
+    topk_k = min(index_topk, sk)
+    if key_chunk_size is None or key_chunk_size <= 0 or key_chunk_size >= sk:
+        index_scores, topk_indices = fused_qk_topk_naive(q, k, weights, index_topk, mask)
+        topk_scores = torch.gather(index_scores, -1, topk_indices)
+        return topk_scores, topk_indices
+
+    running_scores = None
+    running_indices = None
+    for k_start in range(0, sk, key_chunk_size):
+        k_end = min(k_start + key_chunk_size, sk)
+        block_scores = _compute_index_scores(q, weights, k[k_start:k_end])
+        if mask is not None:
+            block_mask = mask[..., k_start:k_end]
+            assert (
+                block_mask.dtype == block_scores.dtype
+            ), "Mask dtype must match index scores dtype"
+            block_scores = block_scores + block_mask
+
+        block_topk_k = min(topk_k, k_end - k_start)
+        block_scores, block_indices = block_scores.topk(block_topk_k, dim=-1)
+        block_indices = block_indices + k_start
+        running_scores, running_indices = _merge_topk_scores(
+            running_scores, running_indices, block_scores, block_indices, topk_k
+        )
+
+    return running_scores, running_indices
 
 
 def fwd_fused_indexer_loss_naive(
@@ -759,13 +1558,15 @@ def bwd_fused_indexer_loss_naive(
     if calculate_per_token_loss:
         grad_kl_per_row = grad_kl_div
     else:
+        # A device-side fill rather than a host tensor upload: this backward is recorded into
+        # CUDA graphs, where a copy from pageable host memory raises.
         valid_row_count = (
             query_valid_rows.sum().to(
                 dtype=torch.float32, device=attention_scores_normalized.device
             )
             if query_valid_rows is not None
-            else torch.tensor(
-                float(b * sq), dtype=torch.float32, device=attention_scores_normalized.device
+            else torch.full(
+                (), float(b * sq), dtype=torch.float32, device=attention_scores_normalized.device
             )
         ).clamp_min(1.0)
         grad_kl_per_row = grad_kl_div / valid_row_count  # scalar value for each real row
@@ -778,11 +1579,12 @@ def bwd_fused_indexer_loss_naive(
             dtype=grad_kl_per_element.dtype
         )
 
-    # For KL(target || softmax(logits)), the exact logit gradient is predict - target.
-    # Computing it through -target / (predict + eps) incorrectly suppresses gradients when
-    # valid predicted probabilities are smaller than eps.
+    # For KL(target || softmax(logits)), the exact logit gradient is
+    # predict * target.sum(-1) - target. Positive teacher rows are L1-normalized,
+    # while a fully masked zero-mass row must have zero gradient.
+    attention_target_mass = attention_scores_normalized.sum(dim=-1, keepdim=True)
     grad_index_scores_logits = (
-        index_scores_softmax - attention_scores_normalized
+        index_scores_softmax * attention_target_mass - attention_scores_normalized
     ) * grad_kl_per_element
     del index_scores_softmax, attention_scores_normalized
 
@@ -810,36 +1612,49 @@ def bwd_fused_indexer_loss_naive(
     grad_weighted_scores = grad_index_scores.unsqueeze(2)  # [sq, b, 1, sk]
     del grad_index_scores
 
-    # Compute forward values needed for backward
-    scores = torch.einsum('sbhd,tbd->sbht', q.float(), k.float())  # [sq, b, h, sk]
+    # Chunk over seqlen_q to avoid materializing the full [sq, b, h, sk] fp32 tensor.
+    sq_q, b_q, h_q, d_q = q.shape
+    if sq_q == 0:
+        return (torch.zeros_like(q), torch.zeros_like(weights), torch.zeros_like(k))
+    k_fp32 = k.float()
+    bytes_per_token = b_q * h_q * sk * 4
+    chunk_size = min(sq_q, max(1, 1024 * 1024 * 1024 // max(1, bytes_per_token)))
 
-    # Backward through multiplication by weights (with optional ReLU).
-    if use_relu:
-        scores_for_weights = torch.relu(scores)
-        relu_mask = scores > 0
-    else:
-        scores_for_weights = scores
-        relu_mask = None
-    del scores
+    grad_q = torch.empty(sq_q, b_q, h_q, d_q, dtype=torch.float32, device=q.device)
+    grad_weights = torch.empty(sq_q, b_q, h_q, dtype=torch.float32, device=q.device)
+    grad_k = torch.zeros(sk, b_q, d_q, dtype=torch.float32, device=q.device)
 
-    # ∂L/∂weights = grad * scores_for_weights (sum over sk)
-    grad_weights = (grad_weighted_scores * scores_for_weights).sum(dim=-1)  # [sq, b, h]
+    for start in range(0, sq_q, chunk_size):
+        end = min(start + chunk_size, sq_q)
+        q_chunk = q[start:end]  # [chunk, b, h, d]
+        gw_chunk = grad_weighted_scores[start:end]  # [chunk, b, 1, sk]
+        w_chunk = weights[start:end]  # [chunk, b, h]
 
-    # ∂L/∂scores = grad * weights
-    grad_scores = grad_weighted_scores * weights.unsqueeze(-1)  # [sq, b, h, sk]
-    del grad_weighted_scores, scores_for_weights
+        # Forward scores for this chunk: [chunk, b, h, sk]
+        scores_chunk = torch.einsum('sbhd,tbd->sbht', q_chunk.float(), k_fp32)
+        if use_relu:
+            relu_mask_chunk = scores_chunk > 0
+            scores_chunk.relu_()
+        else:
+            relu_mask_chunk = None
 
-    # Backward through ReLU (skip when use_relu=False)
-    if use_relu:
-        grad_scores = grad_scores * relu_mask.float()
-        del relu_mask
+        # ∂L/∂weights = grad * scores (sum over sk)
+        grad_weights[start:end] = (gw_chunk * scores_chunk).sum(dim=-1)
+        del scores_chunk
 
-    # Backward through einsum 'sbhd,tbd->sbht'
-    # ∂L/∂q = einsum('sbht,tbd->sbhd', grad_scores, k)
-    grad_q = torch.einsum('sbht,tbd->sbhd', grad_scores, k.float())  # [sq, b, h, d]
-    # ∂L/∂k = einsum('sbht,sbhd->tbd', grad_scores, q)
-    grad_k = torch.einsum('sbht,sbhd->tbd', grad_scores, q.float())  # [sk, b, d]
-    del grad_scores
+        # ∂L/∂scores = grad * weights: [chunk, b, h, sk]
+        grad_scores_chunk = gw_chunk * w_chunk.unsqueeze(-1)
+        if use_relu:
+            grad_scores_chunk.masked_fill_(~relu_mask_chunk, 0.0)
+            del relu_mask_chunk
+
+        # ∂L/∂q = einsum('sbht,tbd->sbhd', grad_scores, k)
+        grad_q[start:end] = torch.einsum('sbht,tbd->sbhd', grad_scores_chunk, k_fp32)
+        # ∂L/∂k = einsum('sbht,sbhd->tbd', grad_scores, q)  (accumulate)
+        grad_k += torch.einsum('sbht,sbhd->tbd', grad_scores_chunk, q_chunk.float())
+        del grad_scores_chunk
+
+    del grad_weighted_scores
 
     return grad_q.to(q.dtype), grad_weights.to(weights.dtype), grad_k.to(k.dtype)
 
@@ -1037,10 +1852,16 @@ class DSAIndexerLossAutoScaler(torch.autograd.Function):
             raise TypeError("DSAIndexerLossAutoScaler.set_loss_scale requires a torch.Tensor.")
         scale = scale.detach()
 
-        if DSAIndexerLossAutoScaler.main_loss_backward_scale is None:
+        current = DSAIndexerLossAutoScaler.main_loss_backward_scale
+        if current is None:
             DSAIndexerLossAutoScaler.main_loss_backward_scale = scale
+        elif current.numel() == 1 and scale.numel() == 1:
+            # A backward that ran before the first scale was set (the eager passes of a CUDA
+            # graph capture at the first iteration) created the default as a 0-dim tensor, and
+            # a captured backward keeps its address; the training loop's scale has shape [1].
+            current.copy_(scale.reshape(current.shape))
         else:
-            DSAIndexerLossAutoScaler.main_loss_backward_scale.copy_(scale)
+            current.copy_(scale)
 
 
 @dataclass
@@ -1234,6 +2055,33 @@ def _dsa_weights_projection_fp32(x: torch.Tensor, indexer: torch.nn.Module) -> t
     return _DSAWeightsProjection.apply(x, weight, linear, indexer)
 
 
+def _validate_dsa_kpool_config(config: TransformerConfig) -> None:
+    """Validate KPool invariants for direct Python API construction as well as config parsing."""
+    pool_size = getattr(config, "dsa_indexer_kpool", 1)
+    if pool_size < 1:
+        raise ValueError(f"dsa_indexer_kpool must be positive, got {pool_size}.")
+    if pool_size == 1:
+        return
+
+    index_topk = getattr(config, "dsa_indexer_topk", None)
+    if index_topk is None:
+        raise ValueError("dsa_indexer_topk must be set when dsa_indexer_kpool is greater than 1.")
+    if index_topk < 1:
+        raise ValueError(
+            "dsa_indexer_topk must be positive when dsa_indexer_kpool is greater than 1."
+        )
+    if index_topk % pool_size != 0:
+        raise ValueError(
+            "dsa_indexer_topk must be divisible by dsa_indexer_kpool for pool selection; "
+            f"got topk={index_topk}, kpool={pool_size}."
+        )
+    if (getattr(config, "dsa_indexer_loss_coeff", None) or 0.0) > 0:
+        raise ValueError(
+            "DSA indexer loss is not supported with kpool selection; set "
+            "dsa_indexer_loss_coeff=0 or dsa_indexer_kpool=1."
+        )
+
+
 class DSAIndexer(MegatronModule):
     """
     DSA Lightning Indexer for DeepSeek Sparse Attention.
@@ -1244,6 +2092,94 @@ class DSAIndexer(MegatronModule):
     Reference:
         https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L431-L480
     """
+
+    @classmethod
+    def estimate_flops(
+        cls,
+        config: TransformerConfig,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Estimate one indexer execution, optionally including its loss-dependent backward.
+
+        Detached inputs require no projection dgrad. With loss enabled, projections
+        cost fwd + wgrad and scoring costs dense fwd plus dense or sparse dq/dk.
+        Do not apply the ordinary x3 multiplier when include_backward is true.
+        """
+        total_tokens = total_real_tokens_in_batch
+        seqlen_squared_sum = seqlen_squared_sum_in_batch
+        dsa_indexer_loss_enabled = (config.dsa_indexer_loss_coeff or 0) > 0
+        hidden_size = config.hidden_size
+        q_lora_rank = config.q_lora_rank
+        n_heads = config.dsa_indexer_n_heads
+        head_dim = config.dsa_indexer_head_dim
+        dsa_indexer_use_sparse_loss = config.dsa_indexer_use_sparse_loss
+        dsa_indexer_topk = config.dsa_indexer_topk
+        dsa_indexer_kpool = config.dsa_indexer_kpool
+        if dsa_indexer_kpool > 1:
+            if dsa_indexer_loss_enabled:
+                raise ValueError(
+                    "KPool FLOPs require indexer loss to be disabled, as in DSAttention."
+                )
+            if (
+                dsa_indexer_topk is None
+                or dsa_indexer_topk <= 0
+                or dsa_indexer_topk % dsa_indexer_kpool
+            ):
+                raise ValueError("KPool FLOPs require a positive top-k divisible by the pool size.")
+        if q_lora_rank is None:
+            # Mirrors DSAIndexer's own fallback when the model has no q lora rank.
+            q_lora_rank = hidden_size
+        index_dim = n_heads * head_dim
+        token_linear = (
+            q_lora_rank * index_dim  # wq_b
+            + hidden_size * head_dim  # wk
+            + hidden_size * n_heads  # weights_proj
+        )
+        # Scoring each query against every past token under a causal mask (/2).
+        core = index_dim / 2
+        fma_expansion_factor = 2
+        core_expansion: float
+        if not (include_backward and dsa_indexer_loss_enabled):
+            token_expansion, core_expansion = 1, 1
+        else:
+            # Projections: fwd + wgrad (input is detached, no dgrad).
+            token_expansion = 2
+            # Scoring: dense fwd + dq + dk, where dq/dk cover only the top-k pairs
+            # under the sparse KL loss (see docstring).
+            sparse_core_scale = (
+                _dsa_sparse_core_scale(total_tokens, seqlen_squared_sum, dsa_indexer_topk)
+                if dsa_indexer_use_sparse_loss
+                else 1.0
+            )
+            core_expansion = 1 + 2 * sparse_core_scale
+        token_linear = token_expansion * fma_expansion_factor * token_linear
+        core = core_expansion * fma_expansion_factor * core
+        if dsa_indexer_kpool > 1:
+            indexer_scale = compression_scale = 0.0
+            if total_tokens > 0 and seqlen_squared_sum > 0:
+                mean_seqlen = seqlen_squared_sum / total_tokens
+                length = math.floor(mean_seqlen)
+                fraction = mean_seqlen - length
+                pool_size = dsa_indexer_kpool
+                pools, next_pools = length // pool_size, (length + 1) // pool_size
+                dense_pairs = length * (length + 1) / 2 + fraction * (length + 1)
+                indexer_scale = _dsa_kpool_pairs(mean_seqlen, pool_size) / dense_pairs
+                compression_scale = (
+                    pool_size * (pools + fraction * (next_pools - pools)) / mean_seqlen
+                )
+            # Gate on every token; one FMA per key component in complete pools.
+            token_linear += 2 * head_dim * (hidden_size + compression_scale)
+            core *= indexer_scale
+        return total_tokens * token_linear + seqlen_squared_sum * core
+
+    def _projection_quantization_context(self, *, is_init: bool = False):
+        """Use the enclosing quantization context only when explicitly enabled."""
+        if not self.config.dsa_indexer_qk_proj_use_quantization:
+            return get_fp8_disabled_context(self.config, is_init=is_init)
+        return nullcontext()
 
     def __init__(
         self,
@@ -1259,6 +2195,7 @@ class DSAIndexer(MegatronModule):
             pg_collection (ProcessGroupCollection, optional): Process groups for the indexer.
         """
         super().__init__(config=config)
+        _validate_dsa_kpool_config(config)
         self.hidden_size = self.config.hidden_size
         self.qk_pos_emb_head_dim = self.config.qk_pos_emb_head_dim
         self.q_lora_rank = (
@@ -1274,11 +2211,18 @@ class DSAIndexer(MegatronModule):
         self.softmax_scale: float = self.index_head_dim**-0.5
 
         if pg_collection is None:
+            warn_global_process_group_fallback(type(self).__name__)
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
         self.pg_collection = pg_collection
 
         # Initialize Position Embedding.
-        if self.config.rope_type == 'rope':
+        # NoPE (qk_pos_emb_head_dim == 0, e.g. GLM-5.3-Flash indexer): skip the
+        # rotary embedding entirely; constructing it with dim=0 yields empty
+        # inv_freq / NaN, and the forward path skips RoPE split/apply.
+        self.use_rope = self.qk_pos_emb_head_dim > 0
+        if not self.use_rope:
+            self.rotary_pos_emb = None
+        elif self.config.rope_type == 'rope':
             self.rotary_pos_emb = RotaryEmbedding(
                 self.qk_pos_emb_head_dim,
                 rotary_percent=self.config.rotary_percent,
@@ -1303,29 +2247,30 @@ class DSAIndexer(MegatronModule):
                 f'"yarn"'
             )
 
-        self.linear_wq_b = build_module(
-            submodules.linear_wq_b,
-            self.q_lora_rank,
-            self.index_n_heads * self.index_head_dim,
-            config=self.config,
-            init_method=self.config.init_method,
-            bias=False,
-            skip_bias_add=False,
-            skip_weight_param_allocation=False,
-            parallel_mode="duplicated",
-        )
-
-        self.linear_wk = build_module(
-            submodules.linear_wk,
-            self.hidden_size,
-            self.index_head_dim,
-            config=self.config,
-            init_method=self.config.init_method,
-            bias=False,
-            skip_bias_add=False,
-            skip_weight_param_allocation=False,
-            parallel_mode="duplicated",
-        )
+        # Query/key projections follow the enclosing quantization policy unless opted out.
+        with self._projection_quantization_context(is_init=True):
+            self.linear_wq_b = build_module(
+                submodules.linear_wq_b,
+                self.q_lora_rank,
+                self.index_n_heads * self.index_head_dim,
+                config=self.config,
+                init_method=self.config.init_method,
+                bias=False,
+                skip_bias_add=False,
+                skip_weight_param_allocation=False,
+                parallel_mode="duplicated",
+            )
+            self.linear_wk = build_module(
+                submodules.linear_wk,
+                self.hidden_size,
+                self.index_head_dim,
+                config=self.config,
+                init_method=self.config.init_method,
+                bias=False,
+                skip_bias_add=False,
+                skip_weight_param_allocation=False,
+                parallel_mode="duplicated",
+            )
 
         k_norm_config = copy.copy(self.config)
         k_norm_config.normalization = "LayerNorm"
@@ -1356,10 +2301,57 @@ class DSAIndexer(MegatronModule):
                 parallel_mode="duplicated",
             )
         self._weights_proj_te_gemm_supported: Optional[bool] = None
+
+        # Pool compression uses replicated per-token gates and slot-position biases.
+        self.index_kpool = self.config.dsa_indexer_kpool
+        self.index_kpool_use_quantization = self.config.dsa_indexer_kpool_use_quantization
+        self.index_kpool_always_select_tail = self.config.dsa_indexer_kpool_always_select_tail
+        # Per-token gate score for the kpool path; set in forward_before_topk.
+        self._kpool_gate_score: Optional[torch.Tensor] = None
+        if self.index_kpool > 1:
+            # KPool currently supports selection only, not an auxiliary indexer loss.
+            # fp32 [kpool, index_head_dim] additive positional bias per pool slot.
+            kpool_param_device = (
+                "cpu" if self.config.use_cpu_initialization else torch.cuda.current_device()
+            )
+            self.index_kpool_compress_ape = mark_keep_in_fp32(
+                torch.nn.Parameter(
+                    torch.zeros(
+                        self.index_kpool,
+                        self.index_head_dim,
+                        dtype=torch.float32,
+                        device=kpool_param_device,
+                    ),
+                    requires_grad=False,
+                )
+            )
+            # [index_head_dim, hidden_size]; gate_score = F.linear(x, gate) = x @ gate^T
+            # -> [seqlen, index_head_dim]. Matches vLLM's checkpoint name (no .weight suffix).
+            self.index_kpool_compress_gate = torch.nn.Parameter(
+                torch.empty(
+                    self.index_head_dim,
+                    self.hidden_size,
+                    dtype=self.config.params_dtype,
+                    device=kpool_param_device,
+                ),
+                requires_grad=False,
+            )
+            nn.init.normal_(self.index_kpool_compress_gate, std=0.01)
+        else:
+            self.index_kpool_compress_ape = None
+            self.index_kpool_compress_gate = None
+
         # Indexer projections are duplicated across tensor-parallel ranks, so their gradients
         # should be averaged during final gradient synchronization.
         for param in self.parameters():
             setattr(param, "average_gradients_across_tp_domain", True)
+
+        # The sparse-attention top-k path is discrete and runs under ``no_grad``.  Without the
+        # auxiliary indexer loss, none of these parameters can receive a gradient; leave them
+        # out of DDP/optimizer bookkeeping instead of failing on an unused-parameter reset.
+        if (self.config.dsa_indexer_loss_coeff or 0.0) <= 0:
+            for param in self.parameters():
+                param.requires_grad_(False)
 
     def _project_indexer_weights(self, x: torch.Tensor) -> torch.Tensor:
         """Run ``linear_weights_proj`` according to the DSA-specific precision contract."""
@@ -1376,7 +2368,7 @@ class DSAIndexer(MegatronModule):
             return weights.to(dtype=torch.bfloat16)
 
     def backward_dw(self):
-        """Compute the deferred weight gradients (delay_wgrad_compute) of the indexer linears."""
+        """Compute the deferred weight gradients of the indexer projections."""
         self.linear_wq_b.backward_dw()
         self.linear_wk.backward_dw()
         self.linear_weights_proj.backward_dw()
@@ -1390,8 +2382,13 @@ class DSAIndexer(MegatronModule):
         max_seqlen: Optional[int] = None,
         rotary_pos_cos: Optional[torch.Tensor] = None,
         rotary_pos_sin: Optional[torch.Tensor] = None,
+        cp_group: Optional[torch.distributed.ProcessGroup] = None,
     ):
         """Apply RoPE to the input tensor."""
+        cp_group = self.pg_collection.cp if cp_group is None else cp_group
+        # NoPE: no positional component; x is all nope, return unchanged.
+        if not self.use_rope:
+            return x
         if rotary_pos_cos is not None or rotary_pos_sin is not None:
             assert rotary_pos_cos is not None and rotary_pos_sin is not None
             assert fused_mla_rope_inplace is not None, "Fused MLA RoPE is not available"
@@ -1409,8 +2406,8 @@ class DSAIndexer(MegatronModule):
                 nope_dim=self.index_head_dim - self.qk_pos_emb_head_dim,
                 emb_dim=self.qk_pos_emb_head_dim,
                 cu_seqlens_q=cu_seqlens,
-                cp_rank=self.pg_collection.cp.rank(),
-                cp_size=self.pg_collection.cp.size(),
+                cp_rank=cp_group.rank(),
+                cp_size=cp_group.size(),
                 rope_first=True,
             )
             if squeezed_batch_dim:
@@ -1438,7 +2435,7 @@ class DSAIndexer(MegatronModule):
             config=self.config,
             cu_seqlens=cu_seqlens,
             mscale=mscale,
-            cp_group=self.pg_collection.cp,
+            cp_group=cp_group,
             # This flag is for the MLA-style interleaving in RoPE.
             mla_rotary_interleaved=self.config.dsa_indexer_rope_interleaved,
             max_seqlen=max_seqlen,
@@ -1453,29 +2450,35 @@ class DSAIndexer(MegatronModule):
         self, x: torch.Tensor, qr: torch.Tensor, packed_seq_params: Optional[PackedSeqParams] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """All computations before topk."""
+        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
 
         # =========================================
         # Prepare RoPE params
         # =========================================
-        rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
-            None, None, x, self.config, packed_seq_params
-        )
-        fused_indexer_rope = self.config.dsa_indexer_rope_interleaved and should_use_fused_mla_rope(
-            self.config
-        )
         rotary_pos_cos = rotary_pos_sin = None
-        if fused_indexer_rope:
-            rotary_pos_cos, rotary_pos_sin = self.rotary_pos_emb.get_cached_cos_sin(
-                rotary_seq_len, dtype=x.dtype, packed_seq=packed_seq
+        if self.use_rope:
+            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
+                None, None, x, self.config, packed_seq_params
             )
+            fused_indexer_rope = (
+                self.config.dsa_indexer_rope_interleaved and should_use_fused_mla_rope(self.config)
+            )
+            if fused_indexer_rope:
+                rotary_pos_cos, rotary_pos_sin = self.rotary_pos_emb.get_cached_cos_sin(
+                    rotary_seq_len, dtype=x.dtype, packed_seq=packed_seq
+                )
+                rotary_pos_emb = None
+                mscale = 1.0
+            elif self.config.rope_type == "rope":
+                rotary_pos_emb = self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq)
+                mscale = 1.0
+            else:
+                rotary_pos_emb, mscale = self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq)
+        else:
+            # NoPE: no rotary embedding; _apply_rope is a no-op.
             rotary_pos_emb = None
             mscale = 1.0
-        elif self.config.rope_type == "rope":
-            rotary_pos_emb = self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq)
-            mscale = 1.0
-        else:
-            rotary_pos_emb, mscale = self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq)
         if packed_seq:
             cu_seqlens_q, cu_seqlens_kv = dsa_layout.get_packed_qk_cu_seqlens(packed_seq_params)
             max_seqlen_q = packed_seq_params.max_seqlen_q
@@ -1500,7 +2503,8 @@ class DSAIndexer(MegatronModule):
         # q linear and apply rope to q
         # =========================================
         # [seqlen, batch, q_lora_rank] -> [seqlen, batch, index_n_heads * index_head_dim]
-        q, _ = self.linear_wq_b(qr)
+        with self._projection_quantization_context():
+            q, _ = self.linear_wq_b(qr)
         # [seqlen, batch, index_n_heads * index_head_dim]
         #   -> [seqlen, batch, index_n_heads, index_head_dim]
         q = q.reshape(seqlen, bsz, self.index_n_heads, self.index_head_dim)
@@ -1512,45 +2516,71 @@ class DSAIndexer(MegatronModule):
             max_seqlen=max_seqlen_q,
             rotary_pos_cos=rotary_pos_cos,
             rotary_pos_sin=rotary_pos_sin,
+            cp_group=cp_group,
         )
-
-        # =========================================
-        # k linear and apply rope to k
-        # =========================================
-        # [seqlen, batch, hidden_size] -> [seqlen, batch, index_head_dim]
-        k, _ = self.linear_wk(x)
-        if self.config.dsa_indexer_k_norm_fp32:
-            k_dtype = k.dtype
-            k = self.k_norm(k.float()).to(dtype=k_dtype)
-        else:
-            k = self.k_norm(k)
-        # [seqlen, batch, index_head_dim] -> [seqlen, batch, 1, index_head_dim]
-        k = k.reshape(seqlen, bsz, 1, self.index_head_dim)
-        k = self._apply_rope(
-            k,
-            rotary_pos_emb,
-            mscale,
-            cu_seqlens=cu_seqlens_kv,
-            max_seqlen=max_seqlen_kv,
-            rotary_pos_cos=rotary_pos_cos,
-            rotary_pos_sin=rotary_pos_sin,
-        )
-        # [seqlen, batch, 1, index_head_dim] -> [seqlen, batch, index_head_dim]
-        k = k.reshape(seqlen, bsz, self.index_head_dim)
-
-        # =========================================
-        # Rotate activation
-        # =========================================
-        if self.config.dsa_indexer_rotate_activation:
+        if self.config.dsa_indexer_rotate_activation and self.index_kpool <= 1:
             q = rotate_activation(q)
-            k = rotate_activation(k)
 
         # =========================================
-        # Prepare weights for index scores
+        # Key projection, normalization, and rotation follow the configured precision policy.
+        # =========================================
+        with self._projection_quantization_context():
+            # [seqlen, batch, hidden_size] -> [seqlen, batch, index_head_dim]
+            k, _ = self.linear_wk(x)
+            if self.config.dsa_indexer_k_norm_fp32:
+                k_dtype = k.dtype
+                # TE LayerNorm casts its input to the parameter dtype, so passing
+                # k.float() to the BF16 module does not guarantee FP32 math.
+                ensure_params_ready([self.k_norm.weight, self.k_norm.bias])
+                k_norm_weight = self.k_norm.weight.float()
+                if self.config.layernorm_zero_centered_gamma:
+                    k_norm_weight = k_norm_weight + 1.0
+                with torch.autocast(device_type=k.device.type, enabled=False):
+                    k = torch.nn.functional.layer_norm(
+                        k.float(),
+                        (self.index_head_dim,),
+                        k_norm_weight,
+                        self.k_norm.bias.float(),
+                        self.k_norm.eps,
+                    ).to(dtype=k_dtype)
+            else:
+                k = self.k_norm(k)
+            # [seqlen, batch, index_head_dim] -> [seqlen, batch, 1, index_head_dim]
+            k = k.reshape(seqlen, bsz, 1, self.index_head_dim)
+            k = self._apply_rope(
+                k,
+                rotary_pos_emb,
+                mscale,
+                cu_seqlens=cu_seqlens_kv,
+                max_seqlen=max_seqlen_kv,
+                rotary_pos_cos=rotary_pos_cos,
+                rotary_pos_sin=rotary_pos_sin,
+                cp_group=cp_group,
+            )
+            # [seqlen, batch, 1, index_head_dim] -> [seqlen, batch, index_head_dim]
+            k = k.reshape(seqlen, bsz, self.index_head_dim)
+
+            # =========================================
+            # KPool rotates q and compressed keys together after pooling.
+            # =========================================
+            if self.config.dsa_indexer_rotate_activation and self.index_kpool <= 1:
+                k = rotate_activation(k)
+
+        # =========================================
+        # Prepare weights for index scores.
         # =========================================
         # [seqlen, batch, hidden_size] -> [seqlen, batch, index_n_heads]
         weights = self._project_indexer_weights(x)
         weights = weights * (self.index_n_heads**-0.5) * self.softmax_scale
+
+        # Save token-aligned compression scores for the subsequent pool selection.
+        if self.index_kpool > 1 and self.index_kpool_compress_gate is not None:
+            with get_fp8_disabled_context(self.config):
+                self._kpool_gate_score = torch.nn.functional.linear(
+                    x, self.index_kpool_compress_gate
+                )
+        else:
+            self._kpool_gate_score = None
 
         return q, k, weights
 
@@ -1560,7 +2590,8 @@ class DSAIndexer(MegatronModule):
         qr: torch.Tensor,
         mask: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return_index_scores: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
         """
         Forward pass for DSA Indexer that returns both index scores and top-k indices.
 
@@ -1572,9 +2603,11 @@ class DSAIndexer(MegatronModule):
             mask: Optional additive attention mask [seqlen, seqlen] or
                 [batch, seqlen, seqlen].
             packed_seq_params: Packed sequence parameters for variable length sequences.
+            return_index_scores: Skip materializing KPool scores when only top-k is needed.
 
         Returns:
-            index_scores: Index scores [batch, seqlen, seqlen].
+            index_scores: Index scores [batch, seqlen, seqlen], or None for KPool selection
+                when return_index_scores is False.
             topk_indices: Top-k indices [batch, seqlen, index_topk].
         """
         # [seqlen, batch, index_n_heads * index_head_dim]
@@ -1582,10 +2615,33 @@ class DSAIndexer(MegatronModule):
         # [seqlen, batch, index_n_heads]
         q, k, weights = self.forward_before_topk(x, qr, packed_seq_params)
 
-        # [batch, seqlen, seqlen], [batch, seqlen, index_topk]
-        index_scores, topk_indices = fused_qk_topk_naive(
-            q, k, weights, self.index_topk, mask, use_relu=self.config.dsa_indexer_scoring_relu
-        )
+        if self.index_kpool > 1 and self._kpool_gate_score is not None:
+            # Select pools, then expand them to token indices.
+            _cu_kv = None
+            if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
+                _, _cu_kv = dsa_layout.get_packed_qk_cu_seqlens(packed_seq_params)
+            index_scores, topk_indices = fused_qk_topk_kpool(
+                q,
+                k,
+                weights,
+                self.index_topk,
+                self.index_kpool,
+                self._kpool_gate_score,
+                self.index_kpool_compress_ape,
+                mask=mask,
+                cu_seqlens_kv=_cu_kv,
+                use_relu=self.config.dsa_indexer_scoring_relu,
+                always_select_tail=self.index_kpool_always_select_tail,
+                fp8_indexer=self.index_kpool_use_quantization,
+                rotate_activation_enabled=self.config.dsa_indexer_rotate_activation,
+                return_index_scores=return_index_scores,
+            )
+            self._kpool_gate_score = None
+        else:
+            # [batch, seqlen, seqlen], [batch, seqlen, index_topk]
+            index_scores, topk_indices = fused_qk_topk_naive(
+                q, k, weights, self.index_topk, mask, use_relu=self.config.dsa_indexer_scoring_relu
+            )
 
         return index_scores, topk_indices
 
@@ -1608,7 +2664,9 @@ class DSAIndexer(MegatronModule):
         Returns:
             topk_indices: Top-k indices for sparse attention [batch, seqlen, index_topk].
         """
-        _, topk_indices = self.forward_with_scores(x, qr, mask, packed_seq_params)
+        _, topk_indices = self.forward_with_scores(
+            x, qr, mask, packed_seq_params, return_index_scores=False
+        )
         return topk_indices
 
 
@@ -1769,6 +2827,76 @@ class DSAttention(MegatronModule):
         https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L491-L597
     """
 
+    @classmethod
+    def estimate_flops(
+        cls,
+        config: TransformerConfig,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        absorbed_mla: bool = True,
+    ) -> float:
+        """Estimate forward DSA projections and attention, excluding indexer FLOPs.
+
+        The estimator includes FMA x2. The indexer has separate execution counts and
+        loss-dependent backward work; account for it with DSAIndexer.estimate_flops.
+        """
+        total_tokens = total_real_tokens_in_batch
+        seqlen_squared_sum = seqlen_squared_sum_in_batch
+        hidden_size = config.hidden_size
+        num_attention_heads = config.num_attention_heads
+        q_lora_rank = config.q_lora_rank
+        kv_lora_rank = config.kv_lora_rank
+        qk_head_dim = config.qk_head_dim
+        qk_pos_emb_head_dim = config.qk_pos_emb_head_dim
+        v_head_dim = config.v_head_dim
+        dsa_indexer_topk = config.dsa_indexer_topk
+        dsa_indexer_kpool = config.dsa_indexer_kpool
+        dsa_indexer_kpool_always_select_tail = config.dsa_indexer_kpool_always_select_tail
+        if q_lora_rank is None:
+            q_term = hidden_size * num_attention_heads * (qk_head_dim + qk_pos_emb_head_dim)
+        else:
+            q_term = q_lora_rank * (
+                hidden_size + num_attention_heads * (qk_head_dim + qk_pos_emb_head_dim) + 1
+            )
+        fma_expansion_factor = 2
+        token_linear = fma_expansion_factor * (
+            ## q lora + rope + q norm
+            q_term
+            ## kv lora + rope + kv norm
+            + kv_lora_rank * (hidden_size + num_attention_heads * (qk_head_dim + v_head_dim) + 1)
+            + hidden_size * qk_pos_emb_head_dim
+            ## o proj
+            + (num_attention_heads * v_head_dim) * hidden_size
+        )
+        if dsa_indexer_kpool > 1:
+            sparse_core_scale = _dsa_kpool_attention_scale(
+                total_tokens,
+                seqlen_squared_sum,
+                dsa_indexer_topk,
+                dsa_indexer_kpool,
+                dsa_indexer_kpool_always_select_tail,
+            )
+        else:
+            sparse_core_scale = _dsa_sparse_core_scale(
+                total_tokens, seqlen_squared_sum, dsa_indexer_topk
+            )
+        core = (
+            fma_expansion_factor
+            * (
+                num_attention_heads * (kv_lora_rank + qk_pos_emb_head_dim) / 2
+                + num_attention_heads * kv_lora_rank / 2
+            )
+            * sparse_core_scale
+        )
+        if not absorbed_mla:
+            core = (
+                num_attention_heads
+                * (qk_head_dim + qk_pos_emb_head_dim + v_head_dim)
+                * sparse_core_scale
+            )
+        return total_tokens * token_linear + seqlen_squared_sum * core
+
     consumes_absorbed_v_up_projection = True
     requires_dsa_inputs = True
     logs_dsa_indexer_loss = True
@@ -1810,6 +2938,7 @@ class DSAttention(MegatronModule):
         )
 
         if pg_collection is None:
+            warn_global_process_group_fallback(type(self).__name__)
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
         self.pg_collection = pg_collection
 
@@ -1832,6 +2961,9 @@ class DSAttention(MegatronModule):
         """Return the object that carries DSA top-k sharing state for this forward."""
         if packed_seq_params is not None:
             return packed_seq_params
+        carrier = _CURRENT_DSA_INDEX_SHARE_CARRIER.get()
+        if carrier is not None:
+            return carrier
         return attention_mask if attention_mask is not None else self.config
 
     def _get_index_share_topk_holder(
@@ -1904,6 +3036,19 @@ class DSAttention(MegatronModule):
         if self.indexer is not None:
             self.indexer.backward_dw()
 
+    def _resolve_runtime_process_groups(
+        self, packed_seq_params: Optional[PackedSeqParams]
+    ) -> tuple[Optional[torch.distributed.ProcessGroup], ProcessGroupCollection]:
+        """Return forward-local process groups for the selected runtime CP size."""
+        static_cp_group = getattr(self.pg_collection, "cp", None)
+        cp_group = resolve_cp_group(static_cp_group, packed_seq_params)
+        if cp_group is static_cp_group:
+            return cp_group, self.pg_collection
+
+        runtime_pg_collection = copy.copy(self.pg_collection)
+        runtime_pg_collection.cp = cp_group
+        return cp_group, runtime_pg_collection
+
     def forward(
         self,
         query: torch.Tensor,
@@ -1974,7 +3119,7 @@ class DSAttention(MegatronModule):
         sq, b, _, _ = query.size()
         local_sequence_rows = x.size(0)
 
-        cp_group = getattr(self.pg_collection, "cp", None)
+        cp_group, runtime_pg_collection = self._resolve_runtime_process_groups(packed_seq_params)
         cp_size = get_pg_size(cp_group)
         cp_rank = cp_group.rank() if cp_group is not None else 0
         tp_group = getattr(self.pg_collection, "tp", None)
@@ -2253,6 +3398,12 @@ class DSAttention(MegatronModule):
         use_indexer_loss = (
             self.training and torch.is_grad_enabled() and indexer_loss_coeff > 0 and computes_topk
         )
+        _is_kpool = self.indexer is not None and getattr(self.indexer, "index_kpool", 1) > 1
+        if use_indexer_loss and _is_kpool:
+            raise NotImplementedError(
+                "DSA indexer loss is not supported with kpool selection; set "
+                "dsa_indexer_loss_coeff=0 or use dsa_indexer_kpool=1."
+            )
         if use_indexer_loss and sequence_parallel_query_is_local:
             raise RuntimeError(
                 "DSA indexer loss requires TP ranks to own the same query rows; "
@@ -2351,6 +3502,14 @@ class DSAttention(MegatronModule):
                             f"k_seqlen={k.size(0)}, expected={kv_reorder_idx.numel()}"
                         )
                     k = k.index_select(0, kv_reorder_idx)
+                    # Apply the same CP gather + reorder to the kpool gate score so it
+                    # matches the now-global key length (otherwise the per-seg reshape
+                    # in _kpool_compress_keys crashes with a size mismatch).
+                    gate = self.indexer._kpool_gate_score
+                    if gate is not None and gate.size(0) in local_cp_kv_lens:
+                        gate = gather_from_sequence_parallel_region(gate, group=cp_group)
+                        gate = gate.index_select(0, kv_reorder_idx)
+                        self.indexer._kpool_gate_score = gate
                 if sequence_parallel_tp and q.size(0) != sq:
                     if (
                         q.size(0) != sequence_parallel_tp_full_rows
@@ -2387,7 +3546,7 @@ class DSAttention(MegatronModule):
                 indexer_loss_coeff,
                 float_mask,
                 sparse_indexer_loss,
-                self.pg_collection,
+                runtime_pg_collection,
                 varlen_starts,
                 varlen_ends,
                 key_positions,
@@ -2397,7 +3556,11 @@ class DSAttention(MegatronModule):
             )
 
         fused_output = None
-        if use_fused_kernels and not self.index_share:
+        # kpool DSA indexer (GLM-5.3-Flash, index_kpool > 1): the fused cuDNN DSA
+        # path computes its own per-token top-k and does NOT implement pool-granular
+        # selection / key compression / tail-append. Bypass it so the Python kpool
+        # top-k path below runs instead (mirrors DSAIndexer.forward_with_scores).
+        if use_fused_kernels and not self.index_share and not _is_kpool:
             assert q is not None and k is not None and weights is not None
             fused_output = dsa_kernels.run_fused_dsa_attention(
                 config=self.config,
@@ -2428,7 +3591,7 @@ class DSAttention(MegatronModule):
                 local_packed_cp_rank=cp_rank,
                 local_packed_cp_query_start=local_packed_cp_query_start,
                 local_packed_cp_query_len=local_packed_cp_query_len,
-                pg_collection=self.pg_collection,
+                pg_collection=runtime_pg_collection,
             )
         if fused_output is not None:
             output, indexer_loss = fused_output
@@ -2437,6 +3600,7 @@ class DSAttention(MegatronModule):
                     raise RuntimeError("Fused DSA attention did not produce a valid indexer loss.")
                 DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                     loss=indexer_loss,
+                    raw_loss=indexer_loss / indexer_loss_coeff,
                     layer_number=self.layer_number,
                     num_layers=max(
                         self.layer_number,
@@ -2503,7 +3667,7 @@ class DSAttention(MegatronModule):
                     key=key.detach(),
                     softmax_scale=self.softmax_scale,
                     loss_coeff=indexer_loss_coeff,
-                    pg_collection=self.pg_collection,
+                    pg_collection=runtime_pg_collection,
                     query_valid_rows=query_valid_rows,
                     calculate_per_token_loss=self.config.calculate_per_token_loss,
                     use_relu=self.config.dsa_indexer_scoring_relu,
@@ -2528,6 +3692,7 @@ class DSAttention(MegatronModule):
             if indexer_loss_coeff > 0:
                 DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                     loss=indexer_loss,
+                    raw_loss=indexer_loss / indexer_loss_coeff,
                     layer_number=self.layer_number,
                     num_layers=max(
                         self.layer_number,
@@ -2541,7 +3706,31 @@ class DSAttention(MegatronModule):
             # ===================================
             # Get top-k indices
             # ===================================
-            if fused_bounds is not None:
+            if _is_kpool:
+                # KPool selection is discrete and does not need an autograd graph.
+                with torch.no_grad():
+                    _index_scores, topk_indices = fused_qk_topk_kpool(
+                        q,
+                        k,
+                        weights,
+                        self.index_topk,
+                        self.indexer.index_kpool,
+                        self.indexer._kpool_gate_score,
+                        self.indexer.index_kpool_compress_ape,
+                        mask=float_mask,
+                        varlen_starts=varlen_starts,
+                        varlen_ends=varlen_ends,
+                        key_positions=key_positions,
+                        cu_seqlens_kv=cu_seqlens_kv if packed_thd else None,
+                        use_relu=self.config.dsa_indexer_scoring_relu,
+                        always_select_tail=self.indexer.index_kpool_always_select_tail,
+                        fp8_indexer=self.indexer.index_kpool_use_quantization,
+                        rotate_activation_enabled=self.config.dsa_indexer_rotate_activation,
+                        return_index_scores=False,
+                    )
+                    del _index_scores
+                    self.indexer._kpool_gate_score = None
+            elif fused_bounds is not None:
                 starts_i32, ends_i32 = fused_bounds
                 block_size = int(getattr(self, "fused_indexer_block_size", 8192))
                 fused_topk = dsa_kernels.run_fused_qk_topk(
@@ -2591,6 +3780,21 @@ class DSAttention(MegatronModule):
         # ===================================
         # Run sparse attention kernel
         # ===================================
+        # KPool selection without its tail leaves the rows before a query's first complete
+        # pool without a key, which the layout checks cannot see, so it certifies nothing.
+        kpool_may_leave_rows_empty = _is_kpool and not self.indexer.index_kpool_always_select_tail
+        all_topk_rows_nonempty = dsa_masking.can_prove_all_topk_rows_nonempty(
+            computes_topk=computes_topk and not kpool_may_leave_rows_empty,
+            indexer_topk=self.index_topk,
+            kv_sequence_length=skv,
+            attention_mask=float_mask,
+            query_valid_rows=query_valid_rows,
+            varlen_is_plain_causal=varlen_is_plain_causal,
+            use_local_indexer_varlen=use_local_indexer_varlen,
+            varlen_starts=varlen_starts,
+            varlen_ends=varlen_ends,
+            key_positions=key_positions,
+        )
         output = _run_sparse_attention(
             absorbed_mla=absorbed_mla,
             query=query,
@@ -2605,6 +3809,7 @@ class DSAttention(MegatronModule):
             varlen_starts=varlen_starts,
             varlen_ends=varlen_ends,
             key_positions=key_positions,
+            all_topk_rows_nonempty=all_topk_rows_nonempty,
         )
 
         if use_indexer_loss:
