@@ -15,12 +15,14 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import (
     HAVE_TE,
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
+    _get_fp8_autocast_recipe_for_quant_params,
 )
 from megatron.core.fp4_utils import get_fp4_recipe
 from megatron.core.fp8_utils import get_fp8_recipe
 from megatron.core.fusions.fused_bias_geglu import bias_geglu_impl
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
+from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.tensor_parallel.mappings import (
     copy_to_tensor_model_parallel_region,
     gather_from_sequence_parallel_region,
@@ -176,6 +178,9 @@ class SharedExpertMLP(MLP):
                     linear.ub_overlap_ag_dgrad = False
                     linear.ub_overlap_ag_fprop = False
                     linear.ub_overlap_rs_dgrad = False
+                    # Batch-invariant mode: post_forward_comm reduces fc2's partials with
+                    # the ordered reduction, so TELinear must not reduce them as well.
+                    linear.bi_tp_reduce_by_caller = True
                 else:
                     # MCore legacy Linear
                     linear.explicit_expert_comm = True
@@ -361,17 +366,22 @@ class SharedExpertMLP(MLP):
     def post_forward_comm(self):
         """
         Reduce scatter for SP after forward.
+        This reduces the shared FC2's TP partials, not routed-expert EP outputs.
         This function is used to overlap shared experts with the dispatcher.
         It is only useful when --moe-shared-expert-overlap is set and may be changed.
         """
         with torch.cuda.stream(self.stream):
             if self.config.sequence_parallel:
                 self.cached_output = reduce_scatter_to_sequence_parallel_region(
-                    self.cached_fc2_output, group=self.tp_group
+                    self.cached_fc2_output,
+                    group=self.tp_group,
+                    ordered=use_ordered_tp_reduce(self.tp_group, self.cached_fc2_output.dtype),
                 )
             else:
                 self.cached_output = reduce_from_tensor_model_parallel_region(
-                    self.cached_fc2_output, group=self.tp_group
+                    self.cached_fc2_output,
+                    group=self.tp_group,
+                    ordered=use_ordered_tp_reduce(self.tp_group, self.cached_fc2_output.dtype),
                 )
             self.cached_fc2_output = None
             set_tensor_grad_fn_sequence_sr(self.cached_output, torch.iinfo(torch.int).max)
@@ -477,6 +487,22 @@ class FusedSharedExpertMLP(SharedExpertMLP):
     def _get_fused_grouped_swiglu_recipe(self):
         """Create the TE recipe used to select the fused grouped MLP kernel."""
         if self._fused_grouped_swiglu_recipe is None:
+            # The fused ops run under the global recipe and bypass the linear wrappers, which
+            # would apply a quant_recipe override. Resolved on first forward, after GPTModel's
+            # finish_init sweep.
+            for linear in (self.linear_fc1, self.linear_fc2):
+                if (
+                    _get_fp8_autocast_recipe_for_quant_params(
+                        getattr(linear, "te_quant_params", None), linear.training
+                    )
+                    is not None
+                ):
+                    raise ValueError(
+                        f"{self.__class__.__name__} (use_grouped_gemm_for_shared_expert) does not "
+                        "support a quant_recipe precision override on the shared expert linears; "
+                        "disable use_grouped_gemm_for_shared_expert or route the shared expert "
+                        "to the global recipe."
+                    )
             if self.config.fp8:
                 self._fused_grouped_swiglu_recipe = get_fp8_recipe(self.config)
             elif self.config.fp4:
@@ -611,9 +637,17 @@ class FusedSharedExpertMLP(SharedExpertMLP):
         fc2_output = self._fused_grouped_swiglu_no_comm(fc1_input)
 
         if self.config.sequence_parallel:
-            output = reduce_scatter_to_sequence_parallel_region(fc2_output)
+            output = reduce_scatter_to_sequence_parallel_region(
+                fc2_output,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, fc2_output.dtype),
+            )
         else:
-            output = reduce_from_tensor_model_parallel_region(fc2_output)
+            output = reduce_from_tensor_model_parallel_region(
+                fc2_output,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, fc2_output.dtype),
+            )
         return output
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
