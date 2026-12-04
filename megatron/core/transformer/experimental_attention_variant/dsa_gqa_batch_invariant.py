@@ -37,43 +37,106 @@ SUPPORTED_TOPK = (512, 1024, 2048)
 SCORE_WORKERS = 8
 SCORE_STAGES = 3
 CANONICAL_BLOCK = 1024
+CANONICAL_COUNT_BLOCK = 2048
+CANONICAL_TARGET_CTAS = 256
 
 _TRAINING_TOPK_WORKSPACE: dict = {}
 
 
 if HAVE_TRITON:
 
-    @triton.jit(do_not_specialize=["stride_scores", "stride_selected", "stride_out"])
-    def _canonical_topk_kernel(
+    @triton.jit(do_not_specialize=["stride_scores", "stride_selected", "stride_out", "rows"])
+    def _canonical_sort_and_meta_kernel(
         scores,
         row_lengths,
         selected,
         out,
+        row_threshold,
+        row_meta,
+        rows,
         stride_scores,
         stride_selected,
         stride_out,
         TOPK: tl.constexpr,
-        BLOCK: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         length = tl.load(row_lengths + row)
         slots = tl.arange(0, TOPK)
         position = tl.load(selected + row * stride_selected + slots)
         valid = (position >= 0) & (position < length)
+        sorted_pos = tl.sort(tl.where(valid, position, 0x7FFFFFFF))
+        tl.store(out + row * stride_out + slots, tl.where(sorted_pos == 0x7FFFFFFF, -1, sorted_pos))
+        num_valid = tl.sum(valid.to(tl.int32), axis=0)
+        if (num_valid == 0) | (length <= num_valid):
+            tl.store(row_threshold + row, 0.0)
+            tl.store(row_meta + row, 0)
+            tl.store(row_meta + rows + row, 0)
+            tl.store(row_meta + 2 * rows + row, 0)
+            tl.store(row_meta + 3 * rows + row, 0)
+            return
         value = tl.load(
             scores + row * stride_scores + tl.where(valid, position, 0),
             mask=valid,
             other=float("inf"),
         )
         threshold = tl.min(value, axis=0)
-        num_valid = tl.sum(valid.to(tl.int32), axis=0)
         num_above = tl.sum((valid & (value > threshold)).to(tl.int32), axis=0)
         ties_needed = num_valid - num_above
-        # The canonical set keeps the smallest tied positions, so it never extends past the
-        # largest position the backend selected.
-        stop = tl.max(tl.where(valid, position + 1, 0), axis=0)
-        written = num_valid * 0
-        ties_seen = num_valid * 0
+        max_tie_pos = tl.max(tl.where(valid & (value == threshold), position, 0), axis=0)
+        max_pos = tl.max(tl.where(valid, position + 1, 0), axis=0)
+        tl.store(row_threshold + row, threshold)
+        tl.store(row_meta + row, ties_needed)
+        tl.store(row_meta + rows + row, max_tie_pos)
+        tl.store(row_meta + 2 * rows + row, max_pos)
+        tl.store(row_meta + 3 * rows + row, 0)
+
+    @triton.jit(do_not_specialize=["stride_scores", "rows", "workers"])
+    def _count_ties_before_kernel(
+        scores, row_threshold, row_meta, rows, workers, stride_scores, BLOCK: tl.constexpr
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        worker = tl.program_id(1)
+        stop = tl.load(row_meta + rows + row)
+        if stop <= 0:
+            return
+        threshold = tl.load(row_threshold + row)
+        row_scores = scores + row * stride_scores
+        count = stop * 0
+        start = worker * BLOCK
+        step = workers * BLOCK
+        while start < stop:
+            positions = start + tl.arange(0, BLOCK)
+            in_range = positions < stop
+            s = tl.load(row_scores + positions, mask=in_range, other=0.0)
+            count += tl.sum((in_range & (s == threshold)).to(tl.int32), axis=0)
+            start += step
+        if count > 0:
+            tl.atomic_add(row_meta + 3 * rows + row, count)
+
+    @triton.jit(do_not_specialize=["stride_scores", "stride_out", "rows"])
+    def _canonical_fixup_ties_kernel(
+        scores,
+        out,
+        row_threshold,
+        row_meta,
+        rows,
+        stride_scores,
+        stride_out,
+        TOPK: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        max_tie_pos = tl.load(row_meta + rows + row)
+        if max_tie_pos <= 0:
+            return
+        ties_needed = tl.load(row_meta + row)
+        ties_before = tl.load(row_meta + 3 * rows + row)
+        if ties_before == ties_needed - 1:
+            return
+        threshold = tl.load(row_threshold + row)
+        stop = tl.load(row_meta + 2 * rows + row)
+        written = ties_needed * 0
+        ties_seen = ties_needed * 0
         for start in range(0, stop, BLOCK):
             positions = start + tl.arange(0, BLOCK)
             in_row = positions < stop
@@ -86,6 +149,7 @@ if HAVE_TRITON:
             tl.store(out + row * stride_out + slot, positions, mask=keep > 0)
             written += tl.sum(keep, axis=0)
             ties_seen += tl.sum(tie, axis=0)
+        slots = tl.arange(0, TOPK)
         tl.store(
             out + row * stride_out + slots, tl.full((TOPK,), -1, tl.int32), mask=slots >= written
         )
@@ -108,13 +172,42 @@ def canonicalize_topk(
         return
     if topk & (topk - 1):
         raise ValueError(f"Canonical top-k requires a power-of-two top-k, got {topk}.")
-    _canonical_topk_kernel[(rows,)](
+    device = scores.device
+    row_threshold = torch.empty(rows, dtype=torch.float32, device=device)
+    row_meta = torch.empty((4, rows), dtype=torch.int32, device=device)
+    _canonical_sort_and_meta_kernel[(rows,)](
         scores,
         row_lengths,
         selected,
         out,
+        row_threshold,
+        row_meta,
+        rows,
         scores.stride(0),
         selected.stride(0),
+        out.stride(0),
+        TOPK=topk,
+        num_warps=4,
+    )
+    max_workers = max(1, triton.cdiv(scores.size(1), CANONICAL_COUNT_BLOCK))
+    workers = min(max_workers, max(1, triton.cdiv(CANONICAL_TARGET_CTAS, rows)))
+    _count_ties_before_kernel[(rows, workers)](
+        scores,
+        row_threshold,
+        row_meta,
+        rows,
+        workers,
+        scores.stride(0),
+        BLOCK=CANONICAL_COUNT_BLOCK,
+        num_warps=8,
+    )
+    _canonical_fixup_ties_kernel[(rows,)](
+        scores,
+        out,
+        row_threshold,
+        row_meta,
+        rows,
+        scores.stride(0),
         out.stride(0),
         TOPK=topk,
         BLOCK=CANONICAL_BLOCK,
