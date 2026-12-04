@@ -204,6 +204,10 @@ def _train_moe_step(model, optimizer, batch, *, snapshot=True):
     losses = run_forward_backward_on_microbatches(
         model, forward, num_microbatches=2, loss_scale=0.5
     )
+    # Match finalize_model_grads when the adapter delegates completion to the schedule.
+    context = model.module.context
+    if not getattr(context, "autograd_completes_execution", True):
+        context.post_backward()
     gradients = [p.grad.to_local().detach().cpu() for p in model.parameters()] if snapshot else []
     success, _, _ = optimizer.step()
     assert success
@@ -272,9 +276,10 @@ def test_partial_cuda_graph_moe_matches_eager(
     ]
 
     def run(graphs):
-        context = FsdpContext(
-            runtime_policy=RuntimePolicy(overlap_allgather_reduction=separate_streams)
-        )
+        policy = RuntimePolicy(overlap_allgather_reduction=separate_streams)
+        if hasattr(policy, "autograd_completes_execution"):
+            policy = replace(policy, autograd_completes_execution=False)
+        context = FsdpContext(runtime_policy=policy)
         streams = (
             context.allgather_stream,
             context.inner_reduction_stream,
