@@ -74,8 +74,8 @@ class _Tokenizer:
 
 
 def _flash_attention_version():
-    # FA2 is the only version with paged-KV kernels on Ampere (SM 8.x).
-    if torch.cuda.get_device_capability()[0] < 9:
+    # FA4 cannot split the KV cache on Hopper (SM 9.x) and FA3 is not always installed.
+    if torch.cuda.get_device_capability()[0] < 10:
         return 2
     return 4 if attention.HAVE_FA4 else 3
 

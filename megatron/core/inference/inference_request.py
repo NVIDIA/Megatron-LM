@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import itertools
 import math
 import struct
 import time
@@ -282,6 +283,57 @@ def compute_media_cache_keychain(
     return tuple(compute_media_cache_key(modality, entry) for entry in modality_data_batch)
 
 
+_PER_ITEM_MEDIA_KEYS = ("num_tiles", "num_frames", "video_frame_indices", "video_fps")
+
+
+def split_packed_media_items(media_inputs: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Split packed image or video tensors into one dict per image or video.
+
+    Static tiling packs ``imgs`` as ``[sum(num_tiles), ...]``. Dynamic resolution packs it as
+    ``[1, total_patches, ...]`` with one ``imgs_sizes`` row per frame, so patches split by area.
+    """
+    imgs = media_inputs.get("imgs")
+    imgs_sizes = media_inputs.get("imgs_sizes")
+    num_tiles = media_inputs.get("num_tiles")
+    if not isinstance(imgs, torch.Tensor) or (imgs_sizes is None and num_tiles is None):
+        return [media_inputs]
+
+    if imgs_sizes is None:
+        rows_per_item, total_rows = num_tiles.tolist(), imgs.shape[0]
+    else:
+        num_frames = media_inputs.get("num_frames")
+        rows_per_item = num_frames.tolist() if num_frames is not None else [1] * len(imgs_sizes)
+        total_rows = len(imgs_sizes)
+    if len(rows_per_item) == 1:
+        return [media_inputs]
+    if sum(rows_per_item) != total_rows:
+        raise ValueError(f"Packed media items {rows_per_item} do not partition {total_rows} rows.")
+
+    row_ends = list(itertools.accumulate(rows_per_item))
+    row_starts = [end - count for end, count in zip(row_ends, rows_per_item)]
+    if imgs_sizes is None:
+        imgs_per_item = imgs.split(rows_per_item, dim=0)
+    else:
+        areas = (imgs_sizes[:, 0] * imgs_sizes[:, 1]).tolist()
+        patch_area, remainder = divmod(sum(areas), imgs.shape[1])
+        if remainder or patch_area == 0 or any(area % patch_area for area in areas):
+            raise ValueError(f"Cannot split {imgs.shape[1]} patches by image areas {areas}.")
+        patches = [area // patch_area for area in areas]
+        patches_per_item = [sum(patches[start:end]) for start, end in zip(row_starts, row_ends)]
+        imgs_per_item = imgs.split(patches_per_item, dim=1)
+
+    items = []
+    for index, item_imgs in enumerate(imgs_per_item):
+        item = {**media_inputs, "imgs": item_imgs}
+        if imgs_sizes is not None:
+            item["imgs_sizes"] = imgs_sizes[row_starts[index] : row_ends[index]]
+        for key in _PER_ITEM_MEDIA_KEYS:
+            if media_inputs.get(key) is not None:
+                item[key] = media_inputs[key][index : index + 1]
+        items.append(item)
+    return items
+
+
 @dataclass(frozen=True)
 class _PreparedMultimodalData:
     """Multimodal wire data whose content identity has already been computed."""
@@ -377,7 +429,12 @@ def serialize_multimodal_data(multi_modal_data: Any) -> Optional[Dict[str, Any]]
     elif isinstance(modality_data, dict):
         if not modality_data:
             return None
-        media_cache_keychain = compute_media_cache_keychain(modality, [modality_data])
+        media_cache_keychain = compute_media_cache_keychain(
+            # Use media characteristics to compute per-item media
+            # hashes by slicing out each item in the packed Tensor.
+            modality,
+            split_packed_media_items(modality_data),
+        )
         wire = _serialize_inference_value(modality_data)
         return {modality: wire, "media_cache_keychain": media_cache_keychain, **metadata}
     else:
