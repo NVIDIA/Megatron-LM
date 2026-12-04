@@ -128,10 +128,13 @@ class MistralBridge(MegatronModelBridge):
     def megatron_to_hf_config(cls, model_config: BridgeGPTModelConfig) -> dict:
         """Convert a Megatron Mistral model config back to Hugging Face format.
 
-        ``layer_types`` always states each layer's own attention type, so a config-only export does
-        not keep a reference checkpoint's per-layer pattern.
+        ``layer_types`` always states each layer's own attention type, and RoPE without scaling is
+        exported as ``{"rope_type": "default"}``, so a config-only export keeps neither a reference
+        checkpoint's per-layer pattern nor its RoPE scaling.
         """
         hf_config = super().megatron_to_hf_config(model_config)
+        if "rope_scaling" not in hf_config:
+            hf_config["rope_scaling"] = {"rope_type": "default"}
         window_size = model_config.window_size
         hf_config["sliding_window"] = mcore_to_hf_window_size(window_size)
         hf_config["layer_types"] = [

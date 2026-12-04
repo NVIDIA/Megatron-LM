@@ -320,6 +320,27 @@ def test_config_only_export_keeps_the_checkpoint_layer_types(
     assert exported.sliding_window == sliding_window
 
 
+@pytest.mark.parametrize(
+    ("checkpoint_rope_scaling", "reference_rope_scaling", "rope_type"),
+    [(None, _YARN, "default"), (_YARN, None, "yarn")],
+    ids=["unscaled_checkpoint", "yarn_checkpoint"],
+)
+def test_config_only_export_keeps_the_checkpoint_rope_scaling(
+    tmp_path, config_only_checkpoint, checkpoint_rope_scaling, reference_rope_scaling, rope_type
+):
+    """The exported RoPE scaling is the checkpoint's, whatever the reference uses."""
+    model_config = MistralBridge().hf_config_to_model_config(
+        _mistral_config(sliding_window=None, rope_scaling=checkpoint_rope_scaling)
+    )
+    reference = _mistral_config(sliding_window=None, rope_scaling=reference_rope_scaling)
+
+    exported = _export_config(tmp_path, model_config, reference)
+
+    assert exported.rope_parameters["rope_type"] == rope_type
+    reimported = MistralBridge().hf_config_to_model_config(exported)
+    assert reimported.position_embedding_type == model_config.position_embedding_type
+
+
 def test_autobridge_selects_mistral_bridge():
     config = _mistral_config(sliding_window=32)
 
