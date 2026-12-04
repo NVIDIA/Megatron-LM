@@ -801,6 +801,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
     ),
     KernelEntry(
+        name="distributed_optimizer_master_reload",
+        sources=("megatron/core/optimizer/distrib_optimizer.py",),
+        tests=(K + "test_optimizer_kernels.py",),
+        kind="dispatch",
+        notes="DistributedOptimizer._reload_te_main_params dispatches TE FusedAdam.update_param "
+        "to reload precision-aware masters (full FP32 and BF16 remainder storage). "
+        "test_precision_aware_master_reload_replays asserts the call is reached and replays "
+        "model weights, masters and Adam moments bit-exactly from fresh and stepped optimizer "
+        "state; it skips when TE lacks update_param.",
+    ),
+    KernelEntry(
         name="tensor_metric_l2",
         sources=("megatron/training/tensor_metrics/definitions.py",),
         tests=(K + "test_optimizer_kernels.py",),
