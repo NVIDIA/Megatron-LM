@@ -689,6 +689,9 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                         dispatcher._real_token_count_tensor,
                         dispatcher.sp_rank,
                     )
+                # Later BF16 layers reuse the first dispatcher's token counts.
+                if dispatcher._runs_metadata_sync:
+                    dispatcher.update_metadata(hidden_states.shape[0])
                 self._use_megamoe = True
                 return hidden_states, probs
         if self.config.overlap_dispatch_backward_with_experts_wgrad:
@@ -729,10 +732,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         if getattr(self, "_use_megamoe", False):
             from megatron.core.inference.moe.megamoe import run_megamoe
 
-            return (
-                run_megamoe(self.experts, self.token_dispatcher, hidden_states, probs),
-                None,
-            )
+            return (run_megamoe(self.experts, self.token_dispatcher, hidden_states, probs), None)
         dispatched_input, tokens_per_expert, permuted_probs = (
             self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
         )
