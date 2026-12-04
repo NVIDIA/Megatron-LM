@@ -25,6 +25,9 @@ from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
     _yarn_linear_ramp_mask,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+    is_batch_invariant_mode_enabled,
+)
 from megatron.core.transformer.experimental_attention_variant.dsa import rotate_activation
 from megatron.core.transformer.experimental_attention_variant.dsa_min_memory_triton import (
     set_min_memory_triton_enabled,
@@ -965,6 +968,19 @@ def _simplified_topk_index_tile(
     )
     causal_key_limit = min(q_end, key.size(0))
     topk = min(index_topk, causal_key_limit)
+    if is_batch_invariant_mode_enabled():
+        from .dsa_gqa_batch_invariant import route_training_tile, training_support
+
+        if full_k_index is None:
+            raise RuntimeError("Batch-invariant DSA routing requires the projected indexer K.")
+        positions = torch.arange(q_start, q_end, device=q_index.device)
+        canonical = route_training_tile(q_index, full_k_index, positions, index_topk)
+        indices = training_support(canonical, positions, topk)
+        # Selection reads unscaled scores, as generation does; the loss takes scaled ones.
+        scores = _simplified_selected_index_scores(
+            q_index, full_k_index, indices, score_scale, q_start
+        )
+        return scores, indices, q_index
     running_scores = None
     running_indices = None
     for k_start in range(0, causal_key_limit, key_chunk_size):
@@ -1055,9 +1071,22 @@ def _simplified_sparse_forward_impl(
         if routing_topk_cache is not None:
             routing_topk_cache.append(topk_indices)
         query_tile = query[q_start:q_end]
-        output[q_start:q_end] = _sparse_attention_tile(
-            query_tile, key, value, topk_indices, attention_softmax_scale, q_start
-        )
+        if is_batch_invariant_mode_enabled():
+            from .dsa_gqa_batch_invariant import attend_training_tile, canonical_from_support
+
+            positions = torch.arange(q_start, q_end, device=query.device)
+            output[q_start:q_end] = attend_training_tile(
+                query_tile,
+                key,
+                value,
+                canonical_from_support(topk_indices, positions, index_topk),
+                positions,
+                attention_softmax_scale,
+            )
+        else:
+            output[q_start:q_end] = _sparse_attention_tile(
+                query_tile, key, value, topk_indices, attention_softmax_scale, q_start
+            )
         if loss_coeff > 0:
             # FP32 for the KL below.
             selected_scores = routing_scores.float()

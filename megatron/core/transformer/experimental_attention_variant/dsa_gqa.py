@@ -18,6 +18,9 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+    is_batch_invariant_mode_enabled,
+)
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
@@ -25,6 +28,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
 )
 from megatron.core.transformer.experimental_attention_variant.dsa_min_memory import (
     _apply_rope_at_positions,
+    _module_weight,
     dsa_dense_indexer_loss,
     dsa_min_memory_gqa,
     dsa_min_memory_gqa_forward_only,
@@ -461,9 +465,15 @@ class SimplifiedDSGQAIndexer(MegatronModule):
         seqlen, batch_size, _ = hidden_states.shape
         # Matches the construction context above: high-precision parameters would still be
         # multiplied in FP8 inside an enclosing autocast.
-        with get_fp8_disabled_context(self.config):
-            q, _ = self.linear_q(hidden_states)
-            k, _ = self.linear_k(hidden_states)
+        if is_batch_invariant_mode_enabled():
+            # The min-memory training kernels project with the raw weights; generation must
+            # use the same GEMM to reproduce their indexer Q/K bitwise.
+            q = F.linear(hidden_states, _module_weight(self.linear_q))
+            k = F.linear(hidden_states, _module_weight(self.linear_k))
+        else:
+            with get_fp8_disabled_context(self.config):
+                q, _ = self.linear_q(hidden_states)
+                k, _ = self.linear_k(hidden_states)
         q = q.reshape(seqlen, batch_size, 1, self.index_head_dim)
         k = k.reshape(seqlen, batch_size, 1, self.index_head_dim)
         return (
