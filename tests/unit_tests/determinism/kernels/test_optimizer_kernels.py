@@ -1,0 +1,518 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Bit-exact replay of the optimizer-side kernels: gradient-norm and clipping multi-tensor
+kernels (TE / apex / local fallback in ``megatron/core/optimizer/clip_grads.py``) and the fused
+Adam update. These run once per step on every parameter, so any drift here changes the
+whole trajectory even when the model kernels are deterministic.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from megatron.core.optimizer import (
+    Adam,
+    OptimizerConfig,
+    _get_param_groups,
+    get_standard_config_overrides,
+)
+from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
+from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
+from megatron.training.utils.common_utils import _get_param_data
+from tests.unit_tests.determinism.kernels.harness import (
+    assert_replays_bit_exact,
+    bytes_equal,
+    seeded,
+)
+from tests.unit_tests.determinism.utils import RacingStreams
+from tests.unit_tests.test_utilities import Utils
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+
+def _grads(num=256, seed=7):
+    gen = torch.Generator().manual_seed(seed)
+    sizes = torch.randint(1000, 400_000, (num,), generator=gen).tolist()
+    return [torch.randn(n, device="cuda", dtype=torch.float32) for n in sizes]
+
+
+@pytest.mark.parametrize("layer_sharded", [False, True])
+def test_grouped_muon_replays(layer_sharded):
+    """Identical grouped weights, gradients and momentum replay under stream contention."""
+    pytest.importorskip("emerging_optimizers")
+    from megatron.core.optimizer.emerging_optimizers import TensorParallelMuon
+    from megatron.core.optimizer.layer_sharded_muon import LayerShardedMuon
+
+    seeded()
+    weight = torch.randn(2, 128, 512, device="cuda")
+    gradient = torch.randn_like(weight)
+
+    def run(initial, grad):
+        parameter = torch.nn.Parameter(initial.clone())
+        parameter.muon_matrix_shape = (256, 512)
+        optimizer_type = LayerShardedMuon if layer_sharded else TensorParallelMuon
+        kwargs = {"gtp_remat_group": None} if layer_sharded else {}
+        optimizer = optimizer_type(
+            [parameter],
+            lr=0.01,
+            momentum=0.95,
+            coefficient_type="deepseekv4",
+            num_ns_steps=10,
+            fp32_matmul_prec="highest",
+            **kwargs,
+        )
+        if layer_sharded:
+            optimizer.set_param_ns_homes({})
+        # Include an update with nonzero momentum, starting from the same state each replay.
+        for _ in range(2):
+            parameter.grad = grad.clone()
+            optimizer.step()
+        return parameter.detach(), optimizer.state[parameter]["momentum_buffer"]
+
+    assert_replays_bit_exact(
+        run, (weight, gradient), replays=3, backward=False, contention=True, what="grouped Muon"
+    )
+
+
+class TestGradNormAndClip:
+    def setup_method(self, method):
+        Utils.initialize_model_parallel()
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("bf16", [False, True])
+    @pytest.mark.parametrize("expert", [False, True])
+    def test_param_norm_uses_model_precision(self, monkeypatch, run_config, bf16, expert):
+        """Config-owned precision selects the same weights as the legacy norm path."""
+        from megatron.training.utils import common_utils
+
+        # Deliberately disagree with legacy args to exercise config ownership.
+        monkeypatch.setattr(common_utils, "get_args", lambda: SimpleNamespace(bf16=not bf16))
+        run_config.model.transformer.bf16 = bf16
+        model = torch.nn.Linear(2, 1, bias=False, device="cuda", dtype=torch.bfloat16)
+        model.weight.data.fill_(3)
+        model.weight.main_param = torch.full_like(model.weight, 4, dtype=torch.float32)
+        model.weight.allreduce = not expert
+        expected = (2 * (4 if bf16 else 3) ** 2) ** 0.5
+        norms = [common_utils.calc_params_l2_norm(model) for _ in range(3)]
+        assert norms == [norms[0]] * 3
+        assert norms[0] == pytest.approx(expected)
+
+    @pytest.mark.parametrize("norm_type", [2, float("inf")])
+    def test_get_grad_norm_fp32_replays(self, norm_type):
+        seeded()
+        grads = _grads()
+
+        def fn(*grads):
+            return torch.tensor(
+                get_grad_norm_fp32(list(grads), norm_type), device="cuda", dtype=torch.float64
+            )
+
+        assert_replays_bit_exact(
+            fn, tuple(grads), replays=8, backward=False, contention=True, what="get_grad_norm_fp32"
+        )
+
+    def test_clip_grad_by_total_norm_replays(self):
+        seeded()
+        grads = _grads()
+        params = []
+        for g in grads:
+            p = torch.zeros_like(g)
+            p.grad = g.clone()
+            params.append(p)
+        total_norm = get_grad_norm_fp32([p.grad for p in params], 2)
+
+        ref = None
+        for i in range(4):
+            for p, g in zip(params, grads):
+                p.grad.copy_(g)
+            with RacingStreams():
+                clip_grad_by_total_norm_fp32(params, 1.0, total_norm)
+            torch.cuda.synchronize()
+            got = [p.grad.clone() for p in params]
+            if ref is None:
+                ref = got
+                continue
+            for j, (a, b) in enumerate(zip(ref, got)):
+                assert bytes_equal(a, b), f"clipped grad {j} differs on replay {i}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_tensor_metric_l2_replays(monkeypatch, dtype):
+    """Replay TE's per-tensor norm outputs through the actual batched metric path."""
+    if _fused_l2_norm_impl() is None:
+        pytest.skip("TransformerEngine multi-tensor L2 kernel is unavailable")
+    seeded()
+    # Span many reduction CTAs and include uneven chunk boundaries and small tensors.
+    tensors = tuple(
+        torch.randn(n, device="cuda", dtype=dtype) for n in (4_194_321, 131_071, 4097, 1)
+    )
+    metric = L2NormMetric()
+
+    def unexpected_fallback(tensor):
+        pytest.fail("Expected the fused multi-tensor L2 path, not the per-tensor fallback")
+
+    monkeypatch.setattr(metric, "contribution", unexpected_fallback)
+    assert_replays_bit_exact(
+        lambda *values: metric.contribution_batch(values),
+        tensors,
+        replays=8,
+        backward=False,
+        contention=True,
+        what=f"L2NormMetric.contribution_batch ({dtype})",
+    )
+
+
+@pytest.mark.parametrize("rmsnorm_weight_decay_mult", [None, 0.0, 0.5, 1.0])
+def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
+    """Replay params and moments with actual RMSNorm grouping and scheduled weight decay."""
+    seeded()
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda **_: 1)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda output, keys, **_: output.__setitem__(0, keys),
+    )
+    shapes = [(4096, 4096), (16384, 2048), (2048,), (65536,), (2048,)]
+    params0 = [torch.randn(*s, device="cuda", dtype=torch.float32) for s in shapes]
+    grads = [torch.randn(*s, device="cuda", dtype=torch.float32) for s in shapes]
+    config = OptimizerConfig(
+        lr=1e-3, min_lr=0.0, weight_decay=0.1, rmsnorm_weight_decay_mult=rmsnorm_weight_decay_mult
+    )
+
+    def run_step():
+        params = [torch.nn.Parameter(p.clone()) for p in params0]
+        for p, g in zip(params, grads):
+            p.grad = g.clone()
+        model = torch.nn.Module()
+        for name, param in zip(("matrix0", "matrix1", "retention", "vector", "gamma"), params):
+            model.register_parameter(name, param)
+        model.retention.is_wide_residual_retention_parameter = True
+        model.gamma.is_rmsnorm_weight = True
+        groups = _get_param_groups([model], config, get_standard_config_overrides(config))
+        opt = Adam(
+            groups, lr=config.lr, weight_decay=config.weight_decay, betas=(0.9, 0.95), eps=1e-8
+        )
+        scheduler = OptimizerParamScheduler(
+            optimizer=opt,
+            init_lr=config.lr,
+            max_lr=config.lr,
+            min_lr=config.min_lr,
+            lr_warmup_steps=0,
+            lr_decay_steps=2,
+            lr_decay_style="constant",
+            start_wd=config.weight_decay,
+            end_wd=2 * config.weight_decay,
+            wd_incr_steps=2,
+            wd_incr_style="linear",
+        )
+        expected_gamma_mult = rmsnorm_weight_decay_mult or 0.0
+        for group in groups:
+            for param in group["params"]:
+                if param is model.gamma:
+                    assert group["weight_decay"] == pytest.approx(0.1 * expected_gamma_mult)
+                elif param is model.vector:
+                    assert group["weight_decay"] == 0.0
+                else:
+                    assert group["weight_decay"] == 0.1
+        with RacingStreams():
+            opt.step()
+            scheduler.step(1)
+            opt.step()
+        torch.cuda.synchronize()
+        out = [p.detach().clone() for p in params]
+        for p in params:
+            state = opt.state[p]
+            out += [state[k].clone() for k in sorted(state) if torch.is_tensor(state[k])]
+        return out
+
+    ref = run_step()
+    for i in range(1, 4):
+        got = run_step()
+        assert len(got) == len(ref)
+        for j, (a, b) in enumerate(zip(ref, got)):
+            assert bytes_equal(a, b), f"Adam tensor {j} differs on replay {i}"
+
+
+@pytest.mark.parametrize(
+    "head_split_shapes", [(64,) * 6, (96, 32)], ids=["uniform-heads", "unequal-components"]
+)
+def test_muon_per_head_orthogonalize_replays(head_split_shapes):
+    """Per-head split-QKV Muon: batched Newton-Schulz per head width, replayed under contention."""
+    from megatron.core.optimizer import emerging_optimizers
+
+    if not emerging_optimizers.HAVE_EMERGING_OPTIMIZERS:
+        pytest.skip("requires emerging-optimizers")
+    seeded()
+    muon = emerging_optimizers.TensorParallelMuon(
+        [torch.nn.Parameter(torch.zeros(1, device="cuda"))],
+        split_qkv=True,
+        split_qkv_per_head=True,
+        is_qkv_fn=lambda p: True,
+    )
+    num_groups, cols = 8, 1024
+    momentum = torch.randn(num_groups * sum(head_split_shapes), cols, device="cuda")
+    param = torch.nn.Parameter(torch.empty_like(momentum))
+    param.qkv_split_shapes = list(head_split_shapes) * num_groups
+    param.qkv_split_heads_are_complete = True
+
+    assert_replays_bit_exact(
+        lambda grad: muon.orthogonalize(param, grad),
+        (momentum,),
+        replays=4,
+        backward=False,
+        contention=True,
+        what=f"per-head Muon {head_split_shapes}",
+    )
+
+
+_FP8_BUFFERS = ("_rowwise_data", "_rowwise_scale_inv", "_columnwise_data", "_columnwise_scale_inv")
+
+
+def _fp8_buffers(param):
+    return [
+        getattr(param.data, n) for n in _FP8_BUFFERS if getattr(param.data, n, None) is not None
+    ]
+
+
+def _fp8_param_factory(recipe):
+    """Return a builder of empty FP8 params of ``recipe``; skips where the recipe is unsupported."""
+    from megatron.training.utils import get_device_arch_version
+
+    try:
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+    except ImportError:
+        pytest.skip("requires Transformer Engine quantized tensors")
+    arch = get_device_arch_version()
+    if recipe == "blockwise" and arch != 9:
+        pytest.skip("blockwise FP8 params are supported on Hopper")
+    if recipe == "mxfp8" and arch < 10:
+        pytest.skip("MXFP8 params need Blackwell")
+    quantizer_cls = Float8BlockQuantizer if recipe == "blockwise" else MXFP8Quantizer
+
+    def fp8_param(shape):
+        quantizer = quantizer_cls(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        empty = quantizer.make_empty(shape, dtype=torch.bfloat16, device="cuda")
+        param = torch.nn.Parameter(empty, requires_grad=False)
+        # make_empty leaves the padding of the scale-inverse tensors unset and the quantize
+        # kernels do not write it; zero it so that only quantized values are compared.
+        for buffer in _fp8_buffers(param):
+            buffer.zero_()
+        return param
+
+    return fp8_param
+
+
+@pytest.mark.parametrize("recipe", ["blockwise", "mxfp8"])
+def test_whole_param_requantize_replays(recipe):
+    """LayerWise whole-param gathers requantize BF16 into FP8 params on every rank."""
+    from megatron.core.fp8_utils import requantize_whole_params_from_high_precision
+
+    fp8_param = _fp8_param_factory(recipe)
+    seeded()
+    shapes = [(1024, 512), (2048, 256), (384, 1024)]
+    values = tuple(torch.randn(*shape, device="cuda", dtype=torch.bfloat16) for shape in shapes)
+
+    def requantize(*srcs):
+        params = [fp8_param(src.shape) for src in srcs]
+        requantize_whole_params_from_high_precision(params, list(srcs))
+        return [buffer for param in params for buffer in _fp8_buffers(param)]
+
+    assert_replays_bit_exact(
+        requantize,
+        values,
+        replays=4,
+        backward=False,
+        contention=True,
+        what=f"{recipe} whole-param requantize",
+    )
+
+
+@pytest.mark.parametrize("recipe", ["blockwise", "mxfp8"])
+def test_bf16_master_copy_replays(recipe):
+    """LayerWise children on the compact layout write FP8 params that no gather
+    publishes as Q(bf16(master)); other params take the multi-tensor copy."""
+    from megatron.core.fp8_utils import requantize_whole_params_from_high_precision
+    from megatron.core.optimizer.optimizer import Float16OptimizerWithFloat16Params
+
+    fp8_param = _fp8_param_factory(recipe)
+    seeded()
+    shapes = [(1024, 512), (384, 1024), (2048, 256)]
+    masters = tuple(torch.randn(*shape, device="cuda") for shape in shapes)
+
+    def copy(quantized_master, gathered_master, plain_master):
+        quantized, gathered = fp8_param(quantized_master.shape), fp8_param(gathered_master.shape)
+        # The whole-param gather publishes this one; the copy leaves it alone.
+        gathered.requantized_by_layer_wise_gather = True
+        plain = torch.nn.Parameter(torch.empty_like(plain_master, dtype=torch.bfloat16))
+        optimizer = Float16OptimizerWithFloat16Params.__new__(Float16OptimizerWithFloat16Params)
+        optimizer.float16_groups = [[quantized, gathered, plain]]
+        optimizer.fp32_from_float16_groups = [[quantized_master, gathered_master, plain_master]]
+        optimizer._dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device="cuda")
+        optimizer._copy_main_params_to_model_params_via_bf16()
+        return _fp8_buffers(quantized) + [plain.data]
+
+    got = copy(*masters)
+    reference = fp8_param(shapes[0])
+    requantize_whole_params_from_high_precision([reference], [masters[0].to(torch.bfloat16)])
+    for a, b in zip(got, _fp8_buffers(reference) + [masters[2].to(torch.bfloat16)]):
+        assert bytes_equal(a, b), "the copy must write Q(bf16(master))"
+    assert_replays_bit_exact(
+        copy, masters, replays=4, backward=False, contention=True, what=f"{recipe} master copy"
+    )
+
+
+@pytest.mark.parametrize("gradient_dtype", [torch.float32, torch.bfloat16])
+def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
+    """Replay both owners, mixed dtypes and a skipped update with transfer overlap."""
+    seeded()
+    initial = [
+        torch.randn(65536, device="cuda", dtype=dtype)
+        for dtype in (torch.bfloat16, torch.bfloat16, torch.bfloat16, torch.float32)
+    ]
+    gradients = [torch.randn_like(value, dtype=gradient_dtype) for value in initial]
+
+    def run_steps():
+        params = [torch.nn.Parameter(value.clone()) for value in initial]
+        optimizer = HybridDeviceOptimizer(
+            params,
+            offload_fraction=0.5,
+            cpu_optimizer_cls=torch.optim.AdamW,
+            gpu_optimizer_cls=Adam,
+            param_update_in_fp32=True,
+            overlap_cpu_optimizer_d2h_h2d=True,
+            lr=0.01,
+        )
+        assert len(optimizer.gpu_params_map_cpu_copy) == 2
+        assert optimizer.gpu_optimizer is not None
+        with RacingStreams():
+            for skip in (False, True, False):
+                for param, grad in zip(params, gradients):
+                    param.decoupled_grad = None if skip else grad.clone()
+                optimizer.step()
+        torch.cuda.synchronize()
+        values = [param.detach().clone() for param in params]
+        for param in params:
+            state = optimizer.state[param]
+            values.extend(
+                state[key].clone() for key in sorted(state) if torch.is_tensor(state[key])
+            )
+        return values
+
+    reference = run_steps()
+    for replay in range(1, 4):
+        candidate = run_steps()
+        assert len(reference) == len(candidate)
+        for index, (left, right) in enumerate(zip(reference, candidate)):
+            assert bytes_equal(
+                left, right
+            ), f"Hybrid Adam tensor {index} differs on replay {replay}"
+
+
+@pytest.mark.parametrize("non_owner_has_main_param", [False, True])
+def test_sharded_param_norm_owner_selection_replays(non_owner_has_main_param):
+    """Stale BF16 replicas must not change a norm sourced from owner FP32 masters."""
+    owner = torch.nn.Parameter(torch.ones(257, device="cuda", dtype=torch.bfloat16))
+    owner.main_param = torch.full((257,), 2.0, device="cuda", dtype=torch.float32)
+    owner.main_param_sharded = True
+    non_owner = torch.nn.Parameter(torch.ones_like(owner))
+    non_owner.main_param_sharded = True
+    if non_owner_has_main_param:
+        non_owner.main_param = None
+
+    reference = None
+    for value in (1.0, 8.0, -16.0, 0.0):
+        with torch.no_grad():
+            owner.fill_(value)
+            non_owner.fill_(-value)
+        with RacingStreams():
+            owner_data, owner_sharded = _get_param_data(owner, False, True)
+            non_owner_data, non_owner_sharded = _get_param_data(non_owner, False, True)
+            assert owner_data is owner.main_param
+            assert owner_sharded and non_owner_sharded
+            assert non_owner_data is None
+            norm = torch.linalg.vector_norm(owner_data)
+        torch.cuda.synchronize()
+        if reference is None:
+            reference = norm.clone()
+        else:
+            assert bytes_equal(reference, norm), "stale model copies changed the owner norm"
+
+    model_data, model_sharded = _get_param_data(non_owner, True, True)
+    assert not model_sharded
+    assert torch.equal(model_data, non_owner.detach().float())
+
+
+@pytest.mark.parametrize("end_in_padding", [False, True], ids=["ends_in_row", "ends_in_padding"])
+def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
+    """The post-step input-embedding floor is bit-exact on a shard that splits rows.
+
+    The shard starts inside a wide row and ends either inside one or inside two complete GTP
+    padding rows. Rows sit exactly at zero, below, at and above the threshold, so both the
+    rescaled and the untouched paths are replayed alongside the interval statistics.
+    """
+    seeded()
+    num_rows, padding_rows, row_width, min_norm = 64, 2, 4096, 1.0
+    full_master = torch.randn(num_rows + padding_rows, row_width, device="cuda")
+    full_master[num_rows:] = 0.0
+    full_master[1] = 0.0
+    # Single-element rows give exact norms, so the at-threshold row is exactly at it.
+    for row, norm in ((2, 0.5 * min_norm), (3, min_norm), (4, 4.0 * min_norm)):
+        full_master[row] = 0.0
+        full_master[row, row_width // 2] = norm
+    full_master[5:num_rows] *= 1e-4  # Below the threshold, so most rows are rescaled.
+    valid_numel = num_rows * row_width
+    start = row_width // 3
+    end = (full_master.numel() if end_in_padding else valid_numel) - row_width // 5
+    shard = full_master.flatten()[start:end].clone()
+
+    embedding = torch.nn.Parameter(
+        torch.zeros_like(full_master, dtype=torch.bfloat16), requires_grad=False
+    )
+    optimizer = SimpleNamespace(
+        config=SimpleNamespace(embedding_min_norm=min_norm),
+        _word_embedding_params=[embedding],
+        _embedding_min_norm_stats=None,
+        model_param_gbuf_map={embedding: object()},
+        data_parallel_group=SimpleNamespace(rank=lambda: 0),
+        distributed_optimizer_instance_id=0,
+        _get_model_param_range_map=lambda _: {"param": SimpleNamespace(start=start, end=end)},
+    )
+    # A single data-parallel rank owns the whole shard, so the row-sum all-reduce is identity.
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        "megatron.core.optimizer.distrib_optimizer.tensor_parallel.gtp_local_pad_zero_count",
+        lambda *_: padding_rows * row_width,
+    )
+    optimizer._embedding_min_norm_states = DistributedOptimizer._build_embedding_min_norm_states(
+        optimizer
+    )
+
+    def fn(master):
+        embedding.main_param = master.clone()
+        DistributedOptimizer._post_optimizer_step(optimizer)
+        stats = DistributedOptimizer._consume_embedding_min_norm_stats(optimizer)
+        return embedding.main_param, stats
+
+    assert_replays_bit_exact(
+        fn,
+        (shard,),
+        replays=8,
+        backward=False,
+        contention=True,
+        what="embedding_min_norm projection",
+    )
+    projected, stats = fn(shard)
+    assert stats[0].item() == num_rows - 4  # Every nonzero row below the threshold.
+    unchanged = torch.zeros(num_rows + padding_rows, dtype=torch.bool, device="cuda")
+    unchanged[[0, 1, 3, 4]] = True
+    unchanged[num_rows:] = True
+    flat_unchanged = unchanged.repeat_interleave(row_width)[start:end]
+    assert bytes_equal(projected[flat_unchanged], shard[flat_unchanged])

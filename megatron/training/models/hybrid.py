@@ -1,9 +1,10 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
 from dataclasses import dataclass
 from typing import Any, Callable, ClassVar, Literal
 
+import torch
 from typing_extensions import override
 
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
@@ -11,6 +12,10 @@ from megatron.core.enums import ModelType
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as default_hybrid_stack_spec,
+)
+from megatron.core.models.hybrid.hybrid_layer_specs import (
+    wide_residual_hybrid_inference_stack_spec,
+    wide_residual_hybrid_stack_spec,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
@@ -21,6 +26,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models.base import ModelBuilder, ModelConfig, compose_hooks
 from megatron.training.models.dist_utils import unimodal_build_distributed_models
+from megatron.training.models.transforms import ModelTransformConfig
 from megatron.training.vocab_utils import calculate_padded_vocab_size
 
 logger = logging.getLogger(__name__)
@@ -48,6 +54,7 @@ class HybridModelConfig(ModelConfig):
     builder: ClassVar[str] = "megatron.training.models.hybrid.HybridModelBuilder"
     transformer: TransformerConfig
     fp16_lm_cross_entropy: bool = False
+    logit_dtype: torch.dtype | None = None
     parallel_output: bool = True
     share_embeddings_and_output_weights: bool = False
     hybrid_attention_ratio: float = 0.0
@@ -55,6 +62,10 @@ class HybridModelConfig(ModelConfig):
     hybrid_override_pattern: str | None = None
     hybrid_layer_pattern: str | None = None
     seq_length: int = 8192
+    """Learned position-table capacity and model metadata, passed as max_sequence_length;
+    the launcher fills it from --max-position-embeddings. It does not limit RoPE inputs.
+    Runtime buffers use ``transformer.max_seq_length_per_sample`` instead.
+    """
     # HybridModel with no attention has no need for position embeddings, so none is default
     position_embedding_type: Literal["learned_absolute", "rope", "mrope", "yarn", "none"] = "none"
     rotary_percent: float = 1.0
@@ -64,6 +75,15 @@ class HybridModelConfig(ModelConfig):
     hybrid_stack_spec: ModuleSpec | None = None
     vocab_size: int | None = None
     should_pad_vocab: bool = False
+
+    tp_comm_overlap_cfg: str | dict[str, Any] | None = None
+    """User-buffer settings, or their YAML path, when TP communication overlap is enabled."""
+
+    ### ModelOpt ###
+    transformations: ModelTransformConfig | None = None
+    """Declarative ModelOpt options. The builder selects the ModelOpt layer spec from it; the
+    training and inference entry points install the matching pre-wrap hooks
+    (``megatron.post_training.model_hooks.modelopt_setup_hooks``)."""
 
     @property
     def mamba_stack_spec(self):
@@ -90,6 +110,26 @@ class HybridModelConfig(ModelConfig):
 
     @override
     def __setattr__(self, name: str, value: Any, /) -> None:
+        # Own dataclass fields always live on this object: proxying them only to
+        # the embedded TransformerConfig would leave the class-level default
+        # visible through normal attribute lookup on self whenever
+        # TransformerConfig declares a same-named field (e.g.
+        # ``hybrid_layer_pattern``), silently dropping the configured value.
+        # The value is still mirrored into the transformer config when it
+        # declares the same attribute (``hybrid_layer_pattern`` itself, which
+        # the AttnRes validation reads from TransformerConfig, and
+        # ``rotary_base`` / ``rotary_percent`` on MLATransformerConfig).
+        if name in type(self).__dataclass_fields__:
+            super().__setattr__(name, value)
+            if name == "transformer":
+                return
+            try:
+                transformer = object.__getattribute__(self, "transformer")
+            except AttributeError:
+                return
+            if hasattr(transformer, name):
+                setattr(transformer, name, value)
+            return
         # Use object.__getattribute__ to avoid triggering __getattr__ while
         # `transformer` may not yet exist (e.g. during dataclass __init__).
         try:
@@ -103,11 +143,51 @@ class HybridModelConfig(ModelConfig):
         else:
             super().__setattr__(name, value)
 
+    def validate(self) -> None:
+        """Check the ModelOpt transformations against the transformer implementation."""
+        if self.transformations is not None:
+            self.transformations.validate(self.transformer.transformer_impl)
+
     def finalize(self) -> None:
-        """One time validation to run once config is ready to be used by builder."""
+        """Finalize nested model settings before the run derives optimizer precision."""
 
         if hasattr(self.transformer, "finalize") and callable(self.transformer.finalize):
             self.transformer.finalize()
+
+
+def _check_modelopt_spec_supported(use_wide_residual: bool) -> None:
+    if use_wide_residual:
+        raise NotImplementedError(
+            "wide_residual does not support ModelOpt HybridStack specs because they "
+            "do not statically construct wide-residual layer classes."
+        )
+
+
+def resolve_hybrid_stack_spec(model_config: HybridModelConfig) -> ModuleSpec:
+    """Return the configured stack spec, or the default one for the transformer config."""
+    if model_config.hybrid_stack_spec is not None:
+        return model_config.hybrid_stack_spec
+    use_wide_residual = model_config.transformer.wide_residual is not None
+    if model_config.transformations is not None:
+        _check_modelopt_spec_supported(use_wide_residual)
+        options = model_config.transformations
+        return get_hybrid_stack_modelopt_spec(
+            remap_te_layernorm=not options.default_te_spec,
+            use_default_te_spec=options.default_te_spec,
+            moe_grouped_gemm=options.moe_grouped_gemm,
+        )
+    if model_config.transformer.transformer_impl == "inference_optimized":
+        return (
+            wide_residual_hybrid_inference_stack_spec
+            if use_wide_residual
+            else hybrid_inference_stack_spec
+        )
+    if model_config.restore_modelopt_state:
+        # Megatron-Bridge compatibility only; Megatron-LM uses model_config.transformations above.
+        # Keeps the unfused norm keys: Bridge loads without Megatron-LM's checkpoint key aliases.
+        _check_modelopt_spec_supported(use_wide_residual)
+        return get_hybrid_stack_modelopt_spec(local_core_attention=False, remap_te_layernorm=False)
+    return wide_residual_hybrid_stack_spec if use_wide_residual else default_hybrid_stack_spec
 
 
 class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
@@ -148,16 +228,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
         Note:
             Virtual pipeline model parallelism is not supported for Hybrid models.
         """
-        hybrid_stack_spec = self._model_config.hybrid_stack_spec
-        if hybrid_stack_spec is None:
-            if self._model_config.transformer.transformer_impl == "inference_optimized":
-                hybrid_stack_spec = hybrid_inference_stack_spec
-            elif self._model_config.restore_modelopt_state:
-                hybrid_stack_spec = get_hybrid_stack_modelopt_spec(
-                    local_core_attention=False, remap_te_layernorm=False
-                )
-            else:
-                hybrid_stack_spec = default_hybrid_stack_spec
+        hybrid_stack_spec = resolve_hybrid_stack_spec(self._model_config)
 
         assert (
             self._model_config.vocab_size is not None
@@ -184,6 +255,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             max_sequence_length=self._model_config.seq_length,
             hybrid_layer_pattern=self._model_config.hybrid_layer_pattern,
             fp16_lm_cross_entropy=self._model_config.fp16_lm_cross_entropy,
+            logit_dtype=self._model_config.logit_dtype,
             parallel_output=self._model_config.parallel_output,
             share_embeddings_and_output_weights=self._model_config.share_embeddings_and_output_weights,
             position_embedding_type=self._model_config.position_embedding_type,
@@ -210,6 +282,8 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
         ) = Float16Module,
         model_type: ModelType = ModelType.encoder_or_decoder,
         use_layer_wise_distributed_optimizer: bool = False,
+        layer_wise_param_layout: str = "padded",
+        device: torch.device | str | None = None,
     ) -> list[HybridModel]:
         """Build model stages and wrap for distributed training.
 
@@ -222,10 +296,12 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             use_torch_fsdp2: Whether to use Torch FSDP 2.0
             wrap_with_ddp: Set to False to skip the DDP/FSDP wrapper.
             data_parallel_random_init: Whether to use data parallel random initialization
+            device: Explicit final device, including for meta materialization; None keeps the default.
             mixed_precision_wrapper: Mixed precision wrapper, e.g. ``Float16Module``
             model_type: Deprecated flag, only used for backwards compatibility.
-            use_layer_wise_distributed_optimizer: Whether DDP should route and lay out
-                parameters for the layer-wise distributed optimizer.
+            use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
+            layer_wise_param_layout: See
+                ``OptimizerConfig.layer_wise_param_layout``.
 
         Returns:
             List of model stages.
@@ -246,6 +322,8 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             composed_pre_wrap_hook,
             model_type,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
+            layer_wise_param_layout=layer_wise_param_layout,
+            device=device,
         )
 
         composed_post_wrap_hook = compose_hooks(self._model_config.post_wrap_hooks)

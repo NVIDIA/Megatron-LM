@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import argparse
 import os
@@ -16,11 +16,15 @@ from megatron.core.distributed.finalize_model_grads import (
     reset_model_temporary_tensors,
 )
 from megatron.core.extensions.transformer_engine import fused_topk_with_score_function_supports_qb
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.moe.moe_utils import (
     get_updated_expert_bias_with_quantile,
     topk_routing_with_score_function,
 )
+from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_config import TransformerConfig
+from tests.unit_tests.test_utilities import Utils
 
 
 class _QBFinalizeModel(torch.nn.Module):
@@ -88,9 +92,128 @@ def test_qb_cli_exposes_global_batch_scope_and_histogram_bins():
     assert args.moe_router_qb_num_bins == 257
 
 
-def test_qb_dev_rejects_micro_batch_scope():
-    with pytest.raises(ValueError, match="dev supports only"):
-        _config(moe_router_quantile_balancing_estimation_scope="micro_batch")
+def test_qb_accepts_upstream_micro_batch_scope():
+    config = _config(moe_router_quantile_balancing_estimation_scope="micro_batch")
+    assert config.moe_router_quantile_balancing_estimation_scope == "micro_batch"
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "tp_size,sequence_parallel,dynamic,dense_output",
+    [
+        (1, False, True, False),
+        (2, True, True, False),
+        (2, False, True, True),
+        (2, True, False, False),
+    ],
+)
+def test_qb_micro_batch_pack_statistics(tp_size, sequence_parallel, dynamic, dense_output):
+    """Compare changing pack domains with an independent full-pack quantile oracle."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size < 4 * tp_size or world_size % (4 * tp_size):
+        pytest.skip("requires a world size divisible by 4 * TP")
+    Utils.initialize_model_parallel(
+        tp_size, 1, context_parallel_size=2, dynamic_context_parallel=dynamic
+    )
+    try:
+        config = _config(
+            tensor_model_parallel_size=tp_size,
+            context_parallel_size=2,
+            sequence_parallel=sequence_parallel,
+            moe_router_quantile_balancing_estimation_scope="micro_batch",
+            moe_router_fusion=False,
+            add_bias_linear=False,
+            use_cpu_initialization=True,
+        )
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        router = TopKRouter(config, pg_collection=groups).cuda().train()
+        router.qb_beta.copy_(torch.tensor([-0.15, 0.1, 0.2, -0.05], device="cuda"))
+        rank = dist.get_rank()
+        # Non-SP TP replicas see the same tokens; SP ranks own distinct rows.
+        source_ranks = torch.arange(world_size, device="cuda")
+        if not sequence_parallel:
+            source_ranks = source_ranks // tp_size * tp_size
+        all_logits = (
+            torch.randn(world_size, 12, 4, generator=torch.Generator().manual_seed(29))
+            .cuda()
+            .index_select(0, source_ranks)
+        )
+        expected_accum = torch.zeros_like(router.qb_beta)
+        for step in range(3 if dynamic else 1):
+            packed = None
+            group = groups.tp_cp
+            if dynamic:
+                cp_size = (
+                    1,
+                    1 if rank // tp_size < world_size // tp_size // 2 else 2,
+                    world_size // tp_size,
+                )[step]
+                cp_group = groups.dynamic_cp[cp_size]
+                tp_cp_group = groups.dynamic_tp_cp[cp_size]
+                packed = PackedSeqParams(
+                    local_cp_size=cp_size, cp_group=cp_group, tp_cp_group=tp_cp_group
+                )
+                group = tp_cp_group if sequence_parallel else cp_group
+            ranks = dist.get_process_group_ranks(group)
+            # First use equal sizes to expose silent statistics corruption. Then
+            # use mixed CP1/CP2 packs with unequal sizes, and finally one large pack.
+            rows = 4 * (1 + ranks[0] // tp_size % 3) if step == 1 else 4
+            full = all_logits[ranks, :rows].reshape(-1, config.num_moe_experts)
+            logits = all_logits[rank, :rows].clone().requires_grad_()
+            values, expert_ids = (full - router.qb_beta).topk(config.moe_router_topk + 1)
+            quantiles = (full - values[:, -1:]).sort(dim=0, descending=True).values
+            expected_accum += quantiles[full.shape[0] * config.moe_router_topk // 4]
+            begin = ranks.index(rank) * rows
+            selected = expert_ids[begin : begin + rows, :-1]
+            expected_map = torch.zeros_like(logits, dtype=torch.bool).scatter(1, selected, True)
+            scores = logits.detach().sigmoid()
+            if dense_output:
+                probs, indices = router.quantile_balancing(logits, True, packed_seq_params=packed)
+                assert torch.equal(indices, selected)
+                expected_probs = scores.gather(1, selected)
+            else:
+                probs, routing_map = router.routing(logits[:, None], packed_seq_params=packed)
+                assert torch.equal(routing_map, expected_map)
+                expected_probs = scores * expected_map
+            torch.testing.assert_close(probs, expected_probs)
+            torch.testing.assert_close(router.qb_beta_accum, expected_accum)
+            assert router.qb_beta_count.item() == step + 1
+            probs.square().sum().backward()
+            torch.testing.assert_close(
+                logits.grad, 2 * scores.square() * (1 - scores) * expected_map
+            )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    "overrides, error_match",
+    [
+        ({"moe_router_fusion": True}, "requires native routing"),
+        (
+            {"dynamic_context_parallel": True, "max_seqlen_per_dp_cp_rank": 128},
+            "requires static TP/CP groups",
+        ),
+    ],
+)
+def test_qb_micro_batch_rejects_unsupported_paths(overrides, error_match):
+    with pytest.raises(ValueError, match=error_match):
+        _config(moe_router_quantile_balancing_estimation_scope="micro_batch", **overrides)
+
+
+def test_qb_defaults_to_global_batch_scope():
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=16,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_router_topk=1,
+        moe_router_score_function="sigmoid",
+        moe_router_load_balancing_type="quantile_balancing",
+        moe_aux_loss_coeff=0.0,
+    )
+    assert config.moe_router_quantile_balancing_estimation_scope == "global_batch"
 
 
 def test_qb_rejects_nonzero_aux_loss():
@@ -101,6 +224,28 @@ def test_qb_rejects_nonzero_aux_loss():
 def test_qb_rejects_pre_softmax_routing():
     with pytest.raises(ValueError, match="does not use pre-softmax"):
         _config(moe_router_pre_softmax=True)
+
+
+@pytest.mark.parametrize("scope", ["micro_batch", "global_batch"])
+@pytest.mark.parametrize("num_experts, topk", [(8, 8), (1, 1), (8, 9), (8, 0), (8, -1)])
+def test_qb_rejects_invalid_topk(scope, num_experts, topk):
+    with pytest.raises(ValueError, match="0 < moe_router_topk < num_moe_experts"):
+        _config(
+            moe_router_quantile_balancing_estimation_scope=scope,
+            num_moe_experts=num_experts,
+            moe_router_topk=topk,
+        )
+
+
+@pytest.mark.parametrize("scope", ["micro_batch", "global_batch"])
+@pytest.mark.parametrize("num_experts, topk", [(2, 1), (8, 1), (8, 7)])
+def test_qb_accepts_valid_topk(scope, num_experts, topk):
+    config = _config(
+        moe_router_quantile_balancing_estimation_scope=scope,
+        num_moe_experts=num_experts,
+        moe_router_topk=topk,
+    )
+    assert config.moe_router_topk == topk
 
 
 def test_qb_treats_negative_capacity_as_disabled():
@@ -282,6 +427,98 @@ def test_qb_fused_atomic_matches_unfused_histogram():
     torch.testing.assert_close(fused_histogram, unfused_histogram)
 
 
+def test_qb_unfused_histogram_skips_padded_tokens():
+    torch.manual_seed(7)
+    logits = torch.randn(6, 5, dtype=torch.float32)
+    bias = torch.linspace(-0.1, 0.1, 5, dtype=torch.float32)
+    bounds = torch.tensor([-1.0, 1.0], dtype=torch.float32)
+    valid = torch.tensor([True, False, True, True, False, True])
+
+    masked_histogram = torch.zeros(5, 16, dtype=torch.int32)
+    masked_probs, masked_map = topk_routing_with_score_function(
+        logits,
+        topk=2,
+        score_function="sigmoid",
+        expert_bias=bias,
+        fused=False,
+        qb_histogram=masked_histogram,
+        qb_bin_bounds=bounds,
+        qb_valid_mask=valid,
+    )
+    # Reference: the histogram of the valid rows alone, routing of all rows unchanged.
+    valid_only_histogram = torch.zeros_like(masked_histogram)
+    topk_routing_with_score_function(
+        logits[valid],
+        topk=2,
+        score_function="sigmoid",
+        expert_bias=bias,
+        fused=False,
+        qb_histogram=valid_only_histogram,
+        qb_bin_bounds=bounds,
+    )
+    plain_probs, plain_map = topk_routing_with_score_function(
+        logits, topk=2, score_function="sigmoid", expert_bias=bias, fused=False
+    )
+
+    torch.testing.assert_close(masked_histogram, valid_only_histogram)
+    assert int(masked_histogram.sum()) == int(valid.sum()) * 5
+    torch.testing.assert_close(masked_probs, plain_probs)
+    torch.testing.assert_close(masked_map, plain_map)
+
+
+def test_qb_valid_mask_requires_histogram():
+    logits = torch.randn(4, 3, dtype=torch.float32)
+    with pytest.raises(ValueError, match="qb_valid_mask requires"):
+        topk_routing_with_score_function(
+            logits,
+            topk=1,
+            score_function="sigmoid",
+            expert_bias=torch.zeros(3),
+            fused=False,
+            qb_valid_mask=torch.ones(4, dtype=torch.bool),
+        )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not fused_topk_with_score_function_supports_qb,
+    reason="requires the Transformer Engine QB fused-router API",
+)
+def test_qb_fused_histogram_with_padding_matches_unfused():
+    torch.manual_seed(4321)
+    logits = torch.randn(41, 64, device="cuda", dtype=torch.float32)
+    bias = torch.linspace(-0.1, 0.1, 64, device="cuda", dtype=torch.float32)
+    bounds = torch.tensor([-1.1, 1.1], device="cuda", dtype=torch.float32)
+    valid = torch.rand(41, device="cuda") > 0.3
+    unfused_histogram = torch.zeros(64, 128, device="cuda", dtype=torch.int32)
+    fused_histogram = torch.zeros_like(unfused_histogram)
+
+    unfused_probs, unfused_map = topk_routing_with_score_function(
+        logits,
+        topk=8,
+        score_function="sigmoid",
+        expert_bias=bias,
+        fused=False,
+        qb_histogram=unfused_histogram,
+        qb_bin_bounds=bounds,
+        qb_valid_mask=valid,
+    )
+    fused_probs, fused_map = topk_routing_with_score_function(
+        logits,
+        topk=8,
+        score_function="sigmoid",
+        expert_bias=bias,
+        fused=True,
+        qb_histogram=fused_histogram,
+        qb_bin_bounds=bounds,
+        qb_valid_mask=valid,
+    )
+
+    torch.testing.assert_close(fused_probs, unfused_probs)
+    torch.testing.assert_close(fused_map, unfused_map)
+    torch.testing.assert_close(fused_histogram, unfused_histogram)
+    assert int(fused_histogram.sum()) == int(valid.sum()) * 64
+
+
 def test_qb_finalize_updates_once_and_reset_preserves_buffers():
     router = torch.nn.Module()
     router.register_buffer("expert_bias", torch.zeros(2, dtype=torch.float32))
@@ -302,7 +539,7 @@ def test_qb_finalize_updates_once_and_reset_preserves_buffers():
     histogram_ptr = router.qb_histogram.data_ptr()
     bounds_ptr = router.qb_bin_bounds.data_ptr()
 
-    _update_router_expert_bias_with_quantile([model], config)
+    _update_router_expert_bias_with_quantile([model], config, reduction_groups=())
 
     torch.testing.assert_close(router.expert_bias, torch.tensor([0.25, -0.25]))
     reset_model_temporary_tensors(config, [model])
@@ -315,7 +552,7 @@ def test_qb_finalize_without_active_router_is_a_noop():
     model = torch.nn.Module()
     config = SimpleNamespace(moe_router_topk=1)
 
-    _update_router_expert_bias_with_quantile([model], config)
+    _update_router_expert_bias_with_quantile([model], config, reduction_groups=())
 
 
 def test_qb_router_maintains_float32_bias_and_bounds():
@@ -415,7 +652,7 @@ def test_qb_mcore_router_accumulates_microbatches_and_finalizes(fused, monkeypat
         marked_bounds.append,
     )
     _update_router_expert_bias_with_quantile(
-        [layer], config, tp_dp_cp_group=torch.distributed.group.WORLD
+        [layer], config, reduction_groups=(torch.distributed.group.WORLD,)
     )
 
     assert len(marked_bounds) == 1

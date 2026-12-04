@@ -1,12 +1,11 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import sys
-from types import SimpleNamespace
 
 from megatron.training.arguments import parse_args
 
 
-def test_core_gpt_dataset_config_forwards_sft_mock_dataset_config(monkeypatch):
+def test_core_gpt_dataset_config_forwards_sft_mock_dataset_config(monkeypatch, run_config):
     import pretrain_gpt
 
     config_json = (
@@ -25,9 +24,12 @@ def test_core_gpt_dataset_config_forwards_sft_mock_dataset_config(monkeypatch):
         * args.pipeline_model_parallel_size
         * args.context_parallel_size
     )
-    monkeypatch.setattr(pretrain_gpt, "build_tokenizer", lambda _: SimpleNamespace(vocab_size=2048))
-    monkeypatch.setattr(pretrain_gpt, "get_blend_and_blend_per_split", lambda _: (None, None))
+    monkeypatch.setattr(
+        "megatron.training.utils.get_blend_and_blend_per_split", lambda _: (None, None)
+    )
 
-    config = pretrain_gpt.core_gpt_dataset_config_from_args(args)
+    # main #8978 removed the legacy wrapper; the entry point builds cfg.data with
+    # gpt_data_config_from_args and binds the tokenizer later (DataConfig.bind_tokenizer).
+    config = pretrain_gpt.gpt_data_config_from_args(args).dataset
 
     assert config.sft_mock_dataset_config_json == config_json

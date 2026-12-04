@@ -12,26 +12,40 @@ For unpacked BSHD with a full causal mask the L^2 work is exactly
 These tests pin both code paths and the accumulator math.
 """
 
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 import megatron.training.training as training_module
+from megatron.core.activations import situlu
+from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
+from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer, DSAttention
+from megatron.core.transformer.transformer_config import MLATransformerConfig
+from megatron.training.logging.dsa_flops import dsa_indexer_flops
+from megatron.training.models import GPTModelConfig, HybridModelConfig, T5ModelConfig
 from megatron.training.training import (
     consume_seqlen_stats_in_iteration,
     consume_vision_model_flops_stats,
     num_floating_point_operations,
+    reset_seqlen_stats_in_iteration,
+    set_seqlen_stats_in_iteration,
     update_seqlen_stats_from_cu_seqlens,
+    update_seqlen_stats_from_padding_mask,
     update_vision_model_flops_stats,
     validate_vision_flops_metadata,
 )
+
+pytestmark = pytest.mark.launch_on_gb200
 
 
 def _reset_seqlen_accumulator():
     """Tear down the per-iteration accumulator between tests."""
     training_module._seqlen_stats_in_iteration = None
     training_module._seqlen_stats_active = False
+    training_module._seqlen_stats_are_global = False
 
 
 def _reset_vision_flops_accumulator():
@@ -56,7 +70,7 @@ def _make_gpt_args(
     args.hidden_size = hidden_size
     args.num_attention_heads = num_attention_heads
     args.seq_length = seq_length
-    args.padded_vocab_size = padded_vocab_size
+    args.decoder_seq_length = None
     args.swiglu = swiglu
     args.ffn_hidden_size = ffn_hidden_size if ffn_hidden_size is not None else 4 * hidden_size
     args.kv_channels = hidden_size // num_attention_heads
@@ -64,6 +78,8 @@ def _make_gpt_args(
     args.num_query_groups = num_attention_heads
     args.attention_output_gate = False
     args.gated_attention_proj_granularity = "elementwise"
+    args.enable_attention_residuals = False
+    args.attn_res_block_layers = None
     args.multi_latent_attention = False
     # MoE / MTP disabled.
     args.num_experts = None
@@ -74,6 +90,7 @@ def _make_gpt_args(
     args.moe_shared_expert_intermediate_size = None
     args.mtp_num_layers = None
     args.mtp_use_repeated_layer = False
+    args.mtp_detach_heads = False
     # Linear attention disabled.
     args.experimental_attention_variant = None
     args.linear_attention_freq = None
@@ -82,6 +99,9 @@ def _make_gpt_args(
     args.linear_num_key_heads = None
     args.linear_num_value_heads = None
     args.linear_conv_kernel_dim = None
+    args.gdp_num_householder = 3
+    args.kda_f_lora_rank = None
+    args.kda_gate_lora_rank = None
     # MLA fields (unused but referenced).
     args.q_lora_rank = None
     args.qk_head_dim = None
@@ -90,12 +110,15 @@ def _make_gpt_args(
     args.v_head_dim = None
     # Not a hybrid model.
     args.hybrid_layer_pattern = None
-    return args
+
+    cfg = SimpleNamespace(tokenizer=SimpleNamespace(padded_vocab_size=padded_vocab_size))
+
+    return args, cfg
 
 
 def _make_hybrid_args(*, num_layers=4, hidden_size=512, num_attention_heads=8, seq_length=1024):
     """Minimal args for a 2-attn + 2-mamba hybrid model."""
-    args = _make_gpt_args(
+    args, cfg = _make_gpt_args(
         num_layers=num_layers,
         hidden_size=hidden_size,
         num_attention_heads=num_attention_heads,
@@ -107,24 +130,123 @@ def _make_hybrid_args(*, num_layers=4, hidden_size=512, num_attention_heads=8, s
     args.mamba_head_dim = 64
     args.mamba_num_groups = 8
     args.mamba_num_heads = 128
-    return args
+    return args, cfg
+
+
+def _make_gpt_config(
+    *,
+    num_layers=4,
+    hidden_size=512,
+    num_attention_heads=8,
+    seq_length=1024,
+    swiglu=True,
+    ffn_hidden_size=None,
+    padded_vocab_size=32000,
+):
+    """Dense MHA Transformer (no GQA, MoE, MLA, or MTP)."""
+    return GPTModelConfig(
+        transformer=TransformerConfig(
+            num_layers=num_layers,
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
+            ffn_hidden_size=ffn_hidden_size if ffn_hidden_size is not None else 4 * hidden_size,
+            gated_linear_unit=swiglu,
+            activation_func=torch.nn.functional.silu if swiglu else torch.nn.functional.gelu,
+        ),
+        seq_length=seq_length,
+        vocab_size=padded_vocab_size,
+    )
+
+
+def _make_hybrid_config(*, num_layers=4, hidden_size=512, num_attention_heads=8, seq_length=1024):
+    """Minimal args for a 2-attn + 2-mamba hybrid model."""
+    args = _make_gpt_config(
+        num_layers=num_layers,
+        hidden_size=hidden_size,
+        num_attention_heads=num_attention_heads,
+        seq_length=seq_length,
+    )
+    # ``M`` = Mamba, ``*`` = attention, ``-`` = MLP.
+    args.transformer.mamba_state_dim = 128
+    args.transformer.mamba_head_dim = 64
+    args.transformer.mamba_num_groups = 8
+    args.transformer.mamba_num_heads = 128
+    args.transformer.gdp_num_householder = 3
+    return HybridModelConfig(
+        transformer=args.transformer,
+        seq_length=seq_length,
+        vocab_size=args.vocab_size,
+        hybrid_layer_pattern="*M*M",
+    )
+
+
+def _args_model_config(args, cfg):
+    """Build a model-config view of a flat, dev-style ``args`` namespace.
+
+    ``num_floating_point_operations`` reads a model config with a nested
+    ``transformer`` config. The flat fixtures map onto it field for field,
+    except for the names the config API derives differently: the GLU
+    activation, the MoE expert count, the GQA group count, and the vocab.
+    """
+    situ_glu = getattr(args, "situ_glu", False)
+    transformer = SimpleNamespace(**vars(args))
+    transformer.gated_linear_unit = bool(args.swiglu or situ_glu)
+    if situ_glu:
+        transformer.activation_func = situlu
+    elif args.swiglu:
+        transformer.activation_func = torch.nn.functional.silu
+    else:
+        transformer.activation_func = torch.nn.functional.gelu
+    transformer.num_moe_experts = args.num_experts
+    if not args.group_query_attention:
+        transformer.num_query_groups = args.num_attention_heads
+    transformer.tensor_model_parallel_size = 1
+    return SimpleNamespace(
+        transformer=transformer,
+        hybrid_layer_pattern=args.hybrid_layer_pattern,
+        seq_length=args.seq_length,
+        vocab_size=cfg.tokenizer.padded_vocab_size,
+        should_pad_vocab=False,
+        make_vocab_size_divisible_by=1,
+    )
+
+
+def _flops(args, cfg, batch_size, **kwargs):
+    """Call ``num_floating_point_operations`` with an ``(args, cfg)`` fixture pair.
+
+    Model configs (``GPTModelConfig`` / ``HybridModelConfig``) pass through
+    unchanged. Flat ``args`` namespaces go through ``_args_model_config`` and
+    also supply the vision-encoder metadata.
+    """
+    if hasattr(args, "transformer"):
+        model_config = args
+    else:
+        model_config = _args_model_config(args, cfg)
+        kwargs.setdefault("vision_args", args)
+    decoder_seq_length = getattr(args, "decoder_seq_length", None)
+    kwargs.setdefault(
+        "sequence_length", decoder_seq_length if decoder_seq_length is not None else args.seq_length
+    )
+    return num_floating_point_operations(model_config, batch_size, **kwargs)
 
 
 def _make_kda_hybrid_args():
     """Minimal KDA dimensions for hybrid FLOPs tests."""
-    args = _make_hybrid_args()
+    args, cfg = _make_hybrid_args()
     args.hybrid_layer_pattern = "K"
     args.linear_key_head_dim = 32
     args.linear_value_head_dim = 32
+    args.kda_f_lora_rank = 16
+    args.kda_gate_lora_rank = None
     args.linear_num_key_heads = 8
     args.linear_num_value_heads = 8
     args.linear_conv_kernel_dim = 4
-    return args
+    return args, cfg
 
 
 def _make_mla_hybrid_args():
     """Minimal head-wise gated MLA dimensions for hybrid FLOPs tests."""
-    args = _make_hybrid_args()
+    args, cfg = _make_hybrid_args()
     args.hybrid_layer_pattern = "+"
     args.q_lora_rank = 128
     args.qk_head_dim = 48
@@ -133,17 +255,17 @@ def _make_mla_hybrid_args():
     args.v_head_dim = 64
     args.attention_output_gate = True
     args.gated_attention_proj_granularity = "headwise"
-    return args
+    return args, cfg
 
 
 def test_situ_glu_counts_the_same_ffn_gemms_as_swiglu():
-    swiglu_args = _make_gpt_args(swiglu=True)
-    situ_glu_args = _make_gpt_args(swiglu=False)
+    swiglu_args, swiglu_cfg = _make_gpt_args(swiglu=True)
+    situ_glu_args, situ_glu_cfg = _make_gpt_args(swiglu=False)
     situ_glu_args.situ_glu = True
 
-    assert num_floating_point_operations(
-        situ_glu_args, batch_size=8
-    ) == num_floating_point_operations(swiglu_args, batch_size=8)
+    assert _flops(situ_glu_args, situ_glu_cfg, batch_size=8) == _flops(
+        swiglu_args, swiglu_cfg, batch_size=8
+    )
 
 
 def _enable_qwen35_vision_flops(args, validate=True):
@@ -176,27 +298,48 @@ def _enable_qwen35_vision_flops(args, validate=True):
 class TestBSHDBackwardCompat:
     """For unpacked BSHD, the new optional arg must not change the result."""
 
+    @pytest.mark.parametrize("decoder_length,expected_length", [(None, 32), (16, 16)])
+    def test_t5_preserves_decoder_length_estimate(self, decoder_length, expected_length):
+        reference = _make_gpt_config()
+        model = T5ModelConfig(
+            transformer=reference.transformer,
+            seq_length=reference.seq_length,
+            vocab_size=reference.vocab_size,
+            encoder_num_layers=4,
+            encoder_seq_length=32,
+            decoder_seq_length=decoder_length,
+        )
+        assert num_floating_point_operations(model, 2, sequence_length=32) == (
+            num_floating_point_operations(reference, 2, sequence_length=expected_length)
+        )
+
     def test_default_matches_explicit_bshd(self):
-        args = _make_gpt_args()
+        args = _make_gpt_config()
         batch_size = 8
 
-        default_flops = num_floating_point_operations(args, batch_size)
+        default_flops = num_floating_point_operations(
+            args, batch_size, sequence_length=args.seq_length
+        )
         explicit_flops = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             seqlen_squared_sum_in_batch=batch_size * args.seq_length * args.seq_length,
         )
 
         assert default_flops == explicit_flops
 
     def test_hybrid_default_matches_explicit_bshd(self):
-        args = _make_hybrid_args()
+        args = _make_hybrid_config()
         batch_size = 4
 
-        default_flops = num_floating_point_operations(args, batch_size)
+        default_flops = num_floating_point_operations(
+            args, batch_size, sequence_length=args.seq_length
+        )
         explicit_flops = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             seqlen_squared_sum_in_batch=batch_size * args.seq_length * args.seq_length,
         )
 
@@ -204,39 +347,78 @@ class TestBSHDBackwardCompat:
 
     def test_mla_default_matches_explicit_bshd(self):
         """MLA self-attention also splits into token-linear + L^2 parts."""
-        args = _make_gpt_args(num_attention_heads=8)
-        args.multi_latent_attention = True
-        args.group_query_attention = False
-        args.q_lora_rank = None
-        args.qk_head_dim = 64
-        args.qk_pos_emb_head_dim = 32
-        args.kv_lora_rank = 256
-        args.v_head_dim = 64
+        args = _make_gpt_config(num_attention_heads=8)
+        args.transformer = MLATransformerConfig(
+            num_layers=args.num_layers,
+            hidden_size=args.hidden_size,
+            num_attention_heads=args.num_attention_heads,
+            ffn_hidden_size=args.ffn_hidden_size,
+            activation_func=torch.nn.functional.silu,
+            gated_linear_unit=True,
+            q_lora_rank=None,
+            qk_head_dim=64,
+            qk_pos_emb_head_dim=32,
+            kv_lora_rank=256,
+            v_head_dim=64,
+        )
         batch_size = 4
 
-        default_flops = num_floating_point_operations(args, batch_size)
+        default_flops = num_floating_point_operations(
+            args, batch_size, sequence_length=args.seq_length
+        )
         explicit_flops = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             seqlen_squared_sum_in_batch=batch_size * args.seq_length * args.seq_length,
         )
 
         assert default_flops == explicit_flops
+
+    def test_multimodal_defaults_use_decoder_sequence_length(self):
+        multimodal_args = _make_gpt_config(seq_length=256)
+        language_args = _make_gpt_config(seq_length=4096)
+
+        assert num_floating_point_operations(
+            multimodal_args, batch_size=8, sequence_length=4096
+        ) == num_floating_point_operations(
+            language_args, batch_size=8, sequence_length=language_args.seq_length
+        )
+
+
+class TestMTPE2ETVFlops:
+    """E2E TV adds one frozen target-output projection to the FLOPs count."""
+
+    @pytest.mark.parametrize("hybrid", [False, True])
+    def test_counts_one_forward_only_target_projection(self, hybrid):
+        args, cfg = _make_hybrid_args() if hybrid else _make_gpt_args()
+        args.mtp_num_layers = 3
+        args.mtp_loss_type = "cross_entropy"
+        batch_size = 2
+        cross_entropy_flops = _flops(args, cfg, batch_size)
+
+        args.mtp_loss_type = "e2e_tv"
+        e2e_tv_flops = _flops(args, cfg, batch_size)
+
+        expected_extra = (
+            2 * batch_size * args.seq_length * args.hidden_size * cfg.tokenizer.padded_vocab_size
+        )
+        assert e2e_tv_flops - cross_entropy_flops == expected_extra
 
 
 class TestQwen35VisionFlops:
     """Qwen3.5-VL vision work is additive to either decoder FLOPs path."""
 
     @pytest.mark.parametrize(
-        "args",
+        "args, cfg",
         [
-            pytest.param(_make_gpt_args(), id="standard-decoder"),
-            pytest.param(_make_hybrid_args(), id="hybrid-decoder"),
+            pytest.param(*_make_gpt_args(), id="standard-decoder"),
+            pytest.param(*_make_hybrid_args(), id="hybrid-decoder"),
         ],
     )
-    def test_runtime_grid_stats_add_exact_vision_flops(self, args):
+    def test_runtime_grid_stats_add_exact_vision_flops(self, args, cfg):
         batch_size = 2
-        decoder_flops = num_floating_point_operations(args, batch_size)
+        decoder_flops = _flops(args, cfg, batch_size)
         _enable_qwen35_vision_flops(args)
 
         # Equivalent to grids [[2, 4, 4], [1, 2, 4]]:
@@ -248,7 +430,7 @@ class TestQwen35VisionFlops:
             "vision_seqlen_squared_sum_in_batch": 576,
             "vision_merged_tokens_in_batch": 10,
         }
-        multimodal_flops = num_floating_point_operations(args, batch_size, **vision_stats)
+        multimodal_flops = _flops(args, cfg, batch_size, **vision_stats)
 
         # Hand-computed for the tiny config set by _enable_qwen35_vision_flops
         # (hidden=8, ffn=16, heads=2, kv_channels=4, in_channels=3, patch=2,
@@ -278,49 +460,50 @@ class TestQwen35VisionFlops:
         # contribution is excluded rather than synthesised from --image-size
         # and vision_temporal_patch_size, which describe a patch kernel depth
         # and a mock-data resolution, not the runtime (T, H, W) grid.
-        args = _make_gpt_args()
+        args, cfg = _make_gpt_args()
         batch_size = 3
-        decoder_flops = num_floating_point_operations(args, batch_size)
+        decoder_flops = _flops(args, cfg, batch_size)
 
         _enable_qwen35_vision_flops(args)
-        assert num_floating_point_operations(args, batch_size) == decoder_flops
+        assert _flops(args, cfg, batch_size) == decoder_flops
 
     def test_temporal_extent_independent_of_temporal_patch_size(self):
         # T is whatever the processor emitted, never vision_temporal_patch_size.
         # Same total patch count, different temporal split -> same token-linear
         # work but different per-frame attention work.
-        args = _enable_qwen35_vision_flops(_make_gpt_args())
+        args, cfg = _make_gpt_args()
+        _enable_qwen35_vision_flops(args)
         common = dict(vision_total_tokens_in_batch=32, vision_merged_tokens_in_batch=8)
 
         # T=1, 4x8 grid: one 32-long sequence -> sum(L^2) = 1024.
-        one_frame = num_floating_point_operations(
-            args, 2, vision_seqlen_squared_sum_in_batch=1024, **common
-        )
+        one_frame = _flops(args, cfg, 2, vision_seqlen_squared_sum_in_batch=1024, **common)
         # T=4, 4x2 grid: four 8-long sequences -> sum(L^2) = 4 * 64 = 256.
-        four_frames = num_floating_point_operations(
-            args, 2, vision_seqlen_squared_sum_in_batch=256, **common
-        )
+        four_frames = _flops(args, cfg, 2, vision_seqlen_squared_sum_in_batch=256, **common)
         # Only the attention term differs: 2 layers * 3 * 4 * dsum * proj(=8).
         assert one_frame - four_frames == 2 * 12 * (1024 - 256) * 8
 
     def test_partial_runtime_stats_fail_loudly(self):
-        args = _enable_qwen35_vision_flops(_make_gpt_args())
+        args, cfg = _make_gpt_args()
+        _enable_qwen35_vision_flops(args)
         with pytest.raises(ValueError, match="must be provided together"):
-            num_floating_point_operations(args, batch_size=2, vision_total_tokens_in_batch=40)
+            _flops(args, cfg, batch_size=2, vision_total_tokens_in_batch=40)
 
     def test_invalid_vision_metadata_fails_loudly(self):
         # Metadata is validated eagerly (at model-construction time), not
         # inside num_floating_point_operations -- see validate_vision_flops_metadata.
-        args = _enable_qwen35_vision_flops(_make_gpt_args(), validate=False)
+        args, _ = _make_gpt_args()
+        _enable_qwen35_vision_flops(args, validate=False)
         args.vision_spatial_merge_size = 0
         with pytest.raises(ValueError, match="metadata must be positive"):
             validate_vision_flops_metadata(args)
 
     def test_negative_runtime_stats_fail_loudly(self):
-        args = _enable_qwen35_vision_flops(_make_gpt_args())
+        args, cfg = _make_gpt_args()
+        _enable_qwen35_vision_flops(args)
         with pytest.raises(ValueError, match="must be non-negative"):
-            num_floating_point_operations(
+            _flops(
                 args,
+                cfg,
                 batch_size=2,
                 vision_total_tokens_in_batch=-1,
                 vision_seqlen_squared_sum_in_batch=0,
@@ -331,10 +514,12 @@ class TestQwen35VisionFlops:
         # An entry point that sets count_vision_model_flops without routing
         # through validate_vision_flops_metadata must get a pointer to the
         # validator, not a bare AttributeError at iteration 1.
-        args = _enable_qwen35_vision_flops(_make_gpt_args(), validate=False)
+        args, cfg = _make_gpt_args()
+        _enable_qwen35_vision_flops(args, validate=False)
         with pytest.raises(ValueError, match="validate_vision_flops_metadata"):
-            num_floating_point_operations(
+            _flops(
                 args,
+                cfg,
                 batch_size=2,
                 vision_total_tokens_in_batch=40,
                 vision_seqlen_squared_sum_in_batch=576,
@@ -342,32 +527,36 @@ class TestQwen35VisionFlops:
             )
 
     def test_enabled_unknown_variant_fails_loudly(self):
-        args = _enable_qwen35_vision_flops(_make_gpt_args(), validate=False)
+        args, _ = _make_gpt_args()
+        _enable_qwen35_vision_flops(args, validate=False)
         args.vision_flops_variant = "unknown"
         with pytest.raises(ValueError, match="Unsupported vision FLOPs variant"):
             validate_vision_flops_metadata(args)
 
     def test_disabled_vision_preserves_decoder_only_result(self):
-        args = _make_gpt_args()
-        decoder_flops = num_floating_point_operations(args, batch_size=2)
+        args, cfg = _make_gpt_args()
+        decoder_flops = _flops(args, cfg, batch_size=2)
         args.count_vision_model_flops = False
         args.vision_flops_variant = "unknown"
-        assert num_floating_point_operations(args, batch_size=2) == decoder_flops
+        assert _flops(args, cfg, batch_size=2) == decoder_flops
 
 
 class TestTHDScaling:
     """Only the L^2 attention term should depend on ``seqlen_squared_sum_in_batch``."""
 
     def test_doubling_seqlen_squared_sum_increases_only_attention(self):
-        args = _make_gpt_args()
+        args = _make_gpt_config()
         batch_size = 8
         bshd_sum = batch_size * args.seq_length * args.seq_length
 
         flops_bshd = num_floating_point_operations(
-            args, batch_size, seqlen_squared_sum_in_batch=bshd_sum
+            args, batch_size, sequence_length=args.seq_length, seqlen_squared_sum_in_batch=bshd_sum
         )
         flops_doubled = num_floating_point_operations(
-            args, batch_size, seqlen_squared_sum_in_batch=2 * bshd_sum
+            args,
+            batch_size,
+            sequence_length=args.seq_length,
+            seqlen_squared_sum_in_batch=2 * bshd_sum,
         )
 
         delta = flops_doubled - flops_bshd
@@ -381,7 +570,7 @@ class TestTHDScaling:
 
     def test_thd_packed_below_bshd_when_chunks_shorter(self):
         """A packed batch with shorter chunks does less attention work."""
-        args = _make_gpt_args()
+        args = _make_gpt_config()
         batch_size = 8
         s = args.seq_length
 
@@ -392,9 +581,11 @@ class TestTHDScaling:
         bshd_sum = batch_size * s * s
 
         flops_thd = num_floating_point_operations(
-            args, batch_size, seqlen_squared_sum_in_batch=thd_sum
+            args, batch_size, sequence_length=args.seq_length, seqlen_squared_sum_in_batch=thd_sum
         )
-        flops_bshd = num_floating_point_operations(args, batch_size)
+        flops_bshd = num_floating_point_operations(
+            args, batch_size, sequence_length=args.seq_length
+        )
 
         # THD must be strictly less than BSHD (attention contribution shrinks).
         assert flops_thd < flops_bshd
@@ -404,13 +595,15 @@ class TestTHDScaling:
         assert flops_bshd - flops_thd == expected_savings
 
     def test_thd_zero_seqlen_squared_sum_removes_core_attn(self):
-        args = _make_gpt_args()
+        args = _make_gpt_config()
         batch_size = 8
 
         flops_no_core = num_floating_point_operations(
-            args, batch_size, seqlen_squared_sum_in_batch=0
+            args, batch_size, sequence_length=args.seq_length, seqlen_squared_sum_in_batch=0
         )
-        flops_default = num_floating_point_operations(args, batch_size)
+        flops_default = num_floating_point_operations(
+            args, batch_size, sequence_length=args.seq_length
+        )
 
         q_proj_size = args.kv_channels * args.num_attention_heads
         bshd_sum = batch_size * args.seq_length * args.seq_length
@@ -423,28 +616,35 @@ class TestHybridTHDScaling:
     """The hybrid attn_layer_flops path also must respond to seqlen_squared_sum."""
 
     def test_hybrid_thd_below_bshd(self):
-        args = _make_hybrid_args()
+        args = _make_hybrid_config()
         batch_size = 4
         s = args.seq_length
 
         thd_sum = batch_size * 4 * (s // 4) ** 2  # 4 chunks of s/4
         flops_thd = num_floating_point_operations(
-            args, batch_size, seqlen_squared_sum_in_batch=thd_sum
+            args, batch_size, sequence_length=args.seq_length, seqlen_squared_sum_in_batch=thd_sum
         )
-        flops_bshd = num_floating_point_operations(args, batch_size)
+        flops_bshd = num_floating_point_operations(
+            args, batch_size, sequence_length=args.seq_length
+        )
 
         assert flops_thd < flops_bshd
 
     def test_hybrid_attention_layers_count(self):
         """Mamba/MLP/MoE layers are L-linear, so the L^2 delta is exactly the
         attention layers' core-attention contribution."""
-        args = _make_hybrid_args()
+        args = _make_hybrid_config()
         batch_size = 4
 
         bshd_sum = batch_size * args.seq_length * args.seq_length
-        flops_bshd = num_floating_point_operations(args, batch_size)
+        flops_bshd = num_floating_point_operations(
+            args, batch_size, sequence_length=args.seq_length
+        )
         flops_doubled = num_floating_point_operations(
-            args, batch_size, seqlen_squared_sum_in_batch=2 * bshd_sum
+            args,
+            batch_size,
+            sequence_length=args.seq_length,
+            seqlen_squared_sum_in_batch=2 * bshd_sum,
         )
 
         # Pattern "*M*M" -> 2 attention layers.
@@ -464,7 +664,7 @@ class TestHybridTHDScaling:
         DS_ATTENTION 'D') must contribute attention FLOPs. Previously these symbols
         were omitted, so a pattern made entirely of C/H/W layers reported zero
         attention FLOPs -- roughly halving the throughput estimate."""
-        args = _make_hybrid_args()
+        args, cfg = _make_hybrid_args()
         args.multi_latent_attention = True
         # MLA dims (DSv4-like; values only need to be self-consistent and positive).
         args.q_lora_rank = 256
@@ -479,15 +679,15 @@ class TestHybridTHDScaling:
         # Regular attention '*' is intentionally not the reference: hybrid grammar
         # assigns different projection work to '*' and '+'.
         args.hybrid_layer_pattern = "CMHM"
-        flops_mla_variants = num_floating_point_operations(args, batch_size)
+        flops_mla_variants = _flops(args, cfg, batch_size)
         args.hybrid_layer_pattern = "+M+M"
-        flops_dense_mla = num_floating_point_operations(args, batch_size)
+        flops_dense_mla = _flops(args, cfg, batch_size)
 
         assert flops_mla_variants == flops_dense_mla
         # And attention must be a non-trivial contributor: dropping the two
         # attention layers entirely (all Mamba) changes the estimate.
         args.hybrid_layer_pattern = "MMMM"
-        flops_no_attn = num_floating_point_operations(args, batch_size)
+        flops_no_attn = _flops(args, cfg, batch_size)
         assert flops_mla_variants != flops_no_attn
 
 
@@ -508,43 +708,44 @@ class TestHybridMatchesStandard:
 
     @staticmethod
     def _equivalent_pair(configure, num_layers=3):
-        """Build (standard_args, hybrid_args) describing the same architecture."""
-        standard = _make_gpt_args(num_layers=num_layers)
+        """Build (standard_args, standard_cfg, hybrid_args, hybrid_cfg) for one architecture."""
+        standard, standard_cfg = _make_gpt_args(num_layers=num_layers)
         configure(standard)
 
-        hybrid = _make_gpt_args(num_layers=num_layers)
+        hybrid, hybrid_cfg = _make_gpt_args(num_layers=num_layers)
         configure(hybrid)
         # The hybrid path reads Mamba dims even when no Mamba layers are present.
         hybrid.mamba_state_dim = 128
         hybrid.mamba_head_dim = 64
         hybrid.mamba_num_groups = 8
         hybrid.mamba_num_heads = 128
+        hybrid.gdp_num_householder = 3
         # Match the standard model's attention implementation explicitly:
         # '*' is regular attention and '+' is dense MLA in the hybrid grammar.
         attention_symbol = "+" if hybrid.multi_latent_attention else "*"
         hybrid.hybrid_layer_pattern = (attention_symbol + "-") * num_layers
-        return standard, hybrid
+        return standard, standard_cfg, hybrid, hybrid_cfg
 
     def _assert_match(self, configure):
-        standard, hybrid = self._equivalent_pair(configure)
+        standard, standard_cfg, hybrid, hybrid_cfg = self._equivalent_pair(configure)
         batch_size = 4
 
         # BSHD: closed-form defaults.
-        assert num_floating_point_operations(standard, batch_size) == num_floating_point_operations(
-            hybrid, batch_size
-        )
+        assert _flops(standard, standard_cfg, batch_size) == _flops(hybrid, hybrid_cfg, batch_size)
 
         # THD: both paths must consume the ragged stats identically.
         s = standard.seq_length
         thd_sum_sq = batch_size * 4 * (s // 4) ** 2
         thd_tokens = batch_size * s * 3 // 4
-        assert num_floating_point_operations(
+        assert _flops(
             standard,
+            standard_cfg,
             batch_size,
             seqlen_squared_sum_in_batch=thd_sum_sq,
             total_real_tokens_in_batch=thd_tokens,
-        ) == num_floating_point_operations(
+        ) == _flops(
             hybrid,
+            hybrid_cfg,
             batch_size,
             seqlen_squared_sum_in_batch=thd_sum_sq,
             total_real_tokens_in_batch=thd_tokens,
@@ -600,24 +801,120 @@ class TestHybridMatchesStandard:
         self._assert_match(configure)
 
 
+class TestMTPLogitFlops:
+    """MTP head detachment removes draft wgrad without changing the final LM head."""
+
+    @pytest.mark.parametrize(
+        "make_args", (_make_gpt_args, _make_hybrid_args), ids=("standard", "hybrid")
+    )
+    @pytest.mark.parametrize("mtp_loss_type", ("cross_entropy", "e2e_tv"))
+    def test_detached_draft_heads_omit_only_weight_gradient(self, make_args, mtp_loss_type):
+        args, cfg = make_args()
+        args.mtp_num_layers = 3
+        args.mtp_loss_type = mtp_loss_type
+        batch_size = 2
+        total_tokens = batch_size * args.seq_length
+
+        args.mtp_detach_heads = False
+        attached_flops = _flops(args, cfg, batch_size)
+        args.mtp_detach_heads = True
+        detached_flops = _flops(args, cfg, batch_size)
+
+        # One FMA-counted output-projection pass (wgrad) disappears per draft
+        # head. Forward and hidden-state dgrad remain.
+        expected_removed_wgrad = (
+            2
+            * total_tokens
+            * args.hidden_size
+            * cfg.tokenizer.padded_vocab_size
+            * args.mtp_num_layers
+        )
+        assert attached_flops - detached_flops == expected_removed_wgrad
+
+    @pytest.mark.parametrize(
+        "make_args", (_make_gpt_args, _make_hybrid_args), ids=("standard", "hybrid")
+    )
+    def test_detached_heads_preserve_e2e_tv_target_projection(self, make_args):
+        args, cfg = make_args()
+        args.mtp_num_layers = 3
+        args.mtp_detach_heads = True
+        batch_size = 2
+
+        args.mtp_loss_type = "cross_entropy"
+        cross_entropy_flops = _flops(args, cfg, batch_size)
+        args.mtp_loss_type = "e2e_tv"
+        e2e_tv_flops = _flops(args, cfg, batch_size)
+
+        # The frozen target projection adds one forward pass, independent of
+        # the number of draft heads and their omitted weight gradients.
+        expected_target_projection = (
+            2 * batch_size * args.seq_length * args.hidden_size * cfg.tokenizer.padded_vocab_size
+        )
+        assert e2e_tv_flops - cross_entropy_flops == expected_target_projection
+
+    @pytest.mark.parametrize(
+        "make_args", (_make_gpt_args, _make_hybrid_args), ids=("standard", "hybrid")
+    )
+    def test_detach_flag_does_not_change_final_lm_head(self, make_args):
+        args, cfg = make_args()
+        args.mtp_num_layers = None
+        batch_size = 2
+
+        args.mtp_detach_heads = False
+        attached_flops = _flops(args, cfg, batch_size)
+        args.mtp_detach_heads = True
+        detached_flops = _flops(args, cfg, batch_size)
+
+        assert attached_flops == detached_flops
+
+    @pytest.mark.parametrize(
+        "make_args", (_make_gpt_args, _make_hybrid_args), ids=("standard", "hybrid")
+    )
+    def test_missing_detach_flag_keeps_legacy_three_pass_count(self, make_args):
+        args, cfg = make_args()
+        args.mtp_num_layers = 3
+        batch_size = 2
+
+        del args.mtp_detach_heads
+        legacy_flops = _flops(args, cfg, batch_size)
+        args.mtp_detach_heads = False
+        explicit_attached_flops = _flops(args, cfg, batch_size)
+
+        assert legacy_flops == explicit_attached_flops
+
+
 class TestKimiDeltaAttentionFlops:
     """KDA layers must contribute their projection and kernel work."""
 
-    def test_direct_projection_formula(self):
-        args = _make_kda_hybrid_args()
+    @pytest.mark.parametrize(
+        ("f_lora_rank", "gate_lora_rank"),
+        [(None, None), (16, None), (16, 24), (None, 24)],
+        ids=["legacy-fused", "kimi-k3", "both-low-rank", "low-rank-gate-only"],
+    )
+    def test_projection_formula(self, f_lora_rank, gate_lora_rank):
+        args, cfg = _make_kda_hybrid_args()
+        args.kda_f_lora_rank = f_lora_rank
+        args.kda_gate_lora_rank = gate_lora_rank
         batch_size = 2
         total_tokens = batch_size * args.seq_length
         qk_dim = args.linear_key_head_dim * args.linear_num_key_heads
         v_dim = args.linear_value_head_dim * args.linear_num_value_heads
-        in_proj_dim = 3 * qk_dim + 2 * v_dim
+        f_projection_flops = args.hidden_size * qk_dim
+        if f_lora_rank is not None:
+            f_projection_flops = args.hidden_size * f_lora_rank + f_lora_rank * qk_dim
+        gate_projection_flops = args.hidden_size * v_dim
+        if gate_lora_rank is not None:
+            gate_projection_flops = args.hidden_size * gate_lora_rank + gate_lora_rank * v_dim
+        projection_flops = (
+            args.hidden_size * (2 * qk_dim + v_dim + args.linear_num_key_heads)
+            + f_projection_flops
+            + gate_projection_flops
+            + args.hidden_size * v_dim
+        )
         kda_forward = (
             2
             * total_tokens
-            * (
-                args.hidden_size * (in_proj_dim + args.linear_num_key_heads)
-                + args.linear_conv_kernel_dim * (2 * qk_dim + v_dim)
-                + args.hidden_size * v_dim
-            )
+            * (projection_flops + args.linear_conv_kernel_dim * (2 * qk_dim + v_dim))
         )
         kda_forward += (
             8
@@ -626,24 +923,20 @@ class TestKimiDeltaAttentionFlops:
             * args.linear_key_head_dim
             * args.linear_value_head_dim
         )
-        logits_forward = 2 * total_tokens * args.hidden_size * args.padded_vocab_size
+        logits_forward = 2 * total_tokens * args.hidden_size * cfg.tokenizer.padded_vocab_size
 
-        assert num_floating_point_operations(args, batch_size) == 3 * (kda_forward + logits_forward)
+        assert _flops(args, cfg, batch_size) == 3 * (kda_forward + logits_forward)
 
 
 class TestMLAHeadwiseOutputGateFlops:
     """Head-wise gated MLA must account for gate projection and ragged attention work."""
 
     def test_uses_ragged_attention_work(self):
-        args = _make_mla_hybrid_args()
+        args, cfg = _make_mla_hybrid_args()
         batch_size = 2
         bshd_sum = batch_size * args.seq_length**2
-        flops_full = num_floating_point_operations(
-            args, batch_size, seqlen_squared_sum_in_batch=bshd_sum
-        )
-        flops_half = num_floating_point_operations(
-            args, batch_size, seqlen_squared_sum_in_batch=bshd_sum // 2
-        )
+        flops_full = _flops(args, cfg, batch_size, seqlen_squared_sum_in_batch=bshd_sum)
+        flops_half = _flops(args, cfg, batch_size, seqlen_squared_sum_in_batch=bshd_sum // 2)
         expected_delta = (
             3
             * (bshd_sum // 2)
@@ -653,14 +946,14 @@ class TestMLAHeadwiseOutputGateFlops:
         assert flops_full - flops_half == expected_delta
 
     def test_headwise_gate_projection_work(self):
-        args = _make_mla_hybrid_args()
+        args, cfg = _make_mla_hybrid_args()
         batch_size = 2
         total_tokens = batch_size * args.seq_length
 
         args.attention_output_gate = False
-        ungated_flops = num_floating_point_operations(args, batch_size)
+        ungated_flops = _flops(args, cfg, batch_size)
         args.attention_output_gate = True
-        gated_flops = num_floating_point_operations(args, batch_size)
+        gated_flops = _flops(args, cfg, batch_size)
 
         expected_delta = 3 * 2 * total_tokens * args.hidden_size * args.num_attention_heads
         assert gated_flops - ungated_flops == expected_delta
@@ -673,7 +966,7 @@ class TestHybridAttentionOutputGateFlops:
         ("gate_granularity", "gate_projection_size"), (("elementwise", 512), ("headwise", 8))
     )
     def test_projection_work(self, gate_granularity, gate_projection_size):
-        args = _make_hybrid_args()
+        args, cfg = _make_hybrid_args()
         args.hybrid_layer_pattern = "*"
         # The model-wide MLA flag is also enabled in mixed '*' / '+' models, but '*' remains
         # regular attention. Use a different MLA value-head width to make that distinction visible.
@@ -683,13 +976,211 @@ class TestHybridAttentionOutputGateFlops:
         total_tokens = batch_size * args.seq_length
 
         args.attention_output_gate = False
-        ungated_flops = num_floating_point_operations(args, batch_size)
+        ungated_flops = _flops(args, cfg, batch_size)
         args.attention_output_gate = True
         args.gated_attention_proj_granularity = gate_granularity
-        gated_flops = num_floating_point_operations(args, batch_size)
+        gated_flops = _flops(args, cfg, batch_size)
 
         expected_delta = 3 * 2 * total_tokens * args.hidden_size * gate_projection_size
         assert gated_flops - ungated_flops == expected_delta
+
+
+class TestGatedDeltaProductFlops:
+    """GDP FLOPs must use the Householder count from the model configuration."""
+
+    def test_householder_count_changes_flops(self):
+        args = _make_hybrid_config()
+        args.hybrid_stack_spec = gdp_stack_spec
+        batch_size = 4
+
+        flops_m3 = num_floating_point_operations(args, batch_size, sequence_length=args.seq_length)
+        args.gdp_num_householder = 4
+        flops_m4 = num_floating_point_operations(args, batch_size, sequence_length=args.seq_length)
+
+        total_tokens = batch_size * args.seq_length
+        d_inner = args.mamba_num_heads * args.mamba_head_dim
+        group_state_dim = args.mamba_num_groups * args.mamba_state_dim
+        forward_delta_per_layer = (
+            2
+            * total_tokens
+            * (
+                args.hidden_size * (d_inner + group_state_dim + args.mamba_num_heads)
+                + 4 * (d_inner + group_state_dim)
+            )
+            + 4 * total_tokens * d_inner * args.mamba_state_dim
+        )
+        num_gdp_layers = 2
+        expected_delta = 3 * num_gdp_layers * forward_delta_per_layer
+
+        assert flops_m4 - flops_m3 == expected_delta
+
+
+class TestAttentionResidualFlops:
+    """AttnRes FLOPs must follow the runtime depth-source schedule."""
+
+    @staticmethod
+    def _enabled_delta(args, cfg, batch_size=2, block_layers=2, **flops_kwargs):
+        # ``cfg`` only supplies ``tokenizer.padded_vocab_size`` to the FLOPs
+        # formula and is never mutated here, so both calls share it; only the
+        # ``args`` copies differ in the AttnRes flags.
+        disabled_args = SimpleNamespace(**vars(args))
+        disabled_args.enable_attention_residuals = False
+        disabled_args.attn_res_block_layers = None
+        disabled_flops = _flops(disabled_args, cfg, batch_size, **flops_kwargs)
+        enabled_args = SimpleNamespace(**vars(args))
+        enabled_args.enable_attention_residuals = True
+        enabled_args.attn_res_block_layers = block_layers
+        enabled_flops = _flops(enabled_args, cfg, batch_size, **flops_kwargs)
+        return enabled_flops - disabled_flops
+
+    @staticmethod
+    def _source_visits(num_layers, block_layers, *, hybrid, mtp_depths=0, mtp_entries=2):
+        """Simulate the residual-state transitions independently of the closed formula."""
+        sources = ["embedding"]
+        partial = []
+        visits = 0
+        for start in range(0, num_layers, block_layers):
+            if partial:
+                sources.append(tuple(partial))
+            partial = []
+            for layer in range(start, min(start + block_layers, num_layers)):
+                visits += len(sources) + bool(partial)
+                partial.append((layer, "attention"))
+                if not hybrid:
+                    visits += len(sources) + bool(partial)
+                    partial.append((layer, "mlp"))
+        trunk_history = (*sources, tuple(partial))
+        visits += len(trunk_history)
+        for depth in range(mtp_depths):
+            # A fresh projection/partial per depth; never append it to trunk_history.
+            depth_sources = (*trunk_history, (depth, "partial"))
+            for _ in range(mtp_entries):
+                visits += len(depth_sources)
+            visits += len(depth_sources)  # The per-depth output aggregation.
+        return visits
+
+    @staticmethod
+    def _hybrid_args(main_pattern, mtp_pattern=None, mtp_depths=0):
+        args, cfg = _make_mla_hybrid_args()
+        args.num_layers = len(main_pattern.replace("|", ""))
+        args.hybrid_layer_pattern = main_pattern + (f"/{mtp_pattern}" * mtp_depths)
+        args.mtp_num_layers = mtp_depths or None
+        args.linear_key_head_dim = args.linear_value_head_dim = 32
+        args.linear_num_key_heads = args.linear_num_value_heads = 8
+        args.linear_conv_kernel_dim = 4
+        args.num_experts = 4
+        args.moe_router_topk = 2
+        args.moe_ffn_hidden_size = 256
+        return args, cfg
+
+    def test_standard_transformer_counts_both_sublayers_and_final_head(self):
+        args, cfg = _make_gpt_args(num_layers=4)
+        total_tokens = 2 * args.seq_length
+
+        # Source arities for block size 2:
+        # attention = [1, 2, 2, 3], MLP = [2, 2, 3, 3], final = [3].
+        total_source_arity = 21
+        expected_delta = 3 * 4 * total_tokens * args.hidden_size * total_source_arity
+
+        assert self._enabled_delta(args, cfg) == expected_delta
+
+    def test_hybrid_counts_pattern_entries_and_final_head(self):
+        args, cfg = _make_hybrid_args(num_layers=4)
+        total_tokens = 2 * args.seq_length
+
+        # A hybrid pattern entry is one sublayer. For block size 2, "*M*M"
+        # therefore has per-entry arities [1, 2, 2, 3] and final arity 3.
+        total_source_arity = 11
+        expected_delta = 3 * 4 * total_tokens * args.hidden_size * total_source_arity
+
+        assert self._enabled_delta(args, cfg) == expected_delta
+
+    def test_standard_mtp_counts_three_aggregations_per_depth(self):
+        args, cfg = _make_gpt_args(num_layers=4)
+        args.mtp_num_layers = 2
+        total_tokens = 2 * args.seq_length
+
+        # The trunk contributes 21 source-visits. Its final history has arity
+        # three; each MTP depth adds a fresh partial to three aggregations.
+        total_source_arity = 21 + 2 * 3 * 4
+        expected_delta = 3 * 4 * total_tokens * args.hidden_size * total_source_arity
+
+        assert self._enabled_delta(args, cfg) == expected_delta
+
+    @pytest.mark.parametrize("hybrid", [False, True], ids=["gpt", "hybrid"])
+    @pytest.mark.parametrize("mtp_depths", [0, 1, 2])
+    @pytest.mark.parametrize(
+        ("num_layers", "block_layers"),
+        [(1, 1), (1, 8), (3, 1), (4, 2), (5, 2), (5, 3), (7, 4), (32, 24)],
+    )
+    def test_matches_residual_state_transitions(self, hybrid, mtp_depths, num_layers, block_layers):
+        if hybrid:
+            args, cfg = self._hybrid_args("K" * num_layers, "+E", mtp_depths)
+        else:
+            args, cfg = _make_gpt_args(num_layers=num_layers)
+            args.mtp_num_layers = mtp_depths or None
+        visits = self._source_visits(num_layers, block_layers, hybrid=hybrid, mtp_depths=mtp_depths)
+        expected = 3 * 4 * (2 * args.seq_length) * args.hidden_size * visits
+        assert self._enabled_delta(args, cfg, block_layers=block_layers) == expected
+
+    @pytest.mark.parametrize("mtp_pattern", ["+", "+E", "KE", "+EKE+E"])
+    @pytest.mark.parametrize("mtp_depths", [1, 2])
+    @pytest.mark.parametrize("block_layers", [1, 3, 24])
+    def test_hybrid_mtp_entries_share_trunk_history(self, mtp_pattern, mtp_depths, block_layers):
+        # Uneven pipeline segmentation must not add a source or reset depth history.
+        args, cfg = self._hybrid_args("K-|KE+E", mtp_pattern, mtp_depths)
+        visits = self._source_visits(
+            6, block_layers, hybrid=True, mtp_depths=mtp_depths, mtp_entries=len(mtp_pattern)
+        )
+        expected = 3 * 4 * (2 * args.seq_length) * args.hidden_size * visits
+        assert self._enabled_delta(args, cfg, block_layers=block_layers) == expected
+
+    @pytest.mark.parametrize("block_layers", [1, 2, 5])
+    @pytest.mark.parametrize("mtp_depths", [0, 1, 2])
+    def test_equivalent_gpt_and_hybrid_block_units(self, block_layers, mtp_depths):
+        gpt, gpt_cfg = _make_gpt_args(num_layers=4)
+        gpt.mtp_num_layers = mtp_depths or None
+        hybrid, hybrid_cfg = _make_hybrid_args(num_layers=8)
+        hybrid.hybrid_layer_pattern = "*-|*-*-*-" + "/*-" * mtp_depths
+        hybrid.mtp_num_layers = mtp_depths or None
+        assert self._enabled_delta(gpt, gpt_cfg, block_layers=block_layers) == self._enabled_delta(
+            hybrid, hybrid_cfg, block_layers=2 * block_layers
+        )
+
+    @pytest.mark.parametrize("hybrid", [False, True], ids=["gpt", "hybrid"])
+    @pytest.mark.parametrize(("tokens", "sum_sq"), [(0, 0), (150, 12500), (150, 22500)])
+    def test_packed_tokens_scale_linearly(self, hybrid, tokens, sum_sq):
+        args, cfg = self._hybrid_args("K-+E", "+E", 2) if hybrid else _make_gpt_args(num_layers=4)
+        args.mtp_num_layers = 2
+        visits = self._source_visits(4, 2, hybrid=hybrid, mtp_depths=2)
+        assert (
+            self._enabled_delta(
+                args, cfg, total_real_tokens_in_batch=tokens, seqlen_squared_sum_in_batch=sum_sq
+            )
+            == 3 * 4 * tokens * args.hidden_size * visits
+        )
+
+    @pytest.mark.parametrize("hybrid", [False, True], ids=["gpt", "hybrid"])
+    @pytest.mark.parametrize("block_layers", [None, 0, -1, 1.5, True, "2"])
+    def test_invalid_block_size(self, hybrid, block_layers):
+        args, cfg = self._hybrid_args("K-+E", "+E", 2) if hybrid else _make_gpt_args()
+        with pytest.raises(ValueError, match="positive integer"):
+            self._enabled_delta(args, cfg, block_layers=block_layers)
+
+    @pytest.mark.parametrize("hybrid", [False, True], ids=["gpt", "hybrid"])
+    def test_missing_optional_flags_preserves_disabled_flops(self, hybrid):
+        args, cfg = self._hybrid_args("K-+E", "+E", 2) if hybrid else _make_gpt_args()
+        expected = _flops(args, cfg, 2)
+        del args.enable_attention_residuals
+        del args.attn_res_block_layers
+        assert _flops(args, cfg, 2) == expected
+
+    @pytest.mark.parametrize("backend", ["eager", "compile", "fla"])
+    def test_nominal_flops_are_backend_independent(self, backend):
+        args, cfg = _make_gpt_args(num_layers=4)
+        args.attn_res_impl = backend
+        expected_delta = 3 * 4 * (2 * args.seq_length) * args.hidden_size * 21
+        assert self._enabled_delta(args, cfg) == expected_delta
 
 
 class TestPaddingRemoval:
@@ -705,12 +1196,15 @@ class TestPaddingRemoval:
     def test_default_total_tokens_matches_bshd(self):
         """When ``total_real_tokens_in_batch`` is ``None`` the default is
         ``batch_size * args.seq_length``, recovering the old BSHD result."""
-        args = _make_gpt_args()
+        args = _make_gpt_config()
         batch_size = 8
-        default_flops = num_floating_point_operations(args, batch_size)
+        default_flops = num_floating_point_operations(
+            args, batch_size, sequence_length=args.seq_length
+        )
         explicit_flops = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             total_real_tokens_in_batch=batch_size * args.seq_length,
             seqlen_squared_sum_in_batch=batch_size * args.seq_length * args.seq_length,
         )
@@ -719,7 +1213,7 @@ class TestPaddingRemoval:
     def test_lower_total_tokens_reduces_token_linear_flops(self):
         """Halving the real token count must halve every token-linear term.
         The core-attention L^2 term is unchanged (we hold ``seqlen_sq`` fixed)."""
-        args = _make_gpt_args()
+        args = _make_gpt_config()
         batch_size = 8
         full_tokens = batch_size * args.seq_length
         full_sum_sq = batch_size * args.seq_length * args.seq_length
@@ -727,12 +1221,14 @@ class TestPaddingRemoval:
         flops_full = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             total_real_tokens_in_batch=full_tokens,
             seqlen_squared_sum_in_batch=full_sum_sq,
         )
         flops_half = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             total_real_tokens_in_batch=full_tokens // 2,
             seqlen_squared_sum_in_batch=full_sum_sq,
         )
@@ -753,7 +1249,7 @@ class TestPaddingRemoval:
         """Removing only the projection/MLP padding (``total_real_tokens``
         drops) must NOT change the core-attention contribution. Pin that the
         two parameters are independent."""
-        args = _make_gpt_args()
+        args = _make_gpt_config()
         batch_size = 8
         full_tokens = batch_size * args.seq_length
         full_sum_sq = batch_size * args.seq_length * args.seq_length
@@ -762,12 +1258,14 @@ class TestPaddingRemoval:
         flops_a = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             total_real_tokens_in_batch=full_tokens,
             seqlen_squared_sum_in_batch=full_sum_sq,
         )
         flops_b = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             total_real_tokens_in_batch=full_tokens * 3 // 4,  # 25% padding
             seqlen_squared_sum_in_batch=full_sum_sq,
         )
@@ -777,6 +1275,7 @@ class TestPaddingRemoval:
         flops_c = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             total_real_tokens_in_batch=full_tokens - 1,
             seqlen_squared_sum_in_batch=full_sum_sq,
         )
@@ -785,7 +1284,7 @@ class TestPaddingRemoval:
     def test_hybrid_padding_removal(self):
         """The hybrid path also threads ``total_tokens`` through every layer
         helper (mamba, gdn, mlp, moe, attn projections, logits)."""
-        args = _make_hybrid_args()
+        args = _make_hybrid_config()
         batch_size = 4
         full_tokens = batch_size * args.seq_length
         full_sum_sq = batch_size * args.seq_length * args.seq_length
@@ -793,12 +1292,14 @@ class TestPaddingRemoval:
         flops_full = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             total_real_tokens_in_batch=full_tokens,
             seqlen_squared_sum_in_batch=full_sum_sq,
         )
         flops_half = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             total_real_tokens_in_batch=full_tokens // 2,
             seqlen_squared_sum_in_batch=full_sum_sq,
         )
@@ -842,6 +1343,73 @@ class TestAccumulator:
         # returning ``(None, None)`` so ``num_floating_point_operations`` takes
         # the closed-form defaults.
         assert consume_seqlen_stats_in_iteration() == (None, None)
+
+    def test_scheduler_totals_are_not_added_again_by_forward(self):
+        cu = torch.tensor([0, 65536], dtype=torch.int32)
+        totals = (8 * 65536, 8 * 65536**2)
+        training_module.set_seqlen_stats_in_iteration(*totals)
+        for _ in range(8):
+            update_seqlen_stats_from_cu_seqlens(cu)
+        assert consume_seqlen_stats_in_iteration() == totals
+
+        # The next iteration can still use ordinary microbatch accumulation.
+        update_seqlen_stats_from_cu_seqlens(cu)
+        assert consume_seqlen_stats_in_iteration() == (65536, 65536**2)
+
+    def test_update_from_padding_mask_counts_real_tokens_only(self):
+        # Two right-padded SBHD-validation samples of length 8 with 5 and 3
+        # real tokens: the padded tail must not be counted as useful work.
+        padding_mask = torch.tensor(
+            [[False] * 5 + [True] * 3, [False] * 3 + [True] * 5], dtype=torch.bool
+        )
+        update_seqlen_stats_from_padding_mask(padding_mask)
+        total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+        assert total_real_tokens == 5 + 3
+        assert seqlen_squared_sum == 5**2 + 3**2
+
+    def test_update_from_padding_mask_matches_cu_seqlens(self):
+        padding_mask = torch.zeros((3, 16), dtype=torch.bool)
+        padding_mask[0, 10:] = True
+        padding_mask[1, 16:] = True  # full-length sample, no padding
+        padding_mask[2, 1:] = True
+        update_seqlen_stats_from_padding_mask(padding_mask)
+        from_mask = consume_seqlen_stats_in_iteration()
+        update_seqlen_stats_from_cu_seqlens(torch.tensor([0, 10, 26, 27], dtype=torch.int32))
+        assert consume_seqlen_stats_in_iteration() == from_mask
+
+    def test_update_from_padding_mask_none_is_noop(self):
+        update_seqlen_stats_from_padding_mask(None)
+        assert consume_seqlen_stats_in_iteration() == (None, None)
+
+    def test_reset_discards_pending_updates(self):
+        # Statistics of a superseded train_step attempt or of evaluation forwards must not
+        # reach the next training consumer.
+        update_seqlen_stats_from_cu_seqlens(torch.tensor([0, 5, 8], dtype=torch.int32))
+        reset_seqlen_stats_in_iteration()
+        assert consume_seqlen_stats_in_iteration() == (None, None)
+
+    def test_reset_then_update_counts_only_the_new_attempt(self):
+        # Evaluation (or a retried attempt) with real lengths [5, 3], then one training
+        # micro-batch with the same lengths: the consumer sees (8, 34), not (16, 68).
+        padding_mask = torch.tensor(
+            [[False] * 5 + [True] * 3, [False] * 3 + [True] * 5], dtype=torch.bool
+        )
+        update_seqlen_stats_from_padding_mask(padding_mask)
+        reset_seqlen_stats_in_iteration()
+        update_seqlen_stats_from_padding_mask(padding_mask)
+        assert consume_seqlen_stats_in_iteration() == (8, 34)
+
+    def test_two_microbatches_of_one_attempt_still_add_up(self):
+        cu = torch.tensor([0, 5, 8], dtype=torch.int32)
+        update_seqlen_stats_from_cu_seqlens(cu)
+        update_seqlen_stats_from_cu_seqlens(cu)
+        assert consume_seqlen_stats_in_iteration() == (16, 68)
+
+    def test_reset_clears_a_global_seed(self):
+        set_seqlen_stats_in_iteration(100, 10000)
+        reset_seqlen_stats_in_iteration()
+        assert consume_seqlen_stats_in_iteration() == (None, None)
+        assert training_module._seqlen_stats_are_global is False
 
     def test_no_updates_returns_none(self):
         """BSHD path: never calling update must NOT issue a collective. The
@@ -1026,6 +1594,35 @@ class TestAccumulatorDistributed:
 
         _reset_seqlen_accumulator()
         Utils.destroy_model_parallel()
+
+    def test_distributed_rank_is_global(self):
+        """Multi-node runs must not reuse node-local ranks in the world group."""
+        import os
+
+        from tests.unit_tests.test_utilities import Utils
+
+        assert Utils.rank == int(os.environ.get('RANK', os.environ.get('LOCAL_RANK', '0')))
+
+    @pytest.mark.parametrize(
+        "global_rank,local_rank,world_size,expected_rank",
+        [(6, 2, 8, 6), (6, 2, 4, -1), (6, None, 8, 6), (None, 2, 8, 2)],
+    )
+    def test_resize_uses_global_rank(
+        self, monkeypatch, global_rank, local_rank, world_size, expected_rank
+    ):
+        """Resizing a test world must select global, not per-node, participants."""
+        from tests.unit_tests.test_utilities import Utils
+
+        monkeypatch.setattr(Utils, 'rank', Utils.rank)
+        monkeypatch.setattr(Utils, 'world_size', Utils.world_size)
+        monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: False)
+        for name, value in [('RANK', global_rank), ('LOCAL_RANK', local_rank)]:
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, str(value))
+        Utils.set_world_size(world_size=world_size)
+        assert Utils.rank == expected_rank
 
     def test_pure_dp_sums_across_ranks(self):
         from tests.unit_tests.test_utilities import Utils
@@ -1365,7 +1962,7 @@ def _make_dsv4_args():
     4 layers with compress_ratios [0, 4, 128, 128] (1 r0, 1 r4, 2 r128).
     No MoE / MTP to keep the golden reference simple.
     """
-    args = _make_gpt_args(
+    args, cfg = _make_gpt_args(
         num_layers=4,
         hidden_size=512,
         num_attention_heads=8,
@@ -1388,10 +1985,10 @@ def _make_dsv4_args():
     args.dsa_indexer_n_heads = 4
     args.dsa_indexer_head_dim = 32
     args.dsa_indexer_topk = 16
-    return args
+    return args, cfg
 
 
-def _dsv4_golden_flops(args, total_tokens, seqlen_squared_sum):
+def _dsv4_golden_flops(args, cfg, total_tokens, seqlen_squared_sum):
     """Independent golden calculator for DSv4-hybrid FLOPs.
 
     Reimplements the formula from ``num_floating_point_operations`` so that the
@@ -1447,7 +2044,7 @@ def _dsv4_golden_flops(args, total_tokens, seqlen_squared_sum):
     self_attn_core_term = dsv4_core  # standard core is 0 for DSv4
 
     mlp = fwd_bwd * fma * args.hidden_size * (args.ffn_hidden_size * ffn_exp * num_layers)
-    logit = fwd_bwd * fma * args.hidden_size * args.padded_vocab_size
+    logit = fwd_bwd * fma * args.hidden_size * cfg.tokenizer.padded_vocab_size
 
     return total_tokens * (mlp + self_attn_term + logit) + seqlen_squared_sum * self_attn_core_term
 
@@ -1457,35 +2054,36 @@ class TestDSv4Hybrid:
 
     def test_bshd(self):
         """BSHD (uniform sequences) must match the golden calculator."""
-        args = _make_dsv4_args()
+        args, cfg = _make_dsv4_args()
         batch_size = 2
         total_tokens = batch_size * args.seq_length
         sum_sq = batch_size * args.seq_length**2
 
-        flops = num_floating_point_operations(args, batch_size)
-        expected = _dsv4_golden_flops(args, total_tokens, sum_sq)
+        flops = _flops(args, cfg, batch_size)
+        expected = _dsv4_golden_flops(args, cfg, total_tokens, sum_sq)
         assert flops == expected
 
     def test_thd(self):
         """THD (packed variable-length subsequences) must match the golden
         calculator and be strictly less than BSHD due to the L^2 sparse-attention
         components (r=128 compressed-KV, r=4 indexer scoring)."""
-        args = _make_dsv4_args()
+        args, cfg = _make_dsv4_args()
         batch_size = 2
         packed_lengths = [64, 64, 128, 256]
         total_tokens = sum(packed_lengths)
         thd_sum_sq = sum(L**2 for L in packed_lengths)
 
-        flops = num_floating_point_operations(
+        flops = _flops(
             args,
+            cfg,
             batch_size,
             seqlen_squared_sum_in_batch=thd_sum_sq,
             total_real_tokens_in_batch=total_tokens,
         )
-        expected = _dsv4_golden_flops(args, total_tokens, thd_sum_sq)
+        expected = _dsv4_golden_flops(args, cfg, total_tokens, thd_sum_sq)
         assert flops == expected
         # THD must be strictly less than BSHD.
-        bshd_flops = num_floating_point_operations(args, batch_size)
+        bshd_flops = _flops(args, cfg, batch_size)
         assert flops < bshd_flops
 
     @pytest.mark.parametrize(
@@ -1495,7 +2093,7 @@ class TestDSv4Hybrid:
         self, monkeypatch, mtp_use_repeated_layer, expected_ratio_counts
     ):
         """DSv4 FLOPs count the compression ratio the repeated layer executes."""
-        args = _make_dsv4_args()
+        args, cfg = _make_dsv4_args()
         args.mtp_num_layers = 3
         args.mtp_use_repeated_layer = mtp_use_repeated_layer
         args.csa_compress_ratios = [0, 4, 128, 4, 4, 128, 0]
@@ -1512,7 +2110,7 @@ class TestDSv4Hybrid:
             training_module, "_dsv4_hybrid_self_attention_flops", capture_ratio_counts
         )
 
-        num_floating_point_operations(args, batch_size=2)
+        _flops(args, cfg, batch_size=2)
 
         assert observed_ratio_counts == [expected_ratio_counts]
 
@@ -1522,7 +2120,7 @@ _RATIO_TO_SYMBOL = {0: "W", 4: "C", 128: "H"}
 
 
 def _make_dsv4_pair(*, ratios, mtp, moe):
-    """Build (standard_args, hybrid_args) for the SAME DSv4-hybrid model.
+    """Build (standard_args, standard_cfg, hybrid_args, hybrid_cfg) for the SAME DSv4 model.
 
     The standard-model path expresses it as ``len(ratios)`` fused layers
     (MLA attention + FFN per layer, ``experimental_attention_variant`` =
@@ -1556,7 +2154,7 @@ def _make_dsv4_pair(*, ratios, mtp, moe):
             args.moe_shared_expert_intermediate_size = 2048
 
     # ---- standard-model args (fused layers) ----
-    standard = _make_gpt_args(
+    standard, standard_cfg = _make_gpt_args(
         num_layers=len(ratios),
         hidden_size=512,
         num_attention_heads=8,
@@ -1571,7 +2169,7 @@ def _make_dsv4_pair(*, ratios, mtp, moe):
     standard.mtp_num_layers = mtp if mtp else None
 
     # ---- hybrid-model args (split layers, same dims) ----
-    hybrid = _make_gpt_args(
+    hybrid, hybrid_cfg = _make_gpt_args(
         num_layers=len(ratios),
         hidden_size=512,
         num_attention_heads=8,
@@ -1584,11 +2182,12 @@ def _make_dsv4_pair(*, ratios, mtp, moe):
     hybrid.mamba_head_dim = 64
     hybrid.mamba_num_groups = 8
     hybrid.mamba_num_heads = 128
+    hybrid.gdp_num_householder = 3
     main_pattern = "".join(_RATIO_TO_SYMBOL[r] + ffn_symbol for r in ratios)
     mtp_pattern = ("/" + "W" + ffn_symbol) * mtp  # MTP layer = Window attention
     hybrid.hybrid_layer_pattern = main_pattern + mtp_pattern
     hybrid.mtp_num_layers = mtp if mtp else None
-    return standard, hybrid
+    return standard, standard_cfg, hybrid, hybrid_cfg
 
 
 class TestDSv4HybridMatchesStandard:
@@ -1608,25 +2207,27 @@ class TestDSv4HybridMatchesStandard:
 
     @staticmethod
     def _assert_match(*, ratios, mtp, moe):
-        standard, hybrid = _make_dsv4_pair(ratios=ratios, mtp=mtp, moe=moe)
+        standard, standard_cfg, hybrid, hybrid_cfg = _make_dsv4_pair(
+            ratios=ratios, mtp=mtp, moe=moe
+        )
         batch_size = 2
 
         # BSHD (closed-form defaults).
-        assert num_floating_point_operations(standard, batch_size) == num_floating_point_operations(
-            hybrid, batch_size
-        )
+        assert _flops(standard, standard_cfg, batch_size) == _flops(hybrid, hybrid_cfg, batch_size)
 
         # THD: both paths must consume the ragged stats identically.
         s = standard.seq_length
         thd_sum_sq = batch_size * 4 * (s // 4) ** 2
         thd_tokens = batch_size * s * 3 // 4
-        assert num_floating_point_operations(
+        assert _flops(
             standard,
+            standard_cfg,
             batch_size,
             seqlen_squared_sum_in_batch=thd_sum_sq,
             total_real_tokens_in_batch=thd_tokens,
-        ) == num_floating_point_operations(
+        ) == _flops(
             hybrid,
+            hybrid_cfg,
             batch_size,
             seqlen_squared_sum_in_batch=thd_sum_sq,
             total_real_tokens_in_batch=thd_tokens,
@@ -1649,10 +2250,12 @@ class TestDSv4HybridMatchesStandard:
         """The OLD bug made the hybrid estimate strictly larger than the standard
         one (phantom full-MLA O(L^2) core attention). Pin that they are equal,
         not merely close."""
-        standard, hybrid = _make_dsv4_pair(ratios=[0, 4, 128, 128], mtp=1, moe=True)
+        standard, standard_cfg, hybrid, hybrid_cfg = _make_dsv4_pair(
+            ratios=[0, 4, 128, 128], mtp=1, moe=True
+        )
         batch_size = 2
-        std_flops = num_floating_point_operations(standard, batch_size)
-        hyb_flops = num_floating_point_operations(hybrid, batch_size)
+        std_flops = _flops(standard, standard_cfg, batch_size)
+        hyb_flops = _flops(hybrid, hybrid_cfg, batch_size)
         assert hyb_flops == std_flops
 
 
@@ -1670,16 +2273,19 @@ def _make_dsa_args(dsa_indexer_loss_coeff=0.01, dsa_indexer_use_sparse_loss=Fals
     ``dsa_indexer_use_sparse_loss`` selects the sparse (top-k only) KL
     variant, which shrinks the scoring backward to the selected pairs.
     """
-    args = _make_gpt_args(
-        num_layers=4,
-        hidden_size=512,
-        num_attention_heads=8,
+    args = GPTModelConfig(
+        transformer=MLATransformerConfig(
+            num_layers=4,
+            hidden_size=512,
+            num_attention_heads=8,
+            ffn_hidden_size=2048,
+            gated_linear_unit=True,
+            activation_func=torch.nn.functional.silu,
+        ),
         seq_length=256,
-        ffn_hidden_size=2048,
-        padded_vocab_size=1024,
+        vocab_size=1024,
     )
-    args.multi_latent_attention = True
-    args.group_query_attention = False
+    cfg = SimpleNamespace(tokenizer=SimpleNamespace(padded_vocab_size=1024))
     args.q_lora_rank = 128
     args.kv_lora_rank = 64
     args.qk_head_dim = 48
@@ -1693,10 +2299,10 @@ def _make_dsa_args(dsa_indexer_loss_coeff=0.01, dsa_indexer_use_sparse_loss=Fals
     args.dsa_indexer_skip_topk_offset = 0
     args.dsa_indexer_loss_coeff = dsa_indexer_loss_coeff
     args.dsa_indexer_use_sparse_loss = dsa_indexer_use_sparse_loss
-    return args
+    return args, cfg
 
 
-def _dsa_golden_flops(args, total_tokens, seqlen_squared_sum, num_indexer_layers=None):
+def _dsa_golden_flops(args, cfg, total_tokens, seqlen_squared_sum, num_indexer_layers=None):
     """Independent golden calculator for DSA FLOPs.
 
     Reimplements the formula from ``num_floating_point_operations`` so that
@@ -1707,7 +2313,7 @@ def _dsa_golden_flops(args, total_tokens, seqlen_squared_sum, num_indexer_layers
     """
     fwd_bwd = 3
     fma = 2
-    ffn_exp = 3 if args.swiglu else 2
+    ffn_exp = 3 if args.gated_linear_unit else 2
     num_layers = args.num_layers
     nh = args.num_attention_heads
 
@@ -1764,11 +2370,15 @@ def _dsa_golden_flops(args, total_tokens, seqlen_squared_sum, num_indexer_layers
 
     # ---- Aggregation ----
     mlp = fwd_bwd * fma * args.hidden_size * (args.ffn_hidden_size * ffn_exp * num_layers)
-    logit = fwd_bwd * fma * args.hidden_size * args.padded_vocab_size
+    logit = fwd_bwd * fma * args.hidden_size * cfg.tokenizer.padded_vocab_size
     self_attn_term = mla_proj_per_layer * num_layers + dsa_extra_token
     self_attn_core_term = sparse_core_per_layer * num_layers + dsa_extra_core
 
-    return total_tokens * (mlp + self_attn_term + logit) + seqlen_squared_sum * self_attn_core_term
+    # The public TrainState FLOPs counter is integral. Preserve the independent
+    # formula's fractional estimates until converting the complete sum once.
+    return int(
+        total_tokens * (mlp + self_attn_term + logit) + seqlen_squared_sum * self_attn_core_term
+    )
 
 
 class TestDSA:
@@ -1776,20 +2386,20 @@ class TestDSA:
 
     def test_bshd(self):
         """BSHD (uniform sequences) must match the golden calculator."""
-        args = _make_dsa_args()
+        args, cfg = _make_dsa_args()
         batch_size = 2
         total_tokens = batch_size * args.seq_length
         sum_sq = batch_size * args.seq_length**2
 
-        flops = num_floating_point_operations(args, batch_size)
-        expected = _dsa_golden_flops(args, total_tokens, sum_sq)
+        flops = num_floating_point_operations(args, batch_size, sequence_length=args.seq_length)
+        expected = _dsa_golden_flops(args, cfg, total_tokens, sum_sq)
         assert flops == expected
 
     def test_thd(self):
         """THD (packed variable-length subsequences) must match the golden
         calculator and be strictly less than BSHD due to the L^2 terms
         (indexer scoring and sparse core attention)."""
-        args = _make_dsa_args()
+        args, cfg = _make_dsa_args()
         batch_size = 2
         packed_lengths = [64, 64, 128, 256]
         total_tokens = sum(packed_lengths)
@@ -1798,13 +2408,17 @@ class TestDSA:
         flops = num_floating_point_operations(
             args,
             batch_size,
+            sequence_length=args.seq_length,
             seqlen_squared_sum_in_batch=thd_sum_sq,
             total_real_tokens_in_batch=total_tokens,
         )
-        expected = _dsa_golden_flops(args, total_tokens, thd_sum_sq)
+        expected = _dsa_golden_flops(args, cfg, total_tokens, thd_sum_sq)
+        assert isinstance(flops, int)
         assert flops == expected
         # THD must be strictly less than BSHD.
-        bshd_flops = num_floating_point_operations(args, batch_size)
+        bshd_flops = num_floating_point_operations(
+            args, batch_size, sequence_length=args.seq_length
+        )
         assert flops < bshd_flops
 
     @pytest.mark.parametrize("loss_coeff", [0.0, None])
@@ -1815,15 +2429,18 @@ class TestDSA:
         so its terms must drop from 2x/3x to 1x rather than keep the global
         fwd+bwd factor. Everything outside the indexer is unchanged.
         """
-        args = _make_dsa_args(dsa_indexer_loss_coeff=loss_coeff)
+        args, cfg = _make_dsa_args(dsa_indexer_loss_coeff=loss_coeff)
         batch_size = 2
         total_tokens = batch_size * args.seq_length
         sum_sq = batch_size * args.seq_length**2
 
-        flops = num_floating_point_operations(args, batch_size)
-        assert flops == _dsa_golden_flops(args, total_tokens, sum_sq)
+        flops = num_floating_point_operations(args, batch_size, sequence_length=args.seq_length)
+        assert flops == _dsa_golden_flops(args, cfg, total_tokens, sum_sq)
         # A frozen indexer must cost strictly less than a trained one.
-        assert flops < num_floating_point_operations(_make_dsa_args(0.01), batch_size)
+        trained, trained_cfg = _make_dsa_args(0.01)
+        assert flops < num_floating_point_operations(
+            trained, sequence_length=trained.seq_length, batch_size=batch_size
+        )
 
     @pytest.mark.parametrize("seq_length", [256, 8192])
     def test_sparse_indexer_loss_shrinks_scoring_backward(self, seq_length):
@@ -1839,31 +2456,47 @@ class TestDSA:
         total_tokens = batch_size * seq_length
         sum_sq = batch_size * seq_length**2
 
-        dense_args = _make_dsa_args(dsa_indexer_use_sparse_loss=False)
-        sparse_args = _make_dsa_args(dsa_indexer_use_sparse_loss=True)
+        dense_args, dense_cfg = _make_dsa_args(dsa_indexer_use_sparse_loss=False)
+        sparse_args, sparse_cfg = _make_dsa_args(dsa_indexer_use_sparse_loss=True)
         dense_args.seq_length = sparse_args.seq_length = seq_length
 
-        dense = num_floating_point_operations(dense_args, batch_size)
-        sparse = num_floating_point_operations(sparse_args, batch_size)
-        assert sparse == _dsa_golden_flops(sparse_args, total_tokens, sum_sq)
+        dense = num_floating_point_operations(
+            dense_args, batch_size, sequence_length=dense_args.seq_length
+        )
+        sparse = num_floating_point_operations(
+            sparse_args, batch_size, sequence_length=sparse_args.seq_length
+        )
+        assert sparse == _dsa_golden_flops(sparse_args, sparse_cfg, total_tokens, sum_sq)
         if seq_length <= sparse_args.dsa_indexer_topk:
             assert sparse == dense
         else:
             assert sparse < dense
             # The sparse backward still costs more than a frozen indexer.
-            frozen = _make_dsa_args(dsa_indexer_loss_coeff=0.0, dsa_indexer_use_sparse_loss=True)
+            frozen, frozen_cfg = _make_dsa_args(
+                dsa_indexer_loss_coeff=0.0, dsa_indexer_use_sparse_loss=True
+            )
             frozen.seq_length = seq_length
-            assert sparse > num_floating_point_operations(frozen, batch_size)
+            assert sparse > num_floating_point_operations(
+                frozen, batch_size, sequence_length=frozen.seq_length
+            )
 
     def test_sparse_loss_ignored_without_indexer_loss(self):
         """Sparse vs dense KL is moot when the indexer loss is off: the
         indexer is forward-only either way and the flag must not change the
         count."""
         batch_size = 2
-        off_dense = _make_dsa_args(dsa_indexer_loss_coeff=0.0, dsa_indexer_use_sparse_loss=False)
-        off_sparse = _make_dsa_args(dsa_indexer_loss_coeff=0.0, dsa_indexer_use_sparse_loss=True)
-        assert num_floating_point_operations(off_dense, batch_size) == (
-            num_floating_point_operations(off_sparse, batch_size)
+        off_dense, off_dense_cfg = _make_dsa_args(
+            dsa_indexer_loss_coeff=0.0, dsa_indexer_use_sparse_loss=False
+        )
+        off_sparse, off_sparse_cfg = _make_dsa_args(
+            dsa_indexer_loss_coeff=0.0, dsa_indexer_use_sparse_loss=True
+        )
+        assert num_floating_point_operations(
+            off_dense, batch_size, sequence_length=off_dense.seq_length
+        ) == (
+            num_floating_point_operations(
+                off_sparse, batch_size, sequence_length=off_sparse.seq_length
+            )
         )
 
     def test_cross_layer_index_sharing(self):
@@ -1872,10 +2505,10 @@ class TestDSA:
         ``dsa_indexer_topk_freq=1`` makes ``is_dsa_skip_topk_layer``
         unconditionally False, so the layer-counting logic is only actually
         exercised with sharing on. Here ``freq=4, offset=1`` leaves layers 1 and
-        5 computing out of 8, and ``_num_dsa_indexer_layers`` has to stay in
+        5 computing out of 8, and the Training execution count has to stay in
         lockstep with the predicate in megatron.core.
         """
-        args = _make_dsa_args()
+        args, cfg = _make_dsa_args()
         args.num_layers = 8
         args.dsa_indexer_topk_freq = 4
         args.dsa_indexer_skip_topk_offset = 1
@@ -1884,14 +2517,19 @@ class TestDSA:
         sum_sq = batch_size * args.seq_length**2
 
         # Layers 1..8 compute when (max(L - 1, 0) % 4) == 0, i.e. layers 1 and 5.
-        expected = _dsa_golden_flops(args, total_tokens, sum_sq, num_indexer_layers=2)
-        assert num_floating_point_operations(args, batch_size) == expected
+        expected = _dsa_golden_flops(args, cfg, total_tokens, sum_sq, num_indexer_layers=2)
+        assert (
+            num_floating_point_operations(args, batch_size, sequence_length=args.seq_length)
+            == expected
+        )
 
         # Sharing must be cheaper than every layer running its own indexer.
-        no_sharing = _make_dsa_args()
+        no_sharing, no_sharing_cfg = _make_dsa_args()
         no_sharing.num_layers = 8
-        assert num_floating_point_operations(args, batch_size) < num_floating_point_operations(
-            no_sharing, batch_size
+        assert num_floating_point_operations(
+            args, batch_size, sequence_length=args.seq_length
+        ) < num_floating_point_operations(
+            no_sharing, batch_size, sequence_length=no_sharing.seq_length
         )
 
     @pytest.mark.parametrize(
@@ -1902,7 +2540,7 @@ class TestDSA:
         self, monkeypatch, num_decoder_layers, mtp_use_repeated_layer, expected_indexer_executions
     ):
         """MTP indexer FLOPs follow runtime layer numbering in repeated mode."""
-        args = _make_dsa_args()
+        args, cfg = _make_dsa_args()
         args.num_layers = num_decoder_layers
         args.mtp_num_layers = 7
         args.mtp_use_repeated_layer = mtp_use_repeated_layer
@@ -1917,7 +2555,7 @@ class TestDSA:
 
         monkeypatch.setattr(training_module, "_dsa_indexer_flops", capture_indexer_count)
 
-        num_floating_point_operations(args, batch_size=2)
+        _flops(args, cfg, batch_size=2)
 
         assert observed_indexer_executions == [expected_indexer_executions]
 
@@ -1929,20 +2567,22 @@ class TestDSA:
         corrected sparse core term is capped by top-k and only the indexer's
         dense scoring keeps a (much smaller) quadratic component.
         """
-        args = _make_dsa_args()
+        args, cfg = _make_dsa_args()
         args.seq_length = 8192
         batch_size = 1
 
-        corrected = num_floating_point_operations(args, batch_size)
+        corrected = num_floating_point_operations(args, batch_size, sequence_length=args.seq_length)
 
         # Same model reading as plain MLA (the branch DSA used to fall into).
-        dense = SimpleNamespace(**vars(args))
-        dense.experimental_attention_variant = None
-        assert corrected < num_floating_point_operations(dense, batch_size)
+        dense = deepcopy(args)
+        dense.transformer.experimental_attention_variant = None
+        assert corrected < num_floating_point_operations(
+            dense, batch_size, sequence_length=dense.seq_length
+        )
 
 
 class TestDSAHelperEdgeCases:
-    """Direct coverage of the helper guards and the hybrid rejection."""
+    """Direct coverage of the helper guards and the hybrid rejections."""
 
     def test_indexer_flops_zero_layers(self):
         """No indexer layers contribute nothing."""
@@ -1991,6 +2631,35 @@ class TestDSAHelperEdgeCases:
             **common, dsa_indexer_loss_enabled=False, dsa_indexer_use_sparse_loss=True
         ) == _dsa_indexer_flops(**common, dsa_indexer_loss_enabled=False)
 
+    @pytest.mark.parametrize(
+        "loss_coeff,sparse_loss,topk,expected",
+        [
+            (0.0, False, 16, 22_020_096),
+            (0.0, True, 16, 22_020_096),
+            (0.01, False, 16, 48_234_496),
+            (0.01, True, 16, 41_811_968),
+            (0.01, True, 128, 48_234_496),
+        ],
+    )
+    def test_dsa_indexer_estimate_flops_sparse_loss_expansion(
+        self, loss_coeff, sparse_loss, topk, expected
+    ):
+        """Projections cost 69,632 FLOPs/token and scoring costs 128 FLOPs/pair.
+        Loss doubles projections; scoring pays x3 for dense KL or x(1+2*15/64)
+        for top-k=16 at L=128. The sparse flag has no effect without the loss.
+        """
+        args, _ = _make_dsa_args(loss_coeff, sparse_loss)
+        args.dsa_indexer_topk = topk
+        assert (
+            DSAIndexer.estimate_flops(
+                args.transformer,
+                total_real_tokens_in_batch=256,
+                seqlen_squared_sum_in_batch=32768,
+                include_backward=True,
+            )
+            == expected
+        )
+
     def test_sparse_core_scale_degenerate_inputs(self):
         """Zero tokens or an unset top-k fall back to the dense scale of 1.0."""
         from megatron.training.training import _dsa_sparse_core_scale
@@ -1998,33 +2667,506 @@ class TestDSAHelperEdgeCases:
         assert _dsa_sparse_core_scale(0, 0, 2048) == 1.0
         assert _dsa_sparse_core_scale(512, 512 * 4096, None) == 1.0
 
-    def test_hybrid_dsa_rejected(self):
-        """A hybrid layer pattern with DSA must fail loud, not fall through
-        to the dense full-MLA estimate (which overcounts core attention and
-        drops the indexer)."""
-        args = _make_dsa_args()
-        args.hybrid_layer_pattern = "D-D-"
+    def test_hybrid_implicit_dsa_rejected(self):
+        """A model-wide 'dsa' variant without explicit 'D' layers binds DSA to
+        other attention layers through a custom spec (e.g. DSA over GQA), which
+        has no FLOPs model on the hybrid path. It must fail loud rather than
+        be counted as dense attention."""
+        args, cfg = _make_dsa_args()
+        args.hybrid_layer_pattern = "+-+-"
         args.mamba_state_dim = 128
         args.mamba_head_dim = 64
         args.mamba_num_groups = 8
         args.mamba_num_heads = 128
 
         with pytest.raises(AssertionError, match="hybrid-model path"):
-            num_floating_point_operations(args, 2)
+            _flops(args, cfg, 2)
 
-    def test_hybrid_dsa_rejected_without_variant_attribute(self):
-        """The guard must key off the 'D' symbols in the layer pattern, not
-        just ``args.experimental_attention_variant``: on the hybrid path a
-        'D' pattern sets the variant only in the config kwargs (never back
-        onto ``args``), so a real ``--hybrid-layer-pattern "D..."`` launch
-        reaches this code with the attribute still ``None``."""
-        args = _make_dsa_args()
-        args.experimental_attention_variant = None
+    def test_hybrid_dsa_conflicting_variant_rejected(self):
+        """Explicit 'D' layers must not be silently counted under a
+        conflicting model-wide attention variant."""
+        args, cfg = _make_dsa_args()
+        args.experimental_attention_variant = "gdn"
         args.hybrid_layer_pattern = "D-D-"
         args.mamba_state_dim = 128
         args.mamba_head_dim = 64
         args.mamba_num_groups = 8
         args.mamba_num_heads = 128
 
-        with pytest.raises(AssertionError, match="hybrid-model path"):
-            num_floating_point_operations(args, 2)
+        with pytest.raises(ValueError, match="Hybrid DSA FLOPs"):
+            _flops(args, cfg, 2)
+
+
+def _dsa_golden_layer_terms(
+    args, total_tokens, seqlen_squared_sum, num_dsa_layers, num_indexer_layers
+):
+    """Golden DSA attention terms: ``(token_linear, core)`` coefficients.
+
+    Independent reimplementation of the per-DSA-layer absorbed-MLA projections,
+    top-k-scaled sparse core attention, and the indexer (with its own
+    KL-loss-dependent expansion). Multiply ``token_linear`` by the real token
+    count and ``core`` by ``sum(L^2)``. Shared by the standard-path golden
+    (``_dsa_golden_flops``) and the hybrid-path tests.
+    """
+    fwd_bwd = 3
+    fma = 2
+    nh = args.num_attention_heads
+
+    # ---- MLA projections (token-linear, per layer) ----
+    q_output_dim = nh * (args.qk_head_dim + args.qk_pos_emb_head_dim)
+    if args.q_lora_rank is None:
+        q_term = args.hidden_size * q_output_dim
+    else:
+        q_term = args.q_lora_rank * (args.hidden_size + q_output_dim + 1)
+    kv_term = (
+        args.kv_lora_rank * (args.hidden_size + nh * (args.qk_head_dim + args.v_head_dim) + 1)
+        + args.hidden_size * args.qk_pos_emb_head_dim
+    )
+    o_term = nh * args.v_head_dim * args.hidden_size
+    mla_proj_per_layer = fwd_bwd * fma * (q_term + kv_term + o_term)
+
+    # ---- Core attention: absorbed-MLA cost scaled down to top-k sparse pairs.
+    # DSA executes ``AbsorbedMLASelfAttention``: QK^T over the compressed KV
+    # latent (kv_lora_rank + rope per head) and AV over kv_lora_rank.
+    raw_core = nh * (args.kv_lora_rank + args.qk_pos_emb_head_dim) / 2 + nh * args.kv_lora_rank / 2
+    mean_seqlen = seqlen_squared_sum / total_tokens
+    topk = args.dsa_indexer_topk
+    if mean_seqlen <= topk:
+        sparse_scale = 1.0
+    else:
+        dense_pairs = mean_seqlen * mean_seqlen / 2
+        topk_pairs = topk * mean_seqlen - topk * topk / 2
+        sparse_scale = topk_pairs / dense_pairs
+    sparse_core_per_layer = fwd_bwd * fma * raw_core * sparse_scale
+
+    # ---- DSA indexer: only layers that compute their own top-k index ----
+    idx_dim = args.dsa_indexer_n_heads * args.dsa_indexer_head_dim
+    idx_token = num_indexer_layers * (
+        (args.hidden_size if args.q_lora_rank is None else args.q_lora_rank) * idx_dim  # wq_b
+        + args.hidden_size * args.dsa_indexer_head_dim  # wk
+        + args.hidden_size * args.dsa_indexer_n_heads  # weights_proj
+    )
+    idx_core = num_indexer_layers * idx_dim / 2
+    # The indexer only runs a backward pass when its KL loss is on, and its
+    # inputs are detached: projections pay fwd + wgrad, scoring pays fwd + dq + dk.
+    # Forward scoring is always dense; with the sparse KL loss the score
+    # gradient is nonzero only on the top-k pairs, so dq + dk shrink by the
+    # same top-k / dense pair ratio as core attention.
+    if (args.dsa_indexer_loss_coeff or 0.0) > 0:
+        idx_token_expansion = 2
+        if getattr(args, "dsa_indexer_use_sparse_loss", False):
+            idx_core_expansion = 1 + 2 * sparse_scale
+        else:
+            idx_core_expansion = 3
+    else:
+        idx_token_expansion, idx_core_expansion = 1, 1
+    dsa_extra_token = idx_token_expansion * fma * idx_token
+    dsa_extra_core = idx_core_expansion * fma * idx_core
+
+    self_attn_term = mla_proj_per_layer * num_dsa_layers + dsa_extra_token
+    self_attn_core_term = sparse_core_per_layer * num_dsa_layers + dsa_extra_core
+    return self_attn_term, self_attn_core_term
+
+
+def _make_hybrid_dsa_args(dsa_indexer_loss_coeff=0.01, dsa_indexer_use_sparse_loss=False):
+    """DSA args extended with the fields the hybrid FLOPs path reads.
+
+    ``experimental_attention_variant`` is cleared because real hybrid
+    launches set the variant only in the config kwargs, never on ``args``.
+    """
+    args, cfg = _make_dsa_args(
+        dsa_indexer_loss_coeff=dsa_indexer_loss_coeff,
+        dsa_indexer_use_sparse_loss=dsa_indexer_use_sparse_loss,
+    )
+    args.experimental_attention_variant = None
+    args.mamba_state_dim = 128
+    args.mamba_head_dim = 64
+    args.mamba_num_groups = 8
+    args.mamba_num_heads = 128
+    args.gdp_num_householder = 1
+    model = HybridModelConfig(
+        transformer=args.transformer,
+        seq_length=args.seq_length,
+        vocab_size=args.vocab_size,
+        hybrid_layer_pattern="D-D-",
+    )
+    return model, cfg
+
+
+class TestDSAFlopsHelpers:
+    """Attention is a single-layer forward count; indexers include backward work."""
+
+    @pytest.mark.parametrize("q_lora_rank", [None, 128])
+    @pytest.mark.parametrize("lengths", [(256, 256), (64, 64, 128, 256)])
+    def test_attention_is_single_layer_forward(self, q_lora_rank, lengths):
+        """The layer counter excludes both indexer work and backward expansion."""
+        args, _ = _make_dsa_args()
+        args.q_lora_rank = q_lora_rank
+        total_tokens = sum(lengths)
+        sum_sq = sum(length**2 for length in lengths)
+        token_term, core_term = _dsa_golden_layer_terms(
+            args, total_tokens, sum_sq, num_dsa_layers=1, num_indexer_layers=0
+        )
+        expected = (total_tokens * token_term + sum_sq * core_term) / 3
+        assert DSAttention.estimate_flops(
+            args.transformer,
+            total_real_tokens_in_batch=total_tokens,
+            seqlen_squared_sum_in_batch=sum_sq,
+        ) == pytest.approx(expected, rel=1e-15)
+
+    @pytest.mark.parametrize("pattern, num_indexer_layers", [(None, 2), ("D-D-|D-D-/D-/D-", 4)])
+    @pytest.mark.parametrize("loss_coeff", [0.0, 0.01])
+    @pytest.mark.parametrize("sparse_loss", [False, True])
+    def test_indexer_training_terms(self, pattern, num_indexer_layers, loss_coeff, sparse_loss):
+        """Both models have six DSA layers but different indexer counts.
+
+        Standard decoder layer 1 and MTP layer 1 compute an index. The hybrid
+        main pattern computes at positions 1 and 5, plus position 1 in each MTP depth.
+        Pipeline separators must not affect that numbering.
+        """
+        args, _ = _make_hybrid_dsa_args(loss_coeff, sparse_loss)
+        args.hybrid_layer_pattern = pattern
+        args.num_layers = 4 if pattern is None else 8
+        args.mtp_num_layers = 2
+        args.dsa_indexer_topk_freq = 4
+        args.dsa_indexer_skip_topk_offset = 1
+        total_tokens = 2 * args.seq_length
+        sum_sq = 2 * args.seq_length**2
+        token_term, core_term = _dsa_golden_layer_terms(
+            args, total_tokens, sum_sq, num_dsa_layers=0, num_indexer_layers=num_indexer_layers
+        )
+        assert dsa_indexer_flops(
+            total_tokens=total_tokens,
+            seqlen_squared_sum=sum_sq,
+            hidden_size=args.hidden_size,
+            q_lora_rank=args.q_lora_rank,
+            dsa_indexer_n_heads=args.dsa_indexer_n_heads,
+            dsa_indexer_head_dim=args.dsa_indexer_head_dim,
+            dsa_indexer_topk=args.dsa_indexer_topk,
+            num_dsa_layers=6,
+            dsa_indexer_loss_coeff=loss_coeff,
+            dsa_indexer_use_sparse_loss=sparse_loss,
+            dsa_indexer_skip_topk_offset=args.dsa_indexer_skip_topk_offset,
+            dsa_indexer_topk_freq=args.dsa_indexer_topk_freq,
+            hybrid_layer_pattern=pattern,
+            mtp_num_layers=args.mtp_num_layers,
+        ) == (total_tokens * token_term + sum_sq * core_term)
+
+    def test_no_dsa_layers(self):
+        """Zero indexers cost nothing; non-DSA models need no indexer configuration."""
+        assert (
+            dsa_indexer_flops(
+                total_tokens=512,
+                seqlen_squared_sum=131072,
+                hidden_size=512,
+                q_lora_rank=128,
+                dsa_indexer_n_heads=4,
+                dsa_indexer_head_dim=32,
+                dsa_indexer_topk=16,
+                num_dsa_layers=0,
+            )
+            == 0
+        )
+
+        args, cfg = _make_hybrid_dsa_args()
+        args.hybrid_layer_pattern = "--"
+        expected = num_floating_point_operations(args, 2, sequence_length=args.seq_length)
+        for name in list(vars(args.transformer)):
+            if name.startswith("dsa_"):
+                setattr(args.transformer, name, None)
+        assert num_floating_point_operations(args, 2, sequence_length=args.seq_length) == expected
+
+
+def _kpool_golden_scales(mean_length, pool_size, topk, select_tail):
+    """Enumerate complete causal pools, independent of the closed-form counter."""
+    lower = int(mean_length)
+    fraction = mean_length - lower
+    counts = []
+    for length in (lower, lower + 1):
+        attention_pairs = indexer_pairs = dense_pairs = 0
+        for query_end in range(1, length + 1):
+            pool_ends = list(range(pool_size, query_end + 1, pool_size))
+            indexer_pairs += len(pool_ends)
+            attention_pairs += len(pool_ends[: topk // pool_size]) * pool_size
+            if select_tail:
+                attention_pairs += query_end - (pool_ends[-1] if pool_ends else 0)
+            dense_pairs += query_end
+        compressed_tokens = len(range(pool_size, length + 1, pool_size)) * pool_size
+        counts.append((attention_pairs, indexer_pairs, dense_pairs, compressed_tokens))
+    attention, indexer, dense, compressed = (
+        (1 - fraction) * a + fraction * b for a, b in zip(*counts)
+    )
+    return attention / dense, indexer / dense, compressed / mean_length
+
+
+class TestDSAKPool:
+    """KPool changes selection, gate/compression work, and forward-only scoring."""
+
+    @pytest.mark.parametrize("length", [3, 4, 7, 17, 33])
+    @pytest.mark.parametrize("select_tail", [False, True])
+    def test_attention_pairs_match_runtime_selection(self, length, select_tail):
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            _dsa_kpool_attention_scale,
+            fused_qk_topk_kpool,
+        )
+
+        _, indices = fused_qk_topk_kpool(
+            q=torch.ones(length, 1, 2, 8),
+            k=torch.ones(length, 1, 8),
+            weights=torch.ones(length, 1, 2),
+            index_topk=16,
+            pool_size=4,
+            gate_score=torch.zeros(length, 1, 8),
+            ape=torch.zeros(4, 8),
+            varlen_starts=torch.zeros(length, dtype=torch.int64),
+            varlen_ends=torch.arange(1, length + 1),
+            always_select_tail=select_tail,
+            return_index_scores=False,
+        )
+        expected = (indices >= 0).sum().item() / (length * (length + 1) / 2)
+        attention_scale = _dsa_kpool_attention_scale(length, length**2, 16, 4, select_tail)
+        assert attention_scale == pytest.approx(expected)
+
+    @pytest.mark.parametrize("pool_size", [2, 4, 8])
+    @pytest.mark.parametrize("length", [1, 3, 4, 5, 8, 9, 16, 17, 33, 256, 5 / 3, 12.5])
+    @pytest.mark.parametrize("select_tail", [False, True])
+    def test_causal_pool_counts(self, pool_size, length, select_tail):
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            _dsa_kpool_attention_scale,
+        )
+
+        attention, scoring, compression = _kpool_golden_scales(length, pool_size, 16, select_tail)
+        actual = _dsa_kpool_attention_scale(2 * length, 2 * length**2, 16, pool_size, select_tail)
+        args, _ = _make_dsa_args(dsa_indexer_loss_coeff=0)
+        args.dsa_indexer_kpool = pool_size
+        projections = 2 * (128 * 4 * 32 + 512 * 32 + 512 * 4 + 512 * 32)
+        expected = 2 * length * (projections + 2 * 32 * compression) + 2 * length**2 * (
+            4 * 32 * scoring
+        )
+        flops = DSAIndexer.estimate_flops(
+            args.transformer,
+            total_real_tokens_in_batch=2 * length,
+            seqlen_squared_sum_in_batch=2 * length**2,
+        )
+        assert actual == pytest.approx(attention)
+        assert flops == pytest.approx(expected)
+        assert 0 <= actual <= 1
+        if select_tail and length <= 16:
+            assert actual == pytest.approx(1)
+        if length < pool_size - 1:
+            assert flops == 2 * length * projections
+
+    @pytest.mark.parametrize("q_lora_rank", [None, 128])
+    @pytest.mark.parametrize("length", [3, 4, 19, 256])
+    def test_forward_indexer_cost(self, q_lora_rank, length):
+        args, _ = _make_dsa_args(dsa_indexer_loss_coeff=0)
+        args.q_lora_rank = q_lora_rank
+        args.dsa_indexer_kpool = 4
+        tokens, sum_sq = 2 * length, 2 * length**2
+        _, scoring_scale, compression_scale = _kpool_golden_scales(length, 4, 16, True)
+        # Ordinary Q/K/weight projections plus one extra hidden -> head_dim gate.
+        index_dim = args.dsa_indexer_n_heads * args.dsa_indexer_head_dim
+        projections = (
+            2
+            * tokens
+            * (
+                (args.hidden_size if q_lora_rank is None else q_lora_rank) * index_dim
+                + 2 * args.hidden_size * args.dsa_indexer_head_dim
+                + args.hidden_size * args.dsa_indexer_n_heads
+            )
+        )
+        compression = 2 * tokens * compression_scale * args.dsa_indexer_head_dim
+        scoring = sum_sq * index_dim * scoring_scale
+        assert DSAIndexer.estimate_flops(
+            args.transformer, total_real_tokens_in_batch=tokens, seqlen_squared_sum_in_batch=sum_sq
+        ) == pytest.approx(projections + compression + scoring)
+
+    @pytest.mark.parametrize("pool_size", [2, 4, 8])
+    @pytest.mark.parametrize("select_tail", [False, True])
+    @pytest.mark.parametrize("lengths", [(3, 3), (256, 256), (17, 19, 25)])
+    @pytest.mark.parametrize(
+        "mtp_layers, repeated, attention_layers, indexer_layers",
+        # Global layer numbers: decoder 1..5 index on layers 1 and 5. MTP layers
+        # 6..7 (repeated MTP reuses layer 6) share the most recent top-k.
+        [(2, False, 7, 2), (3, True, 8, 2)],
+    )
+    def test_standard_totals(
+        self,
+        pool_size,
+        select_tail,
+        lengths,
+        mtp_layers,
+        repeated,
+        attention_layers,
+        indexer_layers,
+    ):
+        """The public counter applies KPool selection, gate and compression terms."""
+        args, cfg = _make_dsa_args(dsa_indexer_loss_coeff=0)
+        args.num_layers = 5
+        args.mtp_num_layers = mtp_layers
+        args.mtp_use_repeated_layer = repeated
+        args.dsa_indexer_topk_freq = 4
+        args.dsa_indexer_skip_topk_offset = 1
+        args.dsa_indexer_kpool = 1
+        tokens, sum_sq = sum(lengths), sum(length**2 for length in lengths)
+        stats = dict(total_real_tokens_in_batch=tokens, seqlen_squared_sum_in_batch=sum_sq)
+        before = _flops(args, cfg, 2, **stats)
+        _, old_core = _dsa_golden_layer_terms(
+            args, tokens, sum_sq, attention_layers, indexer_layers
+        )
+        attention_scale, scoring_scale, compression_scale = _kpool_golden_scales(
+            sum_sq / tokens, pool_size, args.dsa_indexer_topk, select_tail
+        )
+        new_core = (
+            3
+            * attention_layers
+            * args.num_attention_heads
+            * (2 * args.kv_lora_rank + args.qk_pos_emb_head_dim)
+            * attention_scale
+            + indexer_layers * args.dsa_indexer_n_heads * args.dsa_indexer_head_dim * scoring_scale
+        )
+        extra_projection_and_compression = (
+            2
+            * tokens
+            * indexer_layers
+            * args.dsa_indexer_head_dim
+            * (args.hidden_size + compression_scale)
+        )
+        expected_delta = extra_projection_and_compression + sum_sq * (new_core - old_core)
+        args.dsa_indexer_kpool = pool_size
+        args.dsa_indexer_kpool_always_select_tail = select_tail
+        after = _flops(args, cfg, 2, **stats)
+        assert isinstance(after, int)
+        # Each public total is independently truncated to an integer.
+        assert after - before == pytest.approx(expected_delta, rel=0, abs=1)
+
+    def test_invalid_indexer_loss(self):
+        args, _ = _make_dsa_args()
+        args.dsa_indexer_kpool = 4
+        with pytest.raises(ValueError, match="indexer loss to be disabled"):
+            DSAIndexer.estimate_flops(
+                args.transformer,
+                total_real_tokens_in_batch=512,
+                seqlen_squared_sum_in_batch=131072,
+                include_backward=True,
+            )
+
+    @pytest.mark.parametrize("topk", [None, 0, 3])
+    def test_invalid_pool_budget(self, topk):
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            _dsa_kpool_attention_scale,
+        )
+
+        with pytest.raises(ValueError, match="positive top-k divisible"):
+            _dsa_kpool_attention_scale(512, 131072, topk, 4, True)
+
+    def test_empty_batch(self):
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            _dsa_kpool_attention_scale,
+        )
+
+        assert _dsa_kpool_attention_scale(0, 0, 16, 4, True) == 0
+        args, _ = _make_dsa_args(dsa_indexer_loss_coeff=0)
+        args.dsa_indexer_kpool = 4
+        assert (
+            DSAIndexer.estimate_flops(
+                args.transformer, total_real_tokens_in_batch=0, seqlen_squared_sum_in_batch=0
+            )
+            == 0
+        )
+
+
+def _as_dsa_hybrid(args, pattern):
+    """Express a standard-path DSA model through an explicit hybrid layer pattern.
+
+    The hybrid model gets its own copy of the transformer config, so later edits of either
+    model (which the model configs forward to their transformer config) stay apart.
+    """
+    hybrid = HybridModelConfig(
+        transformer=deepcopy(args.transformer),
+        seq_length=args.seq_length,
+        vocab_size=args.vocab_size,
+        hybrid_layer_pattern=pattern,
+    )
+    hybrid.num_layers = len(pattern.split("/")[0].replace("|", ""))
+    hybrid.mamba_state_dim = 128
+    hybrid.mamba_head_dim = 64
+    hybrid.mamba_num_groups = 8
+    hybrid.mamba_num_heads = 128
+    hybrid.gdp_num_householder = 3
+    return hybrid
+
+
+class TestHybridDSA:
+    """Explicit hybrid 'D' layers are counted with the standard-path DSA terms."""
+
+    @pytest.mark.parametrize("variant", [None, "dsa"])
+    @pytest.mark.parametrize("loss_coeff", [0.0, 0.01])
+    @pytest.mark.parametrize("sparse_loss", [False, True])
+    @pytest.mark.parametrize("mtp_num_layers", [None, 1])
+    def test_explicit_d_matches_standard_pool_one(
+        self, variant, loss_coeff, sparse_loss, mtp_num_layers
+    ):
+        """Each standard DSA layer is one 'D' plus one '-' hybrid layer.
+
+        A real hybrid launch leaves ``experimental_attention_variant`` unset on
+        ``args``; an explicit 'dsa' must give the same count.
+        """
+        standard, cfg = _make_dsa_args(loss_coeff, sparse_loss)
+        standard.mtp_num_layers = mtp_num_layers
+        pattern = "D-" * standard.num_layers + ("/D-" if mtp_num_layers else "")
+        hybrid = _as_dsa_hybrid(standard, pattern)
+        hybrid.experimental_attention_variant = variant
+        assert _flops(hybrid, cfg, 2) == _flops(standard, cfg, 2)
+        stats = dict(total_real_tokens_in_batch=384, seqlen_squared_sum_in_batch=32768)
+        assert _flops(hybrid, cfg, 2, **stats) == _flops(standard, cfg, 2, **stats)
+
+    @pytest.mark.parametrize("select_tail", [False, True])
+    @pytest.mark.parametrize("lengths", [(256, 256), (17, 19, 25)])
+    def test_standard_and_hybrid_kpool_match(self, select_tail, lengths):
+        """KPool selection, gate and pool compression match the standard path."""
+        args, cfg = _make_dsa_args(dsa_indexer_loss_coeff=0.0)
+        args.dsa_indexer_kpool = 4
+        args.dsa_indexer_kpool_always_select_tail = select_tail
+        hybrid = _as_dsa_hybrid(args, "D-" * args.num_layers)
+        stats = dict(
+            total_real_tokens_in_batch=sum(lengths),
+            seqlen_squared_sum_in_batch=sum(length**2 for length in lengths),
+        )
+        assert _flops(hybrid, cfg, 2, **stats) == _flops(args, cfg, 2, **stats)
+
+    def test_indexer_uses_physical_main_and_mtp_layer_numbers(self, monkeypatch):
+        """Indexer executions follow DSAttention's layer numbers.
+
+        Main 'D' layers sit at pattern positions 1, 3 and 5 (pipes stripped);
+        the MTP 'D' layer is number ``num_layers + 1 = 7`` at both depths. With
+        frequency four only layers 1 and 5 compute their own top-k. Restarting
+        the MTP numbering at 1 would wrongly add one execution per depth.
+        """
+        args, cfg = _make_dsa_args(0.0)
+        args = _as_dsa_hybrid(args, "D-DE|DE/DE/DE")
+        args.dsa_indexer_topk_freq = 4
+        args.mtp_num_layers = 2
+        counts = []
+        original = training_module._dsa_indexer_flops
+
+        def capture(**kwargs):
+            counts.append(kwargs["num_indexer_layers"])
+            return original(**kwargs)
+
+        monkeypatch.setattr(training_module, "_dsa_indexer_flops", capture)
+        _flops(args, cfg, 2)
+        assert counts == [2]
+
+    @pytest.mark.parametrize(
+        "topk, loss_coeff, error",
+        [(6, 0.0, "positive top-k divisible"), (8, 0.1, "indexer loss to be disabled")],
+    )
+    def test_invalid_kpool_is_not_silently_estimated(self, topk, loss_coeff, error):
+        """KPool without a pool-aligned top-k, or with the dense indexer loss, is rejected."""
+        args, cfg = _make_dsa_args(loss_coeff, dsa_indexer_use_sparse_loss=False)
+        args = _as_dsa_hybrid(args, "D-")
+        args.dsa_indexer_kpool = 4
+        args.dsa_indexer_topk = topk
+        with pytest.raises(ValueError, match=error):
+            _flops(args, cfg, 2)

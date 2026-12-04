@@ -4,10 +4,12 @@
 
 import gc
 import weakref
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from megatron.core.models.gpt.fine_grained_callables import TransformerLayerNode
 from megatron.core.pipeline_parallel.combined_1f1b_tensor_release import Combined1F1BTensorRelease
 from megatron.core.pipeline_parallel.utils import NoopScheduleNode, ScheduleNode
 
@@ -396,6 +398,8 @@ def test_external_consumed_grad_records_stream_in_schedule_node(monkeypatch):
     )
     node.inputs = [node_input]
     node.output = node_output
+    # ScheduleNode.forward records gradient edges as the backward roots.
+    node._output_edges = (torch.autograd.graph.get_gradient_edge(node_output),)
     _publish(tensor_release, node_output, consumer, "forward")
     _publish(tensor_release, output_grad, consumer, "upstream backward")
 
@@ -435,6 +439,8 @@ def test_no_external_consumed_grad_skips_record_stream(monkeypatch):
     node.inputs = [node_input]
     node.inputs[0].grad = input_grad
     node.output = node_output
+    # ScheduleNode.forward records gradient edges as the backward roots.
+    node._output_edges = (torch.autograd.graph.get_gradient_edge(node_output),)
     _publish(tensor_release, node_output, stream, "forward")
     _publish(tensor_release, output_grad, stream, "upstream backward")
 
@@ -559,3 +565,14 @@ def test_full_graph_capture_drains_during_capture_not_replay():
     # Python owner bookkeeping only ran during capture, not during replay.
     assert not _pending_releases(tensor_release)
     assert not _owner_bindings(tensor_release)
+
+
+@pytest.mark.parametrize("zero_copy", [False, True])
+def test_gpt_transformer_layer_node_forwards_ncclep_zero_copy(zero_copy):
+    """GPT schedule-plan layer nodes keep NCCL-EP zero-copy inputs out of free_input release."""
+    config = SimpleNamespace(moe_ncclep_zero_copy=zero_copy)
+    node = TransformerLayerNode(
+        None, None, None, None, None, name="moe_dispatch", extra_args={"config": config}
+    )
+
+    assert node.ncclep_zero_copy is zero_copy
