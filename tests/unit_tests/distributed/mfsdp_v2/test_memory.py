@@ -469,16 +469,15 @@ def test_fused_wgrad_releases_buffers(distributed_setup, mode):
     (group,) = layer.parameter_groups
     x = torch.randn(4, 16, device=device)
 
-    def backward():
+    def train():
         layer.zero_grad(set_to_none=True)
         with context.finalize_gradients(mode=mode):
             layer(x).sum().backward()
         if mode == GradientFinalizationMode.REDUCE_OUTER:
             context.finish_grad_sync()
         assert group.partial_grad is None
-        torch.cuda.synchronize(device)
-        return torch.cuda.memory_allocated(device)
 
-    backward()  # Warm up lazy allocations.
-    allocated = backward()
-    assert backward() == allocated
+    train()
+    allocated = torch.cuda.memory_allocated(device)
+    train()
+    assert torch.cuda.memory_allocated(device) == allocated
