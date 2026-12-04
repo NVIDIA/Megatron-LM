@@ -66,8 +66,32 @@ def inprocess_restart(train, args):
             )
         )
 
+    # ThreadedFinalize runs destroy_state on its own thread and ignores an exception
+    # raised there, so the wrapper would restart on partially destroyed state, e.g.
+    # with model-parallel globals that still name destroyed groups. Record the error
+    # and re-raise it from the wrapper's thread, which makes the wrapper terminate
+    # this rank instead of restarting it.
+    finalize_errors = []
+
+    def destroy_state_or_record_error():
+        try:
+            destroy_state()
+        except Exception as error:
+            finalize_errors.append(error)
+
+    class RaiseFinalizeError(inprocess.finalize.Finalize):
+        def __call__(self, state: inprocess.state.FrozenState) -> inprocess.state.FrozenState:
+            if finalize_errors:
+                raise finalize_errors.pop()
+            return state
+
+    # inprocess.Compose calls its callables from last to first, so RaiseFinalizeError,
+    # listed first, runs after every other finalize step.
     finalize = [
-        inprocess.finalize.ThreadedFinalize(timeout=timedelta(seconds=10), fn=destroy_state)
+        RaiseFinalizeError(),
+        inprocess.finalize.ThreadedFinalize(
+            timeout=timedelta(seconds=10), fn=destroy_state_or_record_error
+        ),
     ]
 
     if args.inprocess_empty_cuda_cache:
@@ -156,7 +180,7 @@ def maybe_force_nccl_backend_init(device_id):
     # does not terminate NCCL kernels if NCCL backend wasn't fully initialized
     # before additional distributed subgroups are created. This forces initialization
     # of the NCCL backend.
-    if args.inprocess_restart:
+    if args is not None and args.inprocess_restart:
         tensor = torch.ones(128, device=device_id)
         torch.distributed.all_reduce(tensor)
         torch.cuda.synchronize()

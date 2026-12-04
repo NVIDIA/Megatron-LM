@@ -145,6 +145,39 @@ class GatedDeltaRuleInterface(Protocol):
     ) -> tuple[torch.Tensor, torch.Tensor | None]: ...
 
 
+def conv_and_recurrence_macs_per_token(
+    kernel_size: int, qkv_dim: int, key_head_dim: int, value_dim: int
+) -> int:
+    """Count depthwise QKV convolution and approximate the recurrent state updates."""
+    # Each value head maintains a key_head_dim by value_head_dim state.
+    return kernel_size * qkv_dim + 4 * key_head_dim * value_dim
+
+
+def gdn_flops(
+    config: TransformerConfig, total_real_tokens_in_batch: float, *, use_gdn2: bool
+) -> float:
+    """Count GDN or GDN2 projections, convolution, and recurrent work."""
+    key_head_dim = config.linear_key_head_dim or 128
+    qk_dim = key_head_dim * (config.linear_num_key_heads or 16)
+    value_head_dim = config.linear_value_head_dim or 128
+    value_heads = config.linear_num_value_heads or 32
+    value_dim = value_head_dim * value_heads
+    input_dim = (
+        4 * qk_dim + 3 * value_dim if use_gdn2 else 2 * qk_dim + 2 * value_dim + 2 * value_heads
+    )
+    return (
+        2
+        * total_real_tokens_in_batch
+        * (
+            config.hidden_size * input_dim
+            + conv_and_recurrence_macs_per_token(
+                config.linear_conv_kernel_dim or 4, 2 * qk_dim + value_dim, key_head_dim, value_dim
+            )
+            + config.hidden_size * value_dim
+        )
+    )
+
+
 class _GDNBase(MegatronModule, TwoStageAttentionLayer):
     """Common base class for the Gated Delta Net (GDN) family of layers.
 
@@ -166,29 +199,6 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
 
     # A new kernel may override this declaration without relaxing every GDN implementation.
     supported_cp_layouts = {"headwise": ("zigzag",), "chunkwise": ("contiguous",)}
-
-    @classmethod
-    def _estimate_flops(
-        cls, config: TransformerConfig, total_real_tokens_in_batch: float, *, use_gdn2: bool
-    ) -> float:
-        """Share the GDN/GDN2 forward estimate without enabling it for other variants."""
-        qk_dim = (config.linear_key_head_dim or 128) * (config.linear_num_key_heads or 16)
-        value_head_dim = config.linear_value_head_dim or 128
-        value_heads = config.linear_num_value_heads or 32
-        value_dim = value_head_dim * value_heads
-        input_dim = (
-            4 * qk_dim + 3 * value_dim if use_gdn2 else 2 * qk_dim + 2 * value_dim + 2 * value_heads
-        )
-        return (
-            2
-            * total_real_tokens_in_batch
-            * (
-                config.hidden_size * input_dim
-                + (config.linear_conv_kernel_dim or 4) * (2 * qk_dim + value_dim)
-                + value_heads * value_head_dim**2 * 4  # KK^T, VK^T, S(a(I-bKK^T)), and SQ.
-                + config.hidden_size * value_dim
-            )
-        )
 
     def __init__(
         self,

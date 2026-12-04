@@ -61,7 +61,7 @@ def attach_cp_layout_views(
 
 
 @dataclass(frozen=True)
-class CpPartitionModeConverter:
+class CPPartitionModeConverter:
     """Call-local reverse edge; safe for interleaved two-stage execution."""
 
     source_partition_mode: CPLayout
@@ -101,7 +101,7 @@ class CPLayoutIntermediate:
     """Pair one split-call result with its own reverse edge, never module-global state."""
 
     value: object
-    converter: CpPartitionModeConverter
+    converter: CPPartitionModeConverter
 
 
 def prepare_module_cp_input(
@@ -197,7 +197,7 @@ def prepare_module_cp_input(
         thd_plan=plan,
         thd_plan_forward=plan_forward,
     )
-    reverse = CpPartitionModeConverter(
+    reverse = CPPartitionModeConverter(
         target_layout,
         source,
         cp_group,

@@ -518,7 +518,9 @@ class TransformerConfig(ModelParallelConfig):
     gdn_kernel_backend: Literal["transformer_engine", "fla", "torch"] = "fla"
     """Kernel backend for Gated DeltaNet. The selected backend is required to be available;
     there is no automatic fallback. ``torch`` selects the PyTorch-native reference
-    implementation and is required when deterministic mode is enabled."""
+    implementation. Deterministic mode accepts the backends in
+    ``megatron.core.ssm.gdn_kernel_backend.DETERMINISTIC_GDN_BACKENDS`` (``torch`` and
+    ``transformer_engine``, whose cuDNN fused kernel replays bit-exactly) and rejects ``fla``."""
 
     linear_conv_kernel_dim: Optional[int] = 4
     """Conv kernel dimension for the gated delta net."""
@@ -1232,6 +1234,19 @@ class TransformerConfig(ModelParallelConfig):
     ``__post_init__``.
     """
 
+    moe_router_fused_aux_scores: bool = False
+    """Compute the top-k routing, the aux-loss scores and both token counts (aux loss and expert
+    bias) in one Transformer Engine kernel (``fused_topk_with_aux_loss_scores``) for the 'deepep'
+    / 'ncclep' flex dispatcher. Like the unfused router for these backends, it returns dense
+    [num_tokens, topk] indices with compact [num_tokens, topk] probabilities; with expert TP 1
+    the probabilities are float32, the dtype the dispatcher uses. Results are bitwise identical
+    to ``moe_router_fusion`` with ``moe_router_aux_loss_fusion``, which it requires. TE runs
+    DeepSeek-V3 routing (sigmoid scores, 256 experts, top-8, optionally 8 groups with group
+    top-4) as a single kernel in each direction and composes other router configurations from its
+    separate router kernels. Used for training steps without padding mask, token dropping or
+    router replay, and not with moe_router_pre_softmax (softmax scores); all other calls take the
+    unfused path."""
+
     moe_apply_probs_on_input: bool = False
     """Apply probs on input of experts instead of applying after activation and glu."""
 
@@ -1531,6 +1546,21 @@ class TransformerConfig(ModelParallelConfig):
     If None, all layers of a TransformerBlock or HybridStack form a single recompute block.
 
     Must be a positive integer when set."""
+
+    mhc_recompute_attn_cuda_graph_split: bool = False
+    """Combine selective mHC recompute with attention-only Transformer Engine CUDA graphs.
+
+    Each mHC attention sublayer then captures only its input layernorm and self-attention.
+    The mHC aggregate before the graph and the mHC bias-dropout-add after it run eagerly, so
+    the mHC recompute manager registers and recomputes them as in eager training. TE copies
+    the eager aggregate into the graph's static input and owns that copy for the graph's
+    backward, so no checkpoint output aliases graph memory and the aggregate itself is not
+    checkpointed. The MLP sublayer stays eager.
+
+    Requires ``cuda_graph_impl='transformer_engine'``, ``cuda_graph_modules=['attn']`` and
+    selective recompute of ``mhc``, optionally with ``mla_up_proj``. Applies to GPT
+    ``HyperConnectionTransformerLayer`` and to HybridStack mHC wrappers around attention-only
+    layers; other HybridStack wrappers run eagerly."""
 
     ####################
     # Wide Residual Configuration
@@ -2054,6 +2084,13 @@ class TransformerConfig(ModelParallelConfig):
         # downstream reads a plain bool.
         if self.moe_router_aux_loss_fusion is None:
             self.moe_router_aux_loss_fusion = self.moe_router_fusion
+        if self.moe_router_fused_aux_scores and not (
+            self.moe_router_fusion and self.moe_router_aux_loss_fusion
+        ):
+            raise ValueError(
+                "moe_router_fused_aux_scores requires moe_router_fusion and "
+                "moe_router_aux_loss_fusion."
+            )
 
         if self.wide_residual is not None:
             if self.enable_mhc_connections:
@@ -2103,11 +2140,21 @@ class TransformerConfig(ModelParallelConfig):
             is_gated_delta_net_variant,
             normalize_experimental_attention_variant,
         )
+        from megatron.core.ssm.gdn_kernel_backend import check_deterministic_gdn_backend
 
         if self.experimental_attention_variant is not None:
             self.experimental_attention_variant = normalize_experimental_attention_variant(
                 self.experimental_attention_variant
             )
+
+        # Likewise fold the deprecated moe_router_padding_for_fp8 alias into
+        # moe_router_padding_for_quantization before any check below reads it.
+        if self.moe_router_padding_for_fp8:
+            warnings.warn(
+                "--moe-router-padding-for-fp8 is deprecated. "
+                "Use --moe-router-padding-for-quantization instead."
+            )
+            self.moe_router_padding_for_quantization = True
 
         if self.dsa_kernel_backend is None:
             self.dsa_kernel_backend = (
@@ -2226,11 +2273,7 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if is_gated_delta_net_variant(self.experimental_attention_variant):
-            if self.deterministic_mode and self.gdn_kernel_backend != "torch":
-                raise ValueError(
-                    "deterministic_mode=True requires gdn_kernel_backend='torch' for "
-                    "Gated DeltaNet."
-                )
+            check_deterministic_gdn_backend(self)
 
             # gdn2 may also be enabled for GDN layers built via the hybrid layer pattern
             # symbol 'G', where linear_attention_freq is unused; the GPT experimental
@@ -4251,14 +4294,6 @@ class TransformerConfig(ModelParallelConfig):
                     f"but your version is {get_te_version()}."
                 )
 
-        if self.moe_router_padding_for_fp8:
-            # enable moe_router_padding_for_quantization
-            warnings.warn(
-                "--moe-router-padding-for-fp8 is going to be deprecated. "
-                "Use --moe-router-padding-for-quantization instead."
-            )
-            self.moe_router_padding_for_quantization = True
-
         if self.moe_router_padding_for_quantization:
             if self.fp8 is None and self.fp4 is None:
                 raise ValueError(
@@ -4398,6 +4433,71 @@ class TransformerConfig(ModelParallelConfig):
             )
             setattr(self, migration_attr, migration_value)
         self.cuda_graph_modules = normalized_scopes
+
+        uses_mhc_recompute = self.recompute_granularity == "selective" and "mhc" in (
+            self.recompute_modules or []
+        )
+        if self.mhc_recompute_attn_cuda_graph_split:
+            if not self.enable_mhc_connections:
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split requires enable_mhc_connections=True."
+                )
+            if self.cuda_graph_impl != "transformer_engine":
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split requires "
+                    "cuda_graph_impl='transformer_engine'."
+                )
+            if self.cuda_graph_modules != [CudaGraphModule.attn]:
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split requires cuda_graph_modules=['attn']; "
+                    "the mHC MLP sublayers stay eager."
+                )
+            if not uses_mhc_recompute:
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split requires selective recompute with "
+                    "'mhc' in recompute_modules."
+                )
+            if set(self.recompute_modules) - {"mhc", "mla_up_proj"}:
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split supports recompute_modules "
+                    f"['mhc'] or ['mhc', 'mla_up_proj']; got {self.recompute_modules}."
+                )
+        if self.enable_mhc_connections and self.cuda_graph_impl in (
+            "transformer_engine",
+            "full_iteration",
+        ):
+            if uses_mhc_recompute and not self.mhc_recompute_attn_cuda_graph_split:
+                raise NotImplementedError(
+                    "mHC CUDA graphs capture the mHC aggregate and bias-dropout-add, which "
+                    "selective mHC recompute must run eagerly. For Transformer Engine graphs, "
+                    "set mhc_recompute_attn_cuda_graph_split=True to capture only the input "
+                    "layernorm and self-attention of each mHC attention sublayer."
+                )
+            if self.fine_grained_activation_offloading or self.cpu_offloading:
+                raise NotImplementedError(
+                    "mHC CUDA graphs do not yet support activation offloading."
+                )
+            if self.overlap_moe_expert_parallel_comm:
+                raise NotImplementedError("mHC CUDA graphs do not yet support EP A2A overlap.")
+            if (
+                self.cuda_graph_impl == "transformer_engine"
+                and self.sequence_packing_scheduler is not None
+                and not self.mhc_recompute_attn_cuda_graph_split
+            ):
+                raise NotImplementedError(
+                    "mHC TE graphs support scheduler-packed THD sequences only with "
+                    "mhc_recompute_attn_cuda_graph_split."
+                )
+            if self.cuda_graph_impl == "transformer_engine" and self.mtp_use_repeated_layer:
+                raise NotImplementedError(
+                    "mHC TE graphs require independent MTP layers; disable mtp_use_repeated_layer."
+                )
+            if self.cuda_graph_impl == "transformer_engine" and self.num_moe_experts:
+                if not self.cuda_graph_modules or CudaGraphModule.moe in self.cuda_graph_modules:
+                    raise NotImplementedError(
+                        "mHC TE graphs support partial MoE capture only. Select attn and/or "
+                        "moe_router (optionally moe_preprocess), not whole-layer or moe capture."
+                    )
         assert all(
             isinstance(scope, CudaGraphModule) for scope in self.cuda_graph_modules
         ), f"cuda_graph_modules must be a list of CudaGraphModule, got {self.cuda_graph_modules}."
@@ -4575,7 +4675,7 @@ class TransformerConfig(ModelParallelConfig):
                         ), 'moe cuda graph is only supported with drop-padding MoE.'
                         if self.moe_token_dispatcher_type == 'alltoall' and (
                             self.moe_expert_capacity_factor is not None
-                            or self.moe_router_padding_for_fp8
+                            or self.moe_router_padding_for_quantization
                         ):
                             assert CudaGraphModule.moe_preprocess not in self.cuda_graph_modules, (
                                 'moe_preprocess cuda graph is not supported when there are '
@@ -4925,6 +5025,21 @@ class TransformerConfig(ModelParallelConfig):
             assert self.overlap_moe_expert_parallel_comm, (
                 'overlap_moe_expert_parallel_comm must be enabled when enabling '
                 'ep_overlap_early_attn_memory_release'
+            )
+
+        if self.ep_overlap_unpaired_layer_post_process:
+            assert self.overlap_moe_expert_parallel_comm, (
+                'overlap_moe_expert_parallel_comm must be enabled when enabling '
+                'ep_overlap_unpaired_layer_post_process'
+            )
+            # TE partial CUDA graphs capture the layers of a 1F1B step in the paired order
+            # (get_te_cuda_graph_overlap_moe_expert_parallel_comm_order). This flag runs the
+            # unpaired forward layers before the paired ones, so a replay could reuse a static
+            # input buffer that a pending backward still needs.
+            assert self.cuda_graph_impl != "transformer_engine", (
+                'ep_overlap_unpaired_layer_post_process is not supported with '
+                'cuda_graph_impl="transformer_engine" (TE partial CUDA graphs): the TE capture '
+                'order does not match the reordered layer schedule'
             )
 
         if self.context_parallel_size > 1 and self.cp_comm_type is not None:

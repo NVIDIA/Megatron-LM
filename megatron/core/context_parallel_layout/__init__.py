@@ -6,9 +6,12 @@ Packed callers must use the metadata returned by finalize_packed_seq_params and 
 canonical thd_plan. The legacy equal-length ThdCpRoute representation is not duplicated.
 """
 
-from megatron.core.context_parallel.layout import CpPartitionMode, convert_cp_partition_mode
+from megatron.core.context_parallel.layout import CPLayout as CpPartitionMode
+from megatron.core.context_parallel.layout import convert_cp_partition_mode
 from megatron.core.context_parallel.module import (
-    CpPartitionModeConverter,
+    CPPartitionModeConverter as CpPartitionModeConverter,
+)
+from megatron.core.context_parallel.module import (
     finalize_packed_seq_params,
     prepare_module_cp_input,
 )

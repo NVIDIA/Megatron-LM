@@ -3,7 +3,6 @@
 from .groups import get_valid_dynamic_context_parallel_group_sizes
 from .layout import (
     CPLayout,
-    CpPartitionMode,
     THDCPLayoutPlan,
     build_thd_cp_layout_plan,
     contiguous_to_zigzag,
@@ -13,7 +12,7 @@ from .layout import (
 )
 from .module import (
     CPLayoutViews,
-    CpPartitionModeConverter,
+    CPPartitionModeConverter,
     finalize_packed_seq_params,
     prepare_module_cp_input,
 )
@@ -21,8 +20,7 @@ from .utils import ContextParallelBatch, get_batches_on_this_cp_rank
 
 __all__ = [
     "CPLayout",
-    "CpPartitionMode",
-    "CpPartitionModeConverter",
+    "CPPartitionModeConverter",
     "CPLayoutViews",
     "finalize_packed_seq_params",
     "prepare_module_cp_input",

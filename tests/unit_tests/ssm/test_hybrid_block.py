@@ -136,6 +136,10 @@ def test_all_layer_configs_route_to_matching_specs(monkeypatch, layer_pattern, e
     expected_layer_numbers = list(range(6, 6 + len(layer_pattern)))
     assert [kwargs["layer_number"] for _, kwargs in build_calls] == expected_layer_numbers
     assert [layer.layer_number for layer in block.layers] == expected_layer_numbers
+    # Every layer gets its name, so quant_recipe matchers see its submodules.
+    assert [kwargs.get("name") for _, kwargs in build_calls] == [
+        f"decoder.layers.{i}" for i in range(len(layer_pattern))
+    ]
 
 
 def test_layers_keep_residual_layout_and_declare_compute_requirements(monkeypatch):
@@ -729,7 +733,9 @@ class TestHybridBlock:
         model_parallel_cuda_manual_seed(123)
 
     def get_pg_collection(self):
-        return ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'pp', 'cp'])
+        return ProcessGroupCollection.use_mpu_process_groups(
+            required_pgs=['tp', 'pp', 'cp', 'embd']
+        )
 
     def test_hybrid_mtp_rejects_expert_parallel_overlap_before_build(self, monkeypatch):
         """Reject overlap before constructing any HybridModel submodule."""
@@ -752,7 +758,7 @@ class TestHybridBlock:
                 max_sequence_length=8,
                 hybrid_layer_pattern=f"{Symbols.MAMBA}/{Symbols.MAMBA}",
                 pg_collection=ProcessGroupCollection.use_mpu_process_groups(
-                    required_pgs=["tp", "pp", "cp", "dp_cp"]
+                    required_pgs=["tp", "pp", "cp", "dp_cp", "embd"]
                 ),
             )
 

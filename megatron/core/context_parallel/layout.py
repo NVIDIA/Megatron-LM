@@ -11,7 +11,6 @@ import torch
 from megatron.core.tensor_parallel.mappings import all_to_all
 
 CPLayout = Literal["contiguous", "zigzag"]
-CpPartitionMode = CPLayout
 
 
 @dataclass(frozen=True)
