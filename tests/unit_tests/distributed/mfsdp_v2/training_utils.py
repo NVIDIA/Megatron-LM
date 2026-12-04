@@ -21,7 +21,7 @@ def train_model(
     microbatches: Sequence[tuple[torch.Tensor, torch.Tensor]],
     *,
     loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = nn.functional.mse_loss,
-    context: FsdpContext | None = None,
+    fsdp_context: FsdpContext | None = None,
     num_steps: int = 5,
     set_to_none: bool = True,
     finalization_mode: GradientFinalizationMode = GradientFinalizationMode.REDUCE_OUTER_AND_WAIT,
@@ -31,11 +31,12 @@ def train_model(
     This emulates the training loop a standalone MFSDP user would write outside Megatron.
     Without an FSDP context, average reference gradients after the last microbatch.
     """
+
     def microbatch_context(*, is_last: bool) -> AbstractContextManager:
-        if context is None:
+        if fsdp_context is None:
             return nullcontext()
         mode = finalization_mode if is_last else GradientFinalizationMode.SKIP_OUTER
-        return context.finalize_gradients(mode=mode)
+        return fsdp_context.finalize_gradients(mode=mode)
 
     losses = []
     num_microbatches = len(microbatches)
@@ -46,10 +47,10 @@ def train_model(
                 loss = loss_fn(model(inputs), targets)
                 losses.append(loss.detach())
                 (loss / num_microbatches).backward()
-        if context is None:
+        if fsdp_context is None:
             for parameter in model.parameters():
                 dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG)
         elif finalization_mode is GradientFinalizationMode.REDUCE_OUTER:
-            context.finish_grad_sync()
+            fsdp_context.finish_grad_sync()
         optimizer.step()
     return losses

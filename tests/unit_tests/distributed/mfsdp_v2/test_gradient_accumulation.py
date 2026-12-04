@@ -306,15 +306,12 @@ def test_local_accumulation_matches_reference(
         model,
         optimizer,
         microbatches,
-        context=context,
+        fsdp_context=context,
         set_to_none=set_to_none,
         finalization_mode=gradient_finalization_mode,
     )
     expected_losses = train_model(
-        reference,
-        reference_optimizer,
-        microbatches,
-        set_to_none=set_to_none,
+        reference, reference_optimizer, microbatches, set_to_none=set_to_none
     )
     torch.testing.assert_close(torch.stack(actual_losses), torch.stack(expected_losses))
 

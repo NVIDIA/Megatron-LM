@@ -443,9 +443,11 @@ def test_losses_match_baseline(
     target = torch.randn(num_microbatches, micro_batch_size, dim, device=device)
     microbatches = tuple(zip(x.unbind(), target.unbind()))
 
-    baseline_losses = train_model(baseline, baseline_optimizer, microbatches, set_to_none=set_to_none)
+    baseline_losses = train_model(
+        baseline, baseline_optimizer, microbatches, set_to_none=set_to_none
+    )
     sharded_losses = train_model(
-        model, optimizer, microbatches, context=context, set_to_none=set_to_none
+        model, optimizer, microbatches, fsdp_context=context, set_to_none=set_to_none
     )
 
     torch.testing.assert_close(
@@ -890,7 +892,7 @@ def test_fully_shard_tensor_atomic_losses_match_baseline(
     microbatches = tuple(zip(x.unbind(), target.unbind()))
 
     baseline_losses = train_model(baseline, baseline_optimizer, microbatches)
-    sharded_losses = train_model(model, optimizer, microbatches, context=context)
+    sharded_losses = train_model(model, optimizer, microbatches, fsdp_context=context)
     torch.testing.assert_close(
         torch.stack(sharded_losses),
         torch.stack(baseline_losses),
