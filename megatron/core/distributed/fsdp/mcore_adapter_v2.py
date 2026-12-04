@@ -304,9 +304,8 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 and active_context.prefetch_order is not PrefetchOrder.RECORDED
             ):
                 raise ValueError(
-                    "The active FSDP context supplied by the caller uses prefetch order "
-                    f"{active_context.prefetch_order}, but the model configuration requires "
-                    f"{prefetch_order}."
+                    "MCore MFSDP v2 schedules require "
+                    "RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)."
                 )
             if active_context.autograd_completes_execution:
                 raise ValueError(
@@ -339,14 +338,8 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
     @staticmethod
     def prefetch_order_for(config: TransformerConfig) -> "PrefetchOrder":
-        """Record ordinary pipeline schedules and repeated shared-MTP execution."""
-        if not config.overlap_moe_expert_parallel_comm and (
-            config.pipeline_model_parallel_size > 1
-            or config.virtual_pipeline_model_parallel_size is not None
-            or config.mtp_use_repeated_layer
-        ):
-            return PrefetchOrder.RECORDED
-        return PrefetchOrder.REGISTRATION
+        """Use recorded order for MCore; combined 1F1B still gathers on demand."""
+        return PrefetchOrder.RECORDED
 
     def load_state_dict(self, state_dict, strict=True):
         """Load main weights and refresh the buffers used for forward compute."""
