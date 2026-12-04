@@ -1399,9 +1399,11 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
             t = torch.randn(s, h, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
             cu_seqlens = torch.tensor([0, 1000, 1500, 2048, 4096], dtype=torch.int32, device="cuda")
 
+        cp_group = parallel_state.get_context_parallel_group()
+
         def fn(t):
             return rope_utils.apply_rotary_pos_emb(
-                t, freqs, config, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+                t, freqs, config, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, cp_group=cp_group
             )
 
         outputs, gradients = assert_replays_bit_exact(
