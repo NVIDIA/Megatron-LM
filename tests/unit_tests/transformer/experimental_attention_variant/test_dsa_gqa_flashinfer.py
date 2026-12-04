@@ -505,6 +505,31 @@ def test_flashinfer_mixed_step_replays_bit_exactly_when_deterministic():
 
 
 @pytest.mark.parametrize(
+    "installed, runs", [("4.0.0b33", False), ("4.0.0b34", True), ("4.0.0", True), (None, True)]
+)
+def test_union_core_needs_a_recent_fa4(installed, runs, monkeypatch):
+    """FA4 before 4.0.0b34 rejects the union core's mask_mod at head dim 256, so the backend
+    reports it as missing (an FA4 without distribution metadata is assumed recent)."""
+    import importlib.metadata
+
+    def version(name):
+        assert name == "flash-attn-4"
+        if installed is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    assert dsa_gqa_flashinfer._fa4_runs_union_core() is runs
+    monkeypatch.setattr(dsa_gqa_flashinfer, "HAVE_FLASHINFER_DSA_KERNELS", True)
+    monkeypatch.setattr(dsa_gqa_flashinfer, "HAVE_FA4_UNION_CORE", runs)
+    if runs:
+        dsa_gqa_flashinfer.require_flashinfer_dsa()
+    else:
+        with pytest.raises(ImportError, match="4.0.0b34"):
+            dsa_gqa_flashinfer.require_flashinfer_dsa()
+
+
+@pytest.mark.parametrize(
     "deterministic_algorithms, batch_invariant", [(False, False), (True, False), (False, True)]
 )
 def test_layer_entry_selects_deterministically_in_deterministic_mode(

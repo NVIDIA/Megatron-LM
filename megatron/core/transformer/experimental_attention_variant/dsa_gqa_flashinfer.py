@@ -3,7 +3,8 @@
 """DSA-over-GQA inference through FlashInfer's DSA (SDSA) kernels, on Megatron's paged caches.
 
 Without FlashInfer's DSA kernels (``flashinfer.sdsa`` and ``flashinfer.token_sparse``) or FA4
-this module still imports, and ``require_flashinfer_dsa`` raises when the path is requested.
+(at least ``MIN_FA4_VERSION``) this module still imports, and ``require_flashinfer_dsa`` raises
+when the path is requested.
 
 - **Decode rows** (single-token requests): dense BF16 indexer scores (``indexer_scores``), exact
   top-k (gvr_2), then trtllm-gen token-sparse attention.
@@ -63,6 +64,23 @@ from megatron.core.inference.contexts.attention_context.dsa_flashinfer_plan impo
 # pylint: enable=unused-import
 from megatron.core.tuning import use_deterministic_mode
 
+# FA4's SM100 head-dim-256 forward takes the union core's mask_mod from this release on.
+MIN_FA4_VERSION = "4.0.0b34"
+
+
+def _fa4_runs_union_core() -> bool:
+    """Whether the installed FA4 (``flash-attn-4``) is at least ``MIN_FA4_VERSION``; an FA4
+    without distribution metadata is assumed to be."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    from packaging.version import Version
+
+    try:
+        return Version(version("flash-attn-4")) >= Version(MIN_FA4_VERSION)
+    except PackageNotFoundError:
+        return True
+
+
 try:
     import cutlass
     import cutlass.cute as cute
@@ -81,9 +99,11 @@ try:
     from flashinfer.topk_varlen.kernels.gvr2_topk_host import run_varlen, workspace_bytes
     from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
 
-    HAVE_FLASHINFER_DSA = True
+    HAVE_FLASHINFER_DSA_KERNELS = True
 except ImportError:
-    HAVE_FLASHINFER_DSA = False
+    HAVE_FLASHINFER_DSA_KERNELS = False
+HAVE_FA4_UNION_CORE = HAVE_FLASHINFER_DSA_KERNELS and _fa4_runs_union_core()
+HAVE_FLASHINFER_DSA = HAVE_FLASHINFER_DSA_KERNELS and HAVE_FA4_UNION_CORE
 
 # Threshold selection per top-k: (RANK, CAPACITY). A prefill row's threshold is the RANK-th
 # largest of its sampled scores (SAMPLES keys per run of PAGES pages, dsa_flashinfer_plan), and
@@ -110,7 +130,11 @@ def require_flashinfer_dsa() -> None:
     missing = [
         name
         for name, present in (
-            ("FlashInfer with DSA kernels (flashinfer.sdsa) and FA4", HAVE_FLASHINFER_DSA),
+            ("FlashInfer with DSA kernels (flashinfer.sdsa) and FA4", HAVE_FLASHINFER_DSA_KERNELS),
+            (
+                f"FA4 (flash-attn-4) >= {MIN_FA4_VERSION}",
+                HAVE_FA4_UNION_CORE or not HAVE_FLASHINFER_DSA_KERNELS,
+            ),
         )
         if not present
     ]
