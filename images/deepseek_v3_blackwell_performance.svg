@@ -1,12 +1,12 @@
 <?xml version='1.0' encoding='utf-8'?>
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:cc="http://creativecommons.org/ns#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xlink="http://www.w3.org/1999/xlink" width="900pt" height="511.2pt" viewBox="0 0 900 511.2" version="1.1" role="img" aria-label="DeepSeek-V3 training performance across Megatron updates on Blackwell. Published benchmark releases 25.07 through 26.08.01. Model TFLOP/s/GPU increases from 606 to 1,277 on GB200 (2.1 times) and from 1,088 to 1,636 on GB300 (1.5 times). Runs use 256 GPUs at 4K sequence length. Published recipe configurations vary across versions. Performance summary: https://docs.nvidia.com/nemo/megatron-bridge/0.7.0/performance-summary.html.">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:cc="http://creativecommons.org/ns#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:xlink="http://www.w3.org/1999/xlink" width="900pt" height="511.2pt" viewBox="0 0 900 511.2" version="1.1" role="img" aria-label="DeepSeek-V3 training performance across Megatron updates on Blackwell. Published benchmark releases 25.07 through 26.10. Model TFLOP/s/GPU increases from 606 to 1,271 on GB200 (2.1 times) and from 1,088 to 1,675 on GB300 (1.5 times). Runs use 256 GPUs at 4K sequence length. Published recipe configurations vary across versions. Performance summary: https://docs.nvidia.com/nemo/megatron-bridge/latest/performance-summary.html.">
  <title>DeepSeek-V3 training performance on Blackwell</title>
  <metadata>
   <rdf:RDF>
    <cc:Work>
     <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage" />
     <dc:title>DeepSeek-V3 training performance on Blackwell</dc:title>
-    <dc:description>DeepSeek-V3 training performance across Megatron updates on Blackwell. Published benchmark releases 25.07 through 26.08.01. Model TFLOP/s/GPU increases from 606 to 1,277 on GB200 (2.1 times) and from 1,088 to 1,636 on GB300 (1.5 times). Runs use 256 GPUs at 4K sequence length. Published recipe configurations vary across versions. Performance summary: https://docs.nvidia.com/nemo/megatron-bridge/0.7.0/performance-summary.html.</dc:description>
+    <dc:description>DeepSeek-V3 training performance across Megatron updates on Blackwell. Published benchmark releases 25.07 through 26.10. Model TFLOP/s/GPU increases from 606 to 1,271 on GB200 (2.1 times) and from 1,088 to 1,675 on GB300 (1.5 times). Runs use 256 GPUs at 4K sequence length. Published recipe configurations vary across versions. Performance summary: https://docs.nvidia.com/nemo/megatron-bridge/latest/performance-summary.html.</dc:description>
     <dc:format>image/svg+xml</dc:format>
     <dc:creator>
      <cc:Agent>
@@ -32,7 +32,7 @@
      <g id="line2d_1" />
      <g id="text_1">
 
-      <g style="fill: #1e1e1e" transform="translate(97.890224 405.932) scale(0.106 -0.106)">
+      <g style="fill: #1e1e1e" transform="translate(95.464421 405.932) scale(0.106 -0.106)">
        <defs>
         <path id="NVIDIASans-Regular-22" d="M 454 0  L 454 538  Q 454 1491 1306 1933  L 2163 2381  Q 2810 2714 2810 3245  L 2810 3334  Q 2810 3648 2573 3840  Q 2336 4032 1952 4032  L 1901 4032  Q 1510 4032 1273 3885  Q 1037 3738 909 3418  L 467 3610  Q 800 4480 1901 4480  L 1971 4480  Q 2381 4480 2685 4339  Q 2989 4198 3158 3945  Q 3328 3693 3328 3347  L 3328 3238  Q 3328 2816 3113 2521  Q 2899 2227 2387 1965  L 1555 1536  Q 1261 1389 1126 1133  Q 992 877 992 493  L 992 461  L 3354 461  L 3354 0  L 454 0  z " transform="scale(0.015625)" />
         <path id="NVIDIASans-Regular-25" d="M 1837 -77  Q 1293 -77 909 124  Q 525 326 378 698  L 806 902  Q 1030 371 1824 371  L 1882 371  Q 2355 371 2633 611  Q 2912 851 2912 1248  L 2912 1363  Q 2912 1779 2617 2025  Q 2323 2272 1811 2272  L 1760 2272  Q 1242 2272 832 2010  L 531 2157  L 634 4403  L 3187 4403  L 3187 3942  L 1069 3942  L 1018 2522  Q 1395 2714 1882 2714  L 1946 2714  Q 2394 2714 2726 2547  Q 3059 2381 3244 2080  Q 3430 1779 3430 1376  L 3430 1248  Q 3430 640 3020 281  Q 2611 -77 1914 -77  L 1837 -77  z " transform="scale(0.015625)" />
@@ -52,7 +52,7 @@
      <g id="line2d_2" />
      <g id="text_2">
 
-      <g style="fill: #1e1e1e" transform="translate(166.351762 405.932) scale(0.106 -0.106)">
+      <g style="fill: #1e1e1e" transform="translate(158.535287 405.932) scale(0.106 -0.106)">
        <defs>
         <path id="NVIDIASans-Regular-21" d="M 1850 0  L 1850 3955  L 1139 3955  L 1203 4403  L 2374 4403  L 2374 0  L 1850 0  z " transform="scale(0.015625)" />
        </defs>
@@ -68,7 +68,7 @@
      <g id="line2d_3" />
      <g id="text_3">
 
-      <g style="fill: #1e1e1e" transform="translate(234.8133 405.932) scale(0.106 -0.106)">
+      <g style="fill: #1e1e1e" transform="translate(221.606153 405.932) scale(0.106 -0.106)">
        <defs>
         <path id="NVIDIASans-Regular-26" d="M 1939 -77  Q 1203 -77 784 384  Q 365 845 365 1658  L 365 2432  Q 365 3430 781 3955  Q 1197 4480 1984 4480  L 2054 4480  Q 3046 4480 3354 3718  L 2893 3546  Q 2784 3802 2579 3917  Q 2374 4032 2035 4032  L 1978 4032  Q 864 4032 864 2438  L 864 2285  Q 1030 2566 1334 2720  Q 1638 2874 2029 2874  L 2093 2874  Q 2515 2874 2838 2694  Q 3162 2515 3344 2198  Q 3526 1882 3526 1472  L 3526 1350  Q 3526 941 3331 617  Q 3136 294 2793 108  Q 2451 -77 2003 -77  L 1939 -77  z M 1914 365  L 1978 365  Q 2432 365 2720 637  Q 3008 909 3008 1344  L 3008 1453  Q 3008 1888 2720 2160  Q 2432 2432 1978 2432  L 1914 2432  Q 1453 2432 1168 2160  Q 883 1888 883 1453  L 883 1344  Q 883 915 1168 640  Q 1453 365 1914 365  z " transform="scale(0.015625)" />
        </defs>
@@ -84,7 +84,7 @@
      <g id="line2d_4" />
      <g id="text_4">
 
-      <g style="fill: #1e1e1e" transform="translate(295.71737 405.932) scale(0.106 -0.106)">
+      <g style="fill: #1e1e1e" transform="translate(277.119551 405.932) scale(0.106 -0.106)">
        <use xlink:href="#NVIDIASans-Regular-22" />
        <use xlink:href="#NVIDIASans-Regular-26" transform="translate(60 0)" />
        <use xlink:href="#NVIDIASans-Regular-4" transform="translate(120 0)" />
@@ -100,7 +100,7 @@
      <g id="line2d_5" />
      <g id="text_5">
 
-      <g style="fill: #1e1e1e" transform="translate(371.736377 405.932) scale(0.106 -0.106)">
+      <g style="fill: #1e1e1e" transform="translate(347.747886 405.932) scale(0.106 -0.106)">
        <defs>
         <path id="NVIDIASans-Regular-24" d="M 2528 0  L 2528 1005  L 256 1005  L 256 1382  L 2522 4403  L 3021 4403  L 3021 1440  L 3622 1440  L 3565 1005  L 3021 1005  L 3021 0  L 2528 0  z M 2528 1440  L 2528 3725  L 813 1440  L 2528 1440  z " transform="scale(0.015625)" />
        </defs>
@@ -116,7 +116,7 @@
      <g id="line2d_6" />
      <g id="text_6">
 
-      <g style="fill: #1e1e1e" transform="translate(432.640447 405.932) scale(0.106 -0.106)">
+      <g style="fill: #1e1e1e" transform="translate(403.261283 405.932) scale(0.106 -0.106)">
        <use xlink:href="#NVIDIASans-Regular-22" />
        <use xlink:href="#NVIDIASans-Regular-26" transform="translate(60 0)" />
        <use xlink:href="#NVIDIASans-Regular-4" transform="translate(120 0)" />
@@ -132,7 +132,7 @@
      <g id="line2d_7" />
      <g id="text_7">
 
-      <g style="fill: #1e1e1e" transform="translate(508.659454 405.932) scale(0.106 -0.106)">
+      <g style="fill: #1e1e1e" transform="translate(473.889618 405.932) scale(0.106 -0.106)">
        <use xlink:href="#NVIDIASans-Regular-22" />
        <use xlink:href="#NVIDIASans-Regular-26" transform="translate(60 0)" />
        <use xlink:href="#NVIDIASans-Regular-4" transform="translate(120 0)" />
@@ -145,7 +145,7 @@
      <g id="line2d_8" />
      <g id="text_8">
 
-      <g style="fill: #1e1e1e" transform="translate(569.563524 405.932) scale(0.106 -0.106)">
+      <g style="fill: #1e1e1e" transform="translate(529.403015 405.932) scale(0.106 -0.106)">
        <use xlink:href="#NVIDIASans-Regular-22" />
        <use xlink:href="#NVIDIASans-Regular-26" transform="translate(60 0)" />
        <use xlink:href="#NVIDIASans-Regular-4" transform="translate(120 0)" />
@@ -161,7 +161,7 @@
      <g id="line2d_9" />
      <g id="text_9">
 
-      <g style="fill: #1e1e1e" transform="translate(645.582531 405.932) scale(0.106 -0.106)">
+      <g style="fill: #1e1e1e" transform="translate(600.03135 405.932) scale(0.106 -0.106)">
        <defs>
         <path id="NVIDIASans-Regular-28" d="M 1869 -77  Q 1126 -77 729 259  Q 333 595 333 1158  L 333 1280  Q 333 1619 518 1900  Q 704 2182 1018 2310  Q 749 2432 598 2685  Q 448 2938 448 3232  L 448 3334  Q 448 3853 832 4166  Q 1216 4480 1875 4480  L 1965 4480  Q 2624 4480 3008 4166  Q 3392 3853 3392 3334  L 3392 3232  Q 3392 2938 3241 2685  Q 3091 2432 2822 2310  Q 3136 2182 3321 1900  Q 3507 1619 3507 1280  L 3507 1158  Q 3507 595 3110 259  Q 2714 -77 1971 -77  L 1869 -77  z M 1882 371  L 1958 371  Q 2470 371 2726 601  Q 2982 832 2982 1171  L 2982 1280  Q 2982 1619 2729 1849  Q 2477 2080 1965 2080  L 1875 2080  Q 1370 2080 1114 1849  Q 858 1619 858 1280  L 858 1171  Q 858 832 1114 601  Q 1370 371 1882 371  z M 1894 2509  L 1946 2509  Q 2400 2509 2637 2707  Q 2874 2906 2874 3226  L 2874 3315  Q 2874 3635 2634 3833  Q 2394 4032 1946 4032  L 1894 4032  Q 1446 4032 1206 3833  Q 966 3635 966 3315  L 966 3226  Q 966 2906 1206 2707  Q 1446 2509 1894 2509  z " transform="scale(0.015625)" />
        </defs>
@@ -177,7 +177,7 @@
      <g id="line2d_10" />
      <g id="text_10">
 
-      <g style="fill: #1e1e1e" transform="translate(706.486601 405.932) scale(0.106 -0.106)">
+      <g style="fill: #1e1e1e" transform="translate(655.544748 405.932) scale(0.106 -0.106)">
        <use xlink:href="#NVIDIASans-Regular-22" />
        <use xlink:href="#NVIDIASans-Regular-26" transform="translate(60 0)" />
        <use xlink:href="#NVIDIASans-Regular-4" transform="translate(120 0)" />
@@ -189,7 +189,20 @@
       </g>
      </g>
     </g>
-    <g id="text_11">
+    <g id="xtick_11">
+     <g id="line2d_11" />
+     <g id="text_11">
+
+      <g style="fill: #1e1e1e" transform="translate(726.173082 405.932) scale(0.106 -0.106)">
+       <use xlink:href="#NVIDIASans-Regular-22" />
+       <use xlink:href="#NVIDIASans-Regular-26" transform="translate(60 0)" />
+       <use xlink:href="#NVIDIASans-Regular-4" transform="translate(120 0)" />
+       <use xlink:href="#NVIDIASans-Regular-21" transform="translate(142.59375 0)" />
+       <use xlink:href="#NVIDIASans-Regular-20" transform="translate(202.59375 0)" />
+      </g>
+     </g>
+    </g>
+    <g id="text_12">
 
      <g style="fill: #1e1e1e" transform="translate(399.737813 433.812) scale(0.12 -0.12)">
       <defs>
@@ -242,11 +255,11 @@
    </g>
    <g id="matplotlib.axis_2">
     <g id="ytick_1">
-     <g id="line2d_11">
+     <g id="line2d_12">
       <path d="M 81 388.512  L 882 388.512  " clip-path="url(#pe237bbc172)" style="fill: none; stroke: #e5e5e5; stroke-width: 0.8; stroke-linecap: square" />
      </g>
-     <g id="line2d_12" />
-     <g id="text_12">
+     <g id="line2d_13" />
+     <g id="text_13">
 
       <g style="fill: #1e1e1e" transform="translate(63.8 392.712) scale(0.12 -0.12)">
        <use xlink:href="#NVIDIASans-Regular-20" />
@@ -254,11 +267,11 @@
      </g>
     </g>
     <g id="ytick_2">
-     <g id="line2d_13">
+     <g id="line2d_14">
       <path d="M 81 331.472842  L 882 331.472842  " clip-path="url(#pe237bbc172)" style="fill: none; stroke: #e5e5e5; stroke-width: 0.8; stroke-linecap: square" />
      </g>
-     <g id="line2d_14" />
-     <g id="text_13">
+     <g id="line2d_15" />
+     <g id="text_14">
 
       <g style="fill: #1e1e1e" transform="translate(49.4 335.672842) scale(0.12 -0.12)">
        <use xlink:href="#NVIDIASans-Regular-24" />
@@ -268,11 +281,11 @@
      </g>
     </g>
     <g id="ytick_3">
-     <g id="line2d_15">
+     <g id="line2d_16">
       <path d="M 81 274.433684  L 882 274.433684  " clip-path="url(#pe237bbc172)" style="fill: none; stroke: #e5e5e5; stroke-width: 0.8; stroke-linecap: square" />
      </g>
-     <g id="line2d_16" />
-     <g id="text_14">
+     <g id="line2d_17" />
+     <g id="text_15">
 
       <g style="fill: #1e1e1e" transform="translate(49.4 278.633684) scale(0.12 -0.12)">
        <use xlink:href="#NVIDIASans-Regular-28" />
@@ -282,11 +295,11 @@
      </g>
     </g>
     <g id="ytick_4">
-     <g id="line2d_17">
+     <g id="line2d_18">
       <path d="M 81 217.394526  L 882 217.394526  " clip-path="url(#pe237bbc172)" style="fill: none; stroke: #e5e5e5; stroke-width: 0.8; stroke-linecap: square" />
      </g>
-     <g id="line2d_18" />
-     <g id="text_15">
+     <g id="line2d_19" />
+     <g id="text_16">
 
       <g style="fill: #1e1e1e" transform="translate(39.48875 221.594526) scale(0.12 -0.12)">
        <defs>
@@ -301,11 +314,11 @@
      </g>
     </g>
     <g id="ytick_5">
-     <g id="line2d_19">
+     <g id="line2d_20">
       <path d="M 81 160.355368  L 882 160.355368  " clip-path="url(#pe237bbc172)" style="fill: none; stroke: #e5e5e5; stroke-width: 0.8; stroke-linecap: square" />
      </g>
-     <g id="line2d_20" />
-     <g id="text_16">
+     <g id="line2d_21" />
+     <g id="text_17">
 
       <g style="fill: #1e1e1e" transform="translate(39.48875 164.555368) scale(0.12 -0.12)">
        <use xlink:href="#NVIDIASans-Regular-21" />
@@ -317,47 +330,49 @@
      </g>
     </g>
    </g>
-   <g id="line2d_21">
-    <path d="M 111.807692 302.097676  L 180.269231 245.486312  L 248.730769 241.921364  L 317.192308 239.354602  L 385.653846 233.080295  L 454.115385 230.798728  L 522.576923 204.27552  L 591.038462 205.986695  L 659.5 206.557086  L 727.961538 206.414488  " clip-path="url(#pe237bbc172)" style="fill: none; stroke: #1e1e1e; stroke-width: 2.7; stroke-linecap: square" />
+   <g id="line2d_22">
+    <path d="M 109.38189 302.097676  L 172.452756 245.486312  L 235.523622 241.921364  L 298.594488 239.354602  L 361.665354 233.080295  L 424.73622 230.798728  L 487.807087 204.27552  L 550.877953 205.986695  L 613.948819 206.557086  L 677.019685 206.414488  L 740.090551 207.270076  " clip-path="url(#pe237bbc172)" style="fill: none; stroke: #1e1e1e; stroke-width: 2.7; stroke-linecap: square" />
     <defs>
      <path id="m8ef0102449" d="M 0 3.15  C 0.83539 3.15 1.636677 2.818096 2.227386 2.227386  C 2.818096 1.636677 3.15 0.83539 3.15 0  C 3.15 -0.83539 2.818096 -1.636677 2.227386 -2.227386  C 1.636677 -2.818096 0.83539 -3.15 0 -3.15  C -0.83539 -3.15 -1.636677 -2.818096 -2.227386 -2.227386  C -2.818096 -1.636677 -3.15 -0.83539 -3.15 0  C -3.15 0.83539 -2.818096 1.636677 -2.227386 2.227386  C -1.636677 2.818096 -0.83539 3.15 0 3.15  z " style="stroke: #1e1e1e" />
     </defs>
     <g clip-path="url(#pe237bbc172)">
-     <use xlink:href="#m8ef0102449" x="111.807692" y="302.097676" style="fill: #1e1e1e; stroke: #1e1e1e" />
-     <use xlink:href="#m8ef0102449" x="180.269231" y="245.486312" style="fill: #1e1e1e; stroke: #1e1e1e" />
-     <use xlink:href="#m8ef0102449" x="248.730769" y="241.921364" style="fill: #1e1e1e; stroke: #1e1e1e" />
-     <use xlink:href="#m8ef0102449" x="317.192308" y="239.354602" style="fill: #1e1e1e; stroke: #1e1e1e" />
-     <use xlink:href="#m8ef0102449" x="385.653846" y="233.080295" style="fill: #1e1e1e; stroke: #1e1e1e" />
-     <use xlink:href="#m8ef0102449" x="454.115385" y="230.798728" style="fill: #1e1e1e; stroke: #1e1e1e" />
-     <use xlink:href="#m8ef0102449" x="522.576923" y="204.27552" style="fill: #1e1e1e; stroke: #1e1e1e" />
-     <use xlink:href="#m8ef0102449" x="591.038462" y="205.986695" style="fill: #1e1e1e; stroke: #1e1e1e" />
-     <use xlink:href="#m8ef0102449" x="659.5" y="206.557086" style="fill: #1e1e1e; stroke: #1e1e1e" />
-     <use xlink:href="#m8ef0102449" x="727.961538" y="206.414488" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="109.38189" y="302.097676" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="172.452756" y="245.486312" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="235.523622" y="241.921364" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="298.594488" y="239.354602" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="361.665354" y="233.080295" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="424.73622" y="230.798728" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="487.807087" y="204.27552" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="550.877953" y="205.986695" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="613.948819" y="206.557086" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="677.019685" y="206.414488" style="fill: #1e1e1e; stroke: #1e1e1e" />
+     <use xlink:href="#m8ef0102449" x="740.090551" y="207.270076" style="fill: #1e1e1e; stroke: #1e1e1e" />
     </g>
    </g>
-   <g id="line2d_22">
-    <path d="M 180.269231 233.365491  L 248.730769 217.537124  L 317.192308 214.685166  L 385.653846 204.560716  L 454.115385 203.419933  L 522.576923 153.510669  L 591.038462 154.651453  L 659.5 155.364442  L 727.961538 155.221844  " clip-path="url(#pe237bbc172)" style="fill: none; stroke-dasharray: 9.99,4.32; stroke-dashoffset: 0; stroke: #76b900; stroke-width: 2.7" />
+   <g id="line2d_23">
+    <path d="M 172.452756 233.365491  L 235.523622 217.537124  L 298.594488 214.685166  L 361.665354 204.560716  L 424.73622 203.419933  L 487.807087 153.510669  L 550.877953 154.651453  L 613.948819 155.364442  L 677.019685 155.221844  L 740.090551 149.660526  " clip-path="url(#pe237bbc172)" style="fill: none; stroke-dasharray: 9.99,4.32; stroke-dashoffset: 0; stroke: #76b900; stroke-width: 2.7" />
     <defs>
      <path id="mfea904c8bb" d="M -3.15 3.15  L 3.15 3.15  L 3.15 -3.15  L -3.15 -3.15  z " style="stroke: #76b900; stroke-linejoin: miter" />
     </defs>
     <g clip-path="url(#pe237bbc172)">
-     <use xlink:href="#mfea904c8bb" x="180.269231" y="233.365491" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
-     <use xlink:href="#mfea904c8bb" x="248.730769" y="217.537124" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
-     <use xlink:href="#mfea904c8bb" x="317.192308" y="214.685166" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
-     <use xlink:href="#mfea904c8bb" x="385.653846" y="204.560716" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
-     <use xlink:href="#mfea904c8bb" x="454.115385" y="203.419933" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
-     <use xlink:href="#mfea904c8bb" x="522.576923" y="153.510669" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
-     <use xlink:href="#mfea904c8bb" x="591.038462" y="154.651453" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
-     <use xlink:href="#mfea904c8bb" x="659.5" y="155.364442" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
-     <use xlink:href="#mfea904c8bb" x="727.961538" y="155.221844" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
+     <use xlink:href="#mfea904c8bb" x="172.452756" y="233.365491" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
+     <use xlink:href="#mfea904c8bb" x="235.523622" y="217.537124" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
+     <use xlink:href="#mfea904c8bb" x="298.594488" y="214.685166" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
+     <use xlink:href="#mfea904c8bb" x="361.665354" y="204.560716" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
+     <use xlink:href="#mfea904c8bb" x="424.73622" y="203.419933" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
+     <use xlink:href="#mfea904c8bb" x="487.807087" y="153.510669" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
+     <use xlink:href="#mfea904c8bb" x="550.877953" y="154.651453" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
+     <use xlink:href="#mfea904c8bb" x="613.948819" y="155.364442" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
+     <use xlink:href="#mfea904c8bb" x="677.019685" y="155.221844" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
+     <use xlink:href="#mfea904c8bb" x="740.090551" y="149.660526" style="fill: #76b900; stroke: #76b900; stroke-linejoin: miter" />
     </g>
    </g>
    <g id="patch_3">
     <path d="M 81 388.512  L 882 388.512  " style="fill: none; stroke: #cccccc; stroke-width: 0.8; stroke-linejoin: miter; stroke-linecap: square" />
    </g>
-   <g id="text_17">
+   <g id="text_18">
 
-    <g style="fill: #1e1e1e" transform="translate(94.007692 325.097676) scale(0.12 -0.12)">
+    <g style="fill: #1e1e1e" transform="translate(91.58189 325.097676) scale(0.12 -0.12)">
      <defs>
       <path id="NVIDIASans-Bold-26" d="M 2003 -77  Q 282 -77 282 1933  L 282 2432  Q 282 3437 717 3958  Q 1152 4480 1990 4480  L 2042 4480  Q 3110 4480 3418 3686  L 2643 3379  Q 2509 3699 2022 3699  L 1984 3699  Q 1178 3699 1178 2515  L 1178 2451  Q 1344 2662 1606 2780  Q 1869 2899 2189 2899  L 2234 2899  Q 2630 2899 2940 2716  Q 3251 2534 3430 2217  Q 3610 1901 3610 1498  L 3610 1395  Q 3610 966 3411 633  Q 3213 301 2861 112  Q 2509 -77 2054 -77  L 2003 -77  z M 1926 691  L 1965 691  Q 2291 691 2499 880  Q 2707 1069 2707 1370  L 2707 1459  Q 2707 1760 2499 1949  Q 2291 2138 1965 2138  L 1926 2138  Q 1600 2138 1392 1949  Q 1184 1760 1184 1459  L 1184 1370  Q 1184 1069 1392 880  Q 1600 691 1926 691  z " transform="scale(0.015625)" />
       <path id="NVIDIASans-Bold-20" d="M 1894 -77  Q 1030 -77 582 451  Q 134 979 134 1965  L 134 2438  Q 134 3430 582 3955  Q 1030 4480 1894 4480  L 1952 4480  Q 2816 4480 3264 3955  Q 3712 3430 3712 2438  L 3712 1965  Q 3712 979 3264 451  Q 2816 -77 1952 -77  L 1894 -77  z M 1894 723  L 1952 723  Q 2797 723 2797 1978  L 2797 2426  Q 2797 3680 1952 3680  L 1894 3680  Q 1050 3680 1050 2426  L 1050 1978  Q 1050 723 1894 723  z " transform="scale(0.015625)" />
@@ -367,9 +382,9 @@
      <use xlink:href="#NVIDIASans-Bold-26" transform="translate(120 0)" />
     </g>
    </g>
-   <g id="text_18">
+   <g id="text_19">
 
-    <g style="fill: #1e1e1e" transform="translate(760.823077 208.743627) scale(0.135 -0.135)">
+    <g style="fill: #1e1e1e" transform="translate(770.364567 209.599215) scale(0.135 -0.135)">
      <defs>
       <path id="NVIDIASans-Bold-90" d="M 2464 -90  Q 333 -90 333 2099  L 333 2349  Q 333 3046 579 3542  Q 826 4038 1286 4304  Q 1747 4570 2394 4570  L 2451 4570  Q 3098 4570 3542 4291  Q 3987 4013 4186 3494  L 3328 3194  Q 3149 3750 2445 3750  L 2400 3750  Q 1850 3750 1558 3395  Q 1267 3040 1267 2362  L 1267 2074  Q 1267 1382 1555 1056  Q 1843 730 2458 730  L 2496 730  Q 2746 730 2970 768  Q 3194 806 3360 883  L 3360 1709  L 2400 1709  L 2509 2490  L 4256 2490  L 4256 429  Q 3930 173 3482 41  Q 3034 -90 2515 -90  L 2464 -90  z " transform="scale(0.015625)" />
       <path id="NVIDIASans-Bold-8b" d="M 531 0  L 531 4480  L 2355 4480  Q 3091 4480 3516 4144  Q 3942 3808 3942 3238  L 3942 3130  Q 3942 2874 3811 2672  Q 3680 2470 3443 2336  Q 3776 2202 3955 1958  Q 4134 1715 4134 1376  L 4134 1267  Q 4134 672 3715 336  Q 3296 0 2547 0  L 531 0  z M 1466 794  L 2522 794  Q 3200 794 3200 1267  L 3200 1389  Q 3200 1619 3024 1747  Q 2848 1875 2522 1875  L 1466 1875  L 1466 794  z M 1466 2656  L 2330 2656  Q 3008 2656 3008 3117  L 3008 3226  Q 3008 3443 2832 3564  Q 2656 3686 2330 3686  L 1466 3686  L 1466 2656  z " transform="scale(0.015625)" />
@@ -390,12 +405,12 @@
      <use xlink:href="#NVIDIASans-Bold-6" transform="translate(430.109375 0)" />
      <use xlink:href="#NVIDIASans-Bold-22" transform="translate(455.609375 0)" />
      <use xlink:href="#NVIDIASans-Bold-27" transform="translate(515.609375 0)" />
-     <use xlink:href="#NVIDIASans-Bold-27" transform="translate(575.609375 0)" />
+     <use xlink:href="#NVIDIASans-Bold-21" transform="translate(575.609375 0)" />
     </g>
    </g>
-   <g id="text_19">
+   <g id="text_20">
 
-    <g style="fill: #1e1e1e" transform="translate(760.823077 227.273705) scale(0.115 -0.115)">
+    <g style="fill: #1e1e1e" transform="translate(770.364567 228.129293) scale(0.115 -0.115)">
      <defs>
       <path id="NVIDIASans-Regular-65" d="M 986 922  L 685 1229  L 1619 2163  L 685 3104  L 986 3405  L 1926 2470  L 2861 3405  L 3162 3104  L 2227 2163  L 3162 1229  L 2861 922  L 1926 1862  L 986 922  z " transform="scale(0.015625)" />
      </defs>
@@ -417,9 +432,9 @@
      <use xlink:href="#NVIDIASans-Regular-27" transform="translate(699.59375 0)" />
     </g>
    </g>
-   <g id="text_20">
+   <g id="text_21">
 
-    <g style="fill: #1e1e1e" transform="translate(157.339231 219.365491) scale(0.12 -0.12)">
+    <g style="fill: #1e1e1e" transform="translate(149.522756 219.365491) scale(0.12 -0.12)">
      <defs>
       <path id="NVIDIASans-Bold-28" d="M 1875 -77  Q 1088 -77 656 262  Q 224 602 224 1216  L 224 1306  Q 224 1632 368 1891  Q 512 2150 794 2310  Q 339 2630 339 3187  L 339 3270  Q 339 3821 758 4150  Q 1178 4480 1882 4480  L 1952 4480  Q 2656 4480 3075 4150  Q 3494 3821 3494 3270  L 3494 3187  Q 3494 2630 3040 2310  Q 3322 2150 3466 1891  Q 3610 1632 3610 1306  L 3610 1216  Q 3610 595 3178 259  Q 2746 -77 1958 -77  L 1875 -77  z M 1894 704  L 1939 704  Q 2298 704 2499 851  Q 2701 998 2701 1267  L 2701 1338  Q 2701 1600 2499 1750  Q 2298 1901 1939 1901  L 1894 1901  Q 1542 1901 1337 1750  Q 1133 1600 1133 1338  L 1133 1267  Q 1133 998 1334 851  Q 1536 704 1894 704  z M 1901 2630  L 1933 2630  Q 2240 2630 2416 2764  Q 2592 2899 2592 3136  L 2592 3206  Q 2592 3443 2416 3577  Q 2240 3712 1933 3712  L 1901 3712  Q 1594 3712 1418 3577  Q 1242 3443 1242 3206  L 1242 3136  Q 1242 2899 1418 2764  Q 1594 2630 1901 2630  z " transform="scale(0.015625)" />
      </defs>
@@ -430,11 +445,12 @@
      <use xlink:href="#NVIDIASans-Bold-28" transform="translate(205.5 0)" />
     </g>
    </g>
-   <g id="text_21">
+   <g id="text_22">
 
-    <g style="fill: #1e1e1e" transform="translate(760.823077 157.550983) scale(0.135 -0.135)">
+    <g style="fill: #1e1e1e" transform="translate(770.364567 151.989665) scale(0.135 -0.135)">
      <defs>
       <path id="NVIDIASans-Bold-23" d="M 1811 -77  Q 582 -77 250 730  L 998 1062  Q 1152 704 1773 704  L 1818 704  Q 2170 704 2368 857  Q 2566 1011 2566 1274  L 2566 1344  Q 2566 1606 2361 1753  Q 2157 1901 1792 1901  L 1197 1901  L 1197 2656  L 1837 2656  Q 2458 2656 2458 3155  L 2458 3219  Q 2458 3443 2285 3571  Q 2112 3699 1805 3699  L 1773 3699  Q 1197 3699 1050 3315  L 301 3661  Q 634 4480 1850 4480  L 1920 4480  Q 2349 4480 2672 4326  Q 2995 4173 3177 3897  Q 3360 3622 3360 3251  L 3360 3168  Q 3360 2912 3248 2691  Q 3136 2470 2918 2310  Q 3475 1971 3475 1357  L 3475 1267  Q 3475 634 3059 278  Q 2643 -77 1894 -77  L 1811 -77  z " transform="scale(0.015625)" />
+      <path id="NVIDIASans-Bold-25" d="M 1875 -77  Q 653 -77 314 774  L 1062 1107  Q 1229 704 1824 704  L 1869 704  Q 2189 704 2397 877  Q 2605 1050 2605 1312  L 2605 1389  Q 2605 1690 2387 1878  Q 2170 2067 1824 2067  L 1766 2067  Q 1370 2067 973 1786  L 422 2029  L 531 4403  L 3264 4403  L 3264 3597  L 1286 3597  L 1242 2618  Q 1389 2714 1597 2771  Q 1805 2829 2035 2829  L 2106 2829  Q 2515 2829 2832 2646  Q 3149 2464 3328 2147  Q 3507 1830 3507 1421  L 3507 1312  Q 3507 896 3312 582  Q 3117 269 2768 96  Q 2419 -77 1958 -77  L 1875 -77  z " transform="scale(0.015625)" />
      </defs>
      <use xlink:href="#NVIDIASans-Bold-90" />
      <use xlink:href="#NVIDIASans-Bold-8b" transform="translate(72.40625 0)" />
@@ -446,13 +462,13 @@
      <use xlink:href="#NVIDIASans-Bold-21" transform="translate(370.109375 0)" />
      <use xlink:href="#NVIDIASans-Bold-6" transform="translate(430.109375 0)" />
      <use xlink:href="#NVIDIASans-Bold-26" transform="translate(455.609375 0)" />
-     <use xlink:href="#NVIDIASans-Bold-23" transform="translate(515.609375 0)" />
-     <use xlink:href="#NVIDIASans-Bold-26" transform="translate(575.609375 0)" />
+     <use xlink:href="#NVIDIASans-Bold-27" transform="translate(515.609375 0)" />
+     <use xlink:href="#NVIDIASans-Bold-25" transform="translate(575.609375 0)" />
     </g>
    </g>
-   <g id="text_22">
+   <g id="text_23">
 
-    <g style="fill: #1e1e1e" transform="translate(760.823077 176.081061) scale(0.115 -0.115)">
+    <g style="fill: #1e1e1e" transform="translate(770.364567 170.519743) scale(0.115 -0.115)">
      <use xlink:href="#NVIDIASans-Regular-21" />
      <use xlink:href="#NVIDIASans-Regular-4" transform="translate(60 0)" />
      <use xlink:href="#NVIDIASans-Regular-25" transform="translate(82.59375 0)" />
@@ -472,7 +488,7 @@
     </g>
    </g>
   </g>
-  <g id="text_23">
+  <g id="text_24">
 
    <g style="fill: #1e1e1e" transform="translate(81 40.896) scale(0.23 -0.23)">
     <defs>
@@ -543,7 +559,7 @@
     <use xlink:href="#NVIDIASans-Bold-af" transform="translate(2279.96875 0)" />
    </g>
   </g>
-  <g id="text_24">
+  <g id="text_25">
 
    <g style="fill: #666666" transform="translate(81 68.5008) scale(0.13 -0.13)">
     <defs>
@@ -630,7 +646,7 @@
     <use xlink:href="#NVIDIASans-Regular-b6" transform="translate(3421.578125 0)" />
    </g>
   </g>
-  <g id="text_25">
+  <g id="text_26">
 
    <g style="fill: #1e1e1e" transform="translate(81 100.7064) scale(0.12 -0.12)">
     <defs>
@@ -664,7 +680,7 @@
     <use xlink:href="#NVIDIASans-Bold-9e" transform="translate(898.71875 0)" />
    </g>
   </g>
-  <g id="text_26">
+  <g id="text_27">
 
    <g style="fill: #666666" transform="translate(81 460.08) scale(0.11 -0.11)">
     <defs>
@@ -739,7 +755,7 @@
     <use xlink:href="#NVIDIASans-Regular-4" transform="translate(2889.6875 0)" />
    </g>
   </g>
-  <g id="text_27">
+  <g id="text_28">
 
    <g style="fill: #666666" transform="translate(81 483.084) scale(0.105 -0.105)">
     <defs>

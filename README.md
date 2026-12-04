@@ -90,7 +90,7 @@ Successive Megatron versions have improved published DeepSeek-V3 model TFLOP/s/G
 
 ![DeepSeek-V3 performance across Megatron updates: 2.1× model TFLOP/s/GPU on GB200 and 1.5× on GB300](images/deepseek_v3_blackwell_performance.svg)
 
-See the [performance summary](https://docs.nvidia.com/nemo/megatron-bridge/0.7.0/performance-summary.html) for the full batch sizes and parallelism configurations, and get the [NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/-/containers/nemo/26.08.01/tags).
+See the [performance summary](https://docs.nvidia.com/nemo/megatron-bridge/latest/performance-summary.html) for the full batch sizes and parallelism configurations, and get the [NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/-/containers/nemo/26.10/tags).
 
 ## Selected training results
 
@@ -98,10 +98,10 @@ Selected results from published Megatron training recipes:
 
 | Model | System | GPUs | Precision | Sequence length | Tokens/s/GPU | Model TFLOPs/s/GPU |
 | --- | --- | ---: | --- | ---: | ---: | ---: |
-| DeepSeek-V3 | DGX-GB300 | 256 | MXFP8 | 4,096 | 6,288 | 1,636 |
-| DeepSeek-V3 | DGX-GB200 | 256 | MXFP8 | 4,096 | 4,912 | 1,277 |
-| Qwen3-235B-A22B | DGX-GB300 | 256 | MXFP8 | 4,096 | 8,832 | 1,306 |
-| Nemotron 3 Ultra | DGX-GB300 | 256 | NVFP4 | 8,192 | 3,744 | 1,348 |
+| DeepSeek-V3 | DGX-GB300 | 256 | MXFP8 | 4,096 | 6,432 | 1,675 |
+| DeepSeek-V3 | DGX-GB200 | 256 | MXFP8 | 4,096 | 4,896 | 1,271 |
+| Qwen3-235B-A22B | DGX-GB300 | 256 | MXFP8 | 4,096 | 9,152 | 1,355 |
+| Nemotron 3 Ultra | DGX-GB300 | 256 | NVFP4 | 8,192 | 4,000 | 1,440 |
 
 These results measure performance under the published benchmark conditions; throughput depends on the model, precision, hardware, and configuration.
 
@@ -109,7 +109,7 @@ These results measure performance under the published benchmark conditions; thro
 
 - **[2026 Q4 Megatron Core Roadmap](https://github.com/NVIDIA/Megatron-LM/issues/9232)**
 - **[2026 Q3 Megatron Core Roadmap](https://github.com/NVIDIA/Megatron-LM/issues/5676)**
-- **[2026 Q3 MoE Roadmap](https://github.com/NVIDIA/Megatron-LM/issues/6757)** [`dev` branch first developments]
+- **[2026 Q4 MoE Roadmap](https://github.com/NVIDIA/Megatron-LM/issues/9325)** [`dev` branch first developments]
 - **[2026 Q3 Megatron FSDP v2 Roadmap](https://github.com/NVIDIA/Megatron-LM/issues/6812)** [experimental]
 
 # Resources
