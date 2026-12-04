@@ -115,8 +115,8 @@ def _save_text_checkpoint(path: str) -> None:
     model.save_pretrained(path, safe_serialization=True)
 
 
-def _save_vl_checkpoint(path: str) -> None:
-    """Save a random vision-language toy model with an interleaved multimodal RoPE (FP32)."""
+def _save_vl_checkpoint(path: str, dtype: torch.dtype = torch.float32) -> None:
+    """Save a random vision-language toy model with an interleaved multimodal RoPE."""
     torch.manual_seed(123)
     text_config = dict(HF_QWEN4_EXP_TOY_MODEL_CONFIG)
     text_config["rope_parameters"] = dict(
@@ -145,7 +145,7 @@ def _save_vl_checkpoint(path: str) -> None:
     )
     model = transformers.Qwen4ExpForConditionalGeneration(config)
     _give_signal(model)
-    model.save_pretrained(path, safe_serialization=True)
+    model.to(dtype).save_pretrained(path, safe_serialization=True)
 
 
 def _load_safetensors(directory: str) -> dict[str, torch.Tensor]:
@@ -398,3 +398,35 @@ class TestQwen4ExpToyConversion:
         )
         for key, tensor in expected.items():
             torch.testing.assert_close(exported[key], tensor, rtol=0, atol=1e-6, msg=key)
+
+    def test_bf16_vl_conversion_keeps_the_vision_encoder_in_bf16(self, tmp_path_dist_ckpt):
+        """A BF16 import holds every vision parameter in BF16 and exports them bit for bit.
+
+        Conversion builds without Float16Module, and the vision encoder's patch and position
+        embeddings are plain PyTorch modules created in FP32.
+        """
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+
+        with TempNamedDir(tmp_path_dist_ckpt / "qwen4_exp_vl_bf16") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                _save_vl_checkpoint(str(hf_path), dtype=torch.bfloat16)
+            torch.distributed.barrier()
+            source = _load_safetensors(str(hf_path))
+            bridge = AutoBridge.from_hf_pretrained(str(hf_path))
+            config = bridge.get_model_config()
+            config.params_dtype = config.pipeline_dtype = torch.bfloat16
+            config.bf16, config.fp16 = True, False
+            models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
+            vision_dtypes = {
+                name: param.dtype for name, param in models[0].vision_model.named_parameters()
+            }
+            exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+            torch.distributed.barrier()
+
+        assert set(vision_dtypes.values()) == {torch.bfloat16}, vision_dtypes
+        vision_keys = [key for key in source if key.startswith("model.visual.")]
+        assert vision_keys
+        for key in vision_keys:
+            assert exported[key].dtype == source[key].dtype == torch.bfloat16, key
+            assert torch.equal(exported[key], source[key]), key

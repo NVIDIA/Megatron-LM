@@ -104,4 +104,7 @@ class Qwen4ExpVLModelBuilder(Qwen4ExpModelBuilder):
             else contextlib.nullcontext()
         )
         with context:
-            return Qwen4ExpVLModel(self._model_config, language_model, pg_collection)
+            model = Qwen4ExpVLModel(self._model_config, language_model, pg_collection)
+        # Conversion builds without Float16Module, so cast the initially FP32 vision encoder here.
+        model.vision_model.to(dtype=self._model_config.params_dtype)
+        return model
