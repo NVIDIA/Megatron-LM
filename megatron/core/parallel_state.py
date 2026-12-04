@@ -30,13 +30,18 @@
     See ``docs/developer/parallel-state-deprecation.md``.
 """
 
+import contextlib
+import contextvars
 import enum
+import functools
 import logging
 import os
+import sys
+import threading
 import warnings
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import torch
@@ -57,6 +62,131 @@ try:
     HAVE_EINOPS = True
 except ImportError:
     HAVE_EINOPS = False
+
+# The accessors of the global grid, its rank and size overrides, the virtual-pipeline state and
+# the memory-buffer aliases are deprecated in Megatron Core 0.21 and removed two releases later,
+# under the N+2 policy in docs/api-backwards-compatibility-check.md. Bootstrap, teardown and the
+# registry are not deprecated: initialize_model_parallel, destroy_model_parallel, is_initialized,
+# model_parallel_is_initialized, register_process_groups, get_registered_process_groups and
+# build_process_group_collection.
+_ACCESSOR_DEPRECATED_IN = "0.21"
+_ACCESSOR_REMOVED_IN = "0.23"
+
+# Calls from Megatron Core itself do not warn: its compatibility fallbacks emit a
+# ProcessGroupFallbackWarning for the caller that omitted its process groups instead.
+# tools/check_process_group_usage.py ratchets its calls of the group, rank and size accessors, but
+# not of the stage predicates, the overrides, the virtual-pipeline state, get_all_ranks, the
+# dynamic context-parallel group maps or the memory-buffer aliases.
+_megatron_core_dir = os.path.dirname(__file__) + os.sep
+
+# Call sites that have warned in this process, as (accessor, file name, line number).
+_warned_accessor_call_sites: Set[Tuple[str, str, int]] = set()
+
+# Call sites whose warning this thread is showing, in its "call_sites" attribute.
+_accessor_warnings_in_progress = threading.local()
+
+# True in the block that megatron.core.process_groups_config.global_process_group_fallback()
+# returns: its ProcessGroupFallbackWarning reports the accessor calls in the block.
+_in_warned_fallback: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "megatron_core_parallel_state_in_warned_fallback", default=False
+)
+
+
+class ParallelStateDeprecationWarning(FutureWarning):
+    """A deprecated ``parallel_state`` function was called from outside Megatron Core.
+
+    The accessors of the global parallel grid (process groups, ranks, sizes and pipeline-stage
+    predicates), the overrides of its ranks and sizes, the virtual-pipeline rank and size, and
+    the aliases of the global memory buffer are deprecated since Megatron Core 0.21 and are
+    removed in 0.23. The global grid belongs to a single model; code that needs process groups
+    takes them from the ``ProcessGroupCollection`` its caller passes. Each warning names the
+    replacement of the function it is about.
+
+    Each call site warns once per process. Calls from Megatron Core itself do not warn, nor do
+    calls in the block that ``megatron.core.process_groups_config.global_process_group_fallback()``
+    returns, whose ``ProcessGroupFallbackWarning`` already reports the fallback they belong to.
+    Calls that ``torch.compile`` traces do not warn either, so they do not break the graph.
+
+    It is a ``FutureWarning``, which Python shows by default, but not a
+    ``ProcessGroupFallbackWarning``: ``enable_strict_process_group_fallbacks()`` does not turn it
+    into an error. Tests that use the global grid on purpose filter it with
+    ``ignore::megatron.core.parallel_state.ParallelStateDeprecationWarning``.
+    """
+
+
+def _deprecated_accessor(replacement: str) -> Callable[[Callable], Callable]:
+    """Make a parallel_state function emit a ParallelStateDeprecationWarning once per call site.
+
+    Args:
+        replacement: What callers use instead, quoted in the warning. ``pg_collection`` in it
+            stands for the ProcessGroupCollection of the model that owns the operation.
+    """
+
+    def decorate(function: Callable) -> Callable:
+        message = (
+            f"megatron.core.parallel_state.{function.__name__}() is deprecated since Megatron "
+            f"Core {_ACCESSOR_DEPRECATED_IN} and will be removed in {_ACCESSOR_REMOVED_IN}. "
+            f"Replace it with {replacement}."
+        )
+        if "pg_collection" in replacement:
+            message += (
+                " Here pg_collection is the ProcessGroupCollection of the model that owns the "
+                "operation, which the code that needs the groups receives from its caller."
+            )
+
+        @functools.wraps(function)
+        def deprecated_function(*args, **kwargs):
+            # Dynamo cannot trace the ContextVar or the frame lookup below, so a compiled region
+            # calls the function itself and traces it as it did before the deprecation.
+            if torch.compiler.is_compiling():
+                return function(*args, **kwargs)
+            if not _in_warned_fallback.get():
+                _warn_deprecated_call(function.__name__, message, sys._getframe(1))
+            return function(*args, **kwargs)
+
+        return deprecated_function
+
+    return decorate
+
+
+def _warn_deprecated_call(name: str, message: str, caller) -> None:
+    """Emit ``message`` for a call of ``name`` from the frame ``caller``, once per call site."""
+    filename = caller.f_code.co_filename
+    if filename.startswith(_megatron_core_dir):
+        return
+    call_site = (name, filename, caller.f_lineno)
+    if call_site in _warned_accessor_call_sites:
+        return
+    # A warning hook that calls the function from this site again, in this thread, returns here
+    # instead of recursing. A call from another thread meanwhile still warns.
+    in_progress = vars(_accessor_warnings_in_progress).setdefault("call_sites", set())
+    if call_site in in_progress:
+        return
+    in_progress.add(call_site)
+    try:
+        # Level 3 is the caller of the deprecated function: above this helper and the wrapper.
+        warnings.warn(message, ParallelStateDeprecationWarning, stacklevel=3)
+    finally:
+        in_progress.discard(call_site)
+    # Recorded once warnings.warn() returns, whether a filter showed the warning or ignored it. A
+    # warning that a filter turns into an error leaves no record, so it raises at every call, in
+    # every thread.
+    _warned_accessor_call_sites.add(call_site)
+
+
+@contextlib.contextmanager
+def _deprecated_calls_in_warned_fallback():
+    """Call the deprecated functions in this block without a ParallelStateDeprecationWarning.
+
+    megatron.core.process_groups_config.global_process_group_fallback() returns this block after
+    it emits the ProcessGroupFallbackWarning that reports the fallback.
+    """
+    token = _in_warned_fallback.set(True)
+    try:
+        yield
+    finally:
+        _in_warned_fallback.reset(token)
+
 
 # Intra-layer model parallel group that the current rank belongs to.
 _TENSOR_MODEL_PARALLEL_GROUP = None
@@ -193,6 +323,11 @@ _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP = None
 
 # Paralel group of all GPUs in a distributed optimizer instance
 _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = None
+
+
+# The ProcessGroupCollection passed to register_process_groups(). The group and rank-list
+# variables above hold its groups, and the accessors of this module return them.
+_REGISTERED_PROCESS_GROUPS = None
 
 
 # Member groups recorded by create_group, in creation order, for timeout updates
@@ -719,7 +854,8 @@ def _load_nccl_comm_cfgs(
 class StandardGridExtras:
     """Groups and global rank lists of the standard grid that ProcessGroupCollection has no field
     for. build_process_group_collection() returns them next to the collection, and the
-    parallel_state accessors return them after initialize_model_parallel().
+    parallel_state accessors return them after register_process_groups(), which
+    initialize_model_parallel() calls.
 
     A group or rank list is None when this rank is not a member, or when the configuration does
     not build it.
@@ -731,14 +867,15 @@ class StandardGridExtras:
     intra_dp_cp_gtp_remat: Optional[torch.distributed.ProcessGroup]
     # Partial expert data parallel group spanning EGTP_remat (intra_expt_dp when EGTP_remat is 1).
     intra_expt_dp_gtp_remat: Optional[torch.distributed.ProcessGroup]
-    # Gloo groups with the ranks of dp, dp_cp, intra_dp_cp, expt_dp and intra_expt_dp.
+    # Gloo groups with the ranks of dp, dp_cp, intra_dp_cp, expt_dp and intra_expt_dp. The
+    # intra ones are also collection fields, and register_process_groups() takes the collection's.
     dp_gloo: Optional[torch.distributed.ProcessGroup]
     dp_cp_gloo: Optional[torch.distributed.ProcessGroup]
     intra_dp_cp_gloo: Optional[torch.distributed.ProcessGroup]
     expt_dp_gloo: Optional[torch.distributed.ProcessGroup]
     intra_expt_dp_gloo: Optional[torch.distributed.ProcessGroup]
     # Global ranks of every dense weight-replica (dp_cp) group of the grid, on every rank.
-    weight_replica_rank_sets: List[List[int]]
+    weight_replica_rank_sets: Optional[List[List[int]]]
     # Global ranks of this rank's groups, in the order they were passed to create_group().
     tp_global_ranks: Optional[List[int]]
     pp_global_ranks: Optional[List[int]]
@@ -753,8 +890,52 @@ class StandardGridExtras:
     expt_gtp_remat_global_ranks: Optional[List[int]]
 
 
+def _grid_extras_from_collection(pg_collection: "ProcessGroupCollection") -> StandardGridExtras:
+    """The StandardGridExtras that follow from the groups of a collection alone.
+
+    The global rank lists are the ranks of the collection's groups. The partial data parallel
+    groups that span GTP_remat are the collection's partial data parallel groups when the
+    GTP_remat axis is off or has size 1, and None otherwise. The intra partial Gloo groups are
+    the collection's. The tensor x data parallel group, the other Gloo groups and the
+    weight-replica rank lists of the other ranks are None: a collection has no field for them.
+    """
+
+    def global_ranks(group):
+        return None if group is None else torch.distributed.get_process_group_ranks(group)
+
+    def spans_ranks(group):
+        return group is not None and group.size() > 1
+
+    return StandardGridExtras(
+        tp_dp=None,
+        intra_dp_cp_gtp_remat=(
+            None if spans_ranks(pg_collection.gtp_remat) else pg_collection.intra_dp_cp
+        ),
+        intra_expt_dp_gtp_remat=(
+            None if spans_ranks(pg_collection.expt_gtp_remat) else pg_collection.intra_expt_dp
+        ),
+        dp_gloo=None,
+        dp_cp_gloo=None,
+        intra_dp_cp_gloo=pg_collection.intra_dp_cp_gloo,
+        expt_dp_gloo=None,
+        intra_expt_dp_gloo=pg_collection.intra_expt_dp_gloo,
+        weight_replica_rank_sets=None,
+        tp_global_ranks=global_ranks(pg_collection.tp),
+        pp_global_ranks=global_ranks(pg_collection.pp),
+        mp_global_ranks=global_ranks(pg_collection.mp),
+        dp_global_ranks=global_ranks(pg_collection.dp),
+        dp_cp_global_ranks=global_ranks(pg_collection.dp_cp),
+        cp_global_ranks=global_ranks(pg_collection.cp),
+        embd_global_ranks=global_ranks(pg_collection.embd),
+        pos_embd_global_ranks=global_ranks(pg_collection.pos_embd),
+        ep_global_ranks=global_ranks(pg_collection.ep),
+        gtp_remat_global_ranks=global_ranks(pg_collection.gtp_remat),
+        expt_gtp_remat_global_ranks=global_ranks(pg_collection.expt_gtp_remat),
+    )
+
+
 def _assert_process_groups_not_initialized() -> None:
-    """Fail if process groups are registered that destroy_model_parallel() has not cleared."""
+    """Raise if process groups are registered that destroy_model_parallel() has not cleared."""
     for group, description in (
         (_DATA_PARALLEL_GROUP, "data parallel group"),
         (_GTP_WEIGHT_REMAT_GROUP, "generalized tensor parallel group"),
@@ -781,13 +962,47 @@ def _assert_process_groups_not_initialized() -> None:
         (_INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP, "Inter partial expert data group"),
         (_INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP, "Intra distributed optimizer instance group"),
     ):
-        assert group is None, f"{description} is already initialized"
+        if group is not None:
+            raise RuntimeError(
+                f"{description} is already initialized. Call destroy_model_parallel() first."
+            )
 
 
-def _register_process_groups(
-    pg_collection: "ProcessGroupCollection", extras: StandardGridExtras
+def register_process_groups(
+    pg_collection: "ProcessGroupCollection", *, extras: Optional[StandardGridExtras] = None
 ) -> None:
-    """Set the parallel_state globals to the groups built by build_process_group_collection()."""
+    """Register the process groups that the parallel_state accessors return.
+
+    initialize_model_parallel() registers the groups it builds with this function. A framework
+    that builds its own grid, for example with HyperCommGrid, registers its collection here so
+    that code which still reads parallel_state, including
+    ProcessGroupCollection.use_mpu_process_groups(), uses that grid. destroy_model_parallel()
+    clears the registration; until then get_registered_process_groups() returns pg_collection.
+
+    The groups are registered when this function is called: setting a field of pg_collection
+    afterwards does not change what the accessors return. A field that is None or not set
+    registers no group, and the accessor of that group then reports it as not initialized.
+    dp_cp_ag and expt_dp_ag have no accessor.
+
+    Args:
+        pg_collection: The process groups of this rank.
+        extras: The groups and global rank lists of the grid that the collection has no field
+            for, as build_process_group_collection() returns them. When omitted, they are
+            derived from the collection's groups: the global rank lists are the ranks of its
+            groups, and the groups that a collection cannot describe, such as the dp, dp_cp and
+            expt_dp Gloo groups and the tensor x data parallel group, are not registered. The
+            intra partial Gloo groups are collection fields, so they come from pg_collection
+            either way.
+
+    Raises:
+        TypeError: pg_collection is not a ProcessGroupCollection, or extras is not a
+            StandardGridExtras.
+        RuntimeError: Process groups are already registered. Call destroy_model_parallel()
+            first.
+    """
+    # Imported here because process_groups_config imports this module.
+    from megatron.core.process_groups_config import ProcessGroupCollection
+
     global _TENSOR_MODEL_PARALLEL_GROUP, _PIPELINE_MODEL_PARALLEL_GROUP, _MODEL_PARALLEL_GROUP
     global _EMBEDDING_GROUP, _POSITION_EMBEDDING_GROUP
     global _CONTEXT_PARALLEL_GROUP, _TENSOR_AND_CONTEXT_PARALLEL_GROUP
@@ -815,8 +1030,23 @@ def _register_process_groups(
     global _EXPERT_MODEL_PARALLEL_RANKS
     global _GTP_WEIGHT_REMAT_GLOBAL_RANKS, _EXPERT_GTP_WEIGHT_REMAT_GLOBAL_RANKS
     global _WEIGHT_REPLICA_RANK_SETS
+    global _REGISTERED_PROCESS_GROUPS
+
+    if not isinstance(pg_collection, ProcessGroupCollection):
+        raise TypeError(
+            f"pg_collection must be a ProcessGroupCollection, got {type(pg_collection).__name__}"
+        )
+    if extras is not None and not isinstance(extras, StandardGridExtras):
+        raise TypeError(f"extras must be a StandardGridExtras, got {type(extras).__name__}")
 
     _assert_process_groups_not_initialized()
+    if _REGISTERED_PROCESS_GROUPS is not None:
+        raise RuntimeError(
+            "Process groups are already registered. Call destroy_model_parallel() first."
+        )
+
+    if extras is None:
+        extras = _grid_extras_from_collection(pg_collection)
 
     _TENSOR_MODEL_PARALLEL_GROUP = pg_collection.tp
     _PIPELINE_MODEL_PARALLEL_GROUP = pg_collection.pp
@@ -839,10 +1069,15 @@ def _register_process_groups(
     _DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT = pg_collection.dp_cp_gtp_remat
     _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = pg_collection.intra_dp_cp
     _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT = extras.intra_dp_cp_gtp_remat
-    _DYNAMIC_DP_CP_GROUPS.update(pg_collection.dynamic_cp)
+    if pg_collection.dynamic_cp is not None:
+        _DYNAMIC_DP_CP_GROUPS.update(pg_collection.dynamic_cp)
     # With TP1 the TP x runtime-CP accessors return the runtime CP groups, so this map only
     # holds the groups built for TP > 1.
-    if pg_collection.tp is not None and pg_collection.tp.size() > 1:
+    if (
+        pg_collection.tp is not None
+        and pg_collection.tp.size() > 1
+        and pg_collection.dynamic_tp_cp is not None
+    ):
         _DYNAMIC_TENSOR_DATA_CONTEXT_PARALLEL_GROUPS.update(pg_collection.dynamic_tp_cp)
     _GTP_WEIGHT_REMAT_GROUP = pg_collection.gtp_remat
     _EXPERT_GTP_WEIGHT_REMAT_GROUP = pg_collection.expt_gtp_remat
@@ -856,9 +1091,9 @@ def _register_process_groups(
 
     _DATA_PARALLEL_GROUP_GLOO = extras.dp_gloo
     _DATA_PARALLEL_GROUP_WITH_CP_GLOO = extras.dp_cp_gloo
-    _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO = extras.intra_dp_cp_gloo
+    _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO = pg_collection.intra_dp_cp_gloo
     _EXPERT_DATA_PARALLEL_GROUP_GLOO = extras.expt_dp_gloo
-    _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO = extras.intra_expt_dp_gloo
+    _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO = pg_collection.intra_expt_dp_gloo
 
     _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS = extras.tp_global_ranks
     _PIPELINE_GLOBAL_RANKS = extras.pp_global_ranks
@@ -872,6 +1107,17 @@ def _register_process_groups(
     _GTP_WEIGHT_REMAT_GLOBAL_RANKS = extras.gtp_remat_global_ranks
     _EXPERT_GTP_WEIGHT_REMAT_GLOBAL_RANKS = extras.expt_gtp_remat_global_ranks
     _WEIGHT_REPLICA_RANK_SETS = extras.weight_replica_rank_sets
+
+    _REGISTERED_PROCESS_GROUPS = pg_collection
+
+
+def get_registered_process_groups() -> Optional["ProcessGroupCollection"]:
+    """Return the collection passed to register_process_groups(), or None if there is none.
+
+    initialize_model_parallel() registers the collection it returns. destroy_model_parallel()
+    clears the registration.
+    """
+    return _REGISTERED_PROCESS_GROUPS
 
 
 # pylint: disable=C0301
@@ -2014,8 +2260,9 @@ def initialize_model_parallel(
 ) -> "ProcessGroupCollection":
     """Initialize model data parallel groups.
 
-    Creates the groups with build_process_group_collection() and registers them in
-    parallel_state, whose accessors such as get_tensor_model_parallel_group() then return them.
+    Creates the groups with build_process_group_collection() and registers them with
+    register_process_groups(), so that the parallel_state accessors such as
+    get_tensor_model_parallel_group() return them.
 
     Args:
         virtual_pipeline_model_parallel_size (int, optional):
@@ -2041,11 +2288,12 @@ def initialize_model_parallel(
         The other arguments are documented in build_process_group_collection().
 
     Returns:
-        ProcessGroupCollection: the registered groups of this rank, which are the same objects
-        that ProcessGroupCollection.use_mpu_process_groups() returns, plus optional all-gather
-        groups. The AG fields are None when create_separate_param_all_gather_groups is False;
-        expt_dp_ag is also None when EP is 1. Retain this collection and pass it to model
-        components. No AG handles are stored in MPU globals.
+        ProcessGroupCollection: the registered groups of this rank, plus optional all-gather
+        groups. It is the collection that get_registered_process_groups() returns, and
+        ProcessGroupCollection.use_mpu_process_groups() returns its groups. The AG fields are None
+        when create_separate_param_all_gather_groups is False; expt_dp_ag is also None when EP is
+        1. Retain this collection and pass it to model components. No AG handles are stored in
+        MPU globals.
     """
     if virtual_pipeline_model_parallel_size is not None:
         if not pipeline_model_parallel_size > 1:
@@ -2083,7 +2331,7 @@ def initialize_model_parallel(
         gtp_remat_num_sequence_shards=gtp_remat_num_sequence_shards,
         expert_num_distributed_optimizer_instances=expert_num_distributed_optimizer_instances,
     )
-    _register_process_groups(pg_collection, extras)
+    register_process_groups(pg_collection, extras=extras)
 
     # Set after registering, so that a call that fails leaves the virtual pipeline state as it was.
     if virtual_pipeline_model_parallel_size is not None:
@@ -3629,6 +3877,9 @@ def destroy_model_parallel() -> None:
 
     global _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
     _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = None
+
+    global _REGISTERED_PROCESS_GROUPS
+    _REGISTERED_PROCESS_GROUPS = None
 
     SymmetricMemoryManager.destroy()
 
