@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/src/megatron/bridge/models/conversion/auto_bridge.py
+# KV-cache scale export adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/57a7082a072ab79f6ac58906426e64d309cdb42b/src/megatron/bridge/models/conversion/auto_bridge.py
 # Source license: Apache-2.0.
 
 from __future__ import annotations
@@ -1218,10 +1219,11 @@ class AutoBridge(Generic[MegatronModelT]):
         """Save a ModelOpt-quantized Megatron model as a quantized HuggingFace checkpoint.
 
         Quantized weights are packed with their scales (e.g. NVFP4 ``weight``, ``weight_scale``,
-        ``weight_scale_2`` and ``input_scale``), and ``config.json`` carries the
-        ``quantization_config`` that vLLM, SGLang and TensorRT-LLM read. Any quantization config
-        of the source checkpoint is replaced. Unlike :meth:`save_hf_pretrained`, which exports
-        fake-quantized BF16 weights with quantizer sidecars, this writes the deployment format.
+        ``weight_scale_2`` and ``input_scale``), KV-cache quantizers add the attention's
+        ``k_scale`` and ``v_scale``, and ``config.json`` carries the ``quantization_config`` that
+        vLLM, SGLang and TensorRT-LLM read. Any quantization config of the source checkpoint is
+        replaced. Unlike :meth:`save_hf_pretrained`, which exports fake-quantized BF16 weights
+        with quantizer sidecars, this writes the deployment format.
 
         Args:
             model: Megatron model instance or list of instances.
@@ -1234,7 +1236,7 @@ class AutoBridge(Generic[MegatronModelT]):
 
         Raises:
             NotImplementedError: If the bridge post-processes exported weights.
-            RuntimeError: If an enabled quantizer has no exported tensors (e.g. KV-cache quantizers).
+            RuntimeError: If an enabled quantizer has no exported tensors (e.g. output quantizers).
             ValueError: If projections that deployments fuse (e.g. ``q_proj`` / ``k_proj`` /
                 ``v_proj``) carry different per-tensor scales.
 
@@ -1245,6 +1247,7 @@ class AutoBridge(Generic[MegatronModelT]):
         # state: enabled weight quantizers -> this quantized checkpoint, folded weights -> BF16 with
         # quantizer sidecars.
         from megatron.bridge.models.conversion.modelopt_utils import (
+            _checkpoint_export_plan,
             _raise_distributed_errors,
             _world_group,
             check_exportable_quantizers,
@@ -1264,6 +1267,7 @@ class AutoBridge(Generic[MegatronModelT]):
         check_exportable_quantizers(model)
         if export_plan is None:
             export_plan = self.build_hf_modelopt_export_plan(model)
+        export_plan = _checkpoint_export_plan(export_plan)
         rank = dist.get_rank() if dist.is_initialized() else 0
         output_path = Path(path).resolve()
         # Rank 0 saves the artifacts; fail the other ranks too before the export collectives.
@@ -1538,9 +1542,18 @@ class AutoBridge(Generic[MegatronModelT]):
                 tuple(dict.fromkeys((*(ignored_source_key_prefixes or ()), *declared_prefixes)))
                 or None
             )
+            plain_export_suffixes = getattr(
+                type(bridge), "PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES", ("_scale_inv",)
+            )
+            if not isinstance(plain_export_suffixes, tuple) or any(
+                not isinstance(suffix, str) or not suffix for suffix in plain_export_suffixes
+            ):
+                raise ValueError(
+                    "PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES must contain nonempty strings."
+                )
             ignored_source_key_suffixes = tuple(
                 dict.fromkeys(
-                    (("_scale_inv",) if weight_dtype is not None else ())
+                    (plain_export_suffixes if weight_dtype is not None else ())
                     + tuple(getattr(type(bridge), "DEQUANTIZED_SOURCE_KEY_SUFFIXES", ()))
                 )
             )
