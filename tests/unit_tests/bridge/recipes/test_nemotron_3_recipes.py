@@ -304,6 +304,22 @@ def test_recipe_keeps_bridge_convergence_settings(name, launch_size):
     assert model.calculate_per_token_loss is ("super" in name or "ultra" in name)
 
 
+@pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
+def test_optimizer_master_weights_follow_bridge(name, world_size, launch_size):
+    """FP32 master weights stay where Bridge keeps them: TE's FusedAdam only for Super's FP16 main params.
+
+    With the precision-aware optimizer and FP32 main params, Bridge's "tensorwise" fp8_recipe (FP8 off) keeps
+    the master weights and FP32 grads in the distributed optimizer; MLM's default "delayed" would move them
+    into TE's FusedAdam and change the update numerics.
+    """
+    launch_size(world_size)
+    cfg = getattr(nemotron_3, name)()
+    cfg.finalize()
+    assert cfg.model.transformer.fp8 is None
+    te_holds_master_weights = "super" in name and "h100" in name
+    assert cfg.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is te_holds_master_weights
+
+
 def test_super_64gpu_h100_recipe_pads_experts_to_capacity(launch_size):
     """Bridge's 64-GPU Super recipe drops tokens beyond 1.1x expert capacity."""
     launch_size(64)
