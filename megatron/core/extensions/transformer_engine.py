@@ -42,6 +42,7 @@ from megatron.core.parallel_state import (
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     amax_reduction_group,
+    require_process_groups,
     resolve_gtp_remat_group,
     resolve_process_groups,
     warn_global_process_group_fallback,
@@ -2751,8 +2752,11 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 hcp=get_hierarchical_context_parallel_groups(check_initialized=False),
             )
         else:
-            # ProcessGroupCollection returns None for a group that was never set, so a hasattr
-            # check cannot detect a missing one. cp is only read when context parallelism is on.
+            # An unset tp raises and names the field: ProcessGroupCollection returns None for a
+            # group that was never set, so a hasattr check cannot detect a missing one.
+            require_process_groups(pg_collection, ("tp",), owner=type(self).__name__)
+            # A group that is set to None is rejected too. cp is read only with context
+            # parallelism, which also rejects an unset or None cp group below.
             groups = vars(pg_collection)
             if groups.get("tp") is None:
                 raise ValueError("TEDotProductAttention pg_collection must have a tp process group")
@@ -4020,13 +4024,13 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             del is_mtp_layer
             if hash_moe_layer_threshold is not None and hash_moe_layer_threshold > 0:
                 raise ValueError("Dense MLP does not support hash MoE routing.")
-            assert hasattr(
-                pg_collection, 'tp'
-            ), 'TP process group is required for TEFusedMLP in TransformerLayer'
+            (tp_group,) = require_process_groups(
+                pg_collection, ('tp',), owner=f"{cls.__name__}.as_mlp_submodule"
+            )
             return cls(
                 config=config,
                 submodules=submodules,
-                tp_group=pg_collection.tp,
+                tp_group=tp_group,
                 pg_collection=pg_collection,
                 is_expert=is_expert,
                 input_size=input_size,

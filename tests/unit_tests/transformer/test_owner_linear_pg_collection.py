@@ -26,7 +26,12 @@ import torch.nn.functional as F
 
 from megatron.core import parallel_state, process_groups_config
 from megatron.core.extensions.transformer_engine import HAVE_TE
-from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_submodules
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_local_spec,
+    get_gpt_layer_local_submodules,
+    get_gpt_layer_with_transformer_engine_submodules,
+    get_gpt_mtp_block_spec,
+)
 from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
 from megatron.core.post_training.modelopt.layers import Linear
 from megatron.core.process_groups_config import ProcessGroupCollection, ProcessGroupFallbackWarning
@@ -40,7 +45,12 @@ from megatron.core.ssm.gated_delta_net import (
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.attention import CrossAttention, CrossAttentionSubmodules
+from megatron.core.transformer import multi_token_prediction
+from megatron.core.transformer.attention import (
+    CrossAttention,
+    CrossAttentionSubmodules,
+    SelfAttention,
+)
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
     AbsorbedMLASelfAttention,
@@ -55,6 +65,8 @@ from megatron.core.transformer.experimental_attention_variant.csa import (
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexer,
     DSAIndexerSubmodules,
+    DSAttention,
+    DSAttentionSubmodules,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
     SimplifiedDSGQAIndexer,
@@ -68,7 +80,8 @@ from megatron.core.transformer.multi_latent_attention import (
     MLASelfAttention,
     MLASelfAttentionSubmodules,
 )
-from megatron.core.transformer.spec_utils import get_submodules
+from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionBlock
+from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from tests.unit_tests.test_utilities import (
     Utils,
@@ -405,6 +418,62 @@ def _transformer_config(**overrides):
     return TransformerConfig(**config)
 
 
+def _build_self_attention(get_submodules=get_gpt_layer_local_submodules):
+    return SelfAttention(
+        _transformer_config(),
+        get_submodules().self_attention.submodules,
+        layer_number=1,
+        attn_mask_type=AttnMaskType.causal,
+    )
+
+
+def _build_dsa_attention():
+    config = _mla_config(
+        dsa_indexer_n_heads=4,
+        dsa_indexer_head_dim=32,
+        dsa_indexer_topk=8,
+        dsa_indexer_loss_coeff=1.0,
+    )
+    indexer = ModuleSpec(
+        module=DSAIndexer,
+        submodules=DSAIndexerSubmodules(
+            linear_wq_b=Linear,
+            linear_wk=Linear,
+            k_norm=WrappedTorchNorm,
+            linear_weights_proj=Linear,
+        ),
+    )
+    return DSAttention(
+        config,
+        DSAttentionSubmodules(indexer=indexer),
+        layer_number=1,
+        attn_mask_type=AttnMaskType.causal,
+        attention_type="self",
+    )
+
+
+def _build_mtp_block():
+    config = _transformer_config(num_layers=2, mtp_num_layers=1)
+    spec = get_gpt_mtp_block_spec(
+        config, get_gpt_layer_local_spec(), use_transformer_engine=False, pp_rank=0
+    )
+    return MultiTokenPredictionBlock(config=config, spec=spec)
+
+
+def _build_moe_mtp_block():
+    config = _transformer_config(
+        num_layers=2,
+        mtp_num_layers=1,
+        num_moe_experts=4,
+        moe_ffn_hidden_size=64,
+        moe_router_topk=2,
+        add_bias_linear=False,
+    )
+    layer_spec = get_gpt_layer_local_spec(num_experts=4, moe_grouped_gemm=False)
+    spec = get_gpt_mtp_block_spec(config, layer_spec, use_transformer_engine=False, pp_rank=0)
+    return MultiTokenPredictionBlock(config=config, spec=spec)
+
+
 def _build_moe_layer(**overrides):
     config = _transformer_config(
         num_moe_experts=4,
@@ -419,7 +488,20 @@ def _build_moe_layer(**overrides):
 
 def _owners_without_collection():
     """Owners built without a collection, and the owner that their fallback warning names."""
+    local = _local_owners()
     return {
+        "self_attention": (_build_self_attention, "SelfAttention"),
+        "cross_attention": (partial(local["cross_attention"], None), "CrossAttention"),
+        "mla": (partial(local["mla"], None), "MLASelfAttention"),
+        "dsa_indexer": (partial(local["dsa_indexer"], None), "DSAIndexer"),
+        "dsa_attention": (_build_dsa_attention, "DSAttention"),
+        "simplified_dsa_indexer": (
+            partial(local["simplified_dsa_indexer"], None),
+            "SimplifiedDSGQAIndexer",
+        ),
+        "mtp_block": (_build_mtp_block, "MultiTokenPredictionBlock"),
+        # Its routed experts read expt_gtp_remat from the block's fallback collection.
+        "moe_mtp_block": (_build_moe_mtp_block, "MultiTokenPredictionBlock"),
         "moe_layer": (_build_moe_layer, "MoELayer"),
         "moe_layer_with_shared_experts": (
             partial(_build_moe_layer, moe_shared_expert_intermediate_size=64),
@@ -433,6 +515,12 @@ def global_grid(monkeypatch):
     """The global grid of parallel_state, which owners built without a collection fall back to."""
     # Each test observes the first fallback warning of every owner.
     monkeypatch.setattr(process_groups_config, "_warned_global_process_group_fallbacks", set())
+    if not HAVE_TE:
+        # Without Transformer Engine, the inference linears that MTP checks its layers against
+        # are not classes, and the isinstance check raises.
+        monkeypatch.setattr(
+            multi_token_prediction, "is_inference_column_parallel_linear", lambda module: False
+        )
     if torch.cuda.is_available():
         Utils.initialize_model_parallel()
         model_parallel_cuda_manual_seed(123)
@@ -478,8 +566,13 @@ def test_owner_without_collection_warns_once(global_grid, owner):
 
 @pytest.mark.parametrize(
     "owner,fallback_collection,fields",
-    [("moe_layer", attrgetter("experts.pg_collection"), ("gtp_remat", "expt_gtp_remat"))],
-    ids=["moe_layer"],
+    [
+        ("self_attention", attrgetter("pg_collection"), ("gtp_remat",)),
+        ("mtp_block", attrgetter("layers.0.pg_collection"), ("gtp_remat",)),
+        ("moe_mtp_block", attrgetter("layers.0.pg_collection"), ("gtp_remat", "expt_gtp_remat")),
+        ("moe_layer", attrgetter("experts.pg_collection"), ("gtp_remat", "expt_gtp_remat")),
+    ],
+    ids=["self_attention", "mtp_block", "moe_mtp_block", "moe_layer"],
 )
 def test_owner_fallback_collection_holds_the_global_gtp_groups(
     global_grid, owner, fallback_collection, fields
@@ -523,6 +616,22 @@ class TestTransformerEngineOwnersPassTheirCollection:
             assert isinstance(linear, te_classes), name
             assert linear.given_pg_collection is owner_pg_collection, name
             assert linear._pg_collection is owner_pg_collection, name
+
+    @pytest.mark.parametrize("owner", ["self_attention", "cross_attention"])
+    def test_owner_without_collection_warns_once(self, global_grid, owner):
+        """Transformer Engine linears also take their GTP group from the owner's fallback.
+
+        With GTP off, the layer-norm column, column and row Transformer Engine linears fall back
+        neither for the gtp_remat group nor for the replica group of their GTP shards.
+        """
+        build, name = {
+            "self_attention": (
+                partial(_build_self_attention, get_gpt_layer_with_transformer_engine_submodules),
+                "SelfAttention",
+            ),
+            "cross_attention": (partial(_te_owners()["cross_attention"], None), "CrossAttention"),
+        }[owner]
+        assert _fallbacks_of(build) == [(name, "pg_collection")]
 
     @pytest.mark.skipif(not HAVE_FLA, reason="GDN needs FLA")
     def test_gdn_passes_its_collection(self, monkeypatch, owner_pg_collection):

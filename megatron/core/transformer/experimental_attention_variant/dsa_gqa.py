@@ -15,7 +15,7 @@ from megatron.core.models.common.embeddings import (
     apply_rotary_pos_emb,
 )
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import ProcessGroupCollection, resolve_process_groups
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.enums import AttnMaskType
@@ -354,12 +354,16 @@ class SimplifiedDSGQAIndexer(MegatronModule):
         )
         self.index_rotary_dim -= self.index_rotary_dim % 2
 
-        if pg_collection is None:
+        self.pg_collection = resolve_process_groups(
+            pg_collection,
+            owner=type(self).__name__,
             # The fallback also fetches the amax groups that the TE linears reduce over.
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-                required_pgs=["tp", "cp", "tp_cp", "tp_dp_cp"]
-            )
-        self.pg_collection = pg_collection
+            required=(
+                ("tp", "cp") if pg_collection is not None else ("tp", "cp", "tp_cp", "tp_dp_cp")
+            ),
+            deprecated_in="0.21",
+            removed_in="0.23",
+        )
 
         self.rotary_pos_emb = None
         if self.index_rotary_dim > 0:
