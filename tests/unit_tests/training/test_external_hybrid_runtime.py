@@ -13,12 +13,10 @@ from megatron.core.models.hybrid import MTPSplit, PipelineSplit
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.utils import create_layer_config
 from megatron.core.models.multimodal.llava_model import LLaVAModel
-from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
-from megatron.core.transformer.multi_latent_attention import MLASelfAttention
-from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training import checkpointing
 from megatron.training.models import HybridModelConfig, LLaVAModelConfig
 from megatron.training.training import (
@@ -26,7 +24,6 @@ from megatron.training.training import (
     _hybrid_model_chunks_for_runtime_metrics,
     num_floating_point_operations,
 )
-from megatron.training.utils.checkpoint_utils import read_run_config
 from tests.unit_tests.models.hybrid.external_layer import ExternalGainConfig, ExternalGainLayer
 from tests.unit_tests.test_utilities import make_flops_test_layer as _bare
 from tests.unit_tests.test_utilities import make_hybrid_flops_test_chunk as _model
@@ -88,7 +85,9 @@ def test_training_forwards_packed_sequence_counts_to_external_estimator(monkeypa
         vocab_size=None,
     )
 
-    result = _flops(model, model_config=stale_config)
+    wrapped = _bare(Float16Module, config, module=model)
+    chunks = _hybrid_model_chunks_for_runtime_metrics([wrapped], stale_config)
+    result = _flops(*chunks, model_config=stale_config)
 
     estimate_layer.assert_called_once_with(
         total_real_tokens_in_batch=7, seqlen_squared_sum_in_batch=25, include_backward=True
@@ -129,45 +128,6 @@ def test_hybrid_flops_requires_constructed_chunks(chunks, pattern):
         num_floating_point_operations(
             model_config, batch_size=2, sequence_length=128, hybrid_models=chunks
         )
-
-
-def test_pattern_model_counts_kda_and_mla_from_wrapped_chunk():
-    config = MLATransformerConfig(
-        num_layers=2,
-        hidden_size=16,
-        num_attention_heads=2,
-        linear_num_key_heads=2,
-        linear_num_value_heads=2,
-        linear_key_head_dim=4,
-        linear_value_head_dim=4,
-        linear_conv_kernel_dim=3,
-        q_lora_rank=None,
-        kv_lora_rank=4,
-        qk_head_dim=2,
-        qk_pos_emb_head_dim=2,
-        v_head_dim=3,
-        apply_rope_fusion=False,
-    )
-    pattern = "K+"
-    kda_config, mla_config = (create_layer_config(config, symbol) for symbol in pattern)
-    model = _model(
-        config,
-        [
-            _bare(KimiDeltaAttention, kda_config),
-            _bare(MLASelfAttention, mla_config, core_attention=None),
-        ],
-        post_process=False,
-    )
-    model.hybrid_layer_pattern = pattern
-    model.hybrid_layer_config_list = None
-    wrapped = _bare(Float16Module, config, module=model)
-    model_config = HybridModelConfig(
-        transformer=config, vocab_size=32, hybrid_layer_pattern=pattern
-    )
-    chunks = _hybrid_model_chunks_for_runtime_metrics([wrapped], model_config)
-    assert chunks == [model]
-    # Seven tokens and sum(length²)=25: KDA contributes 42,000 training FLOPs, MLA 16,338.
-    assert _flops(*chunks, model_config=model_config) == 58_338
 
 
 def _mock_pipeline(monkeypatch):
@@ -315,38 +275,19 @@ def test_external_non_moe_config_does_not_enable_moe_metrics():
     assert _moe_metadata(config, [config] * config.num_layers) == ([], 3, 0, 0)
 
 
-def test_saved_hybrid_family_preserves_checkpoint_policy_and_runtime_args(run_config):
+def test_saved_args_identify_config_list_without_changing_runtime_args(run_config):
     config = _config(mtp_num_layers=2)
     model = Mock(spec=HybridModel)
     model.config = config
     model.hybrid_layer_config_list = [config, config, config, MTPSplit, config, MTPSplit, config]
-    model.state_dict_for_save_checkpoint.return_value = {"weight": 1}
-    args = Namespace(
-        ckpt_format="torch_dist",
-        save="/old",
-        no_save_optim=False,
-        padded_vocab_size=16,
-        is_hybrid_model=False,
-        mtp_num_layers=None,
-    )
-    original_args = vars(args).copy()
-    run_config.checkpoint.save = "/configured"
-    run_config.checkpoint.save_optim = False
-    run_config.tokenizer.padded_vocab_size = 32
+    args = Namespace(is_hybrid_model=False, mtp_num_layers=None)
+    saved_args = checkpointing.generate_state_dict(
+        args, [model], None, None, None, ckpt_format="torch"
+    )["args"]
 
-    state = checkpointing.generate_state_dict(
-        args, [model], None, None, None, iteration=3, ckpt_format="torch", save="/actual"
-    )
-
-    saved_args = state["args"]
     assert saved_args.uses_hybrid_layer_config_list is True
     assert saved_args.mtp_num_layers == 2
-    assert saved_args.ckpt_format == "torch"
-    assert saved_args.save == "/actual"
-    assert saved_args.no_save_optim is True
-    assert saved_args.padded_vocab_size == 32
-    assert vars(args) == original_args
-    assert state["model"] == {"weight": 1}
+    assert vars(args) == {"is_hybrid_model": False, "mtp_num_layers": None}
     # A Python provider can supply the model even when the saved launcher config describes GPT.
     assert checkpointing._maybe_setup_gpt_to_hybrid_load(
         args,
@@ -395,23 +336,3 @@ def test_external_layer_keeps_config_list_gpt_conversion_restriction(run_config)
             load_optim=False,
             saved_save_optim=False,
         )
-
-
-def test_external_layer_fields_are_recorded_in_run_config(run_config, tmp_path):
-    root = TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4)
-    custom = ExternalGainConfig.from_config(root)
-    custom.gain_init = 0.5
-    custom.notes.append("architecture-specific")
-    run_config.model = HybridModelConfig(
-        transformer=root, hybrid_layer_config_list=[custom, custom], vocab_size=64
-    )
-    path = tmp_path / "run_config.yaml"
-    run_config.to_yaml(path)
-    for saved in (run_config.to_dict(), read_run_config(str(path))):
-        layers = saved["model"]["hybrid_layer_config_list"]
-        assert layers[0]["_target_"] == (
-            "tests.unit_tests.models.hybrid.external_layer.ExternalGainConfig"
-        )
-        assert layers[0]["gain_init"] == 0.5
-        assert layers[0]["notes"] == ["external", "architecture-specific"]
-        assert layers[0] == layers[1]

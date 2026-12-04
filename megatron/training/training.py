@@ -886,10 +886,17 @@ def num_floating_point_operations(
             padding shows up in the reported FLOPs.
         hybrid_models: All local, unwrapped model chunks for a hybrid language backbone.
     """
+    from megatron.core.transformer.attention import self_attention_flops
+    from megatron.core.transformer.mlp import mlp_flops
+    from megatron.core.transformer.moe.moe_layer import moe_flops
+    from megatron.core.transformer.multi_latent_attention import mla_attention_flops
+    from megatron.training.vocab_utils import model_vocab_size
+
     llm_seq_length = sequence_length
     if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
         # Preserve T5's decoder-based estimate without exposing it to pipeline sizing.
         llm_seq_length = model_config.decoder_seq_length
+
     # Defaults: BSHD layout assumption (full causal mask, every sample length =
     # llm_seq_length, no padding). For BSHD ``total_real_tokens = batch * s`` and
     # ``seqlen_squared_sum = batch * s^2`` recover the original closed-form.
@@ -898,6 +905,11 @@ def num_floating_point_operations(
     if total_real_tokens_in_batch is None:
         total_real_tokens_in_batch = batch_size * llm_seq_length
 
+    batch_stats = dict(
+        total_real_tokens_in_batch=total_real_tokens_in_batch,
+        seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+    )
+
     if hybrid_models:
         pp_group = hybrid_models[0].pg_collection.pp
         if isinstance(model_config, LLaVAModelConfig) and not isinstance(
@@ -905,12 +917,7 @@ def num_floating_point_operations(
         ):
             # Encoder-only chunks contribute zero language FLOPs but still join the PP reduction.
             hybrid_models = (chunk.language_model for chunk in hybrid_models if chunk.add_decoder)
-        return _hybrid_model_flops(
-            hybrid_models,
-            pp_group,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-        )
+        return _hybrid_model_flops(hybrid_models, pp_group, **batch_stats)
     if (
         hybrid_models is not None
         or isinstance(model_config, HybridModelConfig)
@@ -918,12 +925,6 @@ def num_floating_point_operations(
         or getattr(model_config, "hybrid_layer_config_list", None) is not None
     ):
         raise ValueError("Hybrid layer FLOP accounting requires constructed HybridModel chunks.")
-
-    from megatron.core.transformer.attention import self_attention_flops
-    from megatron.core.transformer.mlp import mlp_flops
-    from megatron.core.transformer.moe.moe_layer import moe_flops
-    from megatron.core.transformer.multi_latent_attention import mla_attention_flops
-    from megatron.training.vocab_utils import model_vocab_size
 
     transformer_cfg = model_config.transformer
     group_query_attention = transformer_cfg.num_query_groups != transformer_cfg.num_attention_heads
@@ -936,11 +937,6 @@ def num_floating_point_operations(
         should_pad_vocab=model_config.should_pad_vocab,
         make_vocab_size_divisible_by=model_config.make_vocab_size_divisible_by,
         tensor_model_parallel_size=transformer_cfg.tensor_model_parallel_size,
-    )
-
-    batch_stats = dict(
-        total_real_tokens_in_batch=total_real_tokens_in_batch,
-        seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
     )
 
     def linear_attention_flops():
@@ -3443,7 +3439,7 @@ def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
         return tracker_layers, None
 
     ratios = transformer_cfg.csa_compress_ratios
-    if is_hybrid_model(model_config):
+    if getattr(model_config, "hybrid_layer_pattern", None) is not None:
         from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern
 
         parsed_pattern = parse_hybrid_pattern(model_config.hybrid_layer_pattern)
@@ -3659,15 +3655,16 @@ def training_log(
         callback_manager.trigger("on_tensorboard_log")
     # Log MoE metrics.
     moe_log_string = ""
-    num_moe_layers = 0
+    report_moe_metrics = cfg.model.transformer.num_moe_experts is not None
     if moe_logging_metadata is None and model:
         moe_logging_metadata = _hybrid_config_list_moe_logging_metadata(unwrap_model(model[0]))
     if moe_logging_metadata is not None:
         track_names, layers, num_moe_layers, num_hash_layers = moe_logging_metadata
-    elif cfg.model.transformer.num_moe_experts is not None:
+        report_moe_metrics = num_moe_layers > 0
+    elif report_moe_metrics:
         track_names = _moe_loss_metric_names(cfg.model.transformer)
 
-        if is_hybrid_model(cfg.model):
+        if getattr(cfg.model, "hybrid_layer_pattern", None) is not None:
             from megatron.core.models.hybrid.hybrid_layer_allocation import (
                 Symbols,
                 parse_hybrid_pattern,
@@ -3710,7 +3707,7 @@ def training_log(
 
         layers = cfg.model.transformer.num_layers + (cfg.model.transformer.mtp_num_layers or 0)
 
-    if num_moe_layers > 0:
+    if report_moe_metrics:
         moe_loss_scale = 1 / (num_microbatches or get_num_microbatches())
         moe_log_string = get_moe_metrics_tracker().report(
             loss_scale=moe_loss_scale,
@@ -3722,6 +3719,7 @@ def training_log(
             track_names=track_names,
             num_layers=layers,
             num_moe_layers=num_moe_layers,
+            moe_layer_freq=cfg.model.transformer.moe_layer_freq,
             num_hash_layers=num_hash_layers,
             pg_collection=pg_collection,
             total_loss_dict=total_loss_dict,
@@ -5305,7 +5303,10 @@ def train(
             timers('interval-time', log_level=0).start(barrier=True)
             if cfg.logger.log_energy:
                 energy_monitor.resume()
-            get_moe_metrics_tracker().clear()
+            if cfg.model.transformer.num_moe_experts is not None or (
+                moe_logging_metadata is not None and moe_logging_metadata[2] > 0
+            ):
+                get_moe_metrics_tracker().clear()
 
         # Miscellaneous post-training-step functions (e.g., FT heartbeats, GC).
         # Some of these only happen at specific iterations. Capture updated FLOPs accumulator

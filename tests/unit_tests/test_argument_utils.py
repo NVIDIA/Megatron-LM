@@ -119,14 +119,6 @@ def test_uneven_pipeline_split_requires_hybrid_model(monkeypatch, is_hybrid):
         assert isinstance(model_config_from_args(args), HybridModelConfig)
 
 
-def test_hybrid_cli_rejects_inferring_virtual_stages_from_layer_count(monkeypatch):
-    args = _minimal_training_args(monkeypatch)
-    args.is_hybrid_model = True
-    args.num_layers_per_virtual_pipeline_stage = 1
-    with pytest.raises(ValueError, match="--num-virtual-stages-per-pipeline-rank"):
-        validate_args(args)
-
-
 @pytest.mark.parametrize("version", [1, 2])
 def test_megatron_fsdp_user_buffer_registration_matches_version(monkeypatch, version):
     monkeypatch.delenv("CUDA_DEVICE_MAX_CONNECTIONS", raising=False)

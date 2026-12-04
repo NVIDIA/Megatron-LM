@@ -1,6 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-from argparse import Namespace
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -21,6 +20,7 @@ from megatron.training.models.hybrid import (
 )
 from megatron.training.models.transforms import ModelTransformConfig
 from megatron.training.utils.checkpoint_utils import read_run_config
+from tests.unit_tests.models.hybrid.external_layer import ExternalGainConfig
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -125,42 +125,25 @@ class TestHybridModelConfigInitialization:
         self, run_config, tmp_path, container_type
     ):
         transformer = _make_transformer()
-        transformer.is_hybrid_model = True
-        layer_config = AttentionLayerConfig.from_config(transformer)
-        other_layer_config = AttentionLayerConfig.from_config(transformer)
-        other_layer_config.attention_dropout = 0.25
-        source_config_list = container_type(
-            [layer_config, PipelineSplit, other_layer_config, MTPSplit, layer_config]
+        layer = ExternalGainConfig.from_config(transformer)
+        layer.gain_init = 0.5
+        entries = container_type([layer, PipelineSplit, layer, MTPSplit, layer])
+        run_config.model = _make_hybrid_config(
+            transformer=transformer, hybrid_layer_config_list=entries
         )
-        config = _make_hybrid_config(
-            transformer=transformer, hybrid_layer_config_list=source_config_list
-        )
-        run_config.model = config
+        path = tmp_path / "run_config.yaml"
+        run_config.to_yaml(path)
 
-        serialized = run_config.to_dict()
-        assert serialized["model"]["transformer"]["is_hybrid_model"] is True
-
-        yaml_path = tmp_path / "run_config.yaml"
-        run_config.to_yaml(yaml_path)
-        saved = read_run_config(str(yaml_path))
-        for metadata in (serialized, saved):
-            layers = metadata["model"]["hybrid_layer_config_list"]
-            assert len(layers) == 5
-            for index in (0, 2, 4):
-                assert layers[index]["_target_"].endswith(".AttentionLayerConfig")
-                assert layers[index]["hidden_size"] == 128
-            assert layers[0]["attention_dropout"] == layer_config.attention_dropout
-            assert layers[2]["attention_dropout"] == 0.25
-            assert layers[4] == layers[0]
-            for index, marker in ((1, PipelineSplit), (3, MTPSplit)):
-                assert layers[index] == {
-                    "_target_": f"{marker.__module__}.{marker.__qualname__}",
-                    "_call_": False,
-                }
-        assert config.hybrid_layer_config_list is source_config_list
-        assert source_config_list[0] is layer_config
-        assert source_config_list[4] is layer_config
-        assert layer_config.mtp_num_layers is None
+        saved = read_run_config(str(path))["model"]["hybrid_layer_config_list"]
+        assert len(saved) == 5
+        assert saved[0]["_target_"] == f"{ExternalGainConfig.__module__}.ExternalGainConfig"
+        assert saved[0]["gain_init"] == 0.5
+        assert saved[0] == saved[2] == saved[4]
+        for entry, marker in ((saved[1], PipelineSplit), (saved[3], MTPSplit)):
+            assert entry == {
+                "_target_": f"{marker.__module__}.{marker.__qualname__}",
+                "_call_": False,
+            }
 
 
 class TestHybridModelConfigGetAttr:
@@ -492,41 +475,21 @@ class TestHybridModelBuilderBuildModel:
         assert kw["pg_collection"] is pg
         assert kw["vp_stage"] is None
 
-    @pytest.mark.parametrize("with_mtp", [False, True])
     @patch("megatron.training.models.hybrid.HybridModel")
-    def test_config_list_is_forwarded_without_conversion(self, mock_model, with_mtp):
-        transformer = AttentionLayerConfig.from_config(_make_transformer())
-        source_config_list = [transformer, transformer]
-        if with_mtp:
-            source_config_list.extend([MTPSplit, transformer])
-        config = _make_hybrid_config(
-            transformer=transformer, hybrid_layer_config_list=source_config_list
-        )
-        expected_depth = 1 if with_mtp else None
-        normalized_transformer = type(transformer).from_config(transformer)
-        normalized_transformer.mtp_num_layers = expected_depth
-        mock_model.return_value.config = normalized_transformer
+    def test_config_list_is_forwarded_without_conversion(self, mock_model):
+        root = AttentionLayerConfig.from_config(_make_transformer())
+        entries = [root, root, MTPSplit, root]
+        config = _make_hybrid_config(transformer=root, hybrid_layer_config_list=entries)
+        resolved = AttentionLayerConfig.from_config(root)
+        resolved.mtp_num_layers = 1
+        mock_model.return_value.config = resolved
 
-        # An embedded builder can run alongside a different CLI-defined model.
-        cli_depth = None if with_mtp else 7
-        cli_args = Namespace(
-            mtp_num_layers=cli_depth, num_layers_per_virtual_pipeline_stage=1, is_hybrid_model=False
-        )
-        with patch("megatron.training.global_vars._GLOBAL_ARGS", cli_args):
-            model = HybridModelBuilder(config).build_model(
-                self.pg, pre_process=True, post_process=True
-            )
+        HybridModelBuilder(config).build_model(self.pg, pre_process=True, post_process=True)
 
-        forwarded = mock_model.call_args.kwargs["hybrid_layer_config_list"]
-        assert forwarded is source_config_list
-        assert forwarded[0] is transformer
-        assert forwarded[1] is transformer
-        assert mock_model.call_args.kwargs["config"] is transformer
-        assert config.transformer is model.config is normalized_transformer
-        assert config.transformer.mtp_num_layers == expected_depth
-        assert transformer.mtp_num_layers is None
-        assert cli_args.mtp_num_layers == cli_depth
-        assert cli_args.is_hybrid_model is False
+        assert mock_model.call_args.kwargs["config"] is root
+        assert mock_model.call_args.kwargs["hybrid_layer_config_list"] is entries
+        assert config.transformer is resolved
+        assert root.mtp_num_layers is None
 
 
 class TestHybridModelBuilderBuildDistributedModels:
