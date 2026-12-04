@@ -187,7 +187,7 @@ def _resolve_target_class(target: str) -> type | None:
         target: A fully qualified class path (e.g., "module.submodule.ClassName").
 
     Returns:
-        The resolved class, or None if resolution fails.
+        The resolved class, or None if resolution fails or the target is not a class.
     """
     from megatron.training.config.instantiate_utils import (
         InstantiationException,
@@ -206,9 +206,14 @@ def _resolve_target_class(target: str) -> type | None:
         resolved = _resolve_target(target, full_key="", check_callable=False)
     except InstantiationException as exc:
         if isinstance(exc.__cause__, (ImportError, ValueError)):
-            logger.warning(f"Could not resolve target '{target}': {exc}")
+            cause = exc.__cause__
+            while cause.__cause__ is not None:
+                cause = cause.__cause__
+            logger.warning(f"Could not resolve target '{target}': {cause}")
             return None
         raise
+    # Non-class targets, such as the ``Cls.from_dict`` calls the YAML writer emits for
+    # Hugging Face configs, have no init=False fields to drop.
     return resolved if isinstance(resolved, type) else None
 
 
