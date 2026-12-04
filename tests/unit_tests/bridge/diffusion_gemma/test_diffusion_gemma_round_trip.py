@@ -31,6 +31,7 @@ from megatron.bridge.models.diffusion_gemma.diffusion_gemma_config import Diffus
 from megatron.bridge.models.diffusion_gemma.modeling_diffusion_gemma.model import (
     DiffusionGemmaModel,
 )
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.unit
@@ -38,12 +39,17 @@ pytestmark = pytest.mark.unit
 _ROUTER_WEIGHT_SCALE = 16.0
 
 
-def _toy_config():
-    """A tiny, two-layer version of the public multimodal architecture."""
+def _toy_config(dtype: torch.dtype = torch.float32):
+    """A tiny, two-layer version of the public multimodal architecture.
+
+    The bridge takes the model's parameter dtype from the text config, as the release declares it.
+    """
     from transformers import DiffusionGemmaConfig
 
+    dtype_name = str(dtype).removeprefix("torch.")
     config = DiffusionGemmaConfig(
         architectures=["DiffusionGemmaForBlockDiffusion"],
+        dtype=dtype_name,
         image_token_id=2000,
         boi_token_id=2001,
         eoi_token_id=2002,
@@ -74,6 +80,7 @@ def _toy_config():
                 "sliding_attention": {"rope_theta": 10_000.0, "rope_type": "default"},
             },
             "final_logit_softcapping": 30.0,
+            "dtype": dtype_name,
         },
         vision_config={
             "model_type": "gemma4_vision",
@@ -87,6 +94,7 @@ def _toy_config():
             "pooling_kernel_size": 2,
             "position_embedding_size": 256,
             "standardize": True,
+            "dtype": dtype_name,
         },
     )
     for sub_config in (config, config.text_config, config.vision_config):
@@ -99,7 +107,7 @@ def _toy_model(dtype: torch.dtype):
     from transformers import DiffusionGemmaForBlockDiffusion
 
     torch.manual_seed(1234)
-    model = DiffusionGemmaForBlockDiffusion(_toy_config())
+    model = DiffusionGemmaForBlockDiffusion(_toy_config(dtype))
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name.endswith("router.proj.weight"):
@@ -208,6 +216,7 @@ class TestDiffusionGemmaWeightRoundTrip:
         if Utils.world_size % (tp * ep):
             pytest.skip(f"Needs a world size divisible by TP={tp} x EP={ep}.")
         Utils.initialize_model_parallel(tp, 1, expert_model_parallel_size=ep)
+        model_parallel_cuda_manual_seed(0)
         hf_model = _toy_model(torch.bfloat16)
 
         # Transformers saves only on rank 0 once torch.distributed is initialized, so every rank
@@ -244,9 +253,9 @@ class TestDiffusionGemmaForwardMatchesHF:
     """The block-diffusion forward against Hugging Face's eager FP32 implementation.
 
     Transformer Engine runs FP32 GEMMs in TF32 unless NVIDIA_TF32_OVERRIDE=0 is set for the whole
-    process, so the tolerances leave room for TF32 rounding (about 1e-3 relative): with TF32 off,
-    the differences are about 1e-6. The toy's scaled router keeps TF32 rounding from flipping an
-    expert choice.
+    process, so the tolerances leave room for TF32 rounding: on H100 the relative L2 differences
+    are up to 1e-3 with TF32, and about 2e-6 without. The toy's scaled router keeps TF32 rounding
+    from flipping an expert choice.
     """
 
     def teardown_method(self, method):
@@ -264,6 +273,7 @@ class TestDiffusionGemmaForwardMatchesHF:
         if Utils.world_size % tp:
             pytest.skip(f"Needs a world size divisible by TP={tp}.")
         Utils.initialize_model_parallel(tp, 1)
+        model_parallel_cuda_manual_seed(0)
         config = _toy_config()
 
         with TempNamedDir(tmp_path_dist_ckpt / f"diffusion_gemma_parity_tp{tp}") as hf_path:

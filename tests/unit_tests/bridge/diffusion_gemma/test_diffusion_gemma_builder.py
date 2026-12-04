@@ -143,6 +143,14 @@ class TestDiffusionGemmaModelConfigFromHF:
         assert isinstance(model_config, Gemma4VLModelConfig)
         assert model_config.get_builder_cls() is DiffusionGemmaModelBuilder
 
+    def test_auto_bridge_selects_the_diffusion_gemma_bridge(self):
+        from megatron.bridge.models import AutoBridge
+
+        bridge = AutoBridge.from_hf_config(_hf_config())
+
+        assert type(bridge._model_bridge) is DiffusionGemmaBridge
+        assert type(bridge.get_model_config()) is DiffusionGemmaModelConfig
+
     def test_diffusion_gemma_settings(self):
         hf_config = _hf_config()
         model_config = DiffusionGemmaBridge().hf_config_to_model_config(hf_config)
