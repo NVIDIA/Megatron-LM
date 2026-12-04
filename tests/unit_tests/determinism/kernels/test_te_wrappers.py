@@ -45,6 +45,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
     _DSAWeightsProjection,
 )
 from megatron.core.transformer.mlp import MLPSubmodules
+from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import init_method_normal, is_te_min_version
 from tests.unit_tests.determinism.kernels.harness import (
@@ -383,6 +384,7 @@ class TestTEWrappers:
         seeded()
         config = replace(canonical_config(precision), moe_ffn_hidden_size=1024)
         experts = canonical_experts(config, ProcessGroupCollection.use_mpu_process_groups())
+        assert isinstance(experts, TEGroupedMLP)
         for param in experts.parameters():
             param.main_grad = torch.zeros_like(param, dtype=torch.float32)
             param.grad_added_to_main_grad = False
