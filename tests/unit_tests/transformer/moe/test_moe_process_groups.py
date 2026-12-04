@@ -41,8 +41,9 @@ _CHECKER_SPEC.loader.exec_module(_checker)
 
 # Fields that MoELayer validates: the ones it, its router and its token dispatchers read.
 LAYER_FIELDS = ("ep", "tp", "cp", "expt_tp", "tp_ep", "tp_cp", "tp_dp_cp")
-# Fields of the default collection: the layer fields and the experts' data-parallel groups.
-DEFAULT_FIELDS = LAYER_FIELDS + ("expt_dp", "expt_dp_gtp_remat")
+# Fields of the default collection: the layer fields, the experts' data-parallel groups, and the
+# GTP weight-remat groups that the experts' linear layers read.
+DEFAULT_FIELDS = LAYER_FIELDS + ("expt_dp", "expt_dp_gtp_remat", "gtp_remat", "expt_gtp_remat")
 
 _FALLBACK_MESSAGE = re.compile(r"^(\S+) was called without `([^`]+)`")
 
@@ -92,6 +93,8 @@ def _global_moe_groups():
         "tp_ep": parallel_state.get_expert_tensor_and_model_parallel_group(),
         "tp_cp": parallel_state.get_tensor_and_context_parallel_group(),
         "tp_dp_cp": parallel_state.get_tensor_and_data_parallel_group(with_context_parallel=True),
+        "gtp_remat": parallel_state.get_gtp_weight_remat_group(),
+        "expt_gtp_remat": parallel_state.get_expert_gtp_weight_remat_group(),
     }
 
 
@@ -128,6 +131,25 @@ def _forbid_global_process_groups(monkeypatch):
             if id(value) in accessors:
                 monkeypatch.setattr(module, attribute, forbidden)
     monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", classmethod(forbidden))
+
+
+def _record_all_reduce_groups(monkeypatch):
+    """Return a list that collects the group of every all-reduce."""
+    groups = []
+    all_reduce = torch.distributed.all_reduce
+
+    def recording_all_reduce(tensor, *args, group=None, **kwargs):
+        groups.append(group)
+        return all_reduce(tensor, *args, group=group, **kwargs)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", recording_all_reduce)
+    return groups
+
+
+def _assert_same_groups(actual, expected):
+    assert len(actual) == len(expected)
+    for actual_group, expected_group in zip(actual, expected):
+        assert actual_group is expected_group
 
 
 def _moe_config(tp, ep, grouped_gemm, **overrides):
@@ -215,6 +237,8 @@ def test_moe_layer_without_collection_warns_once_per_owner(tp, ep, grouped_gemm)
             MoELayer(config, submodules),
             CustomMoELayer(config, submodules),
         ]
+    # The default collection sets the GTP_remat groups, so the experts' linear layers do not
+    # fall back and warn as well.
     assert sorted(_fallback_warnings(record)) == [
         ("CustomMoELayer", "pg_collection"),
         ("MoELayer", "pg_collection"),
@@ -354,3 +378,55 @@ def test_collection_without_gtp_inclusive_groups_is_accepted():
     with warnings.catch_warnings():
         warnings.simplefilter("error", ProcessGroupFallbackWarning)
         MoELayer(_moe_config(1, 1, False), _moe_submodules(False), pg_collection=pg_collection)
+
+
+def test_moe_metrics_fallbacks_warn_and_keep_their_groups(monkeypatch):
+    _initialize_or_skip(tp=2)
+    global_pp = parallel_state.get_pipeline_model_parallel_group()
+    global_dp = parallel_state.get_data_parallel_group()
+    full = ProcessGroupCollection.use_mpu_process_groups()
+    without_dp = ProcessGroupCollection.use_mpu_process_groups()
+    delattr(without_dp, "dp_cp_gtp_remat")
+    groups = _record_all_reduce_groups(monkeypatch)
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        _report_metrics(None)
+        _report_metrics(None)
+    assert _fallback_warnings(record) == [("MoEMetricsTracker.report", "pg_collection")]
+    _assert_same_groups(groups, [global_pp, global_dp] * 2)
+
+    groups.clear()
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        _report_metrics(without_dp)
+    assert _fallback_warnings(record) == [
+        ("MoEMetricsTracker.report", "pg_collection.dp_cp_gtp_remat")
+    ]
+    _assert_same_groups(groups, [without_dp.pp, global_dp])
+
+    groups.clear()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ProcessGroupFallbackWarning)
+        _report_metrics(full)
+    _assert_same_groups(groups, [full.pp, full.dp_cp_gtp_remat])
+
+
+def test_expert_bias_fallback_warns_and_keeps_its_group(monkeypatch):
+    _initialize_or_skip(tp=2)
+    global_tp_dp_cp = parallel_state.get_tensor_and_data_parallel_group(with_context_parallel=True)
+    tokens_per_expert = torch.arange(4.0, device="cuda").unsqueeze(0) * (Utils.rank + 1)
+    expert_bias = torch.zeros_like(tokens_per_expert)
+    groups = _record_all_reduce_groups(monkeypatch)
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        fallback = get_updated_expert_bias(tokens_per_expert.clone(), expert_bias, 0.1)
+    assert _fallback_warnings(record) == [("get_updated_expert_bias", "tp_dp_cp_group")]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ProcessGroupFallbackWarning)
+        explicit = get_updated_expert_bias(
+            tokens_per_expert.clone(), expert_bias, 0.1, tp_dp_cp_group=global_tp_dp_cp
+        )
+    _assert_same_groups(groups, [global_tp_dp_cp, global_tp_dp_cp])
+    assert torch.equal(fallback, explicit)
