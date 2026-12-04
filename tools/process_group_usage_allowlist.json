@@ -5,17 +5,7 @@
       "finalize_model_grads:guarded:resolve_process_groups"
     ],
     "megatron/core/distributed/fsdp/mcore_adapter_v1.py": [
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_data_parallel_group",
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_data_parallel_group",
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_data_parallel_group",
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_expert_data_parallel_group",
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_expert_data_parallel_group",
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_expert_data_parallel_group",
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_expert_model_parallel_group",
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_expert_model_parallel_group",
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_expert_tensor_parallel_group",
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_inter_distributed_optimizer_instance_group",
-      "FullyShardedDataParallelV1._init_dist_index:accessor:parallel_state.get_tensor_model_parallel_group"
+      "FullyShardedDataParallelV1._init_dist_index:guarded:resolve_process_groups"
     ],
     "megatron/core/distributed/torch_fully_sharded_data_parallel.py": [
       "TorchFullyShardedDataParallel.__init__:guarded:resolve_process_groups"
@@ -236,5 +226,5 @@
       "make_tp_sharded_tensor_for_checkpoint:accessor:parallel_state.get_tensor_model_parallel_group"
     ]
   },
-  "total": 140
+  "total": 130
 }
