@@ -3,8 +3,8 @@
 """Model and data parallel groups.
 
 .. warning::
-    **This module is being deprecated.** It holds the process groups for a single, global
-    parallel grid. Megatron-Core is migrating to explicit process-group passing via
+    **The accessors of this module are deprecated.** It holds the process groups for a single,
+    global parallel grid. Megatron-Core is migrating to explicit process-group passing via
     :class:`~megatron.core.process_groups_config.ProcessGroupCollection`.
 
     The group / rank / world-size accessors here read that global grid. A model using an
@@ -21,11 +21,14 @@
       in its own change, not bundled into a fix.
     * ``ProcessGroupCollection.use_mpu_process_groups()`` is **not** a migration target. It is a
       backward-compatibility shim that reads this same global state, so swapping a direct
-      accessor for it preserves the global dependency. Bootstrap code and explicitly commented
-      migration fallbacks may still use it during the transition.
+      accessor for it preserves the global dependency. Bootstrap code may still use it during
+      the transition. A compatibility fallback uses ``resolve_process_groups()`` in Megatron
+      Core, or a ``global_process_group_fallback()`` block outside it.
 
-    ``initialize_model_parallel`` / ``destroy_model_parallel`` / ``is_initialized`` are not
-    deprecated by this migration.
+    Bootstrap, teardown and the registry are not deprecated: ``initialize_model_parallel``,
+    ``build_process_group_collection``, ``destroy_model_parallel``, ``is_initialized``,
+    ``model_parallel_is_initialized``, ``register_process_groups`` and
+    ``get_registered_process_groups``.
 
     See ``docs/developer/parallel-state-deprecation.md``.
 """
@@ -94,11 +97,12 @@ _in_warned_fallback: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 
 class ParallelStateDeprecationWarning(FutureWarning):
-    """A deprecated ``parallel_state`` function was called from outside Megatron Core.
+    """A deprecated function of the global grid was called from outside Megatron Core.
 
     The accessors of the global parallel grid (process groups, ranks, sizes and pipeline-stage
-    predicates), the overrides of its ranks and sizes, the virtual-pipeline rank and size, and
-    the aliases of the global memory buffer are deprecated since Megatron Core 0.21 and are
+    predicates), the overrides of its ranks and sizes, the virtual-pipeline rank and size, the
+    aliases of the global memory buffer, and ``ProcessGroupCollection.use_mpu_process_groups()``,
+    which builds a collection from the accessors, are deprecated since Megatron Core 0.21 and are
     removed in 0.23. The global grid belongs to a single model; code that needs process groups
     takes them from the ``ProcessGroupCollection`` its caller passes. Each warning names the
     replacement of the function it is about.
@@ -134,7 +138,24 @@ def _deprecated_accessor(replacement: str) -> Callable[[Callable], Callable]:
                 " Here pg_collection is the ProcessGroupCollection of the model that owns the "
                 "operation, which the code that needs the groups receives from its caller."
             )
+        return _deprecated_outside_megatron_core(message)(function)
 
+    return decorate
+
+
+def _deprecated_outside_megatron_core(message: str) -> Callable[[Callable], Callable]:
+    """Make a function emit ``message`` as a ParallelStateDeprecationWarning once per call site.
+
+    Calls from Megatron Core, calls in the block of global_process_group_fallback() and calls
+    that torch.compile traces do not warn. _deprecated_accessor builds the message of each
+    parallel_state function; ProcessGroupCollection.use_mpu_process_groups() passes its own.
+
+    Args:
+        message: The warning, which names the function, the releases that deprecate and remove
+            it, and its replacement.
+    """
+
+    def decorate(function: Callable) -> Callable:
         @functools.wraps(function)
         def deprecated_function(*args, **kwargs):
             # Dynamo cannot trace the ContextVar or the frame lookup below, so a compiled region
@@ -2399,17 +2420,21 @@ def initialize_model_parallel(
         _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE = virtual_pipeline_model_parallel_size
 
     if create_separate_param_all_gather_groups:
-        pg_collection.dp_cp_ag, pg_collection.expt_dp_ag = create_all_gather_groups(
-            for_expert_parallelism=expert_model_parallel_size > 1,
-            timeout=timedelta(minutes=distributed_timeout_minutes),
-            nccl_comm_cfgs=_load_nccl_comm_cfgs(
-                nccl_communicator_config_path, high_priority_stream_groups
-            ),
+        pg_collection.dp_cp_ag, pg_collection.expt_dp_ag = (
+            _create_all_gather_groups_from_parallel_state(
+                for_expert_parallelism=expert_model_parallel_size > 1,
+                timeout=timedelta(minutes=distributed_timeout_minutes),
+                nccl_comm_cfgs=_load_nccl_comm_cfgs(
+                    nccl_communicator_config_path, high_priority_stream_groups
+                ),
+            )
         )
     return pg_collection
 
 
-def create_all_gather_groups(for_expert_parallelism=False, timeout=None, nccl_comm_cfgs=None):
+def create_all_gather_groups(
+    for_expert_parallelism=False, timeout=None, nccl_comm_cfgs=None, pg_collection=None
+):
     """
     Helper function to create all-gather process groups for AG/RS overlap.
 
@@ -2422,25 +2447,62 @@ def create_all_gather_groups(for_expert_parallelism=False, timeout=None, nccl_co
     and retain its returned collection. This helper always creates new, caller-owned groups;
     do not call it again to retrieve groups already created by the initializer.
 
+    Group creation is collective: every rank of the default process group calls this function,
+    with its own pg_collection. A rank whose collection has no data-parallel group, such as a
+    rank outside the window of a grid built with a rank offset, gets None for that group.
+
     Args:
         for_expert_parallelism (bool): If True, also creates AG group for expert parameters.
         timeout (timedelta): Timeout for distributed collectives.
         nccl_comm_cfgs (dict): NCCL communicator configurations.
+        pg_collection (ProcessGroupCollection): The process groups that the all-gather groups
+            mirror: each all-gather group has the ranks of an ``intra_dp_cp`` group (``dp_cp``
+            when unset), or, for expert parameters with expert parallelism (``ep`` larger than
+            one rank), of an ``intra_expt_dp`` group (``expt_dp`` when unset), so any rank
+            order is supported. Those groups of all ranks' collections must partition the
+            ranks that have one, as a parallel grid's do. Omitting it is
+            deprecated: the groups then come from the global parallel state, with a
+            ProcessGroupFallbackWarning. That form needs the grid's
+            ``StandardGridExtras.weight_replica_rank_sets``, which a grid registered without
+            ``extras`` does not have, and its expert groups support only the default
+            tp-cp-ep-dp-pp rank order, without a rank offset and without expert GTP weight
+            rematerialization.
 
     Returns:
         tuple: (dp_cp_ag_group, expt_dp_ag_group) where expt_dp_ag_group is None
                if for_expert_parallelism=False.
 
     Example:
-        # After initialize_model_parallel():
-        dp_cp_ag, expt_dp_ag = parallel_state.create_all_gather_groups(
-            for_expert_parallelism=True
+        pg_collection = initialize_model_parallel(...)
+        # initialize_model_parallel() returns the registered collection itself, so add the
+        # groups to a copy:
+        pg_collection = copy.copy(pg_collection)
+        pg_collection.dp_cp_ag, pg_collection.expt_dp_ag = (
+            parallel_state.create_all_gather_groups(
+                for_expert_parallelism=True, pg_collection=pg_collection
+            )
         )
+    """
+    if pg_collection is not None:
+        return _create_all_gather_groups_from_collection(
+            pg_collection, for_expert_parallelism, timeout, nccl_comm_cfgs
+        )
+    # Imported here because process_groups_config imports this module.
+    from megatron.core.process_groups_config import warn_global_process_group_fallback
 
-        # Add to ProcessGroupCollection:
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        pg_collection.dp_cp_ag = dp_cp_ag
-        pg_collection.expt_dp_ag = expt_dp_ag
+    warn_global_process_group_fallback(
+        "create_all_gather_groups", deprecated_in="0.21", removed_in="0.23"
+    )
+    return _create_all_gather_groups_from_parallel_state(
+        for_expert_parallelism, timeout, nccl_comm_cfgs
+    )
+
+
+def _create_all_gather_groups_from_parallel_state(for_expert_parallelism, timeout, nccl_comm_cfgs):
+    """Create the all-gather groups of create_all_gather_groups() from the global parallel state.
+
+    initialize_model_parallel() calls it directly, so that it does not warn for the grid that it
+    has just built.
     """
     if not is_initialized():
         raise RuntimeError(
@@ -2506,6 +2568,66 @@ def create_all_gather_groups(for_expert_parallelism=False, timeout=None, nccl_co
                     expt_dp_ag_group = expert_dp_ag
 
     return dp_cp_ag_group, expt_dp_ag_group
+
+
+def _create_all_gather_groups_from_collection(
+    pg_collection, for_expert_parallelism, timeout, nccl_comm_cfgs
+):
+    """Create the all-gather groups of create_all_gather_groups() from pg_collection's groups.
+
+    It mirrors the inner shard groups, as the global form does: ``intra_dp_cp`` for dense
+    parameters and ``intra_expt_dp`` for experts, or ``dp_cp`` and ``expt_dp`` when those
+    are unset. These groups of the ranks' collections must each partition the ranks that
+    have one, as the groups of a parallel grid do.
+    """
+
+    def global_ranks(group):
+        return None if group is None else torch.distributed.get_process_group_ranks(group)
+
+    with_experts = (
+        for_expert_parallelism and pg_collection.ep is not None and pg_collection.ep.size() > 1
+    )
+    # With more than one distributed-optimizer instance (HSDP), the shard groups are the
+    # partial groups.
+    dense = pg_collection.intra_dp_cp
+    if dense is None:
+        dense = pg_collection.dp_cp
+    expert = pg_collection.intra_expt_dp
+    if expert is None:
+        expert = pg_collection.expt_dp
+    own_ranks = (global_ranks(dense), global_ranks(expert) if with_experts else None)
+    own_leaders = tuple(None if ranks is None else min(ranks) for ranks in own_ranks)
+    # Each rank knows only its own groups, but every rank creates every group, in the same
+    # order. The groups partition the ranks, so a group is the ranks that share its lowest
+    # rank: gather that rank of each rank's groups, a constant amount of data per rank.
+    all_leaders = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(all_leaders, own_leaders)
+
+    all_gather_groups = []
+    for index, pg_name, group_desc in (
+        (0, "dp_cp", "DATA_PARALLEL_GROUP_WITH_CP_AG"),
+        (1, "ep_dp", "EXPERT_DATA_PARALLEL_GROUP_AG"),
+    ):
+        members = {}
+        for rank, leaders in enumerate(all_leaders):
+            if leaders[index] is not None:
+                members.setdefault(leaders[index], []).append(rank)
+        all_gather_group = None
+        for leader in sorted(members):
+            # A rank's own group takes the ranks of the group it mirrors. They equal
+            # members[leader], except with the fake backend, whose all-gather returns the
+            # rank's own entry from every rank.
+            own = leader == own_leaders[index]
+            group = create_group(
+                own_ranks[index] if own else members[leader],
+                timeout=timeout,
+                pg_options=get_nccl_options(pg_name, nccl_comm_cfgs or {}),
+                group_desc=group_desc,
+            )
+            if own:
+                all_gather_group = group
+        all_gather_groups.append(all_gather_group)
+    return tuple(all_gather_groups)
 
 
 def is_initialized():
@@ -3228,6 +3350,9 @@ def get_pipeline_model_parallel_last_rank():
 def get_pipeline_model_parallel_next_rank():
     """Return the global rank that follows the caller in the pipeline.
 
+    It wraps around: on the last stage, it returns the first stage's rank. The replacement,
+    ``get_pp_next_rank(pg_collection.pp)``, returns None there instead.
+
     Deprecated: reads the global parallel state. Derive the global pipeline peer rank from the
     caller-provided pp group; preserve pipeline ordering. See
     docs/developer/parallel-state-deprecation.md for migration details and optional-group
@@ -3247,6 +3372,9 @@ def get_pipeline_model_parallel_next_rank():
 )
 def get_pipeline_model_parallel_prev_rank():
     """Return the global rank that precedes the caller in the pipeline.
+
+    It wraps around: on the first stage, it returns the last stage's rank. The replacement,
+    ``get_pp_prev_rank(pg_collection.pp)``, returns None there instead.
 
     Deprecated: reads the global parallel state. Derive the global pipeline peer rank from the
     caller-provided pp group; preserve pipeline ordering. See

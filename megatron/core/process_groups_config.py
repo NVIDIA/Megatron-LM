@@ -37,6 +37,17 @@ _warned_global_process_group_fallbacks: Set[Tuple[str, ...]] = set()
 # Fallbacks whose warning this thread is showing, in its "keys" attribute.
 _fallback_warnings_in_progress = threading.local()
 
+# ProcessGroupCollection.use_mpu_process_groups() builds a collection from the deprecated
+# parallel_state accessors, and is deprecated with them for callers outside Megatron Core.
+_USE_MPU_PROCESS_GROUPS_DEPRECATION = (
+    "megatron.core.process_groups_config.ProcessGroupCollection.use_mpu_process_groups() is "
+    f"deprecated since Megatron Core {parallel_state._ACCESSOR_DEPRECATED_IN} and will be "
+    f"removed in {parallel_state._ACCESSOR_REMOVED_IN}. Replace it with the "
+    "ProcessGroupCollection that the code which needs the groups receives from its caller, or "
+    "with megatron.core.parallel_state.get_registered_process_groups() for the groups that "
+    "initialize_model_parallel() or register_process_groups() registered for this run."
+)
+
 
 class ProcessGroupFallbackWarning(FutureWarning):
     """A Megatron Core component fell back to the global process groups in ``parallel_state``.
@@ -440,6 +451,7 @@ class ProcessGroupCollection:
         return self
 
     @classmethod
+    @parallel_state._deprecated_outside_megatron_core(_USE_MPU_PROCESS_GROUPS_DEPRECATION)
     def use_mpu_process_groups(cls, required_pgs: Optional[List[str]] = None):
         """Build a collection from the global process groups in ``parallel_state``.
 
@@ -450,12 +462,21 @@ class ProcessGroupCollection:
             It does not construct or select an independent model's parallel grid.
 
             New model components should accept a ``ProcessGroupCollection`` from their caller.
-            Keep this shim at bootstrap boundaries or in explicitly commented migration
-            fallbacks for existing callers. See ``docs/developer/parallel-state-deprecation.md``.
+            Keep this shim at bootstrap boundaries. A fallback for existing callers uses
+            ``resolve_process_groups()`` in Megatron Core, or a
+            ``global_process_group_fallback()`` block outside it. See
+            ``docs/developer/parallel-state-deprecation.md``.
 
         These are the groups registered with parallel_state.register_process_groups(), which
         initialize_model_parallel() calls. Each call returns a new collection; dp_cp_ag and
         expt_dp_ag are None.
+
+        Deprecated since Megatron Core 0.21 and removed in 0.23: called from outside Megatron
+        Core, it emits a ``ParallelStateDeprecationWarning`` once per call site, except in the
+        block of ``global_process_group_fallback()``. Pass the model's collection to the code
+        that needs it instead, or read the registered one with
+        ``parallel_state.get_registered_process_groups()``, which returns that collection
+        itself rather than a new one; set fields on a ``copy.copy()`` of it.
 
         Args:
             required_pgs (List[str], optional): List of process group names to initialize.
