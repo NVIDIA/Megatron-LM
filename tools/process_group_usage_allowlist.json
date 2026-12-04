@@ -93,7 +93,7 @@
       "_unwrap_model_cores:accessor:parallel_state.get_data_parallel_group"
     ],
     "megatron/core/ssm/mamba_mixer.py": [
-      "ExtendedRMSNorm.sharded_state_dict:accessor:parallel_state.get_tensor_model_parallel_group"
+      "ExtendedRMSNorm.sharded_state_dict:guarded:resolve_process_groups"
     ],
     "megatron/core/tensor_parallel/generalized_tensor_parallelism.py": [
       "gtp_replica_rank:guarded:resolve_process_groups"
@@ -129,7 +129,7 @@
     ],
     "megatron/core/transformer/module.py": [
       "Float16Module.forward:accessor:parallel_state.get_pipeline_model_parallel_group",
-      "MegatronModule.sharded_state_dict:accessor:parallel_state.get_tensor_model_parallel_group"
+      "MegatronModule.sharded_state_dict:guarded:resolve_process_groups"
     ],
     "megatron/core/transformer/moe/batch_invariant.py": [
       "unpermute:guarded:resolve_process_groups"
