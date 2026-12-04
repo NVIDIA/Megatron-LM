@@ -22,14 +22,12 @@ from megatron.core.resharding.copy_services.nccl_m2n_copy_service import (
     _default_split_comm,
     _has_nccl_cuda_backend,
     _M2NChannel,
-    _parameter_groups,
     _stage_pairs,
-    _validate_nccl_version,
     _validate_role_roster,
     group_tensor_reshard_specs,
+    validate_nccl_version,
 )
 from megatron.core.resharding.planner import (
-    _build_tensor_reshard_specs,
     build_tensor_reshard_specs,
     collapse_2d_dst_specs,
     index_metadata_rosters,
@@ -81,10 +79,10 @@ def _spec(
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_validate_nccl_version(legacy):
-    _validate_nccl_version(_nccl_with_version(2, 30, 5, legacy=legacy))
-    _validate_nccl_version(_nccl_with_version(2, 31, 0, legacy=legacy))
+    validate_nccl_version(_nccl_with_version(2, 30, 5, legacy=legacy))
+    validate_nccl_version(_nccl_with_version(2, 31, 0, legacy=legacy))
     with pytest.raises(RuntimeError, match=r"NCCL >= 2\.30\.5, found 2\.30\.4"):
-        _validate_nccl_version(_nccl_with_version(2, 30, 4, legacy=legacy))
+        validate_nccl_version(_nccl_with_version(2, 30, 4, legacy=legacy))
 
 
 def test_validate_nccl_version_rejects_missing_library():
@@ -92,7 +90,7 @@ def test_validate_nccl_version_rejects_missing_library():
         get_version=lambda: SimpleNamespace(libnccl=None, nccl_bindings=Version("2.31.0"))
     )
     with pytest.raises(RuntimeError, match="requires a loaded NCCL library"):
-        _validate_nccl_version(nccl_core)
+        validate_nccl_version(nccl_core)
 
 
 @pytest.mark.parametrize(
@@ -100,7 +98,7 @@ def test_validate_nccl_version_rejects_missing_library():
 )
 def test_validate_nccl_version_rejects_unsupported_package(nccl_core):
     with pytest.raises(RuntimeError, match="requires the current NCCL4Py package"):
-        _validate_nccl_version(nccl_core)
+        validate_nccl_version(nccl_core)
 
 
 def test_split_comm_defaults_on(monkeypatch):
@@ -182,7 +180,7 @@ def test_parameter_groups_are_bounded_without_splitting_packed_parameters():
     ]
     third = replace(_spec(), resolved_name="third")
 
-    batches = _parameter_groups([first, *second_parts, third], max_group_bytes=192)
+    batches = group_tensor_reshard_specs([first, *second_parts, third], max_group_bytes=192)
 
     assert [
         [[spec.resolved_name for spec in parameter] for parameter in batch] for batch in batches
@@ -194,7 +192,7 @@ def test_parameter_groups_reject_noncontiguous_parameter_specs():
     second = replace(_spec(), resolved_name="second")
 
     with pytest.raises(RuntimeError, match="non-contiguous specs for first"):
-        _parameter_groups([first, second, first], max_group_bytes=1024)
+        group_tensor_reshard_specs([first, second, first], max_group_bytes=1024)
 
 
 def test_group_tensor_reshard_specs_respects_boundary_key():
@@ -212,44 +210,93 @@ def test_group_tensor_reshard_specs_respects_boundary_key():
         [["second"]],
     ]
 
+    replica_a = replace(_spec(dst_ranks=(2, 3)), resolved_name="shared")
+    replica_b = replace(_spec(dst_ranks=(4, 5)), resolved_name="shared")
+    with pytest.raises(ValueError, match="multiple values for shared"):
+        group_tensor_reshard_specs(
+            [replica_a, replica_b],
+            max_group_bytes=1 << 20,
+            group_boundary_key=lambda spec: spec.dst_ranks,
+        )
 
-def test_collapse_2d_dst_specs_merges_replicated_tp_rows():
-    def _tp_meta(tp_ranks, dp_ranks, rank):
+
+def test_collapse_2d_dst_specs_merges_nonadjacent_packed_parts_and_preserves_local_names():
+    def _tp_meta(
+        resolved_name, local_name, shape, tp_ranks, dp_ranks, rank, *, partition_sizes=None
+    ):
         return ParameterMetadata(
-            name="layer.weight",
-            shape=(8, 16),
+            name=local_name,
+            shape=shape,
             dtype=torch.bfloat16,
             element_size=2,
             is_tp=True,
             partition_dim=0,
             partition_stride=1,
+            partition_sizes=partition_sizes,
             owner_rank=rank,
             tensor_parallel_group_ranks=tp_ranks,
             data_parallel_group_ranks=dp_ranks,
-            resolved_name="layer.weight",
+            resolved_name=resolved_name,
         )
 
-    src_by_name = {"layer.weight": [_tp_meta([0, 1], [0], 0), _tp_meta([0, 1], [1], 1)]}
+    # Default planner ordering interleaves weights and packed parts across destination rows:
+    # (2, 3): [w0, w1/part0, w1/part1], then (4, 5): [w0, w1/part0, w1/part1].
+    # Planning on rank 4 (second destination row) must retain rank 4's local destination names.
+    src_by_name = {
+        "w0": [
+            _tp_meta("w0", "src.w0", (8, 16), [0, 1], [0], 0),
+            _tp_meta("w0", "src.w0", (8, 16), [0, 1], [1], 1),
+        ],
+        "w1": [
+            _tp_meta("w1", "src.w1", (8, 16), [0, 1], [0], 0, partition_sizes=[4, 4]),
+            _tp_meta("w1", "src.w1", (8, 16), [0, 1], [1], 1, partition_sizes=[4, 4]),
+        ],
+    }
     dst_by_rank = {
-        2: {"layer.weight": _tp_meta([2, 3], [2, 4], 2)},
-        3: {"layer.weight": _tp_meta([2, 3], [3, 5], 3)},
-        4: {"layer.weight": _tp_meta([4, 5], [2, 4], 4)},
-        5: {"layer.weight": _tp_meta([4, 5], [3, 5], 5)},
+        2: {
+            "w0": _tp_meta("w0", "row0.w0", (8, 16), [2, 3], [2, 4], 2),
+            "w1": _tp_meta("w1", "row0.w1", (8, 16), [2, 3], [2, 4], 2, partition_sizes=[4, 4]),
+        },
+        3: {
+            "w0": _tp_meta("w0", "row0.w0", (8, 16), [2, 3], [3, 5], 3),
+            "w1": _tp_meta("w1", "row0.w1", (8, 16), [2, 3], [3, 5], 3, partition_sizes=[4, 4]),
+        },
+        4: {
+            "w0": _tp_meta("w0", "row1.w0", (8, 16), [4, 5], [2, 4], 4),
+            "w1": _tp_meta("w1", "row1.w1", (8, 16), [4, 5], [2, 4], 4, partition_sizes=[4, 4]),
+        },
+        5: {
+            "w0": _tp_meta("w0", "row1.w0", (8, 16), [4, 5], [3, 5], 5),
+            "w1": _tp_meta("w1", "row1.w1", (8, 16), [4, 5], [3, 5], 5, partition_sizes=[4, 4]),
+        },
     }
 
-    specs, error = build_tensor_reshard_specs(
-        dst_by_rank,
-        src_by_name,
-        my_global_rank=0,
-        sort_key=lambda spec: (spec.resolved_name, spec.dst_ranks),
-    )
-    assert error is None and specs is not None and len(specs) == 2
+    specs, error = build_tensor_reshard_specs(dst_by_rank, src_by_name, my_global_rank=4)
+    assert error is None and specs is not None and len(specs) == 6
 
     collapsed = collapse_2d_dst_specs(specs)
-    assert len(collapsed) == 1
-    assert collapsed[0].dst_mesh == ((2, 3), (4, 5))
-    assert collapsed[0].effective_dst_mesh == ((2, 3), (4, 5))
-    assert collapsed[0].dst_ranks == (2, 3, 4, 5)
+    assert [(s.resolved_name, s.part_index, s.dst_mesh, s.dst_param_name) for s in collapsed] == [
+        ("w0", 0, ((2, 3), (4, 5)), "row1.w0"),
+        ("w1", 0, ((2, 3), (4, 5)), "row1.w1"),
+        ("w1", 1, ((2, 3), (4, 5)), "row1.w1"),
+    ]
+    assert all(s.dst_ranks == (2, 3, 4, 5) for s in collapsed)
+
+    # Collapsed specs remain contiguous per parameter and pass straight into batching.
+    batches = group_tensor_reshard_specs(collapsed, max_group_bytes=1 << 20)
+    assert [[[s.resolved_name for s in param] for param in batch] for batch in batches] == [
+        [["w0"], ["w1", "w1"]]
+    ]
+
+    # Also verify dst_stack_names is preserved from the second row when collapsing stacked specs.
+    row0_stack = replace(_spec(src_ranks=(0, 1), dst_ranks=(2, 3), dst_shard_dim=0))
+    row1_stack = replace(
+        _spec(src_ranks=(0, 1), dst_ranks=(4, 5), dst_shard_dim=0),
+        dst_stack_names=("row1.e0", "row1.e1"),
+    )
+    (collapsed_stack,) = collapse_2d_dst_specs([row0_stack, row1_stack])
+    assert collapsed_stack.dst_mesh == ((2, 3), (4, 5))
+    assert collapsed_stack.dst_stack_names == ("row1.e0", "row1.e1")
 
 
 def test_model_roles_cannot_change_while_reusing_service():
@@ -814,7 +861,7 @@ def test_expert_family_becomes_one_ep_sharded_spec(monkeypatch, stack, prefix):
     monkeypatch.setenv("MEGATRON_NCCL_M2N_STACK_EXPERTS", stack)
     dst_by_rank, src_by_name = _expert_rosters(prefix=prefix)
     for rank in range(6):
-        specs, error = _build_tensor_reshard_specs(dst_by_rank, src_by_name, rank)
+        specs, error = build_tensor_reshard_specs(dst_by_rank, src_by_name, rank)
         assert error is None
         if stack == "0":
             assert len(specs) == 8 and all(len(s.src_ranks) == 1 for s in specs)
@@ -836,7 +883,7 @@ def test_expert_stacking_falls_back_when_an_expert_is_missing(monkeypatch):
     dst_by_rank, src_by_name = _expert_rosters()
     # Remove one source replica of expert 5: the family must keep per-expert specs.
     del src_by_name["decoder.layers.0.mlp.experts.linear_fc1.weight5"]
-    specs, error = _build_tensor_reshard_specs(dst_by_rank, src_by_name, 2)
+    specs, error = build_tensor_reshard_specs(dst_by_rank, src_by_name, 2)
     assert specs is None and "weight5" in error
 
 
@@ -1015,7 +1062,7 @@ def test_nccl_m2n_stacked_experts_match_per_expert_and_nccl_with_mxfp8(
     results = {}
     for mode in ("stacked", "per_expert"):
         monkeypatch.setenv("MEGATRON_NCCL_M2N_STACK_EXPERTS", "1" if mode == "stacked" else "0")
-        specs, error = _build_tensor_reshard_specs(dst_by_rank, src_by_name, rank)
+        specs, error = build_tensor_reshard_specs(dst_by_rank, src_by_name, rank)
         assert error is None
         assert len(specs) == (1 if mode == "stacked" else num_experts)
         tensors, buffers, transform = destination_state() if not is_source else ({}, {}, None)
@@ -1115,7 +1162,7 @@ def test_nccl_m2n_refits_planner_built_strided_glu(
                 src_metadata.append(metadata)
             else:
                 dst_metadata[owner] = {metadata.resolved_name: metadata}
-    specs, error = _build_tensor_reshard_specs(
+    specs, error = build_tensor_reshard_specs(
         dst_metadata, {"linear_fc1.weight": src_metadata}, rank
     )
     assert error is None
