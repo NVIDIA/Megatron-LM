@@ -1530,7 +1530,9 @@ class TestFlexDispatcher:
             # Full dispatch/combine round trip, forward and backward.
             container.dispatcher_dropless_test()
             reset_hybrid_ep_buffer()
-            Utils.destroy_model_parallel()
+            # Tear down here: rebinding `container` would run its __del__ after the next one
+            # is built and destroy the new model-parallel groups.
+            del moe_layer, container
 
         assert [kwargs["enable_custom_allgather"] for kwargs in buffer_kwargs] == [False, True]
         assert results[True][2], "custom allgather kernel did not run"
