@@ -335,8 +335,13 @@ class TestQwen4ExpToyConversion:
                 )
                 hf_model = hf_model.cuda().eval()
                 model.eval()
+                # Transformers builds its multimodal positions from per-token modality types
+                # (0 text, 1 image); the port derives them from the token IDs.
+                mm_token_type_ids = (tokens == IMAGE_TOKEN_ID).int()
                 with torch.no_grad():
-                    hf_logits = hf_model(input_ids=tokens, **kwargs).logits.float()
+                    hf_logits = hf_model(
+                        input_ids=tokens, mm_token_type_ids=mm_token_type_ids, **kwargs
+                    ).logits.float()
                     logits = model(
                         tokens, positions, None, runtime_gather_output=True, **kwargs
                     ).float()
