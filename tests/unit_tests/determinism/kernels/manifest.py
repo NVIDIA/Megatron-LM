@@ -530,6 +530,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="torch-op",
         notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
+        "alltoall FP32 combine (moe_combine_in_fp32) replays outputs and router gradients across SequentialMLP and TEGroupedMLP; "
         "virtual-expert routing metadata and probability gradients replay under stream contention; "
         "the FlashInfer per-token NVFP4 value pass (moe_training_matches_inference) with recompute "
         "backward, and its MXFP8 training-stack quantization. The megakernel branch passes the "
@@ -546,7 +547,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_inference_kernels.py",
         ),
         kind="te-wrapper",
-        notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
+        notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert, "
+        "and unweighted expert path under moe_combine_in_fp32. "
         "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial.",
     ),
     KernelEntry(
