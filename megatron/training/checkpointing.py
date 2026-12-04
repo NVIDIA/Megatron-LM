@@ -3407,7 +3407,7 @@ def load_checkpoint(
             tp_group = mpu.get_tensor_model_parallel_group()
             pp_group = mpu.get_pipeline_model_parallel_group()
         rng_state = None
-        if checkpoint.load_rng:
+        if load_rng:
             rng_state = get_rng_state(
                 load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
             )
