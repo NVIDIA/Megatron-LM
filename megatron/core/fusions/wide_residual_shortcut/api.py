@@ -15,9 +15,8 @@ from torch.autograd.function import once_differentiable
 from .residual_replay import ReplayInterval
 
 # MXFP8 handoff: a seam writes a reader as rowwise MXFP8 for its consumer Linears' forward GEMMs,
-# as BF16 for other modules, or both. A reader with two consumers returns one output per
-# consumer, in its format, so each consumer's gradient reaches the backward kernel separately
-# (summed there). In training an MXFP8 reader's ColumnSlot receives its columnwise operand from
+# as BF16 for other modules, or both. Consumers using the same format share an autograd edge.
+# In training an MXFP8 reader's ColumnSlot receives its columnwise operand from
 # the replay, and its consumers' weight-gradient GEMMs unpack it from TE's saved slot
 # (residual_replay.install_columns).
 
@@ -60,7 +59,7 @@ class _Boundary(torch.autograd.Function):
             compact_scales_for_tp,
             compact_grad_scales_for_tp,
         ) = options
-        formats = tuple(use[0] if use[0] == use[-1] else "both" for use in uses)
+        formats = tuple(use[0] if len(use) == 1 else "both" for use in uses)
         from .forward_kernel import forward
 
         count = len(uses)
@@ -92,20 +91,18 @@ class _Boundary(torch.autograd.Function):
                 # Detached views survive checkpointed GEMM recomputation. Pin the slot
                 # to the underlying rowwise data they all share.
                 data = mx._rowwise_data
-                (data if data._base is None else data._base)._shortcut_columns = slot
-            for index, fmt in enumerate(use):
-                if index and fmt == use[0]:
-                    # A distinct autograd output for a second consumer of the same tensor.
-                    result.append(result[-1].detach())
-                else:
-                    tensor = mx if fmt == "mxfp8" else plain
-                    result.append(tensor.view(*leading, hidden))
+                base = data if data._base is None else data._base
+                base._shortcut_columns = slot
+                base._shortcut_replay = replay
+            for fmt in use:
+                tensor = mx if fmt == "mxfp8" else plain
+                result.append(tensor.view(*leading, hidden))
         result = tuple(result)
         if ctx is None:
             return result
         # The interval keeps or replays this seam's input residual (and fills its MXFP8 readers'
         # column slots): the backward never reconstructs it from a rounded successor.
-        ctx.replay, ctx.index = replay, replay.record(residual, current, saved, slots)
+        ctx._shortcut_replay, ctx.index = replay, replay.record(residual, current, saved, slots)
         ctx.save_for_backward(saved.update, saved.coefficients, *saved.gammas, *saved.rstd)
         # Autograd owns the saved tensors. Keep only the other SavedWrite fields here.
         ctx.write_metadata = (
@@ -142,7 +139,7 @@ class _Boundary(torch.autograd.Function):
         )
         hidden = update.shape[1]
         streams, update_count, leading = saved.num_streams, saved.update_count, ctx.leading
-        previous = ctx.replay.take(ctx.index).view(-1, streams * hidden)
+        previous = ctx._shortcut_replay.take(ctx.index).view(-1, streams * hidden)
         # Each reader contributes zero, one or two gradients; the kernel adds a pair in FP32.
         dy = []
         for group in _reader_groups(ctx.uses, flat):
@@ -164,11 +161,6 @@ class _Boundary(torch.autograd.Function):
             update_formats=ctx.update_formats,
             compact_scales_for_tp=ctx.compact_grad_scales_for_tp,
         )
-        if ctx.index == 0 and ctx.replay.previous is not None:
-            # This seam applies the previous interval's last write: replay that interval now,
-            # before any of its backward GEMMs (which need gradients this seam produces).
-            ctx.replay.previous.replay()
-            ctx.replay.previous = None
         grads = list(grads)
         for j, (parameter, target, used) in enumerate(zip(ctx.parameters, targets, active)):
             if not used:
@@ -223,24 +215,6 @@ def _trains_on(device_index: int) -> bool:
     return qualified_device(torch.cuda.get_device_properties(device_index))
 
 
-def check_mxfp8_call(tensor) -> None:
-    """An MXFP8 handoff needs a tuned training shape or an inference row count divisible by 32."""
-    hidden = tensor.shape[-1]
-    rows = tensor.numel() // hidden
-    if torch.is_grad_enabled():
-        max_rows = 65536 if hidden <= 4096 else 16384
-        if hidden in range(2048, 16385, 1024) and rows in range(2048, max_rows + 1, 1024):
-            return
-        reason = f"training (widths 2048–16384 and rows 2048–{max_rows}, both in steps of 1024)"
-    elif rows % 32:
-        reason = "inference (rows must be divisible by 32)"
-    else:
-        return
-    raise ValueError(
-        f"the MXFP8 seam handoff does not support {rows} tokens at hidden size {hidden} in {reason}"
-    )
-
-
 def fused_seam(
     pending,
     reads,
@@ -248,7 +222,10 @@ def fused_seam(
     *,
     num_streams,
     outputs=None,
+    return_two_outputs=False,
     compact_scales_for_tp=None,
+    update_formats=None,
+    compact_grad_scales_for_tp=False,
     columns=None,
     interval=None,
     epsilon=1.0e-5,
@@ -260,15 +237,17 @@ def fused_seam(
 
     ``reads``/``gammas`` hold each reader's read logits and RMSNorm weight. ``outputs`` gives
     each reader's format (default BF16). "mxfp8" emits rowwise MXFP8 directly from FP32.
-    Only the last reader may specify two formats (e.g. ("bf16", "mxfp8"), "both" for short),
-    returning one output per consumer in that order. A true entry in ``compact_scales_for_tp``
-    selects all-gather order for that reader's forward and replayed column scales. Consumer gradients
-    are summed by the backward kernel. With gradients the write records into ``interval`` (a
+    "mxfp8_bf16" emits BF16 for the router and MXFP8 for the latent projection. Only the
+    last reader may return two operands. With one format, ``return_two_outputs`` returns
+    two references to the same tensor. A true entry in ``compact_scales_for_tp``
+    selects all-gather order for that reader's forward and replayed column scales. The backward
+    kernel sums gradients from mixed-format outputs. The write records into ``interval`` (a
     ReplayInterval), and each MXFP8 reader's ``columns`` entry is a ColumnSlot that the interval's
-    replay fills with its columnwise operand, for its consumers' weight-gradient GEMMs; the
-    interval must replay before them. ``batch_invariant`` (inference) fixes the schedule across
-    batch sizes. ``fuse_wgrad_accumulation`` lets the backward accumulate the controller and norm
+    replay fills on demand for its consumers' weight-gradient GEMMs. In inference,
+    ``batch_invariant`` fixes the schedule across batch sizes. ``fuse_wgrad_accumulation`` lets the backward accumulate the controller and norm
     weight gradients into their parameters' DDP ``main_grad`` (Transformer Engine's contract).
+    ``update_formats`` selects the gradient format per update (routed, then shared).
+    ``compact_grad_scales_for_tp`` selects the scale layout for MXFP8 update gradients.
     """
     if not 1 <= len(reads) == len(gammas) <= 2:
         raise ValueError("a seam has one or two readers, each with read logits and a norm weight")
@@ -282,6 +261,9 @@ def fused_seam(
         raise ValueError("a seam takes one output format and column slot per reader")
     if len(uses) == 2 and len(uses[0]) == 2:
         raise ValueError("only the last seam reader may have two consumers")
+    if len(uses[-1]) == 2 and uses[-1][0] == uses[-1][1]:
+        return_two_outputs = True
+        uses = (*uses[:-1], uses[-1][:1])
     options = (
         num_streams,
         interval,
@@ -290,12 +272,12 @@ def fused_seam(
         epsilon,
         batch_invariant,
         fuse_wgrad_accumulation,
-        p.update_formats,
+        update_formats,
         compact_scales_for_tp,
-        p.compact_grad_scales_for_tp,
+        compact_grad_scales_for_tp,
     )
     if not torch.is_grad_enabled():
-        return _regroup(uses, _Boundary.forward(None, options, *inputs))
+        return _regroup(uses, _Boundary.forward(None, options, *inputs), return_two_outputs)
     if any(("mxfp8" in use) != (slot is not None) for use, slot in zip(uses, slots)):
         raise ValueError("in training an MXFP8 seam reader (and only one) requires a ColumnSlot")
     if not isinstance(interval, ReplayInterval):
@@ -312,13 +294,14 @@ def fused_seam(
             # TE caches requires_grad when it creates the quantized reader, before autograd
             # attaches this seam: refresh it, or the consumer would skip its input gradient.
             tensor.requires_grad_(True)
-    return _regroup(uses, flat)
+    return _regroup(uses, flat, return_two_outputs)
 
 
 def _consumer_formats(fmt):
-    """A reader's per-consumer formats: a tuple of one or two, or a single format ("both" is a
-    BF16 consumer and an MXFP8 one)."""
-    use = ("bf16", "mxfp8") if fmt == "both" else (fmt,) if isinstance(fmt, str) else tuple(fmt)
+    """Expand a reader format into operands in caller order."""
+    if fmt in ("both", "mxfp8_bf16"):
+        return ("bf16", "mxfp8")
+    use = (fmt,) if isinstance(fmt, str) else tuple(fmt)
     if not 1 <= len(use) <= 2 or any(f not in ("bf16", "mxfp8") for f in use):
         raise ValueError("a seam reader feeds one or two consumers, each BF16 or MXFP8")
     return use
@@ -333,9 +316,12 @@ def _reader_groups(uses, tensors):
         begin = end
 
 
-def _regroup(uses, flat):
+def _regroup(uses, flat, return_two_outputs):
     readers = (g[0] if len(g) == 1 else g for g in _reader_groups(uses, flat[1:]))
-    return (flat[0], *readers)
+    result = (flat[0], *readers)
+    if return_two_outputs and len(uses[-1]) == 1:
+        return (*result[:-1], (result[-1], result[-1]))
+    return result
 
 
 @dataclass(frozen=True)
@@ -345,9 +331,7 @@ class PendingWideResidualWrites:
     The next seam kernel writes it together with that layer's read/RMSNorm(s). A MoE output is
     a shortcut add of ``routed`` and ``shared``; a single branch update (a lone layer's output)
     leaves ``shared`` None. ``write``/``retain`` are the writing connection's logits
-    (``retain`` None is fixed identity retention). ``update_formats`` may mark each update
-    (routed, then shared) "mxfp8" when its producer is an MXFP8 Linear taking its grad_output
-    directly, which the seam backward then emits quantized; else BF16 (default).
+    (``retain`` None is fixed identity retention).
     """
 
     residual: torch.Tensor
@@ -355,5 +339,3 @@ class PendingWideResidualWrites:
     shared: torch.Tensor | None
     write: torch.Tensor
     retain: torch.Tensor | None
-    update_formats: tuple | None = None
-    compact_grad_scales_for_tp: bool = False

@@ -14,6 +14,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
+    _unfused_error,
     apply_combined_residual_keys,
     load_residual_state,
 )
@@ -71,14 +72,31 @@ class WideResidualTransformerLayer(TransformerLayer):
             return self.residual_read_self_attn, self.residual_write_self_attn
         return self.residual_read_mlp, self.residual_write_mlp
 
-    def seam_output_projection(self):
-        """Return the GEMM producing the branch update, if any."""
+    def seam_read_consumers(self):
+        """Return the modules consuming the fused branch input."""
+        from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+            DSGroupedSelfAttention,
+        )
+        from megatron.core.transformer.moe.moe_layer import MoELayer
+
+        if isinstance(self.mlp, MoELayer):
+            return (self.mlp,)
+        if isinstance(self.self_attention, DSGroupedSelfAttention):
+            # QKV and the DSA indexer share the same BF16 input.
+            return (self.self_attention,)
+        location = self.get_input_layernorm_module(self.submodules_config)
+        if len(location) != 2:
+            raise _unfused_error(self)
+        return (self.get_submodule(".".join(location)),)
+
+    def seam_write_producers(self):
+        """Return the projection producing the branch update, if any."""
         if self._is_attention_layer(self.submodules_config):
             projection = getattr(self.self_attention, "linear_proj", None)
             if projection is None:
                 projection = getattr(self.self_attention, "out_proj", None)
-            return projection
-        return getattr(self.mlp, "linear_fc2", None)
+            return (projection,)
+        return (getattr(self.mlp, "linear_fc2", None),)
 
     def __init__(
         self,
