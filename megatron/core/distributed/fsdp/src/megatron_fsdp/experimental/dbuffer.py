@@ -221,21 +221,31 @@ class DBuffer:
             self.layout.get_rank_range(self.mesh, placements, peer)
             for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis))
         ]
+        local_buffer = buffer.local_buffer
+        start = buffer.offset
+        end = start + local_buffer.numel()
+
+        def _is_ranges_contiguous(parts: list[Range]) -> bool:
+            """Whether ``parts``, in order, cover ``[start, end)`` back to back."""
+            offset = start
+            for part in parts:
+                if part.start != offset:
+                    return False
+                offset += part.numel
+            return offset == end
+
+        if _is_ranges_contiguous(ranges):
+            return list(local_buffer.split([part.numel for part in ranges]))
+
         order = sorted(range(len(ranges)), key=lambda i: (ranges[i].start, ranges[i].numel))
         ordered = [ranges[i] for i in order]
-        contiguous = (
-            ordered[0].start == buffer.offset
-            and ordered[-1].end == buffer.offset + buffer.local_buffer.numel()
-            and all(left.end == right.start for left, right in zip(ordered, ordered[1:]))
-        )
-        if contiguous:
+        if _is_ranges_contiguous(ordered):
             # Split in buffer order, then restore the process group's peer order.
-            chunks = buffer.local_buffer.split([part.numel for part in ordered])
-            by_peer = dict(zip(order, chunks))
-            return [by_peer[i] for i in range(len(ranges))]
-        return [
-            buffer.local_buffer.narrow(0, part.start - buffer.offset, part.numel) for part in ranges
-        ]
+            chunks: list[torch.Tensor] = [None] * len(ranges)  # type: ignore[list-item]
+            for peer, chunk in zip(order, local_buffer.split([part.numel for part in ordered])):
+                chunks[peer] = chunk
+            return chunks
+        return [local_buffer.narrow(0, part.start - start, part.numel) for part in ranges]
 
     def _get_owned_range(self, tensor_index: int) -> _OwnedRange | None:
         """Return this buffer's owned range for logical tensor ``tensor_index``."""
