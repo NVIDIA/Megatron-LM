@@ -11,6 +11,7 @@ from typing import List, Optional, Union
 import torch
 
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
+from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.tensor_parallel import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -62,6 +63,13 @@ try:
 except (ImportError, ModuleNotFoundError):
     # MXFP8Tensor not found
     HAVE_TE_MXFP8TENSOR = False
+
+try:
+    from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockwiseQTensor
+
+    HAVE_TE_BLOCKWISE_FP8TENSOR = True
+except (ImportError, ModuleNotFoundError):
+    HAVE_TE_BLOCKWISE_FP8TENSOR = False
 
 try:
     from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
@@ -135,6 +143,40 @@ def is_float8tensor(tensor: torch.Tensor) -> bool:
 def is_mxfp8tensor(tensor: torch.Tensor) -> bool:
     """Check if a tensor is a Transformer Engine MXFP8Tensor"""
     return HAVE_TE_MXFP8TENSOR and _is_instance_or_param_data(tensor, MXFP8Tensor)
+
+
+def is_blockwise_float8tensor(tensor: torch.Tensor) -> bool:
+    """Check if a tensor is a Transformer Engine Float8BlockwiseQTensor."""
+    return HAVE_TE_BLOCKWISE_FP8TENSOR and _is_instance_or_param_data(
+        tensor, Float8BlockwiseQTensor
+    )
+
+
+def requantize_whole_params_from_high_precision(
+    params: List[torch.Tensor], srcs: List[torch.Tensor]
+) -> None:
+    """Requantize whole high-precision values into plain MXFP8 or blockwise FP8 params.
+
+    Used by parameter gathers that move whole parameters as BF16 staged from FP32 masters
+    (the compact LayerWise layout). Every rank, owner included, requantizes the
+    same values, so all replicas hold identical quantized data. Both rowwise and columnwise
+    data are rebuilt: MXFP8 columnwise data cannot be derived from rowwise data, so its
+    quantizer is set to produce both, and blockwise columnwise data is recreated afterwards.
+
+    Raises:
+        TypeError: For other quantized storage (per-tensor FP8, NVFP4, GroupedTensor), whose
+            quantization depends on state this path does not reproduce.
+    """
+    for param in params:
+        if is_mxfp8tensor(param):
+            _unwrap_parameter_data(param)._get_quantizer().set_usage(rowwise=True, columnwise=True)
+        elif not is_blockwise_float8tensor(param):
+            raise TypeError(
+                "Whole-parameter requantization supports plain MXFP8 and blockwise FP8 "
+                f"parameters only, got {type(_unwrap_parameter_data(param)).__name__}."
+            )
+    copy_tensors_to_quantized_params(params, srcs)
+    post_all_gather_processing(params)
 
 
 def is_grouped_tensor(tensor: torch.Tensor) -> bool:
@@ -748,13 +790,16 @@ def is_first_last_bf16_layer(config: TransformerConfig, layer_no: int):
 def is_mxfp8_output_proj_active(config) -> bool:
     """Return True when the LM-head output projection should run under MXFP8.
 
-    Active when ``fp8_output_proj=True``, ``fp8=True``, ``fp8_recipe='mxfp8'``,
-    and Transformer Engine is installed.
+    Active when ``fp8_output_proj=True`` and Transformer Engine is installed, with either
+    ``fp8=True`` and ``fp8_recipe='mxfp8'``, or an FP4 model (``fp4`` set), whose LM head then
+    runs under its own MXFP8 autocast.
     """
     if not HAVE_TE:
         return False
     if not getattr(config, "fp8_output_proj", False):
         return False
+    if getattr(config, "fp4", None):
+        return True
     if not getattr(config, "fp8", False):
         return False
 
@@ -843,7 +888,7 @@ if HAVE_TE:
         communication payload).
 
         Arguments:
-            a2a_dtype (str): Wire dtype, 'bf16' (returns None) or 'mxfp8'.
+            a2a_dtype (str): Wire dtype, 'bf16' (returns None), 'mxfp8' or 'nvfp4'.
         """
         if a2a_dtype == 'bf16':
             return None
@@ -851,6 +896,8 @@ if HAVE_TE:
             return transformer_engine.common.recipe.MXFP8BlockScaling(
                 fp8_format=transformer_engine.common.recipe.Format.E4M3
             )
+        if a2a_dtype == 'nvfp4':
+            return transformer_engine.common.recipe.NVFP4BlockScaling()
         raise ValueError(f"Unsupported a2a wire dtype: {a2a_dtype!r}.")
 
     def get_fp8_context(config: TransformerConfig, layer_no: int = -1, is_init: bool = False):
@@ -981,7 +1028,9 @@ if HAVE_TE:
         _pad_func = Fp8Padding(1)
         _unpad_func = Fp8Unpadding(1)
 
-        original_forward = module.forward
+        # Ordered TP reductions must see the unpadded local GEMM output.
+        wrap_te_forward = type(module).forward is TELinear.forward
+        original_forward = module._te_forward if wrap_te_forward else module.forward
 
         @wraps(original_forward)
         def padded_forward(input_tensor, *args, **kwargs):
@@ -1035,7 +1084,9 @@ if HAVE_TE:
                 # Reduce-scatter after unpadding
                 if is_row_parallel_linear(module):
                     unpadded_output = reduce_scatter_to_sequence_parallel_region(
-                        unpadded_output, group=module.tp_group
+                        unpadded_output,
+                        group=module.tp_group,
+                        ordered=use_ordered_tp_reduce(module.tp_group, unpadded_output.dtype),
                     )
 
                 # Reset sequence parallelism flag on the module
@@ -1046,8 +1097,15 @@ if HAVE_TE:
             else:
                 return unpadded_output
 
-        module.forward = padded_forward
+        if wrap_te_forward:
+            module._te_forward = padded_forward
+        else:
+            module.forward = padded_forward
         _fp8_inference_wrapped_modules.add(module)
+
+    def is_wrapped_for_fp8_inference(module: torch.nn.Module) -> bool:
+        """Whether prepare_model_for_fp8_inference padded this module's sequence dim (dim 0)."""
+        return module in _fp8_inference_wrapped_modules
 
     def prepare_model_for_fp8_inference(model):
         """Prepare a model for FP8 inference by wrapping TE linear layers with padding support.
@@ -1071,6 +1129,10 @@ if HAVE_TE:
         return model
 
 else:
+
+    def is_wrapped_for_fp8_inference(module: torch.nn.Module) -> bool:
+        """Without TE no module is wrapped for FP8 inference."""
+        return False
 
     def prepare_model_for_fp8_inference(model):
         """If trys using prepare_model_for_fp8_inference without TE we error"""

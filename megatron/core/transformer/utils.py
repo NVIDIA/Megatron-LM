@@ -2,16 +2,15 @@
 
 """Utilities for transformer layers."""
 
-import functools
 import gc
 import logging
 import os
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Tuple, Union
 
 import torch
 
-from megatron.core import parallel_state, tensor_parallel
+from megatron.core import parallel_state, tensor_parallel  # pylint: disable=unused-import
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict, StateDict
 from megatron.core.jit import jit_fuser
 from megatron.core.transformer.enums import AttnBackend
@@ -585,6 +584,32 @@ def transition_moe_cudagraphs(model, scope: str):
             module.transition_cudagraph_scope(scope)
 
 
+def capped_causal_attention_fraction(
+    total_real_tokens: float, seqlen_squared_sum: float, max_keys: Optional[int]
+) -> float:
+    """Fraction of causal pairs retained when each query attends to at most max_keys.
+
+    Integrate min(position, max_keys) using the same continuous L²/2 convention
+    as dense attention. For packed batches, individual lengths are unavailable,
+    so evaluate the fraction at the token-weighted mean length, sum(L²) / sum(L).
+    """
+    if not max_keys or total_real_tokens <= 0 or seqlen_squared_sum <= 0:
+        return 1.0
+    mean_length = seqlen_squared_sum / total_real_tokens
+    effective_keys = min(max_keys, mean_length)
+    attended = effective_keys * (1 - effective_keys / (2 * mean_length))
+    return attended / (mean_length / 2)
+
+
+def causal_window_max_keys(config, layer_number: Optional[int]) -> Optional[int]:
+    """Maximum past keys plus the current key for a constructed layer's causal window."""
+    window = getattr(config, "window_size", None)
+    if layer_number is not None and window and window[0] >= 0:
+        if is_layer_window_attention(window, config.window_attn_skip_freq, layer_number):
+            return window[0] + 1
+    return None
+
+
 def is_layer_window_attention(
     window_size: Optional[Tuple[int, int]], window_attn_skip_freq: int | list, layer_number: int
 ) -> bool:
@@ -604,44 +629,7 @@ def is_layer_window_attention(
     )
 
 
-def precision_aware_checkpoint(
-    function: Callable[..., Any],
-    config: 'TransformerConfig',
-    tp_group: Optional[torch.distributed.ProcessGroup],
-    /,
-    *args: Any,
-    distribute_saved_activations: bool = False,
-    **kwargs: Any,
-) -> Any:
-    """Activation-checkpoint ``function`` with the implementation its precision requires.
-
-    FP8 and FP4 recompute must go through Transformer Engine's checkpoint, because FP4 is
-    also implemented with TE's ``fp8_autocast`` (see ``fp4_utils.get_fp4_context``). Other
-    precisions use ``tensor_parallel.checkpoint``.
-
-    Args:
-        function: Callable to checkpoint.
-        config: Transformer config whose ``fp8`` and ``fp4`` fields select the implementation.
-        tp_group: Tensor-parallel group for Transformer Engine's checkpoint.
-        *args: Positional arguments for ``function``.
-        distribute_saved_activations: Passed through to the checkpoint implementation.
-        **kwargs: Keyword arguments for ``function``.
-
-    Returns:
-        The output of ``function``.
-    """
-    if config.fp8 or config.fp4:
-        # Imported lazily to avoid a circular import.
-        from megatron.core.extensions.transformer_engine import te_checkpoint
-
-        return te_checkpoint(
-            function,
-            distribute_saved_activations,
-            tensor_parallel.random.get_cuda_rng_tracker,
-            tp_group,
-            *args,
-            **kwargs,
-        )
-    if kwargs:
-        function = functools.partial(function, **kwargs)
-    return tensor_parallel.checkpoint(function, distribute_saved_activations, *args)
+# Moved to megatron.core.activation_policy.recompute.checkpointing.
+from megatron.core.activation_policy.recompute.checkpointing import (  # pylint: disable=unused-import
+    precision_aware_checkpoint,
+)

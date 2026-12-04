@@ -420,13 +420,10 @@ class TestLogitRouterState:
 
     @pytest.mark.parametrize("virtual_experts", [False, True])
     def test_training_dispatch_probability_layout(self, virtual_experts):
-        """Flex transports consume full-width probabilities; the planner uses compact ones."""
+        """Boolean routing keeps full-width probabilities; MoonEP consumes compact pairs."""
         router = self.router()
         router.config.moe_virtual_expert_load_balance = virtual_experts
-        with (
-            patch.object(router, "_dense_route_indices_dtype", return_value=torch.int64),
-            patch("megatron.core.transformer.moe.router.is_observing_tensor", return_value=False),
-        ):
+        with patch("megatron.core.transformer.moe.router.is_observing_tensor", return_value=False):
             probs, routes = router.routing(torch.randn(4, 2, 8, device="cuda"))
         width = 2 if virtual_experts else 8
         assert probs.shape == routes.shape == (8, width)
