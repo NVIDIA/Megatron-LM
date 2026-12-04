@@ -442,7 +442,7 @@ def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, 
     run_config.rl.rl_skip_optimizer = skip == "rl_skip_optimizer"
     run_config.train.micro_batch_size = 1
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", Namespace(batch_parallel_size=1))
-    monkeypatch.setattr(run_config, "_validate_rl_config", lambda *a, **k: None)
+    monkeypatch.setattr(type(run_config), "_validate_rl_config", lambda *a, **k: None)
     run_config.finalize()
     assert run_config.checkpoint.load_optim is False
     assert warnings_log == ['enabling --no-load-optim: the run builds no optimizer.']
@@ -576,7 +576,7 @@ def test_autoresume_saves_only_when_the_section_has_a_save_directory(
     run_config.checkpoint.save = "/section/save" if section_saves else None
     args = _validated()
     args.save = None if section_saves else "/namespace/save"
-    monkeypatch.setattr(common_utils, "get_args", lambda: args)
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
     autoresume = SimpleNamespace(termination_requested=lambda: True, request_resume=Mock())
     monkeypatch.setattr(common_utils, "get_adlr_autoresume", lambda: autoresume)
     monkeypatch.setattr(

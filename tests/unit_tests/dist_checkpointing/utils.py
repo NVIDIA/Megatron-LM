@@ -382,6 +382,8 @@ def setup_model_and_optimizer(
         layer_wise_param_layout=param_layout,
         optimizer=optimizer,
         muon_scalar_optimizer=muon_scalar_optimizer,
+        # Must match the DDP setting (the distributed optimizer checks it).
+        reuse_grad_buf_for_mxfp8_param_ag=ddp_config.reuse_grad_buf_for_mxfp8_param_ag,
     )
     if use_megatron_fsdp:
         # The FSDP DTensor sharded-state path may materialize missing optimizer
