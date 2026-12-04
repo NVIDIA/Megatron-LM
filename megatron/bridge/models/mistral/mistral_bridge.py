@@ -44,12 +44,28 @@ class MistralBridge(MegatronModelBridge):
 
     MODEL_CONFIG_CLASS = BridgeGPTModelConfig
 
+    # RoPE types this bridge converts. Megatron Core applies default RoPE, and the shared mapping
+    # converts YaRN; others, such as linear or dynamic scaling, would be dropped.
+    _SUPPORTED_ROPE_TYPES = (None, "default", "yarn")
+
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face Mistral config to builder config kwargs.
 
         YaRN-scaled checkpoints are handled by the shared mapping, which sets
         ``position_embedding_type="yarn"`` and the ``yarn_*`` fields.
+
+        Raises:
+            ValueError: If the checkpoint uses a RoPE type that this bridge does not convert.
         """
+        rope_scaling = getattr(hf_config, "rope_scaling", None) or {}
+        rope_type = rope_scaling.get("type") or rope_scaling.get("rope_type")
+        if rope_type not in self._SUPPORTED_ROPE_TYPES:
+            raise ValueError(
+                f"Unsupported RoPE type {rope_type!r}. Megatron Core applies default and yarn RoPE "
+                "to Mistral models, so converting this checkpoint would change its rotary "
+                "frequencies."
+            )
+
         config_kwargs = super().hf_config_to_model_config_kwargs(hf_config)
 
         window_size, cp_comm_type = (None, None)

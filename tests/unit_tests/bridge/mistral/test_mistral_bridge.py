@@ -150,6 +150,19 @@ def test_yarn_rope_scaling_maps_to_yarn_fields():
     assert built.yarn_correction_range_round_to_int is False
 
 
+@pytest.mark.parametrize(
+    "rope_scaling",
+    [{"rope_type": "linear", "factor": 2.0}, {"rope_type": "dynamic", "factor": 2.0}],
+    ids=["linear", "dynamic"],
+)
+def test_rejects_rope_types_the_bridge_does_not_convert(rope_scaling):
+    """Scaled RoPE that the shared mapping does not convert fails instead of becoming plain RoPE."""
+    config = _mistral_config(sliding_window=None, rope_scaling=rope_scaling)
+
+    with pytest.raises(ValueError, match="Unsupported RoPE type"):
+        MistralBridge().hf_config_to_model_config(config)
+
+
 @pytest.mark.parametrize("sliding_window", [32, None])
 def test_megatron_to_hf_config_from_model_config(sliding_window):
     model_config = MistralBridge().hf_config_to_model_config(
