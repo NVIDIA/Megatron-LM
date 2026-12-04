@@ -28,15 +28,14 @@ class Serializable(Protocol):
 
 
 class TransformerSharedField:
-    """Default of a model-config field that the nested transformer config may declare too.
+    """A model-config field that the nested transformer config may declare too.
 
     The GPT and Hybrid model configs declare ``rotary_base`` and ``rotary_percent``, and so does
-    Megatron Core's MLA transformer config, whose values MLA attention reads. When the nested
-    config declares the field, the outer name is a view of the nested value: reads return it and
-    assignments set it, so the two cannot disagree and serialization records the value in use.
-    The constructor's default does not overwrite a value the nested config already holds; any other
-    constructor value is assigned to it. When the nested config lacks the field, the value is
-    stored on the outer config like any other field.
+    Megatron Core's MLA transformer config, whose values MLA attention reads. While the nested
+    config declares the field, it alone holds the value: the outer name reads and assigns the
+    nested value, ``as_dict`` records it only in the nested entry, and ``None``, the constructor
+    default, leaves it unchanged. Otherwise the outer config holds the value, and ``None`` selects
+    ``default``.
     """
 
     def __init__(self, default: Any) -> None:
@@ -44,8 +43,12 @@ class TransformerSharedField:
 
     def __set_name__(self, owner: type, name: str) -> None:
         self.name = name
+        # Not the field name, so copiers that reassign every instance attribute copy the stored
+        # value as is instead of assigning it to a nested config that now holds its own.
+        self.storage_name = f"_{name}_value"
 
-    def _nested(self, instance: Any) -> Any:
+    def nested_config(self, instance: Any) -> Any:
+        """Return the nested transformer config if it declares this field, else ``None``."""
         transformer = instance.__dict__.get("transformer")
         if self.name in getattr(type(transformer), "__dataclass_fields__", {}):
             return transformer
@@ -53,22 +56,19 @@ class TransformerSharedField:
 
     def __get__(self, instance: Any, owner: type | None = None) -> Any:
         if instance is None:
-            # Class access supplies the dataclass field default.
-            return self.default
-        nested = self._nested(instance)
+            # Class access supplies the dataclass default: the constructor was given no value.
+            return None
+        nested = self.nested_config(instance)
         if nested is not None:
             return getattr(nested, self.name)
-        return instance.__dict__.get(self.name, self.default)
+        return instance.__dict__.get(self.storage_name, self.default)
 
     def __set__(self, instance: Any, value: Any) -> None:
-        nested = self._nested(instance)
-        if nested is not None:
-            constructing = self.name not in instance.__dict__
-            if constructing and value == self.default:
-                value = getattr(nested, self.name)
-            else:
-                setattr(nested, self.name, value)
-        instance.__dict__[self.name] = value
+        nested = self.nested_config(instance)
+        if nested is None:
+            instance.__dict__[self.storage_name] = self.default if value is None else value
+        elif value is not None:
+            setattr(nested, self.name, value)
 
 
 def is_transformer_shared_field(config_cls: type, name: str) -> bool:
@@ -150,7 +150,8 @@ class ModelConfig:
         Includes:
         - _target_: Full class path for deserialization
         - _builder_: Full builder class path (serialized from ClassVar)
-        - All dataclass fields, including nested dataclasses
+        - All dataclass fields, including nested dataclasses, except a
+          :class:`TransformerSharedField` that the nested transformer config records
         """
 
         from megatron.training.config.utils import serialize_dataclass
@@ -160,6 +161,14 @@ class ModelConfig:
             skip_fields=frozenset({"pre_wrap_hooks", "post_wrap_hooks"}),
             encode_callables=True,
         )
+        for config_field in dataclass_fields(self):
+            descriptor = inspect.getattr_static(type(self), config_field.name, None)
+            if (
+                isinstance(descriptor, TransformerSharedField)
+                and descriptor.nested_config(self) is not None
+            ):
+                # The nested config's entry records the value; keep one place to read and edit it.
+                result.pop(config_field.name, None)
         result["_builder_"] = self.builder  # Serialize the builder path
         return result
 

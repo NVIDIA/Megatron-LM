@@ -1,5 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+import copy
+import dataclasses
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -210,11 +212,21 @@ class TestHybridModelConfigSetAttr:
         )
         config = HybridModelConfig(transformer=mla, vocab_size=32000)
         assert (config.rotary_base, config.rotary_percent) == (50000.0, 0.5)
-        restored = HybridModelConfig.from_dict(config.as_dict())
+        data = config.as_dict()
+        assert "rotary_base" not in data and "rotary_percent" not in data
+        restored = HybridModelConfig.from_dict(data)
         restored_mla = restored.transformer
         assert (restored_mla.rotary_base, restored_mla.rotary_percent) == (50000.0, 0.5)
         restored.rotary_base = 60000.0
         assert restored_mla.rotary_base == 60000.0
+        # Copies keep nested edits, and explicit values reach MLA even when they equal the defaults.
+        restored_mla.rotary_percent = 0.25
+        assert copy.deepcopy(restored).rotary_percent == 0.25
+        replaced = dataclasses.replace(restored, rotary_base=10000, rotary_percent=1.0)
+        assert (replaced.transformer.rotary_base, replaced.transformer.rotary_percent) == (
+            10000,
+            1.0,
+        )
 
 
 # class TestHybridModelConfigFinalize:

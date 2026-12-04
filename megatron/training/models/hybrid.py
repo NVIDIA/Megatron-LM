@@ -74,9 +74,10 @@ class HybridModelConfig(ModelConfig):
     """
     # HybridModel with no attention has no need for position embeddings, so none is default
     position_embedding_type: Literal["learned_absolute", "rope", "none"] = "none"
-    # An MLA transformer config declares these too; then they are views of its values.
-    rotary_percent: float = TransformerSharedField(1.0)
-    rotary_base: int = TransformerSharedField(10000)
+    # An MLA transformer config declares these too; then they are views of its values and None
+    # keeps them. Otherwise None selects 1.0 and 10000.
+    rotary_percent: float | None = TransformerSharedField(1.0)
+    rotary_base: int | None = TransformerSharedField(10000)
     seq_len_interpolation_factor: float | None = None
     make_vocab_size_divisible_by: int = 128
     hybrid_stack_spec: ModuleSpec | None = None

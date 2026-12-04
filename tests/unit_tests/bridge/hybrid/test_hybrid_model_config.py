@@ -14,6 +14,7 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/tests/unit_tests/models/hybrid/test_hybrid_model_config.py
 # Source license: Apache-2.0.
 
+import copy
 import re
 from dataclasses import dataclass, fields
 from unittest.mock import Mock, patch
@@ -388,6 +389,24 @@ class TestMLAConfig:
 
         config.transformer.rotary_base = 30_000.0
         assert config.rotary_base == 30_000.0
+
+    def test_deepcopy_keeps_nested_rotary_edits_of_an_mla_transformer(self) -> None:
+        """The non-MLA config class may nest an MLA transformer config, which then holds the values."""
+        config = BridgeHybridModelConfig(
+            transformer=_mla_transformer(rotary_base=50_000.0, rotary_percent=0.5),
+            vocab_size=256,
+            hybrid_layer_pattern="*E*E",
+        )
+        config.transformer.rotary_base = 60_000.0
+        config.transformer.rotary_percent = 0.25
+
+        copied = copy.deepcopy(config)
+
+        assert (copied.rotary_base, copied.rotary_percent) == (60_000.0, 0.25)
+        assert (copied.transformer.rotary_base, copied.transformer.rotary_percent) == (
+            60_000.0,
+            0.25,
+        )
 
     def test_rotary_settings_are_stored_only_on_the_transformer(self) -> None:
         """The outer names are constructor arguments, so only the nested config is serialized and overridden."""

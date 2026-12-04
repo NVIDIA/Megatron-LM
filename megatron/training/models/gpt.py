@@ -206,9 +206,10 @@ class GPTModelConfig(ModelConfig):
     parallel_output: bool = True
     share_embeddings_and_output_weights: bool = False
     position_embedding_type: Literal["learned_absolute", "rope", "mrope", "yarn", "none"] = "learned_absolute"
-    # An MLA transformer config declares these too; then they are views of its values.
-    rotary_percent: float = TransformerSharedField(1.0)
-    rotary_base: int = TransformerSharedField(10000)
+    # An MLA transformer config declares these too; then they are views of its values and None
+    # keeps them. Otherwise None selects 1.0 and 10000.
+    rotary_percent: float | None = TransformerSharedField(1.0)
+    rotary_base: int | None = TransformerSharedField(10000)
     rope_scaling: bool = False
     rope_scaling_factor: float = 8.0
     scatter_embedding_sequence_parallel: bool = True
