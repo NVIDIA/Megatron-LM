@@ -16,6 +16,24 @@ import yaml
 ROOT = Path(__file__).parents[2]
 
 
+def _bucket_entries(products: list[dict]) -> list[dict]:
+    """Expand recipe products as .github/scripts/unit_test_buckets.jq does.
+
+    Args:
+        products: Recipe products, each with ``test_case`` and an optional ``shards``.
+
+    Returns:
+        One ``{"bucket"}`` per test case, or one ``{"bucket", "shard": "K/N"}`` per shard.
+    """
+    return [
+        {"bucket": case, **({"shard": f"{number}/{count}"} if count > 1 else {})}
+        for product in products
+        for count in (product.get("shards", 1),)
+        for case in product["test_case"]
+        for number in range(1, count + 1)
+    ]
+
+
 def _step(workflow: str, job: str, step_id: str) -> dict:
     document = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
     return next(step for step in document["jobs"][job]["steps"] if step.get("id") == step_id)
@@ -67,12 +85,20 @@ def shell_environment(tmp_path: Path) -> dict[str, str]:
         "subprocess.run(['jq', sys.argv[3]], input=json.dumps(recipe), text=True, check=True)\n"
     )
     yq.chmod(0o755)
-    for platform in ("h100", "gb200"):
-        relative = Path("tests/test_utils/recipes") / platform / "unit-tests.yaml"
+    for relative in (
+        Path("tests/test_utils/recipes/h100/unit-tests.yaml"),
+        Path("tests/test_utils/recipes/gb200/unit-tests.yaml"),
+        Path(".github/scripts/unit_test_buckets.jq"),
+    ):
         destination = tmp_path / relative
-        destination.parent.mkdir(parents=True)
+        destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / relative, destination)
-    return {"PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}"}
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    shutil.copyfile(
+        ROOT / ".github/scripts/unit_test_buckets.jq", runner_temp / "unit_test_buckets.jq"
+    )
+    return {"PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(runner_temp)}
 
 
 @pytest.mark.parametrize(
@@ -134,13 +160,12 @@ def test_producer_consumes_the_actual_build_matrix(
                 / "unit-tests.yaml"
             ).read_text()
         )
-        buckets = [
-            case
-            for product in recipe["products"]
-            if product.get("testmon") is not False
-            for case in product["test_case"]
-        ]
-        assert [entry["bucket"] for entry in entries] == buckets
+        buckets = _bucket_entries(
+            [product for product in recipe["products"] if product.get("testmon") is not False]
+        )
+        assert [
+            {key: entry[key] for key in ("bucket", "shard") if key in entry} for entry in entries
+        ] == buckets
         assert all(
             entry["runner"] == runner and entry["image"] == f"{registry}/megatron-lm:{sha}-{cloud}"
             for entry in entries
@@ -169,6 +194,690 @@ def test_producer_filters_recipe_opt_out(tmp_path, shell_environment):
         assert [entry["bucket"] for entry in json.loads(outputs["matrix"])] == expected_buckets
         for product in products:
             product["testmon"] = False
+
+
+def _render(template: str, **context) -> str:
+    """Render the GitHub expressions of a workflow string, e.g. a job name.
+
+    Args:
+        template: Text with ``${{ expression }}`` parts that use ``&&``, ``||`` and ``format``.
+        **context: The expression contexts, e.g. ``matrix``.
+
+    Returns:
+        The rendered text.
+    """
+    names = {"format": lambda pattern, *values: pattern.format(*values), **context}
+
+    def evaluate(expression: str) -> str:
+        """Evaluate one GitHub expression with Python's boolean operators."""
+        expression = expression.replace("&&", " and ").replace("||", " or ")
+        return str(eval(expression, {"__builtins__": {}}, names))
+
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda match: evaluate(match[1]), template)
+
+
+def _matrix(entry: dict) -> SimpleNamespace:
+    """Expose a matrix entry like GitHub does, where a missing field is null.
+
+    Args:
+        entry: One matrix entry.
+
+    Returns:
+        A namespace with ``bucket``, ``shard`` and ``platform``.
+    """
+    return SimpleNamespace(**{"shard": None, "platform": None, **entry})
+
+
+def test_sharded_products_run_as_one_uniquely_named_job_per_shard(tmp_path, shell_environment):
+    """The workflow jq expands ``shards: N`` into N named jobs and N Testmon baselines."""
+    recipe = tmp_path / "tests/test_utils/recipes/h100/unit-tests.yaml"
+    recipe.write_text(
+        json.dumps(
+            {
+                "products": [
+                    {"test_case": ["a.py"]},
+                    {"test_case": ["b.py"], "shards": 2},
+                    {"test_case": ["c.py"], "shards": 1},
+                    {"test_case": ["d.py"], "shards": 3, "testmon": False},
+                ]
+            }
+        )
+    )
+    parser = _step("cicd-main.yml", "cicd-parse-unit-tests", "parse-unit-tests")
+    result, outputs = _run(parser["run"], tmp_path, shell_environment)
+    assert result.returncode == 0, result.stderr
+    entries = json.loads(outputs["unit-tests"])
+    assert entries == [
+        {"bucket": "a.py"},
+        {"bucket": "b.py", "shard": "1/2"},
+        {"bucket": "b.py", "shard": "2/2"},
+        {"bucket": "c.py"},
+        {"bucket": "d.py", "shard": "1/3", "mode": "testmon-disabled"},
+        {"bucket": "d.py", "shard": "2/3", "mode": "testmon-disabled"},
+        {"bucket": "d.py", "shard": "3/3", "mode": "testmon-disabled"},
+    ]
+    workflow = yaml.safe_load((ROOT / ".github/workflows/_unit-tests.yml").read_text())
+    names = [_render(workflow["jobs"]["run"]["name"], matrix=_matrix(e)) for e in entries]
+    assert names == [
+        "a.py",
+        "b.py [1/2]",
+        "b.py [2/2]",
+        "c.py",
+        "d.py [1/3]",
+        "d.py [2/3]",
+        "d.py [3/3]",
+    ]
+    run = workflow["jobs"]["run"]["steps"][-1]["with"]
+    assert run["test_case"] == "${{ matrix.bucket }}"
+    assert run["unit_test_shard"] == "${{ matrix.shard || '' }}"
+
+    producer = _step("populate-build-cache.yml", "parse-unit-tests", "matrix")
+    result, outputs = _run(
+        producer["run"],
+        tmp_path,
+        {
+            **shell_environment,
+            "BUILDS": json.dumps(
+                {"include": [{"cloud": "aws-h100", "registry": "r", "runner": "h"}]}
+            ),
+            "SOURCE_SHA": "a" * 40,
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    baselines = json.loads(outputs["matrix"])
+    assert [(entry["bucket"], entry.get("shard")) for entry in baselines] == [
+        ("a.py", None),
+        ("b.py", "1/2"),
+        ("b.py", "2/2"),
+        ("c.py", None),
+    ]
+    populate = yaml.safe_load((ROOT / ".github/workflows/populate-build-cache.yml").read_text())
+    job = populate["jobs"]["populate-testmon-cache"]
+    assert [_render(job["name"], matrix=_matrix(entry)) for entry in baselines] == [
+        "Testmon dgx_h100 / a.py",
+        "Testmon dgx_h100 / b.py [1/2]",
+        "Testmon dgx_h100 / b.py [2/2]",
+        "Testmon dgx_h100 / c.py",
+    ]
+    assert job["steps"][-1]["with"]["unit_test_shard"] == "${{ matrix.shard || '' }}"
+
+    for invalid in (0, 1.5, "2"):
+        recipe.write_text(json.dumps({"products": [{"test_case": ["x.py"], "shards": invalid}]}))
+        result, outputs = _run(parser["run"], tmp_path, shell_environment)
+        assert result.returncode != 0
+        assert "shards must be a positive integer" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("platform", "sharded"),
+    [("h100", {"tests/unit_tests/a2a_overlap/test_schedule_chunk_1f1b.py": 2}), ("gb200", {})],
+)
+def test_recipe_job_names_are_unique(tmp_path, shell_environment, platform, sharded):
+    """The real recipes render unique job names, with the expected sharded buckets."""
+    suffix = "" if platform == "h100" else "-gb200"
+    parser = _step("cicd-main.yml", f"cicd-parse-unit-tests{suffix}", "parse-unit-tests")
+    result, outputs = _run(parser["run"], tmp_path, shell_environment)
+    assert result.returncode == 0, result.stderr
+    entries = json.loads(outputs[f"unit-tests{suffix}"])
+    workflow = yaml.safe_load((ROOT / ".github/workflows/_unit-tests.yml").read_text())
+    names = [_render(workflow["jobs"]["run"]["name"], matrix=_matrix(e)) for e in entries]
+    assert len(names) == len(set(names))
+    shards = {}
+    for entry in entries:
+        if "shard" in entry:
+            shards.setdefault(entry["bucket"], []).append(entry["shard"])
+    assert shards == {
+        bucket: [f"{number}/{count}" for number in range(1, count + 1)]
+        for bucket, count in sharded.items()
+    }
+
+
+def test_action_hands_the_bucket_shard_to_the_container(tmp_path):
+    """The action writes the shard for run_ci_test.sh and keys Testmon by it."""
+    action = yaml.safe_load((ROOT / ".github/actions/action.yml").read_text())
+    assert action["inputs"]["unit_test_shard"]["default"] == ""
+    steps = {step["name"]: step for step in action["runs"]["steps"]}
+    write = steps["Select unit-test bucket shard"]
+    names = list(steps)
+    assert names.index("Select unit-test bucket shard") < names.index("Run main script")
+    shard_file = tmp_path / "assets_dir/unit-test-shard"
+    for shard, expected in (("2/2", "2/2\n"), ("", None)):
+        result, _ = _run(write["run"], tmp_path, {"BUCKET_SHARD": shard})
+        assert result.returncode == 0, result.stderr
+        assert (shard_file.read_text() if shard_file.exists() else None) == expected
+    identity = steps["Compute unit Testmon cache identity"]
+    assert identity["env"]["BUCKET_SHARD"] == "${{ inputs.unit_test_shard }}"
+    assert '${BUCKET_SHARD:+--shard "$BUCKET_SHARD"}' in identity["run"]
+    plan = steps["Validate CPU unit Testmon plan"]
+    assert plan["env"]["BUCKET_SHARD"] == "${{ inputs.unit_test_shard }}"
+    assert '${BUCKET_SHARD:+--shard "$BUCKET_SHARD"}' in plan["run"]
+    label = steps["Check result"]["env"]["TEST_LABEL"]
+    inputs = SimpleNamespace(test_case="tests/unit_tests/x.py", unit_test_shard="1/2")
+    assert _render(label, inputs=inputs) == "tests/unit_tests/x.py [1/2]"
+    inputs.unit_test_shard = ""
+    assert _render(label, inputs=inputs) == "tests/unit_tests/x.py"
+
+
+def test_empty_selection_evidence_is_required_for_every_shard(tmp_path):
+    """Skipping coverage needs an empty CPU plan from every shard of a bucket."""
+    coverage = _step("cicd-main.yml", "Coverage", "coverage")
+    bucket = "tests/unit_tests/test_example.py"
+    buckets = [{"bucket": bucket, "shard": "1/2"}, {"bucket": bucket, "shard": "2/2"}]
+    for shard in ("1/2", "2/2"):
+        directory = tmp_path / f"unit-test-plan-{shard.replace('/', '-')}"
+        directory.mkdir()
+        (directory / "plan.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "source_sha": "a" * 40,
+                    "bucket": bucket,
+                    "shard": shard,
+                    "platform": "dgx_h100",
+                    "mode": "selected",
+                    "phases": {"prod": [], "experimental": []},
+                }
+            )
+        )
+        environment = {
+            "SELECTIVE": "true",
+            "H100_BUCKETS": json.dumps(buckets),
+            "GB200_BUCKETS": "[]",
+            "SOURCE_SHA": "a" * 40,
+        }
+        result, outputs = _run(coverage["run"], tmp_path, environment)
+        if shard == "1/2":
+            assert result.returncode != 0
+            assert "Missing CPU selection evidence" in result.stderr
+        else:
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert outputs == {"has_coverage": "false"}
+
+
+PRE_SHARD_BUCKETS = ("tests/unit_tests/a/**/*.py", "tests/unit_tests/test_b.py")
+PRE_SHARD_CLI = {
+    "testmon_cache.py": (
+        '    identity_parser.add_argument("--shard", default="", help="Bucket shard <k>/<N>, if any")\n',
+        ", shard=args.shard\n",
+    ),
+    "testmon_selector.py": (
+        '        child.add_argument("--shard", default="", help="Bucket shard <k>/<N>, if any")\n',
+        "                shard=args.shard,\n",
+        "        shard=args.shard,\n",
+    ),
+}
+
+
+def _pre_shard_tree(root: Path) -> Path:
+    """Build a checkout like a Testmon baseline tree from before bucket shards.
+
+    A prepared PR checkout (testmon-checkout) restores the PR's changes on the latest Testmon
+    baseline, whose helpers can predate this workflow. The helpers here are the current ones
+    without their ``--shard`` options, so, like the pre-shard CLI, they reject ``--shard``;
+    the tree also has no .github/scripts/unit_test_buckets.jq.
+
+    Args:
+        root: Directory to build the tree in.
+
+    Returns:
+        The tree's root.
+    """
+    unit_tests = root / "tests/unit_tests"
+    unit_tests.mkdir(parents=True)
+    for script in (
+        "testmon_cache.py",
+        "testmon_selector.py",
+        "testmon_plan.py",
+        "testmon_mandatory.py",
+        "find_test_cases.py",
+    ):
+        source = (ROOT / "tests/unit_tests" / script).read_text()
+        for line in PRE_SHARD_CLI.get(script, ()):
+            assert source.count(line) == 1, (script, line)
+            source = source.replace(line, "\n" if line.startswith(",") else "")
+        (unit_tests / script).write_text(source)
+    (unit_tests / "testmon_mandatory_tests.yaml").write_text("mappings: []\n")
+    dataset = root / "tests/test_utils/python_scripts/download_unit_tests_dataset.py"
+    dataset.parent.mkdir(parents=True)
+    dataset.write_text("")
+    for platform in ("h100", "gb200"):
+        recipe = root / f"tests/test_utils/recipes/{platform}/unit-tests.yaml"
+        recipe.parent.mkdir(parents=True)
+        recipe.write_text(
+            json.dumps({"products": [{"test_case": [case]} for case in PRE_SHARD_BUCKETS]})
+        )
+    return root
+
+
+def test_pre_shard_tree_rejects_the_shard_option(tmp_path):
+    """Control: the fixture's helpers reject --shard, as the helpers before bucket shards did."""
+    tree = _pre_shard_tree(tmp_path / "old")
+    base = [sys.executable, "tests/unit_tests/testmon_cache.py", "identity"]
+    base += ["--bucket", "tests/unit_tests/a/**/*.py", "--platform", "dgx_h100"]
+    base += ["--output", str(tmp_path / "identity.json")]
+    assert subprocess.run(base, cwd=tree, capture_output=True).returncode == 0
+    rejected = subprocess.run([*base, "--shard", "1/2"], cwd=tree, capture_output=True, text=True)
+    assert rejected.returncode == 2
+    assert "unrecognized arguments: --shard" in rejected.stderr
+
+
+def test_new_planner_plans_unsharded_buckets_on_a_pre_shard_tree(tmp_path, monkeypatch):
+    """The CPU planner saved from the PR runs the restored baseline tree's helpers."""
+    old = _pre_shard_tree(tmp_path / "old")
+    new = tmp_path / "new"
+    planner = Path(".github/scripts/select_unit_tests.py")
+    for relative in (planner, Path("tests/test_utils/recipes/h100/unit-tests.yaml")):
+        (new / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / relative, new / relative)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    pr_files = tmp_path / "pr-files"
+    pr_files.mkdir()
+    (pr_files / "changed-files").write_text("")
+    (pr_files / "metadata.json").write_text(
+        json.dumps({"tested_sha": "a" * 40, "changed_paths": 0})
+    )
+    buckets = [{"bucket": case} for case in PRE_SHARD_BUCKETS]
+    environment = {
+        "BUCKETS": json.dumps(buckets),
+        "RECIPE_PLATFORM": "dgx_h100",
+        "SOURCE_SHA": "a" * 40,
+        "TARGET_BRANCH": "main",
+        "TESTMON_GENERATION": "",
+        "TESTMON_BASE_SHA": "",
+        "PR_FILES_DIR": str(pr_files),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+    }
+    workflow = yaml.safe_load((ROOT / ".github/workflows/_unit-tests.yml").read_text())
+    save = next(
+        step for step in workflow["jobs"]["select"]["steps"] if step["name"] == "Save CPU planner"
+    )
+    subprocess.run(
+        ["bash", "-eu", "-c", save["run"]], cwd=new, env={**os.environ, **environment}, check=True
+    )
+    spec = importlib.util.spec_from_file_location("pre_shard_planner", runner_temp / planner.name)
+    selector = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(selector)
+    monkeypatch.chdir(old)
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    restored = []
+
+    def actions(operation, *args):
+        """Miss every cache restore, as for a bucket without a published baseline."""
+        assert operation == "restore", "a full plan uploads nothing"
+        restored.append(args[1])
+        Path(args[3]).write_text("")
+
+    monkeypatch.setattr(selector, "_actions", actions)
+    selector.main()
+    outputs = dict(line.split("=", 1) for line in (tmp_path / "outputs").read_text().splitlines())
+    assert json.loads(outputs["matrix"]) == [
+        {**entry, "mode": "full", "plan_artifact": ""} for entry in buckets
+    ]
+    assert outputs["has_tests"] == "true"
+    assert len(restored) == len(buckets)
+
+
+def _canned_plan(bucket: str, shard: str, mode: str, files: list[str]) -> dict:
+    """Build the plan testmon_selector.py writes for one matrix entry.
+
+    Args:
+        bucket: The recipe bucket.
+        shard: The bucket shard ``"<k>/<N>"``, or an empty string.
+        mode: ``selected`` or ``full``.
+        files: Files a selection selects, the same in every phase as select() plans them.
+
+    Returns:
+        The plan.
+    """
+    plan = {
+        "schema": 1,
+        "source_sha": "a" * 40,
+        "bucket": bucket,
+        "platform": "dgx_h100",
+        "mode": mode,
+        "reason": "no valid compatible main baseline",
+        "phases": {},
+    }
+    if shard:
+        plan["shard"] = shard
+    if mode == "selected":
+        plan.update(
+            reason="selected", phases={"prod": files, "experimental": files}, mandatory_files=[]
+        )
+    return plan
+
+
+def _plan_canned_selections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plans: list[dict],
+    disabled: str,
+    generations: dict[tuple[str, str], str],
+) -> tuple[list[dict], dict[str, dict]]:
+    """Run the CPU planner, answering each selector call with its canned plan.
+
+    Args:
+        tmp_path: Working directory of the planner.
+        monkeypatch: Patches the environment and the planner's helpers.
+        plans: One plan per selected matrix entry, in matrix order.
+        disabled: A bucket the recipe opts out of Testmon, added last to the matrix input.
+        generations: The main generation each ``(bucket, shard)`` restores; others restore
+            ``200-1``.
+
+    Returns:
+        The GPU matrix, and each uploaded plan by artifact name.
+    """
+    by_entry = {(plan["bucket"], plan.get("shard", "")): plan for plan in plans}
+    buckets = [
+        *({"bucket": bucket, **({"shard": shard} if shard else {})} for bucket, shard in by_entry),
+        {"bucket": disabled},
+    ]
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    (runner_temp / "unit-tests.yaml").write_text(
+        json.dumps({"products": [{"test_case": [disabled], "testmon": False}]})
+    )
+    environment = {
+        "BUCKETS": json.dumps(buckets),
+        "RECIPE_PLATFORM": "dgx_h100",
+        "SOURCE_SHA": "a" * 40,
+        "TARGET_BRANCH": "main",
+        "TESTMON_GENERATION": "",
+        "PR_FILES_DIR": str(tmp_path / "pr-files"),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+    }
+    for key, value in environment.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(tmp_path)
+    spec = importlib.util.spec_from_file_location(
+        "select_unit_tests", ROOT / ".github/scripts/select_unit_tests.py"
+    )
+    selector = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(selector)
+    uploads, prefixes = {}, {}
+
+    def python(script, args):
+        """Return the entry's cache identity, or write the selector's canned plan for it."""
+        options = dict(zip(args[1::2], args[2::2]))
+        entry = (options["--bucket"], options.get("--shard", ""))
+        if script == "testmon_cache.py":
+            prefix = f"prefix-{len(prefixes)}-"
+            prefixes[prefix] = entry
+            return {"cache_prefix": prefix}
+        plan = by_entry[entry]
+        output = Path(options["--output"])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(plan, sort_keys=True, indent=2) + "\n")
+        has_tests = plan["mode"] == "full" or any(plan["phases"].values())
+        return {"mode": plan["mode"], "has_tests": str(has_tests).lower()}
+
+    def actions(operation, *args):
+        """Restore the entry's generation by prefix and record each uploaded plan."""
+        if operation == "restore":
+            _, _, prefix, key_file = args
+            Path(key_file).write_text(prefix + generations.get(prefixes[prefix], "200-1"))
+        else:
+            name, plan, _ = args
+            uploads[name] = json.loads(Path(plan).read_text())
+
+    monkeypatch.setattr(selector, "_python", python)
+    monkeypatch.setattr(selector, "_actions", actions)
+    selector.main()
+    outputs = dict(line.split("=", 1) for line in (tmp_path / "outputs").read_text().splitlines())
+    assert outputs["has_tests"] == str(bool(json.loads(outputs["matrix"]))).lower()
+    return json.loads(outputs["matrix"]), uploads
+
+
+@pytest.mark.parametrize("other_shard", ["empty", "full", "older-generation"])
+def test_planner_decides_the_shards_of_a_bucket_together(
+    tmp_path, monkeypatch, caplog, other_shard
+):
+    """No shard job is skipped while another shard of its bucket selects files or runs full.
+
+    Shard 1's baseline selects a file. Shard 2's selects nothing, has no usable baseline, or
+    selects nothing from an older main generation. Unsharded buckets keep the selector's plans,
+    uploads and matrix entries as they are, whatever generation they restored.
+    """
+    sharded = "tests/unit_tests/a2a_overlap/test_schedule_chunk_1f1b.py"
+    disabled = "tests/unit_tests/test_opt_out.py"
+    selected = "tests/unit_tests/test_selected.py"
+    unsharded = [
+        _canned_plan(selected, "", "selected", [selected]),
+        _canned_plan("tests/unit_tests/test_empty.py", "", "selected", []),
+        _canned_plan("tests/unit_tests/test_full.py", "", "full", []),
+    ]
+    shards = [
+        _canned_plan(sharded, "1/2", "selected", [sharded]),
+        _canned_plan(sharded, "2/2", "full" if other_shard == "full" else "selected", []),
+    ]
+    generations = {("tests/unit_tests/test_empty.py", ""): "100-1"}
+    if other_shard == "older-generation":
+        generations[sharded, "2/2"] = "100-1"
+    with caplog.at_level("INFO"):
+        matrix, uploads = _plan_canned_selections(
+            tmp_path, monkeypatch, [*unsharded, *shards], disabled, generations
+        )
+
+    shard_full = other_shard != "empty"
+    shard_mode = "full" if shard_full else "preselected"
+    assert [(entry["bucket"], entry.get("shard", ""), entry["mode"]) for entry in matrix] == [
+        (selected, "", "preselected"),
+        ("tests/unit_tests/test_full.py", "", "full"),
+        (sharded, "1/2", shard_mode),
+        (sharded, "2/2", shard_mode),
+        (disabled, "", "testmon-disabled"),
+    ]
+    uploaded = {(plan["bucket"], plan.get("shard", "")): plan for plan in uploads.values()}
+    for plan in unsharded:
+        expected = plan if plan["mode"] == "selected" else None
+        assert uploaded.get((plan["bucket"], "")) == expected
+    artifacts = {
+        (entry["bucket"], entry.get("shard", "")): entry.get("plan_artifact") for entry in matrix
+    }
+    for shard in ("1/2", "2/2"):
+        if shard_full:
+            assert (sharded, shard) not in uploaded
+            assert artifacts[sharded, shard] == ""
+        else:
+            assert uploaded[sharded, shard]["phases"] == {
+                "prod": [sharded],
+                "experimental": [sharded],
+            }
+            assert uploads[artifacts[sharded, shard]] is uploaded[sharded, shard]
+    assert ("no usable baseline" in caplog.text) == (other_shard == "full")
+    assert ("different main generations" in caplog.text) == (other_shard == "older-generation")
+    summary = (tmp_path / "summary").read_text()
+    summary_mode = "full" if shard_full else "selected"
+    assert f"| `{sharded}` [2/2] | {summary_mode} | true |" in summary
+
+
+def _parse_step(job: str) -> dict:
+    """Return the steps of a unit-test parse job, by name.
+
+    Args:
+        job: ``cicd-parse-unit-tests`` or ``cicd-parse-unit-tests-gb200``.
+
+    Returns:
+        The job's steps keyed by name.
+    """
+    document = yaml.safe_load((ROOT / ".github/workflows/cicd-main.yml").read_text())
+    return {step["name"]: step for step in document["jobs"][job]["steps"]}
+
+
+@pytest.mark.parametrize(
+    ("job", "output"),
+    [("cicd-parse-unit-tests", "unit-tests"), ("cicd-parse-unit-tests-gb200", "unit-tests-gb200")],
+)
+def test_parse_step_keeps_its_matrix_definition_across_the_checkout_restore(
+    tmp_path, shell_environment, job, output
+):
+    """The parse step expands the restored tree's recipe with the PR's saved jq definition."""
+    if shutil.which("jq") is None:
+        pytest.skip("Workflow shell validation requires jq")
+    steps = _parse_step(job)
+    names = list(steps)
+    assert (
+        names.index("Checkout")
+        < names.index("Save unit-test matrix definition")
+        < names.index("Restore prepared unit-test checkout")
+        < names.index("Parse unit tests")
+    )
+    old = _pre_shard_tree(tmp_path / "old")
+    runner_temp = tmp_path / "empty-runner-temp"
+    runner_temp.mkdir()
+    environment = {**shell_environment, "RUNNER_TEMP": str(runner_temp)}
+    result, _ = _run(steps["Parse unit tests"]["run"], old, environment)
+    assert result.returncode != 0, "without the saved definition the restored tree cannot parse"
+    result, _ = _run(steps["Save unit-test matrix definition"]["run"], tmp_path, environment)
+    assert result.returncode == 0, result.stderr
+    result, outputs = _run(steps["Parse unit tests"]["run"], old, environment)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(outputs[output]) == [{"bucket": case} for case in PRE_SHARD_BUCKETS]
+
+
+@pytest.mark.parametrize("tree", ["pre-shard", "current"])
+def test_action_helpers_get_the_shard_option_only_for_a_sharded_bucket(tmp_path, tree):
+    """The identity and plan steps run the restored tree's helpers, which may predate shards."""
+    action = yaml.safe_load((ROOT / ".github/actions/action.yml").read_text())
+    steps = {step["name"]: step for step in action["runs"]["steps"]}
+    if tree == "pre-shard":
+        root = _pre_shard_tree(tmp_path / "tree")
+        shard = ""
+    else:
+        root = tmp_path / "tree"
+        for relative in (
+            "tests/unit_tests/testmon_cache.py",
+            "tests/unit_tests/testmon_selector.py",
+            "tests/unit_tests/testmon_plan.py",
+            "tests/unit_tests/shard_selection.py",
+            "tests/test_utils/python_scripts/download_unit_tests_dataset.py",
+        ):
+            (root / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / relative, root / relative)
+        shard = "2/2"
+    bucket = "tests/unit_tests/a/**/*.py"
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    plan = root / "assets_dir/testmon/plan.json"
+    plan.parent.mkdir(parents=True)
+    plan.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "source_sha": "a" * 40,
+                "bucket": bucket,
+                "platform": "dgx_h100",
+                **({"shard": shard} if shard else {}),
+                "mode": "selected",
+                "phases": {"prod": [], "experimental": []},
+                "mandatory_files": [],
+            }
+        )
+    )
+    stubs = "\n".join(
+        (
+            'docker() { [[ "$1 $2" == "image inspect" ]]; return 1; }',
+            'sudo() { [[ "$*" == "rm -rf -- assets_dir/testmon" ]]; }',
+            'python() { "$TEST_PYTHON" "$@"; }',
+            "git() { echo " + "a" * 40 + "; }",
+        )
+    )
+    environment = {
+        **os.environ,
+        "TEST_PYTHON": sys.executable,
+        "BUCKET": bucket,
+        "BUCKET_SHARD": shard,
+        "RECIPE_PLATFORM": "dgx_h100",
+        "TARGET_BRANCH": "main",
+        "SUITE_TAG": "latest",
+        "CONTAINER_IMAGE": "image:latest",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+    }
+    for name in ("Compute unit Testmon cache identity", "Validate CPU unit Testmon plan"):
+        result = subprocess.run(
+            ["bash", "-e", "-u", "-o", "pipefail"],
+            input=stubs + "\n" + steps[name]["run"],
+            cwd=root,
+            env=environment,
+            text=True,
+            capture_output=True,
+        )
+        assert result.returncode == 0, name + ": " + result.stdout + result.stderr
+    identity = json.loads((runner_temp / "unit-testmon-identity.json").read_text())
+    assert identity["compatibility"].get("shard", "") == shard
+    selected = root / "assets_dir/testmon/.testmon-work/prod/selected-tests"
+    assert selected.read_text() == ""
+
+
+@pytest.mark.parametrize("tree", ["pre-shard", "current"])
+def test_publisher_recomputes_the_key_with_the_landed_commits_helpers(tmp_path, tree):
+    """Republishing a commit from before bucket shards must not pass it --shard."""
+    if shutil.which("jq") is None:
+        pytest.skip("Workflow shell validation requires jq")
+    if tree == "pre-shard":
+        root = _pre_shard_tree(tmp_path / "tree")
+        shard = ""
+    else:
+        root = tmp_path / "tree"
+        for relative in (
+            "tests/unit_tests/testmon_cache.py",
+            "tests/unit_tests/shard_selection.py",
+            "tests/test_utils/python_scripts/download_unit_tests_dataset.py",
+        ):
+            (root / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / relative, root / relative)
+        shard = "1/2"
+    spec = importlib.util.spec_from_file_location(
+        f"landed_testmon_cache_{tree}", root / "tests/unit_tests/testmon_cache.py"
+    )
+    landed = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(landed)
+    bucket = "tests/unit_tests/a/**/*.py"
+    arguments = {"shard": shard} if shard else {}
+    identity = landed.cache_identity(root, bucket, "dgx_h100", **arguments)
+    manifest = root / "assets_dir/testmon/manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(
+        json.dumps(
+            {
+                "source_ref": "refs/heads/main",
+                "source_sha": "b" * 40,
+                "generation": "123-1",
+                "identity": identity["compatibility"],
+            }
+        )
+    )
+    document = yaml.safe_load((ROOT / ".github/workflows/publish-testmon-cache.yml").read_text())
+    step = next(s for s in document["jobs"]["publish"]["steps"] if s.get("id") == "validate")
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    script = "\n".join(
+        ('python3() { [[ "$2" == identity ]] || return 0; "$TEST_PYTHON" "$@"; }', step["run"])
+    )
+    result, outputs = _run(
+        script,
+        root,
+        {
+            "TEST_PYTHON": sys.executable,
+            "ARTIFACT": identity["cache_prefix"] + "1",
+            "SOURCE_SHA": "b" * 40,
+            "GENERATION": "123-1",
+            "RUNNER_TEMP": str(runner_temp),
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert outputs["key"] == identity["cache_prefix"] + "123-1"
 
 
 def test_producer_rejects_an_unsupported_built_platform(
@@ -230,14 +939,13 @@ def test_producer_publishes_one_h100_testmon_baseline_for_aws_and_gcp_builds(
         recipe = yaml.safe_load(
             (ROOT / "tests/test_utils/recipes" / bucket_file / "unit-tests.yaml").read_text()
         )
-        expected_buckets = [
-            case
-            for product in recipe["products"]
-            if product.get("testmon") is not False
-            for case in product["test_case"]
-        ]
+        expected_buckets = _bucket_entries(
+            [product for product in recipe["products"] if product.get("testmon") is not False]
+        )
         entries = [entry for entry in matrix if entry["platform"] == platform]
-        assert [entry["bucket"] for entry in entries] == expected_buckets
+        assert [
+            {key: entry[key] for key in ("bucket", "shard") if key in entry} for entry in entries
+        ] == expected_buckets
         assert all(
             entry["runner"] == runner
             and entry["image"] == f"{registry}/megatron-lm:{source_sha}-{cloud}"
@@ -1014,16 +1722,13 @@ def test_cpu_selection_controls_gpu_execution_and_coverage(tmp_path, shell_envir
             (ROOT / "tests/test_utils/recipes" / platform / "unit-tests.yaml").read_text()
         )
         # Recipe opt-outs stay full in merge groups, which otherwise record baselines.
-        assert json.loads(parsed[output]) == [
-            {"bucket": case}
-            for product in recipe["products"]
-            if product.get("testmon") is not False
-            for case in product["test_case"]
-        ] + [
-            {"bucket": case, "mode": "testmon-disabled"}
-            for product in recipe["products"]
-            if product.get("testmon") is False
-            for case in product["test_case"]
+        assert json.loads(parsed[output]) == _bucket_entries(
+            [product for product in recipe["products"] if product.get("testmon") is not False]
+        ) + [
+            {**entry, "mode": "testmon-disabled"}
+            for entry in _bucket_entries(
+                [product for product in recipe["products"] if product.get("testmon") is False]
+            )
         ]
     assert restore["env"]["BUCKETS"] == "${{ inputs.buckets }}"
     assert workflow[True]["workflow_call"]["inputs"]["buckets"]["required"] is True
@@ -1320,8 +2025,8 @@ for index, entry in enumerate(json.loads(os.environ['BUCKETS'])):
         with pytest.raises(subprocess.CalledProcessError):
             selector.main()
         assert not (tmp_path / "outputs").exists()
-        assert restores == (2 if scenario == "selector-error" else 1)
-        assert len(uploads) == (1 if scenario == "selector-error" else 0)
+        assert restores == (2 if scenario == "selector-error" else len(buckets))
+        assert uploads == []
         return
     selector.main()
     assert restores == len(buckets)
@@ -1390,6 +2095,20 @@ def _plan_with_stubs(
     def python(script: str, args: list[str]) -> dict[str, str]:
         if script == "testmon_cache.py":
             return {"cache_prefix": "prefix-"}
+        plan = Path(args[args.index("--output") + 1])
+        plan.parent.mkdir(parents=True, exist_ok=True)
+        bucket = args[args.index("--bucket") + 1]
+        plan.write_text(
+            json.dumps(
+                {
+                    "bucket": bucket,
+                    "platform": "dgx_h100",
+                    "mode": "full",
+                    "reason": "stub",
+                    "phases": {},
+                }
+            )
+        )
         return {"mode": "full", "has_tests": "true"}
 
     def actions(operation: str, *args: str) -> None:

@@ -1,6 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import collections
 import io
+import json
 import logging
 import os
 import pathlib
@@ -20,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 _STATUS_REQUERY_TIMEOUT_SECONDS = 60.0
 _STATUS_REQUERY_INTERVAL_SECONDS = 5.0
+_EXIT_STATUS_FILE_PATTERN = "status_*.out"
+_CONTAINER_LOG_FILE_PATTERN = "log_*.out"
+_CONTAINER_LOG_TAIL_LINES = 20
 
 
 def is_flaky_failure(concat_allranks_logs: str) -> bool:
@@ -179,8 +184,8 @@ def _requeried_attempt_state(experiment: run.Experiment, job_id: str) -> AppStat
         time.sleep(_STATUS_REQUERY_INTERVAL_SECONDS)
 
 
-def _attempt_state(experiment: run.Experiment, job_id: str) -> AppState:
-    """Returns the attempt's final state, re-querying if the wait did not record one.
+def _nemo_run_attempt_state(experiment: run.Experiment, job_id: str) -> AppState:
+    """Returns nemo-run's final state for the attempt, re-querying if the wait did not record one.
 
     Args:
         experiment: Experiment whose context has exited after running the attempt.
@@ -201,13 +206,195 @@ def _attempt_state(experiment: run.Experiment, job_id: str) -> AppState:
     return _requeried_attempt_state(experiment, job_id)
 
 
+def _attempt_job_dir(experiment: run.Experiment, job_id: str) -> pathlib.Path:
+    """Returns the host directory nemo-run mounts into the attempt's containers as ``/nemo_run``.
+
+    Args:
+        experiment: Experiment that ran the attempt.
+        job_id: Identifier ``Experiment.add`` returned for the attempt's job.
+
+    Returns:
+        The job directory of the attempt's executor.
+    """
+    return pathlib.Path(next(job.executor.job_dir for job in experiment.jobs if job.id == job_id))
+
+
+def _read_exit_code(status_file: pathlib.Path) -> Optional[int]:
+    """Parses the exit code a container recorded in its nemo-run status file.
+
+    nemo-run's Docker executor runs every container as ``bash -c "<task> | tee ...;
+    printf '{"id": ..., "exit_code": "<code>"}' > /nemo_run/status_<container>.out;
+    exit <code>"``, so the file holds the task's own exit code. Cancelling a job
+    writes exit code ``1`` to the same file.
+
+    Args:
+        status_file: Status file in the attempt's job directory.
+
+    Returns:
+        The recorded exit code, or None if the file cannot be read or parsed.
+    """
+    try:
+        return int(json.loads(status_file.read_text())["exit_code"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _container_exit_codes(job_dir: pathlib.Path) -> dict[str, Optional[int]]:
+    """Returns the exit code every container of the attempt recorded, by status file name.
+
+    Args:
+        job_dir: Job directory of the attempt.
+
+    Returns:
+        One entry per status file, None for a file that could not be parsed; empty
+        if no container recorded an exit code, e.g. because it was killed.
+    """
+    return {
+        status_file.name: _read_exit_code(status_file)
+        for status_file in sorted(job_dir.glob(_EXIT_STATUS_FILE_PATTERN))
+    }
+
+
+def _has_exit_codes(exit_codes: dict[str, Optional[int]]) -> bool:
+    """Returns whether every container of the attempt recorded a readable exit code.
+
+    Args:
+        exit_codes: Exit codes the attempt's containers recorded, by status file name.
+
+    Returns:
+        True if there is at least one status file and every one of them parsed.
+    """
+    return bool(exit_codes) and None not in exit_codes.values()
+
+
+def _judge_attempt(nemo_run_state: AppState, exit_codes: dict[str, Optional[int]]) -> AppState:
+    """Returns the attempt's verdict, letting the containers' exit codes overturn a non-success.
+
+    nemo-run judges a Docker job by the container while Docker still lists it, and
+    maps the ``dead`` state, which Docker reports when it fails to remove an exited
+    container, to ``FAILED`` whatever the exit code was. The exit code the task
+    recorded is what tells whether it passed. A ``SUCCEEDED`` state stands, though:
+    nemo-run reports it only for a container that exited with code 0 or whose
+    status file held 0, and a cancel that lands after the container exited can
+    still overwrite that file with exit code 1.
+
+    Args:
+        nemo_run_state: State nemo-run recorded or re-queried for the attempt.
+        exit_codes: Exit codes the attempt's containers recorded, by status file name.
+
+    Returns:
+        ``SUCCEEDED`` if nemo-run reported it or every container recorded exit code 0,
+        ``FAILED`` if any container recorded another code, and nemo-run's state if
+        an exit code is missing.
+    """
+    if nemo_run_state == AppState.SUCCEEDED or not _has_exit_codes(exit_codes):
+        return nemo_run_state
+    if all(exit_code == 0 for exit_code in exit_codes.values()):
+        return AppState.SUCCEEDED
+    return AppState.FAILED
+
+
+def _format_exit_codes(exit_codes: dict[str, Optional[int]]) -> str:
+    """Renders exit codes by status file name for the job log.
+
+    Args:
+        exit_codes: Exit codes the attempt's containers recorded, by status file name.
+
+    Returns:
+        ``<status file>=<exit code>`` pairs, ``unreadable`` for a file that did not
+        parse, or ``none`` if no container recorded an exit code.
+    """
+    if not exit_codes:
+        return "none"
+    return ", ".join(
+        f"{name}={'unreadable' if exit_code is None else exit_code}"
+        for name, exit_code in exit_codes.items()
+    )
+
+
+def _log_attempt_evidence(
+    job_dir: pathlib.Path,
+    nemo_run_state: AppState,
+    exit_codes: dict[str, Optional[int]],
+    verdict: AppState,
+) -> None:
+    """Logs the final-state evidence the attempt was judged by.
+
+    Args:
+        job_dir: Job directory the exit codes were read from.
+        nemo_run_state: State nemo-run recorded or re-queried for the attempt.
+        exit_codes: Exit codes the attempt's containers recorded, by status file name.
+        verdict: State the launcher judged the attempt to have reached.
+    """
+    logger.info(
+        f"Attempt evidence: nemo-run state {nemo_run_state}; container exit codes "
+        f"{_format_exit_codes(exit_codes)}."
+    )
+    if not _has_exit_codes(exit_codes):
+        logger.warning(
+            f"No readable container exit code in {job_dir}; judging the attempt by "
+            f"nemo-run's state {nemo_run_state}."
+        )
+    elif verdict != nemo_run_state:
+        logger.warning(
+            f"nemo-run reported {nemo_run_state}, but the containers' exit codes say "
+            f"{verdict}; judging the attempt by the exit codes."
+        )
+
+
+def _log_container_output_tail(job_dir: pathlib.Path) -> None:
+    """Prints the last lines each container of the attempt wrote to its nemo-run log file.
+
+    The container tees its combined output into ``/nemo_run/log_<container>.out``
+    itself, so the file keeps the final lines, such as the command that failed,
+    even if the streamed Docker log dropped them when the container exited.
+
+    Args:
+        job_dir: Job directory of the attempt.
+    """
+    for log_file in sorted(job_dir.glob(_CONTAINER_LOG_FILE_PATTERN)):
+        try:
+            with open(log_file, "r", errors="replace") as f:
+                tail = list(collections.deque(f, maxlen=_CONTAINER_LOG_TAIL_LINES))
+        except OSError as error:
+            logger.warning(f"Could not read {log_file}: {error}")
+            continue
+        logger.info(f"Last {len(tail)} lines of {log_file.name}:")
+        print("".join(tail), flush=True)
+
+
+def _attempt_state(experiment: run.Experiment, job_id: str) -> AppState:
+    """Returns the attempt's final state, judged by its containers' exit codes when recorded.
+
+    Logs the evidence it judged by, and for an attempt that did not succeed also
+    the tail of each container's own log file.
+
+    Args:
+        experiment: Experiment whose context has exited after running the attempt.
+        job_id: Identifier ``Experiment.add`` returned for the attempt's job.
+
+    Returns:
+        The verdict from the exit codes the attempt's containers recorded, otherwise
+        nemo-run's state, which is non-terminal only if its re-query timed out.
+    """
+    nemo_run_state = _nemo_run_attempt_state(experiment, job_id)
+    job_dir = _attempt_job_dir(experiment, job_id)
+    exit_codes = _container_exit_codes(job_dir)
+    verdict = _judge_attempt(nemo_run_state, exit_codes)
+    _log_attempt_evidence(job_dir, nemo_run_state, exit_codes, verdict)
+    if verdict != AppState.SUCCEEDED:
+        _log_container_output_tail(job_dir)
+    return verdict
+
+
 def _is_retryable_failure(
     attempt_state: AppState, cancelled_as_flaky: bool, concat_allranks_logs: str
 ) -> bool:
     """Returns whether an unsuccessful attempt should restart the whole bucket.
 
     Args:
-        attempt_state: State nemo-run recorded for the attempt.
+        attempt_state: Verdict the launcher reached for the attempt, from its
+            containers' exit codes or nemo-run's state.
         cancelled_as_flaky: Whether the flaky-failure monitor cancelled the attempt.
         concat_allranks_logs: Streamed output and log files of the attempt.
 
@@ -337,9 +524,10 @@ def main(
 
     transformer_bucket = "tests/unit_tests/transformer/**/*.py"
     nonblocking_nccl_bucket = "tests/unit_tests/transformer/test_thd_correctness.py"
+    cuda_graphs_bucket = "tests/unit_tests/transformer/test_cuda_graphs.py"
     if (
         scope == "unit-tests"
-        and test_case in (transformer_bucket, nonblocking_nccl_bucket)
+        and test_case in (transformer_bucket, nonblocking_nccl_bucket, cuda_graphs_bucket)
         and environment == "dev"
         and tag == "latest"
         and platform == "dgx_h100"
@@ -351,7 +539,7 @@ def main(
             # Only this bucket needs it; elsewhere it races PyTorch's watchdog against
             # coalesced collectives, which hangs or segfaults a rank.
             executor.env_vars["TORCH_NCCL_USE_COMM_NONBLOCKING"] = "1"
-        # Both buckets keep the NCCL finalization diagnostics.
+        # All three buckets keep the NCCL finalization diagnostics.
         executor.env_vars["PYTEST_ADDOPTS"] = "-o faulthandler_timeout=600"
         executor.env_vars["TORCH_CPP_LOG_LEVEL"] = "INFO"
         executor.env_vars["NCCL_DEBUG_SUBSYS"] = "INIT,BOOTSTRAP,ENV,DESTROY"
