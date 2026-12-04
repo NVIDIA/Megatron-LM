@@ -30,8 +30,16 @@ from megatron.core.process_groups_config import (
 )
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
-from megatron.core.transformer.utils import is_layer_window_attention
+from megatron.core.transformer.module import (
+    MegatronModule,
+    TwoStageAttentionLayer,
+    estimate_layer_flops,
+)
+from megatron.core.transformer.utils import (
+    capped_causal_attention_fraction,
+    causal_window_max_keys,
+    is_layer_window_attention,
+)
 from megatron.core.typed_torch import apply_module, copy_signature, not_none
 from megatron.core.utils import (
     deprecate_inference_params,
@@ -1904,6 +1912,41 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         raise NotImplementedError("clip_qk is not implemented.")
 
 
+def _self_attention_projection_flops(
+    config: TransformerConfig, total_real_tokens_in_batch: float
+) -> float:
+    """Count the QKV, output and optional gate projections."""
+    hidden = config.hidden_size
+    heads = config.num_attention_heads
+    projection_size = config.kv_channels * heads
+    projection_flops = (
+        4
+        * total_real_tokens_in_batch
+        * projection_size
+        * (hidden + hidden * config.num_query_groups / heads)
+    )
+    if config.attention_output_gate:
+        projection_flops += 2 * total_real_tokens_in_batch * hidden * projection_size
+    return projection_flops
+
+
+def self_attention_flops(
+    config: TransformerConfig,
+    *,
+    total_real_tokens_in_batch: float,
+    seqlen_squared_sum_in_batch: float,
+    layer_number: int | None = None,
+) -> float:
+    """Count projections and causal attention for a standard forward pass."""
+    window_keys = causal_window_max_keys(config, layer_number)
+    support = capped_causal_attention_fraction(
+        total_real_tokens_in_batch, seqlen_squared_sum_in_batch, window_keys
+    )
+    projection_size = config.kv_channels * config.num_attention_heads
+    core_flops = 2 * seqlen_squared_sum_in_batch * projection_size * support
+    return _self_attention_projection_flops(config, total_real_tokens_in_batch) + core_flops
+
+
 class SelfAttention(Attention):
     """Self-attention layer class
 
@@ -1911,28 +1954,33 @@ class SelfAttention(Attention):
     and returns output of the same size.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
     ) -> float:
-        """Estimate forward QKV/output projections and causal attention, including FMA x2."""
-        hidden = config.hidden_size
-        heads = config.num_attention_heads
-        projection_size = config.kv_channels * heads
-        flops = (
-            4
-            * total_real_tokens_in_batch
-            * projection_size
-            * (hidden + hidden * config.num_query_groups / heads)
-            + 2 * seqlen_squared_sum_in_batch * projection_size
+        """Estimate QKV/output projections and causal attention, including FMA x2."""
+        multiplier = 3 if include_backward else 1
+        batch_stats = dict(
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
         )
-        if config.attention_output_gate:
-            flops += 2 * total_real_tokens_in_batch * hidden * projection_size
-        return flops
+        core = getattr(self, "core_attention", None)
+        core_estimate = getattr(type(core), "estimate_flops", MegatronModule.estimate_flops)
+        if core_estimate is not MegatronModule.estimate_flops:
+            projections = _self_attention_projection_flops(self.config, total_real_tokens_in_batch)
+            return multiplier * projections + estimate_layer_flops(
+                core,
+                include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
+                **batch_stats,
+            )
+        return multiplier * self_attention_flops(
+            self.config, layer_number=getattr(self, "layer_number", None), **batch_stats
+        )
 
     def __init__(
         self,
