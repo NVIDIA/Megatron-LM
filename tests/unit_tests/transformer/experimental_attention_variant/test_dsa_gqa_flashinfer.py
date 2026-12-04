@@ -59,6 +59,9 @@ def _flashinfer_supported(topk=TOPK):
     )
 
 
+# FlashInfer's DSA kernels need SM100/SM103, so these tests run in the GB200 lane.
+pytestmark = pytest.mark.launch_on_gb200
+
 requires_flashinfer_dsa = pytest.mark.skipif(
     not torch.cuda.is_available() or not _flashinfer_supported(),
     reason="FlashInfer's DSA kernels are not installed or not supported on this device",
@@ -80,7 +83,8 @@ def _rows_of(query_lengths, kv_lengths):
 
 
 def _reference_rows(query, index_query, keys, values, index_keys, table, requests, lengths):
-    """Exact float64 top-k selection of each row's causal keys, then attention over them."""
+    """Exact float64 top-k selection of each row's causal keys, ties broken toward smaller
+    positions, then attention over them."""
     page_size = keys.size(1)
     out = torch.zeros(query.shape, dtype=torch.float32, device=query.device)
     for row, (request, length) in enumerate(zip(requests, lengths)):
@@ -88,7 +92,7 @@ def _reference_rows(query, index_query, keys, values, index_keys, table, request
         pages = table[request, positions // page_size].long()
         slots = positions % page_size
         scores = index_keys[pages, slots].double() @ index_query[row].double()
-        selected = scores.topk(min(TOPK, length)).indices
+        selected = scores.sort(descending=True, stable=True).indices[: min(TOPK, length)]
         k = keys[pages[selected], slots[selected], 0].float()
         v = values[pages[selected], slots[selected], 0].float()
         probs = (query[row].float() @ k.T * HEAD_DIM**-0.5).softmax(-1)
@@ -443,8 +447,8 @@ def test_context_page_table_maps_unused_and_padding_blocks_to_the_dummy_block():
 
 @requires_flashinfer_dsa
 def test_flashinfer_mixed_step_replays_bit_exactly_when_deterministic():
-    """With deterministic=True (batch-invariant mode) a mixed decode + prefill step replays
-    bit-exactly: decode sorts each row's selected keys, whose order the top-k kernel varies."""
+    """With deterministic=True (deterministic or batch-invariant mode) a mixed decode +
+    prefill step replays bit-exactly."""
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(1234)
     page_size, bound = 256, 6144
@@ -498,3 +502,119 @@ def test_flashinfer_mixed_step_replays_bit_exactly_when_deterministic():
     reference = attend()
     for _ in range(5):
         assert torch.equal(attend().view(torch.int16), reference.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "deterministic_algorithms, batch_invariant", [(False, False), (True, False), (False, True)]
+)
+def test_layer_entry_selects_deterministically_in_deterministic_mode(
+    deterministic_algorithms, batch_invariant, monkeypatch
+):
+    """``dynamic_sparse_attention`` asks for deterministic selection when torch's deterministic
+    algorithms are on, or in batch-invariant mode, and not otherwise."""
+    from megatron.core.tuning import policy as tuning_policy
+
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", None)
+    calls = []
+
+    def record(**kwargs):
+        calls.append(kwargs["deterministic"])
+        return kwargs["query"].new_zeros(kwargs["query"].shape[0], NUM_HEADS, HEAD_DIM)
+
+    monkeypatch.setattr(dsa_gqa_flashinfer, "flashinfer_sparse_attention", record)
+    monkeypatch.setattr(dsa_gqa_flashinfer, "flashinfer_dsa_supported", lambda *args: True)
+    context = SimpleNamespace(
+        num_speculative_tokens=0,
+        batch_invariant_mode=batch_invariant,
+        dsa_metadata=SimpleNamespace(plan=lambda: None),
+    )
+    previous = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(deterministic_algorithms)
+    try:
+        dsa_gqa_flashinfer.dynamic_sparse_attention(
+            query=torch.zeros(3, 1, NUM_HEADS, HEAD_DIM),
+            key_cache=torch.zeros(2, 256, 1, HEAD_DIM),
+            value_cache=torch.zeros(2, 256, 1, HEAD_DIM),
+            index_query=torch.zeros(3, 1, 1, INDEX_DIM),
+            index_key_cache=torch.zeros(2, 256, INDEX_DIM),
+            inference_context=context,
+            index_topk=TOPK,
+            softmax_scale=HEAD_DIM**-0.5,
+        )
+    finally:
+        torch.use_deterministic_algorithms(previous)
+    assert calls == [deterministic_algorithms or batch_invariant]
+
+
+@requires_flashinfer_dsa
+@pytest.mark.parametrize(
+    "query_lengths, kv_lengths, padded_rows, decode_only",
+    [
+        ([1, 1, 1, 1], [700, 9000, 2600, 1], 4, True),
+        ([1, 1, 300, 37], [700, 9000, 3000, 37], 384, False),
+    ],
+    ids=["decode", "mixed"],
+)
+def test_deterministic_selection_breaks_ties_toward_smaller_positions(
+    query_lengths, kv_lengths, padded_rows, decode_only, monkeypatch
+):
+    """With deterministic=True every row attends to its exact top-k with ties at the cutoff
+    broken toward smaller positions, matching the exact reference, when the indexer keys take
+    four distinct values so that the cutoff splits a class of equal scores (and the prefill
+    score buffer is split into windows)."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(97)
+    page_size, bound, padded_requests = 256, 9216, 4
+    monkeypatch.setattr(dsa_gqa_flashinfer, "SCORE_BUFFER_BYTES", 100 * bound * 4)
+    max_pages = bound // page_size
+    num_pages = padded_requests * max_pages
+    keys = torch.randn(num_pages, page_size, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    distinct = torch.randn(4, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    index_keys = distinct[torch.randint(0, 4, (num_pages, page_size), device=device)]
+    table = torch.randperm(num_pages, device=device, dtype=torch.int32).view(padded_requests, -1)
+    real = sum(query_lengths)
+    query = torch.zeros(padded_rows, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    index_query = torch.zeros(padded_rows, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    query[:real] = torch.randn(real, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    index_query[:real] = torch.randn(real, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    arrays = dsa_gqa_flashinfer.build_step_plan(
+        query_lengths,
+        kv_lengths,
+        padded_rows=padded_rows,
+        padded_requests=padded_requests,
+        decode_only=decode_only,
+        heads=NUM_HEADS,
+    )
+    sizes = dsa_gqa_flashinfer.plan_sizes(padded_rows, padded_requests, decode_only)
+    page_table = torch.zeros(
+        padded_requests,
+        dsa_gqa_flashinfer.page_table_columns(max_pages, page_size, bound, TOPK),
+        device=device,
+        dtype=torch.int32,
+    )
+    dsa_gqa_flashinfer.fill_page_table(table, page_size, page_table)
+    plan = dsa_gqa_flashinfer.StepPlan(
+        decode_rows=sizes["decode_rows"],
+        num_tiles=sizes["tiles"],
+        max_context=bound,
+        page_table=page_table,
+        **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
+    )
+    output = dsa_gqa_flashinfer.flashinfer_sparse_attention(
+        query=query,
+        key_cache=keys,
+        value_cache=values,
+        index_query=index_query,
+        index_key_cache=index_keys,
+        plan=plan,
+        index_topk=TOPK,
+        softmax_scale=HEAD_DIM**-0.5,
+        deterministic=True,
+    )
+    requests, lengths = _rows_of(query_lengths, kv_lengths)
+    expected = _reference_rows(
+        query[:real], index_query[:real], keys, values, index_keys, table, requests, lengths
+    )
+    torch.testing.assert_close(output[:real].float(), expected, atol=2e-2, rtol=2e-2)
+    assert torch.count_nonzero(output[real:]) == 0
