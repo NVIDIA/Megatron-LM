@@ -1,5 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+import os
 from typing import List, Tuple
 
 import pytest
@@ -592,9 +593,17 @@ _INT32_ELEMENT_LIMIT = 2**31
 
 
 def _require_free_cuda_memory(num_bytes: int) -> None:
+    # Under ``torch.distributed.run``, each rank runs these single-GPU tests. Bind each rank
+    # to its own GPU (matching ``Utils.initialize_distributed``) before querying free memory
+    # so all ranks do not pile onto ``cuda:0`` and OOM.
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count())
+    torch.cuda.empty_cache()
     free_bytes, _ = torch.cuda.mem_get_info()
     if free_bytes < num_bytes:
-        pytest.skip(f"Needs {num_bytes / 2**30:.0f} GiB of free CUDA memory.")
+        pytest.skip(
+            f"Needs {num_bytes / 2**30:.1f} GiB of free CUDA memory, "
+            f"{free_bytes / 2**30:.1f} GiB available."
+        )
 
 
 def test_compressor_input_compact_addresses_rows_past_int32_element_offsets():
