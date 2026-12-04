@@ -672,6 +672,25 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         tokens and their associated probabilities to the devices hosting their assigned
         experts.
         """
+        self._use_sm107_megamoe = False
+        if InferenceMode.sm107_megamoe_capacity and isinstance(
+            self.token_dispatcher, NVLSAllGatherVDispatcher
+        ):
+            self.experts.build_inference_weights()
+            if self.experts._uses_mxfp8_weights:
+                from megatron.core.transformer.moe.inference_routing_mask_kernel import (
+                    mask_routing_padding,
+                )
+
+                dispatcher = self.token_dispatcher
+                if dispatcher._real_token_count_tensor is not None:
+                    mask_routing_padding(
+                        dispatcher.routing_map,
+                        dispatcher._real_token_count_tensor,
+                        dispatcher.sp_rank,
+                    )
+                self._use_sm107_megamoe = True
+                return hidden_states, probs
         if self.config.overlap_dispatch_backward_with_experts_wgrad:
             hidden_states = _RegisterDelayedWgradForExperts.apply(self, hidden_states)
         return self.token_dispatcher.token_dispatch(hidden_states, probs)
@@ -707,6 +726,13 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             hidden_states = _RecordExpertDgradCompletion.apply(
                 self._delayed_wgrad_event, hidden_states
             )
+        if getattr(self, "_use_sm107_megamoe", False):
+            from megatron.core.inference.moe.sm107_megamoe import run_sm107_megamoe
+
+            return (
+                run_sm107_megamoe(self.experts, self.token_dispatcher, hidden_states, probs),
+                None,
+            )
         dispatched_input, tokens_per_expert, permuted_probs = (
             self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
         )
@@ -739,6 +765,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         This method uses the token dispatcher to combine the outputs from different
         experts (e.g., via an All-to-All communication).
         """
+        if getattr(self, "_use_sm107_megamoe", False):
+            return output
         output = self.token_dispatcher.token_combine(output)
         return output
 

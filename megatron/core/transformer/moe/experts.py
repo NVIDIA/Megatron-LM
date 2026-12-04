@@ -1471,6 +1471,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
 
         # Concatenated weights are built lazily on first forward to ensure
         # checkpoint loading has already populated the per-expert parameters.
+        self._sm107_megamoe_plan = None
         self._concatenated_weights_built = False
         self._uses_mxfp8_weights: bool | None = None
         self.inference_grouped_gemm_backend = config.inference_grouped_gemm_backend
@@ -1690,6 +1691,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
         ):
             return False
 
+        if self._sm107_megamoe_plan is not None:
+            raise RuntimeError("SM107 MegaMoE requires restarting inference after weight refit.")
         if not self._uses_mxfp8_weights or isinstance(
             self._fc1_weight, FlashInferCutlassMXFP8Weight
         ):

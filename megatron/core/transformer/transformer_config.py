@@ -1707,6 +1707,9 @@ class TransformerConfig(ModelParallelConfig):
     Batch-invariant mode does not use this setting: it runs the same kernel for sigmoid
     routing with an expert bias in both training and inference."""
 
+    inference_sm107_megamoe: bool = False
+    """Use FlashInfer GenPhase MegaMoE for EP4 MXFP8 decode graphs on SM107."""
+
     inference_flashinfer_mxfp8_token_capacity: int | None = None
     """Optional fixed token-row capacity for FlashInfer routed MXFP8 and per-token
     NVFP4 MoE (inference_moe_nvfp4_recipe).
@@ -2466,6 +2469,24 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "inference_moe_nvfp4_recipe requires transformer_impl='inference_optimized' "
                 "and an MoE model (num_moe_experts set)."
+            )
+
+        if self.inference_sm107_megamoe and not (
+            self.transformer_impl == "inference_optimized"
+            and InferenceGroupedGemmBackend.from_config(self.inference_grouped_gemm_backend)
+            == InferenceGroupedGemmBackend.FLASHINFER
+            and self.activation_func == squared_relu
+            and self.inference_moe_token_dispatcher_type == "nvls"
+            and self.fp8
+            and self.fp8_recipe == Fp8Recipe.mxfp8
+            and self.activation_func_tanh_clamp_scale == 16
+            and not self.gated_linear_unit
+            and self.expert_model_parallel_size == 4
+            and self.tensor_model_parallel_size == self.expert_tensor_parallel_size == 1
+        ):
+            raise ValueError(
+                "SM107 MegaMoE requires inference_optimized, FlashInfer MXFP8, "
+                "clamped squared ReLU (limit 16), NVLS, EP4 and TP1/ETP1."
             )
 
         if self.transformer_impl == "inference_optimized" and self.num_moe_experts is not None:
