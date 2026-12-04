@@ -585,10 +585,14 @@ class FusedSharedExpertMLP(SharedExpertMLP):
         scales = self._fused_grouped_swiglu_unit_scale
         if (
             scales is None
+            or scales.numel() != total_tokens
             or scales.device != hidden_states.device
             or scales.dtype != hidden_states.dtype
         ):
-            scales = torch.ones(1, device=hidden_states.device, dtype=hidden_states.dtype)
+            # The unfused activation requires one scale per token.
+            scales = torch.ones(
+                total_tokens, device=hidden_states.device, dtype=hidden_states.dtype
+            )
             self._fused_grouped_swiglu_unit_scale = scales
 
         recipe = self._get_fused_grouped_swiglu_recipe()

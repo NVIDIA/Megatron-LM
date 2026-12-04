@@ -357,9 +357,15 @@ def test_fused_grouped_swiglu_no_comm_flattens_and_caches_fused_ops(monkeypatch)
     assert hidden_states_2d.shape == (256, 4)
     assert tokens_per_expert.tolist() == [256]
     assert tokens_per_expert_again is tokens_per_expert
-    torch.testing.assert_close(scales, torch.ones(1))
+    torch.testing.assert_close(scales, torch.ones(256))
     assert cached_tokens_per_expert is tokens_per_expert
     assert cached_scales is scales
+
+    for total_tokens in (512, 256):
+        shared_expert._fused_grouped_swiglu_no_comm(torch.randn(total_tokens, 4))
+        _, resized_tokens, resized_scales, _ = ops.args
+        assert resized_tokens.tolist() == [total_tokens]
+        torch.testing.assert_close(resized_scales, torch.ones(total_tokens))
 
 
 def test_fused_grouped_swiglu_rejects_unaligned_input():
