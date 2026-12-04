@@ -94,6 +94,44 @@ def test_serving_and_rl_build_shard_models_with_global_parallel_args(monkeypatch
         Utils.destroy_model_parallel()
 
 
+def test_shard_with_tp_above_global_keeps_sequence_parallel(monkeypatch):
+    """A TP1 global config (e.g. TP1 prefill shards) has sequence parallelism validated off; a
+    TP2 shard built from it must turn it back on for the inference-optimized layers."""
+    from megatron.inference import utils
+
+    class _ConfigBuilt(Exception):
+        pass
+
+    shard_args = []
+
+    def capture_shard_args(args, **kwargs):
+        shard_args.append(args)
+        raise _ConfigBuilt
+
+    # Groups stand in as their sizes; only the shard's argument rewrite is under test.
+    monkeypatch.setattr(utils, "get_pg_size", lambda group: group)
+    monkeypatch.setattr(utils, "gpt_config_from_args", capture_shard_args)
+    # Global arguments as validated at TP1, which turns sequence parallelism off.
+    global_args = SimpleNamespace(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        context_parallel_size=1,
+        expert_model_parallel_size=1,
+        expert_tensor_parallel_size=1,
+        sequence_parallel=False,
+        transformer_impl="inference_optimized",
+        model_provider="gpt",
+    )
+    tp2_shard = SimpleNamespace(tp=2, pp=1, cp=1, ep=1, expt_tp=1)
+
+    with pytest.raises(_ConfigBuilt):
+        utils.get_model_builder(global_args, None, pg_collection=tp2_shard)
+
+    assert shard_args[0].tensor_model_parallel_size == 2
+    assert shard_args[0].sequence_parallel
+    assert not global_args.sequence_parallel
+
+
 @pytest.mark.parametrize(
     "field",
     [
