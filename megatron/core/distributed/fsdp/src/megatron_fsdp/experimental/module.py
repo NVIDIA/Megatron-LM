@@ -452,8 +452,7 @@ class FsdpModule:
         if self.phase is not Phase.BACKWARD:
             return
         if self._has_delayed_weight_gradients:
-            # Multiple backward_dw() calls can still need the full parameter binding.
-            # Keep it until finish_grad_sync(), after the caller drains delayed gradients.
+            # Transformer Engine's backward_dw() still needs the full parameter binding.
             self.release_unsharded_storage()
         else:
             self.reshard()
@@ -464,6 +463,12 @@ class FsdpModule:
         """Pack completed gradients and immediately launch their reductions."""
         self.context.validate_grad_sync()
         self._reduce_gradient_groups()
+        if self._has_delayed_weight_gradients:
+            # For two microbatches A and B, backward(A), backward(B), backward_dw(A), backward_dw(B)
+            # would make backward_dw(B) see the shard installed by backward_dw(A).
+            # Supporting that order is YAGNI for now: Megatron drains each microbatch's
+            # delayed wgrads before the next backward for this module.
+            self.bind_sharded_parameters()
 
     def _reduce_gradient_groups(self) -> None:
         """Pack gradients and launch their reductions.
