@@ -54,6 +54,8 @@ from megatron.core.post_training.modelopt.checkpointing import (
 from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
+    global_process_group_fallback,
+    require_process_groups,
     warn_global_process_group_fallback,
 )
 from megatron.core.rerun_state_machine import RerunState, get_rerun_state_machine
@@ -462,6 +464,15 @@ def _warn_global_grid_fallback(owner, argument):
     warn_global_process_group_fallback(owner, argument, deprecated_in='0.21', removed_in='0.23')
 
 
+def _global_grid_fallback(owner, argument):
+    """Warn as ``_warn_global_grid_fallback`` does, and return a block that reads the grid.
+
+    The accessors of ``mpu`` called in the block belong to this fallback, so they do not warn
+    again.
+    """
+    return global_process_group_fallback(owner, argument, deprecated_in='0.21', removed_in='0.23')
+
+
 def _dp_cp_group_or_global(dp_cp_group, owner):
     """Return ``dp_cp_group``, or warn and return the global data- and context-parallel group.
 
@@ -470,8 +481,8 @@ def _dp_cp_group_or_global(dp_cp_group, owner):
     """
     if dp_cp_group is not None:
         return dp_cp_group
-    _warn_global_grid_fallback(owner, 'dp_cp_group')
-    return mpu.get_data_parallel_group(with_context_parallel=True)
+    with _global_grid_fallback(owner, 'dp_cp_group'):
+        return mpu.get_data_parallel_group(with_context_parallel=True)
 
 
 def _checkpoint_pg_collection(model, pg_collection, owner):
@@ -580,17 +591,17 @@ def get_checkpoint_name(
         value is None
         for value in (pipeline_parallel, tensor_rank, pipeline_rank, expert_parallel, expert_rank)
     ):
-        _warn_global_grid_fallback('get_checkpoint_name', 'pg_collection')
-    if pipeline_parallel is None:
-        pipeline_parallel = mpu.get_pipeline_model_parallel_world_size() > 1
-    if tensor_rank is None:
-        tensor_rank = mpu.get_tensor_model_parallel_rank()
-    if pipeline_rank is None:
-        pipeline_rank = mpu.get_pipeline_model_parallel_rank()
-    if expert_parallel is None:
-        expert_parallel = mpu.get_expert_model_parallel_world_size() > 1
-    if expert_rank is None:
-        expert_rank = mpu.get_expert_model_parallel_rank()
+        with _global_grid_fallback('get_checkpoint_name', 'pg_collection'):
+            if pipeline_parallel is None:
+                pipeline_parallel = mpu.get_pipeline_model_parallel_world_size() > 1
+            if tensor_rank is None:
+                tensor_rank = mpu.get_tensor_model_parallel_rank()
+            if pipeline_rank is None:
+                pipeline_rank = mpu.get_pipeline_model_parallel_rank()
+            if expert_parallel is None:
+                expert_parallel = mpu.get_expert_model_parallel_world_size() > 1
+            if expert_rank is None:
+                expert_rank = mpu.get_expert_model_parallel_rank()
 
     # Use both the tensor and pipeline MP rank. If using the distributed
     # optimizer, then the optimizer's path must additionally include the
@@ -794,18 +805,17 @@ def get_rng_state(
     }
 
     if dp_group is None:
-        _warn_global_grid_fallback('get_rng_state', 'dp_group')
-    dp_world_size = (
-        get_pg_size(dp_group) if dp_group is not None else mpu.get_data_parallel_world_size()
-    )
+        with _global_grid_fallback('get_rng_state', 'dp_group'):
+            dp_world_size = mpu.get_data_parallel_world_size()
+    else:
+        dp_world_size = get_pg_size(dp_group)
     rng_state_list = None
     if cfg.rng.data_parallel_random_init and torch.distributed.is_initialized() and dp_world_size > 1:
+        if dp_group is None:
+            with _global_grid_fallback('get_rng_state', 'dp_group'):
+                dp_group = mpu.get_data_parallel_group()
         rng_state_list = [None for i in range(dp_world_size)]
-        torch.distributed.all_gather_object(
-            rng_state_list,
-            rng_state,
-            group=dp_group if dp_group is not None else mpu.get_data_parallel_group(),
-        )
+        torch.distributed.all_gather_object(rng_state_list, rng_state, group=dp_group)
     else:
         rng_state_list = [rng_state]
 
@@ -900,22 +910,69 @@ def _build_sharded_state_dict_metadata(
     return metadata
 
 
-def save_grads(save_dir, state_dict, iteration, grad_label):
+def save_grads(
+    save_dir,
+    state_dict,
+    iteration,
+    grad_label,
+    *,
+    pg_collection: Optional[ProcessGroupCollection] = None,
+):
     """Persist state_dict of grads onto disk. In case of wgrads, this collection should
     be performed before the grads are cleared but after they are reduced.
 
+    The first rank of each expert data-parallel group writes the file of its tensor, pipeline
+    and expert parallel ranks.
+
     NOTE: wgrads for non-expert layers will be duplicated if using expert parallelism, but
-    this can be handled in postprocessing."""
+    this can be handled in postprocessing.
+
+    Args:
+        pg_collection: Process groups of the model whose state is saved. It must set ``tp``,
+            ``pp``, ``ep`` and ``expt_dp``. The writers are the first ranks of
+            ``expt_dp_gtp_remat``, or of ``expt_dp`` for a collection without it. A model
+            without expert parallelism may set ``expt_dp`` to None: its writers are then the
+            first ranks of its data-parallel group (``dp_cp_gtp_remat``, ``dp_cp``,
+            ``dp_gtp_remat`` or ``dp``, whichever is set first). With expert parallelism and
+            ``expt_dp`` set to None, every rank writes the file of its expert-parallel rank.
+            Omitting the collection reads the global parallel grid, which is deprecated and
+            warns.
+    """
 
     print_rank_0(
         f'  [{datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")}] saving {grad_label} from iteration {iteration:7d}'
     )
 
-    if mpu.get_expert_data_parallel_rank() == 0:
+    if pg_collection is None:
+        with _global_grid_fallback('save_grads', 'pg_collection'):
+            expt_dp_rank = mpu.get_expert_data_parallel_rank()
+            tp_rank = mpu.get_tensor_model_parallel_rank()
+            pp_rank = mpu.get_pipeline_model_parallel_rank()
+            ep_rank = mpu.get_expert_model_parallel_rank()
+            pipeline_parallel = mpu.get_pipeline_model_parallel_world_size() > 1
+            expert_parallel = mpu.get_expert_model_parallel_world_size() > 1
+    else:
+        tp_group, pp_group, ep_group, expt_dp_group = require_process_groups(
+            pg_collection, ('tp', 'pp', 'ep', 'expt_dp'), owner='save_grads'
+        )
+        writer_group = _first_group(pg_collection.expt_dp_gtp_remat, expt_dp_group)
+        if writer_group is None and get_pg_size(ep_group) == 1:
+            # Without expert parallelism, the replicas of a file are the data-parallel ranks.
+            writer_group = _first_group(
+                pg_collection.dp_cp_gtp_remat,
+                pg_collection.dp_cp,
+                pg_collection.dp_gtp_remat,
+                pg_collection.dp,
+            )
+        expt_dp_rank = get_pg_rank(writer_group)
+        tp_rank = get_pg_rank(tp_group)
+        pp_rank = get_pg_rank(pp_group)
+        ep_rank = get_pg_rank(ep_group)
+        pipeline_parallel = get_pg_size(pp_group) > 1
+        expert_parallel = get_pg_size(ep_group) > 1
+
+    if expt_dp_rank == 0:
         # Create saving directory.
-        ep_rank = mpu.get_expert_model_parallel_rank()
-        pp_rank = mpu.get_pipeline_model_parallel_rank()
-        tp_rank = mpu.get_tensor_model_parallel_rank()
         assert save_dir is not None
         assert iteration is not None
         save_dir = os.path.join(save_dir, grad_label, f'iter_{iteration:07d}')
@@ -923,9 +980,9 @@ def save_grads(save_dir, state_dict, iteration, grad_label):
 
         # Save state_dict.
         checkpoint_name = f'mp_rank_{tp_rank:02d}'
-        if mpu.get_pipeline_model_parallel_world_size() > 1:
+        if pipeline_parallel:
             checkpoint_name += f'_{pp_rank:03d}'
-        if mpu.get_expert_model_parallel_world_size() > 1:
+        if expert_parallel:
             checkpoint_name += f'_{ep_rank:03d}'
         full_save_path = os.path.join(save_dir, f'{checkpoint_name}.pth')
         # Convert back to dict (e.g., from collections.defaultdict) for easy loading later.
@@ -1906,37 +1963,39 @@ def maybe_save_dataloader_state(
             f'Could not find a save_state for the train_iterator of type {type(train_iterator)}'
         )
 
-    # Compatibility fallbacks for callers that omit a group: it comes from the global parallel
-    # grid. Every rank warns before any rank-dependent branch.
-    for argument, group in (
-        ('tp_group', tp_group),
-        ('pp_group', pp_group),
-        ('dp_group', dp_group),
-        ('cp_group', cp_group),
-    ):
-        if group is None:
-            _warn_global_grid_fallback('maybe_save_dataloader_state', argument)
-
-    # An omitted CP group does not require an initialized global grid: without one, the TP0/PP0
-    # ranks write.
+    # Compatibility fallbacks for callers that omit a group: what the group decides comes from
+    # the global parallel grid. Every rank reads it, and so warns, before any rank-dependent
+    # branch.
+    owner = 'maybe_save_dataloader_state'
+    if tp_group is None:
+        with _global_grid_fallback(owner, 'tp_group'):
+            is_first_tp_rank = mpu.get_tensor_model_parallel_rank() == 0
+    else:
+        is_first_tp_rank = get_pg_rank(tp_group) == 0
+    if pp_group is None:
+        with _global_grid_fallback(owner, 'pp_group'):
+            is_first_pp_rank = mpu.is_pipeline_first_stage(ignore_virtual=True)
+            pipeline_parallel = mpu.get_pipeline_model_parallel_world_size() > 1
+    else:
+        is_first_pp_rank = get_pg_rank(pp_group) == 0
+        pipeline_parallel = get_pg_size(pp_group) > 1
+    if dp_group is None:
+        with _global_grid_fallback(owner, 'dp_group'):
+            dp_rank = mpu.get_data_parallel_rank()
+            dp_group = mpu.get_data_parallel_group()
+    else:
+        dp_rank = get_pg_rank(dp_group)
     if cp_group is None:
-        cp_group = mpu.get_context_parallel_group(check_initialized=False)
+        # An omitted CP group does not require an initialized global grid: without one, the
+        # TP0/PP0 ranks write.
+        with _global_grid_fallback(owner, 'cp_group'):
+            cp_group = mpu.get_context_parallel_group(check_initialized=False)
     is_first_cp_rank = cp_group is None or get_pg_rank(cp_group) == 0
 
     # Save dataloader state for each data parallel rank only once.
-    first_rank = (
-        get_pg_rank(pp_group) == 0
-        if pp_group is not None
-        else mpu.is_pipeline_first_stage(ignore_virtual=True)
-    ) and (
-        get_pg_rank(tp_group) == 0
-        if tp_group is not None
-        else mpu.get_tensor_model_parallel_rank() == 0
-    ) and is_first_cp_rank
-    if not first_rank:
+    if not (is_first_pp_rank and is_first_tp_rank and is_first_cp_rank):
         return
 
-    dp_rank = get_pg_rank(dp_group) if dp_group is not None else mpu.get_data_parallel_rank()
     # A loader that advances a global cursor and slices it by rank returns the same state on
     # every data-parallel rank. It can say so to collapse the per-rank files into a single
     # dprank000 file that every rank restores from.
@@ -1954,11 +2013,7 @@ def maybe_save_dataloader_state(
     data_state_save_path = get_checkpoint_name(
         dataloader_save_path,
         iteration,
-        pipeline_parallel=(
-            get_pg_size(pp_group) > 1
-            if pp_group is not None
-            else mpu.get_pipeline_model_parallel_world_size() > 1
-        ),
+        pipeline_parallel=pipeline_parallel,
         # Dataloader state is sharded only by DP rank. Keep it in the canonical TP0/PP0 directory.
         tensor_rank=0,
         pipeline_rank=0,
@@ -1967,13 +2022,12 @@ def maybe_save_dataloader_state(
         basename=f'train_dataloader_dprank{state_file_rank:03d}.pt',
     )
 
-    data_parallel_group = dp_group if dp_group is not None else mpu.get_data_parallel_group()
-    torch.distributed.barrier(group=data_parallel_group)
+    torch.distributed.barrier(group=dp_group)
 
     if dp_rank == 0:
         ensure_directory_exists(data_state_save_path)
 
-    torch.distributed.barrier(group=data_parallel_group)
+    torch.distributed.barrier(group=dp_group)
 
     if train_dataloader_state_dict is None:
         return
@@ -2466,8 +2520,8 @@ def _load_global_dist_base_checkpoint(
             process_group = _dp_cp_group_or_global(dp_cp_group, '_load_global_dist_base_checkpoint')
         elif checkpoint.ckpt_fully_parallel_load_process_group == 'ep_dp':
             if expt_dp_group is None:
-                _warn_global_grid_fallback('_load_global_dist_base_checkpoint', 'expt_dp_group')
-                expt_dp_group = mpu.get_expert_data_parallel_group()
+                with _global_grid_fallback('_load_global_dist_base_checkpoint', 'expt_dp_group'):
+                    expt_dp_group = mpu.get_expert_data_parallel_group()
             process_group = expt_dp_group
         else:
             raise ValueError(

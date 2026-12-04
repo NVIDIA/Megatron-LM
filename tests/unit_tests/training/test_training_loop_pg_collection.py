@@ -20,7 +20,12 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
 )
 from megatron.training import gpu_sniff_test, training
-from megatron.training.config import ValidationConfig
+from megatron.training.config import (
+    LogitsLoadConfig,
+    LogitsSaveConfig,
+    OfflineDistillationConfig,
+    ValidationConfig,
+)
 from megatron.training.logging import packed_sequence_stats
 from megatron.training.state import TrainState
 from tests.unit_tests.test_utilities import Utils
@@ -195,6 +200,83 @@ class TestTrainingLoopPgCollection:
         assert sample_count == sum(
             peer + 1 for peer in torch.distributed.get_process_group_ranks(summed_group)
         )
+
+    @_needs_4_ranks
+    @pytest.mark.parametrize("phase", ["teacher_save", "student_load"])
+    @pytest.mark.parametrize("model_carries_collection", [True, False])
+    def test_logits_hooks_attach_on_the_model_last_stage(
+        self, monkeypatch, run_config, model_carries_collection, phase
+    ):
+        pp_group, dp_group = _subgroup(_strided_pairs()), _subgroup(_pairs())
+        pg_collection = ProcessGroupCollection(pp=pp_group, dp=dp_group)
+        # The model's own collection decides; a model without one runs on the run's collection.
+        if model_carries_collection:
+            model = [SimpleNamespace(pg_collection=pg_collection)]
+            run_pg_collection = ProcessGroupCollection()
+        else:
+            model, run_pg_collection = [SimpleNamespace()], pg_collection
+        args = SimpleNamespace(
+            moe_use_upcycling=False, load=None, pretrained_checkpoint=None, ckpt_convert_format=None
+        )
+        attached, saver_pg_collections = [], []
+        captured, reported = [], []
+
+        class _LogitsSaverHooks:
+            def __init__(self, **kwargs):
+                saver_pg_collections.append(kwargs["pg_collection"])
+
+            def attach_hooks(self, model_chunk):
+                attached.append(model_chunk)
+
+        class _StudentLogitsCapture:
+            def attach_hooks(self, model_chunk):
+                captured.append(model_chunk)
+
+        run_config.validation.skip_train = True
+        if phase == "teacher_save":
+            run_config.offline_distillation = OfflineDistillationConfig(
+                teacher_save=LogitsSaveConfig(directory="unused", top_k=1)
+            )
+        else:
+            run_config.offline_distillation = OfflineDistillationConfig(
+                student_load=LogitsLoadConfig(directory="unused")
+            )
+        monkeypatch.setattr("megatron.training.distillation.LogitsSaverHooks", _LogitsSaverHooks)
+        monkeypatch.setattr(
+            "megatron.training.distillation.StudentLogitsCapture", _StudentLogitsCapture
+        )
+        monkeypatch.setattr(training, "get_args", lambda: args)
+        monkeypatch.setattr(training, "get_timers", Mock())
+        monkeypatch.setattr(training, "get_one_logger", lambda: None)
+        monkeypatch.setattr(training, "get_train_state", TrainState)
+        monkeypatch.setattr(training, "has_nvidia_modelopt", False)
+        monkeypatch.setattr(training, "is_gtp_remat_active", lambda args: False)
+        monkeypatch.setattr(training, "get_model", Mock(return_value=model))
+        monkeypatch.setattr(training, "get_num_microbatches", lambda: 1)
+        monkeypatch.setattr(training, "get_current_global_batch_size", lambda: 1)
+        monkeypatch.setattr(
+            training, "report_memory", lambda name, process_group: reported.append(process_group)
+        )
+        _forbid_global_reads(monkeypatch, training)
+
+        training.setup_model_and_optimizer(
+            None, lambda: None, cfg_container=run_config, pg_collection=run_pg_collection
+        )
+
+        # Only the hook of the run's phase attaches, and only on the model's last stage.
+        on_last_stage = pp_group.rank() == 1
+        saves, loads = (
+            on_last_stage and phase == "teacher_save",
+            on_last_stage and phase == "student_load",
+        )
+        assert attached == (model if saves else [])
+        assert captured == (model if loads else [])
+        # The saver runs on the groups that decided its stage.
+        assert [id(groups) for groups in saver_pg_collections] == (
+            [id(pg_collection)] if saves else []
+        )
+        # The setup memory reports gate their print on the same collection's ranks.
+        assert reported and all(group is dp_group for group in reported)
 
     @_needs_4_ranks
     def test_full_validation_lengths_come_from_the_collection(self, monkeypatch, run_config):
