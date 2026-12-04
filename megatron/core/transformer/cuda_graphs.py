@@ -403,9 +403,21 @@ def alloc_tensor_from_graph_mempool(meta: ArgMetadata):
     return out
 
 
-def tree_map(func, tree):
-    """
-    Wrapper around pytorch's tree_map, but also recurses into dataclasses.
+def _walk_packed_seq_args(args, kwargs):
+    """Yield (position, PackedSeqParams) for packed-sequence arguments of a call."""
+    for i, arg in enumerate(args):
+        if isinstance(arg, PackedSeqParams):
+            yield f"args[{i}]", arg
+    for name, arg in kwargs.items():
+        if isinstance(arg, PackedSeqParams):
+            yield f"kwargs['{name}']", arg
+
+
+def tree_map(func, tree, *, keep_packed_layout=False):
+    """Map tensor leaves and dataclass fields.
+
+    Set keep_packed_layout only when recording inputs and resolving those recorded
+    inputs to capture buffers. Other mappings may change the sequence boundaries.
     """
 
     def wrapper(arg):
@@ -425,6 +437,11 @@ def tree_map(func, tree):
             for name, value in changes.items():
                 if torch.is_tensor(value) and getattr(mapped_arg, name) is not value:
                     object.__setattr__(mapped_arg, name, value)
+
+            if keep_packed_layout and isinstance(arg, PackedSeqParams):
+                plan = arg._gdp_packed_plan
+                if plan is not None:
+                    plan.bind_graph_input(mapped_arg)
 
             return mapped_arg
 
@@ -1174,6 +1191,8 @@ class _CudaGraphRunner(torch.nn.Module):
         self.bwd_graph_recorded = False
         self.cudagraph_created = False
         self.status = _GraphStatus.FWD_READY
+        # Packed GDP layouts baked into the captured graph, keyed by argument position.
+        self.packed_layouts = []
 
         self.backward_retain_grad = False
         self.fp8_enabled = False
@@ -1478,8 +1497,12 @@ class _CudaGraphRunner(torch.nn.Module):
                     metadata.fwd_cudagraph_buffer = buf
                     fwd_buffer_reuse_ref_count += 1
 
-            self.fwd_graph_input_args = tree_map(_resolve_input_buffer, args)
-            self.fwd_graph_input_kwargs = tree_map(_resolve_input_buffer, kwargs)
+            self.fwd_graph_input_args = tree_map(
+                _resolve_input_buffer, args, keep_packed_layout=True
+            )
+            self.fwd_graph_input_kwargs = tree_map(
+                _resolve_input_buffer, kwargs, keep_packed_layout=True
+            )
         else:
             self.fwd_graph_input_args, self.fwd_graph_input_kwargs = args, kwargs
 
@@ -1861,6 +1884,11 @@ class _CudaGraphRunner(torch.nn.Module):
             logger.debug(f"Recording forward graph creation...")
 
             self.apply_cudagraph_record_metadata(args, kwargs, out)
+            self.packed_layouts = [
+                (key, params._gdp_packed_plan)
+                for key, params in _walk_packed_seq_args(args, kwargs)
+                if params._gdp_packed_plan is not None
+            ]
 
             # Sequence metadata (cu_seqlens) must hold real values until TransfomerEngine#3205.
             warmup_value_ids = {
@@ -1876,8 +1904,8 @@ class _CudaGraphRunner(torch.nn.Module):
                     return arg
                 return ArgMetadata(arg, keep_values=id(arg) in warmup_value_ids)
 
-            m_args = tree_map(_replace_with_meta, args)
-            m_kwargs = tree_map(_replace_with_meta, kwargs)
+            m_args = tree_map(_replace_with_meta, args, keep_packed_layout=True)
+            m_kwargs = tree_map(_replace_with_meta, kwargs, keep_packed_layout=True)
             m_out = tree_map(_replace_with_meta, out)
             _CudagraphGlobalRecord.record_fwd_graph(self, m_args, m_kwargs, m_out)
 
@@ -1991,6 +2019,16 @@ class _CudaGraphRunner(torch.nn.Module):
 
         for k in kwargs_keys & graph_keys:
             check(ArgMetadata(kwargs[k]), self.fwd_graph_input_kwarg_metas[k], f"kwargs['{k}']")
+
+        if self.fwd_graph is not None and self.packed_layouts:
+            # Captured packed GDP graphs index by the recorded offsets. Equal shapes are
+            # not enough, so compare values here rather than fail an assert on device.
+            current = dict(_walk_packed_seq_args(args, kwargs))
+            for key, plan in self.packed_layouts:
+                if key not in current or not plan.matches(current[key]):
+                    add_error(
+                        f"Packed GDP sequence offsets at {key} differ from the captured layout"
+                    )
 
         return errors
 
@@ -2199,10 +2237,15 @@ class CudaGraphManager(torch.nn.Module):
 
             if runner is None:
                 if _CudagraphGlobalRecord.cudagraph_created:
+                    mismatches = dict.fromkeys(
+                        error
+                        for r in self.cudagraph_runners
+                        for error in r.get_mismatch_errors(args, kwargs)
+                    )
                     assert False, (
                         f"`cudagraph_created` is set to True but no matching cudagraph "
                         f"runners were found. This module has {len(self.cudagraph_runners)} "
-                        f"existing runners. Use `get_mismatch_errors` to debug mismatches."
+                        "existing runners. Mismatches:\n" + "\n".join(mismatches)
                     )
                 else:
                     runner = _CudaGraphRunner(

@@ -499,6 +499,30 @@ def test_load_args_restores_gdp_num_householder_from_checkpoint(
     assert restored_args.gdp_num_householder == expected_num_householder
 
 
+@pytest.mark.parametrize(
+    ("checkpoint_args", "expected_block_size"),
+    [(SimpleNamespace(gdp_batch_invariant_block_size=32), 32), (SimpleNamespace(), 16)],
+)
+def test_load_args_restores_gdp_batch_invariant_block_size(checkpoint_args, expected_block_size):
+    """Serving a batch-invariant GDP checkpoint keeps its trained block size."""
+    args = SimpleNamespace(
+        load="checkpoint",
+        iteration=0,
+        gdp_batch_invariant_block_size=16,
+        use_tokenizer_model_from_checkpoint_args=False,
+        use_mp_args_from_checkpoint_args=False,
+    )
+    state_dict = {"args": checkpoint_args, "iteration": 12}
+
+    with mock.patch(
+        "megatron.training.checkpointing._load_base_checkpoint",
+        return_value=(state_dict, "checkpoint", False, CheckpointType.LEGACY),
+    ):
+        restored_args, _ = load_args_from_checkpoint(args)
+
+    assert restored_args.gdp_batch_invariant_block_size == expected_block_size
+
+
 def test_load_args_restores_quantile_balancing_from_checkpoint():
     """QB mode and histogram shape are reconstructed before the router is built."""
     checkpoint_args = SimpleNamespace(
