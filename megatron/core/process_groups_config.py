@@ -1219,6 +1219,9 @@ def resolve_process_groups(
     fields from ``megatron.core.parallel_state``. In both cases ``require_process_groups`` then
     checks that every field in ``required`` is set.
 
+    ``tools/check_process_group_usage.py`` counts each call in ``megatron/core`` as a guarded
+    read of the global grid.
+
     Args:
         pg_collection: The caller's collection, or None to fall back to the global groups.
         owner: Name of the class or function, used in the warning and in error messages.

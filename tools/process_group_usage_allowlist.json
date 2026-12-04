@@ -94,7 +94,7 @@
       "tokenize_prompts:accessor:parallel_state.get_data_parallel_src_rank"
     ],
     "megatron/core/models/common/embeddings/rope_utils.py": [
-      "apply_rotary_pos_emb:accessor:parallel_state.get_context_parallel_group"
+      "apply_rotary_pos_emb:guarded:resolve_process_groups"
     ],
     "megatron/core/models/common/embeddings/rotary_pos_embedding.py": [
       "MultimodalRotaryEmbedding.__init__:accessor:parallel_state.get_context_parallel_group",
@@ -182,8 +182,8 @@
       "Attention.__init__:shim:use_mpu_process_groups"
     ],
     "megatron/core/transformer/cuda_graphs.py": [
-      "CudaGraphManager.__init__:shim:use_mpu_process_groups",
-      "TECudaGraphHelper.__init__:shim:use_mpu_process_groups"
+      "CudaGraphManager._resolve_reuse_cudagraphs:guarded:resolve_process_groups",
+      "TECudaGraphHelper.__init__:guarded:resolve_process_groups"
     ],
     "megatron/core/transformer/dot_product_attention.py": [
       "DotProductAttention.__init__:shim:use_mpu_process_groups"
