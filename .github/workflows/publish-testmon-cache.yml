@@ -124,8 +124,10 @@ jobs:
           jq -e --arg sha "$SOURCE_SHA" --arg generation "$GENERATION" \
             '.source_ref == "refs/heads/main" and .source_sha == $sha and .generation == $generation' "$MANIFEST"
           # Recompute the identity from the landed commit instead of trusting the artifact.
+          # Only a sharded bucket passes --shard, which older commits' helpers do not accept.
+          SHARD=$(jq -r '.identity.shard // ""' "$MANIFEST")
           python3 tests/unit_tests/testmon_cache.py identity \
-            --bucket "$(jq -r .identity.bucket "$MANIFEST")" \
+            --bucket "$(jq -r .identity.bucket "$MANIFEST")" ${SHARD:+--shard "$SHARD"} \
             --platform "$(jq -r .identity.platform "$MANIFEST")" \
             --output "$RUNNER_TEMP/unit-testmon-identity.json" | tee -a "$GITHUB_OUTPUT"
           PREFIX=$(jq -r .cache_prefix "$RUNNER_TEMP/unit-testmon-identity.json")

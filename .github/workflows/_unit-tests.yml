@@ -155,7 +155,7 @@ jobs:
             });
 
   run:
-    name: ${{ matrix.bucket }}
+    name: ${{ matrix.shard && format('{0} [{1}]', matrix.bucket, matrix.shard) || matrix.bucket }}
     needs: select
     # CPU failures stop GPU dispatch; empty selections never allocate a GPU.
     # Full-suite requests and unsupported target branches bypass selective planning.
@@ -183,6 +183,7 @@ jobs:
           script: ""
           test_case: ${{ matrix.bucket }}
           unit_test_scope: ${{ inputs.scope }}
+          unit_test_shard: ${{ matrix.shard || '' }}
           tag: latest
           timeout: ${{ matrix.timeout || 30 }}
           is_unit_test: "true"

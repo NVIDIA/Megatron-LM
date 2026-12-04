@@ -39,6 +39,10 @@ inputs:
   test_case:
     description: Test case to launch
     required: true
+  unit_test_shard:
+    description: "Shard K/N of a unit-test bucket with `shards: N` in its recipe; empty runs the whole bucket."
+    required: false
+    default: ""
   model:
     description: Model to launch
     required: false
@@ -182,6 +186,7 @@ runs:
       continue-on-error: true
       env:
         BUCKET: ${{ inputs.test_case }}
+        BUCKET_SHARD: ${{ inputs.unit_test_shard }}
         RECIPE_PLATFORM: ${{ inputs.platform }}
         TARGET_BRANCH: ${{ inputs.unit_testmon_target_branch }}
         SUITE_TAG: ${{ inputs.tag }}
@@ -191,7 +196,8 @@ runs:
         sudo rm -rf -- assets_dir/testmon
         IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$CONTAINER_IMAGE") || IMAGE_ID=unknown
         python tests/unit_tests/testmon_cache.py identity \
-          --bucket "$BUCKET" --platform "$RECIPE_PLATFORM" --image-id "$IMAGE_ID" \
+          --bucket "$BUCKET" ${BUCKET_SHARD:+--shard "$BUCKET_SHARD"} --platform "$RECIPE_PLATFORM" \
+          --image-id "$IMAGE_ID" \
           --output "$RUNNER_TEMP/unit-testmon-identity.json" | tee -a "$GITHUB_OUTPUT"
 
     - name: Download CPU unit Testmon plan
@@ -208,11 +214,12 @@ runs:
       shell: bash -e -u -o pipefail {0}
       env:
         BUCKET: ${{ inputs.test_case }}
+        BUCKET_SHARD: ${{ inputs.unit_test_shard }}
         RECIPE_PLATFORM: ${{ inputs.platform }}
       run: |
         python tests/unit_tests/testmon_selector.py prepare \
           --plan assets_dir/testmon/plan.json --cache-dir assets_dir/testmon \
-          --bucket "$BUCKET" --platform "$RECIPE_PLATFORM" \
+          --bucket "$BUCKET" ${BUCKET_SHARD:+--shard "$BUCKET_SHARD"} --platform "$RECIPE_PLATFORM" \
           --source-sha "$(git rev-parse HEAD)"
 
     # Only main publishes this namespace. Synthetic PR pushes can read caches
@@ -331,6 +338,21 @@ runs:
           fi
         } >> "$GITHUB_STEP_SUMMARY"
 
+    # The launcher's container mounts this checkout at /opt/megatron-lm, where run_ci_test.sh
+    # reads the shard (UNIT_TEST_BUCKET_SHARD_FILE). Remove a stale file for unsharded buckets.
+    - name: Select unit-test bucket shard
+      if: inputs.is_unit_test == 'true'
+      shell: bash -x -e -u -o pipefail {0}
+      env:
+        BUCKET_SHARD: ${{ inputs.unit_test_shard }}
+      run: |
+        mkdir -p assets_dir
+        if [[ -n "${BUCKET_SHARD:-}" ]]; then
+          printf '%s\n' "$BUCKET_SHARD" > assets_dir/unit-test-shard
+        else
+          rm -f assets_dir/unit-test-shard
+        fi
+
     - name: Create run-script (unit test)
       shell: bash -x -e -u -o pipefail {0}
       if: inputs.is_unit_test == 'true'
@@ -417,10 +439,12 @@ runs:
     - name: Run main script
       shell: bash -x -e -u -o pipefail {0}
       id: run-main-script
+      env:
+        TEST_LABEL: ${{ inputs.unit_test_shard && format('{0} [{1}]', inputs.test_case, inputs.unit_test_shard) || inputs.test_case }}
       run: |
         { set +x; } 2>/dev/null
         echo -e "\033[1;34m┌─ launching test ─────────────────────────────────────────────────────────┐\033[0m"
-        echo -e "\033[1;34m│  test case : ${{ inputs.test_case }}\033[0m"
+        echo -e "\033[1;34m│  test case : ${TEST_LABEL}\033[0m"
         echo -e "\033[1;34m│  platform  : ${{ inputs.platform }}   scope: ${{ inputs.scope }}\033[0m"
         echo -e "\033[1;34m│  container : ${{ inputs.container-image }}\033[0m"
         echo -e "\033[1;34m└──────────────────────────────────────────────────────────────────────────┘\033[0m"
@@ -510,8 +534,10 @@ runs:
         IS_MERGE_GROUP: ${{ github.event_name == 'merge_group' }}
         MAIN_CONCLUSION: ${{ steps.run-main-script.conclusion }}
         MAIN_EXIT_CODE: ${{ steps.run-main-script.outputs.exit_code }}
+        BUCKET_SHARD: ${{ inputs.unit_test_shard }}
+        TEST_LABEL: ${{ inputs.unit_test_shard && format('{0} [{1}]', inputs.test_case, inputs.unit_test_shard) || inputs.test_case }}
       run: |
-        logs_report=logs-${{ inputs.test_case }}-${{ github.run_id }}-$(cat /proc/sys/kernel/random/uuid)
+        logs_report=logs-${{ inputs.test_case }}${BUCKET_SHARD:+-shard-$BUCKET_SHARD}-${{ github.run_id }}-$(cat /proc/sys/kernel/random/uuid)
         echo "logs_report=$logs_report" | sed 's/\//-/g' | sed 's/\*/-/g' | tee -a "$GITHUB_OUTPUT"
         if [[ "$IS_UNIT_TEST" == "true" && -f .coverage ]]; then
           coverage_report=coverage-unit-test-${{ github.run_id }}-$(cat /proc/sys/kernel/random/uuid)
@@ -562,19 +588,19 @@ runs:
           echo -e "\033[1;32m╔══════════════════════════════════════════════════════════════════════════╗\033[0m"
           echo -e "\033[1;32m║                                                                          ║\033[0m"
           echo -e "\033[1;32m║   ✅  PASSED                                                             ║\033[0m"
-          echo -e "\033[1;32m║   ${{ inputs.test_case }}\033[0m"
+          echo -e "\033[1;32m║   ${TEST_LABEL}\033[0m"
           echo -e "\033[1;32m║                                                                          ║\033[0m"
           echo -e "\033[1;32m╚══════════════════════════════════════════════════════════════════════════╝\033[0m"
-          echo "::notice title=Result::✅ ${{ inputs.test_case }} — PASSED"
+          echo "::notice title=Result::✅ ${TEST_LABEL} — PASSED"
           exit 0
         else
           echo -e "\033[1;31m╔══════════════════════════════════════════════════════════════════════════╗\033[0m"
           echo -e "\033[1;31m║                                                                          ║\033[0m"
           echo -e "\033[1;31m║   ❌  FAILED  (exit code: ${EXIT_CODE})                                  ║\033[0m"
-          echo -e "\033[1;31m║   ${{ inputs.test_case }}\033[0m"
+          echo -e "\033[1;31m║   ${TEST_LABEL}\033[0m"
           echo -e "\033[1;31m║                                                                          ║\033[0m"
           echo -e "\033[1;31m╚══════════════════════════════════════════════════════════════════════════╝\033[0m"
-          echo "::error title=Result::❌ ${{ inputs.test_case }} — FAILED (exit $EXIT_CODE)"
+          echo "::error title=Result::❌ ${TEST_LABEL} — FAILED (exit $EXIT_CODE)"
           exit 1
         fi
 

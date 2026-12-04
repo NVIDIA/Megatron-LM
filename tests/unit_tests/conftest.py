@@ -13,6 +13,7 @@ from megatron.core import config
 from megatron.core.utils import is_te_min_version
 from tests.test_utils.python_scripts.download_unit_tests_dataset import download_and_extract_asset
 from tests.unit_tests.dist_checkpointing import TempNamedDir
+from tests.unit_tests.shard_selection import keep_shards, record_kept_tests
 from tests.unit_tests.test_utilities import (
     Utils,
     reset_transient_process_state,
@@ -59,22 +60,23 @@ def pytest_addoption(parser):
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    """Keep this shard's share of the selected tests when run_ci_test.sh packs shards.
+    """Keep this job's bucket shard and this packed shard's share of the selected tests.
 
-    UNIT_TEST_SHARD="<index>/<count>" keeps every count-th selected test, starting at
-    index. It runs after marker and keyword deselection, and every rank of a shard
-    collects the same items in the same order, so the shards split the selection
-    without overlap and each test still runs on all ranks of its shard.
+    UNIT_TEST_BUCKET_SHARD="<k>/<N>" (a recipe bucket with ``shards: N``) keeps the tests
+    whose node id hashes to shard k. UNIT_TEST_SHARD="<index>/<count>" (run_ci_test.sh packs
+    shards) then keeps every count-th remaining test, starting at index. Both run after
+    marker and keyword deselection, and every rank collects the same items in the same order,
+    so the shards split the selection without overlap and each test still runs on all ranks
+    of its shard (shard_selection.py). A bucket shard's full or baseline run records the number
+    of kept tests in UNIT_TEST_BUCKET_SHARD_RECORDS, so run_ci_test.sh can fail an empty shard.
     """
-    shard = os.environ.get("UNIT_TEST_SHARD")
-    if not shard:
-        return
-    index, count = (int(part) for part in shard.split("/"))
-    kept = [item for position, item in enumerate(items) if position % count == index]
-    dropped = [item for position, item in enumerate(items) if position % count != index]
-    if dropped:
-        config.hook.pytest_deselected(items=dropped)
-        items[:] = kept
+    keep_shards(
+        config,
+        items,
+        bucket_shard=os.environ.get("UNIT_TEST_BUCKET_SHARD", ""),
+        packed_shard=os.environ.get("UNIT_TEST_SHARD", ""),
+    )
+    record_kept_tests(os.environ.get("UNIT_TEST_BUCKET_SHARD_RECORDS", ""), len(items))
 
 
 def pytest_runtest_logreport(report):
