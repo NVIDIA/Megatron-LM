@@ -259,15 +259,39 @@ def _build_core_attention(config, cp_comm_type="all_gather"):
     ).cuda()
 
 
-def _zigzag_shard(tensor: torch.Tensor, cp_size: int, cp_rank: int) -> torch.Tensor:
-    chunk = tensor.size(0) // (2 * cp_size)
-    front = tensor[cp_rank * chunk : (cp_rank + 1) * chunk]
-    back = tensor[(2 * cp_size - cp_rank - 1) * chunk : (2 * cp_size - cp_rank) * chunk]
-    return torch.cat((front, back), dim=0).contiguous()
+def _packed_thd_params(seq_lengths: list[int], device: torch.device):
+    from megatron.core.packed_seq_params import PackedSeqParams
+
+    cu_seqlens = torch.tensor([0] + seq_lengths, dtype=torch.int32, device=device).cumsum(
+        0, dtype=torch.int32
+    )
+    return PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
+        cu_seqlens_q_padded=cu_seqlens,
+        cu_seqlens_kv_padded=cu_seqlens,
+        max_seqlen_q=max(seq_lengths),
+        max_seqlen_kv=max(seq_lengths),
+    )
 
 
-def _zigzag_gather(local: torch.Tensor, cp_group) -> torch.Tensor:
+def _cp_local_indices(
+    qkv_format: str, seq_len: int, cu_seqlens, cp_size: int, cp_rank: int, device: torch.device
+) -> torch.Tensor:
     from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+        build_packed_allgather_cp_local_positions,
+        build_zigzag_cp_local_positions,
+    )
+
+    if qkv_format == "thd":
+        return build_packed_allgather_cp_local_positions(cu_seqlens, cp_size, cp_rank, device)
+    return build_zigzag_cp_local_positions(seq_len, cp_size, cp_rank, device)
+
+
+def _cp_gather(local: torch.Tensor, cp_group, cu_seqlens=None) -> torch.Tensor:
+    from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+        build_packed_allgather_cp_query_positions_and_key_reorder,
         build_zigzag_allgather_cp_key_reorder,
     )
 
@@ -275,14 +299,26 @@ def _zigzag_gather(local: torch.Tensor, cp_group) -> torch.Tensor:
     shards = [torch.empty_like(local) for _ in range(cp_size)]
     torch.distributed.all_gather(shards, local.contiguous(), group=cp_group)
     gathered = torch.cat(shards, dim=0)
-    reorder = build_zigzag_allgather_cp_key_reorder(local.size(0), cp_size, local.device)
+    if cu_seqlens is not None:
+        _, reorder = build_packed_allgather_cp_query_positions_and_key_reorder(
+            cu_seqlens,
+            cu_seqlens,
+            cp_size,
+            cp_group.rank(),
+            local.device,
+            local_output_size=local.size(0),
+            global_output_size=gathered.size(0),
+        )
+    else:
+        reorder = build_zigzag_allgather_cp_key_reorder(local.size(0), cp_size, local.device)
     return gathered.index_select(0, reorder)
 
 
+@pytest.mark.parametrize("qkv_format", ["sbhd", "thd"])
 @pytest.mark.parametrize("cp_size", [2, 4])
 @pytest.mark.parametrize("sparse_loss", [True, False], ids=["sparse-loss", "dense-loss"])
-def test_dsa_gqa_all_gather_cp_matches_cp1(cp_size, sparse_loss):
-    """All-gather CP forward is bitwise equal to CP=1; backward gradients agree."""
+def test_dsa_gqa_all_gather_cp_matches_cp1(qkv_format, cp_size, sparse_loss):
+    """All-gather CP forward is bitwise equal to CP=1 (SBHD and packed THD); grads agree."""
     from megatron.core import parallel_state
     from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
         set_batch_invariant_mode,
@@ -296,18 +332,38 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(cp_size, sparse_loss):
     if Utils.world_size < cp_size:
         pytest.skip(f"CP={cp_size} requires at least {cp_size} ranks, got {Utils.world_size}")
 
+    is_thd = qkv_format == "thd"
+    seq_lengths = [640, 256, 768] if is_thd else [1024]
+    total_len = sum(seq_lengths)
+    hidden = 256
+    mask_type = AttnMaskType.padding_causal if is_thd else AttnMaskType.causal
+
     # CP=1 reference (initialize first so torch.cuda.set_device selects this rank's GPU).
     Utils.initialize_model_parallel(context_parallel_size=1)
     try:
-        seq_len, batch, hidden = 1024, 2, 256
-        torch.manual_seed(42)
-        q_full = torch.randn(seq_len, batch, HEADS, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-        k_full = torch.randn(seq_len, batch, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-        v_full = torch.randn(seq_len, batch, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-        h_full = torch.randn(seq_len, batch, hidden, device="cuda", dtype=torch.bfloat16)
-        grad_out_full = torch.randn(
-            seq_len, batch, HEADS * HEAD_DIM, device="cuda", dtype=torch.bfloat16
-        )
+        device = torch.device("cuda")
+        torch.manual_seed(123 if is_thd else 42)
+        if is_thd:
+            q_full = torch.randn(total_len, HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+            k_full = torch.randn(total_len, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+            v_full = torch.randn(total_len, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+            h_full = torch.randn(total_len, 1, hidden, device=device, dtype=torch.bfloat16)
+            grad_out_full = torch.randn(
+                total_len, HEADS * HEAD_DIM, device=device, dtype=torch.bfloat16
+            )
+            packed_params = _packed_thd_params(seq_lengths, device)
+        else:
+            batch = 2
+            q_full = torch.randn(
+                total_len, batch, HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16
+            )
+            k_full = torch.randn(total_len, batch, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+            v_full = torch.randn(total_len, batch, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+            h_full = torch.randn(total_len, batch, hidden, device=device, dtype=torch.bfloat16)
+            grad_out_full = torch.randn(
+                total_len, batch, HEADS * HEAD_DIM, device=device, dtype=torch.bfloat16
+            )
+            packed_params = None
 
         DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
         torch.manual_seed(7)
@@ -323,8 +379,26 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(cp_size, sparse_loss):
                     None,
                     hidden_states=h_full,
                     use_indexer_rope=True,
-                    attn_mask_type=AttnMaskType.causal,
+                    attn_mask_type=mask_type,
+                    packed_seq_params=packed_params,
                 )
+                if is_thd:
+                    # Packed THD forward must match per-sequence unpacked SBHD bitwise.
+                    sbhd_parts, offset = [], 0
+                    for seq_len in seq_lengths:
+                        out_seq = core1(
+                            q_full[offset : offset + seq_len].unsqueeze(1),
+                            k_full[offset : offset + seq_len].unsqueeze(1),
+                            v_full[offset : offset + seq_len].unsqueeze(1),
+                            None,
+                            hidden_states=h_full[offset : offset + seq_len],
+                            use_indexer_rope=True,
+                            attn_mask_type=AttnMaskType.causal,
+                        )
+                        sbhd_parts.append(out_seq.squeeze(1))
+                        offset += seq_len
+                    assert torch.equal(ref_nograd, torch.cat(sbhd_parts, dim=0))
+
             q1 = q_full.detach().clone().requires_grad_(True)
             k1 = k_full.detach().clone().requires_grad_(True)
             v1 = v_full.detach().clone().requires_grad_(True)
@@ -335,12 +409,16 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(cp_size, sparse_loss):
                 None,
                 hidden_states=h_full,
                 use_indexer_rope=True,
-                attn_mask_type=AttnMaskType.causal,
+                attn_mask_type=mask_type,
+                packed_seq_params=packed_params,
             )
+            assert torch.equal(ref_out, ref_nograd)
             ref_out.backward(grad_out_full)
-            ref_dq = q1.grad.detach().clone()
-            ref_dk = k1.grad.detach().clone()
-            ref_dv = v1.grad.detach().clone()
+            ref_dq, ref_dk, ref_dv = (
+                q1.grad.detach().clone(),
+                k1.grad.detach().clone(),
+                v1.grad.detach().clone(),
+            )
             ref_dwq = core1.indexer.linear_q.weight.grad.detach().clone()
             ref_dwk = core1.indexer.linear_k.weight.grad.detach().clone()
         DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
@@ -352,16 +430,20 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(cp_size, sparse_loss):
     try:
         DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
         cp_group = parallel_state.get_context_parallel_group()
-        cp_rank = cp_group.rank()
+        device = torch.device("cuda")
+        packed_params = _packed_thd_params(seq_lengths, device) if is_thd else None
+        cu = packed_params.cu_seqlens_q_padded if is_thd else None
+        local_idx = _cp_local_indices(qkv_format, total_len, cu, cp_size, cp_group.rank(), device)
+
         cfg = _bi_cp_config(context_parallel_size=cp_size, dsa_indexer_use_sparse_loss=sparse_loss)
         core = _build_core_attention(cfg)
         core.load_state_dict(state)
 
-        q_loc = _zigzag_shard(q_full, cp_size, cp_rank)
-        k_loc = _zigzag_shard(k_full, cp_size, cp_rank)
-        v_loc = _zigzag_shard(v_full, cp_size, cp_rank)
-        h_loc = _zigzag_shard(h_full, cp_size, cp_rank)
-        grad_out_loc = _zigzag_shard(grad_out_full, cp_size, cp_rank)
+        q_loc = q_full.index_select(0, local_idx).contiguous()
+        k_loc = k_full.index_select(0, local_idx).contiguous()
+        v_loc = v_full.index_select(0, local_idx).contiguous()
+        h_loc = h_full.index_select(0, local_idx).contiguous()
+        grad_out_loc = grad_out_full.index_select(0, local_idx).contiguous()
 
         with set_batch_invariant_mode(True):
             with torch.no_grad():
@@ -372,9 +454,10 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(cp_size, sparse_loss):
                     None,
                     hidden_states=h_loc,
                     use_indexer_rope=True,
-                    attn_mask_type=AttnMaskType.causal,
+                    attn_mask_type=mask_type,
+                    packed_seq_params=packed_params,
                 )
-            assert torch.equal(_zigzag_gather(cp_nograd, cp_group), ref_nograd)
+            assert torch.equal(_cp_gather(cp_nograd, cp_group, cu), ref_nograd)
 
             qc = q_loc.detach().clone().requires_grad_(True)
             kc = k_loc.detach().clone().requires_grad_(True)
@@ -386,14 +469,15 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(cp_size, sparse_loss):
                 None,
                 hidden_states=h_loc,
                 use_indexer_rope=True,
-                attn_mask_type=AttnMaskType.causal,
+                attn_mask_type=mask_type,
+                packed_seq_params=packed_params,
             )
-            assert torch.equal(_zigzag_gather(cp_out, cp_group), ref_out)
+            assert torch.equal(_cp_gather(cp_out, cp_group, cu), ref_out)
 
             cp_out.backward(grad_out_loc)
-            dq = _zigzag_gather(qc.grad, cp_group)
-            dk = _zigzag_gather(kc.grad, cp_group)
-            dv = _zigzag_gather(vc.grad, cp_group)
+            dq = _cp_gather(qc.grad, cp_group, cu)
+            dk = _cp_gather(kc.grad, cp_group, cu)
+            dv = _cp_gather(vc.grad, cp_group, cu)
             dwq = core.indexer.linear_q.weight.grad.detach().clone()
             dwk = core.indexer.linear_k.weight.grad.detach().clone()
             torch.distributed.all_reduce(dwq, op=torch.distributed.ReduceOp.AVG, group=cp_group)
@@ -407,3 +491,267 @@ def test_dsa_gqa_all_gather_cp_matches_cp1(cp_size, sparse_loss):
         DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
     finally:
         Utils.destroy_model_parallel()
+
+
+def _dsa_gpt_layer_spec():
+    from dataclasses import replace
+
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+        DSGQAAttentionSubmodules,
+        DSGQACoreAttention,
+        DSGroupedSelfAttention,
+    )
+    from megatron.core.transformer.experimental_attention_variant.dsa_layer_specs import (
+        _get_dsa_gqa_indexer_spec,
+    )
+    from megatron.core.transformer.spec_utils import ModuleSpec
+
+    layer_spec = get_gpt_layer_with_transformer_engine_spec()
+    sa = layer_spec.submodules.self_attention
+    core = ModuleSpec(
+        module=DSGQACoreAttention,
+        submodules=DSGQAAttentionSubmodules(
+            indexer=_get_dsa_gqa_indexer_spec(), dense_core_attention=sa.submodules.core_attention
+        ),
+    )
+    return replace(
+        layer_spec,
+        submodules=replace(
+            layer_spec.submodules,
+            self_attention=replace(
+                sa,
+                module=DSGroupedSelfAttention,
+                submodules=replace(sa.submodules, core_attention=core),
+            ),
+        ),
+    )
+
+
+class _DummyTokenizer:
+    def __init__(self, vocab_size: int):
+        self.vocab_size = vocab_size
+        self.bos = None
+        self.eod = vocab_size - 1
+        self.pad = 0
+
+    def tokenize(self, prompt):
+        return list(prompt)
+
+    def detokenize(self, tokens, skip_special_tokens: bool = False):
+        return " ".join(str(int(tok)) for tok in tokens)
+
+
+def test_dsa_gqa_gpt_model_train_matches_dynamic_generation_logprobs():
+    """Full DSA-GQA GPTModel: dynamic generation log-probs match SBHD, packed THD, and CP."""
+    from megatron.core import parallel_state
+    from megatron.core.inference.config import InferenceConfig
+    from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+    from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine
+    from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper import (
+        GPTInferenceWrapper,
+    )
+    from megatron.core.inference.sampling_params import SamplingParams
+    from megatron.core.inference.text_generation_controllers.text_generation_controller import (
+        TextGenerationController,
+    )
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        set_batch_invariant_mode,
+    )
+    from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+        build_packed_allgather_cp_local_positions,
+    )
+    from megatron.core.transformer.module import Float16Module
+    from megatron.rl.rl_utils import selective_log_softmax
+    from tests.unit_tests.test_utilities import Utils
+
+    vocab_size = 128
+    max_seq_len = 1024
+    num_layers = 2
+    hidden_size = 256
+
+    def _build_model(cp_size: int) -> Float16Module:
+        cfg = _bi_cp_config(
+            num_layers=num_layers,
+            hidden_size=hidden_size,
+            context_parallel_size=cp_size,
+            normalization="RMSNorm",
+            hidden_dropout=0.0,
+            use_cpu_initialization=True,
+            fp32_residual_connection=False,
+            nccl_all_reduce_for_prefill=False,
+        )
+        model = GPTModel(
+            config=cfg,
+            transformer_layer_spec=_dsa_gpt_layer_spec(),
+            vocab_size=vocab_size,
+            max_sequence_length=max_seq_len,
+            position_embedding_type="rope",
+            rotary_percent=1.0,
+            rotary_base=10000,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+        return Float16Module(cfg, model).eval()
+
+    # 1. Dynamic generation (prefill + mixed + decode) vs SBHD and packed THD training (CP=1).
+    Utils.initialize_model_parallel(context_parallel_size=1)
+    try:
+        device = torch.device("cuda")
+        torch.manual_seed(77)
+        model_parallel_cuda_manual_seed(77)
+        model1 = _build_model(cp_size=1)
+        state = {
+            k: v.detach().clone() if torch.is_tensor(v) else v
+            for k, v in model1.state_dict().items()
+        }
+
+        ctx = DynamicInferenceContext(
+            model_config=model1.config,
+            inference_config=InferenceConfig(
+                max_sequence_length=max_seq_len,
+                buffer_size_gb=0.25,
+                block_size_tokens=PAGE,
+                num_cuda_graphs=None,
+                materialize_only_last_token_logits=False,
+                use_cuda_graphs_for_non_decode_steps=False,
+                use_flashinfer_fused_rope=False,
+                unified_memory_level=0,
+            ),
+        )
+        wrapper = GPTInferenceWrapper(model1, ctx)
+        tokenizer = _DummyTokenizer(vocab_size)
+        controller = TextGenerationController(wrapper, tokenizer)
+        engine = DynamicInferenceEngine(controller=controller, context=ctx)
+
+        # Mix lengths > TOPK (512) and < TOPK so both sparse selection and -1 padding execute.
+        prompt_lengths = [520, 240, 600]
+        prompts = [
+            [((req_idx * 17 + i) % (vocab_size - 2)) + 1 for i in range(length)]
+            for req_idx, length in enumerate(prompt_lengths)
+        ]
+        sampling_params = SamplingParams(
+            num_tokens_to_generate=12,
+            temperature=1.0,
+            top_k=1,
+            top_p=0.0,
+            add_BOS=False,
+            return_log_probs=True,
+            termination_id=tokenizer.eod,
+        )
+
+        finished = []
+        with set_batch_invariant_mode(True):
+            for req_id, prompt in enumerate(prompts, start=1):
+                engine.add_request(req_id, prompt, sampling_params)
+            while engine.has_unfinished_requests():
+                step = engine.step_modern()
+                finished.extend(step["finished_requests"])
+
+            assert len(finished) == len(prompts)
+            finished.sort(key=lambda r: r.request_id)
+
+            gen_sequences = []
+            gen_logprobs = []
+            for req in finished:
+                full_tokens = req.prompt_tokens.tolist() + req.generated_tokens
+                seq_tensor = torch.tensor(full_tokens, dtype=torch.long, device=device).unsqueeze(0)
+                pos_ids = torch.arange(seq_tensor.size(1), device=device).unsqueeze(0)
+                with torch.no_grad():
+                    sbhd_logits = model1(
+                        input_ids=seq_tensor,
+                        position_ids=pos_ids,
+                        attention_mask=None,
+                        runtime_gather_output=True,
+                    )
+                sbhd_lp = selective_log_softmax(sbhd_logits[:, :-1, :], seq_tensor[:, 1:]).squeeze(
+                    0
+                )
+                inf_lp = torch.tensor(
+                    req.prompt_log_probs + req.generated_log_probs,
+                    dtype=sbhd_lp.dtype,
+                    device=device,
+                )
+                assert torch.equal(
+                    inf_lp, sbhd_lp
+                ), f"Request {req.request_id}: generation log-probs diverged from SBHD training."
+                gen_sequences.append(full_tokens)
+                gen_logprobs.append(inf_lp)
+
+            # Packed THD training (CP=1): pad each sequence to multiple of 2 * cp_check so the
+            # same packed tensor can also be sharded cleanly for CP=4 below.
+            cp_check = 4 if Utils.world_size >= 4 else (2 if Utils.world_size >= 2 else 1)
+            pad_mult = max(2, 2 * cp_check)
+            padded_lengths = [
+                ((len(s) + pad_mult - 1) // pad_mult) * pad_mult for s in gen_sequences
+            ]
+            packed_tokens = []
+            packed_pos = []
+            for seq, pad_len in zip(gen_sequences, padded_lengths):
+                packed_tokens.extend(seq + [0] * (pad_len - len(seq)))
+                packed_pos.extend(range(pad_len))
+            packed_ids = torch.tensor(packed_tokens, dtype=torch.long, device=device).unsqueeze(0)
+            packed_pos_t = torch.tensor(packed_pos, dtype=torch.long, device=device).unsqueeze(0)
+            packed_params = _packed_thd_params(padded_lengths, device)
+
+            with torch.no_grad():
+                thd_logits = model1(
+                    input_ids=packed_ids,
+                    position_ids=packed_pos_t,
+                    attention_mask=None,
+                    packed_seq_params=packed_params,
+                    runtime_gather_output=True,
+                )
+            offset = 0
+            for seq, pad_len, inf_lp in zip(gen_sequences, padded_lengths, gen_logprobs):
+                valid_len = len(seq)
+                seq_logits = thd_logits[:, offset : offset + valid_len - 1, :]
+                seq_targets = packed_ids[:, offset + 1 : offset + valid_len]
+                thd_lp = selective_log_softmax(seq_logits, seq_targets).squeeze(0)
+                assert torch.equal(
+                    thd_lp, inf_lp
+                ), "Packed THD (CP=1) training log-probs diverged from generation."
+                offset += pad_len
+    finally:
+        Utils.destroy_model_parallel()
+
+    # 2. Packed THD training at CP=cp_check matches generation log-probs bitwise.
+    if cp_check > 1:
+        Utils.initialize_model_parallel(context_parallel_size=cp_check)
+        try:
+            device = torch.device("cuda")
+            cp_group = parallel_state.get_context_parallel_group()
+            cp_rank = cp_group.rank()
+            model_cp = _build_model(cp_size=cp_check)
+            model_cp.load_state_dict(state)
+
+            packed_params = _packed_thd_params(padded_lengths, device)
+            cu = packed_params.cu_seqlens_q_padded
+            local_idx = build_packed_allgather_cp_local_positions(cu, cp_check, cp_rank, device)
+            local_ids = packed_ids.index_select(1, local_idx).contiguous()
+            local_pos = packed_pos_t.index_select(1, local_idx).contiguous()
+
+            with set_batch_invariant_mode(True), torch.no_grad():
+                cp_logits_local = model_cp(
+                    input_ids=local_ids,
+                    position_ids=local_pos,
+                    attention_mask=None,
+                    packed_seq_params=packed_params,
+                    runtime_gather_output=True,
+                )
+                cp_logits = _cp_gather(cp_logits_local.squeeze(0), cp_group, cu).unsqueeze(0)
+
+                offset = 0
+                for seq, pad_len, inf_lp in zip(gen_sequences, padded_lengths, gen_logprobs):
+                    valid_len = len(seq)
+                    seq_logits = cp_logits[:, offset : offset + valid_len - 1, :]
+                    seq_targets = packed_ids[:, offset + 1 : offset + valid_len]
+                    cp_lp = selective_log_softmax(seq_logits, seq_targets).squeeze(0)
+                    assert torch.equal(
+                        cp_lp, inf_lp
+                    ), f"Packed THD (CP={cp_check}) training log-probs diverged from generation."
+                    offset += pad_len
+        finally:
+            Utils.destroy_model_parallel()
