@@ -108,8 +108,7 @@
       "PartitionConfig.from_mp_config:accessor:parallel_state.get_tensor_model_parallel_group"
     ],
     "megatron/core/models/multimodal/context_parallel.py": [
-      "_gather_along_second_dim:accessor:parallel_state.get_context_parallel_group",
-      "_reduce_scatter_along_second_dim:accessor:parallel_state.get_context_parallel_group",
+      "_gather_cp_group:guarded:resolve_process_groups",
       "gather_from_context_parallel_ranks_dynamic_res:accessor:parallel_state.get_context_parallel_group",
       "split_to_context_parallel_ranks:accessor:parallel_state.get_context_parallel_rank",
       "split_to_context_parallel_ranks:accessor:parallel_state.get_context_parallel_world_size",
@@ -270,5 +269,5 @@
       "make_tp_sharded_tensor_for_checkpoint:accessor:parallel_state.get_tensor_model_parallel_group"
     ]
   },
-  "total": 168
+  "total": 167
 }

@@ -175,7 +175,12 @@ class LLaVAModel(MegatronModule):
         super().__init__(config=language_transformer_config)
 
         if has_config_logger_enabled(language_transformer_config):
-            log_config_to_disk(language_transformer_config, locals(), prefix=type(self).__name__)
+            log_config_to_disk(
+                language_transformer_config,
+                locals(),
+                prefix=type(self).__name__,
+                pg_collection=pg_collection,
+            )
 
         log_single_rank(
             logging.getLogger(__name__),
@@ -1175,7 +1180,7 @@ class LLaVAModel(MegatronModule):
 
         if self.sequence_parallel_lm and self.pre_process:
             combined_embeddings = tensor_parallel.scatter_to_sequence_parallel_region(
-                combined_embeddings
+                combined_embeddings, group=self.pg_collection.tp
             )  # [S/(CP*TP),B,H]
 
         return combined_embeddings, expanded_labels, expanded_loss_mask, packed_seq_params
