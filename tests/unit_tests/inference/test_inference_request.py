@@ -31,6 +31,7 @@ from megatron.core.inference.inference_request import (
     serialize_multimodal_data,
     serialize_ndarray,
     serialize_tensor,
+    split_packed_media_items,
     unwrap_serialized_tensors,
 )
 from megatron.core.inference.sampling_params import SamplingParams
@@ -287,6 +288,111 @@ def test_multimodal_serialization_generates_stable_content_keys():
     assert tensor_a["media_cache_keychain"] == tensor_b["media_cache_keychain"]
     # Shape participates in identity even when the flattened bytes are equal.
     assert tensor_a["media_cache_keychain"] != tensor_c["media_cache_keychain"]
+
+
+def test_two_raw_images_get_one_ordered_key_each():
+    keychain = serialize_multimodal_data({"image": [b"first", b"second"]})["media_cache_keychain"]
+    reordered = serialize_multimodal_data({"image": [b"second", b"first"]})["media_cache_keychain"]
+
+    assert keychain == (
+        compute_media_cache_key("image", b"first"),
+        compute_media_cache_key("image", b"second"),
+    )
+    assert reordered == keychain[::-1]
+
+
+def _packed_media(modality):
+    """Two packed images or videos; with patch_dim 2 a 4x4 frame is 4 patches, a 2x4 frame is 2."""
+    if modality == "static":
+        return {"imgs": torch.arange(24.0).reshape(3, 1, 2, 4), "num_tiles": torch.tensor([2, 1])}
+    imgs = torch.arange(30.0).reshape(1, 10, 3)
+    if modality == "image":
+        return {"imgs": imgs[:, :6], "imgs_sizes": torch.tensor([[4, 4], [2, 4]])}
+    return {
+        "imgs": imgs,
+        "imgs_sizes": torch.tensor([[4, 4], [4, 4], [2, 4]]),
+        "num_frames": torch.tensor([2, 1]),
+        "video_frame_indices": [[0, 1], [0]],
+        "video_fps": [30.0, 24.0],
+    }
+
+
+def _packed_media_items(modality):
+    packed = _packed_media(modality)
+    if modality == "static":
+        imgs, num_tiles = packed["imgs"], packed["num_tiles"]
+        return [
+            {"imgs": imgs[:2], "num_tiles": num_tiles[:1]},
+            {"imgs": imgs[2:], "num_tiles": num_tiles[1:]},
+        ]
+    imgs, sizes = packed["imgs"], packed["imgs_sizes"]
+    if modality == "image":
+        return [
+            {"imgs": imgs[:, :4], "imgs_sizes": sizes[:1]},
+            {"imgs": imgs[:, 4:], "imgs_sizes": sizes[1:]},
+        ]
+    return [
+        {
+            "imgs": imgs[:, :8],
+            "imgs_sizes": sizes[:2],
+            "num_frames": packed["num_frames"][:1],
+            "video_frame_indices": [[0, 1]],
+            "video_fps": [30.0],
+        },
+        {
+            "imgs": imgs[:, 8:],
+            "imgs_sizes": sizes[2:],
+            "num_frames": packed["num_frames"][1:],
+            "video_frame_indices": [[0]],
+            "video_fps": [24.0],
+        },
+    ]
+
+
+@pytest.mark.parametrize("modality", ["static", "image", "video"])
+def test_packed_media_gets_one_key_per_image_or_video(modality):
+    wire_modality = "video" if modality == "video" else "image"
+    keychain = serialize_multimodal_data({wire_modality: _packed_media(modality)})[
+        "media_cache_keychain"
+    ]
+    items = _packed_media_items(modality)
+
+    assert keychain == tuple(compute_media_cache_key(wire_modality, item) for item in items)
+    # Each key equals the key of that item sent on its own.
+    for key, item in zip(keychain, items):
+        assert serialize_multimodal_data({wire_modality: item})["media_cache_keychain"] == (key,)
+
+
+def test_changing_one_packed_image_changes_only_its_key():
+    packed = _packed_media("image")
+    changed = {**packed, "imgs": packed["imgs"].clone()}
+    changed["imgs"][:, 4:] += 1
+
+    keychain = serialize_multimodal_data({"image": packed})["media_cache_keychain"]
+    changed_keychain = serialize_multimodal_data({"image": changed})["media_cache_keychain"]
+
+    assert changed_keychain[0] == keychain[0]
+    assert changed_keychain[1] != keychain[1]
+
+
+def test_split_packed_media_items_keeps_single_items_and_unpacked_input_whole():
+    single = {"imgs": torch.ones(1, 4, 3), "imgs_sizes": torch.tensor([[4, 4]])}
+    no_sizes = {"imgs": torch.ones(1, 4, 3)}
+
+    assert split_packed_media_items(single) == [single]
+    assert split_packed_media_items(no_sizes) == [no_sizes]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"num_frames": torch.tensor([2, 2])}, {"imgs": torch.ones(1, 7, 3)}],
+    ids=["frames-do-not-partition-rows", "patches-do-not-split-by-area"],
+)
+def test_split_packed_media_items_rejects_inconsistent_packing(overrides):
+    packed = {**_packed_media("video"), **overrides}
+
+    with pytest.raises(ValueError):
+        split_packed_media_items(packed)
 
 
 def test_prepared_multimodal_data_reuses_computed_content_key():

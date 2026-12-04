@@ -14,6 +14,7 @@ from megatron.core.inference.inference_request import (
     PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
     DynamicVLMInferenceRequest,
     compute_media_cache_keychain,
+    split_packed_media_items,
 )
 from megatron.core.inference.media_preprocessing import resolve_media_token_id
 from megatron.core.inference.sampling_params import SamplingParams
@@ -693,7 +694,11 @@ class MultimodalRequestMixin:
                     media_inputs[name] = value
             if num_img_embeddings_per_tile:
                 media_inputs["num_img_embeddings_per_tile"] = num_img_embeddings_per_tile
-            media_cache_keychain = compute_media_cache_keychain(modality, [media_inputs])
+            media_cache_keychain = compute_media_cache_keychain(
+                # Packed media Tensor hash keychain.
+                modality,
+                split_packed_media_items(media_inputs),
+            )
 
         device = torch.cuda.current_device()
         defer_image_encode = (
@@ -848,26 +853,13 @@ class MultimodalRequestMixin:
             # Compute the block salt indices for multimodal prefix block hashing.
             media_block_salt_keychain = {}
             if media_cache_keychain:
-                if len(media_cache_keychain) == len(media_item_embedding_counts):
-                    # Each hash in the keychain is associated with a full image or video.
-                    # Collect the embedding counts for a complete media item.
-                    embedding_counts_by_hash = [
-                        sum(counts) for counts in media_item_embedding_counts
-                    ]
-                elif len(media_cache_keychain) == 1:
-                    # The case where the user passes pre-processed, pre-packed Tensors
-                    # optionally with media placeholders pre-expanded, so the inference
-                    # client just computes a cumulative hash for the entire dictionary.
-                    # NOTE(@cspades): We do not support block-salted multimodal hashes
-                    # for engine-direct inference requests with ready-to-go Tensors.
-                    embedding_counts_by_hash = [
-                        sum(sum(counts) for counts in media_item_embedding_counts)
-                    ]
-                else:
+                if len(media_cache_keychain) != len(media_item_embedding_counts):
                     raise ValueError(
                         f"Cannot align {len(media_cache_keychain)} media hashes with "
                         f"{len(media_item_embedding_counts)} media items."
                     )
+                # Each hash in the keychain is associated with a full image or video.
+                embedding_counts_by_hash = [sum(counts) for counts in media_item_embedding_counts]
                 media_positions = torch.nonzero(mask_tensor >= 0).flatten().tolist()
                 if sum(embedding_counts_by_hash) != len(media_positions):
                     raise ValueError(

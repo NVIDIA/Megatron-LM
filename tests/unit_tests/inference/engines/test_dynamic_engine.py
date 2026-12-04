@@ -727,7 +727,7 @@ def _build_positional_salt_request(
         engine,
         torch.tensor(compact, dtype=torch.int64),
         media_tokens_preexpanded=False,
-        media_cache_keychain=tuple(media_keys),
+        media_cache_keychain=None if media_keys is None else tuple(media_keys),
         imgs_sizes=torch.tensor([[2, 2]] * len(counts)),
         precomputed_block_hashes=precomputed_block_hashes,
     )
@@ -807,18 +807,12 @@ def test_salt_position_is_each_items_first_embedding_position(layout, media_keys
     )
 
 
-def test_single_packed_media_key_salts_the_first_media_position_only():
-    # One key covers both items (pre-packed tensors), so it salts where the first item starts.
+def test_packed_media_without_a_keychain_is_hashed_and_salted_per_item():
     layout = [("text", 4), ("media", 2), ("text", 2), ("media", 2), ("text", 4)]
-    request = _build_positional_salt_request(layout, ("packed",))
-    other = _build_positional_salt_request(layout, ("packed-2",))
 
-    assert request.block_hash_salt == {4: "packed"}
-    assert request.precomputed_block_hashes[0] == other.precomputed_block_hashes[0]
-    assert all(
-        a != b
-        for a, b in zip(request.precomputed_block_hashes[1:], other.precomputed_block_hashes[1:])
-    )
+    request = _build_positional_salt_request(layout, None)
+
+    assert set(request.block_hash_salt) == {4, 8}
 
 
 def test_zero_embedding_media_item_does_not_shift_later_salt_positions():
@@ -832,9 +826,10 @@ def test_zero_embedding_media_item_does_not_shift_later_salt_positions():
     ("media_keys", "reported_counts", "message"),
     [
         (("a", "b", "c"), None, "Cannot align 3 media hashes with 2 media items"),
+        (("packed",), None, "Cannot align 1 media hashes with 2 media items"),
         (("a", "b"), [[3], [2]], "do not match the expanded media positions"),
     ],
-    ids=["key-count-mismatch", "embedding-count-mismatch"],
+    ids=["too-many-keys", "single-key-for-two-items", "embedding-count-mismatch"],
 )
 def test_misaligned_media_keys_are_rejected(media_keys, reported_counts, message):
     layout = [("text", 4), ("media", 2), ("text", 2), ("media", 2), ("text", 2)]
