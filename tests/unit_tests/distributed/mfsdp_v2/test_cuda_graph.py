@@ -52,15 +52,18 @@ def _default_placements() -> Placements:
 # across capture and replay. Mark only that case flaky until the required PyTorch allocator and
 # buffer-registration support is available.
 @pytest.mark.parametrize(
-    "use_symmetric_memory",
+    ("use_symmetric_memory", "max_inflight_reduce_scatter_inputs"),
     [
-        pytest.param(False, id="default"),
+        pytest.param(False, 0, id="default"),
+        pytest.param(False, 2, id="rs_prefetch"),
         pytest.param(
-            True, id="symmetric_memory", marks=[pytest.mark.flaky, pytest.mark.flaky_in_dev]
+            True, 0, id="symmetric_memory", marks=[pytest.mark.flaky, pytest.mark.flaky_in_dev]
         ),
     ],
 )
-def test_captures_full_iteration(distributed_setup, use_symmetric_memory):
+def test_captures_full_iteration(
+    distributed_setup, use_symmetric_memory, max_inflight_reduce_scatter_inputs
+):
     """A full training iteration should be CUDA-graphable, with and without symmetric memory.
 
     With ``use_symmetric_memory=True`` the FSDP collective path changes: unshard allocates the
@@ -87,7 +90,11 @@ def test_captures_full_iteration(distributed_setup, use_symmetric_memory):
     placements = _default_placements()
     with fully_shard_context(
         FsdpContext(
-            device=device, runtime_policy=RuntimePolicy(use_symmetric_memory=use_symmetric_memory)
+            device=device,
+            runtime_policy=RuntimePolicy(
+                use_symmetric_memory=use_symmetric_memory,
+                max_inflight_reduce_scatter_inputs=max_inflight_reduce_scatter_inputs,
+            ),
         )
     ):
         for layer in model.layers:

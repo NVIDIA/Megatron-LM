@@ -58,3 +58,6 @@ class RuntimePolicy:
     Pipeline schedulers disable this and call context.post_backward()
     explicitly after the complete schedule. Deferred cleanup still runs per backward.
     """
+
+    max_inflight_reduce_scatter_inputs: int = 0
+    """Maximum number of prepared reduce-scatter inputs awaiting use. Zero disables prefetch."""

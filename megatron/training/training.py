@@ -57,9 +57,7 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallelV2,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
-    FsdpContext,
     GradientFinalizationMode,
-    RuntimePolicy,
     fully_shard_context,
 )
 from megatron.core.enums import ModelType
@@ -2130,17 +2128,7 @@ def wrap_model_chunks_with_ddp(
         DP is FullyShardedDataParallel or DP is FullyShardedDataParallelV2
     ) and ddp_config.megatron_fsdp_version == 2
     construction_context = (
-        fully_shard_context(
-            FsdpContext(
-                gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
-                runtime_policy=RuntimePolicy(
-                    prefetch_order=FullyShardedDataParallelV2.prefetch_order_for(config),
-                    autograd_completes_execution=False,
-                    use_symmetric_memory=ddp_config.nccl_ub,
-                    overlap_outer_communication=ddp_config.overlap_outer_communication,
-                )
-            )
-        )
+        fully_shard_context(FullyShardedDataParallelV2.fsdp_context(ddp_config, config))
         if is_mfsdp_v2
         else nullcontext()
     )

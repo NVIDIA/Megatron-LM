@@ -27,11 +27,15 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
     ExecutionEvent,
+    ExecutionEventKind,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
     current_fully_shard_context,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+    FsdpParameterGroup,
+)
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.phase import Phase
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
@@ -63,19 +67,24 @@ def _mfsdp_v2_ddp_config() -> DistributedDataParallelConfig:
         use_megatron_fsdp=True,
         megatron_fsdp_version=2,
         data_parallel_sharding_strategy="optim_grads_params",
+        fsdp_max_inflight_reduce_scatter_inputs=2,
     )
 
 
-@pytest.fixture
-def process_group_collection(distributed_setup):
+@pytest.fixture(params=[1, 2], ids=["pp1", "pp2"])
+def process_group_collection(distributed_setup, request):
     """Reset model-parallel state before distributed_setup tears down the groups."""
-    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=2)
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=request.param
+    )
     yield ProcessGroupCollection.use_mpu_process_groups()
     destroy_model_parallel()
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices.")
-def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, process_group_collection):
+def test_shared_context_across_virtual_pipeline_chunks(
+    distributed_setup, process_group_collection, monkeypatch
+):
     """Shared chunks record their complete execution across separate backward calls."""
     device = distributed_setup.device
 
@@ -87,7 +96,7 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
         bf16=True,
         params_dtype=torch.bfloat16,
         pipeline_dtype=torch.bfloat16,
-        pipeline_model_parallel_size=2,
+        pipeline_model_parallel_size=process_group_collection.pp.size(),
         virtual_pipeline_model_parallel_size=2,
     )
 
@@ -129,21 +138,60 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
         [ExecutionEvent(chunk.module, Phase.FORWARD) for chunk in wrapped_chunks]
         + [ExecutionEvent(chunk.module, Phase.BACKWARD) for chunk in reversed(wrapped_chunks)]
     ) * 2
+    # With two GPUs, PP1 exercises inner RS and PP2 exercises the singleton DP case.
+    expected_grad_packs = (
+        [
+            ExecutionEvent(chunk.module, Phase.BACKWARD, ExecutionEventKind.GRADIENT_PACK)
+            for chunk in reversed(wrapped_chunks)
+        ]
+        * 2
+        if process_group_collection.dp.size() > 1
+        else []
+    )
+    early_allocations = []
+    allocate = FsdpParameterGroup.allocate_partial_grad_buffer
+
+    def observe_allocation(group):
+        if all(parameter.unsharded.grad is None for parameter in group.fsdp_parameters):
+            assert torch.cuda.current_stream(device) == context.inner_reduction_stream
+            early_allocations.append(group)
+        return allocate(group)
+
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", observe_allocation)
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
-        for _ in range(2):
+        for iteration in range(2):
             for chunk in wrapped_chunks:
                 chunk.zero_grad(set_to_none=True)
+            early_allocations.clear()
             for microbatch in range(2):
                 with wrapped_chunks[0].no_sync() if microbatch == 0 else nullcontext():
                     outputs = [chunk(inputs) for chunk in wrapped_chunks]
-                    for output in reversed(outputs):
+                    for chunk_index, output in enumerate(reversed(outputs)):
                         output.float().sum().backward()
+                        if (
+                            iteration
+                            and expected_grad_packs
+                            and microbatch == 0
+                            and chunk_index == 0
+                        ):
+                            # The later chunk has yet to start backward.
+                            (later_group,) = wrapped_chunks[0].module.parameter_groups
+                            assert later_group in early_allocations
             # Exercise production schedule completion so a missing context.post_backward()
             # in finalize_model_grads cannot be hidden by calling it directly in the test.
             finalize_model_grads(wrapped_chunks, pg_collection=process_group_collection)
             assert not context.is_recording_execution_order
-            assert list(context.execution_order) == expected
-            assert context.execution_order.position == 0
+            assert [
+                event
+                for event in context.execution_order
+                if event.kind is ExecutionEventKind.UNSHARD
+            ] == expected
+            assert context.execution_order.unshard.position == 0
+            assert [
+                event
+                for event in context.execution_order
+                if event.kind is ExecutionEventKind.GRADIENT_PACK
+            ] == expected_grad_packs
             # Each of two microbatches contributes two to every weight gradient.
             for chunk in wrapped_chunks:
                 for parameter in chunk.parameters():

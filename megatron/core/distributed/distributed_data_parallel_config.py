@@ -120,6 +120,9 @@ class DistributedDataParallelConfig:
     """Overlap MFSDP v2's last-microbatch outer-DP gradient reduction with inner-DP
     reductions on a separate CUDA stream."""
 
+    fsdp_max_inflight_reduce_scatter_inputs: int = 0
+    """Maximum number of prepared reduce-scatter inputs awaiting use. Zero disables prefetch."""
+
     use_custom_fsdp: bool = False
     """
     NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
@@ -403,6 +406,14 @@ class DistributedDataParallelConfig:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")
             if self.megatron_fsdp_version != 2:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP v2.")
+
+        if self.fsdp_max_inflight_reduce_scatter_inputs < 0:
+            raise ValueError("fsdp_max_inflight_reduce_scatter_inputs must be non-negative.")
+        if self.fsdp_max_inflight_reduce_scatter_inputs:
+            if not self.use_megatron_fsdp or self.megatron_fsdp_version != 2:
+                raise ValueError("FSDP RS input prefetch requires Megatron-FSDP v2.")
+            if self.nccl_ub:
+                raise ValueError("FSDP RS input prefetch requires ordinary buffers.")
 
         if self.nccl_ub and not is_torch_min_version("2.11.0a0"):
             if 'expandable_segments:True' in os.getenv('PYTORCH_CUDA_ALLOC_CONF', '').split(','):

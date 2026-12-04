@@ -188,6 +188,16 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             config, ddp_config, module, pg_collection, disable_bucketing
         )
 
+        active_context = current_fully_shard_context()
+        if config.overlap_moe_expert_parallel_comm and (
+            ddp_config.fsdp_max_inflight_reduce_scatter_inputs
+            or (
+                active_context is not None
+                and active_context.max_inflight_reduce_scatter_inputs
+            )
+        ):
+            raise ValueError("FSDP RS input prefetch requires MoE EP overlap disabled.")
+
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
 
@@ -282,20 +292,10 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # open and finalize our own. MCore's finalize_model_grads() owns the wait
         # after the schedule completes, including delayed wgrad and custom 1F1B work.
         # Execution also ends at that boundary, even for a single pipeline stage.
-        active_context = current_fully_shard_context()
         prefetch_order = self.prefetch_order_for(config)
         if active_context is None:
             construction_context = fully_shard_context(
-                FsdpContext(
-                    device=device,
-                    gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
-                    runtime_policy=RuntimePolicy(
-                        prefetch_order=prefetch_order,
-                        autograd_completes_execution=False,
-                        use_symmetric_memory=ddp_config.nccl_ub,
-                        overlap_outer_communication=ddp_config.overlap_outer_communication,
-                    ),
-                )
+                self.fsdp_context(ddp_config, config, device=device)
             )
         else:
             if (
@@ -334,6 +334,28 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         super().__init__(config=config, module=module)
         if config.overlap_moe_expert_parallel_comm:
             register_fsdp_module_hooks(self.module)
+
+    @staticmethod
+    def fsdp_context(
+        ddp_config: DistributedDataParallelConfig,
+        config: TransformerConfig,
+        *,
+        device: Optional[torch.device] = None,
+    ) -> FsdpContext:
+        """Build the context for a schedule closed by ``finalize_model_grads()``."""
+        return FsdpContext(
+            device=device,
+            gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
+            runtime_policy=RuntimePolicy(
+                prefetch_order=FullyShardedDataParallelV2.prefetch_order_for(config),
+                autograd_completes_execution=False,
+                use_symmetric_memory=ddp_config.nccl_ub,
+                overlap_outer_communication=ddp_config.overlap_outer_communication,
+                max_inflight_reduce_scatter_inputs=(
+                    ddp_config.fsdp_max_inflight_reduce_scatter_inputs
+                ),
+            ),
+        )
 
     @staticmethod
     def prefetch_order_for(config: TransformerConfig) -> "PrefetchOrder":
