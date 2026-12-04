@@ -1632,6 +1632,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             self.config, vp_stage, pp_rank=pg_collection.pp.rank()
         )
         self.vp_stage = vp_stage
+        self.pg_collection = pg_collection
         self.cp_group = pg_collection.cp
         self.tp_group = pg_collection.tp if pg_collection is not None else None
         self.mhc_enabled = self.config.enable_mhc_connections
@@ -1856,9 +1857,9 @@ class MultiTokenPredictionLayer(MegatronModule):
     def get_inner_quantization_context(self) -> AbstractContextManager:
         """Return the quantization context for fine-grained MTP execution."""
         if self.config.fp8 and self.config.fp8_recipe != Fp8Recipe.delayed:
-            return get_fp8_context(self.config)
+            return get_fp8_context(self.config, pg_collection=self.pg_collection)
         if self.config.fp4:
-            return get_fp4_context(self.config)
+            return get_fp4_context(self.config, pg_collection=self.pg_collection)
         return nullcontext()
 
     def _get_embeddings(
@@ -2101,11 +2102,15 @@ class MultiTokenPredictionLayer(MegatronModule):
         # different layers, currently MTP only uses a global quantization context.
         # FP8 and FP4 are mutually exclusive.
         if self.config.fp8:
-            quantization_context = get_fp8_context(self.config)
-            transformer_layer_quantization_context = get_fp8_context(self.config)
+            quantization_context = get_fp8_context(self.config, pg_collection=self.pg_collection)
+            transformer_layer_quantization_context = get_fp8_context(
+                self.config, pg_collection=self.pg_collection
+            )
         elif self.config.fp4:
-            quantization_context = get_fp4_context(self.config)
-            transformer_layer_quantization_context = get_fp4_context(self.config)
+            quantization_context = get_fp4_context(self.config, pg_collection=self.pg_collection)
+            transformer_layer_quantization_context = get_fp4_context(
+                self.config, pg_collection=self.pg_collection
+            )
         else:
             quantization_context = nullcontext()
             transformer_layer_quantization_context = nullcontext()
@@ -2313,7 +2318,9 @@ class MultiTokenPredictionLayer(MegatronModule):
         # the inner context entered inside ``_proj_and_transformer_layer``
         # is sufficient.
         if self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed:
-            outer_quantization_context = get_fp8_context(self.config)
+            outer_quantization_context = get_fp8_context(
+                self.config, pg_collection=self.pg_collection
+            )
         else:
             outer_quantization_context = nullcontext()
 
