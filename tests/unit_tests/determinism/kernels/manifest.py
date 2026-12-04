@@ -384,6 +384,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "incl. apex fused_weight_gradient_mlp_cuda gradient-accumulation fusion.",
     ),
     KernelEntry(
+        name="muse_glimmer_vision_position_table",
+        sources=("megatron/bridge/models/muse_glimmer/modeling_muse_glimmer/model.py",),
+        tests=(K + "test_muse_glimmer_vision.py",),
+        kind="torch-op",
+        notes="The vision patch embedder reads its learned position table (an nn.Embedding module "
+        "call, which KERNEL_CONTENT_PATTERNS does not match) at the four bilinear corners of every "
+        "patch, so embedding backward accumulates repeated rows. The replay covers images larger "
+        "and smaller than the table and a two-frame video, with and without "
+        "torch.use_deterministic_algorithms(True).",
+    ),
+    KernelEntry(
         name="vocab_parallel_cross_entropy",
         sources=("megatron/core/ops/loss/cross_entropy.py",),
         tests=(K + "test_tensor_parallel_kernels.py",),
