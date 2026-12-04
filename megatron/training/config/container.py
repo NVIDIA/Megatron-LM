@@ -447,10 +447,10 @@ class PretrainConfigContainer(ConfigContainerBase):
             horizon = self.scheduler.max_steps
             if horizon is not None:
                 self.scheduler.lr_decay_iters = horizon
-                if self.scheduler.lr_decay_style == "WSD" and self.scheduler.lr_wsd_decay_iters is None:
-                    self.scheduler.lr_wsd_decay_iters = horizon
             elif self.scheduler.lr_decay_iters is None:
                 self.scheduler.lr_decay_iters = self.train.train_iters
+            if self.scheduler.lr_decay_style == "WSD" and self.scheduler.lr_wsd_decay_iters is None:
+                self.scheduler.lr_wsd_decay_iters = self.scheduler.lr_decay_iters
             if self.train.step_batch_size_schedule is not None:
                 # Each step advances the scheduler by the scheduled global batch size, so convert
                 # iteration counts into the samples the schedule consumes over those iterations.
