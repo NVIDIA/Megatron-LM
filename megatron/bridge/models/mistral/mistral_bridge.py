@@ -27,6 +27,7 @@ from megatron.bridge.models.conversion.transformers_compat import rope_theta_fro
 from megatron.bridge.models.conversion.utils import mcore_to_hf_window_size
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.transformer.utils import is_layer_window_attention
 
 
 @MegatronModelBridge.register_bridge(source=MistralForCausalLM, target=GPTModel)
@@ -48,6 +49,10 @@ class MistralBridge(MegatronModelBridge):
     # converts YaRN; others, such as linear or dynamic scaling, would be dropped.
     _SUPPORTED_ROPE_TYPES = (None, "default", "yarn")
 
+    # Hugging Face per-layer attention types as entries of Megatron Core's window_attn_skip_freq
+    # pattern, in which 1 marks a sliding-window layer.
+    _LAYER_TYPE_WINDOWS = {"sliding_attention": 1, "full_attention": 0}
+
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face Mistral config to builder config kwargs.
 
@@ -55,7 +60,8 @@ class MistralBridge(MegatronModelBridge):
         ``position_embedding_type="yarn"`` and the ``yarn_*`` fields.
 
         Raises:
-            ValueError: If the checkpoint uses a RoPE type that this bridge does not convert.
+            ValueError: If the checkpoint uses a RoPE type that this bridge does not convert, or
+                ``layer_types`` that are not one sliding or full attention type per layer.
         """
         rope_scaling = getattr(hf_config, "rope_scaling", None) or {}
         rope_type = rope_scaling.get("type") or rope_scaling.get("rope_type")
@@ -68,9 +74,10 @@ class MistralBridge(MegatronModelBridge):
 
         config_kwargs = super().hf_config_to_model_config_kwargs(hf_config)
 
-        window_size, cp_comm_type = (None, None)
+        window_size, window_attn_skip_freq, cp_comm_type = (None, None, None)
         if getattr(hf_config, "sliding_window", None) is not None:
             window_size = [hf_config.sliding_window - 1, 0]
+            window_attn_skip_freq = self._window_attn_skip_freq(hf_config)
             cp_comm_type = "a2a"
 
         config_kwargs.update(
@@ -84,6 +91,7 @@ class MistralBridge(MegatronModelBridge):
             layernorm_epsilon=hf_config.rms_norm_eps,
             rotary_base=rope_theta_from_hf(hf_config),
             window_size=window_size,
+            window_attn_skip_freq=window_attn_skip_freq,
             cp_comm_type=cp_comm_type,
             share_embeddings_and_output_weights=getattr(hf_config, "tie_word_embeddings", False),
             kv_channels=getattr(hf_config, "head_dim", None),
@@ -95,10 +103,47 @@ class MistralBridge(MegatronModelBridge):
         return config_kwargs
 
     @classmethod
+    def _window_attn_skip_freq(cls, hf_config: PretrainedConfig) -> list[int] | None:
+        """Return Megatron Core's per-layer sliding-window pattern for ``layer_types``.
+
+        Transformers loads a Mistral config that lists ``layer_types``, such as Ministral 8B's, as
+        a Ministral config, whose model uses full attention on the ``full_attention`` layers.
+        Without ``layer_types``, every layer uses the sliding window.
+        """
+        layer_types = getattr(hf_config, "layer_types", None)
+        if layer_types is None:
+            return None
+        layer_types = list(layer_types)
+        if len(layer_types) != hf_config.num_hidden_layers or not set(layer_types) <= set(
+            cls._LAYER_TYPE_WINDOWS
+        ):
+            raise ValueError(
+                f"Unsupported layer_types {layer_types!r}. Mistral conversion expects one "
+                "'sliding_attention' or 'full_attention' entry for each of the "
+                f"{hf_config.num_hidden_layers} layers."
+            )
+        return [cls._LAYER_TYPE_WINDOWS[layer_type] for layer_type in layer_types]
+
+    @classmethod
     def megatron_to_hf_config(cls, model_config: BridgeGPTModelConfig) -> dict:
-        """Convert a Megatron Mistral model config back to Hugging Face format."""
+        """Convert a Megatron Mistral model config back to Hugging Face format.
+
+        A per-layer sliding-window pattern is exported as ``layer_types``.
+        """
         hf_config = super().megatron_to_hf_config(model_config)
-        hf_config["sliding_window"] = mcore_to_hf_window_size(model_config.window_size)
+        window_size = model_config.window_size
+        hf_config["sliding_window"] = mcore_to_hf_window_size(window_size)
+        if window_size is not None and model_config.window_attn_skip_freq is not None:
+            hf_config["layer_types"] = [
+                (
+                    "sliding_attention"
+                    if is_layer_window_attention(
+                        window_size, model_config.window_attn_skip_freq, layer_number
+                    )
+                    else "full_attention"
+                )
+                for layer_number in range(1, model_config.num_layers + 1)
+            ]
         return hf_config
 
     def mapping_registry(self) -> MegatronMappingRegistry:

@@ -17,17 +17,24 @@
 
 """Unit tests for the builder-backed Mistral bridge."""
 
+import json
 from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn.functional as F
-from transformers import MistralConfig, MistralForCausalLM
+import yaml
+from transformers import AutoConfig, AutoModelForCausalLM, MistralConfig, MistralForCausalLM
 
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.models.mistral.mistral_bridge import MistralBridge
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.training.config import (
+    CheckpointConfig,
+    InferenceConfigContainer,
+    InferenceSetupConfig,
+)
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -40,6 +47,28 @@ _YARN = {
     "mscale": 0.8,
     "mscale_all_dim": 0.5,
     "truncate": False,
+}
+
+# Ministral 8B Instruct 2410's config.json (revision 2f494a19): full attention on every fourth
+# layer, sliding-window attention on the others.
+_MINISTRAL_8B_LAYER_TYPES = ["full_attention"] + ["sliding_attention"] * 3
+_MINISTRAL_8B_CONFIG = {
+    "architectures": ["MistralForCausalLM"],
+    "head_dim": 128,
+    "hidden_size": 4096,
+    "intermediate_size": 12288,
+    "layer_types": _MINISTRAL_8B_LAYER_TYPES * 9,
+    "max_position_embeddings": 32768,
+    "model_type": "mistral",
+    "num_attention_heads": 32,
+    "num_hidden_layers": 36,
+    "num_key_value_heads": 8,
+    "rms_norm_eps": 1e-05,
+    "rope_theta": 100000000.0,
+    "sliding_window": 32768,
+    "tie_word_embeddings": False,
+    "torch_dtype": "bfloat16",
+    "vocab_size": 131072,
 }
 
 
@@ -163,6 +192,68 @@ def test_rejects_rope_types_the_bridge_does_not_convert(rope_scaling):
         MistralBridge().hf_config_to_model_config(config)
 
 
+def _ministral_8b_model_config(tmp_path) -> BridgeGPTModelConfig:
+    (tmp_path / "config.json").write_text(json.dumps(_MINISTRAL_8B_CONFIG))
+    config = AutoConfig.from_pretrained(tmp_path)
+    # Transformers reads a Mistral config that lists layer_types as a Ministral config.
+    assert config.model_type == "ministral"
+
+    bridge = AutoBridge.from_hf_config(config)
+
+    assert type(bridge._model_bridge) is MistralBridge
+    return bridge.get_model_config()
+
+
+def test_layer_types_map_to_per_layer_sliding_windows(tmp_path):
+    model_config = _ministral_8b_model_config(tmp_path)
+
+    assert list(model_config.window_size) == [32767, 0]
+    assert model_config.window_attn_skip_freq == [0, 1, 1, 1] * 9
+    hf_config = MistralBridge.megatron_to_hf_config(model_config)
+    assert hf_config["sliding_window"] == 32768
+    assert hf_config["layer_types"] == _MINISTRAL_8B_CONFIG["layer_types"]
+
+
+def test_per_layer_sliding_windows_survive_the_run_config(tmp_path):
+    model_config = _ministral_8b_model_config(tmp_path)
+    run_config = tmp_path / "run_config.yaml"
+    InferenceConfigContainer(
+        model=model_config,
+        inference=InferenceSetupConfig(),
+        checkpoint=CheckpointConfig(save=str(tmp_path), save_optim=False, save_rng=False),
+    ).to_yaml(str(run_config))
+
+    restored = BridgeGPTModelConfig.from_dict(yaml.safe_load(run_config.read_text())["model"])
+
+    assert restored.window_attn_skip_freq == [0, 1, 1, 1] * 9
+    hf_config = MistralBridge.megatron_to_hf_config(restored)
+    assert hf_config["layer_types"] == _MINISTRAL_8B_CONFIG["layer_types"]
+
+
+@pytest.mark.parametrize(
+    "layer_types",
+    [["sliding_attention"] * 3, ["full_attention", "chunked_attention"]],
+    ids=["wrong_length", "unknown_type"],
+)
+def test_rejects_layer_types_that_are_not_one_window_type_per_layer(layer_types):
+    config = _mistral_config(sliding_window=32)
+    config.layer_types = layer_types
+
+    with pytest.raises(ValueError, match="Unsupported layer_types"):
+        MistralBridge().hf_config_to_model_config(config)
+
+
+def test_layer_types_without_sliding_window_set_no_window():
+    config = _mistral_config(sliding_window=None)
+    config.layer_types = ["sliding_attention", "full_attention"]
+
+    model_config = MistralBridge().hf_config_to_model_config(config)
+
+    assert model_config.window_size is None
+    assert model_config.window_attn_skip_freq is None
+    assert "layer_types" not in MistralBridge.megatron_to_hf_config(model_config)
+
+
 @pytest.mark.parametrize("sliding_window", [32, None])
 def test_megatron_to_hf_config_from_model_config(sliding_window):
     model_config = MistralBridge().hf_config_to_model_config(
@@ -174,6 +265,7 @@ def test_megatron_to_hf_config_from_model_config(sliding_window):
     assert hf_config["sliding_window"] == sliding_window
     assert hf_config["num_hidden_layers"] == 2
     assert hf_config["architectures"] == ["MistralForCausalLM"]
+    assert "layer_types" not in hf_config
 
 
 def test_autobridge_selects_mistral_bridge():
@@ -245,6 +337,23 @@ def _bf16_mistral_model(config: MistralConfig) -> MistralForCausalLM:
     return model.to(torch.bfloat16).eval()
 
 
+def _megatron_logits(model, input_ids: torch.Tensor, vocab_size: int) -> torch.Tensor:
+    model.eval()
+    with torch.no_grad():
+        logits = model(
+            input_ids=input_ids.cuda(),
+            position_ids=torch.arange(input_ids.shape[1], device="cuda").unsqueeze(0),
+            attention_mask=None,
+        )
+    return logits[..., :vocab_size].float().cpu()
+
+
+def _eager_logits(model, input_ids: torch.Tensor) -> torch.Tensor:
+    model.config._attn_implementation = "eager"
+    with torch.no_grad():
+        return model.eval()(input_ids).logits
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
 class TestMistralGPU:
     """Conversion through Megatron-LM's GPT builder, against Transformers' Mistral model."""
@@ -257,15 +366,26 @@ class TestMistralGPU:
         Utils.destroy_model_parallel()
 
     @pytest.mark.parametrize(
-        ("overrides", "expected_window"),
+        ("overrides", "expected_window", "expected_skip_freq"),
         [
-            ({"sliding_window": 16}, [15, 0]),
-            ({"sliding_window": None, "head_dim": 32}, None),
-            ({"sliding_window": None, "tie_word_embeddings": True}, None),
+            ({"sliding_window": 16}, [15, 0], None),
+            (
+                {
+                    "sliding_window": 16,
+                    "num_hidden_layers": 4,
+                    "layer_types": _MINISTRAL_8B_LAYER_TYPES,
+                },
+                [15, 0],
+                [0, 1, 1, 1],
+            ),
+            ({"sliding_window": None, "head_dim": 32}, None, None),
+            ({"sliding_window": None, "tie_word_embeddings": True}, None, None),
         ],
-        ids=["sliding_window", "nemo_like_head_dim", "tied"],
+        ids=["sliding_window", "ministral_layer_types", "nemo_like_head_dim", "tied"],
     )
-    def test_hf_weights_round_trip_exactly(self, tmp_path_dist_ckpt, overrides, expected_window):
+    def test_hf_weights_round_trip_exactly(
+        self, tmp_path_dist_ckpt, overrides, expected_window, expected_skip_freq
+    ):
         config = _mistral_config(**overrides)
         hf_model = _bf16_mistral_model(config)
         expected = {name: tensor.detach().cpu() for name, tensor in hf_model.state_dict().items()}
@@ -289,6 +409,7 @@ class TestMistralGPU:
         transformer = models[0].model_config.transformer
         window = transformer.window_size
         assert (list(window) if window is not None else None) == expected_window
+        assert transformer.window_attn_skip_freq == expected_skip_freq
         assert transformer.kv_channels == config.head_dim
         assert set(exported) == set(expected)
         for name, tensor in exported.items():
@@ -314,23 +435,14 @@ class TestMistralGPU:
             torch.distributed.barrier()
             model = AutoBridge.from_hf_pretrained(hf_path).get_model(wrap_with_ddp=False)[0]
 
-        model.eval()
-        with torch.no_grad():
-            logits = model(
-                input_ids=input_ids.cuda(),
-                position_ids=torch.arange(seq_length, device="cuda").unsqueeze(0),
-                attention_mask=None,
-            )
-        logits = logits[..., : config.vocab_size].float().cpu()
+        logits = _megatron_logits(model, input_ids, config.vocab_size)
 
         # FP32 references on the converted BF16 weights; only the attention window differs.
         reference_model = hf_model.float()
-        reference_model.config._attn_implementation = "eager"
 
         def reference_logits(sliding_window):
             reference_model.config.sliding_window = sliding_window
-            with torch.no_grad():
-                return reference_model(input_ids).logits
+            return _eager_logits(reference_model, input_ids)
 
         def max_error(reference):
             # Windows differ from the first position whose context exceeds them.
@@ -341,3 +453,35 @@ class TestMistralGPU:
             max_error(reference_logits(window - 1)), max_error(reference_logits(window + 1))
         )
         assert error < 0.1 * off_by_one, (error, off_by_one)
+
+    def test_layer_types_logits_match_transformers_ministral(self, tmp_path_dist_ckpt):
+        """Megatron leaves the ``full_attention`` layers unwindowed, like Transformers.
+
+        Transformers runs a Mistral checkpoint that lists ``layer_types`` as its Ministral model;
+        its Mistral model would window every layer.
+        """
+        window, seq_length = 4, 32
+        config = _mistral_config(
+            sliding_window=window, num_hidden_layers=4, layer_types=_MINISTRAL_8B_LAYER_TYPES
+        )
+        hf_model = _bf16_mistral_model(config)
+        input_ids = torch.randint(
+            0, config.vocab_size, (1, seq_length), generator=torch.Generator().manual_seed(0)
+        )
+
+        with TempNamedDir(tmp_path_dist_ckpt / "mistral_layer_types") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                hf_model.save_pretrained(hf_path)
+            torch.distributed.barrier()
+            model = AutoBridge.from_hf_pretrained(hf_path).get_model(wrap_with_ddp=False)[0]
+            reference_model = AutoModelForCausalLM.from_pretrained(hf_path, dtype=torch.float32)
+
+        assert type(reference_model).__name__ == "MinistralForCausalLM"
+        logits = _megatron_logits(model, input_ids, config.vocab_size)
+
+        def max_error(reference):
+            return (logits - reference)[:, window - 1 :].abs().max().item()
+
+        error = max_error(_eager_logits(reference_model, input_ids))
+        every_layer_windowed = max_error(_eager_logits(hf_model.float(), input_ids))
+        assert error < 0.1 * every_layer_windowed, (error, every_layer_windowed)
