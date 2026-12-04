@@ -19,6 +19,7 @@ import torch
 from megatron.core import parallel_state, process_groups_config
 from megatron.core.process_groups_config import ProcessGroupCollection, ProcessGroupFallbackWarning
 from megatron.training import arguments, gpu_sniff_test, initialize, training
+from megatron.training.distillation import utils as distillation_utils
 from megatron.training.logging import packed_sequence_stats
 from megatron.training.state import TrainState
 from megatron.training.utils import common_utils
@@ -361,6 +362,11 @@ def test_data_loaders_without_a_collection_warn(monkeypatch, run_config):
                 torch.tensor([3]), torch.ones(3)
             ),
         ),
+        (
+            "_broadcast_without_pp",
+            "get_tensor_and_data_parallel_group",
+            lambda: distillation_utils._broadcast_without_pp(lambda: None),
+        ),
     ],
     ids=[
         "reduce_max_stat",
@@ -369,6 +375,7 @@ def test_data_loaders_without_a_collection_warn(monkeypatch, run_config):
         "params_norm",
         "random_seed",
         "packed_sequence_stats",
+        "distillation_listing",
     ],
 )
 def test_utilities_warn_before_reading_the_global_grid(
@@ -385,8 +392,16 @@ def test_utilities_warn_before_reading_the_global_grid(
 
 @pytest.mark.parametrize(
     "owner, call",
-    [("run_gpu_sniff_test", lambda: gpu_sniff_test.run_gpu_sniff_test("tag"))],
-    ids=["run_gpu_sniff_test"],
+    [
+        ("run_gpu_sniff_test", lambda: gpu_sniff_test.run_gpu_sniff_test("tag")),
+        (
+            "LogitsSaverHooks",
+            lambda: distillation_utils.resolve_distillation_process_groups(
+                None, "LogitsSaverHooks"
+            ),
+        ),
+    ],
+    ids=["run_gpu_sniff_test", "distillation"],
 )
 def test_omitted_collection_warns_before_building_one(monkeypatch, owner, call):
     monkeypatch.setattr(
