@@ -861,3 +861,119 @@ class TestMoELayerRecompute:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+
+class TestMoECombineInFP32:
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize(
+        ("moe_grouped_gemm", "add_bias_linear"),
+        [
+            (False, False),
+            (True, False),
+            (True, True),
+        ],
+    )
+    def test_moe_layer_combine_in_fp32_forward_and_backward(
+        self, moe_grouped_gemm, add_bias_linear
+    ):
+        """Verify MoELayer with moe_combine_in_fp32=True applies FP32 router weights during
+        combine rather than inside experts, and propagates gradients to inputs, experts, and router.
+        """
+        if moe_grouped_gemm and not is_te_min_version("1.7.0"):
+            pytest.skip("TEGroupedMLP requires Transformer Engine >= 1.7.0.")
+
+        Utils.initialize_model_parallel(1, 1)
+        try:
+            model_parallel_cuda_manual_seed(123)
+            _set_random_seed(seed_=123, data_parallel_random_init=False)
+
+            num_experts = 4
+            hidden_size = 64
+            transformer_config = TransformerConfig(
+                num_layers=1,
+                hidden_size=hidden_size,
+                num_attention_heads=4,
+                num_moe_experts=num_experts,
+                moe_ffn_hidden_size=128,
+                moe_router_topk=2,
+                moe_router_dtype="fp32",
+                moe_router_load_balancing_type="none",
+                moe_grouped_gemm=moe_grouped_gemm,
+                moe_combine_in_fp32=True,
+                add_bias_linear=add_bias_linear,
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                use_cpu_initialization=False,
+            )
+
+            if moe_grouped_gemm:
+                submodules = get_submodules(
+                    get_gpt_layer_with_transformer_engine_submodules(
+                        num_experts=num_experts, moe_grouped_gemm=True
+                    ).mlp
+                )
+            else:
+                submodules = get_submodules(
+                    get_gpt_layer_local_submodules(
+                        num_experts=num_experts, moe_grouped_gemm=False
+                    ).mlp
+                )
+
+            moe_layer = MoELayer(transformer_config, submodules).cuda()
+            if moe_grouped_gemm:
+                assert isinstance(moe_layer.experts, TEGroupedMLP)
+                assert not moe_layer.experts._with_fused_impl
+                assert not moe_layer.experts._is_fused_impl_supported()
+
+            hidden_states = torch.randn(
+                8, 2, hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            )
+            output, _ = moe_layer(hidden_states)
+
+            assert output.dtype == torch.bfloat16
+            assert output.shape == hidden_states.shape
+
+            output_detached = output.detach().clone()
+            output.float().sum().backward()
+            assert hidden_states.grad is not None
+            assert moe_layer.router.weight.grad is not None
+            for name, param in moe_layer.experts.named_parameters():
+                if param.requires_grad:
+                    assert param.grad is not None, f"Missing gradient for {name}"
+
+            # Reference: compute unweighted expert outputs and apply FP32 router weights in combine.
+            with torch.no_grad():
+                probs, routing_map = moe_layer.route(hidden_states.detach())
+                assert probs.dtype == torch.float32
+                flat_hidden = hidden_states.detach().view(-1, hidden_size)
+                ref_output = torch.zeros_like(flat_hidden, dtype=torch.float32)
+                for expert_idx in range(num_experts):
+                    token_mask = routing_map[:, expert_idx]
+                    if not token_mask.any():
+                        continue
+                    expert_tokens = flat_hidden[token_mask]
+                    ones_probs = torch.ones(
+                        expert_tokens.shape[0], dtype=torch.float32, device=expert_tokens.device
+                    )
+                    tokens_per_expert = torch.zeros(num_experts, dtype=torch.int64)
+                    tokens_per_expert[expert_idx] = expert_tokens.shape[0]
+                    if moe_grouped_gemm:
+                        expert_out, _ = moe_layer.experts(
+                            expert_tokens, tokens_per_expert, ones_probs
+                        )
+                    else:
+                        expert_out, _ = moe_layer.experts.local_experts[expert_idx](
+                            expert_tokens, ones_probs
+                        )
+                    ref_output[token_mask] += (
+                        expert_out.float() * probs[token_mask, expert_idx : expert_idx + 1]
+                    )
+                expected = ref_output.to(torch.bfloat16).view_as(hidden_states)
+
+            torch.testing.assert_close(output_detached, expected)
+        finally:
+            Utils.destroy_model_parallel()
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
