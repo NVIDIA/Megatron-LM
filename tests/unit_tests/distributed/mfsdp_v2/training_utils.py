@@ -3,7 +3,7 @@
 """Training helpers for the standalone MFSDP v2 tests."""
 
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 
 import torch
 import torch.distributed as dist
@@ -31,20 +31,18 @@ def train_model(
     This emulates the training loop a standalone MFSDP user would write outside Megatron.
     Without an FSDP context, average reference gradients after the last microbatch.
     """
+    def microbatch_context(*, is_last: bool) -> AbstractContextManager:
+        if context is None:
+            return nullcontext()
+        mode = finalization_mode if is_last else GradientFinalizationMode.SKIP_OUTER
+        return context.finalize_gradients(mode=mode)
+
     losses = []
     num_microbatches = len(microbatches)
     for _ in range(num_steps):
         optimizer.zero_grad(set_to_none=set_to_none)
         for index, (inputs, targets) in enumerate(microbatches):
-            mode = (
-                finalization_mode
-                if index == num_microbatches - 1
-                else GradientFinalizationMode.SKIP_OUTER
-            )
-            finalization = (
-                context.finalize_gradients(mode=mode) if context is not None else nullcontext()
-            )
-            with finalization:
+            with microbatch_context(is_last=index == num_microbatches - 1):
                 loss = loss_fn(model(inputs), targets)
                 losses.append(loss.detach())
                 (loss / num_microbatches).backward()
