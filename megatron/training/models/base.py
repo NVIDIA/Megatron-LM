@@ -236,6 +236,7 @@ class ModelBuilder(abc.ABC, Generic[ModelT, BuildConfigT]):
         use_layer_wise_distributed_optimizer: bool = False,
         layer_wise_param_layout: str = "padded",
         device: Any | None = None,
+        optimizer_name: str = "muon",
     ) -> list[ModelT]:
         """Build model stages and wrap for distributed training.
 
@@ -252,6 +253,7 @@ class ModelBuilder(abc.ABC, Generic[ModelT, BuildConfigT]):
             use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
             layer_wise_param_layout: See
                 ``OptimizerConfig.layer_wise_param_layout``.
+            optimizer_name: Selected optimizer for default parameter routing.
             device: Explicit model placement requested by the run configuration.
 
         Returns:

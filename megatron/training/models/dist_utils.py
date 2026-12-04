@@ -59,6 +59,7 @@ def unimodal_build_distributed_models(
     use_layer_wise_distributed_optimizer: bool = False,
     layer_wise_param_layout: str = "padded",
     device: torch.device | str | None = None,
+    optimizer_name: str = "muon",
 ) -> list[MegatronModule]:
     """Build model stages and wrap for distributed training.
 
@@ -91,6 +92,7 @@ def unimodal_build_distributed_models(
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
         layer_wise_param_layout: See
             ``OptimizerConfig.layer_wise_param_layout``.
+        optimizer_name: Selected optimizer for default parameter routing.
 
     Returns:
         List of model stages, wrapped and ready for distributed training.
@@ -133,6 +135,7 @@ def unimodal_build_distributed_models(
         mixed_precision_wrapper=mixed_precision_wrapper,
         use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
         layer_wise_param_layout=layer_wise_param_layout,
+        optimizer_name=optimizer_name,
         device=device,
     )
 
@@ -151,6 +154,7 @@ def prepare_existing_model_chunks_for_distributed_training(
     use_layer_wise_distributed_optimizer: bool = False,
     layer_wise_param_layout: str = "padded",
     device: torch.device | str | None = None,
+    optimizer_name: str = "muon",
 ) -> list[MegatronModule]:
     """Apply the shared post-build distributed lifecycle to already-built model chunks.
 
@@ -173,6 +177,7 @@ def prepare_existing_model_chunks_for_distributed_training(
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
         layer_wise_param_layout: See
             ``OptimizerConfig.layer_wise_param_layout``.
+        optimizer_name: Selected optimizer for default parameter routing.
 
     Returns:
         List of model chunks, wrapped and ready for distributed training.
@@ -230,6 +235,7 @@ def prepare_existing_model_chunks_for_distributed_training(
             pg_collection=pg_collection,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
             layer_wise_param_layout=layer_wise_param_layout,
+            optimizer_name=optimizer_name,
         )
 
     return model_list
@@ -301,6 +307,7 @@ def _ddp_wrap(
     pg_collection: ProcessGroupCollection,
     use_layer_wise_distributed_optimizer: bool = False,
     layer_wise_param_layout: str = "padded",
+    optimizer_name: str = "muon",
 ) -> list[MegatronModule]:
     """Wrap model with Distributed Data Parallel (DDP) or Fully Sharded Data Parallel (FSDP).
 
@@ -316,6 +323,7 @@ def _ddp_wrap(
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
         layer_wise_param_layout: See
             ``OptimizerConfig.layer_wise_param_layout``.
+        optimizer_name: Selected optimizer for default parameter routing.
 
     Returns:
         list[MegatronModule]: List of DDP/FSDP wrapped model modules
@@ -347,6 +355,7 @@ def _ddp_wrap(
             ddp_config,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
             layer_wise_param_layout=layer_wise_param_layout,
+            optimizer_name=optimizer_name,
         )
 
     cuda_graph_impl = get_model_config(model[0]).cuda_graph_impl

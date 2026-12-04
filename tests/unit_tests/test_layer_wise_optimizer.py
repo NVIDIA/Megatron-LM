@@ -361,6 +361,8 @@ def _create(
     model_class=SimpleModel,
     *,
     param_layout='padded',
+    optimizer_name='muon',
+    clip_grad=1.0,
     use_layer_wise=True,
     overlap_param_gather=False,
     optimizer_overlap_param_gather=None,
@@ -399,6 +401,7 @@ def _create(
             ddp_config,
             use_layer_wise_distributed_optimizer=True,
             layer_wise_param_layout=param_layout,
+            optimizer_name=optimizer_name,
         )[0]
     else:
         model = DistributedDataParallel(transformer_config, ddp_config, model)
@@ -412,12 +415,12 @@ def _create(
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
     optimizer = get_megatron_optimizer(
         OptimizerConfig(
-            optimizer='muon',
+            optimizer=optimizer_name,
             lr=0.01,
             weight_decay=0.01,
             bf16=True,
             use_distributed_optimizer=False,
-            clip_grad=1.0,
+            clip_grad=clip_grad,
             overlap_param_gather=optimizer_overlap_param_gather,
             muon_tp_mode="duplicated",
             use_layer_wise_distributed_optimizer=use_layer_wise,
@@ -524,6 +527,72 @@ class TestLayerWiseOptimizer:
         _train_step(model, optimizer, step=0)
         assert any(not torch.equal(p, b) for p, b in zip(model.parameters(), before))
         _assert_replicas_equal(model)
+
+    @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
+    @pytest.mark.parametrize('optimizer_name', ['muon', 'lion', 'soap'])
+    def test_optimizer_specific_matrix_routing(self, param_layout, optimizer_name):
+        """Muon-only exclusions must not change Lion/SOAP ownership or updates."""
+        model, optimizer, _ = _create(
+            MuonExcludedMatrixModel,
+            param_layout=param_layout,
+            optimizer_name=optimizer_name,
+            clip_grad=0.0,
+            grad_reduce_in_fp32=True,
+        )
+        reference, reference_optimizer, _ = _create(
+            MuonExcludedMatrixModel,
+            use_layer_wise=False,
+            optimizer_name=optimizer_name,
+            clip_grad=0.0,
+            grad_reduce_in_fp32=True,
+            copy_from=model,
+        )
+        excluded_weight = model.module.scalar.weight
+        assert excluded_weight.is_managed_by_layer_wise_optimizer == (optimizer_name != 'muon')
+        initial_weight = excluded_weight.detach().clone()
+        for step in range(3):
+            # Exactly representable gradients and disabled clipping give SOAP identical
+            # inputs despite the different reduction order in the distributed path.
+            grad_norms = []
+            for ddp_model, opt in ((model, optimizer), (reference, reference_optimizer)):
+                ddp_model.zero_grad_buffer()
+                generator = torch.Generator(device='cuda').manual_seed(1234 + step)
+                for param in ddp_model.parameters():
+                    grad = torch.randint(
+                        -8, 9, param.shape, generator=generator, device='cuda'
+                    ).float()
+                    param.main_grad.copy_(grad / 8)
+                ddp_model.finish_grad_sync()
+                success, grad_norm, _ = opt.step()
+                assert success
+                grad_norms.append(float(grad_norm))
+            grad_norm, reference_grad_norm = grad_norms
+            assert grad_norm == pytest.approx(reference_grad_norm, rel=1e-4, abs=1e-5)
+            _assert_replicas_equal(model)
+            for (name, param), ref_param in zip(
+                model.module.named_parameters(), reference.module.parameters()
+            ):
+                torch.testing.assert_close(
+                    param,
+                    ref_param,
+                    rtol=8e-3,
+                    atol=1e-4,
+                    msg=lambda msg: f"{name}, step {step}: {msg}",
+                )
+        assert not torch.equal(excluded_weight, initial_weight)
+
+    @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
+    def test_all_parameters_use_fallback(self, param_layout):
+        """An empty LayerWise child must still chain and train with its fallback."""
+
+        class OutputOnlyModel(TinyModel):
+            def __init__(self):
+                super().__init__()
+                self.fc1.weight.is_embedding_or_output_parameter = True
+
+        model, optimizer, _ = _create(OutputOnlyModel, param_layout=param_layout)
+        assert not _layer_wise(optimizer).chained_optimizers
+        _assert_trains_like_reference(model, optimizer, steps=2)
 
     def test_compact_muon_chunked_state_and_master_offload(self):
         """Compact-layout Muon updates whole tensors while state and masters live on CPU."""

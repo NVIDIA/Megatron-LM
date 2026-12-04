@@ -27,6 +27,7 @@ from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_
 
 from ..fp8_utils import is_blockwise_float8tensor, is_mxfp8tensor
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
+from .emerging_optimizers import _is_muon_excluded, _is_nonlinear_or_embedding
 from .optimizer import (
     ChainedOptimizer,
     Float16OptimizerWithFloat16Params,
@@ -47,22 +48,19 @@ from .param_layout import (
 logger = logging.getLogger(__name__)
 
 
-def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
-    """Whether a parameter is managed by :class:`LayerWiseDistributedOptimizer`.
+def is_managed_by_layer_wise_optimizer(
+    param: torch.nn.Parameter, optimizer_name: str = "muon"
+) -> bool:
+    """Whether the selected optimizer's default routing keeps this parameter layer-wise.
 
-    Returns True for the 2D matrix-like weight parameters that Muon orthogonalizes
-    via Newton-Schulz, and False for parameters routed to Muon's scalar fallback:
-    explicit ``use_muon=False`` exclusions, embeddings, and non-matrix parameters.
-
-    This DDP-buffer ownership rule must match Muon's parameter-group routing.
+    Muon exclusions and logical matrix shapes apply only to Muon-family optimizers.
+    Other emerging optimizers keep ordinary matrices, including ``use_muon=False``
+    weights, and route non-matrices and embeddings to their scalar fallback.
     """
-    if not getattr(param, 'use_muon', True):
-        return False
-    if param.dim() != 2 and getattr(param, "muon_matrix_shape", None) is None:
-        return False
-    if getattr(param, 'is_embedding_or_output_parameter', False):
-        return False
-    return True
+    optimizer_name = optimizer_name.removeprefix("dist_")
+    if optimizer_name in ("muon", "adaptive_muon"):
+        return not _is_muon_excluded(param)
+    return not _is_nonlinear_or_embedding(param)
 
 
 def _bucket_is_managed_by_layer_wise_optimizer(bucket) -> bool:
@@ -78,7 +76,7 @@ def _bucket_is_managed_by_layer_wise_optimizer(bucket) -> bool:
     return getattr(bucket.params_list[0], 'is_managed_by_layer_wise_optimizer', False)
 
 
-def tag_params_for_buffer_routing(model_chunks) -> None:
+def tag_params_for_buffer_routing(model_chunks, optimizer_name: str = "muon") -> None:
     """Tag every requires-grad param with ``is_managed_by_layer_wise_optimizer``.
 
     Run this once on the un-DDP-wrapped model chunks before
@@ -91,7 +89,9 @@ def tag_params_for_buffer_routing(model_chunks) -> None:
         for param in model_chunk.parameters():
             if not param.requires_grad:
                 continue
-            param.is_managed_by_layer_wise_optimizer = is_managed_by_layer_wise_optimizer(param)
+            param.is_managed_by_layer_wise_optimizer = is_managed_by_layer_wise_optimizer(
+                param, optimizer_name
+            )
 
 
 def configure_ddp_for_layer_wise_optimizer(
@@ -100,6 +100,7 @@ def configure_ddp_for_layer_wise_optimizer(
     *,
     use_layer_wise_distributed_optimizer: bool,
     layer_wise_param_layout: str = "padded",
+    optimizer_name: str = "muon",
 ) -> Optional[Callable]:
     """Prepare standard DDP wrapping for the selected optimizer; return its layout function.
 
@@ -121,6 +122,8 @@ def configure_ddp_for_layer_wise_optimizer(
             :class:`LayerWiseDistributedOptimizer`.
         layer_wise_param_layout: See
             ``OptimizerConfig.layer_wise_param_layout``.
+        optimizer_name: Selected optimizer for default parameter routing; defaults to Muon
+            for callers that predate support for other layer-wise optimizers.
 
     Returns:
         The ``compute_full_param_layout`` callable for DDP, or ``None``.
@@ -141,10 +144,8 @@ def configure_ddp_for_layer_wise_optimizer(
     # The non-LayerWise buffers are sharded by a sibling DistributedOptimizer in both layouts.
     # Padded LayerWise buffers are sharded too; compact layouts leave them replicated.
     ddp_config.use_distributed_optimizer = True
-    # Tag params so DDP buffer grouping routes LayerWise-managed matrices (Muon's
-    # Newton-Schulz domain) to their own buffers and routes everything else (embeddings,
-    # biases, layernorm) to DistOpt-style buffers.
-    tag_params_for_buffer_routing(model_chunks)
+    # Match the selected optimizer's default parameter groups before DDP allocates buffers.
+    tag_params_for_buffer_routing(model_chunks, optimizer_name)
     return partial(
         LayerWiseDistributedOptimizer.compute_full_param_layout,
         param_layout=layer_wise_param_layout,
@@ -811,6 +812,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             optimizer.expert_gtp_group = self.expert_gtp_group
 
         super().__init__(optimizers)
+        # An all-fallback model has no LayerWise children from which to inherit the config.
+        self.config = config
 
         self._managed_optimizer_state_offload_indices = tuple(
             index
@@ -1389,6 +1392,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             src_global_rank = torch.distributed.get_global_rank(self.expt_dp, i)
             for p in params:
                 torch.distributed.broadcast(p, src_global_rank, self.expt_dp)
+
+    def get_grad_stats_parallel_group(self) -> torch.distributed.ProcessGroup:
+        """Return the module's group even when all parameters use the fallback optimizer."""
+        return self.grad_stats_parallel_group
 
     @torch.no_grad()
     def get_grad_norm(self):
