@@ -425,6 +425,64 @@ class TestTEWrappers:
         if "zero_tensor" in inspect.signature(get_dummy_wgrad).parameters:
             assert head.weight.grad._is_zerotensor()
 
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 and NVFP4 require Blackwell")
+    @pytest.mark.parametrize("fp8_param", [False, True], ids=["bf16-param", "mxfp8-param"])
+    def test_fp4_model_mxfp8_linear_replays(self, fp8_param):
+        """A non-expert linear of an FP4 model that quant_recipe runs in MXFP8 inside the NVFP4
+        autocast (examples/quantization/fp4_experts_mxfp8_other_linears.yaml)."""
+        from megatron.core.fp4_utils import get_fp4_context
+        from megatron.core.quantization.quant_config import RecipeConfig
+
+        training_recipe = {"fp8_quantization_recipe": "mxfp8"}
+        if fp8_param:
+            training_recipe.update(fp8_param=True, param_storage_follows_model_init=True)
+        recipe = RecipeConfig.from_config_dict(
+            {
+                "configs": {
+                    "mxfp8": {
+                        "transformer_engine_config_type": "TEQuantizationParams",
+                        "training_recipe": training_recipe,
+                    }
+                },
+                "matchers": {
+                    "all": {"type": "glob", "enabled": True, "pattern": "*", "config": "mxfp8"}
+                },
+            }
+        )
+        seeded()
+        config = _config(fp4="e2m1", fp4_param=fp8_param, quant_recipe=recipe)
+        with get_fp4_context(config, is_init=True):
+            module = TELayerNormColumnParallelLinear(
+                HIDDEN,
+                FFN,
+                config=config,
+                init_method=init_method_normal(0.02),
+                gather_output=False,
+                bias=False,
+                skip_bias_add=False,
+                is_expert=False,
+                name="decoder.layers.0.self_attention.linear_qkv",
+            ).cuda()
+        assert is_mxfp8tensor(module.weight) is fp8_param
+
+        class UnderFp4Autocast(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = module
+
+            def forward(self, x):
+                with get_fp4_context(config):
+                    return self.linear(x)[0]
+
+        x = torch.randn(
+            TOKENS // 2, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        assert_module_replays_bit_exact(
+            UnderFp4Autocast(), (x,), replays=3, contention=True, what="FP4-model MXFP8 linear"
+        )
+        assert module.fp8_meta["recipe"].mxfp8()
+
     @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 output projection requires Blackwell")
     def test_te_lm_head_fp4_replays(self):
         """The LM head of an FP4 model, which runs under its own MXFP8 autocast."""
@@ -1402,6 +1460,92 @@ def test_te_fused_mla_kv_rope_mxfp8_replays():
         backward=False,
         contention=True,
         what="TE fused MLA key/value RoPE + MXFP8",
+    )
+
+
+def test_te_fused_mla_qkv_rope_mxfp8_attn_layout_replays():
+    """The query RoPE + MXFP8 kernel and the key/value kernel writing attention's scale layout,
+    which use_fused_mla_kv_rope_quant dispatches when TE has them, and the query RoPE backward
+    kernel (in place) that is their backward."""
+    from megatron.core.transformer import multi_latent_attention as mla
+
+    if not _IS_BLACKWELL or mla.fused_mla_q_rope_mxfp8 is None:
+        pytest.skip("needs Transformer Engine's fused_mla_q_rope_mxfp8 on SM100+")
+    seeded()
+    s, b, h = 2048, 2, 16
+    q = torch.randn(s, b, h, 192, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(s, b, h, 256, device="cuda", dtype=torch.bfloat16)
+    kv_down = torch.randn(s, b, 512 + 64, device="cuda", dtype=torch.bfloat16)
+    k_pos_emb = kv_down[..., 512:].unsqueeze(-2)
+    dq = torch.randn(s, b, h, 192, device="cuda", dtype=torch.bfloat16)
+    cos = torch.randn(s, 1, 1, 64, device="cuda", dtype=torch.bfloat16)
+    sin = torch.randn(s, 1, 1, 64, device="cuda", dtype=torch.bfloat16)
+
+    def fn(q, kv, k_pos_emb, dq, cos, sin):
+        query = mla.fused_mla_q_rope_mxfp8(q, cos, sin)
+        key, value = mla.fused_mla_kv_rope_mxfp8(
+            kv, k_pos_emb, cos, sin, 128, transpose_swizzle_scales=True
+        )
+        dq_rope = mla.fused_mla_q_rope_backward_(dq.clone(), cos, sin)
+        return (dq_rope,) + tuple(
+            getattr(t, name)
+            for t in (query, key, value)
+            for name in (
+                "_rowwise_data",
+                "_rowwise_scale_inv",
+                "_columnwise_data",
+                "_columnwise_scale_inv",
+            )
+        )
+
+    assert_replays_bit_exact(
+        fn,
+        (q, kv, k_pos_emb, dq, cos, sin),
+        replays=3,
+        backward=False,
+        contention=True,
+        what="TE fused MLA q/kv RoPE + MXFP8 (attention scale layout)",
+    )
+
+
+def test_te_fused_mla_rope_backward_mxfp8_replays():
+    """The query RoPE backward and the key/value split backward that write the up-projection
+    gradients in MXFP8, which use_fused_mla_kv_rope_quant dispatches when TE has them."""
+    from megatron.core.transformer import multi_latent_attention as mla
+
+    if not _IS_BLACKWELL or mla.fused_mla_q_rope_backward_mxfp8 is None:
+        pytest.skip("needs Transformer Engine's fused_mla_q_rope_backward_mxfp8 on SM100+")
+    seeded()
+    s, b, h = 2048, 2, 16
+    dq = torch.randn(s, b, h, 192, device="cuda", dtype=torch.bfloat16)
+    dk = torch.randn(s, b, h, 192, device="cuda", dtype=torch.bfloat16)
+    dv = torch.randn(s, b, h, 128, device="cuda", dtype=torch.bfloat16)
+    cos = torch.randn(s, 1, 1, 64, device="cuda", dtype=torch.bfloat16)
+    sin = torch.randn(s, 1, 1, 64, device="cuda", dtype=torch.bfloat16)
+
+    def fn(dq, dk, dv, cos, sin):
+        grads = (
+            mla.fused_mla_q_rope_backward_mxfp8(dq, cos, sin),
+            mla.fused_mla_kv_split_backward_mxfp8(dk, dv, 128),
+        )
+        return tuple(
+            getattr(t, name)
+            for t in grads
+            for name in (
+                "_rowwise_data",
+                "_rowwise_scale_inv",
+                "_columnwise_data",
+                "_columnwise_scale_inv",
+            )
+        )
+
+    assert_replays_bit_exact(
+        fn,
+        (dq, dk, dv, cos, sin),
+        replays=3,
+        backward=False,
+        contention=True,
+        what="TE fused MLA RoPE backward + MXFP8",
     )
 
 
