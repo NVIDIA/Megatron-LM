@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Run main's HybridStack with real CSA2/mHC and CPU projection substitutes."""
+"""V4.1 state orchestration and real CUDA model integration."""
 
 import copy
 import os
@@ -254,7 +254,7 @@ def test_prepare_forward_keeps_the_model_restored_state(setup):
 
 def test_full_iteration_graphs_reject_engram():
     """V4.1 accepts full-iteration graphs, which need no single-pass mHC state adapter. With
-    Engram only the static backend qualifies: the others plan their EP lookup on the host."""
+    default NCCL Engram, lookup still requires host planning outside full capture."""
     from megatron.core.models.deepseek_v41.config import EngramConfig
 
     cfg = _config()
@@ -1100,6 +1100,397 @@ def test_real_v41_consumer_graph_training_step(
         for graph in actual.decoder.forward_adapter.graphs.values():
             graph.abort()
             graph.close()
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+def test_real_v41_symmetric_full_graph_train_eval_cp2():
+    """Real BF16 CSA2/mHC/MoE/Engram: fresh packed CP2 inputs survive train/eval/train.
+
+    Requires four Blackwell GPUs. Engram uses four row shards, independently of CP2/EP1;
+    the separate DDP/optimizer graph test covers MXFP8 publication and optimizer updates.
+    Here DDP supplies real main_grad buffers and the ordinary no-pipeline schedule.
+    """
+    import traceback
+    from functools import partial
+
+    from megatron.core.context_parallel.utils import ContextParallelBatch
+    from megatron.core.distributed import (
+        DistributedDataParallel,
+        DistributedDataParallelConfig,
+        finalize_model_grads,
+    )
+    from megatron.core.full_cuda_graph import (
+        FullCudaGraphWrapper,
+        StaticBufferLoader,
+        get_shared_capture_stream,
+    )
+    from megatron.core.models.deepseek_v41.config import EngramConfig
+    from megatron.core.models.deepseek_v41.engram_hash import EngramLayout
+    from megatron.core.models.deepseek_v41.model import DeepSeekV41Model
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.pipeline_parallel.schedules import forward_backward_no_pipelining
+    from megatron.core.process_groups_config import create_row_parallel_groups
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.training.datasets.v41_pipeline import (
+        finish_v41_pipeline_inputs,
+        prepare_v41_full_graph_inputs,
+        prepare_v41_pipeline_inputs,
+    )
+    from tests.unit_tests.test_utilities import Utils, restore_process_state, snapshot_process_state
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip('Real symmetric V4.1 graph integration requires Blackwell')
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    pytest.importorskip('transformer_engine.pytorch')
+    Utils.initialize_distributed()
+    if dist.get_world_size() != 4:
+        pytest.skip('Requires exactly four GPUs for CP2 and four independent Engram shards')
+    process_state = snapshot_process_state()
+    Utils.initialize_model_parallel(context_parallel_size=2)
+    old_static_buffers = StaticBufferLoader.static_buffers
+    StaticBufferLoader.static_buffers = {'training': [], 'validation': []}
+    rank, errors, models, wrapped = dist.get_rank(), [], [], []
+    graph = None
+    caller, compute = torch.cuda.current_stream(), get_shared_capture_stream()
+    compute.wait_stream(caller)
+    try:
+        model_parallel_cuda_manual_seed(123, use_cudagraphable_rng=True, force_reset_rng=True)
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        pg.engram, pg.engram_dp = create_row_parallel_groups(
+            pg.dp_cp, 4, world_group=dist.group.WORLD, name='ENGRAM_FULL_MODEL_GRAPH_TEST'
+        )
+        pg.parameter_replica_groups = {'engram': pg.engram_dp}
+        layout = EngramLayout.from_args(
+            SimpleNamespace(
+                engram_layer_ids=[0, 1],
+                engram_num_embeddings=[0, 0],
+                engram_max_ngram_size=2,
+                engram_vocab_size=17,
+                engram_n_heads=2,
+                engram_head_dim=32,
+            )
+        )
+        for backend in ('nccl', 'symmetric'):
+            cfg = DeepSeekV41Config(
+                num_layers=4,
+                hidden_size=128,
+                num_attention_heads=64,
+                context_parallel_size=2,
+                attention_cp_layout='contiguous',
+                linear_cp_layout='contiguous',
+                params_dtype=torch.bfloat16,
+                bf16=True,
+                multi_latent_attention=True,
+                experimental_attention_variant='dsv4_hybrid',
+                dsv4_version='v4.1',
+                q_lora_rank=128,
+                v_head_dim=512,
+                qk_pos_emb_head_dim=64,
+                output_projection_groups=8,
+                output_projection_lora_rank=16,
+                qk_layernorm=True,
+                normalization='RMSNorm',
+                csa_compress_ratios=[2, 0, 2, 0],
+                csa2_kv_source_layers=[0],
+                csa2_index_source_layers=[0],
+                # The miniature CP2 model has 32 local rows per rank.
+                csa_window_size=32,
+                dsa_indexer_n_heads=32,
+                dsa_indexer_head_dim=128,
+                dsa_indexer_topk=8,
+                dsa_indexer_rotate_activation=False,
+                dsa_kernel_backend='cudnn',
+                dsa_indexer_loss_coeff=0.0,
+                enable_mhc_connections=True,
+                mhc_single_pass=True,
+                mhc_num_residual_streams=2,
+                use_fused_mhc=True,
+                num_moe_experts=2,
+                moe_router_topk=1,
+                moe_ffn_hidden_size=128,
+                moe_shared_expert_intermediate_size=128,
+                moe_router_dtype='fp32',
+                moe_router_score_function='sqrtsoftplus',
+                moe_router_fusion=True,
+                moe_router_load_balancing_type='none',
+                moe_token_dispatcher_type='alltoall',
+                # No token can be dropped, even if every token selects one expert.
+                moe_expert_capacity_factor=2.0,
+                moe_pad_expert_input_to_capacity=True,
+                gated_linear_unit=True,
+                activation_func=torch.nn.functional.silu,
+                add_bias_linear=False,
+                attention_dropout=0,
+                hidden_dropout=0,
+                gradient_accumulation_fusion=True,
+                cuda_graph_impl='full_iteration' if backend == 'symmetric' else 'none',
+                cuda_graph_modules=[],
+                cuda_graph_warmup_steps=1,
+                engram_config=EngramConfig(
+                    layer_ids=[0, 1],
+                    num_embeddings=[sum(sum(heads) for heads in layer) for layer in layout.primes],
+                    max_ngram_size=2,
+                    vocab_size=17,
+                    n_heads=2,
+                    head_dim=32,
+                    pad_token_id=2,
+                    compressed_vocab_size=128,
+                    communication_backend=backend,
+                    parallel_size=4,
+                    prefetch=True,
+                    defer_grad_transfer=True,
+                    buffer_budget_mb=32,
+                    communication_workspace_mb=1,
+                ),
+            )
+            with torch.cuda.stream(compute):
+                model = DeepSeekV41Model(
+                    cfg,
+                    128,
+                    64,
+                    pg_collection=pg,
+                    token_map=torch.arange(128),
+                    share_embeddings_and_output_weights=False,
+                    parallel_output=False,
+                ).cuda()
+                models.append(model)
+                if backend == 'symmetric':
+                    model.load_state_dict(models[0].state_dict())
+                ddp = DistributedDataParallel(
+                    cfg,
+                    DistributedDataParallelConfig(grad_reduce_in_fp32=True),
+                    model,
+                    pg_collection=pg,
+                )
+                cfg.no_sync_func = ddp.no_sync
+                cfg.finalize_model_grads_func = finalize_model_grads
+                wrapped.append(ddp)
+
+        args = SimpleNamespace(
+            context_parallel_size=2,
+            seq_length=64,
+            micro_batch_size=1,
+            sft=True,
+            dataloader_inter_document_masking=False,
+            sequence_packing_scheduler=None,
+        )
+        calls = {'training': 0, 'validation': 0}
+
+        def forward_step(iterator, model):
+            cp_batch, kwargs = iterator.next_with_model_kwargs()
+            batch = cp_batch.get_batch()
+            if model is wrapped[1]:
+                calls['training' if model.training else 'validation'] += 1
+            output = model(
+                batch['tokens'],
+                batch['position_ids'],
+                packed_seq_params=cp_batch.get_packed_seq_params(),
+                **kwargs,
+            )
+
+            def loss_func(logits):
+                losses = torch.nn.functional.cross_entropy(
+                    logits.float().reshape(-1, 128), batch['labels'].reshape(-1), reduction='none'
+                )
+                loss = (losses * batch['loss_mask'].reshape(-1)).mean()
+                return loss, {'logits': logits.detach().clone(), 'loss': loss.detach().clone()}
+
+            return output, loss_func
+
+        load_batch = lambda iterator, vp_stage: next(iterator)
+        forward_step.prepare_pipeline_inputs = partial(
+            prepare_v41_pipeline_inputs, args=args, get_batch=load_batch
+        )
+        forward_step.finish_pipeline_inputs = finish_v41_pipeline_inputs
+        forward_step.prepare_full_graph_inputs = partial(
+            prepare_v41_full_graph_inputs, args=args, get_batch=load_batch
+        )
+        graph = FullCudaGraphWrapper(
+            forward_backward_no_pipelining, cuda_graph_warmup_steps=1, use_single_mempool=True
+        )
+        graph.reset_cuda_graph()
+
+        def batches(step, count, visit):
+            result = []
+            for microbatch in range(count):
+                # Move the physical boundary across the CP shard boundary at row 32.
+                split = 28 if (visit + microbatch) % 2 == 0 else 36
+                rows = torch.arange(64, device='cuda')
+                tokens = ((rows * 7 + step * 13 + microbatch * 19) % 128).unsqueeze(0)
+                positions = torch.where(rows < split, rows, rows - split)
+                valid = torch.where(rows < split, rows < split - 3, rows < 61)
+                shard = slice(pg.cp.rank() * 32, (pg.cp.rank() + 1) * 32)
+                logical = torch.tensor([0, split - 3, 58], device='cuda', dtype=torch.int32)
+                padded = torch.tensor([0, split, 64], device='cuda', dtype=torch.int32)
+                packed = PackedSeqParams(
+                    qkv_format='thd',
+                    cu_seqlens_q=logical,
+                    cu_seqlens_kv=logical,
+                    cu_seqlens_q_padded=padded,
+                    cu_seqlens_kv_padded=padded,
+                    max_seqlen_q=64,
+                    max_seqlen_kv=64,
+                    total_tokens=64,
+                    cp_group=pg.cp,
+                )
+                result.append(
+                    ContextParallelBatch.from_single_layout(
+                        'contiguous',
+                        {
+                            'tokens': tokens[:, shard].contiguous(),
+                            'labels': ((tokens[:, shard] + 5) % 128).contiguous(),
+                            'position_ids': positions[shard].unsqueeze(0).contiguous(),
+                            'loss_mask': valid[shard].float().unsqueeze(0),
+                            'cu_seqlens': logical.unsqueeze(0),
+                        },
+                        packed,
+                    )
+                )
+            return result
+
+        def close(actual, expected, label, *, gradient=False):
+            actual, expected = actual.double().flatten(), expected.double().flatten()
+            delta = (actual - expected).norm()
+            tolerance = 1e-5 if gradient else 1e-6
+            if not torch.isfinite(actual).all() or not torch.isfinite(expected).all():
+                errors.append(f'{label}: nonfinite values')
+            elif delta > tolerance:
+                relative = delta / expected.norm().clamp_min(tolerance)
+                if relative > (0.03 if gradient else 0.01):
+                    errors.append(f'{label}: relative L2 {float(relative):.6g}')
+
+        captured, previous_outputs = {}, {}
+        visits = {'training': 0, 'validation': 0}
+        # Eval between training warmup and capture must not consume captured parameter
+        # publication. Then alternate both captured graphs without rebuilding either one.
+        for step, forward_only in enumerate((False, True, False, True, False, True, False)):
+            stage, count = ('validation', 1) if forward_only else ('training', 2)
+            results = []
+            for index, ddp in enumerate(wrapped):
+                ddp.train(not forward_only)
+                compute.wait_stream(caller)
+                with torch.cuda.stream(compute), torch.set_grad_enabled(not forward_only):
+                    ddp.zero_grad_buffer()
+                    kwargs = dict(
+                        forward_step_func=forward_step,
+                        data_iterator=iter(batches(step, count, visits[stage])),
+                        model=[ddp],
+                        num_microbatches=count,
+                        seq_length=64,
+                        micro_batch_size=1,
+                        forward_only=forward_only,
+                        pg_collection=pg,
+                    )
+                    records = (
+                        forward_backward_no_pipelining(**kwargs) if index == 0 else graph(**kwargs)
+                    )
+                caller.wait_stream(compute)
+                if len(records) != count:
+                    errors.append(f'{stage} step={step} branch={index}: {len(records)} records')
+                # Snapshots must precede the other graph's use of the shared memory pool.
+                results.append(
+                    (
+                        [record['logits'].detach().cpu().clone() for record in records],
+                        {
+                            name: parameter.main_grad.detach().cpu().clone()
+                            for name, parameter in models[index].named_parameters()
+                            if parameter.requires_grad
+                        },
+                    )
+                )
+            # A tiny Engram residual can be masked by BF16 tolerance in model logits.
+            # Require exact freshness of the captured hash sources as a separate oracle.
+            sources, _ = models[1]._engram_graph_inputs[stage]
+            if len(sources) != count:
+                errors.append(f'{stage} step={step}: wrong graph hash-source count')
+            else:
+                for source, batch in zip(sources, batches(step, count, visits[stage])):
+                    expected = models[0]._engram_batch_hashes(
+                        batch.get_batch()['tokens'], batch.get_packed_seq_params()
+                    )
+                    if not torch.equal(source.cpu(), expected.cpu()):
+                        errors.append(f'{stage} step={step}: stale captured hash inputs')
+            visits[stage] += 1
+            if any(len(result[0]) != count for result in results):
+                # Keep collective order identical even when a schedule returns too few results.
+                continue
+            for microbatch, (expected, actual) in enumerate(zip(results[0][0], results[1][0])):
+                close(actual, expected, f'{stage} step={step} microbatch={microbatch} logits')
+            for name, expected in results[0][1].items():
+                actual = results[1][1][name]
+                close(actual, expected, f'{stage} step={step} {name}', gradient=True)
+                if forward_only and torch.count_nonzero(actual):
+                    errors.append(f'{stage} step={step} wrote {name} main_grad')
+            if stage in previous_outputs and torch.equal(previous_outputs[stage], results[1][0][0]):
+                errors.append(f'{stage} step={step}: stale logits after changed tokens/prefixes')
+            previous_outputs[stage] = results[1][0][0]
+            current = FullCudaGraphWrapper.cuda_graph[stage]
+            if current is not None:
+                if stage in captured and current is not captured[stage]:
+                    errors.append(f'{stage} graph was recaptured')
+                captured[stage] = current
+            if not forward_only:
+                table_names = [name for name in results[1][1] if '.engram.embed.tables.' in name]
+                if len(table_names) != 2 or not all(
+                    torch.count_nonzero(results[1][1][name]) for name in table_names
+                ):
+                    errors.append(f'step={step}: missing gradients for both real Engram tables')
+                # Some indexer parameters legitimately have no gradient with auxiliary
+                # loss disabled. Require active gradients in every major model component.
+                for component in (
+                    '.self_attention.',
+                    '.hyper_connection.',
+                    '.mlp.',
+                    '.engram.wkv.',
+                    'embedding.word_embeddings.',
+                    'output_layer.',
+                ):
+                    gradients = {
+                        name: gradient
+                        for name, gradient in results[1][1].items()
+                        if component in name
+                    }
+                    if not gradients:
+                        errors.append(f'step={step}: no parameters match {component}')
+                    elif not any(torch.count_nonzero(gradient) for gradient in gradients.values()):
+                        errors.append(
+                            f'step={step}: no active {component} gradient: {list(gradients)}'
+                        )
+        if set(captured) != {'training', 'validation'} or calls != {'training': 4, 'validation': 2}:
+            errors.append(
+                f'expected one capture per stage, got stages={set(captured)}, calls={calls}'
+            )
+    finally:
+        exception = sys.exc_info()
+        print(
+            f'ENGRAM_GRAPH_CLEANUP rank={rank} case=full_v41_cp2 '
+            f'exception_active={exception[0] is not None}',
+            file=sys.stderr,
+            flush=True,
+        )
+        if exception[0] is not None:
+            traceback.print_exception(*exception)
+        try:
+            torch.cuda.synchronize()
+            if graph is not None:
+                # Pytest can retain this frame, including `captured` and `current`,
+                # after an assertion fails. Release native graphs before closing
+                # NCCL communicators even while those Python references survive.
+                for cuda_graph in FullCudaGraphWrapper.cuda_graph.values():
+                    if cuda_graph is not None:
+                        cuda_graph.reset()
+                graph.reset_cuda_graph()
+            for model in models:
+                if model.engram_runtime is not None:
+                    model.engram_runtime.close()
+            Utils.destroy_model_parallel()
+        finally:
+            StaticBufferLoader.static_buffers = old_static_buffers
+            restore_process_state(process_state)
+    rank_errors = [None] * dist.get_world_size()
+    dist.all_gather_object(rank_errors, errors)
+    assert not any(rank_errors), rank_errors
 
 
 @pytest.mark.parametrize(

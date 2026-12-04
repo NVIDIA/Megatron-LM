@@ -4,7 +4,9 @@
 
 import copy
 import os
+import sys
 import tempfile
+import traceback
 from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
@@ -58,6 +60,19 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
 _IS_BLACKWELL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+
+
+def _report_engram_graph_cleanup(rank, case):
+    """Expose the original failure before collective cleanup can block pytest."""
+    error = sys.exception()
+    print(
+        f'ENGRAM_GRAPH_CLEANUP rank={rank} case={case} exception_active={error is not None}',
+        file=sys.stderr,
+        flush=True,
+    )
+    if error is not None:
+        traceback.print_exception(error, file=sys.stderr)
+        sys.stderr.flush()
 
 
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
@@ -275,8 +290,7 @@ def test_engram_unique_requests_overflowing_table_keys(device):
         module, rows, tables
     )
     ids = torch.tensor(
-        [[0, sizes[1] - 1, 3], [sizes[0] - 1, 0, sizes[2] - 1], [0, sizes[1] - 1, 3]],
-        device=device,
+        [[0, sizes[1] - 1, 3], [sizes[0] - 1, 0, sizes[2] - 1], [0, sizes[1] - 1, 3]], device=device
     )
     for fused in (False, True):
         inverse, requests, order, counts = EPShardedMultiTableEmbedding._unique_requests(
@@ -322,13 +336,24 @@ def test_engram_fixed_unique_requests_no_host_sync_replay(ep_size, overflow):
     )
     ids = torch.arange(4101).reshape(-1, 3) % torch.tensor(sizes)
     ids[:1300] = torch.tensor([0, sizes[1] - 1, sizes[2] - 1])
+    initial_ids = ids.clone()
     ids = ids.cuda()
+    source_order = torch.empty(ids.numel(), device='cuda', dtype=torch.int64)
 
     def run():
-        return EPShardedMultiTableEmbedding._unique_requests(module, ids, fixed_capacity=True)
+        return embedding_impl._engram_fixed_unique_requests(
+            ids,
+            module.table_row_base,
+            module.table_row_remainder,
+            ep_size,
+            len(sizes),
+            max(sizes),
+            source_order=source_order,
+        )
 
     # Compile and warm the static-shape sort before checking the hot path.
-    reference = run()
+    reference = EPShardedMultiTableEmbedding._unique_requests(module, ids, fixed_capacity=True)
+    run()
     torch.cuda.synchronize()
     sync_mode = torch.cuda.get_sync_debug_mode()
     replays = []
@@ -344,6 +369,55 @@ def test_engram_fixed_unique_requests_no_host_sync_replay(ep_size, overflow):
             if index in (1, 2):
                 actual, expected = actual[:unique_count], expected[:unique_count]
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        source_order, torch.argsort(reference[0], stable=True), rtol=0, atol=0
+    )
+
+    # The full source permutation includes duplicates, unlike the compact unique
+    # order. It must refresh at the same fixed address on every graph replay.
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    address = source_order.data_ptr()
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            captured = run()
+        for step in range(3):
+            changed = initial_ids.roll(step * 17, dims=0)
+            if step == 2:
+                changed[:123] = torch.tensor([sizes[0] - 1, 0, 0])
+            ids.copy_(changed)
+            expected = EPShardedMultiTableEmbedding._unique_requests(
+                module, ids, fixed_capacity=True
+            )
+            expected_order = torch.argsort(expected[0], stable=True)
+            graph.replay()
+            valid = int(expected[3].cpu().sum())
+            for index, (actual, wanted) in enumerate(zip(captured, expected)):
+                if index in (1, 2):
+                    actual, wanted = actual[:valid], wanted[:valid]
+                torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+            torch.testing.assert_close(source_order, expected_order, rtol=0, atol=0)
+            assert source_order.data_ptr() == address
+    finally:
+        torch.cuda.synchronize()
+        graph.reset()
+
+    empty = embedding_impl._engram_fixed_unique_requests(
+        ids[:0],
+        module.table_row_base,
+        module.table_row_remainder,
+        ep_size,
+        len(sizes),
+        max(sizes),
+        source_order=source_order[:0],
+    )
+    assert all(value.numel() == 0 for value in empty[:3])
+    assert torch.equal(empty[3], torch.zeros_like(empty[3]))
 
 
 def _hasher():
@@ -415,6 +489,1635 @@ def _cuda_mxfp8_engram(pg_collection, *, fp8_param=True, communication_backend="
         hybridep_chunk_size=64,
     )
     return Engram(config, layout, 0, pg_collection).cuda()
+
+
+@pytest.mark.parametrize('backward_rounds', [1, 4])
+def test_prepare_symmetric_lookup_rejects_cpu(backward_rounds):
+    """A prepared graph must reject host storage before initializing communication."""
+    config = _config()
+    config.params_dtype = torch.bfloat16
+    config.gradient_accumulation_fusion = True
+    model = EPShardedMultiTableEmbedding(config, (17,), 32, config.init_method)
+    # Select the graph API without loading the optional CUDA transport on this CPU test.
+    model.communication.backend = 'symmetric'
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+    weight.grad_added_to_main_grad = False
+    with pytest.raises((ValueError, RuntimeError), match='CUDA|cuda'):
+        model.prepare_symmetric_lookup(
+            torch.tensor([[0], [16]]),
+            workspace_bytes=1024**2,
+            backward_rounds=backward_rounds,
+            owner_workspace=None,
+        )
+
+
+@pytest.mark.parametrize('rounds', [0, -1, True, 1.5, '4', None])
+def test_prepare_symmetric_lookup_rejects_invalid_rounds(rounds):
+    """Bad scheduling parameters fail before touching CUDA or collective state."""
+    with pytest.raises(ValueError, match='backward_rounds.*positive integer'):
+        EPShardedMultiTableEmbedding.prepare_symmetric_lookup(
+            None, torch.tensor([[0]]), workspace_bytes=1024, backward_rounds=rounds
+        )
+
+
+@pytest.mark.parametrize('backward_rounds', [1, 4])
+def test_engram_prepare_graph_rejects_cpu(backward_rounds):
+    """Reject host graph inputs before creating streams or initializing communication."""
+    config = _config()
+    config.params_dtype = torch.bfloat16
+    config.gradient_accumulation_fusion = True
+    model = EPShardedMultiTableEmbedding(config, (17,), 32, config.init_method)
+    runtime = embedding_impl.EngramRuntime(
+        8, defer_grad_transfer=True, communication_workspace_mb=1
+    )
+    runtime.attach(model)
+    # Keep the real CPU module/runtime without loading optional CUDA dependencies.
+    model.communication.backend = 'symmetric'
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+    weight.grad_added_to_main_grad = False
+    try:
+        with pytest.raises((ValueError, RuntimeError), match='CUDA|cuda'):
+            runtime.prepare_graph(
+                [(model, torch.tensor([[0], [16]]), None, True)], backward_rounds=backward_rounds
+            )
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize('rounds', [0, -1, True, 1.5, '4', None])
+def test_engram_prepare_graph_rejects_invalid_rounds(rounds):
+    """Invalid schedules fail before accessing runtime or CUDA state."""
+    with pytest.raises(ValueError, match='backward_rounds.*positive integer'):
+        embedding_impl.EngramRuntime.prepare_graph(None, [], backward_rounds=rounds)
+
+
+@pytest.mark.parametrize('schedule', [None, 'training', 'validation'])
+def test_engram_prepare_graph_rejects_empty_schedule(schedule):
+    with pytest.raises(ValueError, match='at least one lookup'):
+        embedding_impl.EngramRuntime.prepare_graph(None, [], backward_rounds=4, schedule=schedule)
+
+
+def test_engram_graph_schedule_selection_rejects_unprepared():
+    """An unknown stage cannot silently retain another stage's hash inputs."""
+    runtime = embedding_impl.EngramRuntime(8, defer_grad_transfer=True)
+    with pytest.raises(KeyError, match='training'):
+        runtime.select_graph_schedule('training')
+
+
+def test_engram_prepare_graph_rejects_unhashable_schedule():
+    """Bad keys fail before CUDA resources or collective state can be created."""
+    with pytest.raises(ValueError, match='hashable'):
+        embedding_impl.EngramRuntime.prepare_graph(None, [], schedule=[])
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='Symmetric transport needs Blackwell')
+@pytest.mark.parametrize('fp8_storage', [False, True], ids=['bf16', 'mxfp8'])
+@pytest.mark.parametrize('layout', ['unrestricted', 'columns', 'empty_owner', 'zero_tokens'])
+@pytest.mark.parametrize('backward_rounds', [1, 4])
+def test_prepared_symmetric_lookup_graph_replays(fp8_storage, layout, backward_rounds):
+    """Round splitting and shared arenas preserve pending lookups and FP32 gradients."""
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    if fp8_storage:
+        pytest.importorskip('transformer_engine.pytorch')
+    Utils.initialize_distributed()
+    size, rank = dist.get_world_size(), dist.get_rank()
+    if size not in (2, 4):
+        pytest.skip('Requires two or four row shards')
+    config = _config()
+    config.params_dtype = torch.bfloat16
+    config.gradient_accumulation_fusion = True
+    rows, width, heads = (size - 1 if layout == 'empty_owner' else 67), 32, 2
+    tokens = 0 if layout == 'zero_tokens' else 35
+    ranges = ((0, 31), (31, 36)) if layout == 'columns' else None
+    modules = [
+        EPShardedMultiTableEmbedding(
+            config,
+            (rows,),
+            width,
+            config.init_method,
+            ep_group=dist.group.WORLD,
+            fp8_storage=fp8_storage,
+            communication_backend=backend,
+            column_ranges=ranges,
+        ).cuda()
+        for backend in ('symmetric', 'nccl')
+    ]
+    model, reference = modules
+    weights = [module.tables[0].weight for module in modules]
+
+    def clear_dummy_gradient(parameter):
+        # DDP clears param.grad after consuming the fused main_grad contract.
+        # This lookup test covers that lifecycle, not DDP bucket scheduling.
+        parameter.grad = None
+
+    gradient_hooks = []
+    for weight in weights:
+        weight.main_grad = torch.zeros(weight.shape, device='cuda', dtype=torch.float32)
+        weight.grad_added_to_main_grad = False
+        gradient_hooks.append(weight.register_post_accumulate_grad_hook(clear_dummy_gradient))
+    output_width = width * heads if fp8_storage else None
+    hashes = torch.empty((tokens, heads, 1), device='cuda', dtype=torch.int64)
+    grad_shape = (
+        (max(32, (tokens + 31) // 32 * 32), width * heads)
+        if fp8_storage
+        else (*hashes.shape, width)
+    )
+    gradient = torch.zeros(grad_shape, device='cuda', dtype=torch.bfloat16)
+    # The second slot keeps its own route while its forward overwrites the first
+    # slot's owner arena. Both backwards run only after both forwards complete.
+    slots = [(hashes, gradient)]
+    if backward_rounds > 1:
+        slots.append((torch.empty_like(hashes), torch.empty_like(gradient)))
+    runtime = embedding_impl.EngramRuntime(8, defer_grad_transfer=True)
+    runtime.attach(reference)
+    graph = torch.cuda.CUDAGraph()
+    observed, checks, errors = [], [], []
+
+    def storage_addresses(weight):
+        if fp8_storage:
+            return weight._rowwise_data.data_ptr(), weight._rowwise_scale_inv.data_ptr()
+        return (weight.data_ptr(),)
+
+    addresses = [storage_addresses(weight) for weight in weights]
+
+    def set_inputs(step):
+        positions = torch.arange(tokens)[:, None].expand(-1, heads)
+        columns = torch.arange(heads)[None, :]
+        if step == 0:
+            values = positions * 7 + columns * 11 + rank * 3
+        elif step == 1:
+            # At least 32 repeats cross the local reduction's 16-row blocks.
+            values = torch.where(positions < 33, columns + rank, positions + rank)
+        else:
+            values = torch.zeros_like(positions)
+        for slot, (slot_hashes, slot_gradient) in enumerate(slots):
+            slot_values = values + slot * 5
+            if ranges is None:
+                slot_values = slot_values % rows
+            else:
+                offsets = torch.tensor([offset for offset, _ in ranges])
+                lengths = torch.tensor([length for _, length in ranges])
+                slot_values = slot_values % lengths + offsets
+            slot_hashes.copy_(slot_values.unsqueeze(-1))
+            generator = torch.Generator().manual_seed(913 + rank * 17 + step + slot * 101)
+            grad = torch.randn((tokens, heads, width), generator=generator).bfloat16()
+            # Nonzero padding must be discarded even with zero logical tokens.
+            slot_gradient.fill_(7)
+            if fp8_storage:
+                slot_gradient[:tokens].copy_(grad.reshape(tokens, width * heads))
+            else:
+                slot_gradient.copy_(grad.unsqueeze(-2))
+        full = torch.arange(rows * width).reshape(rows, width)
+        full = (((full * 13 + step * 29) % 127 - 63).float() * (2**step / 16)).bfloat16()
+        with torch.no_grad():
+            for index, module in enumerate(modules):
+                table = module.tables[0]
+                local = torch.zeros(table.weight.shape, device='cuda', dtype=torch.bfloat16)
+                local[: table.local_num_embeddings].copy_(full[table.row_start : table.row_end])
+                if fp8_storage and local.numel():
+                    copy_tensor_to_quantized_param(table.weight, local)
+                elif not fp8_storage:
+                    table.weight.copy_(local)
+                checks.append(
+                    (
+                        f'fixed table storage {step}',
+                        storage_addresses(table.weight) == addresses[index],
+                    )
+                )
+
+    def snapshot(output):
+        result = {'gradient': weights[0].main_grad.detach().cpu().clone()}
+        if fp8_storage:
+            result.update(
+                (name, getattr(output, name).detach().cpu().clone())
+                for name in (
+                    '_rowwise_data',
+                    '_rowwise_scale_inv',
+                    '_columnwise_data',
+                    '_columnwise_scale_inv',
+                )
+            )
+            result['values'] = output.dequantize().detach().cpu()
+        else:
+            result['values'] = output.detach().cpu().clone()
+        return result
+
+    try:
+        set_inputs(0)
+        prepared = model.prepare_symmetric_lookup(
+            hashes,
+            workspace_bytes=8 * 1024**2,
+            output_width=output_width,
+            needs_wgrad=True,
+            backward_rounds=backward_rounds,
+        )
+        plans = [prepared]
+        for slot_hashes, _ in slots[1:]:
+            plans.append(
+                model.prepare_symmetric_lookup(
+                    slot_hashes,
+                    workspace_bytes=8 * 1024**2,
+                    output_width=output_width,
+                    needs_wgrad=True,
+                    backward_rounds=backward_rounds,
+                    owner_workspace=prepared.owner_workspace,
+                )
+            )
+        for slot, plan in enumerate(plans):
+            capacity = plan.owner_capacity
+            round_capacity = max(
+                1, min(capacity, (capacity + backward_rounds - 1) // backward_rounds + size - 1)
+            )
+            checks.append(
+                (
+                    f'slot {slot}: bounded owner gradient rows',
+                    plan.owner_grad.shape[0] == round_capacity,
+                )
+            )
+            checks.append(
+                (
+                    f'slot {slot}: shared arena',
+                    plan.owner_workspace.data_ptr() == prepared.owner_workspace.data_ptr(),
+                )
+            )
+            for name in ('owner_payload', 'owner_grad'):
+                checks.append(
+                    (
+                        f'slot {slot}: {name} aliases arena',
+                        getattr(plan, name).untyped_storage().data_ptr()
+                        == prepared.owner_workspace.untyped_storage().data_ptr(),
+                    )
+                )
+            arena_storage = plan.owner_workspace.untyped_storage().data_ptr()
+            checks.append(
+                (
+                    f'slot {slot}: requester order retained outside owner arena',
+                    plan.requester_order.numel() == plan.hash_ids.numel()
+                    and (
+                        not plan.requester_order.numel()
+                        or plan.requester_order.untyped_storage().data_ptr() != arena_storage
+                    )
+                    and plan.buffer_bytes.get('requester_order')
+                    == plan.requester_order.numel() * plan.requester_order.element_size(),
+                )
+            )
+            for name, value in vars(plan).items():
+                if (
+                    isinstance(value, torch.Tensor)
+                    and name != 'owner_workspace'
+                    and value.untyped_storage().data_ptr() == arena_storage
+                ):
+                    checks.append(
+                        (
+                            f'slot {slot}: {name} not double counted',
+                            plan.buffer_bytes.get(name, 0) == 0,
+                        )
+                    )
+        if layout == 'unrestricted':
+            arena_bytes = prepared.owner_workspace.numel()
+            bad_workspaces = (
+                ('undersized', prepared.owner_workspace[:0]),
+                ('host', torch.empty(arena_bytes, dtype=torch.uint8)),
+                ('dtype', torch.empty(arena_bytes, dtype=torch.float32, device='cuda')),
+                ('strided', torch.empty(arena_bytes * 2, dtype=torch.uint8, device='cuda')[::2]),
+                (
+                    'misaligned',
+                    torch.empty(arena_bytes + 8, dtype=torch.uint8, device='cuda')[
+                        1 : arena_bytes + 1
+                    ],
+                ),
+            )
+            for label, workspace in bad_workspaces:
+                try:
+                    model.prepare_symmetric_lookup(
+                        hashes,
+                        workspace_bytes=8 * 1024**2,
+                        output_width=output_width,
+                        needs_wgrad=True,
+                        backward_rounds=backward_rounds,
+                        owner_workspace=workspace,
+                    )
+                except (ValueError, RuntimeError) as error:
+                    if (
+                        'workspace' not in str(error).lower()
+                        and 'capacity' not in str(error).lower()
+                    ):
+                        errors.append(f'{label} arena: unexpected rejection: {error}')
+                else:
+                    errors.append(f'{label} owner arena was accepted')
+            # Adequate, aligned storage must still not overwrite a live input.
+            alias_hashes = prepared.owner_workspace[: hashes.numel() * 8].view(torch.int64)
+            try:
+                model.prepare_symmetric_lookup(
+                    alias_hashes.view_as(hashes),
+                    workspace_bytes=8 * 1024**2,
+                    output_width=output_width,
+                    needs_wgrad=True,
+                    backward_rounds=backward_rounds,
+                    owner_workspace=prepared.owner_workspace,
+                )
+            except ValueError as error:
+                if 'alias' not in str(error):
+                    errors.append(f'aliased input arena: unexpected rejection: {error}')
+            else:
+                errors.append('owner arena aliasing the hash input was accepted')
+
+        def run_graph_slot_pair():
+            outputs = [plan() for plan in plans]
+            for output, (_, slot_gradient) in zip(outputs, slots):
+                decoded = output.dequantize() if fp8_storage else output
+                decoded.backward(slot_gradient)
+            return outputs
+
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup):
+            for _ in range(3):
+                run_graph_slot_pair()
+        torch.cuda.current_stream().wait_stream(warmup)
+        torch.cuda.synchronize()
+        # Use the warmup stream explicitly, including the first AccumulateGrad
+        # calls above, so capture does not change the autograd stream lifecycle.
+        with torch.cuda.graph(graph, stream=warmup):
+            captured = run_graph_slot_pair()
+        # Repeated complete sequences check deterministic replay, while the second
+        # replay at each step checks accumulation without a main_grad reset.
+        for repetition in range(2):
+            for weight in weights:
+                weight.main_grad.fill_(0.25)
+            for step in range(3):
+                set_inputs(step)
+                for accumulation in range(2):
+                    graph.replay()
+                    actuals = [snapshot(output) for output in captured]
+                    for slot, plan in enumerate(plans):
+                        # The other slot has already fetched and used the shared
+                        # arena; each pending backward must retain its own order.
+                        mapping = plan.mapping.cpu()
+                        if not torch.equal(
+                            plan.requester_order.cpu(), torch.argsort(mapping, stable=True)
+                        ):
+                            errors.append(f'step={step}, slot={slot}: requester order changed')
+                    tickets = runtime.prepare([(reference, ids) for ids, _ in slots])
+                    expected_outputs = [
+                        runtime.consume(ticket, output_width, needs_wgrad=True)
+                        for ticket in tickets
+                    ]
+                    for output, (_, slot_gradient) in zip(expected_outputs, slots):
+                        decoded = output.dequantize() if fp8_storage else output
+                        decoded.backward(slot_gradient)
+                        # Preserve lookup-by-lookup accumulation order in the oracle.
+                        runtime.finish_deferred_gradients()
+                    expected_gradient = weights[1].main_grad.detach().cpu().clone()
+                    for slot, (actual, expected) in enumerate(zip(actuals, expected_outputs)):
+                        decoded = expected.dequantize() if fp8_storage else expected
+                        references = {
+                            'values': decoded.detach().cpu(),
+                            'gradient': expected_gradient,
+                        }
+                        if fp8_storage:
+                            references.update(
+                                (name, getattr(expected, name).detach().cpu())
+                                for name in actual
+                                if name.startswith('_')
+                            )
+                        label = f'repetition={repetition}, step={step}, accumulation={accumulation}, slot={slot}'
+                        # Delay assertions until every rank has completed all transport.
+                        for name in references:
+                            if not torch.equal(actual[name], references[name]):
+                                errors.append(f'{label}: NCCL oracle differs for {name}')
+                        observed.append(actual)
+                    runtime.reset()
+        midpoint = len(observed) // 2
+        for index, (first, second) in enumerate(zip(observed[:midpoint], observed[midpoint:])):
+            for name in first:
+                if not torch.equal(first[name], second[name]):
+                    errors.append(f'replay {index}: nondeterministic {name}')
+
+        # Destroy replay references before deliberately rebinding their storage.
+        # Every rank runs the same rejection checks after all normal lookups.
+        torch.cuda.synchronize()
+        graph.reset()
+
+        def check_rebinding(label):
+            try:
+                prepared()
+            except RuntimeError as error:
+                if 'storage changed' not in str(error):
+                    errors.append(f'{label}: unexpected rejection: {error}')
+            else:
+                errors.append(f'{label}: rebound storage was accepted')
+
+        table, weight = model.tables[0], weights[0]
+        try:
+            table.weight = torch.nn.Parameter(
+                torch.empty(weight.shape, device=weight.device, dtype=weight.dtype)
+            )
+            check_rebinding('parameter')
+        finally:
+            table.weight = weight
+        # An empty owner's zero-length tensor has no distinct storage address;
+        # exercise same-shape target replacement on the other complete layouts.
+        if layout != 'empty_owner':
+            target = weight.main_grad
+            try:
+                weight.main_grad = target.clone()
+                check_rebinding('main_grad')
+            finally:
+                weight.main_grad = target
+        workspace = prepared.owner_workspace
+        try:
+            prepared.owner_workspace = workspace.clone()
+            check_rebinding('owner_workspace')
+        finally:
+            prepared.owner_workspace = workspace
+    finally:
+        _report_engram_graph_cleanup(
+            rank, f'prepared_lookup[rounds={backward_rounds},layout={layout},fp8={fp8_storage}]'
+        )
+        torch.cuda.synchronize()
+        graph.reset()
+        runtime.close()
+        if model.communication.device_transport is not None:
+            model.communication.device_transport.close()
+        for hook in gradient_hooks:
+            hook.remove()
+    errors.extend(label for label, passed in checks if not passed)
+    rank_errors = [None] * size
+    dist.all_gather_object(rank_errors, errors)
+    assert not any(rank_errors), rank_errors
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='Symmetric transport needs Blackwell')
+@pytest.mark.parametrize('fp8_storage', [False, True], ids=['bf16', 'mxfp8'])
+@pytest.mark.parametrize('backward_rounds', [1, 4])
+def test_engram_graph_runtime_prefetch_and_deferred_replays(fp8_storage, backward_rounds):
+    """Two tables reuse two ring slots without overwriting pending routes or gradients."""
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    if fp8_storage:
+        pytest.importorskip('transformer_engine.pytorch')
+    Utils.initialize_distributed()
+    peers, rank = dist.get_world_size(), dist.get_rank()
+    if peers not in (2, 4):
+        pytest.skip('Requires two or four row shards')
+    config = _config()
+    config.params_dtype = torch.bfloat16
+    config.gradient_accumulation_fusion = True
+    sizes, column_ranges = (67, 97), (((0, 31), (31, 36)), ((0, 43), (43, 54)))
+    width, tokens, heads, microbatches = 32, 35, 2, 4
+    output_width = width * heads if fp8_storage else None
+    runtimes = [
+        embedding_impl.EngramRuntime(16, defer_grad_transfer=True, communication_workspace_mb=1)
+        for _ in range(2)
+    ]
+    groups = []
+    for runtime, backend in zip(runtimes, ('symmetric', 'nccl')):
+        modules = []
+        for size, ranges in zip(sizes, column_ranges):
+            module = EPShardedMultiTableEmbedding(
+                config,
+                (size,),
+                width,
+                config.init_method,
+                ep_group=dist.group.WORLD,
+                fp8_storage=fp8_storage,
+                communication_backend=backend,
+                column_ranges=ranges,
+            ).cuda()
+            runtime.attach(module)
+            modules.append(module)
+        # As in training, attach the producer before DDP binds its FP32 targets.
+        for module in modules:
+            weight = module.tables[0].weight
+            weight.main_grad = torch.zeros(weight.shape, device='cuda', dtype=torch.float32)
+            weight.grad_added_to_main_grad = False
+        groups.append(modules)
+    runtime, reference_runtime = runtimes
+    modules, references = groups
+    parameters = [[module.tables[0].weight for module in group] for group in groups]
+    sources = [
+        torch.empty((tokens, heads, 1), device='cuda', dtype=torch.int64)
+        for _ in range(microbatches * 2)
+    ]
+    grad_shape = (
+        ((tokens + 31) // 32 * 32, width * heads) if fp8_storage else (tokens, heads, 1, width)
+    )
+    gradients = [torch.empty(grad_shape, device='cuda', dtype=torch.bfloat16) for _ in sources]
+    compute = torch.cuda.Stream()
+    compute.wait_stream(torch.cuda.current_stream())
+    graphs = [torch.cuda.CUDAGraph() for _ in range(3)]
+    errors, snapshots = [], []
+
+    def check_rejection(label, operation):
+        try:
+            operation()
+        except RuntimeError:
+            pass
+        else:
+            errors.append(f'{label}: invalid graph state was accepted')
+
+    def update_inputs(epoch):
+        positions = torch.arange(tokens)[:, None]
+        columns = torch.arange(heads)[None, :]
+        for index, (source, gradient) in enumerate(zip(sources, gradients)):
+            microbatch, table_id = divmod(index, 2)
+            if epoch == 0:
+                values = positions * 7 + columns + rank * 3 + microbatch * 5
+            else:
+                values = torch.where(positions < 33, columns + microbatch, positions + rank)
+            ranges = column_ranges[table_id]
+            offsets = torch.tensor([offset for offset, _ in ranges])
+            lengths = torch.tensor([length for _, length in ranges])
+            source.copy_((values % lengths + offsets).unsqueeze(-1))
+            generator = torch.Generator().manual_seed(3101 + rank * 37 + index * 7 + epoch)
+            values = torch.randn((tokens, heads, width), generator=generator).bfloat16()
+            gradient.fill_(7)
+            if fp8_storage:
+                gradient[:tokens].copy_(values.reshape(tokens, width * heads))
+            else:
+                gradient.copy_(values.unsqueeze(-2))
+        with torch.no_grad():
+            for table_id, size in enumerate(sizes):
+                full = torch.arange(size * width).reshape(size, width)
+                full = (
+                    ((full * 7 + table_id * 13 + epoch * 31) % 127 - 63).float() * (2**epoch / 16)
+                ).bfloat16()
+                for group in groups:
+                    table = group[table_id].tables[0]
+                    local = torch.zeros(table.weight.shape, device='cuda', dtype=torch.bfloat16)
+                    local[: table.local_num_embeddings].copy_(full[table.row_start : table.row_end])
+                    if fp8_storage:
+                        copy_tensor_to_quantized_param(table.weight, local)
+                    else:
+                        table.weight.copy_(local)
+
+    def output_snapshot(output, include_columnwise=True):
+        result = {'values': (output.dequantize() if fp8_storage else output).detach().cpu()}
+        if fp8_storage:
+            names = ['_rowwise_data', '_rowwise_scale_inv']
+            if include_columnwise:
+                names.extend(('_columnwise_data', '_columnwise_scale_inv'))
+            result.update((name, getattr(output, name).detach().cpu().clone()) for name in names)
+        return result
+
+    def reference_step(clear, backward=True):
+        if clear:
+            for weight in parameters[1]:
+                weight.main_grad.fill_(0.25)
+        tickets = reference_runtime.prepare(
+            [(references[index % 2], source) for index, source in enumerate(sources)]
+        )
+        outputs = []
+        for microbatch in range(microbatches):
+            current = [
+                reference_runtime.consume(
+                    tickets[microbatch * 2 + table_id], output_width, needs_wgrad=True
+                )
+                for table_id in range(2)
+            ]
+            outputs.extend(current)
+            if backward:
+                for table_id in (1, 0):
+                    output = current[table_id].dequantize() if fp8_storage else current[table_id]
+                    output.backward(gradients[microbatch * 2 + table_id])
+                    reference_runtime.finish_deferred_gradients()
+        reference_runtime.finish_table_reads()
+        observed = [output_snapshot(output, include_columnwise=backward) for output in outputs]
+        grads = [weight.main_grad.detach().cpu().clone() for weight in parameters[1]]
+        reference_runtime.reset()
+        return observed, grads
+
+    try:
+        with torch.cuda.stream(compute):
+            update_inputs(0)
+            lookups = [
+                (modules[index % 2], source, output_width, True)
+                for index, source in enumerate(sources)
+            ]
+            original_budget = runtime.budget
+            try:
+                runtime.budget = 1
+                try:
+                    runtime.prepare_graph(lookups, backward_rounds=backward_rounds)
+                except ValueError as error:
+                    if 'exceeding budget' not in str(error):
+                        errors.append(f'fixed buffer budget rejected for wrong reason: {error}')
+                else:
+                    errors.append('fixed buffers were accepted with a one-byte runtime budget')
+            finally:
+                runtime.budget = original_budget
+            tickets = runtime.prepare_graph(lookups, backward_rounds=backward_rounds)
+
+        if not runtime.used == runtime.resident == runtime.graph_buffer_bytes <= runtime.budget:
+            errors.append('fixed buffer accounting did not match resident allocation/budget')
+
+        slots = [runtime.graph_slots[module] for module in modules]
+        plans = [plan for pair in slots for plan in pair]
+        if len({plan.owner_workspace.data_ptr() for plan in plans}) != 1:
+            errors.append('owner arena was not shared across both tables and ring slots')
+        for table_id, pair in enumerate(slots):
+            if len(pair) != 2 or pair[0].unique_grad.data_ptr() != pair[1].unique_grad.data_ptr():
+                errors.append(f'table={table_id}: ring slots did not share one gradient source')
+        if slots[0][0].unique_grad.data_ptr() == slots[1][0].unique_grad.data_ptr():
+            errors.append('distinct tables incorrectly shared their gradient sources')
+        for name in (
+            'hash_ids',
+            'mapping',
+            'requester_order',
+            'payload',
+            'owner_rows',
+            'owner_order',
+        ):
+            if len({getattr(plan, name).data_ptr() for plan in plans}) != len(plans):
+                errors.append(f'live ring slots shared persistent {name} storage')
+
+        def schedule(clear, validate_state=False):
+            if clear:
+                for weight in parameters[0]:
+                    weight.main_grad.fill_(0.25)
+            runtime.begin_graph_step()
+            for index in range(2):
+                runtime.prefetch_ticket(tickets[index])
+            outputs = []
+            for microbatch in range(microbatches):
+                if microbatch + 1 < microbatches:
+                    for table_id in range(2):
+                        runtime.prefetch_ticket(tickets[(microbatch + 1) * 2 + table_id])
+                if microbatch == 0:
+                    # Leave delivery pending while the next microbatch approaches
+                    # the shared gradient source; correctness has no timing threshold.
+                    with torch.cuda.stream(runtime.stream):
+                        torch.cuda._sleep(100_000)
+                current = [
+                    runtime.consume(
+                        tickets[microbatch * 2 + table_id], output_width, needs_wgrad=True
+                    )
+                    for table_id in range(2)
+                ]
+                outputs.extend(current)
+                if validate_state and microbatch == 0:
+                    check_rejection(
+                        'double consume',
+                        lambda: runtime.consume(tickets[0], output_width, needs_wgrad=True),
+                    )
+                    check_rejection(
+                        'ring reuse before backward', lambda: runtime.prefetch_ticket(tickets[4])
+                    )
+                for table_id in (1, 0):
+                    output = current[table_id].dequantize() if fp8_storage else current[table_id]
+                    output.backward(gradients[microbatch * 2 + table_id])
+            runtime.finish_deferred_gradients()
+            runtime.finish_table_reads()
+            # Read immediately after finalization on compute: a later CPU copy
+            # alone could conceal owner writes that were never joined here.
+            grads = [weight.main_grad.clone() for weight in parameters[0]]
+            return outputs, grads
+
+        with torch.cuda.stream(compute):
+            for warmup in range(3):
+                schedule(True, validate_state=warmup == 0)
+        torch.cuda.current_stream().wait_stream(compute)
+        torch.cuda.synchronize()
+        captured = []
+        for graph, clear in zip(graphs, (True, False)):
+            with torch.cuda.graph(graph, stream=compute):
+                captured.append(schedule(clear))
+        if runtime.stream is None or runtime.stream == compute:
+            errors.append('lookup communication did not use a separate stream')
+        for repetition in range(2):
+            for epoch in range(2):
+                with torch.cuda.stream(compute):
+                    update_inputs(epoch)
+                for index, clear in enumerate((True, False)):
+                    with torch.cuda.stream(compute):
+                        graphs[index].replay()
+                    torch.cuda.current_stream().wait_stream(compute)
+                    outputs, grads = captured[index]
+                    actual_outputs = [output_snapshot(output) for output in outputs]
+                    actual_grads = [grad.detach().cpu().clone() for grad in grads]
+                    expected_outputs, expected_grads = reference_step(clear)
+                    label = f'repetition={repetition}, epoch={epoch}, reset={clear}'
+                    for lookup, (actual, expected) in enumerate(
+                        zip(actual_outputs, expected_outputs)
+                    ):
+                        for name in expected:
+                            if not torch.equal(actual[name], expected[name]):
+                                errors.append(f'{label}, lookup={lookup}: NCCL differs for {name}')
+                    for table_id, (actual, expected) in enumerate(
+                        zip(actual_grads, expected_grads)
+                    ):
+                        if not torch.equal(actual, expected):
+                            errors.append(f'{label}, table={table_id}: FP32 gradient differs')
+                    snapshots.append((actual_outputs, actual_grads))
+                    if any(weight.grad is not None for weight in parameters[0]):
+                        errors.append(f'{label}: deferred backward materialized param.grad')
+                    runtime.reset()
+        midpoint = len(snapshots) // 2
+        for index, (first, second) in enumerate(zip(snapshots[:midpoint], snapshots[midpoint:])):
+            for lookup, (left, right) in enumerate(zip(first[0], second[0])):
+                for name in left:
+                    if not torch.equal(left[name], right[name]):
+                        errors.append(f'sequence replay {index}, lookup={lookup}: {name} differs')
+            for table_id, (left, right) in enumerate(zip(first[1], second[1])):
+                if not torch.equal(left, right):
+                    errors.append(f'sequence replay {index}, table={table_id}: gradient differs')
+
+        def forward_only():
+            for weight in parameters[0]:
+                weight.main_grad.fill_(0.25)
+            runtime.begin_graph_step()
+            # With no explicit prefetch or autograd edge, consume must fetch on
+            # demand and release a ring slot after its output has been produced.
+            outputs = [
+                runtime.consume(ticket, output_width, needs_wgrad=True) for ticket in tickets
+            ]
+            runtime.finish_table_reads()
+            return outputs, [weight.main_grad.clone() for weight in parameters[0]]
+
+        with torch.no_grad(), torch.cuda.stream(compute):
+            for _ in range(3):
+                forward_only()
+        torch.cuda.synchronize()
+        with torch.no_grad(), torch.cuda.graph(graphs[2], stream=compute):
+            forward_outputs, forward_grads = forward_only()
+        for epoch in range(2):
+            with torch.cuda.stream(compute):
+                update_inputs(epoch)
+                graphs[2].replay()
+            torch.cuda.current_stream().wait_stream(compute)
+            actual_outputs = [
+                output_snapshot(output, include_columnwise=False) for output in forward_outputs
+            ]
+            actual_grads = [gradient.detach().cpu().clone() for gradient in forward_grads]
+            with torch.no_grad():
+                expected_outputs, expected_grads = reference_step(True, backward=False)
+            for lookup, (actual, expected) in enumerate(zip(actual_outputs, expected_outputs)):
+                for name in expected:
+                    if not torch.equal(actual[name], expected[name]):
+                        errors.append(
+                            f'forward-only epoch={epoch}, lookup={lookup}: {name} differs'
+                        )
+            if any(not torch.equal(a, b) for a, b in zip(actual_grads, expected_grads)):
+                errors.append(f'forward-only epoch={epoch}: main_grad was modified')
+            runtime.reset()
+
+        # Destroy every graph before testing storage invalidation; no compiled
+        # node may keep using a deliberately rebound input or gradient target.
+        torch.cuda.synchronize()
+        for graph in graphs:
+            graph.reset()
+        for label, owner, name in (
+            ('source', tickets[0], 'hash_ids'),
+            ('main_grad', parameters[0][0], 'main_grad'),
+            ('shared gradient', slots[0][0], 'unique_grad'),
+        ):
+            original = getattr(owner, name)
+            try:
+                setattr(owner, name, original.clone())
+                check_rejection(f'{label} rebinding', runtime.reset)
+            finally:
+                setattr(owner, name, original)
+            runtime.reset()
+    finally:
+        _report_engram_graph_cleanup(
+            rank, f'fixed_runtime[rounds={backward_rounds},fp8={fp8_storage}]'
+        )
+        torch.cuda.synchronize()
+        for graph in graphs:
+            graph.reset()
+        for manager in runtimes:
+            manager.close()
+    rank_errors = [None] * peers
+    dist.all_gather_object(rank_errors, errors)
+    assert not any(rank_errors), rank_errors
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='Symmetric transport needs Blackwell')
+@pytest.mark.parametrize('fp8_storage', [False, True], ids=['bf16', 'mxfp8'])
+def test_engram_named_graph_schedules_replay(fp8_storage):
+    """Train/eval graphs reuse two slots per table while retaining distinct inputs."""
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    Utils.initialize_distributed()
+    peers, rank = dist.get_world_size(), dist.get_rank()
+    if peers not in (2, 4):
+        pytest.skip('Requires two or four row shards')
+    config = _config()
+    config.params_dtype = torch.bfloat16
+    config.gradient_accumulation_fusion = True
+    sizes, width, tokens, heads = (67, 97), 32, 35, 2
+    output_width = width * heads if fp8_storage else None
+    runtime = embedding_impl.EngramRuntime(
+        16, defer_grad_transfer=True, communication_workspace_mb=1
+    )
+    modules = []
+    graphs = {stage: torch.cuda.CUDAGraph() for stage in ('training', 'validation')}
+    compute = torch.cuda.Stream()
+    caller = torch.cuda.current_stream()
+    compute.wait_stream(caller)
+    errors = []
+
+    def reject(label, operation, error_type=RuntimeError):
+        try:
+            operation()
+        except error_type:
+            pass
+        else:
+            errors.append(f'{label}: invalid schedule accepted')
+
+    def ids_for(peer, epoch, index, table_id, stage):
+        position = torch.arange(tokens)[:, None]
+        head = torch.arange(heads)[None, :]
+        offset = 19 if stage == 'validation' else 0
+        return (
+            (position * 3 + head + peer * 5 + index + epoch * 7 + offset) % sizes[table_id]
+        ).unsqueeze(-1)
+
+    try:
+        with torch.cuda.stream(compute):
+            for size in sizes:
+                module = EPShardedMultiTableEmbedding(
+                    config,
+                    (size,),
+                    width,
+                    config.init_method,
+                    ep_group=dist.group.WORLD,
+                    fp8_storage=fp8_storage,
+                    communication_backend='symmetric',
+                ).cuda()
+                runtime.attach(module)
+                weight = module.tables[0].weight
+                weight.main_grad = torch.zeros(weight.shape, device='cuda', dtype=torch.float32)
+                weight.grad_added_to_main_grad = False
+                modules.append(module)
+            sources = {
+                'training': [
+                    torch.empty((tokens, heads, 1), device='cuda', dtype=torch.int64)
+                    for _ in range(8)
+                ],
+                # Four views retain one allocation: charge its capacity only once.
+                'validation': list(
+                    torch.empty((4, tokens, heads, 1), device='cuda', dtype=torch.int64).unbind()
+                ),
+            }
+            lookup = lambda stage: [
+                (modules[i % 2], ids, output_width, True) for i, ids in enumerate(sources[stage])
+            ]
+            training = runtime.prepare_graph(lookup('training'), schedule='training')
+            original_slots = {module: tuple(runtime.graph_slots[module]) for module in modules}
+            original_stream, original_bytes, original_inputs = (
+                runtime.stream,
+                runtime.graph_buffer_bytes,
+                runtime.graph_input_bytes,
+            )
+            budget = runtime.budget
+            runtime.budget = 1
+            try:
+                reject(
+                    'new stage budget',
+                    lambda: runtime.prepare_graph(lookup('validation'), schedule='validation'),
+                    ValueError,
+                )
+            finally:
+                runtime.budget = budget
+            if (
+                runtime.graph_schedule != 'training'
+                or runtime.graph_tickets is not training
+                or runtime.graph_buffer_bytes != original_bytes
+            ):
+                errors.append('failed preparation modified the selected schedule or accounting')
+            validation = runtime.prepare_graph(lookup('validation'), schedule='validation')
+            extra = sources['validation'][0].untyped_storage().nbytes()
+            if (
+                runtime.graph_buffer_bytes != original_bytes + extra
+                or runtime.graph_input_bytes != original_inputs + extra
+            ):
+                errors.append('named source storage was omitted or counted once per view')
+            runtime.prepare_graph(lookup('validation'), schedule='validation_alias')
+            if runtime.graph_buffer_bytes != original_bytes + extra:
+                errors.append('aliased named inputs were counted twice')
+            if runtime.stream is not original_stream or any(
+                tuple(runtime.graph_slots[m]) != original_slots[m] for m in modules
+            ):
+                errors.append('a new schedule reallocated prepared slots/transport stream')
+            reject(
+                'duplicate key',
+                lambda: runtime.prepare_graph(lookup('training'), schedule='training'),
+            )
+            reject(
+                'different rounds',
+                lambda: runtime.prepare_graph(
+                    lookup('validation'), schedule='wrong_rounds', backward_rounds=1
+                ),
+                ValueError,
+            )
+            incompatible = [
+                (modules[0], sources['validation'][0][:-1], output_width, True),
+                (modules[1], sources['validation'][1], output_width, True),
+            ]
+            reject(
+                'different shape',
+                lambda: runtime.prepare_graph(incompatible, schedule='wrong_shape'),
+                ValueError,
+            )
+            incompatible = [
+                (m, ids[:-1] if rank == 0 else ids, w, needs_wgrad)
+                for m, ids, w, needs_wgrad in lookup('validation')
+            ]
+            reject(
+                'rank-dependent shape',
+                lambda: runtime.prepare_graph(incompatible, schedule='rank_mismatch'),
+                ValueError,
+            )
+            incompatible = [(m, ids, w, False) for m, ids, w, _ in lookup('validation')]
+            reject(
+                'different gradient format',
+                lambda: runtime.prepare_graph(incompatible, schedule='wrong_gradient'),
+                ValueError,
+            )
+            reject(
+                'missing table',
+                lambda: runtime.prepare_graph(lookup('validation')[:1], schedule='missing_table'),
+                ValueError,
+            )
+            if runtime.select_graph_schedule('training') is not training:
+                errors.append('selection replaced the training tickets')
+            reject('unknown stage', lambda: runtime.select_graph_schedule('absent'), KeyError)
+
+        def update(epoch):
+            expected_tables = []
+            with torch.no_grad():
+                for table_id, module in enumerate(modules):
+                    table = module.tables[0]
+                    padded = (sizes[table_id] + 31) // 32 * 32
+                    full = torch.zeros((padded, width), device='cuda', dtype=torch.bfloat16)
+                    values = torch.arange(sizes[table_id] * width, device='cuda').view(
+                        sizes[table_id], width
+                    )
+                    full[: sizes[table_id]].copy_(
+                        ((values + epoch * 11 + table_id * 3) % 63 - 31).float() / 16
+                    )
+                    local = torch.zeros(table.weight.shape, device='cuda', dtype=torch.bfloat16)
+                    local[: table.local_num_embeddings].copy_(full[table.row_start : table.row_end])
+                    if fp8_storage:
+                        copy_tensor_to_quantized_param(table.weight, local)
+                        full = embedding_impl._mxfp8_quantizer()(full).dequantize()
+                    else:
+                        table.weight.copy_(local)
+                    expected_tables.append(full)
+                for stage, inputs in sources.items():
+                    for index, ids in enumerate(inputs):
+                        ids.copy_(ids_for(rank, epoch, index, index % 2, stage))
+            return expected_tables
+
+        def run(stage, check_state=False):
+            tickets = runtime.graph_tickets
+            for module in modules:
+                module.tables[0].weight.main_grad.zero_()
+            runtime.begin_graph_step()
+            if check_state:
+                reject('active switch', lambda: runtime.select_graph_schedule('validation'))
+                reject('inactive ticket', lambda: runtime.prefetch_ticket(validation[0]))
+            outputs = []
+            for index, ticket in enumerate(tickets):
+                value = runtime.consume(ticket, output_width, needs_wgrad=True)
+                value = value.dequantize() if fp8_storage else value
+                outputs.append(value.detach().clone())
+                if stage == 'training':
+                    value.backward(torch.full_like(value, (index + 1) / 8))
+            runtime.finish_deferred_gradients()
+            runtime.finish_table_reads()
+            return outputs, [m.tables[0].weight.main_grad.clone() for m in modules]
+
+        captured = {}
+        for stage in graphs:
+            runtime.select_graph_schedule(stage)
+            with torch.cuda.stream(compute):
+                update(0)
+                with torch.no_grad() if stage == 'validation' else nullcontext():
+                    for iteration in range(2):
+                        run(stage, check_state=stage == 'training' and iteration == 0)
+            torch.cuda.synchronize()
+            with torch.no_grad() if stage == 'validation' else nullcontext():
+                with torch.cuda.graph(graphs[stage], stream=compute):
+                    reject('capture switch', lambda: runtime.select_graph_schedule(stage))
+                    captured[stage] = run(stage)
+        for epoch, stage in enumerate(
+            ('training', 'validation', 'training', 'validation', 'training')
+        ):
+            runtime.select_graph_schedule(stage)
+            compute.wait_stream(caller)
+            with torch.cuda.stream(compute):
+                expected_tables = update(epoch)
+                graphs[stage].replay()
+            caller.wait_stream(compute)
+            outputs, gradients = captured[stage]
+            for index, output in enumerate(outputs):
+                table_id = index % 2
+                ids = ids_for(rank, epoch, index, table_id, stage).reshape(-1)
+                rows = expected_tables[table_id].cpu()[ids]
+                expected = torch.zeros(output.shape, dtype=torch.bfloat16)
+                if fp8_storage:
+                    expected[:tokens].copy_(rows.reshape(tokens, width * heads))
+                else:
+                    expected.copy_(rows.reshape(tokens, heads, 1, width))
+                if not torch.equal(output.cpu(), expected):
+                    errors.append(
+                        f'{stage}, epoch={epoch}, lookup={index}: stale inputs/weights or padding'
+                    )
+            for table_id, gradient in enumerate(gradients):
+                table = modules[table_id].tables[0]
+                expected = torch.zeros((sizes[table_id], width), dtype=torch.float32)
+                if stage == 'training':
+                    for peer in range(peers):
+                        for index in range(table_id, len(sources[stage]), 2):
+                            ids = ids_for(peer, epoch, index, table_id, stage).reshape(-1)
+                            expected.index_add_(
+                                0, ids, torch.full((ids.numel(), width), (index + 1) / 8)
+                            )
+                local = torch.zeros(table.weight.shape, dtype=torch.float32)
+                local[: table.local_num_embeddings].copy_(expected[table.row_start : table.row_end])
+                if not torch.equal(gradient.cpu(), local):
+                    errors.append(f'{stage}, epoch={epoch}, table={table_id}: gradient differs')
+            runtime.reset()
+        torch.cuda.synchronize()
+        for graph in graphs.values():
+            graph.reset()
+        runtime.select_graph_schedule('training')
+        original = validation[0].hash_ids
+        try:
+            validation[0].hash_ids = original.clone()
+            reject('inactive source rebound', lambda: runtime.select_graph_schedule('validation'))
+            if runtime.graph_schedule != 'training':
+                errors.append('failed selection changed the active key')
+        finally:
+            validation[0].hash_ids = original
+        runtime.select_graph_schedule('validation')
+    finally:
+        _report_engram_graph_cleanup(rank, f'named_schedules[fp8={fp8_storage}]')
+        torch.cuda.synchronize()
+        for graph in graphs.values():
+            graph.reset()
+        runtime.close()
+    rank_errors = [None] * peers
+    dist.all_gather_object(rank_errors, errors)
+    assert not any(rank_errors), rank_errors
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='MXFP8 and symmetric transport need Blackwell')
+@pytest.mark.parametrize('prefetch', [False, True], ids=['on_demand', 'lookahead'])
+def test_engram_full_graph_ddp_optimizer_replays(monkeypatch, prefetch):
+    """Capture AG/copy-back, Engram F/B and replica RS; keep optimizer outside."""
+    from functools import partial
+
+    import megatron.core.distributed.param_and_grad_buffer as buffer_impl
+    from megatron.core.full_cuda_graph import FullCudaGraphWrapper, get_shared_capture_stream
+    from megatron.core.process_groups_config import create_row_parallel_groups
+    from megatron.core.transformer.cuda_graphs import is_graph_capturing
+    from tests.unit_tests.test_utilities import restore_process_state, snapshot_process_state
+
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    pytest.importorskip('emerging_optimizers.orthogonalized_optimizers.sinkhorn_utils')
+    Utils.initialize_distributed()
+    if dist.get_world_size() != 4:
+        pytest.skip('Requires exactly four GPUs: two row shards and two replicas')
+    Utils.initialize_model_parallel(expert_model_parallel_size=4)
+    rank = dist.get_rank()
+    errors, branches = [], []
+    wrapper = None
+    caller = torch.cuda.current_stream()
+    compute = get_shared_capture_stream()
+    compute.wait_stream(caller)
+
+    # No hybridEP backend. EP4 intentionally differs from the independent Engram grid.
+    pg = ProcessGroupCollection.use_mpu_process_groups()
+    pg.engram, pg.engram_dp = create_row_parallel_groups(
+        pg.dp_cp, 2, world_group=dist.group.WORLD, name='ENGRAM_FULL_GRAPH_DDP_TEST'
+    )
+    pg.parameter_replica_groups = {'engram': pg.engram_dp}
+    sizes, width, heads, tokens, microbatches = (129, 65), 32, 2, 35, 4
+    output_width = width * heads
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=64,
+        num_attention_heads=4,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        use_cpu_initialization=False,
+        gradient_accumulation_fusion=True,
+        fp8='e4m3',
+        fp8_recipe=Fp8Recipe.mxfp8,
+        fp8_param=True,
+        deterministic_mode=True,
+        cuda_graph_impl='full_iteration',
+    )
+
+    def ids_for(peer, step, microbatch, table_id):
+        position = torch.arange(tokens)[:, None]
+        head = torch.arange(heads)[None, :]
+        values = torch.where(position < 30, head + peer, position * 7 + head + peer)
+        return ((values + microbatch * 3 + step * 5) % sizes[table_id]).unsqueeze(-1)
+
+    def coefficient(peer, step, microbatch, table_id):
+        # Exactly representable BF16 values make the independent sum oracle exact.
+        return (peer + 1) * (step + 1) * (microbatch + 1) * (table_id + 1) / 16
+
+    def snapshot(tensor):
+        return tensor.detach().cpu().clone()
+
+    def check_equal(label, left, right):
+        if not torch.equal(left, right):
+            errors.append(label)
+
+    process_state = snapshot_process_state()
+    try:
+        with torch.cuda.stream(compute):
+            # Match training's full-iteration graph RNG setup, even after another test.
+            model_parallel_cuda_manual_seed(123, use_cudagraphable_rng=True, force_reset_rng=True)
+            for backend in ('nccl', 'symmetric'):
+                torch.manual_seed(123)
+                model = torch.nn.Module()
+                model.config = config
+                model.embeddings = torch.nn.ModuleList(
+                    [
+                        EPShardedMultiTableEmbedding(
+                            config,
+                            (size,),
+                            width,
+                            config.init_method,
+                            ep_group=pg.engram,
+                            tp_group=pg.tp,
+                            expt_dp_group=pg.engram_dp,
+                            fp8_storage=True,
+                            communication_backend=backend,
+                        ).cuda()
+                        for size in sizes
+                    ]
+                )
+                runtime = embedding_impl.EngramRuntime(
+                    16, defer_grad_transfer=True, communication_workspace_mb=1
+                )
+                weights = [module.tables[0].weight for module in model.embeddings]
+                for module, weight in zip(model.embeddings, weights):
+                    weight.parallel_domain = 'engram'
+                    runtime.attach(module)
+                tag_params_for_buffer_routing([model], use_sinkhorn_for_embeddings=True)
+                ddp = DistributedDataParallel(
+                    config,
+                    DistributedDataParallelConfig(
+                        grad_reduce_in_fp32=True,
+                        overlap_grad_reduce=True,
+                        overlap_param_gather=True,
+                        use_distributed_optimizer=True,
+                        use_layer_wise_param_layout=True,
+                        fp8_param_gather=True,
+                        reuse_grad_buf_for_mxfp8_param_ag=True,
+                    ),
+                    model,
+                    disable_bucketing=True,
+                    pg_collection=pg,
+                )
+                optimizer_config = OptimizerConfig(
+                    optimizer='muon',
+                    bf16=True,
+                    lr=0.02,
+                    weight_decay=0.0,
+                    clip_grad=0.0,
+                    muon_use_sinkhorn=True,
+                    use_distributed_optimizer=True,
+                    use_layer_wise_param_layout=True,
+                    overlap_param_gather=True,
+                )
+                optimizer = LayerWiseDistributedOptimizer(
+                    [
+                        Sinkhorn(
+                            [
+                                {
+                                    'params': weights,
+                                    'parallel_domain': 'engram',
+                                    'is_expert_parallel': False,
+                                }
+                            ],
+                            lr=0.02,
+                        )
+                    ],
+                    optimizer_config,
+                    pg_collection=pg,
+                    model_chunks=[ddp],
+                )
+                # Real optimizer-owned FP32 masters; no replacement main_grad tensors.
+                for table_id, module in enumerate(model.embeddings):
+                    table = module.tables[0]
+                    main = getattr(table.weight, 'main_param', None)
+                    if main is not None:
+                        if main.dtype != torch.float32:
+                            errors.append(f'{backend}: master is not FP32')
+                        full = torch.arange(sizes[table_id] * width).view(sizes[table_id], width)
+                        full = ((full * 7 + table_id * 13) % 127 - 63).float() / 16
+                        with torch.no_grad():
+                            main.zero_()
+                            main[: table.local_num_embeddings].copy_(
+                                full[table.row_start : table.row_end]
+                            )
+                    expected_owner = table_id % pg.engram_dp.size()
+                    if (main is not None) != (pg.engram_dp.rank() == expected_owner):
+                        errors.append(f'{backend}: unexpected optimizer owner for table {table_id}')
+                sources = [
+                    torch.zeros((tokens, heads, 1), device='cuda', dtype=torch.int64)
+                    for _ in range(2 * microbatches)
+                ]
+                gradients = [
+                    torch.empty((64, output_width), device='cuda', dtype=torch.bfloat16)
+                    for _ in sources
+                ]
+                branch = dict(
+                    name=backend,
+                    model=model,
+                    runtime=runtime,
+                    ddp=ddp,
+                    optimizer=optimizer,
+                    weights=weights,
+                    sources=sources,
+                    gradients=gradients,
+                )
+                branches.append(branch)
+                # Preparation may publish initialization. Do it ONCE, before the
+                # warmup/capture step boundary; never consume a step's pending AG here.
+                if backend == 'symmetric':
+                    branch['tickets'] = runtime.prepare_graph(
+                        [
+                            (model.embeddings[i % 2], source, output_width, True)
+                            for i, source in enumerate(sources)
+                        ],
+                        backward_rounds=4,
+                    )
+                ddp.finish_pending_param_sync()
+                ddp.reset_param_sync_dispatch_state()
+                branch['addresses'] = [
+                    (
+                        w._rowwise_data.data_ptr(),
+                        w._rowwise_scale_inv.data_ptr(),
+                        w.main_grad.data_ptr(),
+                    )
+                    for w in weights
+                ]
+
+        # Transparent instrumentation: every original collective/copy-back still runs.
+        # The fixed CUDA counters are captured GPU operations, so replay increments
+        # them without relying on Python call counters. This is not a perf benchmark.
+        ag_targets, rs_inputs = {}, {}
+        capture_calls = []
+        for branch in branches:
+            buckets = [
+                b for g in branch['ddp'].bucket_groups_by_domain['engram'] for b in g.buckets
+            ]
+            branch['buckets'] = buckets
+            branch['counters'] = torch.zeros((len(buckets), 3), device='cuda', dtype=torch.int64)
+            indices = {id(bucket): index for index, bucket in enumerate(buckets)}
+            for index, bucket in enumerate(buckets):
+                if not bucket.reuse_grad_buffer_for_param_ag:
+                    errors.append(f'{branch["name"]}: parameter gather did not reuse grad storage')
+                if (
+                    bucket.param_data.untyped_storage().data_ptr()
+                    != bucket.grad_data.untyped_storage().data_ptr()
+                ):
+                    errors.append(f'{branch["name"]}: parameter and gradient buffers do not alias')
+                # Use tensor start addresses: several buckets can share one storage.
+                ag_targets[bucket.param_data.data_ptr()] = (branch, index)
+                rs_inputs[bucket.grad_data.data_ptr()] = (branch, index)
+            for group in branch['ddp'].bucket_groups_by_domain['engram']:
+                original = group._post_param_sync
+                rows = tuple(indices[id(bucket)] for bucket in group.buckets)
+
+                def post_sync(*args, _original=original, _branch=branch, _rows=rows, **kwargs):
+                    for index in _rows:
+                        _branch['counters'][index, 1].add_(1)
+                        capture_calls.append(
+                            (
+                                'copyback',
+                                _branch['name'],
+                                index,
+                                torch.cuda.is_current_stream_capturing(),
+                            )
+                        )
+                    return _original(*args, **kwargs)
+
+                monkeypatch.setattr(group, '_post_param_sync', post_sync)
+        real_ag, real_rs = buffer_impl.dist_all_gather_func, buffer_impl.dist_reduce_scatter_func
+
+        def counted_ag(output, input, *args, **kwargs):
+            entry = ag_targets.get(output.data_ptr())
+            if entry is not None:
+                branch, index = entry
+                branch['counters'][index, 0].add_(1)
+                capture_calls.append(
+                    ('ag', branch['name'], index, torch.cuda.is_current_stream_capturing())
+                )
+            return real_ag(output, input, *args, **kwargs)
+
+        def counted_rs(output, input, *args, **kwargs):
+            entry = rs_inputs.get(input.data_ptr())
+            if entry is not None:
+                branch, index = entry
+                branch['counters'][index, 2].add_(1)
+                capture_calls.append(
+                    ('rs', branch['name'], index, torch.cuda.is_current_stream_capturing())
+                )
+            return real_rs(output, input, *args, **kwargs)
+
+        monkeypatch.setattr(buffer_impl, 'dist_all_gather_func', counted_ag)
+        monkeypatch.setattr(buffer_impl, 'dist_reduce_scatter_func', counted_rs)
+
+        def train_forward_backward(branch, **unused):
+            runtime, ddp = branch['runtime'], branch['ddp']
+            if branch['name'] == 'symmetric':
+                # With FullCudaGraphWrapper, this callback runs during capture:
+                # LayerWise master staging, real AG, TE copy-back, staging zero.
+                runtime.begin_graph_step()
+                tickets = branch['tickets']
+            else:
+                tickets = runtime.prepare(
+                    [
+                        (branch['model'].embeddings[i % 2], source)
+                        for i, source in enumerate(branch['sources'])
+                    ]
+                )
+            if prefetch:
+                for ticket in tickets[:2]:
+                    runtime.prefetch_ticket(ticket)
+            outputs = []
+            for microbatch in range(microbatches):
+                if prefetch and microbatch + 1 < microbatches:
+                    for ticket in tickets[(microbatch + 1) * 2 : (microbatch + 2) * 2]:
+                        runtime.prefetch_ticket(ticket)
+                current = [
+                    runtime.consume(tickets[microbatch * 2 + table], output_width)
+                    for table in range(2)
+                ]
+                decoded = [output.dequantize() for output in current]
+                outputs.extend(value.detach().clone() for value in decoded)
+                for table_id in (1, 0):
+                    decoded[table_id].backward(branch['gradients'][microbatch * 2 + table_id])
+                    # Keep the independent NCCL oracle's FP32 add order identical.
+                    if branch['name'] == 'nccl':
+                        runtime.finish_deferred_gradients()
+            # Match finalize_model_grads inside the captured forward/backward schedule.
+            # start alone must not launch deferred buckets. finish publishes them once.
+            ddp.start_grad_sync()
+            ddp.finish_grad_sync()
+            runtime.finish_table_reads()
+            owned_grads = {
+                table_id: weight.main_grad.clone()
+                for table_id, weight in enumerate(branch['weights'])
+                if getattr(weight, 'main_param', None) is not None
+            }
+            return {'outputs': outputs, 'owned_grads': owned_grads}
+
+        candidate = branches[1]
+        wrapper = FullCudaGraphWrapper(
+            partial(train_forward_backward, candidate), cuda_graph_warmup_steps=1
+        )
+        wrapper.reset_cuda_graph()
+        if is_graph_capturing():
+            errors.append('unexpected local/TE Python capture flag before full wrapper')
+
+        def begin_step(branch, step):
+            # This is train_step's wrapper-external lifecycle. LayerWise stages
+            # masters inside DDP start_param_sync; do not add ensure_params_ready here.
+            # Counter initialization and independent reference quantization run
+            # on the caller stream. Join those before any following step work.
+            compute.wait_stream(caller)
+            branch['ddp'].zero_grad_buffer()
+            branch['optimizer'].zero_grad()
+            for index, (source, gradient) in enumerate(zip(branch['sources'], branch['gradients'])):
+                microbatch, table_id = divmod(index, 2)
+                source.copy_(ids_for(rank, step, microbatch, table_id))
+                gradient.fill_(7)
+                gradient[:tokens].fill_(coefficient(rank, step, microbatch, table_id))
+            branch['counters'].zero_()
+            if any(
+                g.param_gather_handle is not None or g.param_gather_dispatched
+                for g in branch['ddp'].all_bucket_groups
+            ):
+                errors.append(f'{branch["name"]}: AG already consumed/dispatched before step')
+
+        def run_candidate():
+            return wrapper(
+                model=[candidate['ddp']],
+                data_iterator=None,
+                num_microbatches=microbatches,
+                seq_length=tokens,
+                forward_only=False,
+            )
+
+        # One real warmup (including DDP) establishes first-batch readiness counts.
+        # No optimizer update here. The next call is capture + immediate replay.
+        with torch.cuda.stream(compute):
+            for branch in branches:
+                begin_step(branch, 0)
+                train_forward_backward(branch) if branch['name'] == 'nccl' else run_candidate()
+
+        expected_counter = [
+            torch.ones_like(branch['counters'], device='cpu') for branch in branches
+        ]
+        previous_quantized = {}
+        for step in range(3):
+            results = []
+            for branch in branches:
+                with torch.cuda.stream(compute):
+                    begin_step(branch, step)
+                    result = (
+                        train_forward_backward(branch)
+                        if branch['name'] == 'nccl'
+                        else run_candidate()
+                    )
+                caller.wait_stream(compute)
+                results.append(
+                    {
+                        'outputs': [snapshot(value) for value in result['outputs']],
+                        'owned_grads': {
+                            i: snapshot(value) for i, value in result['owned_grads'].items()
+                        },
+                    }
+                )
+                branch_id = int(branch['name'] == 'symmetric')
+                check_equal(
+                    f'{branch["name"]}, step={step}: AG/copyback/RS count',
+                    snapshot(branch['counters']),
+                    expected_counter[branch_id],
+                )
+                if any(weight.grad is not None for weight in branch['weights']):
+                    errors.append(f'{branch["name"]}, step={step}: dummy parameter gradient')
+                for table_id, module in enumerate(branch['model'].embeddings):
+                    table, weight = module.tables[0], module.tables[0].weight
+                    actual_addresses = (
+                        weight._rowwise_data.data_ptr(),
+                        weight._rowwise_scale_inv.data_ptr(),
+                        weight.main_grad.data_ptr(),
+                    )
+                    if actual_addresses != branch['addresses'][table_id]:
+                        errors.append(f'{branch["name"]}, step={step}: storage rebound')
+                    # Independent fresh quantization of the current real owner master.
+                    expected_master = torch.zeros(weight.shape, device='cuda', dtype=torch.bfloat16)
+                    if getattr(weight, 'main_param', None) is not None:
+                        expected_master.copy_(weight.main_param.detach())
+                    dist.broadcast(
+                        expected_master,
+                        dist.get_global_rank(pg.engram_dp, table_id % 2),
+                        group=pg.engram_dp,
+                    )
+                    expected_param = embedding_impl._mxfp8_quantizer()(expected_master)
+                    check_equal(
+                        f'{branch["name"]}, step={step}, table={table_id}: stale FP8 bytes',
+                        snapshot(weight._rowwise_data),
+                        snapshot(expected_param._rowwise_data),
+                    )
+                    nrows = weight.shape[0]
+                    check_equal(
+                        f'{branch["name"]}, step={step}, table={table_id}: stale FP8 scales',
+                        snapshot(weight._rowwise_scale_inv[:nrows, : width // 32]),
+                        snapshot(expected_param._rowwise_scale_inv[:nrows, : width // 32]),
+                    )
+                    # The complete logical quantized representation must change
+                    # after each optimizer step. Exponents need not change when
+                    # E4M3 bytes do; requiring either detects swallowed updates.
+                    fresh_representation = (
+                        snapshot(expected_param._rowwise_data[: table.local_num_embeddings]),
+                        snapshot(
+                            expected_param._rowwise_scale_inv[
+                                : table.local_num_embeddings, : width // 32
+                            ]
+                        ),
+                    )
+                    representation_key = (branch['name'], table_id)
+                    if step > 0 and all(
+                        torch.equal(previous, current)
+                        for previous, current in zip(
+                            previous_quantized[representation_key], fresh_representation
+                        )
+                    ):
+                        errors.append(
+                            f'{branch["name"]}, step={step}, table={table_id}: '
+                            'optimizer update invisible after MXFP8 quantization'
+                        )
+                    previous_quantized[representation_key] = fresh_representation
+
+                    # Build the forward oracle exclusively from the fresh owner
+                    # master, never from model FP8 storage. This catches both
+                    # backends reading an old table before a late publication.
+                    expected_table = torch.zeros(
+                        (sizes[table_id], width), device='cuda', dtype=torch.bfloat16
+                    )
+                    expected_table[table.row_start : table.row_end].copy_(
+                        expected_param.dequantize()[: table.local_num_embeddings]
+                    )
+                    dist.all_reduce(expected_table, group=pg.engram)
+                    expected_table = snapshot(expected_table)
+                    for microbatch in range(microbatches):
+                        ids = ids_for(rank, step, microbatch, table_id).reshape(-1)
+                        actual_output = results[-1]['outputs'][microbatch * 2 + table_id]
+                        expected_output = torch.zeros_like(actual_output)
+                        expected_output[:tokens].copy_(
+                            expected_table[ids].reshape(tokens, output_width)
+                        )
+                        check_equal(
+                            f'{branch["name"]}, step={step}, table={table_id}, '
+                            f'microbatch={microbatch}: independent forward including zero padding',
+                            actual_output,
+                            expected_output,
+                        )
+
+                    if table_id in results[-1]['owned_grads']:
+                        expected_full = torch.zeros((sizes[table_id], width), dtype=torch.float32)
+                        for peer in range(4):
+                            for microbatch in range(microbatches):
+                                ids = ids_for(peer, step, microbatch, table_id).reshape(-1)
+                                values = torch.full(
+                                    (ids.numel(), width),
+                                    coefficient(peer, step, microbatch, table_id),
+                                )
+                                expected_full.index_add_(0, ids, values)
+                        expected_full.div_(4)  # DDP scales by global DP, not replica size.
+                        expected_local = torch.zeros(weight.shape, dtype=torch.float32)
+                        expected_local[: table.local_num_embeddings] = expected_full[
+                            table.row_start : table.row_end
+                        ]
+                        check_equal(
+                            f'{branch["name"]}, step={step}, table={table_id}: gradient counted incorrectly',
+                            results[-1]['owned_grads'][table_id],
+                            expected_local,
+                        )
+            for index, (left, right) in enumerate(
+                zip(results[0]['outputs'], results[1]['outputs'])
+            ):
+                check_equal(f'step={step}, lookup={index}: eager/graph output', left, right)
+            for table_id in results[0]['owned_grads']:
+                check_equal(
+                    f'step={step}, table={table_id}: eager/graph FP32 gradient',
+                    results[0]['owned_grads'][table_id],
+                    results[1]['owned_grads'][table_id],
+                )
+            if step < 2:
+                # Exactly two optimizer steps, outside the graph. The third forward
+                # proves that the SECOND update is also visible without recapture.
+                previous_masters = [
+                    {
+                        table_id: snapshot(weight.main_param)
+                        for table_id, weight in enumerate(branch['weights'])
+                        if getattr(weight, 'main_param', None) is not None
+                    }
+                    for branch in branches
+                ]
+                compute.wait_stream(caller)
+                for branch in branches:
+                    with torch.cuda.stream(compute):
+                        if branch['optimizer'].prepare_grads():
+                            errors.append(f'{branch["name"]}, step={step}: nonfinite gradient')
+                        if not branch['optimizer'].step_with_ready_grads():
+                            errors.append(f'{branch["name"]}, step={step}: optimizer rejected step')
+                caller.wait_stream(compute)
+                for branch_id, branch in enumerate(branches):
+                    for table_id, previous in previous_masters[branch_id].items():
+                        if torch.equal(previous, snapshot(branch['weights'][table_id].main_param)):
+                            errors.append(
+                                f'{branch["name"]}, step={step}, table={table_id}: master did not change'
+                            )
+                for table_id in results[0]['owned_grads']:
+                    check_equal(
+                        f'step={step}, table={table_id}: FP32 master update',
+                        snapshot(branches[0]['weights'][table_id].main_param),
+                        snapshot(branches[1]['weights'][table_id].main_param),
+                    )
+            # Do NOT call finish_grad_sync outside replay: its reduction is already
+            # in the graph even though replay does not mutate Python readiness flags.
+        for kind in ('ag', 'copyback', 'rs'):
+            for index in range(len(candidate['buckets'])):
+                count = capture_calls.count((kind, 'symmetric', index, True))
+                if count != 1:
+                    errors.append(f'capture did not contain exactly one {kind} for bucket {index}')
+    finally:
+        _report_engram_graph_cleanup(rank, f'full_ddp_optimizer[prefetch={prefetch}]')
+        try:
+            torch.cuda.synchronize()
+            if wrapper is not None:
+                wrapper.reset_cuda_graph()
+            for branch in branches:
+                branch['runtime'].close()
+            Utils.destroy_model_parallel()
+        finally:
+            restore_process_state(process_state)
+    rank_errors = [None] * dist.get_world_size()
+    dist.all_gather_object(rank_errors, errors)
+    assert not any(rank_errors), rank_errors
 
 
 @pytest.mark.internal
@@ -4425,3 +6128,47 @@ def test_accumulate_embedding_rows_reuses_subset_order(device):
         previous = actual
     embedding_impl._accumulate_embedding_rows(actual, rows, gradients, order=order[:0])
     assert torch.equal(actual, previous)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_prepared_symmetric_produce_grad_reuses_requester_order(device):
+    """Reuse the forward permutation without changing FP32 duplicate reduction order."""
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA is required')
+    count, width = 193, 7
+    positions = torch.arange(count, device=device)
+    # Cancellation and runs longer than 16 rows expose reduction-order changes.
+    values = torch.tensor([2**24, 1, -(2**24), 3], device=device).bfloat16()
+    gradients = values[(positions // 5) % 4, None].expand(-1, width).clone()
+    padded = torch.full((count + 5, width), 127, device=device, dtype=torch.bfloat16)
+    padded[:count].copy_(gradients)
+    plan = SimpleNamespace(
+        requests_count=count,
+        width=width,
+        mapping=torch.empty(count, device=device, dtype=torch.int64),
+        requester_order=torch.empty(count, device=device, dtype=torch.int64),
+        unique_grad=torch.empty((count, width), device=device, dtype=torch.float32),
+    )
+    for step in range(3):
+        plan.mapping.copy_((positions * 7 + step) % 5)
+        plan.requester_order.copy_(torch.argsort(plan.mapping, stable=True))
+        expected = torch.zeros_like(plan.unique_grad)
+        # The existing path is the bit-exact oracle, including the CUDA kernel's
+        # 16-row reduction blocks; do not replace it with a different summation.
+        embedding_impl._accumulate_embedding_rows(expected, plan.mapping, gradients)
+        plan.unique_grad.fill_(29)
+        with (
+            patch.object(torch, 'argsort', side_effect=AssertionError('backward argsort')),
+            patch.object(torch, 'sort', side_effect=AssertionError('backward sort')),
+        ):
+            embedding_impl._PreparedSymmetricEngramLookup.produce_grad(plan, padded)
+        assert torch.equal(plan.unique_grad.view(torch.uint8), expected.view(torch.uint8))
+
+    # MXFP8 padding may still contain nonzero values for an empty logical lookup.
+    plan.requests_count = 0
+    plan.mapping = plan.mapping[:0]
+    plan.requester_order = plan.requester_order[:0]
+    plan.unique_grad.fill_(29)
+    with patch.object(torch, 'argsort', side_effect=AssertionError('empty backward argsort')):
+        embedding_impl._PreparedSymmetricEngramLookup.produce_grad(plan, padded)
+    assert torch.equal(plan.unique_grad, torch.zeros_like(plan.unique_grad))

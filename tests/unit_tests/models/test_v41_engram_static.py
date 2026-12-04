@@ -1102,6 +1102,116 @@ def _engram_options_dict(**overrides):
     return values
 
 
+@pytest.mark.parametrize('prefetch', [False, True])
+def test_model_graph_hash_sources_refresh_across_train_eval(prefetch):
+    """Persistent sources must follow new tokens/prefixes, including returning to train."""
+    from megatron.core.context_parallel.utils import ContextParallelBatch
+    from megatron.core.models.deepseek_v41.model import DeepSeekV41Model
+    from megatron.core.packed_seq_params import PackedSeqParams
+
+    class Runtime:
+        # Transport itself is covered by distributed graph tests. Keep this CPU
+        # test focused on the model's real hashing and source-storage lifecycle.
+        def __init__(self):
+            self.schedules = {}
+            self.graph_schedule = None
+            self.graph_tickets = None
+            self.prefetched = []
+
+        def prepare_graph(self, lookups, *, schedule):
+            self.schedules[schedule] = tuple(
+                SimpleNamespace(module=module, hash_ids=ids, width=width, needs_wgrad=needs_wgrad)
+                for module, ids, width, needs_wgrad in lookups
+            )
+            return self.select_graph_schedule(schedule)
+
+        def select_graph_schedule(self, schedule):
+            self.graph_schedule = schedule
+            self.graph_tickets = self.schedules[schedule]
+            return self.graph_tickets
+
+        def begin_graph_step(self):
+            self.prefetched.clear()
+
+        def prefetch_ticket(self, ticket):
+            self.prefetched.append(ticket)
+
+    model = DeepSeekV41Model.__new__(DeepSeekV41Model)
+    torch.nn.Module.__init__(model)
+    options = EngramConfig(
+        **_engram_options_dict(
+            layer_ids=[0, 1],
+            num_embeddings=[36, 52],
+            communication_backend='symmetric',
+            defer_grad_transfer=True,
+            prefetch=prefetch,
+        )
+    )
+    model.config = SimpleNamespace(engram_config=options)
+    model.pg_collection = SimpleNamespace(cp=None, pp=None)
+    model.vp_stage = None
+    model.engram_hash = EngramHasher(options, torch.arange(128))
+    model.engram_runtime = Runtime()
+    model._engram_graph_inputs = {}
+    model._engram_tickets = {}
+    model.decoder = SimpleNamespace(
+        layers=[
+            SimpleNamespace(
+                layer_number=2 * index + 1,
+                engram=SimpleNamespace(
+                    embed=SimpleNamespace(embedding_dim=4),
+                    fp8_lookup=True,
+                    hash_index=index,
+                    wkv=SimpleNamespace(weight=torch.ones(1, requires_grad=True)),
+                ),
+            )
+            for index in range(2)
+        ]
+    )
+
+    def batch(offset, boundary=4):
+        tokens = (torch.arange(8).view(1, 8) + offset) % 128
+        packed = PackedSeqParams(
+            qkv_format='thd',
+            cu_seqlens_q=torch.tensor([0, boundary, 8], dtype=torch.int32),
+            cu_seqlens_q_padded=torch.tensor([0, boundary, 8], dtype=torch.int32),
+            max_seqlen_q=8,
+        )
+        return ContextParallelBatch.from_single_layout('contiguous', {'tokens': tokens}, packed)
+
+    training = [batch(0), batch(7)]
+    assert model.prepare_engram_graph_inputs(training, 'training')
+    train_sources = [ticket.hash_ids for ticket in model.engram_runtime.graph_tickets]
+    pointers = [source.data_ptr() for source in train_sources]
+    before = [source.clone() for source in train_sources]
+    validation = [batch(23)]
+    assert model.prepare_engram_graph_inputs(validation, 'validation')
+    assert len(model.engram_runtime.graph_tickets) == 2
+    model.stage_engram_inputs(validation, graph_schedule='validation')
+    updated = [batch(31, 3), batch(47, 5)]
+    assert not model.prepare_engram_graph_inputs(updated, 'training')
+    model.stage_engram_inputs(updated, graph_schedule='training')
+    assert [ticket.hash_ids.data_ptr() for ticket in model.engram_runtime.graph_tickets] == pointers
+    assert all(not torch.equal(old, new) for old, new in zip(before, train_sources))
+    for index, cp_batch in enumerate(updated):
+        tokens = cp_batch.get_batch()['tokens']
+        split = int(cp_batch.get_packed_seq_params().cu_seqlens_q[1])
+        # Hashing each document separately is independent of the staged THD path.
+        expected = torch.cat(
+            (model.engram_hash(tokens[:, :split]), model.engram_hash(tokens[:, split:])), dim=1
+        )
+        tickets = model.prefetch_engram_batch(index)['engram_tickets']
+        for layer in range(2):
+            ticket = tickets.pop(layer * 2)
+            assert torch.equal(ticket.hash_ids, expected[:, :, layer].unsqueeze(-1))
+            assert ticket.width == 8 and ticket.needs_wgrad
+        assert not tickets
+    assert len(model.engram_runtime.prefetched) == (4 if prefetch else 0)
+    # A fresh schedule invocation must rebuild dictionaries consumed by the adapter.
+    model.stage_engram_inputs(updated, graph_schedule='training')
+    assert len(model.prefetch_engram_batch(0)['engram_tickets']) == 2
+
+
 def test_engram_config_static_backend():
     assert (
         EngramConfig(**_engram_options_dict(communication_backend='static')).communication_backend
@@ -1117,7 +1227,7 @@ def test_engram_config_static_backend():
 
 
 @pytest.mark.parametrize('backend', ['nccl', 'hybridep', 'symmetric', 'static'])
-def test_full_iteration_graphs_need_static_engram(backend):
+def test_full_iteration_graph_engram_backends(backend):
     from tests.unit_tests.models.test_v41_state_integration import _config
 
     cfg = _config()
@@ -1125,18 +1235,52 @@ def test_full_iteration_graphs_need_static_engram(backend):
     values.update(
         cuda_graph_impl='full_iteration',
         cuda_graph_modules=[],
-        engram_config=EngramConfig(**_engram_options_dict(communication_backend=backend)),
+        engram_config=EngramConfig(
+            **_engram_options_dict(
+                communication_backend=backend, defer_grad_transfer=backend == 'symmetric'
+            )
+        ),
     )
-    if backend != 'static':
+    if backend not in ('static', 'symmetric'):
         with pytest.raises(NotImplementedError, match="cuda_graph_impl='full_iteration'"):
             DeepSeekV41Config(**values)
         return
     assert values['cuda_graph_warmup_steps'] >= 1
     config = DeepSeekV41Config(**values)
     assert config.cuda_graph_impl == 'full_iteration'
-    assert config.engram_config.communication_backend == 'static'
+    assert config.engram_config.communication_backend == backend
     values['cuda_graph_warmup_steps'] = 0
     with pytest.raises(ValueError, match='cuda_graph_warmup_steps'):
+        DeepSeekV41Config(**values)
+
+
+@pytest.mark.parametrize(
+    'overrides,match',
+    [
+        ({'pipeline_model_parallel_size': 2}, 'PP1'),
+        ({'tensor_model_parallel_size': 2}, 'TP1'),
+        ({'virtual_pipeline_model_parallel_size': 2}, 'VPP'),
+        ({'defer_grad_transfer': False}, 'defer_grad_transfer'),
+    ],
+)
+def test_symmetric_full_graph_configuration_contract(overrides, match):
+    from tests.unit_tests.models.test_v41_state_integration import _config
+
+    cfg = _config()
+    values = {f.name: getattr(cfg, f.name) for f in fields(cfg) if f.init}
+    changes = dict(overrides)
+    values.update(
+        cuda_graph_impl='full_iteration',
+        cuda_graph_modules=[],
+        engram_config=EngramConfig(
+            **_engram_options_dict(
+                communication_backend='symmetric',
+                defer_grad_transfer=changes.pop('defer_grad_transfer', True),
+            )
+        ),
+        **changes,
+    )
+    with pytest.raises(ValueError, match=match):
         DeepSeekV41Config(**values)
 
 

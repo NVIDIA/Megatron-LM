@@ -742,6 +742,144 @@ class EngramDeviceTransport:
         cached[1].record_stream(stream)
         return cached[1], cached[2]
 
+    def _compiled_exchange(self, word_dtype, segment_count, remote_only):
+        """Cache executables independently of row counts and payload addresses."""
+        signature = (
+            word_dtype,
+            segment_count,
+            self.channels,
+            self.stripes,
+            self.has_gin,
+            remote_only,
+        )
+        if signature not in self.exchange_kernels:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError('Prepare Engram exchange kernels before CUDA Graph capture')
+            dtype = cutlass.Int32 if word_dtype == torch.int32 else cutlass.Uint8
+            self.exchange_kernels[signature] = cute.compile(
+                _exchange,
+                make_fake_dev_comm(),
+                make_fake_window(),
+                make_fake_tensor(dtype, (cute.sym_int64(),), (1,)),
+                make_fake_tensor(dtype, (cute.sym_int64(),), (1,)),
+                make_fake_tensor(cutlass.Int64, (self.size, 4), (4, 1)),
+                (
+                    make_fake_tensor(
+                        cutlass.Int64, (self.size, segment_count, 3), (segment_count * 3, 3, 1)
+                    )
+                    if segment_count
+                    else make_fake_tensor(cutlass.Int64, (self.size, 4), (4, 1))
+                ),
+                make_fake_tensor(cutlass.Int64, (self.size * self.stripes * 4,), (1,)),
+                cutlass.Int64(0),
+                cutlass.Int64(0),
+                cutlass.Int64(0),
+                segment_count,
+                self.channels,
+                self.stripes,
+                self.has_gin,
+                remote_only,
+                make_fake_stream(),
+            )
+        return self.exchange_kernels[signature]
+
+    @torch.no_grad()
+    def prepare_exchange(
+        self, source, output, device_splits, workspace_bytes, *, remote_only=False
+    ):
+        """Bind a fixed-capacity exchange for eager launch or CUDA Graph capture.
+
+        Preparation initializes the transport and compiles/wraps all arguments
+        outside capture. The returned no-argument callable only launches the
+        executable on the current stream and returns ``output``. Warm it up
+        before capture. Unlike ``exchange``, this interface never constructs a
+        host route plan or allocates a receive tensor.
+
+        ``device_splits`` is contiguous CUDA int64 [shards, 4], containing send
+        start/count and receive start/count in rows. Its values and payloads may
+        change between launches/replays; tensor storage, shapes and dtypes must
+        remain fixed. The caller must produce nonnegative, in-bounds intervals,
+        nonoverlapping receives and matching counts on both ends of every peer
+        transfer (including self). Only effective rows are copied; unused output
+        capacity is untouched. Values are not read back or checked here: a
+        rank-local failure would leave other peers waiting for its messages.
+
+        Keep the callable and transport alive until all outstanding launches
+        complete and all graphs using them are destroyed. All uses of this
+        transport share workspace and cumulative
+        GPU signals: serialize them, including across different graphs/streams,
+        and order input writes before launch. Do not reset signals on replay or
+        close/reinitialize the transport while a graph can still execute.
+        This low-level interface does not enable full-iteration Engram capture.
+        """
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError('Prepare Engram exchanges outside CUDA Graph capture')
+        if not source.is_cuda or not output.is_cuda or not device_splits.is_cuda:
+            raise ValueError('Engram prepared exchange requires CUDA tensors')
+        if source.device != output.device or source.device != device_splits.device:
+            raise ValueError('Engram prepared exchange tensors must share a CUDA device')
+        if (
+            source.ndim < 2
+            or output.shape[1:] != source.shape[1:]
+            or output.dtype != source.dtype
+            or not source.is_contiguous()
+            or not output.is_contiguous()
+        ):
+            raise ValueError('Engram prepared buffers require matching contiguous row layouts')
+        if (
+            device_splits.shape != (self.size, 4)
+            or device_splits.dtype != torch.int64
+            or not device_splits.is_contiguous()
+        ):
+            raise ValueError('Engram prepared splits must be contiguous int64 [shards, 4]')
+        # Receive writes must not overwrite either not-yet-sent payloads or the
+        # descriptors another CTA is still reading. Check byte spans, not storage
+        # identity: disjoint views of a common allocation are safe.
+        output_start = output.data_ptr()
+        output_end = output_start + output.numel() * output.element_size()
+        for value in (source, device_splits):
+            start = value.data_ptr()
+            end = start + value.numel() * value.element_size()
+            if max(start, output_start) < min(end, output_end):
+                raise ValueError('Engram prepared output must not overlap source or splits')
+        self._initialize(source.device, workspace_bytes)
+        row_bytes = math.prod(source.shape[1:]) * source.element_size()
+        if row_bytes <= 0 or row_bytes > self.slot_bytes:
+            raise ValueError('Engram workspace cannot hold a complete row per peer/slot')
+        aligned = row_bytes % 4 == 0 and all(
+            value.data_ptr() % 4 == 0 and (value.storage_offset() * value.element_size()) % 4 == 0
+            for value in (source, output)
+        )
+        word_dtype = torch.int32 if aligned else torch.uint8
+        kernel = self._compiled_exchange(word_dtype, 0, remote_only)
+        splits_argument = from_dlpack(device_splits)
+        arguments = (
+            self.device_view,
+            self.window_view,
+            _rows_tensor(source.view(word_dtype).reshape(-1)),
+            _rows_tensor(output.view(word_dtype).reshape(-1)),
+            splits_argument,
+            splits_argument,
+            self.sequence_argument,
+            cutlass.Int64(self.slot_bytes),
+            cutlass.Int64(self.flags_offset),
+            cutlass.Int64(row_bytes // (4 if aligned else 1)),
+        )
+        # DLPack views alone are not the graph's lifetime contract. Retain the
+        # original owners as well, including inputs that launch() does not return.
+        buffers = (source, output, device_splits, self.buffer, self.sequence)
+        communicator, window = self.comm, self.window
+
+        def launch():
+            if self.comm is not communicator or self.window is not window:
+                raise RuntimeError('Engram prepared exchange transport has been closed')
+            # Always launch, including an initially empty route: graph replay may
+            # replace those GPU counts with nonzero values without executing Python.
+            kernel(*arguments, self._stream())
+            return buffers[1]
+
+        return launch
+
     @torch.no_grad()
     def exchange(
         self,
@@ -846,45 +984,8 @@ class EngramDeviceTransport:
             segments_argument = from_dlpack(segments)
         # Keep the executable, bypassing auto-JIT argument processing on every
         # transfer. Row counts and widths are runtime arguments, not specializations.
-        signature = (
-            word_dtype,
-            segment_count,
-            self.channels,
-            self.stripes,
-            self.has_gin,
-            remote_only,
-        )
-        if signature not in self.exchange_kernels:
-            self.exchange_kernels[signature] = cute.compile(
-                _exchange,
-                make_fake_dev_comm(),
-                make_fake_window(),
-                make_fake_tensor(
-                    cutlass.Int32 if aligned else cutlass.Uint8, (cute.sym_int64(),), (1,)
-                ),
-                make_fake_tensor(
-                    cutlass.Int32 if aligned else cutlass.Uint8, (cute.sym_int64(),), (1,)
-                ),
-                make_fake_tensor(cutlass.Int64, (self.size, 4), (4, 1)),
-                (
-                    make_fake_tensor(
-                        cutlass.Int64, (self.size, segment_count, 3), (segment_count * 3, 3, 1)
-                    )
-                    if segmented
-                    else make_fake_tensor(cutlass.Int64, (self.size, 4), (4, 1))
-                ),
-                make_fake_tensor(cutlass.Int64, (self.size * self.stripes * 4,), (1,)),
-                cutlass.Int64(0),
-                cutlass.Int64(0),
-                cutlass.Int64(0),
-                segment_count,
-                self.channels,
-                self.stripes,
-                self.has_gin,
-                remote_only,
-                make_fake_stream(),
-            )
-        self.exchange_kernels[signature](
+        kernel = self._compiled_exchange(word_dtype, segment_count, remote_only)
+        kernel(
             self.device_view,
             self.window_view,
             _rows_tensor(source.view(word_dtype).reshape(-1)),

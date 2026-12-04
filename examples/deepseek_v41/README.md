@@ -111,7 +111,8 @@ Lookup and gradient delivery continue to share one transport stream; this permit
 overlap with independent model computation, not simultaneous lookup and gradient
 transport. Scheduling does not depend on rank-local event polling.
 
-Only the static backend below can be captured by full-iteration CUDA graphs.
+Full-iteration CUDA graphs support the static backend below and the prepared
+symmetric schedule described later in this section.
 
 `communication_backend: "static"` keeps the exact lookup but plans nothing on the
 host, so `--cuda-graph-impl full_iteration` can capture it. Each hash column of a
@@ -199,6 +200,108 @@ for the route lifetime. Descriptor storage is included in the runtime budget.
 Lookup derives peers from split intervals without materializing a peer vector.
 Aligned 1024-byte rows use 128-bit vector copies with 32 words per thread;
 other row widths and unaligned views retain the scalar copy path.
+
+The low-level `EngramDeviceTransport.prepare_exchange` interface separates
+transport preparation from launch for CUDA Graph validation. Prepare and warm up
+outside capture with fixed source/output buffers and CUDA `[shards, 4]` split
+descriptors; the returned callable transfers only the effective GPU-counted rows.
+Descriptor values may change on replay, but addresses and capacities must stay
+fixed, with matching peer counts and in-bounds, disjoint receive intervals.
+Retain the callable and transport until all dependent graphs are destroyed and
+serialize every use of a shared transport. Its GPU sequence counters persist
+across replay. Model capture uses the prepared lookup/runtime below, rather than
+the eager runtime's host routing and dynamic buffer lifecycle.
+
+For single-table lookup validation, `embedding.prepare_symmetric_lookup(hash_ids,
+workspace_bytes=..., output_width=..., needs_wgrad=..., backward_rounds=1,
+owner_workspace=None)` binds a fixed-shape lookup
+and returns a callable. Prepare after materializing table storage and binding a
+contiguous FP32 `main_grad`, then warm up the complete forward/backward before
+capture. Both warmup and capture update gradients. BF16 returns embedding rows;
+MXFP8 requires `output_width` and returns the packed activation. `needs_wgrad`
+controls the activation's columnwise representation, not table gradients.
+Routing uses GPU deduplication, count exchange and prefixes; the payload and
+gradient exchanges send only valid rows. Owner reduction retains the eager
+symmetric FP32 reduction order. Table values and input IDs may change in place
+between replays; storage, shapes and `main_grad` must remain fixed.
+
+Each prepared lookup owns one forward/backward slot. `backward_rounds` must be
+the same positive integer on every shard (one shard always uses a local copy).
+GPU quantiles choose complete-row partitions, then GPU binary searches form the
+per-peer intervals. All rounds launch, including empty ones. A row's contributions
+stay in the same source order and are reduced once, preserving the FP32 sum.
+At maximum owner capacity U, P shards and R rounds, receive capacity is bounded
+by `min(U, ceil(U/R) + P - 1)`. For U=1,048,576, P=128 and D256, four rounds
+reduce the FP32 receive buffer from 1 GiB to about 256.124 MiB.
+
+The short-lived owner requests/payload, sorting keys and receive gradients share
+one byte arena. Pass `owner_workspace=other_plan.owner_workspace` to share it
+between slots when large enough; serialize all arena users with stream/event
+dependencies. Each slot retains independent rows, order, mapping, local payload
+and requester gradients, so another slot's fetch does not overwrite its backward
+state. `buffer_bytes` counts the arena once per plan; deduplicate a shared arena
+when totaling multiple plans. It excludes operator scratch/model activations and
+does not enforce the eager runtime budget. For the layout above with MXFP8, the
+owner arena needs 280 MiB, including the simultaneous IDs and forward payload;
+this is not the total lookup or training memory.
+
+The prepared phases are `fetch`, `consume`, `produce_grad` and `deliver_grad`;
+the callable still executes synchronously and its autograd backward delivers
+immediately.
+
+For fixed-schedule validation, a deferred `EngramRuntime` also exposes
+`prepare_graph(lookups, backward_rounds=4, schedule=None)`, with ordered entries
+`(module, hash_ids, output_width, needs_wgrad)`. Attach all tables before DDP
+construction, then prepare after DDP has bound `main_grad`. The runtime reserves
+two slots per table for one-microbatch lookahead, one requester gradient buffer
+per table and one owner arena sized for the largest table. Inputs and schedule
+remain fixed; input values and table values may change in place.
+Named schedules can retain separate input tensors for different training and
+validation microbatch counts while sharing the same table slots and workspaces.
+They must use identical per-table shapes and formats. Select a prepared schedule
+outside capture with `select_graph_schedule(schedule)` before running its graph;
+graphs sharing a runtime execute serially. The budget counts the union of input
+storage retained by every schedule, including validation inputs.
+
+Inside the schedule, call `begin_graph_step()` after gradient initialization and
+parameter staging. It publishes table parameters before forking the communication
+stream. Use the existing `prefetch_ticket` and `consume` methods; consume can also
+fetch on demand. Backward forms the local gradient, queues owner delivery on the
+communication stream and returns without waiting for that delivery. Events guard
+shared gradient-source reuse and payload consumption. Submit a slot's previous
+backward before fetching its next microbatch. Finish through
+`finish_deferred_gradients()` before gradient reduction; `finish_table_reads()`
+also joins the schedule, including forward-only execution. No dynamic batch,
+eviction or event-polling decisions occur in this path.
+
+`graph_buffer_bytes` counts unique persistent buffer allocations, including retained
+hash input storage and transport workspace, against `buffer_budget_mb`; it excludes
+captured operator scratch, model activations and opaque backend allocations.
+`reset()` retains buffers and validates storage bindings before replay. Graphs must
+be destroyed before replacing bound storage or closing the runtime. The deferred
+autograd path returns no parameter gradient: DDP readiness comes from the existing
+producer finalizer, after all owner writes are joined.
+
+`pretrain_hybrid.py` binds this schedule for symmetric Engram when
+`--cuda-graph-impl full_iteration` is selected. It requires PP1/TP1 without VPP,
+`defer_grad_transfer: true`, and at least one graph warmup step. Both prefetch
+settings are supported. Batch preprocessing runs outside capture; tokens and
+packed tensor metadata are copied into fixed storage, and hashes are refreshed
+inside the graph. Each training/validation schedule requires fixed input shapes,
+packed host metadata (including sequence count and maximum length), and a single
+contiguous CP layout. Tensor values, including packed boundaries, may change.
+Dynamic CP and layout plans are rejected before capture/replay. Changing tensor
+shapes or host metadata requires rebuilding the graph and runtime. DDP parameter
+publication and deferred-gradient finalization remain part of the captured
+schedule; the optimizer runs outside it. Target-scale memory and performance
+still require validation; the persistent-buffer budget excludes graph scratch
+and model activations.
+
+FP8 parameter gathers that reuse gradient storage require LayerWise optimizer
+ownership, which stages its masters inside each captured gather. Standard
+DistributedOptimizer's external staging is not supported by this schedule.
+`overlap_param_gather_with_optimizer_step` is also rejected: its external work
+handles cannot be finalized by replaying the captured GPU operations.
 
 This requires `nccl4py >= 0.6.0`, CuTe DSL, and matching NCCL headers/runtime/device
 bitcode. Prefer CuTe DSL 4.8.1: its
@@ -563,8 +666,9 @@ and restores the chunk-start state once per forward, packed THD batches are buil
 host syncs, `pretrain_hybrid.get_batch` builds its transformer config once per argument
 namespace, and the Engram JSON is parsed once per path. Full-iteration CUDA graphs can also
 capture V4.1 training now (`--cuda-graph-impl full_iteration`). With Engram they require
-`"communication_backend": "static"` and at least one warmup step; the other backends plan their
-EP lookups on the host, so that combination is rejected.
+`"communication_backend": "static"` or the fixed-input symmetric schedule described above,
+and at least one warmup step. NCCL and HybridEP still plan their EP lookups on the host,
+so those combinations are rejected.
 
 The numbers above also use these run settings, outside Megatron-LM's switches:
 

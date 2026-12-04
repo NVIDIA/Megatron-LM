@@ -207,11 +207,26 @@ class FullCudaGraphWrapper:
 
         training = not kwargs['forward_only']
         data_iterator = kwargs['data_iterator']
-        data_list = self.data_read(data_iterator, model, training, num_microbatches)
-        kwargs['data_iterator'] = data_list
-
         training_str = 'training' if training else 'validation'
         curr_iteration = self.curr_iter(training_str)
+        prepare_inputs = getattr(kwargs.get('forward_step_func'), 'prepare_full_graph_inputs', None)
+        data_list = None
+        if prepare_inputs is not None:
+            # A model may need to preprocess dataclass inputs and bind communication
+            # storage before capture. The hook owns static loading when it returns
+            # prepared iterators; ordinary forward functions retain the default path.
+            data_list = prepare_inputs(
+                data_iterator,
+                model,
+                num_microbatches,
+                static_loader=self.static_loader,
+                forward_only=kwargs['forward_only'],
+                capture_pending=curr_iteration == self.cuda_graph_warmup_steps,
+            )
+        if data_list is None:
+            data_list = self.data_read(data_iterator, model, training, num_microbatches)
+        kwargs['data_iterator'] = data_list
+
         if curr_iteration == self.cuda_graph_warmup_steps:
             logger.info(f'Capture CUDA graph for {training_str}!!!')
             if hasattr(torch.autograd.graph, 'set_override_stale_capture_stream'):

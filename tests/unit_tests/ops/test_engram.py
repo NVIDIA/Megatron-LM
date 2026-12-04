@@ -454,6 +454,265 @@ def test_engram_table_barrier_preserves_custom_gin_signals(device_group):
 
 @pytest.mark.internal
 @pytest.mark.launch_on_gb200
+def test_engram_prepare_exchange_rejects_cpu(monkeypatch):
+    """Preparation must reject host tensors before initializing communication."""
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    from megatron.core.ops.engram import EngramDeviceTransport
+
+    transport = EngramDeviceTransport.__new__(EngramDeviceTransport)
+    transport.size = 2
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    source, output = torch.empty(2, 7), torch.empty(3, 7)
+    splits = torch.zeros(2, 4, dtype=torch.int64)
+    with pytest.raises(ValueError, match='CUDA'):
+        transport.prepare_exchange(source, output, splits, 2**20)
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize(
+    'invalid',
+    [
+        'source_cpu',
+        'output_cpu',
+        'splits_cpu',
+        'source_rank',
+        'source_stride',
+        'output_stride',
+        'output_dtype',
+        'output_width',
+        'splits_dtype',
+        'splits_shape',
+        'splits_stride',
+        'overlap',
+        'splits_overlap',
+    ],
+)
+def test_engram_prepare_exchange_validates_metadata(device_group, invalid):
+    """Invalid fixed-buffer metadata must fail before collective initialization."""
+    from megatron.core.ops.engram import EngramDeviceTransport
+
+    transport = EngramDeviceTransport.__new__(EngramDeviceTransport)
+    transport.size = 2
+    source = torch.empty(8, 7, dtype=torch.uint8, device='cuda')
+    output = torch.empty(11, 7, dtype=torch.uint8, device='cuda')
+    splits = torch.zeros(2, 4, dtype=torch.int64, device='cuda')
+    if invalid == 'source_cpu':
+        source = source.cpu()
+    elif invalid == 'output_cpu':
+        output = output.cpu()
+    elif invalid == 'splits_cpu':
+        splits = splits.cpu()
+    elif invalid == 'source_rank':
+        source = source.flatten()
+    elif invalid == 'source_stride':
+        source = torch.empty(8, 14, dtype=torch.uint8, device='cuda')[:, ::2]
+    elif invalid == 'output_stride':
+        output = torch.empty(11, 14, dtype=torch.uint8, device='cuda')[:, ::2]
+    elif invalid == 'output_dtype':
+        output = output.float()
+    elif invalid == 'output_width':
+        output = torch.empty(11, 8, dtype=torch.uint8, device='cuda')
+    elif invalid == 'splits_dtype':
+        splits = splits.int()
+    elif invalid == 'splits_shape':
+        splits = splits[:1]
+    elif invalid == 'splits_stride':
+        splits = torch.zeros(2, 8, dtype=torch.int64, device='cuda')[:, ::2]
+    elif invalid == 'overlap':
+        output = source[1:]
+    elif invalid == 'splits_overlap':
+        output = splits.view(torch.uint8).flatten()[:56].view(8, 7)
+    with pytest.raises(ValueError):
+        transport.prepare_exchange(source, output, splits, 2**20)
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+def test_engram_prepare_exchange_rejects_capture(device_group):
+    """Preparation is forbidden in capture without invalidating the CUDA graph."""
+    from megatron.core.ops.engram import EngramDeviceTransport
+
+    transport = EngramDeviceTransport.__new__(EngramDeviceTransport)
+    source = torch.zeros(2, 7, dtype=torch.uint8, device='cuda')
+    output = torch.empty_like(source)
+    splits = torch.zeros(2, 4, dtype=torch.int64, device='cuda')
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        output.copy_(source)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            output.copy_(source)
+            with pytest.raises(RuntimeError, match='outside CUDA Graph capture'):
+                transport.prepare_exchange(source, output, splits, 2**20)
+        source.fill_(23)
+        graph.replay()
+        torch.testing.assert_close(output, source, rtol=0, atol=0)
+    finally:
+        torch.cuda.synchronize()
+        graph.reset()
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize('width', [1024, 7])
+@pytest.mark.parametrize('remote_only', [False, True])
+def test_engram_prepared_exchange_graph_replays(device_group, width, remote_only):
+    """Changing GPU descriptors must work across graph replays and both directions."""
+    from megatron.core.ops.engram import EngramDeviceTransport
+
+    rank, size = dist.get_rank(device_group), dist.get_world_size(device_group)
+    transport = EngramDeviceTransport(device_group)
+    transport.channels, transport.max_stripes = min(4, size), 1
+    workspace = 4096 * 2 * (size + transport.channels) + size * 32
+    graphs = []
+    failures = []
+    try:
+        transport._initialize(torch.device('cuda', torch.cuda.current_device()), workspace)
+        lsa = transport.comm.team_lsa
+        domains = [None] * size
+        dist.all_gather_object(domains, (rank - lsa.rank, lsa.n_ranks), group=device_group)
+        # Three full slot rounds, plus tails. Gaps and different leading capacities
+        # ensure the kernel follows descriptors rather than a packed-buffer layout.
+        slot_rows = transport.slot_bytes // width
+        max_rows = 3 * slot_rows + 3
+        source_stride, output_stride = max_rows + 3, max_rows + 5
+        source_capacity, output_capacity = size * source_stride + 5, size * output_stride + 9
+        guard_bytes = 64 if width == 1024 else 65
+
+        def guarded(rows):
+            storage = torch.full(
+                (2 * guard_bytes + rows * width,), 0xA5, dtype=torch.uint8, device='cuda'
+            )
+            return storage, storage[guard_bytes:-guard_bytes].view(rows, width)
+
+        source_storage, source = guarded(source_capacity)
+        output_storage, output = guarded(output_capacity)
+        restored_storage, restored = guarded(source_capacity)
+        descriptors = torch.zeros(size, 4, dtype=torch.int64, device='cuda')
+        reverse_descriptors = torch.zeros_like(descriptors)
+        forward = transport.prepare_exchange(
+            source, output, descriptors, workspace, remote_only=remote_only
+        )
+        backward = transport.prepare_exchange(
+            output, restored, reverse_descriptors, workspace, remote_only=remote_only
+        )
+        warmup = torch.tensor([[peer, 1, peer, 1] for peer in range(size)], dtype=torch.int64)
+        descriptors.copy_(warmup)
+        reverse_descriptors.copy_(warmup)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            # Warm actual traffic before capture, including GIN proxy progress.
+            forward()
+            backward()
+        stream.synchronize()
+        # Capture zero counts, then change them only during replay. A prepared
+        # launch must not freeze a host plan or elide initially empty transfers.
+        descriptors.zero_()
+        reverse_descriptors.zero_()
+        stream.wait_stream(torch.cuda.current_stream())
+        for launch in (forward, backward):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                assert launch() is (output if launch is forward else restored)
+            graphs.append(graph)
+        torch.cuda.current_stream().wait_stream(stream)
+
+        for epoch, pattern in enumerate(
+            ('empty', 'mixed_chunks', 'empty_rank', 'hotspot', 'empty', 'mixed_chunks', 'empty')
+        ):
+            counts = torch.tensor(
+                [
+                    [(src * 3 + dst * 5) % 4 * slot_rows + (src + dst) % 3 for dst in range(size)]
+                    for src in range(size)
+                ],
+                dtype=torch.int64,
+            )
+            if pattern == 'empty':
+                counts.zero_()
+            elif pattern == 'empty_rank':
+                counts[0, :] = 0
+                counts[:, 0] = 0
+            elif pattern == 'hotspot':
+                counts.zero_()
+                counts[:, 0] = max_rows
+            send_starts = [peer * source_stride + 1 + epoch % 2 for peer in range(size)]
+            recv_starts = [peer * output_stride + 2 + epoch % 3 for peer in range(size)]
+            cpu_descriptors = torch.tensor(
+                [
+                    [send_starts[peer], counts[rank, peer], recv_starts[peer], counts[peer, rank]]
+                    for peer in range(size)
+                ],
+                dtype=torch.int64,
+            )
+            descriptors.copy_(cpu_descriptors)
+            reverse_descriptors.copy_(cpu_descriptors[:, [2, 3, 0, 1]])
+            values = torch.arange(source.numel(), device='cuda').reshape_as(source)
+            source.copy_((values + values // width + rank * 31 + epoch * 17).to(torch.uint8))
+            source_before = source_storage.clone()
+            # The NCCL oracle is deliberately outside capture. local skip masking
+            # uses the actual communicator topology, including all-local groups.
+            effective = counts.clone()
+            if remote_only:
+                for src in range(size):
+                    for dst in range(size):
+                        if domains[src] == domains[dst]:
+                            effective[src, dst] = 0
+            send, recv = effective[rank].tolist(), effective[:, rank].tolist()
+            packed = torch.cat(
+                [source[start : start + count] for start, count in zip(send_starts, send)]
+            )
+            received = source.new_empty((sum(recv), width))
+            dist.all_to_all_single(received, packed, recv, send, group=device_group)
+            expected_output = torch.full_like(output_storage, 0xA5)
+            expected_rows = expected_output[guard_bytes:-guard_bytes].view_as(output)
+            offset = 0
+            for start, count in zip(recv_starts, recv):
+                expected_rows[start : start + count].copy_(received[offset : offset + count])
+                offset += count
+            expected_restored = torch.full_like(restored_storage, 0xA5)
+            expected_rows = expected_restored[guard_bytes:-guard_bytes].view_as(restored)
+            for start, count in zip(send_starts, send):
+                expected_rows[start : start + count].copy_(source[start : start + count])
+
+            # Reuse the same buffers/graphs to catch stale flags and per-peer
+            # epochs after zero rounds, changing chunk counts, and reverse sends.
+            for eager in (False, True, False):
+                output_storage.fill_(0xA5)
+                restored_storage.fill_(0xA5)
+                if eager:
+                    forward()
+                    backward()
+                else:
+                    graphs[0].replay()
+                    graphs[1].replay()
+                for name, actual, expected in (
+                    ('forward/canaries', output_storage, expected_output),
+                    ('reverse/canaries', restored_storage, expected_restored),
+                    ('source', source_storage, source_before),
+                ):
+                    if not torch.equal(actual, expected):
+                        failures.append(
+                            f'rank={rank} epoch={epoch} pattern={pattern} eager={eager}: {name}'
+                        )
+        # Report numerical failures only once all ranks have completed all their
+        # transfers; one rank raising early would strand peers in their next run.
+        all_failures = [None] * size
+        dist.all_gather_object(all_failures, failures, group=device_group)
+    finally:
+        torch.cuda.synchronize()
+        for graph in graphs:
+            graph.reset()
+        transport.close()
+    assert not any(all_failures), all_failures
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
 def test_engram_device_exchange_submits_without_waiting(device_group):
     """Uploading row counts must not wait for the preceding runtime-stream work."""
     from megatron.core.ops.engram import EngramDeviceTransport
@@ -1031,10 +1290,7 @@ def test_engram_table_read_epoch_tokens_and_fallback(
         errors.append(rejected(second, old_token))
         # Each replacement is local to one owner, but every rank must reject it
         # before closing a window still held by the active table read scope.
-        for data, scales in (
-            (replacement_data, first.scales),
-            (first.data, replacement_scales),
-        ):
+        for data, scales in ((replacement_data, first.scales), (first.data, replacement_scales)):
             try:
                 transport._register_tables_batch([(first.key, data, scales)])
             except RuntimeError as error:

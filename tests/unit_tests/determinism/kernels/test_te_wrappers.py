@@ -162,6 +162,60 @@ def test_engram_device_exchange_replays(channels, stripes, width, segmented):
 @pytest.mark.internal
 @pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not _IS_BLACKWELL, reason='NCCL device transport needs Blackwell')
+@pytest.mark.parametrize('width', [1024, 7])
+@pytest.mark.parametrize('remote_only', [False, True])
+def test_engram_prepared_exchange_cuda_graph_replays(width, remote_only):
+    """Replay GPU-varying routes, with bit-exact NCCL parity and inactive-row guards."""
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    from tests.unit_tests.ops.test_engram import test_engram_prepared_exchange_graph_replays
+
+    Utils.initialize_distributed()
+    group = torch.distributed.group.WORLD
+    if torch.distributed.get_world_size(group) < 2:
+        pytest.skip('Needs at least two row shards')
+    test_engram_prepared_exchange_graph_replays(group, width, remote_only)
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='NCCL device transport needs Blackwell')
+@pytest.mark.parametrize('fp8_storage', [False, True])
+@pytest.mark.parametrize('backward_rounds', [1, 4])
+def test_engram_prepared_lookup_cuda_graph_replays(fp8_storage, backward_rounds):
+    """Replay round-bounded lookup/FP32 gradients and shared owner arenas against NCCL."""
+    from tests.unit_tests.models.test_v41_engram import test_prepared_symmetric_lookup_graph_replays
+
+    test_prepared_symmetric_lookup_graph_replays(fp8_storage, 'columns', backward_rounds)
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='NCCL device transport needs Blackwell')
+@pytest.mark.parametrize('fp8_storage', [False, True])
+@pytest.mark.parametrize('backward_rounds', [1, 4])
+def test_engram_fixed_runtime_cuda_graph_replays(fp8_storage, backward_rounds):
+    """Replay fixed prefetch/deferred schedules and in-place table updates against NCCL."""
+    from tests.unit_tests.models.test_v41_engram import (
+        test_engram_graph_runtime_prefetch_and_deferred_replays,
+    )
+
+    test_engram_graph_runtime_prefetch_and_deferred_replays(fp8_storage, backward_rounds)
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='NCCL device transport needs Blackwell')
+@pytest.mark.parametrize('fp8_storage', [False, True])
+def test_engram_named_runtime_cuda_graph_replays(fp8_storage):
+    """Training and validation graphs share slots while retaining their own hash sources."""
+    from tests.unit_tests.models.test_v41_engram import test_engram_named_graph_schedules_replay
+
+    test_engram_named_graph_schedules_replay(fp8_storage)
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='NCCL device transport needs Blackwell')
 @pytest.mark.parametrize('fp8_bytes', [False, True])
 def test_engram_owner_gather_lookup_replays(fp8_bytes):
     """Replay direct local reads and fused owner-to-slot gathers with stable windows."""

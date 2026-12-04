@@ -18,6 +18,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training.datasets.v41_pipeline import (
     batch_shape,
     normalize_v41_batch,
+    prepare_v41_full_graph_inputs,
     prepare_v41_pipeline_inputs,
 )
 
@@ -111,11 +112,7 @@ def test_pipeline_lookahead_keeps_ticket_with_its_microbatch():
 
 def _engram_pipeline_inputs_worker(rank, path):
     dist.init_process_group(
-        'gloo',
-        init_method='file://' + path,
-        rank=rank,
-        world_size=4,
-        timeout=timedelta(seconds=60),
+        'gloo', init_method='file://' + path, rank=rank, world_size=4, timeout=timedelta(seconds=60)
     )
     try:
         pp = cp = None
@@ -293,3 +290,313 @@ def test_table_read_scope_requires_stable_schedule_publication(monkeypatch, vp_s
     )
     assert list(iterator) == [batch]
     assert holds == [vp_stage is None and fsdp is None]
+
+
+@pytest.fixture
+def full_graph_inputs(monkeypatch):
+    """Exercise the static-copy contract on CPU without creating a CUDA stream."""
+    from copy import deepcopy
+
+    from megatron.core.full_cuda_graph import clone_tensors_in_struct
+
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    buffers, events, selected = {}, [], []
+
+    def loader(payload, stage, index):
+        events.append(('copy', stage, index))
+        key = (stage, index)
+        if key not in buffers:
+            buffers[key] = deepcopy(payload)
+        else:
+            clone_tensors_in_struct(buffers[key], payload)
+        return buffers[key]
+
+    def prepare(batches, stage):
+        events.append(('prepare', stage))
+        created = stage not in selected
+        selected.append(stage)
+        return created
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            cuda_graph_impl='full_iteration',
+            pipeline_model_parallel_size=1,
+            tensor_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            hybrid_context_parallel=False,
+            engram_config=SimpleNamespace(communication_backend='symmetric', prefetch=False),
+        ),
+        vp_stage=None,
+        prepare_engram_graph_inputs=prepare,
+        finish_pending_param_sync=lambda: events.append('finish-param-sync'),
+        reset_param_sync_dispatch_state=lambda: events.append('reset-param-sync'),
+        pipeline_payload_spec=lambda shape: (shape, shape),
+        stage_engram_inputs=lambda batches, **kwargs: events.append(('stage', kwargs)),
+        prefetch_engram_batch=lambda index: {'engram_tickets': {index: object()}},
+    )
+    args = SimpleNamespace(context_parallel_size=1)
+
+    def run(batches, **kwargs):
+        return prepare_v41_full_graph_inputs(
+            iter(batches),
+            [model],
+            len(batches),
+            args=args,
+            get_batch=lambda iterator, vp_stage: next(iterator),
+            static_loader=loader,
+            **kwargs,
+        )[0]
+
+    return model, args, buffers, events, run
+
+
+def _full_graph_input_batch(value=1, *, logical=(0, 3, 6), max_seqlen=4):
+    logical = torch.tensor(logical, dtype=torch.int32)
+    padded = torch.tensor([0, 4, 8], dtype=torch.int32)
+    packed = PackedSeqParams(
+        qkv_format='thd',
+        cu_seqlens_q=logical,
+        cu_seqlens_kv=logical,
+        cu_seqlens_q_padded=padded,
+        cu_seqlens_kv_padded=padded,
+        max_seqlen_q=max_seqlen,
+        max_seqlen_kv=max_seqlen,
+        total_tokens=8,
+    )
+    return ContextParallelBatch.from_single_layout(
+        'contiguous',
+        {'tokens': torch.full((1, 8), value, dtype=torch.long), 'cu_seqlens': logical},
+        packed,
+    )
+
+
+def test_full_graph_inputs_refresh_tensor_values_at_fixed_addresses(full_graph_inputs):
+    model, args, buffers, events, run = full_graph_inputs
+    first = list(run([_full_graph_input_batch()]))[0]
+    tokens = first.get_batch()['tokens']
+    packed = first.get_packed_seq_params()
+    pointers = tokens.data_ptr(), packed.cu_seqlens_q.data_ptr(), packed.seq_idx.data_ptr()
+    source = _full_graph_input_batch(9, logical=(0, 2, 5))
+    second = list(run([source]))[0]
+    assert pointers == (
+        second.get_batch()['tokens'].data_ptr(),
+        second.get_packed_seq_params().cu_seqlens_q.data_ptr(),
+        second.get_packed_seq_params().seq_idx.data_ptr(),
+    )
+    torch.testing.assert_close(tokens, source.get_batch()['tokens'])
+    torch.testing.assert_close(packed.cu_seqlens_q, source.get_batch()['cu_seqlens'])
+    assert tokens.data_ptr() != source.get_batch()['tokens'].data_ptr()
+    assert events.count('finish-param-sync') == events.count('reset-param-sync') == 1
+    assert events.count(('prepare', 'training')) == 2
+
+
+@pytest.mark.parametrize('changed', ['max_seqlen', 'prefix_shape', 'microbatches', 'layout'])
+def test_full_graph_inputs_reject_changes_before_any_static_copy(full_graph_inputs, changed):
+    model, args, buffers, events, run = full_graph_inputs
+    list(run([_full_graph_input_batch()]))
+    original = buffers[('training', 0)]['batch']['tokens'].clone()
+    batch = _full_graph_input_batch(9)
+    batches = [batch]
+    if changed == 'max_seqlen':
+        batch.get_packed_seq_params().max_seqlen_q = 8
+    elif changed == 'prefix_shape':
+        batch.get_batch()['cu_seqlens'] = torch.tensor([0, 6], dtype=torch.int32)
+    elif changed == 'microbatches':
+        batches.append(_full_graph_input_batch(10))
+    else:
+        batch.thd_plan = object()
+    events.clear()
+    with pytest.raises(ValueError, match='fixed|layout'):
+        run(batches)
+    assert events == []
+    torch.testing.assert_close(buffers[('training', 0)]['batch']['tokens'], original)
+
+
+def test_full_graph_inputs_train_eval_train_and_capture_boundary(full_graph_inputs):
+    model, args, buffers, events, run = full_graph_inputs
+    first = list(run([_full_graph_input_batch(), _full_graph_input_batch(2)]))
+    validation = list(run([_full_graph_input_batch(3)], forward_only=True))
+    events.clear()
+    resumed = list(
+        run([_full_graph_input_batch(4), _full_graph_input_batch(5)], capture_pending=True)
+    )
+    assert len(validation) == 1 and len(resumed) == 2
+    assert first[0].get_batch()['tokens'] is resumed[0].get_batch()['tokens']
+    assert first[0].get_batch()['tokens'] is not validation[0].get_batch()['tokens']
+    assert events[-3:] == [('prepare', 'training'), 'finish-param-sync', 'reset-param-sync']
+    events.clear()
+    list(run([_full_graph_input_batch(6), _full_graph_input_batch(7)]))
+    assert 'reset-param-sync' not in events
+
+
+@pytest.mark.parametrize('capture_pending', [False, True])
+@pytest.mark.parametrize('external', ['staging', 'gather'])
+def test_full_graph_inputs_reject_external_publication_before_copy(
+    full_graph_inputs, capture_pending, external
+):
+    model, args, buffers, events, run = full_graph_inputs
+    if capture_pending:
+        list(run([_full_graph_input_batch()]))
+        original = buffers[('training', 0)]['batch']['tokens'].clone()
+        events.clear()
+    model.all_bucket_groups = [
+        SimpleNamespace(
+            buckets=[
+                SimpleNamespace(
+                    reuse_grad_buffer_for_param_ag=external == 'staging',
+                    params_list=[SimpleNamespace(is_managed_by_layer_wise_optimizer=False)],
+                )
+            ]
+        )
+    ]
+    model.overlap_param_gather_with_optimizer_step = external == 'gather'
+    with pytest.raises(ValueError, match='LayerWise|overlap_param_gather_with_optimizer_step'):
+        run([_full_graph_input_batch(9)], capture_pending=capture_pending)
+    assert events == []
+    if capture_pending:
+        torch.testing.assert_close(buffers[('training', 0)]['batch']['tokens'], original)
+    else:
+        assert not buffers
+
+
+@pytest.mark.parametrize('reuse,layerwise', [(False, False), (True, True)])
+def test_full_graph_inputs_accept_self_contained_publication(full_graph_inputs, reuse, layerwise):
+    model, args, buffers, events, run = full_graph_inputs
+    model.all_bucket_groups = [
+        SimpleNamespace(
+            buckets=[
+                SimpleNamespace(
+                    reuse_grad_buffer_for_param_ag=reuse,
+                    params_list=[SimpleNamespace(is_managed_by_layer_wise_optimizer=layerwise)],
+                )
+            ]
+        )
+    ]
+    list(run([_full_graph_input_batch()]))
+    list(run([_full_graph_input_batch(9)], capture_pending=True))
+    assert events.count('finish-param-sync') == events.count('reset-param-sync') == 2
+
+
+@pytest.mark.parametrize('prefetch', [False, True])
+def test_full_graph_ready_inputs_stage_without_loading_twice(full_graph_inputs, prefetch):
+    model, args, buffers, events, run = full_graph_inputs
+    model.config.engram_config.prefetch = prefetch
+    ready = run([_full_graph_input_batch(), _full_graph_input_batch(2)])
+
+    def forbidden_load(*args):
+        raise AssertionError('get_batch already ran outside the graph')
+
+    iterator = prepare_v41_pipeline_inputs(ready, model, 2, args=args, get_batch=forbidden_load)
+    first, first_kwargs = iterator.next_with_model_kwargs()
+    second, second_kwargs = iterator.next_with_model_kwargs()
+    assert first.get_batch()['tokens'][0, 0] == 1
+    assert second.get_batch()['tokens'][0, 0] == 2
+    assert first_kwargs['engram_tickets'] is not second_kwargs['engram_tickets']
+    assert ('stage', {'graph_schedule': 'training'}) in events
+
+
+@pytest.mark.parametrize(
+    'field,value',
+    [
+        ('pipeline_model_parallel_size', 2),
+        ('tensor_model_parallel_size', 2),
+        ('hybrid_context_parallel', True),
+    ],
+)
+def test_full_graph_inputs_reject_unsupported_parallelism(full_graph_inputs, field, value):
+    model, args, buffers, events, run = full_graph_inputs
+    setattr(model.config, field, value)
+    with pytest.raises(ValueError, match='PP1|fixed'):
+        run([_full_graph_input_batch()])
+    assert events == []
+
+
+@pytest.mark.parametrize('backend', ['nccl', 'static'])
+def test_full_graph_inputs_leave_other_backends_to_default_loader(full_graph_inputs, backend):
+    model, args, buffers, events, run = full_graph_inputs
+    model.config.engram_config.communication_backend = backend
+
+    def forbidden(*args):
+        raise AssertionError('The default loader owns these inputs')
+
+    assert (
+        prepare_v41_full_graph_inputs(
+            iter(()), model, 1, args=args, get_batch=forbidden, static_loader=forbidden
+        )
+        is None
+    )
+    assert events == []
+
+
+@pytest.mark.parametrize('mode', ['absent', 'fallback', 'prepared'])
+def test_full_graph_wrapper_preparation_hook_preserves_fallback(monkeypatch, mode):
+    import sys
+
+    from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+
+    module = sys.modules[FullCudaGraphWrapper.__module__]
+    loader, original, prepared, fallback = object(), object(), [iter(())], [iter(())]
+    events = []
+    monkeypatch.setattr(module, 'StaticBufferLoader', lambda: loader)
+    monkeypatch.setattr(
+        module,
+        'get_rerun_state_machine',
+        lambda: SimpleNamespace(run_deferred_validations=lambda stage: None),
+    )
+    monkeypatch.setattr(FullCudaGraphWrapper, 'cuda_graph', {'training': None, 'validation': None})
+    monkeypatch.setattr(FullCudaGraphWrapper, 'curr_iteration', {'training': 0, 'validation': 0})
+    monkeypatch.setattr(FullCudaGraphWrapper, 'result', {'training': None, 'validation': None})
+
+    def step(*args):
+        pass
+
+    def hook(iterator, model, count, **kwargs):
+        events.append('prepare')
+        assert iterator is original and count == 2
+        assert kwargs == dict(static_loader=loader, forward_only=False, capture_pending=False)
+        return prepared if mode == 'prepared' else None
+
+    if mode != 'absent':
+        step.prepare_full_graph_inputs = hook
+    wrapper = FullCudaGraphWrapper(
+        lambda **kwargs: kwargs['data_iterator'], cuda_graph_warmup_steps=2
+    )
+    wrapper.data_read = lambda *args: events.append('default') or fallback
+    result = wrapper(
+        forward_step_func=step,
+        model=object(),
+        data_iterator=original,
+        num_microbatches=2,
+        seq_length=8,
+        forward_only=False,
+    )
+    assert result is (prepared if mode == 'prepared' else fallback)
+    assert events == (
+        {'absent': ['default'], 'fallback': ['prepare', 'default'], 'prepared': ['prepare']}[mode]
+    )
+
+
+def test_full_graph_wrapper_marks_capture_boundary_before_loading(monkeypatch):
+    import sys
+
+    from megatron.core.full_cuda_graph import FullCudaGraphWrapper
+
+    module = sys.modules[FullCudaGraphWrapper.__module__]
+    monkeypatch.setattr(module, 'StaticBufferLoader', lambda: object())
+    monkeypatch.setattr(FullCudaGraphWrapper, 'curr_iteration', {'training': 1, 'validation': 1})
+
+    def hook(iterator, model, count, **kwargs):
+        assert kwargs['capture_pending'] and kwargs['forward_only']
+        raise RuntimeError('input hook precedes capture')
+
+    step = SimpleNamespace(prepare_full_graph_inputs=hook)
+    wrapper = FullCudaGraphWrapper(None, cuda_graph_warmup_steps=1)
+    with pytest.raises(RuntimeError, match='input hook precedes capture'):
+        wrapper(
+            forward_step_func=step,
+            model=object(),
+            data_iterator=object(),
+            num_microbatches=1,
+            seq_length=8,
+            forward_only=True,
+        )

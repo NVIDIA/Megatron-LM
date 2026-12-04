@@ -48,7 +48,8 @@ class EngramConfig:
     "symmetric" or "static". "static" sizes every exchange from the table's hash-column layout
     and the token count, without host planning, so cuda_graph_impl="full_iteration" can capture
     it. It requires the same token count on every rank of the shard group and does not support
-    prefetch or defer_grad_transfer."""
+    prefetch or defer_grad_transfer. "symmetric" also supports full-iteration graphs with a
+    prepared fixed-input PP1/TP1 schedule and deferred gradient delivery."""
 
     hybridep_chunk_size: int = 4096
     """Maximum queries sent per rank per HybridEP dispatch; bounds communication workspace."""
@@ -136,17 +137,32 @@ class DeepSeekV41Config(MLATransformerConfig):
             ids = self.engram_config.layer_ids
             if len(ids) != len(set(ids)) or any(i < 0 or i >= self.num_layers // 2 for i in ids):
                 raise ValueError("Engram layers must be distinct zero-based logical blocks")
+            if (
+                self.cuda_graph_impl == 'full_iteration'
+                and self.engram_config.communication_backend == 'symmetric'
+            ):
+                if (
+                    self.pipeline_model_parallel_size != 1
+                    or self.tensor_model_parallel_size != 1
+                    or self.virtual_pipeline_model_parallel_size is not None
+                ):
+                    raise ValueError(
+                        'Symmetric Engram full-iteration graphs require PP1/TP1 without VPP'
+                    )
+                if not self.engram_config.defer_grad_transfer:
+                    raise ValueError(
+                        'Symmetric Engram full-iteration graphs require defer_grad_transfer'
+                    )
         super().__post_init__()
         # After the base class, which migrates the deprecated cuda_graph_modules spelling.
         if self.engram_config is not None and self.cuda_graph_impl == "full_iteration":
             backend = self.engram_config.communication_backend
-            if backend != "static":
+            if backend not in ("static", "symmetric"):
                 raise NotImplementedError(
                     f"Engram communication_backend={backend!r} plans its EP lookup on the host "
-                    "per batch (bincount/.cpu()/HybridEP rounds; unique_consecutive in the FP8 "
-                    "backward), so it cannot be captured by cuda_graph_impl='full_iteration'; "
-                    "use communication_backend='static', transformer_engine partial graphs or "
-                    "drop --engram-config"
+                    "per batch, so it cannot be captured by cuda_graph_impl='full_iteration'; "
+                    "use communication_backend='static', the fixed-input symmetric schedule, "
+                    "transformer_engine partial graphs or drop --engram-config"
                 )
             if self.cuda_graph_warmup_steps < 1:
                 raise ValueError(

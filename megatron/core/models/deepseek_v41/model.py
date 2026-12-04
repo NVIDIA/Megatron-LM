@@ -58,6 +58,7 @@ class DeepSeekV41Model(HybridModel):
         self.engram_runtime = engram_runtime
         self.engram_input_cache = engram_input_cache if engram_input_cache is not None else {}
         self._engram_tickets = {}
+        self._engram_graph_inputs = {}
         if options is not None and (
             options.prefetch
             or options.defer_grad_transfer
@@ -102,8 +103,84 @@ class DeepSeekV41Model(HybridModel):
                     self.engram_runtime.attach(layer.engram.embed)
         self._incoming_payload = None
 
-    def stage_engram_inputs(self, batches, *, hold_table_reads=False):
+    def _engram_batch_hashes(self, tokens, packed):
+        """Hash local tokens with the same document boundaries and CP halo in both runtimes."""
+        valid = sequence = None
+        if packed is not None:
+            group = self.pg_collection.cp
+            rank = group.rank() if group is not None else 0
+            rows = torch.arange(tokens.shape[1], device=tokens.device) + rank * tokens.shape[1]
+            padded = packed.cu_seqlens_q_padded
+            sequence, _, valid = get_thd_token_metadata(
+                packed.cu_seqlens_q, packed.cu_seqlens_q if padded is None else padded, rows
+            )
+            sequence, valid = sequence.unsqueeze(0), valid.unsqueeze(0)
+        return self.engram_hash(tokens, valid, sequence, cp_group=self.pg_collection.cp)
+
+    def prepare_engram_graph_inputs(self, batches, stage):
+        """Bind fixed hash sources outside capture, sharing transport slots across train/eval.
+
+        The input bridge validates each stage's complete batch signature before replay.
+        Hash values themselves are recomputed inside the graph from the static batch tensors.
+        Returning whether a stage was created lets the bridge drain initial parameter gathers
+        before capturing their publication on subsequent steps.
+        """
+        if self.engram_hash is None:
+            return False
+        created = stage not in self._engram_graph_inputs
+        if created:
+            sources, keys, lookups = [], [], []
+            for index, batch in enumerate(batches):
+                hashes = self._engram_batch_hashes(
+                    batch.get_batch()['tokens'], batch.get_packed_seq_params()
+                )
+                sources.append(hashes)
+                for layer in self.decoder.layers:
+                    engram = getattr(layer, 'engram', None)
+                    if engram is not None:
+                        ids = hashes[:, :, engram.hash_index].unsqueeze(-1)
+                        width = (
+                            engram.embed.embedding_dim * ids.shape[-2]
+                            if engram.fp8_lookup
+                            else None
+                        )
+                        lookups.append((engram.embed, ids, width, engram.wkv.weight.requires_grad))
+                        keys.append((index, layer.layer_number - 1))
+            self.engram_runtime.prepare_graph(lookups, schedule=stage)
+            self._engram_graph_inputs[stage] = (sources, keys)
+        else:
+            sources, _ = self._engram_graph_inputs[stage]
+            if len(sources) != len(batches) or any(
+                tuple(source.shape[:2]) != tuple(batch.get_batch()['tokens'].shape)
+                for source, batch in zip(sources, batches)
+            ):
+                raise ValueError('Engram graph batch count and token shapes must remain fixed')
+            self.engram_runtime.select_graph_schedule(stage)
+        return created
+
+    def stage_engram_inputs(self, batches, *, hold_table_reads=False, graph_schedule=None):
         """Make token/THD metadata available before PP activations; share it across VPP."""
+        if graph_schedule is not None:
+            if self.engram_hash is None:
+                return
+            if (
+                graph_schedule not in self._engram_graph_inputs
+                or self.engram_runtime.graph_schedule != graph_schedule
+            ):
+                raise RuntimeError('Prepare and select the Engram input schedule before capture')
+            sources, keys = self._engram_graph_inputs[graph_schedule]
+            for source, batch in zip(sources, batches):
+                source.copy_(
+                    self._engram_batch_hashes(
+                        batch.get_batch()['tokens'], batch.get_packed_seq_params()
+                    )
+                )
+            # Hash writes precede the runtime's fork onto the communication stream.
+            self.engram_runtime.begin_graph_step()
+            self._engram_tickets = {}
+            for (index, layer), ticket in zip(keys, self.engram_runtime.graph_tickets):
+                self._engram_tickets.setdefault(index, {})[layer] = ticket
+            return
         if self.vp_stage not in (None, 0):
             if len(self.engram_input_cache) != len(batches):
                 raise RuntimeError('Engram VPP lookahead must prepare chunk zero first')
@@ -193,18 +270,7 @@ class DeepSeekV41Model(HybridModel):
 
         def lookups():
             for index, (tokens, packed) in self.engram_input_cache.items():
-                valid = sequence = None
-                if packed is not None:
-                    group = self.pg_collection.cp
-                    rank = group.rank() if group is not None else 0
-                    rows = (
-                        torch.arange(tokens.shape[1], device=tokens.device) + rank * tokens.shape[1]
-                    )
-                    sequence, _, valid = get_thd_token_metadata(
-                        packed.cu_seqlens_q, packed.cu_seqlens_q_padded, rows
-                    )
-                    sequence, valid = sequence.unsqueeze(0), valid.unsqueeze(0)
-                hashes = self.engram_hash(tokens, valid, sequence, cp_group=self.pg_collection.cp)
+                hashes = self._engram_batch_hashes(tokens, packed)
                 for layer in self.decoder.layers:
                     engram = getattr(layer, 'engram', None)
                     if engram is not None:
@@ -220,8 +286,9 @@ class DeepSeekV41Model(HybridModel):
         if self.engram_hash is None:
             return {}
         tickets = self._engram_tickets.pop(index)
-        for ticket in tickets.values():
-            self.engram_runtime.prefetch_ticket(ticket)
+        if not self._engram_graph_inputs or self.config.engram_config.prefetch:
+            for ticket in tickets.values():
+                self.engram_runtime.prefetch_ticket(ticket)
         return {'engram_tickets': tickets}
 
     def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata=None):

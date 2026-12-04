@@ -390,6 +390,33 @@ def forward_step(data_iterator, model: HybridModel):
     return output_tensor, partial(loss_func, loss_mask, model=model)
 
 
+def _prepare_full_graph_inputs(
+    data_iterator,
+    model,
+    num_microbatches,
+    *,
+    static_loader,
+    forward_only=False,
+    capture_pending=False,
+):
+    """Bind V4.1 input and lookup storage before entering full graph capture."""
+    args = get_args()
+    if getattr(args, 'dsv4_version', 'v4') != 'v4.1':
+        return None
+    from megatron.training.datasets.v41_pipeline import prepare_v41_full_graph_inputs
+
+    return prepare_v41_full_graph_inputs(
+        data_iterator,
+        model,
+        num_microbatches,
+        args=args,
+        get_batch=get_batch,
+        static_loader=static_loader,
+        forward_only=forward_only,
+        capture_pending=capture_pending,
+    )
+
+
 def _prepare_pipeline_inputs(iterator, model, num_microbatches, *, forward_only=False):
     """Prepare typed V4.1 plans before the schedule posts receives."""
     args = get_args()
@@ -417,6 +444,7 @@ def _finish_pipeline_inputs(iterator, model):
     finish_v41_pipeline_inputs(iterator, model)
 
 
+forward_step.prepare_full_graph_inputs = _prepare_full_graph_inputs
 forward_step.prepare_pipeline_inputs = _prepare_pipeline_inputs
 forward_step.finish_pipeline_inputs = _finish_pipeline_inputs
 
