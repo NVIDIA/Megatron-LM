@@ -3,6 +3,7 @@
 """Cache ownership and capacity tests for disaggregated state handoff."""
 
 import asyncio
+import time
 from collections import deque
 from functools import partial
 from types import SimpleNamespace
@@ -1115,6 +1116,77 @@ def test_quarantined_import_releases_after_start_cleanup_completes(handoff_loop)
 
     assert engine.context.kv_block_allocator.releases == [[block_id]]
     assert not engine._quarantined_kv_imports
+
+
+class _NixlInvalidParamError(RuntimeError):
+    """Stand-in for nixlInvalidParamError raised by check_xfer_state."""
+
+
+def _raising_nixl_handle(release_error=None):
+    from megatron.core.inference.disaggregation.transfer_backends.nixl import NixlPullHandle
+
+    agent = mock.Mock(spec=["check_xfer_state", "release_xfer_handle"])
+    agent.check_xfer_state.side_effect = _NixlInvalidParamError("NIXL_ERR_INVALID_PARAM")
+    if release_error is not None:
+        agent.release_xfer_handle.side_effect = release_error
+    handle = NixlPullHandle(
+        agent=agent,
+        xfers=["xfer"],
+        contexts=["transfer-0"],
+        submitted_at=time.perf_counter() - 60.0,
+        timeout_s=30.0,
+    )
+    return agent, handle
+
+
+def _quarantine_poll_logs(caplog):
+    return [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("Polling quarantined KV import failed")
+    ]
+
+
+def test_quarantined_import_reclaims_released_raising_nixl_transfer(handoff_loop, caplog):
+    """Issue #7996: a raising NIXL status is terminal; reclaim once the handle is released."""
+
+    engine = _HandoffHarness(handoff_loop)
+    block_id = int(engine.context.kv_block_allocator.allocate_memory_blocks(1)[0])
+    pending = _pending_import(engine, 4, block_id, 104)
+    agent, pending.handle = _raising_nixl_handle()
+    engine._quarantined_kv_imports.append(pending)
+
+    with mock.patch.object(engine, "_notify_kv_read_done") as read_done:
+        for _ in range(10):
+            engine._poll_quarantined_kv_imports()
+
+    assert agent.check_xfer_state.call_count == 1
+    agent.release_xfer_handle.assert_called_once_with("xfer")
+    assert engine.context.kv_block_allocator.releases == [[block_id]]
+    assert not engine._quarantined_kv_imports
+    read_done.assert_called_once_with(4)
+    assert len(_quarantine_poll_logs(caplog)) == 1
+
+
+def test_quarantined_import_retains_unreleased_raising_nixl_transfer(handoff_loop, caplog):
+    """A raising NIXL status whose handle release fails keeps storage, but logs once."""
+
+    engine = _HandoffHarness(handoff_loop)
+    block_id = int(engine.context.kv_block_allocator.allocate_memory_blocks(1)[0])
+    pending = _pending_import(engine, 4, block_id, 104)
+    agent, pending.handle = _raising_nixl_handle(release_error=RuntimeError("cannot abort"))
+    engine._quarantined_kv_imports.append(pending)
+
+    for _ in range(1000):
+        engine._poll_quarantined_kv_imports()
+
+    assert pending.handle.done
+    assert not pending.handle.storage_safe
+    assert agent.check_xfer_state.call_count == 1
+    agent.release_xfer_handle.assert_called_once_with("xfer")
+    assert engine.context.kv_block_allocator.releases == []
+    assert engine._quarantined_kv_imports == [pending]
+    assert len(_quarantine_poll_logs(caplog)) == 1
 
 
 def test_prefill_handoff_pins_protect_blocks_and_restore_capacity(handoff_loop):
