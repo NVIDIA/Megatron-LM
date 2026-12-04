@@ -62,7 +62,6 @@ from megatron.core.transformer.utils import (
 from megatron.core.transformer.wide_residual import (
     build_wide_residual_readout,
     expand_wide_residual_stream,
-    link_residual_seams,
     wide_residual_recompute_enabled,
 )
 from megatron.core.typed_torch import apply_module
@@ -150,7 +149,7 @@ class HybridStack(MegatronModule):
     ) -> None:
         """
         Args:
-            name (str | None): module instance name passed top-down from its paranet module
+            name (str | None): module instance name passed top-down from its parent module
         """
         if (layer_type_list is None) == (layer_config_list is None):
             raise ValueError("Exactly one of layer_type_list or layer_config_list must be provided")
@@ -463,8 +462,6 @@ class HybridStack(MegatronModule):
                 for layer in self.layers
             ]
         self._residual_stream_atomic_layer_pairs = self._shortcut_layer_pairs()
-        if config.moe_shortcut_wide_residual_norm_fusion and self.uses_wide_residual_stream:
-            link_residual_seams(self, prefix=name or "")
         self._execution_layer_config_list = [
             self.layer_config_list[layer_index] for layer_index in self._execution_layer_indices
         ]

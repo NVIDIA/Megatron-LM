@@ -19,6 +19,7 @@ from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
+    _unfused_error,
     apply_combined_residual_keys,
     load_residual_state,
 )
@@ -54,9 +55,15 @@ class WideResidualMambaLayer(MambaLayer):
         """Return the constructed residual read and write for this branch."""
         return self.residual_read, self.residual_write
 
-    def seam_output_projection(self):
-        """Return the GEMM producing the branch update, if any."""
-        return getattr(self.mixer, "out_proj", None)
+    def seam_read_consumers(self):
+        """Return the mixer projection consuming the fused read."""
+        if self.submodules_config.norm is not IdentityOp:
+            raise _unfused_error(self)
+        return (self.mixer.in_proj,)
+
+    def seam_write_producers(self):
+        """Return the projection producing the mixer update, if any."""
+        return (getattr(self.mixer, "out_proj", None),)
 
     def __init__(
         self,
