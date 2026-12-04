@@ -25,6 +25,7 @@ from megatron.core import parallel_state
 from megatron.core.inference.batch_dimensions_utils import InferenceBatchDimensions
 from megatron.core.inference.config import InferenceConfig, MambaInferenceStateConfig
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+from megatron.core.inference.moe.trtllm_bf16 import HAVE_FLASHINFER_TRTLLM_BF16
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
@@ -413,6 +414,56 @@ class TestDynamicInferenceNVLS(_TestDynamicInferenceBase):
             self._assert_cuda_graphs_were_replayed(
                 True, ep_rank, f"state={my_state}, rank_states={rank_states}"
             )
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(
+    not HAVE_FLASHINFER_TRTLLM_BF16, reason="needs FlashInfer trtllm_bf16_routed_moe"
+)
+class TestDynamicInferenceNVLSTrtllm(_TestDynamicInferenceBase):
+    """NVLS dispatcher with the TRT-LLM routed MoE: one EP consensus per step decides, for every
+    rank at once, between each rank's own CUDA graph (under the largest graph's row bound) and
+    eager (under the EP-wide token sum)."""
+
+    def _build_model(self, inference_moe_token_dispatcher_type='nvls'):
+        model_parallel_cuda_manual_seed(123, inference_rng_tracker=True, force_reset_rng=True)
+        config = _make_base_config(
+            num_layers=3,
+            inference_moe_token_dispatcher_type=inference_moe_token_dispatcher_type,
+            inference_grouped_gemm_backend="trtllm_bf16_routed",
+        )
+        model = HybridModel(
+            config=config,
+            hybrid_stack_spec=hybrid_inference_stack_spec,
+            vocab_size=self.VOCAB_SIZE,
+            max_sequence_length=self.MAX_SEQ_LEN,
+            hybrid_layer_pattern="ME*",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+        model.cuda()
+        model.eval()
+        return model
+
+    @pytest.mark.parametrize("rank_states", _STATE_COMBOS, ids=[",".join(s) for s in _STATE_COMBOS])
+    @torch.inference_mode()
+    def test_trtllm_ep_state_cross_product(self, rank_states):
+        """Every rank replays its graph only when every rank has one; otherwise all run eager."""
+        ep_rank = parallel_state.get_expert_model_parallel_rank()
+        my_state = rank_states[ep_rank]
+
+        model = self._build_model()
+        ctx = self._build_context(model, max_requests=64, max_tokens=512, cuda_graph_max_tokens=64)
+        self._capture_all_cuda_graphs(model, ctx)
+
+        if my_state != NONE:
+            ctx.add_dummy_requests_for_cudagraph_capture(_STATE_DIMS[my_state])
+        ctx.initialize_attention_state(is_expert_parallel_dummy_cuda_graph_step=my_state == NONE)
+
+        every_rank_has_graph = not any(s in _NO_CUDA_GRAPH_STATES for s in rank_states)
+        assert ctx.using_cuda_graph_this_step() == every_rank_has_graph, (
+            f"EP rank {ep_rank} (state={my_state}, rank_states={rank_states})"
+        )
+        self._assert_dynamic_inference_shape(model, ctx, ep_rank, my_state)
 
 
 @pytest.mark.internal
