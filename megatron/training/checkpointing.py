@@ -3406,13 +3406,16 @@ def load_checkpoint(
         if tp_group is None and pp_group is None:
             tp_group = mpu.get_tensor_model_parallel_group()
             pp_group = mpu.get_pipeline_model_parallel_group()
+        rng_state = None
+        if checkpoint.load_rng:
+            rng_state = get_rng_state(
+                load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
+            )
         sharded_state_dict = {
             'model': model_sd,
             'args': None,
             'iteration': 1,
-            'rng_state': get_rng_state(
-                load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
-            ),
+            'rng_state': rng_state,
             'checkpoint_version': None,
             'num_floating_point_operations_so_far': 0,
         }
