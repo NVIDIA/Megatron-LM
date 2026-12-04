@@ -790,6 +790,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_optimizer_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
+            "tests/unit_tests/optimizer/test_pre_split_group_restore.py",
             "tests/unit_tests/distributed/mfsdp_v2/test_mcore_muon.py",
         ),
         kind="external-lib",
@@ -798,7 +799,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "logging) launch the same multi_tensor kernels through multi_tensor_applier. The opt-in "
         "per-head split-QKV Muon update (batched Newton-Schulz per head width) is replayed in "
         "test_optimizer_kernels.py. "
-        "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
+        "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies. "
+        "Pre-split checkpoint restoration replays separate DSA clipping and the next Adam "
+        "update, comparing gradient, parameter and optimizer-state bit patterns.",
     ),
     KernelEntry(
         name="tensor_metric_l2",

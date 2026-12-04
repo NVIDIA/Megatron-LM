@@ -74,6 +74,7 @@ from .optimizer import (
     copy_optimizer_param_metadata,
     find_saved_param_group,
     get_param_group_identifier_tuple,
+    get_param_group_identifier_value,
 )
 from .optimizer_config import OptimizerConfig
 from .param_layout import FullParamLayout, PerBufferParamLayout, pad_bucket_end, pad_param_start
@@ -1295,7 +1296,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             if saved_param_group is None:
                 raise ValueError(_missing_param_group_message(needed_groups, param_groups_map))
             state_dict_param_groups.append(
-                {**saved_param_group, "params": inner_param_group['params']}
+                {
+                    **saved_param_group,
+                    "params": inner_param_group['params'],
+                    # A pre-split checkpoint cannot carry the live indexer identity.
+                    "is_dsa_indexer": get_param_group_identifier_value(
+                        inner_param_group, "is_dsa_indexer"
+                    ),
+                }
             )
 
         # Allocate or retrieve optimizer state (i.e., tensors).
