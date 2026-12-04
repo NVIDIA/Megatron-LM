@@ -831,27 +831,16 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         if cu_seqlens is None:
             return {}
 
-        # --- CP > 1 is deliberately not handled here. ---------------------------
-        # When a cp_context is supplied, fla overrides cu_seqlens with the *rank-local*
-        # partition (fla/ops/gated_delta_rule/chunk.py: `cu_seqlens = cp_context.cu_seqlens`;
-        # fla/modules/conv/cp/ops.py builds its table from cp_context.cu_seqlens), but it
-        # does *not* override a caller-supplied chunk_indices - it is consumed verbatim.
-        # Any table we build here is derived from the global cu_seqlens and would
-        # therefore describe the wrong tensor. GDN chunkwise CP is out of scope for CUDA
-        # graph capture today, so we simply hand the job back to fla, which derives the
-        # table from the CP-local cu_seqlens correctly (at the cost of a host round trip
-        # that only matters under capture).
-        #
-        # To lift this later: build the table from ``cp_context.cu_seqlens`` and derive
-        # nt_max from the CP-local token count (``max_seqlen_per_dp_cp_rank`` without the
-        # ``context_parallel_size`` factor in :meth:`_fixed_shape_chunk_indices`). The
-        # ``cp_context`` argument exists so that change is local to this method.
+        # FLA uses cp_context.cu_seqlens but consumes caller-supplied chunk_indices
+        # verbatim. In eager mode let it derive indices from its rank-local table,
+        # never from the global lengths passed here. Static local indices alone do
+        # not make the CP training kernels' halo and state exchanges replay-safe.
         if cp_context is not None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
                     "GDN: CUDA graph capture is not supported with GDN chunkwise context "
-                    "parallelism. fla ignores a caller-supplied chunk_indices override "
-                    "for the CP-local cu_seqlens, so no capture-safe table can be built."
+                    "parallelism. FLA's CP training path uses host-side boundary metadata; "
+                    "providing local chunk_indices alone does not make replay safe."
                 )
             return {}
 

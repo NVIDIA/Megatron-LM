@@ -793,6 +793,14 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                     self._chunkwise_cp_context_cache[cache_key] = cached
                 cu_seqlens_q, chunkwise_cp_context = cached
             else:
+                # Reject before FLA reads the global lengths on the host. Even a prebuilt
+                # context would freeze pack-dependent halo and state routes during capture.
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "GDN: packed chunkwise CP cannot be captured: FLA's training kernels "
+                        "use host-side document boundaries for convolution halos and recurrent "
+                        "state exchange. Run chunkwise CP eagerly."
+                    )
                 chunkwise_cp_context = build_cp_context(
                     cu_seqlens=cu_seqlens_q,
                     group=cp_group_chunkwise,
