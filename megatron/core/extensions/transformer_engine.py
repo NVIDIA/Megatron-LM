@@ -4055,7 +4055,10 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             fused_impl.append(op)
 
             # Dense parameters and checkpoints retain contiguous gate/up halves.
-            fused_impl.append(te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=None))
+            activation_op = te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=None)
+            # Dense MLPs are not router-gated and do not need probability gradients.
+            activation_op._grouped_mlp_unit_activation_scale = True
+            fused_impl.append(activation_op)
 
             # FC2: GroupedLinear(num_groups=1) instead of BasicLinear
             weight = self.linear_fc2.weight
