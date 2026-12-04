@@ -1470,11 +1470,7 @@ def pretrain(
         store=store,
         skip_model_parallel_init=skip_model_parallel_init,
         skip_random_seed=skip_random_seed,
-        seed_pp_group=getattr(pg_collection, "pp", None),
-        seed_dp_group=getattr(pg_collection, "dp", None),
-        seed_tp_group=getattr(pg_collection, "tp", None),
-        seed_ep_group=getattr(pg_collection, "ep", None),
-        seed_etp_group=getattr(pg_collection, "expt_tp", None),
+        seed_pg_collection=None if skip_random_seed else pg_collection,
     )
 
     timestamp_after_initialize_megatron = time.time()
@@ -3129,13 +3125,16 @@ def _get_memory_report_dp_group(
 def _get_model_pg_collection(
     model_chunk,
     pg_collection: Optional[ProcessGroupCollection | MultiModuleProcessGroupCollection] = None,
+    *,
+    owner="the training loop",
 ) -> ProcessGroupCollection | MultiModuleProcessGroupCollection:
     """Return the process groups that a model chunk runs on.
 
     A model built on a collection carries it, possibly under wrappers; under a multi-module
     collection it holds the groups of this rank's module. A model without one runs on
-    ``pg_collection`` when that is a single-grid collection. Only a caller that passes neither
-    reads the global parallel state.
+    ``pg_collection`` when that is a single-grid collection. When there is neither, the global
+    parallel state is used with a ProcessGroupFallbackWarning that names ``owner``, the function
+    whose caller omitted the collection; this fallback is deprecated.
     """
     try:
         model_pg_collection = get_attr_wrapped_model(model_chunk, "pg_collection")
@@ -3146,6 +3145,7 @@ def _get_model_pg_collection(
         return model_pg_collection
     if isinstance(pg_collection, ProcessGroupCollection):
         return pg_collection
+    warn_global_process_group_fallback(owner, deprecated_in="0.21", removed_in="0.23")
     return ProcessGroupCollection.use_mpu_process_groups()
 
 
@@ -3229,7 +3229,8 @@ def train_step(
     pg_collection: process groups forwarded to the schedule: the model's collection, or a
         multi-module collection for the cross-grid case. None makes the schedule use the global
         parallel state. Reductions source per-rank groups from the model, or from a single-grid
-        pg_collection when the model carries none.
+        pg_collection when the model carries none; with neither, they use the global parallel
+        state with a ProcessGroupFallbackWarning, a deprecated fallback.
     p2p_communicator: pipeline communicator forwarded to the schedule; the pipelined schedules
         take it together with pg_collection.
     tensor_metric_observer: optional callback invoked after backward and immediately before the
@@ -3360,7 +3361,9 @@ def train_step(
             tensor_metric_observer, "observe_forward_backward", None
         )
         if observe_forward_backward is not None:
-            metric_pg_collection = _get_model_pg_collection(model[0], pg_collection)
+            metric_pg_collection = _get_model_pg_collection(
+                model[0], pg_collection, owner="train_step"
+            )
             tensor_metric_context = observe_forward_backward(
                 model=model,
                 iteration=iteration,
@@ -3437,7 +3440,7 @@ def train_step(
         unwrapped_model = unwrap_model(model[0])
         unwrapped_model.cancel_gradients_last_layer(get_train_state().iteration)
 
-    model_pg_collection = _get_model_pg_collection(model[0], pg_collection)
+    model_pg_collection = _get_model_pg_collection(model[0], pg_collection, owner="train_step")
     samples_seen_in_iteration = _get_samples_seen_in_iteration(
         losses_reduced, args, model_pg_collection
     )
@@ -4402,17 +4405,17 @@ def _run_gpu_sniff_test(tag, span_name='megatron.train.sniff_test', pg_collectio
     print_datetime(f'finished GPU sniff test ({tag})')
 
 
-def _param_hashes_match_across_dp_replicas(model):
+def _param_hashes_match_across_dp_replicas(model, pg_collection):
     """Return whether every data-parallel replica of the model holds the same parameters.
 
-    The replicas are those of the model's process-group collection; a model without one is
-    checked across the replicas of the global parallel state. For a collection without an
-    expert data-parallel group, the expert replicas are those of the group that
-    DistributedDataParallel built in its place.
+    The replicas are those of the model's process-group collection, or of ``pg_collection``,
+    the run's collection, for a model without one (see ``_get_model_pg_collection``). For a
+    collection without an expert data-parallel group, the expert replicas are those of the
+    group that DistributedDataParallel built in its place.
     """
-    model_pg_collection = get_attr_wrapped_model(model[0], "pg_collection")
-    if model_pg_collection is None:
-        model_pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+    model_pg_collection = _get_model_pg_collection(
+        model[0], pg_collection, owner="_param_hashes_match_across_dp_replicas"
+    )
     expt_dp_group = model_pg_collection.expt_dp
     if expt_dp_group is None:
         # DistributedDataParallel accepts a collection without expt_dp and reduces the expert
@@ -4435,8 +4438,10 @@ def post_training_step_callbacks(
 ):
     """Run all post-training-step functions (e.g., FT heartbeats, GC).
 
-    pg_collection: process groups of the run's single grid, which the periodic GPU sniff test
-        exercises. None tests the groups of the global parallel state.
+    pg_collection: process groups of the run's single grid. The periodic GPU sniff test
+        exercises them, and the weight hash check compares the replicas of a model that carries
+        no collection of its own over them. Omitting it is deprecated: the global parallel
+        state is used instead, with a ProcessGroupFallbackWarning.
     """
     args = get_args()
     # Temporary args/config duplication during the training-loop refactor:
@@ -4465,7 +4470,7 @@ def post_training_step_callbacks(
         if should_disable_forward_pre_hook(args, optimizer):
             disable_forward_pre_hook(model, optimizer=optimizer)
         assert _param_hashes_match_across_dp_replicas(
-            model
+            model, pg_collection
         ), "Parameter hashes not matching across DP replicas"
         torch.distributed.barrier()
         print_rank_0(f">>> Weight hashes match after {iteration} iterations...")
@@ -4723,9 +4728,11 @@ def train(
         take it together with pg_collection.
     pg_collection: process groups that select the schedule and are forwarded to it: the model's
         collection, or a multi-module collection for the cross-grid case. A single-grid
-        collection also sizes the batch accounting and runs the sequence statistics and the
-        GPU sniff test. None selects and runs the schedule on
-        the global parallel state. A multi-module collection rejects the GPU sniff test.
+        collection also sizes the batch accounting, runs the sequence statistics and the
+        GPU sniff test, and serves as the model's groups when
+        the model carries none. Omitting it is deprecated: the global parallel state is used
+        instead, with a ProcessGroupFallbackWarning. A multi-module collection rejects the GPU
+        sniff test.
     tensor_metric_observer: optional callback forwarded to each training step.
     run_train_loop_without_updates: take no optimizer steps.
     suppress_microbatch_rampup_handling: skip the automatic checkpoint on mid-loop microbatch
@@ -4777,7 +4784,9 @@ def train(
         # Without a caller's collection the schedule keeps its defaults, and the rest of the
         # loop runs on the groups the model was built with.
         grid_pg_collection = sample_pg_collection = (
-            pg_collection if pg_collection is not None else _get_model_pg_collection(model[0])
+            pg_collection
+            if pg_collection is not None
+            else _get_model_pg_collection(model[0], owner="train")
         )
 
     energy_monitor = get_energy_monitor()
@@ -4802,7 +4811,7 @@ def train(
     for model_module in model:
         model_module.train()
 
-    model_pg_collection = get_attr_wrapped_model(model[0], "pg_collection")
+    model_pg_collection = _get_model_pg_collection(model[0], pg_collection, owner="train")
     # The parameter norm of a multi-module model sums over every module's grid.
     params_norm_pg_collection = (
         pg_collection
@@ -5029,7 +5038,7 @@ def train(
     if cfg.train.check_weight_hash_across_dp_replicas_interval is not None:
         with _otel_managed_span('job', 'megatron.startup.weight_hash_check', is_goodput_span=True):
             assert _param_hashes_match_across_dp_replicas(
-                model
+                model, pg_collection
             ), "Parameter hashes not matching across DP replicas"
             torch.distributed.barrier()
         print_rank_0(f">>> Weight hashes match after {iteration} iterations...")
@@ -5699,7 +5708,7 @@ def evaluate(
     )
     forward_backward_func = _get_forward_backward_func(pg_collection, config)
     # Reductions source per-rank groups from the model (encoder rank -> encoder groups).
-    eval_pgc = _get_model_pg_collection(model[0], pg_collection)
+    eval_pgc = _get_model_pg_collection(model[0], pg_collection, owner="evaluate")
     # gtp_remat-inclusive, mirroring train_step: gtp_remat peers hold distinct micro-batches, so
     # the reduction must cover every distinct-data rank. Reducing over the replicate dp_cp would
     # average a 1/gtp_remat subsample of the eval batch (768 sequences read, 12 averaged at
@@ -5923,7 +5932,10 @@ def evaluate_and_print_results(
         assert len(eval_iters) == len(data_iterators)
 
         # with full validation we need to distribute eval_iters to all ranks
-        if _get_model_pg_collection(model[0], pg_collection).tp.rank() == 0:
+        eval_pgc = _get_model_pg_collection(
+            model[0], pg_collection, owner="evaluate_and_print_results"
+        )
+        if eval_pgc.tp.rank() == 0:
             eval_iters = torch.tensor(cfg.validation.eval_iters, dtype=torch.long, device='cuda')
         else:
             eval_iters = torch.tensor([0] * len(eval_iters), dtype=torch.long, device='cuda')

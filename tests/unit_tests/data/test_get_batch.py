@@ -1809,6 +1809,7 @@ def test_packed_sequence_dataset_built_on_rank(
         sequence_packing_scheduler=sequence_packing_scheduler,
         pipeline_model_parallel_layout=None,
         mtp_num_layers=None,
+        virtual_pipeline_model_parallel_size=vp_size,
     )
     vp_stages = [None] if vp_size is None else range(vp_size)
     # Both scripts use the shared predicate, which reads the run's model config.
