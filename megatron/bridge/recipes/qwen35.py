@@ -332,12 +332,13 @@ def qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config() -> PretrainConfigConta
     # Device-side expert token counts: the legacy grouped MLP syncs them to the host every layer,
     # which NCCL EP's faster dispatch exposes as a CPU stall.
     cfg.model.moe_use_grouped_tensor = True
+    # Core's dispatcher SM count for every flex backend (Bridge also clears the deprecated
+    # HybridEP-only alias).
     cfg.model.moe_flex_dispatcher_num_sms = 32
-    cfg.model.moe_hybridep_num_sms = None
     cfg.model.moe_router_dtype = "fp32"
     cfg.model.moe_shared_expert_overlap = False
     cfg.model.moe_router_force_load_balancing = False
-    cfg.model.moe_router_padding_for_fp8 = False
+    cfg.model.moe_router_padding_for_quantization = False
 
     cfg.optimizer.use_precision_aware_optimizer = False
     cfg.optimizer.main_grads_dtype = torch.float32
