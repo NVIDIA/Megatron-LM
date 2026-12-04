@@ -21,6 +21,8 @@
 from dataclasses import InitVar, dataclass
 from typing import Any, ClassVar
 
+import torch
+
 from megatron.bridge.models.common.base import (
     ModelConfig,
     ModelConfigOverrideMixin,
@@ -123,6 +125,13 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
             )
         if self.mtp_num_layers or self.fp8:
             raise NotImplementedError("Qwen4-Exp MTP and FP8 are not supported yet.")
+        if self.fp32_residual_connection and self.params_dtype != torch.float32:
+            # The residual streams would be FP32 while the gated-residual projections hold
+            # params_dtype weights.
+            raise NotImplementedError(
+                "Qwen4-Exp gated residuals do not support fp32_residual_connection with BF16 or "
+                "FP16 parameters yet."
+            )
         if (
             self.mhc_variant != "gated_residual"
             or not self.mhc_gated_residual_rank

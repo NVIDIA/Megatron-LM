@@ -20,6 +20,7 @@
 
 import glob
 import os
+import re
 
 import pytest
 import torch
@@ -30,6 +31,7 @@ if not hasattr(transformers, "Qwen4ExpForConditionalGeneration"):
     pytest.skip("Transformers does not provide Qwen4-Exp.", allow_module_level=True)
 
 from megatron.bridge.models import AutoBridge
+from megatron.bridge.models.qwen.qwen4_exp_bridge import PLENGramEmbeddingMapping
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
@@ -397,6 +399,46 @@ class TestQwen4ExpToyConversion:
             expected.keys() - exported.keys(),
         )
         for key, tensor in expected.items():
+            torch.testing.assert_close(exported[key], tensor, rtol=0, atol=1e-6, msg=key)
+
+    def test_export_with_a_weight_dtype_streams_the_ple_table(
+        self, tmp_path_dist_ckpt, monkeypatch
+    ):
+        """An explicit export dtype yields each PLE shard before the next one is assembled."""
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+        events = []
+        gather_shard = PLENGramEmbeddingMapping.gather_shard
+
+        def recording_gather_shard(self, local_rows, shard_index, **kwargs):
+            events.append(("assemble", shard_index))
+            return gather_shard(self, local_rows, shard_index, **kwargs)
+
+        monkeypatch.setattr(PLENGramEmbeddingMapping, "gather_shard", recording_gather_shard)
+        with TempNamedDir(tmp_path_dist_ckpt / "qwen4_exp_export_dtype") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                _save_text_checkpoint(str(hf_path))
+            torch.distributed.barrier()
+            source = _load_safetensors(str(hf_path))
+            bridge = AutoBridge.from_hf_pretrained(str(hf_path))
+            config = _fp32_model_config(bridge, tensor_parallel_size=1, force_sparse=False)
+            models = bridge.get_model(config, wrap_with_ddp=False)
+            exported = {}
+            for name, tensor in bridge.export_hf_weights(
+                models, cpu=True, show_progress=False, weight_dtype=torch.float32
+            ):
+                shard = re.search(r"\.ngram_embedding\.shard_(\d+)\.weight$", name)
+                if shard is not None:
+                    events.append(("yield", int(shard.group(1))))
+                exported[name] = tensor
+            torch.distributed.barrier()
+
+        shards = range(HF_QWEN4_EXP_TOY_MODEL_CONFIG["split_ngram_parts"])
+        assert events == [event for i in shards for event in (("assemble", i), ("yield", i))]
+        assert exported.keys() == source.keys()
+        for key, tensor in source.items():
+            assert exported[key].dtype == tensor.dtype, key
+            # Only the GDN output norm changes representation (zero-centered in Megatron).
             torch.testing.assert_close(exported[key], tensor, rtol=0, atol=1e-6, msg=key)
 
     def test_bf16_vl_conversion_keeps_the_vision_encoder_in_bf16(self, tmp_path_dist_ckpt):

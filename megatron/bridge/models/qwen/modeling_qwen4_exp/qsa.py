@@ -351,13 +351,16 @@ class QSAIndexer(MegatronModule):
             q.reshape(s, b, self.n_heads, self.head_dim).reshape(-1, self.head_dim)
         )
         q = q.view(s, b, self.n_heads, self.head_dim)
+        if is_thd:
+            # Rotate queries at the in-document positions the pooled keys use: documents
+            # start at the padded boundaries when padding separates them (as in Core attention).
+            cu_seqlens_q = packed_seq_params.cu_seqlens_q
+            if packed_seq_params.cu_seqlens_q_padded is not None:
+                cu_seqlens_q = packed_seq_params.cu_seqlens_q_padded
         if self.config.qwen4_mrope:
             if is_thd:
                 q = apply_rotary_pos_emb_absolute(
-                    q.squeeze(1),
-                    rotary_pos_emb,
-                    self.config,
-                    cu_seqlens=packed_seq_params.cu_seqlens_q,
+                    q.squeeze(1), rotary_pos_emb, self.config, cu_seqlens=cu_seqlens_q
                 ).unsqueeze(1)
             else:
                 q = apply_rotary_pos_emb_absolute(q, rotary_pos_emb, self.config)
@@ -367,7 +370,7 @@ class QSAIndexer(MegatronModule):
                 q.squeeze(1),
                 rotary_pos_emb,
                 config=self.config,
-                cu_seqlens=packed_seq_params.cu_seqlens_q,
+                cu_seqlens=cu_seqlens_q,
                 cp_group=self.pg_collection.cp,
                 max_seqlen=packed_seq_params.max_seqlen_q,
             ).unsqueeze(1)

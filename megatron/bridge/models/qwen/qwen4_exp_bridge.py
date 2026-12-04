@@ -283,24 +283,36 @@ class PLENGramEmbeddingMapping(MegatronParamMapping[Mapping[str, torch.Tensor]])
 
 
 class _PLEShardExport(Mapping[str, torch.Tensor]):
-    """Lazy ``{hf_shard_name: tensor}`` view over a TP/EP-sharded PLE table."""
+    """Lazy ``{hf_shard_name: tensor}`` view over a TP/EP-sharded PLE table.
+
+    With ``dtype``, each floating-point shard is cast when it is assembled.
+    """
 
     def __init__(
         self,
         mapping: PLENGramEmbeddingMapping,
         local_rows: torch.Tensor,
         module: nn.Module | None = None,
+        dtype: torch.dtype | None = None,
     ):
         self._mapping = mapping
         self._local_rows = local_rows
         self._module = module
+        self._dtype = dtype
         self._names = [mapping.hf_param[f"shard_{i}"] for i in range(mapping.num_shards)]
         self._index = {name: i for i, name in enumerate(self._names)}
 
+    def cast(self, dtype: torch.dtype | None) -> "_PLEShardExport":
+        """The same lazy view, casting every floating-point shard to ``dtype``."""
+        return _PLEShardExport(self._mapping, self._local_rows, self._module, dtype)
+
     def __getitem__(self, name: str) -> torch.Tensor:
-        return self._mapping.gather_shard(
+        shard = self._mapping.gather_shard(
             self._local_rows, self._index[name], megatron_module=self._module
         )
+        if self._dtype is not None and shard.is_floating_point():
+            shard = shard.to(self._dtype)
+        return shard
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._names)
@@ -766,6 +778,21 @@ class Qwen4ExpBridge(MegatronModelBridge):
                 ),
             )
         return super()._load_hf_weights(hf_param, hf_state_dict)
+
+    # ------------------------------------------------------------------ streamed PLE export
+    @staticmethod
+    def _cast_export_weight_dtype(
+        weights: Mapping[str, torch.Tensor], weight_dtype: torch.dtype | None
+    ) -> Mapping[str, torch.Tensor]:
+        """Cast export weights to ``weight_dtype`` while the PLE table stays streamed.
+
+        The generic cast builds a dict of every cast value, which would assemble all of the PLE
+        table's HF shards at once (about 100 GB for Qwen3.8-Flash-Next). PLE shards are cast
+        one at a time instead, as the export loop assembles them.
+        """
+        if isinstance(weights, _PLEShardExport):
+            return weights.cast(weight_dtype)
+        return MegatronModelBridge._cast_export_weight_dtype(weights, weight_dtype)
 
 
 @MegatronModelBridge.register_bridge(

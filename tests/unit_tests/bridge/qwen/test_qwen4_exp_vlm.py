@@ -225,6 +225,69 @@ def test_qsa_mrope_uses_each_documents_actual_block_start_frequencies(packed):
     assert valid.all()
 
 
+def test_qsa_selection_ignores_padding_between_packed_documents():
+    """A packed document's queries and selected blocks do not depend on padding before it."""
+    torch.manual_seed(0)
+    head_dim, max_seqlen = 8, 16
+    indexer = QSAIndexer.__new__(QSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.config = SimpleNamespace(
+        sequence_parallel=False,
+        qwen4_mrope=False,
+        apply_rope_fusion=False,
+        rotary_interleaved=False,
+        multi_latent_attention=False,
+    )
+    cp_group = Mock()
+    cp_group.size.return_value = 1
+    cp_group.rank.return_value = 0
+    indexer.pg_collection = SimpleNamespace(cp=cp_group)
+    indexer.n_heads = indexer.kv_heads = 1
+    indexer.head_dim = head_dim
+    indexer.compress_ratio = 2
+    indexer.block_topk = 2
+    indexer.rotary_interleaved = False
+    indexer.q_layernorm = torch.nn.Identity()
+    indexer.k_layernorm = torch.nn.Identity()
+    # The projection's query and key halves are the hidden state's two halves.
+    indexer.index_qk_proj = lambda hidden: (hidden, None)
+    queries = []
+    select_blocks = indexer._select_blocks
+
+    def recording_select_blocks(q, *args, **kwargs):
+        queries.append(q)
+        return select_blocks(q, *args, **kwargs)
+
+    indexer._select_blocks = recording_select_blocks
+    inv_freq = 1.0 / (10000 ** (torch.arange(0, head_dim, 2).float() / head_dim))
+    angles = torch.outer(torch.arange(max_seqlen).float(), inv_freq)
+    rotary = torch.cat((angles, angles), dim=-1)[:, None, None, :]
+    first, second = torch.randn(6, 1, 2 * head_dim), torch.randn(16, 1, 2 * head_dim)
+
+    def second_document(padding):
+        hidden = torch.cat((first, torch.randn(padding, 1, 2 * head_dim), second))
+        unpadded = torch.tensor([0, 6, 22], dtype=torch.int32)
+        padded = torch.tensor([0, 6 + padding, 22 + padding], dtype=torch.int32)
+        params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=unpadded,
+            cu_seqlens_kv=unpadded,
+            cu_seqlens_q_padded=padded if padding else None,
+            cu_seqlens_kv_padded=padded if padding else None,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_kv=max_seqlen,
+        )
+        selection = indexer.forward(hidden, rotary, params)
+        assert not selection.all_selected
+        bits = selection.selected_bits.view(hidden.shape[0], selection.bits_per_row)
+        return queries[-1][6 + padding :], bits[6 + padding :]
+
+    padded_queries, padded_bits = second_document(padding=2)
+    reference_queries, reference_bits = second_document(padding=0)
+    torch.testing.assert_close(padded_queries, reference_queries, rtol=0, atol=0)
+    assert torch.equal(padded_bits, reference_bits)
+
+
 @pytest.mark.parametrize("text_only", [False, True])
 @pytest.mark.parametrize("tied", [False, True])
 def test_public_auto_bridge_selects_and_serializes_model_config(

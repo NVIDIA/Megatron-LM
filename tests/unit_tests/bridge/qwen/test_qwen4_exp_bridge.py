@@ -248,6 +248,20 @@ class TestQwen4ExpModelConfig:
         with pytest.raises(AttributeError, match="declares a field"):
             restored.unknown_qwen4_field = True
 
+    @pytest.mark.parametrize("params_dtype", [torch.bfloat16, torch.float32])
+    def test_fp32_residuals_need_fp32_params(self, params_dtype):
+        """The gated-residual projections cannot mix FP32 streams with BF16 weights."""
+        config = Qwen4ExpTextBridge().hf_config_to_model_config(_namespace(_text_config_dict()))
+        config.params_dtype = config.pipeline_dtype = params_dtype
+        config.bf16 = params_dtype == torch.bfloat16
+        config.fp16 = False
+        config.fp32_residual_connection = True
+        if params_dtype == torch.float32:
+            config.finalize()
+        else:
+            with pytest.raises(NotImplementedError, match="fp32_residual_connection"):
+                config.finalize()
+
 
 class TestMegatronBridgeCheckpointPaths:
     """Megatron Bridge keeps the configs and builders in ``modeling_qwen4_exp``; its checkpoints load."""
@@ -467,3 +481,42 @@ class TestPLEShardLoading:
             f"hf.shard_{i}.weight" for i in range(num_shards)
         ]
         assert contributions == []
+
+    def test_export_dtype_casts_each_shard_when_it_is_assembled(self, monkeypatch):
+        """An explicit export dtype keeps the table streamed: one shard per item, cast."""
+        mapping_cls = type(
+            "SingleRankMapping",
+            (PLENGramEmbeddingMapping,),
+            {
+                "tp_size": property(lambda self: 1),
+                "tp_rank": property(lambda self: 0),
+                "tp_group": property(lambda self: None),
+            },
+        )
+        mapping = mapping_cls("x.weight", "hf.shard_{}.weight", num_shards=4)
+        mapping.broadcast_from_pp_rank = lambda t, cache_key=None: t
+        table = torch.randn(16, 3, dtype=torch.float32)
+        assembled = []
+        gather_shard = PLENGramEmbeddingMapping.gather_shard
+
+        def recording_gather_shard(self, local_rows, shard_index, **kwargs):
+            assembled.append(shard_index)
+            return gather_shard(self, local_rows, shard_index, **kwargs)
+
+        monkeypatch.setattr(mapping_cls, "gather_shard", recording_gather_shard)
+
+        export = Qwen4ExpBridge._cast_export_weight_dtype(
+            mapping.megatron_to_hf(table, None), torch.bfloat16
+        )
+        assert assembled == []
+        for index, (name, shard) in enumerate(export.items()):
+            assert assembled == list(range(index + 1))
+            assert name == f"hf.shard_{index}.weight" and shard.dtype == torch.bfloat16
+            assert torch.equal(shard, table[4 * index : 4 * (index + 1)].to(torch.bfloat16))
+
+        plain = Qwen4ExpBridge._cast_export_weight_dtype(mapping.megatron_to_hf(table, None), None)
+        assert torch.equal(plain["hf.shard_1.weight"], table[4:8])
+        other = Qwen4ExpBridge._cast_export_weight_dtype(
+            {"w": torch.ones(2), "ids": torch.ones(2, dtype=torch.long)}, torch.bfloat16
+        )
+        assert other["w"].dtype == torch.bfloat16 and other["ids"].dtype == torch.long
