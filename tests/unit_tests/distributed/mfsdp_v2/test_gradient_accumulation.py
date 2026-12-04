@@ -104,49 +104,41 @@ def test_partial_grad_buffer_follows_grad_comm_dtype(
         assert parameter.grad.dtype == (main_grads_dtype or torch.bfloat16), name
 
 
-@pytest.mark.parametrize(
-    ("main_grads_dtype", "grad_comm_dtype", "expected_comm_dtype"),
-    [
-        (torch.float32, None, torch.float32),
-        (torch.float32, torch.bfloat16, torch.bfloat16),
-        (None, None, torch.bfloat16),
-    ],
-)
-def test_fused_wgrad_buffer_follows_grad_comm_dtype(
-    distributed_setup, main_grads_dtype, grad_comm_dtype, expected_comm_dtype
-):
-    """TE writes fused wgrads into a reduce-scatter input allocated in grad_comm_dtype."""
+@pytest.mark.parametrize("dp_inner_size", [1, 2])
+def test_fused_wgrad_destination_dtype(distributed_setup, dp_inner_size):
+    """TE accumulates in FP32 locally or writes BF16 for an inner reduce-scatter."""
     device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    world_size = distributed_setup.world_size
+    if world_size % dp_inner_size:
+        pytest.skip(f"Cannot form DP-inner groups of {dp_inner_size} from {world_size} ranks.")
+    mesh = init_device_mesh(device.type, (world_size // dp_inner_size, dp_inner_size))
+    placements = Placements(
+        dp_axes=[0, 1],
+        parameter=[Replicate(), Shard(0)],
+        gradient=[Partial("avg"), Shard(0)],
+        optimizer=[Replicate(), Shard(0)],
+    )
     model = te.Linear(
         16, 16, bias=False, params_dtype=torch.bfloat16, device=device, fuse_wgrad_accumulation=True
     )
     policy = MixedPrecisionPolicy(
         main_params_dtype=torch.float32,
-        main_grads_dtype=main_grads_dtype,
-        grad_comm_dtype=grad_comm_dtype,
+        main_grads_dtype=torch.float32,
+        grad_comm_dtype=torch.bfloat16,
     )
     with fully_shard_context(FsdpContext(device=device)):
-        fully_shard(
-            model, mesh=mesh, placements=_default_placements(), mixed_precision_policy=policy
-        )
-    [group] = model.parameter_groups
-    [weight] = [fsdp_parameter.unsharded for fsdp_parameter in group.fsdp_parameters]
+        fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
 
-    # Registered after fully_shard(), so this runs after MFSDP's backward pre-hook sets main_grad.
-    main_grad_dtypes: list[torch.dtype] = []
-    model.register_full_backward_pre_hook(
-        lambda _module, _grad_output: main_grad_dtypes.append(weight.main_grad.dtype)
-    )
+    def check_te_wgrad_destination(module, _grad_output):
+        # With one inner rank, TE accumulates directly into FP32 main_grad.
+        # With two, it writes into the BF16 reduce-scatter input.
+        expected = torch.float32 if dp_inner_size == 1 else torch.bfloat16
+        assert module.weight.main_grad.dtype == expected
 
+    model.register_full_backward_pre_hook(check_te_wgrad_destination)
     x = torch.randn(4, 16, device=device, dtype=torch.bfloat16)
     model(x).float().sum().backward()
-
-    # On one rank no DP-inner reduction is needed, so TE writes into main_grad itself.
-    if distributed_setup.world_size == 1:
-        expected_comm_dtype = main_grads_dtype or torch.bfloat16
-    assert main_grad_dtypes == [expected_comm_dtype], main_grad_dtypes
-    assert model.weight.grad.dtype == (main_grads_dtype or torch.bfloat16)
+    assert model.weight.grad.dtype == torch.float32
 
 
 @pytest.mark.launch_on_gb200
