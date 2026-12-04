@@ -2,7 +2,9 @@
 
 """Megatron Module."""
 
+import inspect
 from copy import copy as shallow_copy
+from functools import lru_cache
 from typing import Any, Optional, Tuple
 
 import torch
@@ -23,6 +25,37 @@ _HALF_TYPES = (torch.HalfTensor, torch.cuda.HalfTensor)
 _BF16_TYPES = (torch.BFloat16Tensor, torch.cuda.BFloat16Tensor)
 _TE_CUDA_GRAPH_ROUTE_MICROBATCH_ATTR = "_te_cuda_graph_route_microbatch_id"
 _TE_CUDA_GRAPH_ROUTE_SLOT_ATTR = "_te_cuda_graph_route_slot"
+
+
+# Cache signatures of unbound Python methods without retaining their module instances.
+_cached_signature = lru_cache(maxsize=128)(inspect.signature)
+
+
+def _accepts_forward_grad_enabled(estimate) -> bool:
+    method = getattr(estimate, "__func__", None)
+    try:
+        signature = _cached_signature(method) if method is not None else inspect.signature(estimate)
+    except (TypeError, ValueError):
+        return False
+    param = signature.parameters.get("forward_grad_enabled")
+    return param is not None and param.kind in (param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD)
+
+
+def estimate_layer_flops(
+    layer, *, include_backward=False, forward_grad_enabled=None, **batch_stats
+) -> float:
+    """Pass the modeled grad mode only to hooks that explicitly declare it."""
+    estimate = layer.estimate_flops
+    if isinstance(getattr(estimate, "__self__", None), type):
+        if include_backward:
+            raise NotImplementedError(
+                f"{type(layer).__name__} must implement estimate_flops as an instance method "
+                "with include_backward to estimate backward FLOPs."
+            )
+        return estimate(layer.config, **batch_stats)
+    if forward_grad_enabled is not None and _accepts_forward_grad_enabled(estimate):
+        batch_stats["forward_grad_enabled"] = forward_grad_enabled
+    return estimate(include_backward=include_backward, **batch_stats)
 
 
 class TwoStageAttentionLayer:
@@ -381,25 +414,25 @@ class MegatronModule(torch.nn.Module):
             raise RuntimeError("Staging graph-route metadata mutated the caller's PackedSeqParams")
         return staged_params
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate this module's forward FLOPs for one global batch from its config.
+        """Estimate this module's work for one global batch.
 
-        Built-in and custom layers share this optional hook. It must be pure:
-        do not mutate the config, construct modules, or run collectives.
-        Return a finite nonnegative real number. Training accounts for repeated
-        layer executions and applies the forward/backward multiplier separately.
+        Return forward FLOPs by default, or forward plus backward when requested.
+        Each concrete layer implements its own estimate; composites sum their children.
+        Custom layers may declare the optional keyword forward_grad_enabled if their forward
+        work depends on grad mode. Composites pass it to children via estimate_layer_flops.
 
-        Include multiply/add operations, but exclude model-level work such as logits.
+        Estimates must be pure, finite, nonnegative real numbers. Do not construct
+        modules, mutate state, or run collectives. Count each child execution once.
         """
         raise NotImplementedError(
-            f"{cls.__name__} must implement estimate_flops for layer FLOP accounting."
+            f"{type(self).__name__} must implement estimate_flops for layer FLOP accounting."
         )
 
     def refresh_cache(self) -> None:

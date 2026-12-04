@@ -21,6 +21,7 @@ from megatron.core.distributed.torch_fully_sharded_data_parallel_config import (
 )
 from megatron.core.msc_utils import maybe_msc
 from megatron.core.num_microbatches_calculator import (
+    StepBatchsizeNumMicroBatchesCalculator,
     get_current_global_batch_size,
     update_num_microbatches,
 )
@@ -36,6 +37,7 @@ from megatron.training.config.dataset_config import (
 )
 from megatron.training.config.inference_config import InferenceSetupConfig
 from megatron.training.config.instantiate_utils import InstantiationMode, instantiate
+from megatron.training.config.offline_distillation_config import OfflineDistillationConfig
 from megatron.training.config.resilience_config import (
     FaultToleranceConfig,
     RerunStateMachineConfig,
@@ -57,6 +59,8 @@ from megatron.training.config.utils import (
 )
 from megatron.training.config.yaml_utils import safe_yaml_representers
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
+from megatron.training.datasets.utils import get_training_data_sequence_length
+from megatron.training.global_vars import get_args
 from megatron.training.models import (
     BertModelConfig,
     LLaVAModelConfig,
@@ -68,6 +72,12 @@ from megatron.training.models.distillation import DistillationConfig, validate_d
 
 T = TypeVar("T", bound="ConfigContainerBase")
 logger = logging.getLogger(__name__)
+
+_FROZEN_OPTIMIZER_FLAGS = (
+    "use_distributed_optimizer",
+    "overlap_param_gather",
+    "overlap_param_gather_with_optimizer_step",
+)
 
 
 @dataclass(kw_only=True)
@@ -312,6 +322,9 @@ class PretrainConfigContainer(ConfigContainerBase):
     distillation: DistillationConfig | None = None
     """ModelOpt knowledge distillation (teacher and loss). ``None`` disables it."""
 
+    offline_distillation: OfflineDistillationConfig | None = None
+    """Offline logits KD: exactly one of teacher_save or student_load. None disables it."""
+
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""
         launch_world_size = safe_get_world_size()
@@ -375,6 +388,11 @@ class PretrainConfigContainer(ConfigContainerBase):
             and not self.ddp.use_megatron_fsdp
             and not isinstance(self.ddp, TorchFullyShardedDataParallelConfig)
         )
+
+    def builds_optimizer(self) -> bool:
+        """Whether setup builds the optimizer and its DDP wrapper."""
+        rl_skips_optimizer = self.rl.perform_rl_step and self.rl.rl_skip_optimizer
+        return not (self.validation.skip_train or rl_skips_optimizer)
 
     def _optimizer_with_model_precision(self) -> OptimizerConfig:
         """Return an optimizer copy with authoritative model precision, without mutation.
@@ -457,6 +475,37 @@ class PretrainConfigContainer(ConfigContainerBase):
                     self.scheduler.lr_wsd_decay_iters = horizon
             elif self.scheduler.lr_decay_iters is None:
                 self.scheduler.lr_decay_iters = self.train.train_iters
+            if self.train.step_batch_size_schedule is not None:
+                # Each step advances the scheduler by the scheduled global batch size, so convert
+                # iteration counts into the samples the schedule consumes over those iterations.
+                # finalize() runs before the global calculator exists, so walk a private one.
+                calculator = _build_step_batch_size_calculator(self)
+                self.scheduler.lr_decay_steps = _get_samples_for_iterations(
+                    calculator, self.scheduler.lr_decay_iters
+                )
+                self.scheduler.wd_incr_steps = _get_samples_for_iterations(
+                    calculator, self.train.train_iters if horizon is None else horizon
+                )
+                self.scheduler.wsd_decay_steps = None
+                if self.scheduler.lr_wsd_decay_iters is not None:
+                    # The WSD anneal covers the last lr_wsd_decay_iters iterations of the decay.
+                    anneal_start_samples = _get_samples_for_iterations(
+                        calculator,
+                        self.scheduler.lr_decay_iters - self.scheduler.lr_wsd_decay_iters,
+                    )
+                    self.scheduler.wsd_decay_steps = (
+                        self.scheduler.lr_decay_steps - anneal_start_samples
+                    )
+                if self.scheduler.lr_warmup_fraction is not None:
+                    lr_warmup_iters = (
+                        self.scheduler.lr_warmup_fraction * self.scheduler.lr_decay_iters
+                    )
+                else:
+                    lr_warmup_iters = self.scheduler.lr_warmup_iters
+                self.scheduler.lr_warmup_steps = _get_samples_for_iterations(
+                    calculator, lr_warmup_iters
+                )
+                return
             self.scheduler.lr_decay_steps = self.scheduler.lr_decay_iters * self.train.global_batch_size
             self.scheduler.wd_incr_steps = (
                 self.train.train_iters if horizon is None else horizon
@@ -491,8 +540,16 @@ class PretrainConfigContainer(ConfigContainerBase):
         if getattr(self.model, "transformer", None) is None:
             raise ValueError("Training requires model.transformer to be configured")
         optimizer = self._optimizer_with_model_precision()
-        # Validate effective precision without modifying either config or finalizing early.
-        ConfigContainerBase.validate(replace(self, optimizer=optimizer))
+        if self.train.freeze_all_layers:
+            # Resolve aliases on the private copy first: Muon derives its layer-wise path
+            # from use_distributed_optimizer, which the frozen policy then disables.
+            optimizer.finalize_optimizer_config()
+            optimizer = replace(optimizer, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
+        # Every optimizer check sees the policy that will run; the live config stays unchanged.
+        effective = replace(self, optimizer=optimizer)
+        if not self.builds_optimizer():
+            effective.checkpoint = replace(self.checkpoint, load_optim=False)
+        ConfigContainerBase.validate(effective)
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.
         transformer = self.model.transformer
@@ -525,12 +582,15 @@ class PretrainConfigContainer(ConfigContainerBase):
                 raise ValueError("GTP sequence sharding uses Megatron DDP, not FSDP")
             if self.dist.use_tp_pp_dp_mapping:
                 raise ValueError("GTP sequence sharding does not support TP-PP-DP mapping")
-        self._validate_checkpoint()
+        effective._validate_checkpoint()
         if self.fault_tolerance.enable_ft_package and not self.checkpoint.save:
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")
         self._validate_distillation()
+        self._validate_offline_distillation()
+        if self.train.freeze_all_layers and transformer.freeze_base_model_for_mtp:
+            raise ValueError("freeze_all_layers cannot be combined with freeze_base_model_for_mtp.")
         global_batch_size, _, _ = self._resolve_batch_sizes()
-        self._validate_ddp_config(optimizer)
+        effective._validate_ddp_config(optimizer)
         self._validate_rl_config(global_batch_size)
         optimizer.validate_run(
             ddp_config=self.ddp,
@@ -573,6 +633,33 @@ class PretrainConfigContainer(ConfigContainerBase):
             validate_distillation_student(self.distillation, self.model)
         if self.train.manual_gc:
             raise ValueError("ModelOpt distillation is incompatible with manual_gc.")
+
+    def _validate_offline_distillation(self) -> None:
+        """Check offline KD against the training, checkpoint, distillation and data sections."""
+        offline_kd_cfg = self.offline_distillation
+        if offline_kd_cfg is None:
+            return
+        if (
+            self.train.rampup_batch_size is not None
+            or self.train.step_batch_size_schedule is not None
+            or self.train.decrease_batch_size_if_needed
+        ):
+            raise ValueError(
+                "Offline distillation requires a fixed global batch size (no rampup_batch_size, "
+                "step_batch_size_schedule or decrease_batch_size_if_needed)."
+            )
+        if offline_kd_cfg.teacher_save is not None:
+            # Logits are flushed with each checkpoint save, and resuming reads progress from save.
+            if self.checkpoint.save is None:
+                raise ValueError("teacher_save requires checkpoint.save.")
+            if not self.checkpoint.async_save or not self.checkpoint.use_persistent_ckpt_worker:
+                raise ValueError(
+                    "teacher_save requires checkpoint.async_save and use_persistent_ckpt_worker."
+                )
+        elif self.distillation is not None:
+            raise ValueError("student_load cannot be combined with online ModelOpt distillation.")
+        if self.data.dataset is None:
+            raise ValueError("Offline distillation requires cfg.data.dataset for cache identity.")
 
     def _validate_checkpoint(self) -> None:
         """Check the checkpoint format and optimizer policy against the sections that own the
@@ -704,8 +791,10 @@ class PretrainConfigContainer(ConfigContainerBase):
         """Check RL policy against the supplied or resolved training batch size."""
         transformer = getattr(self.model, "transformer", None)
         cuda_graph_impl = None if transformer is None else transformer.cuda_graph_impl
+        recompute_granularity = getattr(transformer, "recompute_granularity", None)
         self.rl.validate_run(
             cuda_graph_impl=cuda_graph_impl,
+            recompute_granularity=recompute_granularity,
             micro_batch_size=self.train.micro_batch_size,
             global_batch_size=global_batch_size,
             train_iters=self.train.train_iters,
@@ -930,16 +1019,16 @@ class PretrainConfigContainer(ConfigContainerBase):
             )
 
     def _finalize(self) -> None:
-        # Checkpoint derivations first: the RL check below reads the derived load_optim. The
-        # conditions are validate_args', and the warning fires only when a value changes, so a CLI
-        # run, whose arguments validate_args already normalized, stays silent.
+        # Checkpoint derivations. The conditions are validate_args', and the warning fires only
+        # when a value changes, so a CLI run, whose arguments validate_args already normalized,
+        # stays silent.
         if self.checkpoint.ckpt_convert_format is not None:
             # A conversion run exits instead of training from random weights.
             self.checkpoint.exit_on_missing_checkpoint = True
-        if self.validation.skip_train and self.checkpoint.load_optim:
+        if not self.builds_optimizer() and self.checkpoint.load_optim:
             from megatron.training.utils import warn_rank_0
 
-            warn_rank_0('enabling --no-load-optim when skipping training.')
+            warn_rank_0('enabling --no-load-optim: the run builds no optimizer.')
             self.checkpoint.load_optim = False
         dataset = self.data.dataset
         transformer = self.model.transformer
@@ -1021,6 +1110,27 @@ class PretrainConfigContainer(ConfigContainerBase):
                     "falling back to unquantized parameter gathering."
                 )
                 self.ddp.fp4_param_gather = False
+        if self.train.freeze_all_layers:
+            enabled = [name for name in _FROZEN_OPTIMIZER_FLAGS if getattr(self.optimizer, name)]
+            if enabled:
+                logger.warning(
+                    "train.freeze_all_layers: disabling incompatible optimizer settings %s.",
+                    enabled,
+                )
+            for name in enabled:
+                setattr(self.optimizer, name, False)
+        offline_kd_cfg = self.offline_distillation
+        if (
+            offline_kd_cfg is not None
+            and offline_kd_cfg.teacher_save is not None
+            and not self.train.freeze_all_layers
+        ):
+            logger.warning(
+                "offline_distillation.teacher_save without train.freeze_all_layers: the LM loss "
+                "is still computed and gradients update the model while logits are saved. This "
+                "is intended only when saving logits during active training; for a frozen "
+                "teacher, set train.freeze_all_layers (--freeze-all-layers)."
+            )
         self.ddp.overlap_param_gather = self.optimizer.overlap_param_gather
         self.ddp.reuse_grad_buf_for_mxfp8_param_ag = (
             self.optimizer.reuse_grad_buf_for_mxfp8_param_ag
@@ -1092,7 +1202,6 @@ class PretrainConfigContainer(ConfigContainerBase):
                 iteration for iteration in skipped if iteration not in self.train.iterations_to_skip
             ]
         self.scheduler.finalize_scheduler_config(self.optimizer.weight_decay)
-        self._resolve_scheduler_step_fields()
         if dataset is not None:
             # Fields other sections own (CONTAINER_WRITTEN_FIELDS): the validation flags
             # from the validation config, the layout from the required model config.
@@ -1110,10 +1219,52 @@ class PretrainConfigContainer(ConfigContainerBase):
             dataset.dynamic_context_parallel = bool(
                 getattr(transformer, "dynamic_context_parallel", False)
             )
+        # After the dataset fields: a token-based batch size schedule reads the SFT pack width.
+        self._resolve_scheduler_step_fields()
         self.data.finalize()
         if self.rl.requires_grad_buffer_offload:
             self.ddp.grad_buffer_offload = True
         self.ddp.finalize()
+
+
+def _build_step_batch_size_calculator(
+    cfg: PretrainConfigContainer,
+) -> StepBatchsizeNumMicroBatchesCalculator:
+    """Build a private calculator for ``cfg.train.step_batch_size_schedule``.
+
+    ``finalize()`` runs before ``initialize_training_runtime_services`` creates the global
+    calculator. This one takes the same inputs.
+    """
+    train = cfg.train
+    return StepBatchsizeNumMicroBatchesCalculator(
+        micro_batch_size=train.micro_batch_size,
+        data_parallel_size=cfg.get_batch_parallel_size(),
+        decrease_batch_size_if_needed=train.decrease_batch_size_if_needed,
+        # Rank 0 logs the schedule. The global calculator does that at startup.
+        rank=-1,
+        schedule=train.step_batch_size_schedule,
+        seq_length=get_training_data_sequence_length(cfg),
+    )
+
+
+def _get_samples_for_iterations(
+    calculator: StepBatchsizeNumMicroBatchesCalculator, num_iterations: float
+) -> float:
+    """Return the samples consumed by the first ``num_iterations`` training iterations.
+
+    Walks ``calculator`` the way the training loop advances the global one. The fractional
+    part of ``num_iterations`` uses the next iteration's batch and a negative count uses the
+    first batch, so a one-entry schedule gives ``num_iterations * global_batch_size``.
+    """
+    full_iterations = max(int(num_iterations), 0)
+    consumed_samples = 0
+    for _ in range(full_iterations):
+        calculator.update(consumed_samples, consistency_check=False)
+        consumed_samples += calculator.get_current_global_batch_size()
+    calculator.update(consumed_samples, consistency_check=False)
+    next_batch_size = calculator.get_current_global_batch_size()
+    consumed_samples += (num_iterations - full_iterations) * next_batch_size
+    return consumed_samples
 
 
 def update_train_iters(train: TrainingConfig) -> None:
@@ -1126,15 +1277,22 @@ def update_train_iters(train: TrainingConfig) -> None:
         return
 
     if train.step_batch_size_schedule is not None:
-        # Sample based training with step batch size schedule.
+        # Local instance: finalize() may run before the global calculator
+        # exists, and this count must not change one that is already there.
+        calculator = StepBatchsizeNumMicroBatchesCalculator(
+            rank=-1,
+            micro_batch_size=train.micro_batch_size,
+            data_parallel_size=1,
+            decrease_batch_size_if_needed=train.decrease_batch_size_if_needed,
+            schedule=train.step_batch_size_schedule,
+            seq_length=get_args().seq_length,
+        )
         iterations = 0
         consumed_samples = 0
         while consumed_samples < train.train_samples:
-            update_num_microbatches(consumed_samples, consistency_check=False)
-            consumed_samples += get_current_global_batch_size()
+            calculator.update(consumed_samples, consistency_check=False)
+            consumed_samples += calculator.get_current_global_batch_size()
             iterations += 1
-        # Reset
-        update_num_microbatches(0, consistency_check=False)
         train.train_iters = iterations
     else:
         # Constant batch size with sample-based training.

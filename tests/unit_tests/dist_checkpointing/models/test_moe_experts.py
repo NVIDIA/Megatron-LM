@@ -30,21 +30,22 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.dist_checkpointing.models.common import common_test_pg_distribution_cache_e2e
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, te_reads_legacy_grouped_env
 
 fp8_available, reason_for_no_fp8 = check_fp8_support()
 
 
 @pytest.fixture(autouse=True)
 def enable_te_cutedsl_fused_grouped_mlp():
-    """Enable TE's cuDSL fused grouped MLP path for the duration of the test.
+    """Enable TE's cuDSL fused grouped MLP path on TE before 2.21, which selects it by env var.
 
     The kernel additionally requires SM100 (Blackwell), so on H100/A100 CI this is
     a no-op; setting it here means the kernel is picked up automatically when
     Blackwell hardware joins the unit-test matrix.
     """
     previous = os.environ.get('NVTE_CUTEDSL_FUSED_GROUPED_MLP')
-    os.environ['NVTE_CUTEDSL_FUSED_GROUPED_MLP'] = '1'
+    if te_reads_legacy_grouped_env():
+        os.environ['NVTE_CUTEDSL_FUSED_GROUPED_MLP'] = '1'
     try:
         yield
     finally:
@@ -460,7 +461,6 @@ class TestExpertLayerReconfiguration:
         with (
             TempNamedDir(tmp_path_dist_ckpt / 'test_grouped_mlp_extra_state_model_A') as ckpt_dir_A,
             TempNamedDir(tmp_path_dist_ckpt / 'test_grouped_mlp_extra_state_model_B') as ckpt_dir_B,
-            fp8_autocast(),
         ):
             tokens_per_expert = torch.tensor([16] * (8 // src_exp))
             input_tensor = torch.randn(tokens_per_expert.sum(), 16, device="cuda")
@@ -470,8 +470,9 @@ class TestExpertLayerReconfiguration:
             layer_prefix = f'{parallel_state.get_pipeline_model_parallel_rank()}.'
             model_A = initialize_expert_layer(1, use_glu, expert_type=src_module, fp8=True)
             model_A = model_A.cuda()
-            # fp8 meta is initialized at the first step
-            model_A(input_tensor, tokens_per_expert, probs)
+            # Finish FP8 reductions before destroying the process groups below.
+            with fp8_autocast():
+                model_A(input_tensor, tokens_per_expert, probs)
             sharded_state_dict = model_A.sharded_state_dict(prefix=layer_prefix, metadata=metadata)
 
             save_strategy = TorchDistSaveShardedStrategy()

@@ -1672,6 +1672,8 @@ class Compressor(MegatronModule):
         ratio = self.compress_ratio
         kv, score = self._project(x)
         kv = kv.reshape(total_comp, ratio, 1, -1)
+        # forward_packed is called directly, bypassing this module's forward pre-hook.
+        ensure_params_ready([self.ape])
         score = score.reshape(total_comp, ratio, 1, -1) + self.ape.view(1, ratio, 1, -1)
         if self.overlap:
             is_first = compressed_group_ids == 0

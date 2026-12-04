@@ -36,7 +36,7 @@ from megatron.core.transformer.chunk_cuda_graph import (
 )
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
 from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
-from megatron.core.transformer.module import GraphableMegatronModule
+from megatron.core.transformer.module import GraphableMegatronModule, estimate_layer_flops
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
@@ -266,8 +266,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             from megatron.core.models.hybrid.hybrid_layer_specs import (
                 hybrid_stack_spec as default_hybrid_stack_spec,
             )
+            from megatron.core.models.hybrid.hybrid_layer_specs import with_norm_backend
 
-            hybrid_stack_spec = default_hybrid_stack_spec
+            hybrid_stack_spec = with_norm_backend(default_hybrid_stack_spec, config.rmsnorm_impl)
         # Snapshot the container immediately. If the root config is also used as a layer entry,
         # detach it before applying model-level normalization so that entry remains caller-owned.
         hybrid_layer_config_list_snapshot = (
@@ -726,6 +727,85 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         # Chunk CUDA graphs of packed-sequence (THD) runs also capture the post-process of the
         # last pipeline stage.
         self.postprocess_block = build_postprocess_block(self, HybridPostProcessBlock)
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+        compute_mtp_loss: bool = True,
+        has_mtp_targets: bool = True,
+        num_output_tokens: int | None = None,
+    ) -> float:
+        """Estimate this chunk's work for a global batch.
+
+        Pass the same compute_mtp_loss flag as forward. Set has_mtp_targets to False
+        when neither labels nor input IDs are available for MTP. num_output_tokens
+        counts the rows sent to the main vocabulary head and defaults to all real tokens.
+        A forward-only estimate defaults to the model's training mode. Set forward_grad_enabled
+        to model a different forward. Including backward implies a grad-enabled forward.
+        A frozen MTP decoder always runs without gradients.
+        """
+        batch_stats = dict(
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+        )
+        if forward_grad_enabled is None:
+            forward_grad_enabled = self.training
+        forward_grad_enabled = include_backward or forward_grad_enabled
+        frozen_decoder = self.training and self.config.freeze_base_model_for_mtp
+        decoder_backward = include_backward and not frozen_decoder
+        flops = estimate_layer_flops(
+            self.decoder,
+            **batch_stats,
+            include_backward=decoder_backward,
+            forward_grad_enabled=forward_grad_enabled and not frozen_decoder,
+        )
+        run_mtp = self.mtp_process and compute_mtp_loss and not InferenceMode.is_active()
+        process_mtp_targets = run_mtp and has_mtp_targets
+        if run_mtp:
+            # Training keeps a zero gradient connection even when both objectives are disabled.
+            mtp_backward = include_backward and (
+                not self.post_process
+                or (has_mtp_targets and (self.training or self.config.mtp_ce_loss_weight > 0))
+            )
+            flops += estimate_layer_flops(
+                self.mtp,
+                **batch_stats,
+                include_backward=mtp_backward,
+                forward_grad_enabled=forward_grad_enabled,
+            )
+        if self.post_process:
+            # Each projection has a forward matmul and up to two gradient matmuls.
+            head_matmuls = 1
+            weight_backward = False
+            if include_backward:
+                weight = (
+                    self.shared_embedding_or_output_weight()
+                    if self.share_embeddings_and_output_weights
+                    else self.output_layer.weight
+                )
+                weight_backward = weight.requires_grad
+                # process_mtp_loss attaches the MTP losses to the main hidden states.
+                head_matmuls += int(decoder_backward or process_mtp_targets) + int(weight_backward)
+            output_rows = (
+                total_real_tokens_in_batch if num_output_tokens is None else num_output_tokens
+            )
+            projected_rows = output_rows * head_matmuls
+            if process_mtp_targets:
+                teacher = self.training and self.config.mtp_kl_loss_weight > 0
+                if teacher:
+                    projected_rows += total_real_tokens_in_batch  # Forward-only teacher logits.
+                if teacher or self.config.mtp_ce_loss_weight > 0:
+                    student_matmuls = 1 + int(include_backward)
+                    student_matmuls += int(weight_backward and not self.config.mtp_detach_heads)
+                    projected_rows += (
+                        total_real_tokens_in_batch * self.config.mtp_num_layers * student_matmuls
+                    )
+            flops += 2 * projected_rows * self.config.hidden_size * self.vocab_size
+        return flops
 
     def set_input_tensor(self, input_tensor: Tensor) -> None:
         """Sets input tensor to the model.

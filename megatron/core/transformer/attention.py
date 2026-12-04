@@ -39,9 +39,15 @@ from megatron.core.process_groups_config import (
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.attention_output_gate import apply_attention_output_gate
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
+from megatron.core.transformer.module import (
+    MegatronModule,
+    TwoStageAttentionLayer,
+    estimate_layer_flops,
+)
 from megatron.core.transformer.utils import (
+    capped_causal_attention_fraction,
     cat_with_oom_fallback,
+    causal_window_max_keys,
     core_attention_checkpoint,
     is_layer_window_attention,
 )
@@ -49,6 +55,7 @@ from megatron.core.typed_torch import apply_module, copy_signature, not_none
 from megatron.core.utils import (
     deprecate_inference_params,
     divide,
+    ensure_params_ready,
     get_pg_rank,
     get_pg_size,
     is_fa_min_version,
@@ -141,6 +148,15 @@ try:
     HAVE_FUSED_QKV_ROPE = True
 except ImportError:
     HAVE_FUSED_QKV_ROPE = False
+
+try:
+    from megatron.core.fusions.fused_qkv_qknorm_rope import (
+        HAVE_TRITON as HAVE_FUSED_QKV_QKNORM_ROPE,
+    )
+    from megatron.core.fusions.fused_qkv_qknorm_rope import fused_qkv_qknorm_rope
+except ImportError:
+    HAVE_FUSED_QKV_QKNORM_ROPE = False
+    fused_qkv_qknorm_rope = None
 
 
 @dataclass(frozen=True)
@@ -596,6 +612,27 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 f"position_embedding_type={self.config.position_embedding_type!r} "
                 f"(only 'rope' / 'yarn' / 'mrope' are supported)."
             )
+
+    def _has_qk_norm(self) -> bool:
+        return not all(
+            norm is None or isinstance(norm, IdentityOp)
+            for norm in (getattr(self, "q_layernorm", None), getattr(self, "k_layernorm", None))
+        )
+
+    def _can_fuse_qk_norm_rope(self) -> bool:
+        """fused_single_qkv_rope with TE RMSNorm Q/K norms: Triton split + QK-norm + RoPE."""
+        if not (HAVE_FUSED_QKV_QKNORM_ROPE and HAVE_TE and self._has_qk_norm()):
+            return False
+        import transformer_engine as te
+
+        return (
+            not self.config.qk_l2_norm
+            and self.config.normalization == "RMSNorm"
+            and all(type(n) is te.pytorch.RMSNorm for n in (self.q_layernorm, self.k_layernorm))
+            and not self.config.rotary_interleaved
+            and self._yarn_concentration_factor == 1.0
+            and self.config.num_query_groups >= self.world_size
+        )
 
     def _get_core_attention_extra_kwargs(
         self,
@@ -1679,9 +1716,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     and rotary_pos_emb[1] is not None
                 ),
                 not self.config.flash_decode,
-                HAVE_FUSED_QKV_ROPE,
-                self.q_layernorm is None or isinstance(self.q_layernorm, IdentityOp),
-                self.k_layernorm is None or isinstance(self.k_layernorm, IdentityOp),
+                (HAVE_FUSED_QKV_ROPE and not self._has_qk_norm()) or self._can_fuse_qk_norm_rope(),
             ]
         )
         output_gate = self.config.attention_output_gate
@@ -1855,6 +1890,20 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                         cp_group=runtime_cp_group,
                         max_seqlen=rope_freqs_max_seqlen,
                     )
+            elif self._has_qk_norm():
+                # The norm modules are not called, so their param pre-hooks don't run: publish
+                # their weights here (e.g. DDP overlap_param_gather) before the kernel reads them.
+                ensure_params_ready((self.q_layernorm.weight, self.k_layernorm.weight))
+                query, key, value = fused_qkv_qknorm_rope(
+                    mixed_qkv,
+                    q_pos_emb,
+                    k_pos_emb,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
+                    qkv_split_arg_list[0] // self.hidden_size_per_attention_head,
+                    self.config.layernorm_epsilon,
+                    self.config.layernorm_zero_centered_gamma,
+                )
             else:
                 query, key, value = apply_fused_qkv_rotary_pos_emb(
                     mixed_qkv, q_pos_emb, k_pos_emb, qkv_split_arg_list
@@ -2044,6 +2093,41 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         raise NotImplementedError("clip_qk is not implemented.")
 
 
+def _self_attention_projection_flops(
+    config: TransformerConfig, total_real_tokens_in_batch: float
+) -> float:
+    """Count the QKV, output and optional gate projections."""
+    hidden = config.hidden_size
+    heads = config.num_attention_heads
+    projection_size = config.kv_channels * heads
+    projection_flops = (
+        4
+        * total_real_tokens_in_batch
+        * projection_size
+        * (hidden + hidden * config.num_query_groups / heads)
+    )
+    if config.attention_output_gate:
+        projection_flops += 2 * total_real_tokens_in_batch * hidden * projection_size
+    return projection_flops
+
+
+def self_attention_flops(
+    config: TransformerConfig,
+    *,
+    total_real_tokens_in_batch: float,
+    seqlen_squared_sum_in_batch: float,
+    layer_number: int | None = None,
+) -> float:
+    """Count projections and causal attention for a standard forward pass."""
+    window_keys = causal_window_max_keys(config, layer_number)
+    support = capped_causal_attention_fraction(
+        total_real_tokens_in_batch, seqlen_squared_sum_in_batch, window_keys
+    )
+    projection_size = config.kv_channels * config.num_attention_heads
+    core_flops = 2 * seqlen_squared_sum_in_batch * projection_size * support
+    return _self_attention_projection_flops(config, total_real_tokens_in_batch) + core_flops
+
+
 class SelfAttention(Attention):
     """Self-attention layer class
 
@@ -2051,28 +2135,33 @@ class SelfAttention(Attention):
     and returns output of the same size.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
     ) -> float:
-        """Estimate forward QKV/output projections and causal attention, including FMA x2."""
-        hidden = config.hidden_size
-        heads = config.num_attention_heads
-        projection_size = config.kv_channels * heads
-        flops = (
-            4
-            * total_real_tokens_in_batch
-            * projection_size
-            * (hidden + hidden * config.num_query_groups / heads)
-            + 2 * seqlen_squared_sum_in_batch * projection_size
+        """Estimate QKV/output projections and causal attention, including FMA x2."""
+        multiplier = 3 if include_backward else 1
+        batch_stats = dict(
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
         )
-        if config.attention_output_gate:
-            flops += 2 * total_real_tokens_in_batch * hidden * projection_size
-        return flops
+        core = getattr(self, "core_attention", None)
+        core_estimate = getattr(type(core), "estimate_flops", MegatronModule.estimate_flops)
+        if core_estimate is not MegatronModule.estimate_flops:
+            projections = _self_attention_projection_flops(self.config, total_real_tokens_in_batch)
+            return multiplier * projections + estimate_layer_flops(
+                core,
+                include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
+                **batch_stats,
+            )
+        return multiplier * self_attention_flops(
+            self.config, layer_number=getattr(self, "layer_number", None), **batch_stats
+        )
 
     def __init__(
         self,
