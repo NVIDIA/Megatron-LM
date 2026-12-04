@@ -65,7 +65,8 @@ def test_per_head_orthogonalization_matches_each_head(head_split_shapes):
     num_groups, cols = 3, 20
     grad = torch.randn(num_groups * sum(head_split_shapes), cols)
     param = SimpleNamespace(is_qkv=True, qkv_split_shapes=list(head_split_shapes))
-    result = optimizer._orthogonalize_qkv_per_head(param, grad, list(head_split_shapes))
+    # No pg_collection, so no GTP_remat group: scaled_orthogonalize_fn_with_gtp_remat passes None.
+    result = optimizer._orthogonalize_qkv_per_head(param, grad, list(head_split_shapes), None)
     # Reference: the optimizer's own 2D Newton-Schulz on every head, one at a time.
     expected = torch.cat(
         [
