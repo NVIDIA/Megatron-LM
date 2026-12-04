@@ -689,7 +689,8 @@ def test_embedding_floor_through_optimizer_builder(
         param_group_process_group=ddp_embedding.dp_cp_group if use_dp_group else None,
     )
     assert calls == (["validate"] if threshold is None else ["build", "validate"])
-    log_path = tmp_path / f"DistributedOptimizer.rank_{parallel_state.get_all_ranks()}.iter0.json"
+    # A collection names the dump by its group ranks and the global rank.
+    (log_path,) = tmp_path.glob("DistributedOptimizer.rank_*.iter0.json")
     assert json.loads(log_path.read_text())
     [distributed_optimizer] = optimizer.chained_optimizers
     plan = distributed_optimizer._param_norm_plan

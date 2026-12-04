@@ -85,6 +85,7 @@ def _build_model_and_optimizer(
             muon_split_qkv=False,
         ),
         [model],
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     return model, optimizer
 
@@ -315,6 +316,7 @@ def test_moe_with_independent_hybrid_placements(
             muon_split_qkv=False,
         ),
         [model],
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
 
     outer_sizes = {False: dense_outer_size, True: expert_outer_size}  # keyed by is_expert
