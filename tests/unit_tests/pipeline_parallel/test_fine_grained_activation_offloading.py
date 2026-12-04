@@ -818,6 +818,7 @@ def _build_gpt_model(
         ),
         vocab_size=vocab_size,
         max_sequence_length=seq_length,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     ).bfloat16()
     return gpt_model
 
@@ -1377,6 +1378,7 @@ def test_fine_grained_activation_offload_with_ep_a2a_overlap_compatibility(
                 ),
                 vocab_size=vocab_size,
                 max_sequence_length=seq_length,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
             .bfloat16()
             .cuda()
@@ -1576,6 +1578,7 @@ def _build_gpt_model_with_cuda_graph(
         ),
         vocab_size=vocab_size,
         max_sequence_length=seq_length,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     ).bfloat16()
     return gpt_model
 
@@ -1892,6 +1895,7 @@ def test_offload_resident_groups_preserve_forward_chunks(monkeypatch, fraction):
                     ),
                     vocab_size=256,
                     max_sequence_length=128,
+                    pg_collection=groups,
                 )
                 .bfloat16()
                 .cuda()

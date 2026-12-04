@@ -319,14 +319,14 @@ class TestInferenceConfig:
         assert inference_config.async_sched_mode == expected
 
     def test_gc_mode_flag_reaches_runtime_config(self):
-        """Ensure --inference-gc-mode defaults to freeze_overlap, maps onto InferenceConfig and
+        """Ensure --inference-gc-mode defaults to defer_full, maps onto InferenceConfig and
         is validated."""
-        assert InferenceConfig().gc_mode == "freeze_overlap"
+        assert InferenceConfig().gc_mode == "defer_full"
         with pytest.raises(ValueError, match="Unsupported gc_mode"):
             InferenceConfig(gc_mode="disable")
         parser = _add_inference_args(ArgumentParser())
-        assert parser.parse_args([]).inference_gc_mode == "freeze_overlap"
-        args = parser.parse_args(["--inference-gc-mode", "freeze"])
+        assert parser.parse_args([]).inference_gc_mode == "defer_full"
+        args = parser.parse_args(["--inference-gc-mode", "default"])
         model = SimpleNamespace(
             position_embedding_type="rope",
             max_sequence_length=4096,
@@ -338,7 +338,7 @@ class TestInferenceConfig:
 
         inference_config = setup_config.to_inference_config(model=model, verbose=False)
 
-        assert inference_config.gc_mode == "freeze"
+        assert inference_config.gc_mode == "default"
 
     def test_inference_setup_config_maps_disaggregation_fields(self):
         """Ensure declarative inference config maps disaggregation fields."""
@@ -653,14 +653,25 @@ def test_shortcut_overlap_model_validation():
                 fp8="hybrid" if mxfp8 else None,
                 fp8_recipe="mxfp8" if mxfp8 else "delayed",
                 fp8_param=mxfp8,
+                activation_func_tanh_clamp_scale=16.0,
             )
-            if mxfp8:
-                with pytest.raises(ValueError, match="requires further testing"):
+            if mxfp8 and backend != InferenceGroupedGemmBackend.FLASHINFER:
+                with pytest.raises(ValueError, match="fp8_recipe='mxfp8' and"):
                     config.validate_shortcut_moe_model(candidate)
             else:
                 config.validate_shortcut_moe_model(candidate)
-    model_config.fp8 = "e4m3"
-    with pytest.raises(ValueError, match="requires further testing"):
+                if mxfp8:
+                    candidate.activation_func_tanh_clamp_scale = None
+                    with pytest.raises(ValueError, match="routed path is not yet validated"):
+                        config.validate_shortcut_moe_model(candidate)
+    # Non-MXFP8 FP8 recipes stay rejected, even with FlashInfer experts.
+    for backend in ("vllm", "flashinfer"):
+        candidate = dataclasses.replace(model_config, inference_grouped_gemm_backend=backend)
+        candidate.fp8 = "e4m3"
+        with pytest.raises(ValueError, match="fp8_recipe='mxfp8' and"):
+            config.validate_shortcut_moe_model(candidate)
+    model_config.fp4 = "nvfp4"
+    with pytest.raises(ValueError, match="FP4 requires further testing"):
         config.validate_shortcut_moe_model(model_config)
 
 
