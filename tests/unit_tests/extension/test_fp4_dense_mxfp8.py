@@ -331,7 +331,7 @@ class TestFp4DenseMxfp8Model:
         model = self._model()
         tokens = torch.randint(0, 256, (2, 128), device="cuda")
         position_ids = torch.arange(128, device="cuda").unsqueeze(0).expand(2, -1)
-        with get_fp4_context(model.config):
+        with get_fp4_context(model.config, pg_collection=model.pg_collection):
             logits = model(tokens, position_ids, attention_mask=None)
         logits.float().sum().backward()
         assert torch.isfinite(logits).all()
@@ -426,8 +426,11 @@ class TestFusedPathsApplyQuantRecipe:
         entered = []
 
         class Recorder:
-            def __init__(self, recipe):
+            calls = []
+
+            def __init__(self, recipe, **kwargs):
                 self.recipe = recipe
+                Recorder.calls.append(kwargs)
 
             def __enter__(self):
                 entered.append(self.recipe)
@@ -442,6 +445,7 @@ class TestFusedPathsApplyQuantRecipe:
         return entered
 
     def test_fused_mlp_runs_under_the_override(self, entered):
+        import megatron.core.extensions.transformer_engine as te_ext
         from megatron.core.extensions.transformer_engine import TEFusedMLP
 
         def fused_impl(x):
@@ -453,10 +457,13 @@ class TestFusedPathsApplyQuantRecipe:
             linear_fc2=self._linear("mxfp8"),
             _get_fused_impl=lambda: fused_impl,
         )
+        # The override context reduces amaxes over the linears' process groups.
+        module.linear_fc1._pg_collection = pg_collection = object()
         x = torch.ones(2)
         out, bias = TEFusedMLP.forward(module, x)
         assert out is x and bias is None
         assert entered == ["mxfp8", "impl", None]
+        assert te_ext._get_fp8_autocast_for_quant_recipe.calls[0]["pg_collection"] is pg_collection
 
     def test_fused_mlp_without_override(self, entered):
         from megatron.core.extensions.transformer_engine import TEFusedMLP
