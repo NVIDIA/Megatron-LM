@@ -11,7 +11,7 @@ buffers consume the resulting layouts without any optimizer-specific knowledge.
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -54,10 +54,9 @@ class BufferKey:
         grad_dtype: Gradient reduction dtype.
         is_expert_parallel: Whether the buffer holds expert-parallel parameters,
             which use a separate data-parallel group.
-        is_managed_by_layer_wise_optimizer: Whether parameters in this buffer are
-            managed by :class:`LayerWiseDistributedOptimizer` (shard-aligned layout
-            so each whole param lives in one shard). Non-LayerWise params get
-            :class:`DistributedOptimizer`'s byte-level layout in a separate buffer.
+        is_managed_by_layer_wise_optimizer: Whether :class:`LayerWiseDistributedOptimizer`
+            assigns each parameter in this buffer to one owner rank. Its sibling
+            :class:`DistributedOptimizer` uses a separate buffer with a byte-level layout.
     """
 
     param_dtype: torch.dtype
@@ -79,12 +78,16 @@ class PerBufferParamLayout:
         param_indices: The index of each param among same-dtype params (using the "fake"
             high-precision dtype for FP8/NVFP4 params). Needed for loading non-native-fp8
             checkpoints in native-fp8 mode. Order matches param_index_map iteration order.
+        num_optimizer_shards: Number of equal-size shards in each DDP bucket, or ``None``
+            when the buffer has no such partition. Compact LayerWise tracks whole-parameter
+            ownership separately.
     """
 
     param_index_map: Dict[torch.nn.Parameter, Tuple[int, int, int]] = field(default_factory=dict)
     bucket_indices: List[Tuple[int, int]] = field(default_factory=list)
     per_bucket_numel_unpadded: List[int] = field(default_factory=list)
     param_indices: List[int] = field(default_factory=list)
+    num_optimizer_shards: Optional[int] = None
 
 
 @dataclass

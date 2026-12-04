@@ -1,25 +1,65 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
+import math
 from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import torch
 
 from megatron.core._rank_utils import log_single_rank
+from megatron.core.extensions.transformer_engine import is_grouped_tensor_marked
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.tensor_parallel.random import is_checkpoint_without_output_tensor
 from megatron.core.transformer.cuda_graph_config import is_whole_moe_cuda_graph_scope
 from megatron.core.transformer.moe.ops.paged_stash import (
     GLOBAL_BLOCK_SIZE,
+    GLOBAL_MAX_BLOCKS,
     paged_stash_copy_kernel,
     paged_stash_pop_kernel,
 )
+from megatron.core.transformer.moe.token_dispatcher import nccl_ep_release_context
 from megatron.core.utils import get_attr_wrapped_model
 
 logger = logging.getLogger(__name__)
 
+# One retry only, and it is enough: prepare_for_rerun clears the capacity factor (dropless, so no
+# receive budget to exceed) and disables paged stashing, so the retry cannot fail either way.
+_MAX_RERUN_ATTEMPTS = 2
+
+# Dtypes the paged-stash Triton copy kernels address natively. Anything else is
+# moved as uint8 bytes; see _stash_buffer_dtype().
+_STASH_NATIVE_DTYPES = (
+    torch.float64,
+    torch.float32,
+    torch.float16,
+    torch.bfloat16,
+    torch.int64,
+    torch.int32,
+    torch.int16,
+    torch.int8,
+    torch.uint8,
+    torch.bool,
+)
+
 SCALE_INV_BLOCK_SIZE = 32
+
+
+def _stash_buffer_dtype(dtype: torch.dtype) -> torch.dtype:
+    """Dtype of the stash buffer that holds tensors of ``dtype``.
+
+    Dtypes the Triton copy kernels address natively are stashed as-is. Anything else (FP8,
+    FP4, ...) is byte-copied as uint8, which only preserves the shape for 1-byte dtypes.
+    """
+    if dtype in _STASH_NATIVE_DTYPES:
+        return dtype
+    if dtype.itemsize != 1:
+        raise ValueError(
+            f"Paged stash cannot byte-copy {dtype} (itemsize {dtype.itemsize}); "
+            "add it to _STASH_NATIVE_DTYPES if Triton supports it."
+        )
+    return torch.uint8
 
 
 class PagedStashBuffer:
@@ -191,8 +231,17 @@ class PagedTensor:
         """Get the schedule layer."""
         return self.schedule_layer_no
 
-    def offload_to_stash(self, paged_stash_buffer: PagedStashBuffer, max_blocks=2048):
-        """Offload the paged tensor to paged stash buffer (CUDA or host if CUDA full)."""
+    def offload_to_stash(
+        self,
+        paged_stash_buffer: PagedStashBuffer,
+        block_size: int = GLOBAL_BLOCK_SIZE,
+        max_blocks: int = GLOBAL_MAX_BLOCKS,
+    ):
+        """Offload the paged tensor to paged stash buffer (CUDA or host if CUDA full).
+
+        ``block_size`` is the number of elements each program copies per inner-loop iteration
+        (a power of two) and ``max_blocks`` the maximum number of programs per launch.
+        """
         # Zero uninitialized metadata before copy kernel (enqueued on current stream;
         # stash_paged_tensors runs offload on the pack stream).
         self.page_record.zero_()
@@ -208,7 +257,6 @@ class PagedTensor:
             max_num_tokens = self.max_num_tokens
 
         tensor_to_copy = self._tensor
-        BLOCK_SIZE = GLOBAL_BLOCK_SIZE
         num_blocks = min(max_num_tokens, max_blocks)
         grid = (num_blocks,)
 
@@ -237,15 +285,23 @@ class PagedTensor:
             new_free_list_head,
             PAGE_SIZE=self.page_size,
             HIDDEN_SIZE=self.hidden_size,
-            BLOCK_SIZE=BLOCK_SIZE,
+            BLOCK_SIZE=block_size,
             HAS_HOST_BUFFER=has_host,
         )
         paged_stash_buffer.free_list_head.copy_(new_free_list_head)
         self._original_tensor = self._tensor
         self._tensor = None
 
-    def reload_from_stash(self, paged_stash_buffer: PagedStashBuffer, max_blocks=2048):
+    def reload_from_stash(
+        self,
+        paged_stash_buffer: PagedStashBuffer,
+        block_size: int = GLOBAL_BLOCK_SIZE,
+        max_blocks: int = GLOBAL_MAX_BLOCKS,
+        zero_padded_tokens: bool = False,
+    ):
         """Reload the paged tensor from paged stash buffer (CUDA or host from spilled_to_host).
+
+        ``block_size`` / ``max_blocks``: kernel launch configuration, as in offload_to_stash.
 
         ``_tensor`` must already be allocated on the main (default) stream by the caller;
         this method only enqueues unpack-stream kernels that fill it from the stash.
@@ -263,7 +319,6 @@ class PagedTensor:
         else:
             num_tokens_tensor = self.num_tokens_tensor
             max_num_tokens = self.max_num_tokens
-        BLOCK_SIZE = GLOBAL_BLOCK_SIZE
         num_blocks = min(max_num_tokens, max_blocks)
         grid = (num_blocks,)
 
@@ -288,7 +343,11 @@ class PagedTensor:
             new_free_list_tail,
             PAGE_SIZE=self.page_size,
             HIDDEN_SIZE=self.hidden_size,
-            BLOCK_SIZE=BLOCK_SIZE,
+            BLOCK_SIZE=block_size,
+            # Compile-time constants: only the zero-fill reads the row count, so every other
+            # caller keeps one kernel specialization whatever its token budget.
+            MAX_NUM_TOKENS=max_num_tokens if zero_padded_tokens else 0,
+            ZERO_PADDED_TOKENS=zero_padded_tokens,
         )
 
         paged_stash_buffer.free_list_tail.copy_(new_free_list_tail)
@@ -313,6 +372,7 @@ class PipelinePreScheduleFunction(torch.autograd.Function):
         # Initiate reload for next layer
         if (
             ctx.stash_manager.status == 'captured'
+            and not ctx.stash_manager.runtime_schedule
             and ctx.stash_manager.current_schedule_index < len(ctx.stash_manager._pp_schedule)
         ):
             next_schedule_layer = ctx.stash_manager._pp_schedule[
@@ -338,23 +398,36 @@ class PipelinePostScheduleFunction(torch.autograd.Function):
         if ctx.vp_stage is None:
             ctx.vp_stage = 0
         ctx.layer_no, ctx.microbatch_no = stash_manager.update_pp_schedule(ctx.vp_stage + 1)
+        ctx.runtime_stash = False
 
         # Initiate stash for current layer and reload for next layer
-        if stash_manager.status == 'captured':
-            current_schedule_layer = stash_manager.get_schedule_layer(
-                ctx.vp_stage + 1, ctx.layer_no, ctx.microbatch_no
-            )
-            next_schedule_layer = ctx.stash_manager._pp_schedule[
-                ctx.stash_manager.current_schedule_index + 1
-            ]
-            if current_schedule_layer != -next_schedule_layer:
-                # Start stash for current layer
+        current_schedule_layer = stash_manager.get_schedule_layer(
+            ctx.vp_stage + 1, ctx.layer_no, ctx.microbatch_no
+        )
+        if stash_manager.runtime_schedule and torch._C._current_graph_task_id() != -1:
+            # Runtime-keyed mode, forward inside a backward pass: an activation checkpoint's
+            # recompute. Whether this layer is worth a stash depends on what follows it, which
+            # only the next commit or this layer's own backward tells (see the manager).
+            stash_manager.defer_recompute_commit(ctx, current_schedule_layer)
+        elif stash_manager.status == 'captured':
+            if stash_manager.runtime_schedule:
+                # Runtime-keyed mode (chunk CUDA graphs): every layer stashes its own
+                # activations and reloads them right before its own backward, so the captured
+                # graphs do not depend on the recorded pipeline order, at any pipeline size.
+                ctx.runtime_stash = True
                 ctx.stash_manager.stash_paged_tensors(current_schedule_layer)
-                if next_schedule_layer < 0:
-                    # reload for next backward layer
-                    ctx.stash_manager.reload_paged_tensors(-next_schedule_layer, no_wait=True)
             else:
-                ctx.stash_manager.remove_paged_tensor_from_stash()
+                next_schedule_layer = ctx.stash_manager._pp_schedule[
+                    ctx.stash_manager.current_schedule_index + 1
+                ]
+                if current_schedule_layer != -next_schedule_layer:
+                    # Start stash for current layer
+                    ctx.stash_manager.stash_paged_tensors(current_schedule_layer)
+                    if next_schedule_layer < 0:
+                        # reload for next backward layer
+                        ctx.stash_manager.reload_paged_tensors(-next_schedule_layer, no_wait=True)
+                else:
+                    ctx.stash_manager.remove_paged_tensor_from_stash()
 
         ctx.stash_manager.finish_te_graph_capture_group_io()
         ctx.stash_manager.current_schedule_index += 1
@@ -365,6 +438,16 @@ class PipelinePostScheduleFunction(torch.autograd.Function):
     def backward(ctx, *grad_output):  # before backward
         # pylint: disable=missing-function-docstring
         if ctx.vp_stage is not None:
+            if ctx.runtime_stash:
+                # Runtime-keyed mode: reload this layer's own activations now.
+                ctx.stash_manager.reload_paged_tensors(
+                    ctx.stash_manager.get_schedule_layer(
+                        ctx.vp_stage + 1, ctx.layer_no, ctx.microbatch_no
+                    )
+                )
+            else:
+                # A recompute commit whose own backward comes first keeps its activations.
+                ctx.stash_manager.keep_recompute_commit_in_place(ctx)
             ctx.stash_manager.update_pp_schedule(
                 -(ctx.vp_stage + 1), -ctx.layer_no, -ctx.microbatch_no
             )
@@ -387,6 +470,10 @@ class PagedStashManager:
     """
 
     STASH_MGR = None
+    # Defaults for instances that did not run __init__ (stand-ins in unit tests).
+    runtime_schedule = False
+    _warned_nothing_to_stash = False
+    _deferred_recompute_commit = None
 
     @classmethod
     def get_instance(cls):
@@ -421,6 +508,15 @@ class PagedStashManager:
         self.current_microbatch = None
         self.current_schedule_index = None
         self._te_graph_capture = False
+        # Runtime-keyed mode: stash/reload keys come from the live (vp, layer, microbatch)
+        # counters instead of the recorded pipeline order (chunk CUDA graphs).
+        self.runtime_schedule = False
+        self._warned_nothing_to_stash = False
+        # Runtime-keyed mode, backward-time recompute: the commit whose stash is undecided,
+        # as (autograd ctx, schedule layer, its paged tensors), and during schedule discovery
+        # the paged tensors that the commit in progress has saved so far.
+        self._deferred_recompute_commit = None
+        self._recompute_commit_tensors = []
 
         # Track max tokens needed across all vp_stages grouped by dtype and hidden_size
         self.max_tokens_across_vp_stages = None
@@ -428,6 +524,9 @@ class PagedStashManager:
         # Track max tokens computed from avg_num_tokens (heuristic) across all vp_stages
         self.max_avg_tokens_across_vp_stages = None
         self.temp_avg_tokens_across_vp_stages = None
+        # The number of in-flight microbatches that the maxima above stand for, once a chunk
+        # capture raised them above the discovery iteration's own (reserve_for_capture_order).
+        self._sized_for_in_flight_peak = None
 
         self.num_tokens_tensor = None
         self.max_num_tokens = None
@@ -440,6 +539,10 @@ class PagedStashManager:
 
         # Page size for paged memory (default; overwritten from config in paged_stash_reset)
         self.page_size = 64
+        # Copy/pop kernel launch sizes (defaults; selected for the current device in
+        # paged_stash_reset)
+        self.copy_block_size = GLOBAL_BLOCK_SIZE
+        self.copy_max_blocks = GLOBAL_MAX_BLOCKS
 
     @property
     def pack_stream(self):
@@ -474,6 +577,75 @@ class PagedStashManager:
         else:
             pass
 
+    def defer_recompute_commit(self, ctx, pp_schedule_layer):
+        """Runtime-keyed mode: a MoE layer committed inside a backward-time recompute.
+
+        The recorded-order schedule stashes a layer unless its own backward is the next entry.
+        A recompute forward runs its segment's layers one after the other and the backward then
+        walks them in reverse, so only the last layer of a segment is consumed at once; with
+        one layer per segment that is every layer. The runtime-keyed mode cannot look ahead, so
+        it holds the commit back: the next commit of the same recompute shows that this one is
+        not the last and stashes it (``_settle_recompute_commit``), its own backward shows that
+        it is and leaves its activations in place (``keep_recompute_commit_in_place``).
+        During schedule discovery the same decision selects the tensors that size the buffers.
+        """
+        self._settle_recompute_commit(stash=True)
+        if self.status == 'captured':
+            tensors, self.paged_tensors_to_stash = self.paged_tensors_to_stash, []
+        else:
+            tensors, self._recompute_commit_tensors = self._recompute_commit_tensors, []
+        self._deferred_recompute_commit = (ctx, pp_schedule_layer, tensors)
+
+    def keep_recompute_commit_in_place(self, ctx):
+        """The backward of ``ctx`` runs: if its stash was still undecided, it is not needed."""
+        deferred = self._deferred_recompute_commit
+        if deferred is not None and deferred[0] is ctx:
+            self._settle_recompute_commit(stash=False)
+
+    def _settle_recompute_commit(self, stash):
+        """Decide the held-back recompute commit, if any."""
+        deferred = self._deferred_recompute_commit
+        if deferred is None:
+            return
+        self._deferred_recompute_commit = None
+        ctx, pp_schedule_layer, tensors = deferred
+        if not stash:
+            return
+        if self.status == 'captured':
+            # The queue already holds the saves of the commit that revealed the decision.
+            held, self.paged_tensors_to_stash = self.paged_tensors_to_stash, tensors
+            ctx.runtime_stash = True
+            self.stash_paged_tensors(pp_schedule_layer)
+            self.paged_tensors_to_stash = held
+        elif self.status == 'capture':
+            for paged_tensor in tensors:
+                self._count_stash_tokens(*paged_tensor.stash_size_record)
+                paged_tensor.stash_size_record = None
+
+    def _count_stash_tokens(self, key, actual_num_tokens, avg_num_tokens):
+        """Schedule discovery: add one saved tensor to the live totals that size the buffers.
+
+        ``key`` is ``(dtype, hidden_size)``; ``avg_num_tokens`` is None without the hint.
+        """
+        if key not in self.temp_tokens_across_vp_stages:
+            self.temp_tokens_across_vp_stages[key] = 0
+            self.max_tokens_across_vp_stages[key] = 0
+            self.temp_avg_tokens_across_vp_stages[key] = 0
+            self.max_avg_tokens_across_vp_stages[key] = 0
+
+        self.temp_tokens_across_vp_stages[key] += actual_num_tokens
+        self.max_tokens_across_vp_stages[key] = max(
+            self.max_tokens_across_vp_stages[key], self.temp_tokens_across_vp_stages[key]
+        )
+
+        # Track avg tokens across vp stages (if provided) using the same accumulation model.
+        if avg_num_tokens is not None:
+            self.temp_avg_tokens_across_vp_stages[key] += avg_num_tokens
+            self.max_avg_tokens_across_vp_stages[key] = max(
+                self.max_avg_tokens_across_vp_stages[key],
+                self.temp_avg_tokens_across_vp_stages[key],
+            )
+
     def stash_paged_tensors(self, pp_schedule_layer):
         """Stash the paged tensors."""
         current_stream = torch.cuda.current_stream()
@@ -491,7 +663,11 @@ class PagedStashManager:
                 while len(self.paged_tensors_to_stash) > 0:
                     paged_tensor = self.paged_tensors_to_stash.pop(0)
                     stash_buffer = self.stash_buffers[paged_tensor.dtype][paged_tensor.hidden_size]
-                    paged_tensor.offload_to_stash(stash_buffer)
+                    paged_tensor.offload_to_stash(
+                        stash_buffer,
+                        block_size=self.copy_block_size,
+                        max_blocks=self.copy_max_blocks,
+                    )
                     self.paged_tensors_to_reload[pp_schedule_layer].append(paged_tensor)
                     self.paged_tensors_stash_in_progress.append(paged_tensor)
             else:
@@ -539,7 +715,12 @@ class PagedStashManager:
                 self._unpack_stream_status = 'reloading'
                 for paged_tensor in reload_batch:
                     stash_buffer = self.stash_buffers[paged_tensor.dtype][paged_tensor.hidden_size]
-                    paged_tensor.reload_from_stash(stash_buffer)
+                    paged_tensor.reload_from_stash(
+                        stash_buffer,
+                        block_size=self.copy_block_size,
+                        max_blocks=self.copy_max_blocks,
+                        zero_padded_tokens=self.runtime_schedule,
+                    )
             else:
                 pass
             assert len(self.paged_tensors_to_reload[pp_schedule_layer]) == 0, (
@@ -611,9 +792,6 @@ class PagedStashManager:
                 if host_tokens_dict is not None and (dtype, hidden_size) in host_tokens_dict
                 else 0
             )
-            buf_dtype = (
-                torch.uint8 if dtype in [torch.float8_e4m3fn, torch.float8_e8m0fnu] else dtype
-            )
             self.stash_buffers[dtype][hidden_size] = PagedStashBuffer(
                 num_tokens,
                 hidden_size,
@@ -621,7 +799,7 @@ class PagedStashManager:
                 self.device,
                 self.overflow,
                 self.host_spill,
-                buf_dtype,
+                _stash_buffer_dtype(dtype),
                 num_tokens_host=num_tokens_host,
             )
             sb = self.stash_buffers[dtype][hidden_size]
@@ -675,6 +853,25 @@ class PagedStashManager:
         assert (
             self.stash_buffers is not None
         ), "Paged stash: captured state but stash_buffers is None after allocation."
+        if (
+            self.runtime_schedule
+            and not self.stash_buffers
+            # {}: this rank saved MoE activations, but none in a commit that is stashed. None: it
+            # has no paged MoE layer at all (e.g. a dense pipeline stage), which needs no remark.
+            and self.max_tokens_across_vp_stages is not None
+            and not self._warned_nothing_to_stash
+        ):
+            self._warned_nothing_to_stash = True
+            log_single_rank(
+                logger,
+                logging.WARNING,
+                "Paged stash: moe_paged_stash has no effect on this rank. Every MoE layer of its "
+                "pipeline stage is recomputed in the backward as the last MoE layer of its "
+                "recompute segment (full recompute with one MoE layer per segment, or selective "
+                "recompute of 'moe'), so its activations are consumed at once: nothing is "
+                "stashed and no page buffers are allocated here. Other pipeline stages may "
+                "still stash.",
+            )
         for dtype_buffers in self.stash_buffers.values():
             for stash_buffer in dtype_buffers.values():
                 stash_buffer.reset()
@@ -687,6 +884,86 @@ class PagedStashManager:
             f"paged_tensors_stash_in_progress is not empty "
             f"{self.paged_tensors_stash_in_progress}"
         )
+
+    def discovered_microbatches(self):
+        """``(microbatches the discovery iteration ran, VP stages with paged layers)``.
+
+        Read from the forward entries of the recorded schedule. A forward that an activation
+        recompute runs inside a backward is recorded under the number of the latest forward
+        microbatch, so it adds no microbatch of its own.
+        """
+        microbatches = {}
+        for schedule_layer in self._pp_schedule or ():
+            if schedule_layer > 0:
+                microbatches.setdefault(schedule_layer // 1_000_000, set()).add(
+                    schedule_layer % 1_000
+                )
+        count = max((len(numbers) for numbers in microbatches.values()), default=0)
+        return count, set(microbatches)
+
+    @staticmethod
+    def _in_flight_peak(order, paged_vp_stages):
+        """The most microbatches a chunk-level pipeline order keeps in flight on the VP stages
+        with paged layers. ``order`` names model chunks from 1: ``c`` is a forward of chunk
+        ``c``, ``-c`` its backward (``convert_te_cuda_graph_schedule_table_to_order``)."""
+        in_flight = peak = 0
+        for chunk_id in order:
+            if abs(chunk_id) in paged_vp_stages:
+                in_flight += 1 if chunk_id > 0 else -1
+                peak = max(peak, in_flight)
+        return peak
+
+    def reserve_for_capture_order(self, order, discovery_order, config=None):
+        """Size the page buffers for the pipeline order the chunk graphs are captured for.
+
+        The buffers are sized from the first eager iteration: the peak of its concurrently
+        stashed tokens, times the configured factor. With dynamic microbatches that iteration
+        may have run fewer microbatches than the pipeline keeps in flight in a later step
+        (fewer packs than this stage holds), while the graphs are captured for every step up
+        to their slot count. A longer step would then overflow the buffers, which ends a run
+        that replays graphs (there is no eager retry).
+
+        ``order`` is the capture's chunk-level pipeline order and ``discovery_order`` the order
+        of the same schedule for the microbatches the discovery iteration ran
+        (``discovered_microbatches``). When the capture order keeps more microbatches in
+        flight, the recorded maxima are raised by that ratio and the buffers are allocated
+        again. Layers that are recomputed in the backward are stashed inside one backward only,
+        so for them the ratio is an upper bound.
+        """
+        if (
+            self.status != 'captured'
+            or order is None
+            or discovery_order is None
+            or self.max_tokens_across_vp_stages is None
+        ):
+            return
+        _, paged_vp_stages = self.discovered_microbatches()
+        discovered_peak = self._in_flight_peak(discovery_order, paged_vp_stages)
+        capture_peak = self._in_flight_peak(order, paged_vp_stages)
+        sized_for = self._sized_for_in_flight_peak or discovered_peak
+        if sized_for <= 0 or capture_peak <= sized_for:
+            return
+        for maxima in (self.max_tokens_across_vp_stages, self.max_avg_tokens_across_vp_stages):
+            for key, tokens in maxima.items():
+                maxima[key] = math.ceil(tokens * capture_peak / sized_for)
+        self._sized_for_in_flight_peak = capture_peak
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            "Paged stash: the chunk CUDA graphs are captured for a pipeline order that keeps "
+            f"{capture_peak} microbatches with paged MoE activations in flight, and the page "
+            f"buffers were sized for {sized_for} (the first iteration ran fewer microbatches "
+            "than the pipeline holds in flight). Sizing them for the capture order "
+            f"({capture_peak / sized_for:.2f}x).",
+        )
+        if self.stash_buffers is not None:
+            torch.cuda.synchronize()
+            self.stash_buffers = None
+            if not torch.cuda.is_current_stream_capturing():
+                # Hand the blocks of the old buffers back before the larger ones are
+                # allocated (as paged_stash_reset does before it allocates the stash).
+                torch.cuda.empty_cache()
+        self.prepare_stash_buffers(config)
 
     def update_pp_schedule(self, vp_stage, layer_no=None, microbatch_no=None):
         """Update the pp schedule."""
@@ -704,9 +981,10 @@ class PagedStashManager:
         if self.status == 'capture':
             self._pp_schedule.append(self.get_schedule_layer(vp_stage, layer_no, microbatch_no))
 
-        expected = self.get_schedule_layer(vp_stage, layer_no, microbatch_no)
-        actual = self._pp_schedule[self.current_schedule_index]
-        assert actual == expected, f"schedule {actual} != {expected}"
+        if not self.runtime_schedule:
+            expected = self.get_schedule_layer(vp_stage, layer_no, microbatch_no)
+            actual = self._pp_schedule[self.current_schedule_index]
+            assert actual == expected, f"schedule {actual} != {expected}"
 
         return layer_no, microbatch_no
 
@@ -921,12 +1199,16 @@ class PagedStashManager:
         Hook called when autograd saves a tensor for backward pass.
         Returns a tag to identify the tensor later.
         """
+        # CheckpointWithoutOutput intentionally releases the storage of its output after the
+        # following module has saved it, then restores that same StorageImpl during backward
+        # recomputation. Paged stashing must not take ownership of such a tensor in between.
+        # This check is storage-level because TE GroupedLinear saves reshape/split views of
+        # activation inputs, and Python tensor attributes do not survive those view operations.
+        if is_checkpoint_without_output_tensor(tensor):
+            return tensor
+
         # Handle 0-dim tensors (torch.Size([])) - they have no size(0)
-        if (
-            self.max_num_tokens is None
-            or tensor.dim() == 0
-            or not hasattr(tensor, 'grouped_tensor_scale_inv')
-        ):
+        if self.max_num_tokens is None or tensor.dim() == 0 or not is_grouped_tensor_marked(tensor):
             return tensor
 
         assert isinstance(tensor, torch.Tensor), f"tensor is not a torch.Tensor {type(tensor)}"
@@ -948,6 +1230,7 @@ class PagedStashManager:
             self.temp_avg_tokens_across_vp_stages = {}
 
         avg_num_tokens = None
+        stash_size_record = None
         if self.status == 'capture':
 
             self.num_tokens = self.num_tokens_tensor.item()
@@ -957,29 +1240,24 @@ class PagedStashManager:
 
             avg_num_tokens = int(self.avg_num_tokens) if self.avg_num_tokens is not None else None
 
-            if (dtype, hidden_size) not in self.temp_tokens_across_vp_stages:
-                self.temp_tokens_across_vp_stages[dtype, hidden_size] = 0
-                self.max_tokens_across_vp_stages[dtype, hidden_size] = 0
-                self.temp_avg_tokens_across_vp_stages[dtype, hidden_size] = 0
-                self.max_avg_tokens_across_vp_stages[dtype, hidden_size] = 0
-
-            self.temp_tokens_across_vp_stages[dtype, hidden_size] += actual_num_tokens
-            self.max_tokens_across_vp_stages[dtype, hidden_size] = max(
-                self.max_tokens_across_vp_stages[dtype, hidden_size],
-                self.temp_tokens_across_vp_stages[dtype, hidden_size],
+            stash_size_record = (
+                (dtype, hidden_size),
+                actual_num_tokens,
+                (
+                    None
+                    if avg_num_tokens is None
+                    else (
+                        avg_num_tokens
+                        if not columnwise_scale_inv
+                        else avg_num_tokens // SCALE_INV_BLOCK_SIZE
+                    )
+                ),
             )
-
-            # Track avg tokens across vp stages (if provided) using the same accumulation model.
-            if avg_num_tokens is not None:
-                self.temp_avg_tokens_across_vp_stages[dtype, hidden_size] += (
-                    avg_num_tokens
-                    if not columnwise_scale_inv
-                    else avg_num_tokens // SCALE_INV_BLOCK_SIZE
-                )
-                self.max_avg_tokens_across_vp_stages[dtype, hidden_size] = max(
-                    self.max_avg_tokens_across_vp_stages[dtype, hidden_size],
-                    self.temp_avg_tokens_across_vp_stages[dtype, hidden_size],
-                )
+            if not (self.runtime_schedule and torch._C._current_graph_task_id() != -1):
+                self._count_stash_tokens(*stash_size_record)
+                stash_size_record = None
+            # else: a backward-time recompute in the runtime-keyed mode. Its tensors count
+            # only if the commit turns out to be stashed (defer_recompute_commit).
 
             # Since capture stage does not use CUDA graph, we can truncate
             # the saved tensor to actual num_tokens
@@ -1008,6 +1286,11 @@ class PagedStashManager:
             page_size=self.page_size,
         )
 
+        # Not None: schedule discovery has not counted this tensor towards the buffer sizes.
+        paged_tensor.stash_size_record = stash_size_record
+        if stash_size_record is not None:
+            self._recompute_commit_tensors.append(paged_tensor)
+
         if self.status == 'captured':
             self.add_paged_tensor_to_stash(paged_tensor)
         return paged_tensor
@@ -1022,14 +1305,17 @@ class PagedStashManager:
             if self.status == 'capture':
                 num_tokens = saved_state.num_tokens_tensor.item()
                 key = (saved_state.dtype, saved_state.hidden_size)
-                if key in self.temp_tokens_across_vp_stages:
+                # A recompute tensor that was never counted (its commit was not stashed).
+                counted = getattr(saved_state, "stash_size_record", None) is None
+                if counted and key in self.temp_tokens_across_vp_stages:
                     self.temp_tokens_across_vp_stages[key] -= (
                         num_tokens
                         if not columnwise_scale_inv
                         else num_tokens // SCALE_INV_BLOCK_SIZE
                     )
                 if (
-                    saved_state.avg_num_tokens is not None
+                    counted
+                    and saved_state.avg_num_tokens is not None
                     and key in self.temp_avg_tokens_across_vp_stages
                 ):
                     self.temp_avg_tokens_across_vp_stages[key] -= (
@@ -1127,6 +1413,23 @@ def paged_stash_init_chunk_handler(vp_size, vp_stage):
     stash_manager.update_model_chunk(stash_manager.current_vp_stage)
 
 
+def paged_stash_init_capture_chunk_handler(vp_size, vp_stage):
+    """``paged_stash_init_chunk_handler`` for one capture-time forward of a chunk CUDA graph.
+
+    Transformer Engine runs every slot of a stage once per pass (its eager passes, then the
+    recorded one), so a capture runs more forwards than a step has microbatches, and nothing
+    restarts the microbatch counter in between. A runtime key only has to be unique among the
+    stashes in flight (``stash_paged_tensors`` asserts that its key holds none), so the
+    microbatch field wraps within the three digits a key gives it.
+    """
+    paged_stash_init_chunk_handler(vp_size, vp_stage)
+    stash_manager = PagedStashManager.get_instance()
+    vp_stage_index = stash_manager.current_vp_stage
+    stash_manager.current_microbatch[vp_stage_index] = (
+        stash_manager.current_microbatch[vp_stage_index] - 1
+    ) % 999 + 1
+
+
 @contextmanager
 def paged_stash_te_graph_capture(enabled, order=None, config=None):
     """Scope TE capture over a stash schedule built from TE's final capture order."""
@@ -1142,14 +1445,85 @@ def paged_stash_te_graph_capture(enabled, order=None, config=None):
         stash_manager.finish_te_graph_capture(runtime_state)
 
 
+def paged_stash_wait_for_stash_to_complete():
+    """Join the stash's pack stream at a whole-block CUDA graph boundary."""
+    stash_manager = PagedStashManager.get_instance()
+    if stash_manager.enabled:
+        stash_manager.wait_for_stash_to_complete()
+
+
+def configure_runtime_schedule(stash_manager, enabled, config):
+    """Select recorded-order or runtime-keyed scheduling for this iteration.
+
+    Chunk-wise TE CUDA graphs capture whole decoder blocks, so a captured backward holds each
+    layer's reload (and, with full recompute, its recompute forward) itself. The stash keys are
+    then the live (vp, layer, microbatch) coordinates and no cross-layer prefetch is derived from
+    the recorded pipeline order: a layer that saves its activations in the forward stashes them
+    there and reloads them before its own backward, so PP=1 and the last pipeline stage take the
+    same path as any other stage; a layer that is recomputed in the backward follows
+    ``PagedStashManager.defer_recompute_commit``. Sets ``runtime_schedule`` on ``stash_manager``.
+    """
+    stash_manager.runtime_schedule = bool(
+        enabled
+        and config is not None
+        and getattr(config, 'cuda_graph_impl', 'none') == 'chunk_wise'
+        and getattr(config, 'moe_paged_stash', False)
+    )
+
+
+def paged_stash_prepare_for_cuda_graph_capture(config):
+    """Make sure the page buffers exist before a chunk CUDA graph records their addresses.
+
+    A pre-capture overflow retry releases the page buffers, and TE capture starts before the
+    next pipeline schedule (and therefore before its ``paged_stash_reset``) would re-create them.
+    """
+    stash_manager = PagedStashManager.get_instance()
+    if stash_manager.status != 'captured':
+        # No training schedule drove the manager at all, or its discovery is incomplete.
+        assert not stash_manager.enabled, (
+            "Paged stash must finish schedule and capacity discovery before chunk CUDA graph "
+            "capture (cuda_graph_warmup_steps >= 2)."
+        )
+        return
+    # Forward-only evaluation disables the singleton manager and can run immediately before
+    # the capture, which precedes the paged_stash_reset of its training iteration. Capture
+    # readiness is tracked by ``status``; re-enable the manager so the captured blocks execute
+    # their stash hooks (that iteration's reset sets ``enabled`` for its own pass anyway).
+    stash_manager.enabled = True
+    configure_runtime_schedule(stash_manager, True, config)
+    stash_manager._deferred_recompute_commit = None
+    stash_manager._recompute_commit_tensors = []
+    # Restart the runtime coordinates as well: every evaluation forward advances the microbatch
+    # counter, a disabled reset returns before it restarts them, and a stash key holds three
+    # digits per field. The first capture-time forward opens them again (update_model_chunk).
+    stash_manager.current_layer = None
+    stash_manager.current_microbatch = None
+    if stash_manager.stash_buffers is None:
+        stash_manager.prepare_stash_buffers(config)
+    assert stash_manager.stash_buffers is not None
+
+
+def paged_stash_reserve_for_capture_order(order, discovery_order, config):
+    """Size the page buffers for the chunk-level pipeline order of a chunk CUDA graph capture
+    (``PagedStashManager.reserve_for_capture_order``); after
+    ``paged_stash_prepare_for_cuda_graph_capture``, before the capture starts."""
+    PagedStashManager.get_instance().reserve_for_capture_order(order, discovery_order, config)
+
+
 def paged_stash_reset(enabled=True, config=None):
     """Reset the chunk handler, called at the start of a training iteration.
 
-    config: optional TransformerConfig; if provided, moe_paged_stash_buffer_size_factor_cuda/cpu and
-    moe_paged_stash_page_size are read from it. Otherwise defaults to 1.10 (CUDA), 0.0 (CPU).
+    config: optional TransformerConfig; if provided, moe_paged_stash_buffer_size_factor_cuda/cpu
+    and moe_paged_stash_page_size are read from it. Otherwise defaults to 1.10 (CUDA), 0.0 (CPU).
+    Copy launch sizes are fixed for the current device: 4096/8192 on Rubin (SM107),
+    1024/2048 elsewhere.
     """
     stash_manager = PagedStashManager.get_instance()
     stash_manager.enabled = enabled
+    configure_runtime_schedule(stash_manager, enabled, config)
+    # A recompute commit is decided within its own backward; nothing carries over a schedule.
+    stash_manager._deferred_recompute_commit = None
+    stash_manager._recompute_commit_tensors = []
     stash_manager.iteration += 1
     if config is not None:
         stash_manager.page_size = config.moe_paged_stash_page_size
@@ -1159,9 +1533,19 @@ def paged_stash_reset(enabled=True, config=None):
     if not enabled:
         return
 
+    is_rubin = torch.cuda.get_device_capability() == (10, 7)
+    stash_manager.copy_block_size = 4096 if is_rubin else GLOBAL_BLOCK_SIZE
+    stash_manager.copy_max_blocks = 8192 if is_rubin else GLOBAL_MAX_BLOCKS
+
     if stash_manager.status == 'begin':
         stash_manager.status = 'capture'
     elif stash_manager.status == 'capture':
+        # The first eager iteration records the stash sizes while using transient activations.
+        # Release its unused allocator cache before allocating the persistent stash, so both
+        # footprints do not inflate the warmup reservation. Never flush during graph capture.
+        if not torch.cuda.is_current_stream_capturing():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
         stash_manager.status = 'captured'
 
     if stash_manager.status == 'captured':
@@ -1200,15 +1584,20 @@ class PagedStashRunner:
         self._te_graph_capture_finished = False
         self._te_graph_runtime_num_microbatches: int | None = None
         self.moe_layers = []
-        # TransformerConfig objects that must stay in sync for moe_paged_stash: the training
-        # loop `config` (schedules / paged_stash_reset) plus each VP chunk's GPT root config
-        # (GPTModel.forward). MoE mlps use the same config reference as that root, so we do
-        # not track mlp.config separately.
+        # Peak per-rank receive capacity the last over-budget step needed, and the
+        # moe_expert_rank_capacity_factor that would have covered it, if the backend reports
+        # them (NCCL EP only). Both set by check_moe_overflow.
+        self._required_recv_capacity = None
+        self._required_capacity_factor = None
+        # Config objects that must stay in sync for moe_paged_stash: the training loop config
+        # (schedules / paged_stash_reset), each model chunk's root config (model forward), and
+        # every MoE layer config (expert forward). Some models may use a distinct config for
+        # each layer.
         seen_cfg_ids = set()
         self._configs_to_sync_moe_paged_stash = []
 
         def _track_cfg(c):
-            if c is None:
+            if c is None or not hasattr(c, 'moe_paged_stash'):
                 return
             cid = id(c)
             if cid not in seen_cfg_ids:
@@ -1226,6 +1615,16 @@ class PagedStashRunner:
                 model_chunk, "decoder", allow_none=False, return_model_obj=True
             )
             _track_cfg(model_with_decoder.config)
+
+            # Track MoE configs independently from the existing structural discovery below.
+            # This keeps overflow and retry behavior unchanged for models whose modules share
+            # the root config while allowing distinct module configs to stay synchronized.
+            for module in model_with_decoder.modules():
+                token_dispatcher = getattr(module, 'token_dispatcher', None)
+                if token_dispatcher is None or not hasattr(token_dispatcher, 'check_over_budget'):
+                    continue
+                _track_cfg(getattr(module, 'config', None))
+
             for layer in model_with_decoder.decoder.layers:
                 transformer_layer = (
                     layer.mtp_model_layer if isinstance(layer, MultiTokenPredictionLayer) else layer
@@ -1253,7 +1652,7 @@ class PagedStashRunner:
                         self.moe_layers.append(mlp)
 
     def _set_moe_paged_stash_all(self, value: bool) -> None:
-        """Set moe_paged_stash on every tracked config (train + per VP chunk root)."""
+        """Set moe_paged_stash on every tracked training, model, and MoE config."""
         for c in self._configs_to_sync_moe_paged_stash:
             c.moe_paged_stash = value
 
@@ -1263,12 +1662,15 @@ class PagedStashRunner:
         self._te_graph_runtime_num_microbatches = num_microbatches
 
     def _reset_qb_histograms(self) -> None:
-        """Discard histogram observations from a failed full-iteration attempt."""
+        """Discard QB observations from a failed full-iteration attempt."""
         for mlp in self.moe_layers:
             router = getattr(mlp, 'router', None)
             qb_histogram = getattr(router, 'qb_histogram', None)
             if qb_histogram is not None:
                 qb_histogram.zero_()
+            if getattr(router, 'qb_beta_accum', None) is not None:
+                router.qb_beta_accum.zero_()
+                router.qb_beta_count.zero_()
 
     def data_read(self, data_iterator, model, training, num_microbatches):
         """Read all microbatch inputs from Dataloader and copy to static buffers."""
@@ -1319,7 +1721,33 @@ class PagedStashRunner:
             dim=0,
         )
         torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.SUM)
-        return flags[0].item(), flags[1].item(), flags[2].item()
+        stash_overflow_ranks, overbudget_ranks, host_spill_ranks = (
+            flags[0].item(),
+            flags[1].item(),
+            flags[2].item(),
+        )
+
+        # Second all_reduce only on the failure path, which has already synced: the happy path
+        # keeps its single collective. Backends that do not report a required capacity (HybridEP)
+        # leave this None.
+        self._required_recv_capacity = None
+        self._required_capacity_factor = None
+        if overbudget_ranks > 0:
+            per_layer = [mlp.token_dispatcher.check_required_capacity() for mlp in self.moe_layers]
+            per_layer = [r for r in per_layer if r is not None]
+            if per_layer:
+                required = torch.cat(per_layer).max().reshape(1)
+                torch.distributed.all_reduce(required, op=torch.distributed.ReduceOp.MAX)
+                self._required_recv_capacity = int(required.item())
+                comm_manager = self.moe_layers[0].token_dispatcher._comm_manager
+                denominator = getattr(comm_manager, '_max_tokens_per_rank', 0) * getattr(
+                    comm_manager, 'router_topk', 0
+                )
+                # Track the updated cap factor to log for user
+                if denominator:
+                    self._required_capacity_factor = self._required_recv_capacity / denominator
+
+        return stash_overflow_ranks, overbudget_ranks, host_spill_ranks
 
     def _raise_if_te_whole_moe_graph_overflow(
         self, stash_overflow_ranks: int, overbudget_ranks: int, training: bool
@@ -1327,7 +1755,7 @@ class PagedStashRunner:
         """Fail fast when a captured TE whole-MoE graph exceeds its static buffers."""
         te_whole_moe_graph_replay = (
             training
-            and self.config.cuda_graph_impl == "transformer_engine"
+            and self.config.cuda_graph_impl in ("transformer_engine", "chunk_wise")
             and is_whole_moe_cuda_graph_scope(self.config.cuda_graph_modules)
             and self._te_graph_capture_finished
         )
@@ -1362,8 +1790,22 @@ class PagedStashRunner:
                 f"{self._te_graph_runtime_num_microbatches}, got {num_microbatches}."
             )
 
+    def _restore_full_iteration_paged_stash_replay_state(self, training: bool) -> None:
+        """Restore stash enablement when full-iteration replay skips the Python schedule."""
+
+        if not isinstance(self.forward_backward_func, FullCudaGraphWrapper):
+            return
+        stage = "training" if training else "validation"
+        if FullCudaGraphWrapper.cuda_graph[stage] is not None:
+            self.stash_manager.enabled = training and self.config.moe_paged_stash
+
     def prepare_for_rerun(self, is_training=True):
-        """Prepare for rerun"""
+        """Prepare for rerun: go dropless, disable paged stashing, and reset grads/graph.
+
+        One path for both overflow kinds. Clearing the capacity factor sends HybridEP dropless
+        and ncclEP into eager mode, neither of which can overflow a receive budget, and paged
+        stashing is off, so the retry cannot fail the same way twice.
+        """
         log_single_rank(
             logger,
             logging.INFO,
@@ -1377,6 +1819,18 @@ class PagedStashRunner:
             ):
                 mlp.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor = None
                 mlp.token_dispatcher.reset_over_budget()
+                mlp.token_dispatcher.invalidate_ep_bootstrap()
+        # Record the peak the dropped step needed while it is still valid
+        if self._required_recv_capacity is not None:
+            for mlp in self.moe_layers:
+                mlp.token_dispatcher.grow_ep_recv_capacity(self._required_recv_capacity)
+            log_single_rank(
+                logger,
+                logging.INFO,
+                f"NCCL EP: grew the receive capacity to {self._required_recv_capacity} tokens "
+                "per rank after the token drop; set moe_expert_rank_capacity_factor accordingly "
+                "to avoid the rerun cost.",
+            )
         if self.stash_manager.overflow is not None:
             self.stash_manager.overflow.zero_()
         if self.stash_manager.host_spill is not None:
@@ -1398,8 +1852,11 @@ class PagedStashRunner:
         if self.copy_main_params:
 
             def _try_copy_main_params(opt):
-                if isinstance(opt, DistributedOptimizer) and hasattr(
-                    opt, 'shard_fp32_from_float16_groups'
+                if (
+                    isinstance(opt, DistributedOptimizer)
+                    and hasattr(opt, 'shard_fp32_from_float16_groups')
+                    and opt.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+                    and opt.ddp_config.overlap_param_gather
                 ):
                     opt._copy_main_params_to_param_buffer()
 
@@ -1418,6 +1875,8 @@ class PagedStashRunner:
             self.forward_backward_func.reset_cuda_graph(
                 stage='training' if is_training else 'validation'
             )
+
+        nccl_ep_release_context()
 
         # Only drop page buffers on training fallback. Validation uses forward_only=True, so
         # paged_stash_reset disables the stash manager and eval forward never reads/writes the
@@ -1462,13 +1921,13 @@ class PagedStashRunner:
 
         training = not kwargs['forward_only']
         data_iterator = kwargs['data_iterator']
+        self._restore_full_iteration_paged_stash_replay_state(training)
         self._validate_te_whole_moe_graph_runtime(training, num_microbatches)
-        saved_moe_paged_stash = self.config.moe_paged_stash
+        saved_moe_paged_stash_values = [
+            (config, config.moe_paged_stash) for config in self._configs_to_sync_moe_paged_stash
+        ]
         num_tries = 0
         while True:
-            assert (
-                num_tries < 2
-            ), f"PagedStashRunner: num_tries {num_tries} exceeded max attempts!!!"
             num_tries += 1
             data_iterator, data_list = self.data_read(
                 data_iterator, model, training, num_microbatches
@@ -1502,17 +1961,35 @@ class PagedStashRunner:
                         mlp.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor = (
                             mlp.token_dispatcher.config.moe_expert_rank_capacity_factor
                         )
-                self._set_moe_paged_stash_all(saved_moe_paged_stash)
+                # Only after an actual rerun: rebootstrap NCCL EP
+                if num_tries > 1:
+                    for mlp in self.moe_layers:
+                        mlp.token_dispatcher.invalidate_ep_bootstrap()
+                    nccl_ep_release_context()
+                for config, value in saved_moe_paged_stash_values:
+                    config.moe_paged_stash = value
                 break
 
             # Overflow or over-budget: prepare_for_rerun clears capacity factor and paged stash.
             if overbudget_ranks > 0:
+                needed = (
+                    f" Peak receive capacity needed was {self._required_recv_capacity} tokens "
+                    "per rank."
+                    if self._required_recv_capacity is not None
+                    else ""
+                )
+                factor = (
+                    f" Set moe_expert_rank_capacity_factor >= "
+                    f"{self._required_capacity_factor:.2f} to avoid the rerun; it is not "
+                    "carried across a restart."
+                    if self._required_capacity_factor is not None
+                    else " Consider increasing moe_expert_rank_capacity_factor."
+                )
                 log_single_rank(
                     logger,
                     logging.INFO,
                     "Paged stash: token drop during MoE token dispatch (over budget) "
-                    f"on {overbudget_ranks} rank(s). "
-                    "Consider increasing moe_expert_rank_capacity_factor.",
+                    f"on {overbudget_ranks} rank(s).{needed}{factor}",
                 )
             if stash_overflow_ranks > 0:
                 log_single_rank(
@@ -1523,5 +2000,10 @@ class PagedStashRunner:
                     "Consider increasing moe_paged_stash_buffer_size_factor_cuda or "
                     "moe_paged_stash_buffer_size_factor_cpu.",
                 )
+            # Give up before rebuilding anything: the retry has already run, so another
+            # prepare_for_rerun would tear down and regrow the EP context on the way out.
+            assert (
+                num_tries < _MAX_RERUN_ATTEMPTS
+            ), f"PagedStashRunner: num_tries {num_tries} exceeded max attempts!!!"
             self.prepare_for_rerun(is_training=training)
         return result

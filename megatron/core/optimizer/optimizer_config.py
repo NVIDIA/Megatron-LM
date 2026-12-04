@@ -1,6 +1,8 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import fnmatch
+import logging
+import math
 import warnings
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Tuple, Union
@@ -8,6 +10,8 @@ from typing import Callable, Optional, Tuple, Union
 import torch
 
 from ..utils import is_te_min_version
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -136,6 +140,48 @@ class ParamKey:
         return False
 
 
+LAYER_WISE_PARAM_LAYOUTS = ("padded", "compact")
+
+
+def validate_layer_wise_param_layout(layout: str) -> None:
+    """Check the layout selected for LayerWise-managed parameters."""
+    if layout not in LAYER_WISE_PARAM_LAYOUTS:
+        raise ValueError(
+            f"layer_wise_param_layout must be one of {LAYER_WISE_PARAM_LAYOUTS}, got {layout!r}."
+        )
+
+
+def resolve_layer_wise_distributed_optimizer(
+    optimizer: str, use_distributed_optimizer: bool, use_layer_wise_distributed_optimizer: bool
+) -> Tuple[str, bool]:
+    """Resolve the requested optimizer to ``(optimizer_name, use_layer_wise)``.
+
+    This is the one rule for whether an optimizer runs as
+    :class:`LayerWiseDistributedOptimizer`; the CLI, config finalization and the optimizer
+    factory all apply it:
+
+    - ``'dist_<name>'`` is the deprecated spelling of ``'<name>'`` with the layer-wise
+      distributed optimizer.
+    - An optimizer other than ``'adam'`` and ``'sgd'`` combined with
+      ``use_distributed_optimizer=True`` runs layer-wise; for example Muon with the
+      distributed optimizer is the layer-wise distributed Muon.
+    - Otherwise ``use_layer_wise_distributed_optimizer`` is kept.
+
+    Raises:
+        ValueError: If ``'adam'`` or ``'sgd'`` requests the layer-wise distributed optimizer.
+    """
+    if optimizer.startswith('dist_'):
+        return optimizer[len('dist_') :], True
+    if optimizer in ('adam', 'sgd'):
+        if use_layer_wise_distributed_optimizer:
+            raise ValueError(
+                f"use_layer_wise_distributed_optimizer is not supported with optimizer="
+                f"{optimizer!r}; use use_distributed_optimizer=True instead."
+            )
+        return optimizer, False
+    return optimizer, bool(use_layer_wise_distributed_optimizer or use_distributed_optimizer)
+
+
 @dataclass
 class OptimizerConfig:
     """Configuration object for Megatron optimizers."""
@@ -162,6 +208,23 @@ class OptimizerConfig:
     weight_decay: float = 0.01
     """Weight decay coefficient for L2 regularization."""
 
+    rmsnorm_weight_decay_mult: Optional[float] = None
+    """Multiplier on scheduled global weight decay for RMSNorm gamma parameters.
+
+    ``None`` preserves the default weight-decay policy. Set to 1.0 for full decay,
+    0.5 for half decay, or 0.0 to disable decay on RMSNorm gamma. Must be finite and
+    nonnegative. When set, takes precedence over ``apply_wd_to_qk_layernorm`` for
+    RMSNorm gamma only; other parameters retain their existing policy.
+    """
+
+    embedding_min_norm: Optional[float] = None
+    """Trigger threshold for input word-embedding row L2 norms after an optimizer update.
+
+    Rows with nonzero norms below this value are rescaled to twice this value. Disabled when
+    ``None`` and requires the distributed optimizer. Exact-zero rows are left unchanged because
+    they have no direction along which to rescale.
+    """
+
     apply_wd_to_qk_layernorm: bool = False
     """If true, apply weight decay to qk layernorm as a special case."""
 
@@ -178,8 +241,9 @@ class OptimizerConfig:
     """If true, train with bf16 mixed precision training. Defaults to False."""
 
     reuse_grad_buf_for_mxfp8_param_ag: bool = False
-    """If true, reuse the grad buffer for param AG when using mxfp8 recipe. Should be 
-       set to True only when fp8_recipe is mxfp8 and fp8_param_gather is True."""
+    """Enable MXFP8 grad-buffer staging. The training CLI sets this for the MXFP8 recipe
+    with ``--fp8-param-gather`` outside FSDP. Compact LayerWise also borrows gradient
+    storage when ``overlap_param_gather`` is enabled."""
 
     params_dtype: torch.dtype = torch.float32
     """dtype used when intializing the weights. Defaults to torch.float32."""
@@ -268,7 +332,9 @@ class OptimizerConfig:
     ``muon_split_qkv``. Uniform head sizes use the batched Newton-Schulz implementation
     from the Emerging-Optimizers revision pinned in ``pyproject.toml``. By default, Muon
     orthogonalizes the Q, gate, K, and V projection matrices separately. MLA up-projections
-    are only split when ``muon_split_mla_qkv`` is also enabled."""
+    are only split when ``muon_split_mla_qkv`` is also enabled. Like the projection split, it
+    applies only when every tensor-parallel rank holds whole query groups; otherwise the local
+    weight is orthogonalized as a whole."""
 
     muon_split_mla_qkv: bool = False
     """Whether to split MLA up-projection weights (MLA, Absorbed MLA, and DSv4 hybrid attention
@@ -283,7 +349,8 @@ class OptimizerConfig:
     """The mode to use for the scale factor. Defaults to "spectral"."""
 
     muon_fp32_matmul_prec: str = "medium"
-    """The precision to use for the fp32 matmul. Defaults to "medium"."""
+    """PyTorch FP32 matmul precision for Newton-Schulz: "medium", "high", or "highest".
+    Use "highest" to retain full FP32 arithmetic. Defaults to "medium"."""
 
     muon_coefficient_type: str = "quintic"
     """Newton-Schulz coefficient type for the Muon optimizer. Valid types are discovered
@@ -292,13 +359,45 @@ class OptimizerConfig:
     muon_num_ns_steps: int = 5
     """The number of iteration steps to use in the Newton-Schulz iteration."""
 
-    muon_tp_mode: str = "blockwise"
-    """How to perform NS calculation for tensor parallel weights. For QKV weights,
-    ``distributed`` applies only to projection splits with complete local query groups; other
-    QKV layouts fall back to non-TP NS with a warning. Defaults to "blockwise"."""
+    muon_tp_mode: str = "duplicated"
+    """How to perform NS calculation for tensor parallel weights. "blockwise" orthogonalizes
+    each shard independently, which makes the update rule depend on the parallelism config;
+    "duplicated" and "distributed" both orthogonalize the whole matrix, so results do not
+    change as TP changes. "auto" select between duplicated and distributed mode per-weight for
+    dense weights. "layer_sharded" uses LayerShardedMuon instead of TensorParallelMuon:
+    each 2D weight is assigned one NS home rank in the (GTP_remat x TP) domain — i.e. the
+    GTP domain — all_to_all stages over the gtp_remat and tp groups assemble the complete
+    (P, Q) momentum on the home, the exact same full-matrix Newton-Schulz as duplicated
+    mode runs there with zero communication and zero redundancy, and reverse all_to_all
+    stages scatter the result back to the original shards. layer_sharded requires
+    optimizer='muon', the layer-wise distributed optimizer path and muon_split_qkv=False
+    (split-QKV Newton-Schulz is not implemented on the layer-sharded path); validate_run
+    checks all three. Defaults to "duplicated"."""
+
+    muon_use_syrk: bool = False
+    """Use the Triton SYRK kernel for the Gram matrix in Newton-Schulz iteration."""
 
     muon_extra_scale_factor: float = 1.0
     """Additional scale factor for the muon update."""
+
+    muon_ns_batch_size: int = 1
+    """Max number of same-shape matrices fused into one batched Newton-Schulz under
+    muon_tp_mode='layer_sharded', on each NS home or in a single-rank (GTP_remat x TP)
+    domain. MoE gives such a rank hundreds of identically shaped expert weights, where
+    the per-matrix loop is kernel-launch bound; batching trades transient memory for
+    fewer launches. Local NS inputs and updates are consumed one batch at a time. The
+    value is an upper bound per same-shape bucket, so a value above the matrix count
+    adds no memory. Batches of more than one use baddbmm instead of addmm and differ
+    from the per-matrix path by kernel-level rounding, so bitwise parity with duplicated
+    mode is lost; the default of 1 keeps the bit-exact path. Values > 1 require
+    emerging-optimizers >= 0.3.0."""
+
+    muon_concurrent_groups: bool = True
+    """Run each param group's layer-sharded pipeline (exchange + Newton-Schulz + update)
+    on its own CUDA stream so one group's compute fills another group's all_to_all stall.
+    Bitwise-neutral (op order within a group is unchanged), but the transient buffers of
+    all groups are live at once — disable (or lower muon_ns_batch_size) if peak memory is
+    tight. Only used when muon_tp_mode='layer_sharded'. Defaults to True."""
 
     muon_scalar_optimizer: str = 'adam'
     """Optimizer for nonlinear parameters (embeddings, biases, norms) when using muon.
@@ -335,16 +434,18 @@ class OptimizerConfig:
 
     use_layer_wise_distributed_optimizer: bool = False
     """Use :class:`LayerWiseDistributedOptimizer` for emerging optimizers (e.g. Muon).
-    When set via ``--use-distributed-optimizer`` with an emerging optimizer, the training
-    arguments layer sets this flag and resets ``use_distributed_optimizer`` to False so
-    that the standard distributed-optimizer path is not triggered."""
+    An emerging optimizer with ``use_distributed_optimizer=True`` resolves to this flag (see
+    :func:`resolve_layer_wise_distributed_optimizer`). Finalization preserves the requested
+    ``use_distributed_optimizer`` value; the factory selects the wrapper by optimizer name."""
 
-    use_layer_wise_param_layout: bool = False
-    """Layer-wise (Muon) optimizer only. When True, LayerWise-managed buffers use
-    the shard-aligned padded LayerWise param layout. When False (default), the compact decoupled
-    layout is selected: LayerWise-managed (Muon) buffers use a compact no-padding DDP layout with
-    all-reduce gradients and legacy whole-param ping-pong ownership + ``allgather_params``
-    param sync."""
+    layer_wise_param_layout: str = "padded"
+    """Buffer layout for the parameters the layer-wise optimizer updates whole on one rank.
+
+    ``padded`` keeps each tensor in one rank's shard. Gradients are reduce-scattered and
+    parameters are gathered in equal-size shards. ``compact`` eliminates shard padding
+    by all-reducing gradients and gathering each owner's whole tensors in uneven sizes.
+    The sibling DistributedOptimizer uses reduce-scatter in both cases. Both layouts
+    support the same ``torch_dist`` optimizer checkpoints."""
 
     overlap_param_gather: bool = False
     """If true, overlap param all-gather with forward compute. 
@@ -411,6 +512,10 @@ class OptimizerConfig:
 
     Disabled by default. Set a finite value to enable skip-on-large-grad behavior.
     """
+    dsa_indexer_clip_grad: Optional[float] = None
+    """Threshold for clipping DSA indexer gradients with an L2 norm taken separately from the
+    non-indexer gradients, which keep the ``clip_grad`` threshold. ``None`` clips every
+    parameter together under ``clip_grad``."""
 
     log_num_zeros_in_grad: bool = False
     """If true, calculate and log the number of zeros in gradient."""
@@ -428,7 +533,11 @@ class OptimizerConfig:
     """If true, enables CUDA graph for optimizer step."""
 
     def __post_init__(self):
-        """Check the validity of the config."""
+        """Resolve and check the chunked optimizer-state offload options at construction.
+
+        The remaining checks are explicit through validate(), validate_run() and validate_model().
+        Dtypes may still be the CLI strings here; finalize_optimizer_config() maps them later.
+        """
 
         used_deprecated_optimizer_state_offload = self.offload_optimizer_states
         if self.offload_optimizer_states:
@@ -450,6 +559,11 @@ class OptimizerConfig:
             0.0 <= self.optimizer_state_offload_fraction <= 1.0
         ), "optimizer_state_offload_fraction must be in [0.0, 1.0]"
 
+        if self.muon_split_qkv_per_head and not self.muon_split_qkv:
+            raise ValueError("muon_split_qkv_per_head requires muon_split_qkv=True.")
+        if self.muon_split_mla_qkv and not self.muon_split_qkv:
+            raise ValueError("muon_split_mla_qkv requires muon_split_qkv=True.")
+
         if self.chunked_optimizer_state_offload and self.optimizer_state_offload_fraction > 0.0:
             if used_deprecated_optimizer_state_offload:
                 assert self.optimizer == 'adam', (
@@ -470,11 +584,11 @@ class OptimizerConfig:
             ), "chunked optimizer state offload does not support optimizer CUDA graphs"
 
             if self.use_precision_aware_optimizer:
-                assert self.main_params_dtype == torch.float32, (
+                assert self.main_params_dtype in (torch.float32, 'fp32'), (
                     "chunked optimizer state offload with precision-aware optimizer requires "
                     "main_params_dtype=torch.float32"
                 )
-                supported_state_dtypes = (torch.float32, torch.bfloat16)
+                supported_state_dtypes = (torch.float32, torch.bfloat16, 'fp32', 'bf16')
                 assert self.exp_avg_dtype in supported_state_dtypes, (
                     "chunked optimizer state offload with precision-aware optimizer requires "
                     "exp_avg_dtype to be torch.float32 or torch.bfloat16"
@@ -486,12 +600,227 @@ class OptimizerConfig:
 
             if self.optimizer == 'muon':
                 assert (
-                    self.use_layer_wise_distributed_optimizer
+                    self.use_layer_wise_distributed_optimizer or self.use_distributed_optimizer
                 ), "Muon optimizer state offload requires LayerWiseDistributedOptimizer"
                 assert self.bf16, "Muon optimizer state offload currently requires bf16"
-                assert not self.use_layer_wise_param_layout, (
-                    "Muon optimizer state offload requires --use-layer-wise-param-layout to be "
-                    "disabled so the decoupled compact LayerWise DDP layout is used"
+            else:
+                assert not self.use_layer_wise_distributed_optimizer, (
+                    "Adam optimizer state offload does not support " "LayerWiseDistributedOptimizer"
+                )
+                assert (
+                    self.use_distributed_optimizer
+                ), "Adam optimizer state offload requires use_distributed_optimizer"
+
+    def validate(self) -> None:
+        """Check optimizer-local settings without modifying the config."""
+
+        if self.embedding_min_norm is not None and (
+            not math.isfinite(self.embedding_min_norm) or self.embedding_min_norm <= 0.0
+        ):
+            raise ValueError("embedding_min_norm must be a finite positive value")
+
+        if self.embedding_min_norm is not None and self.optimizer_cuda_graph:
+            raise ValueError("embedding_min_norm is not supported with optimizer_cuda_graph")
+
+        # HybridDeviceOptimizer keeps the authoritative master copy of offloaded parameters
+        # on the CPU and overwrites the GPU copy from it, which would undo the projection.
+        # Offload also requires the precision-aware optimizer, which has no FP32 master here.
+        if self.embedding_min_norm is not None and self.optimizer_cpu_offload:
+            raise ValueError("embedding_min_norm is not supported with optimizer CPU offload")
+
+        if self.rmsnorm_weight_decay_mult is not None and (
+            not math.isfinite(self.rmsnorm_weight_decay_mult)
+            or self.rmsnorm_weight_decay_mult < 0.0
+        ):
+            raise ValueError("rmsnorm_weight_decay_mult must be a finite nonnegative value")
+
+        if self.optimizer == 'dist_muon':
+            logger.warning(
+                "optimizer='dist_muon' is deprecated. "
+                "Use --optimizer muon --use-distributed-optimizer instead."
+            )
+
+        if self.lr is not None and self.min_lr is not None:
+            assert self.min_lr <= self.lr
+
+        if self.fp8_recipe == "mxfp8" and not self.reuse_grad_buf_for_mxfp8_param_ag:
+            warnings.warn(
+                "mxfp8 without reuse_grad_buf_for_mxfp8_param_ag uses significantly more GPU "
+                "memory; the training CLI enables it with --fp8-param-gather."
+            )
+
+        if self.reuse_grad_buf_for_mxfp8_param_ag and self.overlap_param_gather_with_optimizer_step:
+            raise ValueError(
+                "overlap_param_gather_with_optimizer_step is not supported with the MXFP8 "
+                "parameter all-gather through the grad buffer (--fp8-param-gather with mxfp8)."
+            )
+
+        if self.optimizer_cuda_graph:
+            assert not math.isfinite(
+                self.grad_norm_skip_threshold
+            ), 'Setting grad_norm_skip_threshold not supported with optimizer CUDA graph'
+
+        # finalize_optimizer_config() enables the layer-wise path for non-sgd/adam optimizers
+        # that use the distributed optimizer (or the deprecated dist_muon alias), so check the
+        # value it will produce, not only the pre-finalize flag.
+        will_be_layer_wise = self.uses_layer_wise_distributed_optimizer()
+
+        validate_layer_wise_param_layout(self.layer_wise_param_layout)
+        if self.layer_wise_param_layout == "compact" and not will_be_layer_wise:
+            raise ValueError(
+                "layer_wise_param_layout='compact' requires the layer-wise distributed "
+                "optimizer (e.g. Muon with use_distributed_optimizer=True). Got "
+                f"optimizer={self.optimizer!r}, "
+                f"use_distributed_optimizer={self.use_distributed_optimizer}."
+            )
+
+        if self.muon_tp_mode == 'layer_sharded':
+            # 'dist_muon' is the deprecated alias for muon + the layer-wise path.
+            if self.optimizer not in ('muon', 'dist_muon'):
+                raise ValueError(
+                    f"muon_tp_mode='layer_sharded' requires optimizer='muon' (got "
+                    f"{self.optimizer!r}); other optimizers, including adaptive_muon, do not "
+                    "implement layer sharding."
+                )
+            if not will_be_layer_wise:
+                raise ValueError(
+                    "muon_tp_mode='layer_sharded' requires the layer-wise distributed "
+                    "optimizer path (use_layer_wise_distributed_optimizer=True)."
+                )
+            if self.muon_split_qkv:
+                raise ValueError(
+                    "muon_tp_mode='layer_sharded' does not implement split-QKV Newton-Schulz; "
+                    "set muon_split_qkv=False."
+                )
+
+        # Dtypes may still be CLI strings here; finalize_optimizer_config maps them to torch.dtype.
+        fp32 = (torch.float32, 'fp32')
+        if self.use_precision_aware_optimizer:
+            assert (
+                self.optimizer == 'adam'
+            ), '--use-precision-aware-optimizer only supported with adam'
+
+            # Only the FusedAdam in TE and HybridDeviceOptimizer supports
+            # --use-precision-aware-optimizer.
+            # TODO: Remove this check when apex's FusedAdam is no longer used.
+            if not self.optimizer_cpu_offload:
+                try:
+                    import inspect
+
+                    # TODO: Move this below?
+                    from transformer_engine.pytorch.optimizers import FusedAdam as Adam
+
+                    adam_args = inspect.signature(Adam).parameters
+                    arg_names = [
+                        'master_weight_dtype',
+                        'exp_avg_dtype',
+                        'exp_avg_sq_dtype',
+                        'use_decoupled_grad',
+                    ]
+                    for name in arg_names:
+                        assert name in adam_args, (
+                            "Current FusedAdam of TE doesn't support "
+                            "--use-precision-aware-optimizer, please update TE version."
+                        )
+                except ImportError:
+                    raise RuntimeError(
+                        '--use-precision-aware-optimizer requires FusedAdam from '
+                        'TransformerEngine, but not found.'
+                    )
+        else:
+            assert (
+                self.main_grads_dtype in fp32
+            ), "main_grads_dtype can only be fp32 when not using precision-aware optimizer"
+            assert (
+                self.main_params_dtype in fp32
+            ), "main_params_dtype can only be fp32 when not using precision-aware optimizer"
+            assert (
+                self.exp_avg_dtype in fp32
+            ), "exp_avg_dtype can only be fp32 when not using precision-aware optimizer"
+            assert (
+                self.exp_avg_sq_dtype in fp32
+            ), "exp_avg_sq_dtype can only be fp32 when not using precision-aware optimizer"
+
+        # Optimizer CPU offload check
+        if self.optimizer_cpu_offload:
+            assert self.use_precision_aware_optimizer, (
+                "The optimizer cpu offload must be used in conjunction with "
+                "`--use-precision-aware-optimizer`, as the hybrid device optimizer reuses the "
+                "code path of this flag."
+            )
+            # The optimizer step graph replays fixed device addresses; offloaded optimizer
+            # state moves between host and device between steps and cannot be captured.
+            assert (
+                not self.optimizer_cuda_graph
+            ), "optimizer_cuda_graph requires the optimizer state to stay resident on the GPU."
+
+        # Chunked optimizer state offload. finalize_optimizer_config() resolves the deprecated
+        # offload_optimizer_states alias into chunked_optimizer_state_offload, so accept either
+        # form here.
+        used_deprecated_optimizer_state_offload = self.offload_optimizer_states
+        if self.offload_optimizer_states:
+            warnings.warn(
+                "offload_optimizer_states is deprecated; use "
+                "chunked_optimizer_state_offload instead. The deprecated option now enables "
+                "the replacement with its legacy-equivalent defaults: chunk size 0 and "
+                "offload fraction 1.0 unless those settings were explicitly changed.",
+                FutureWarning,
+                stacklevel=2,
+            )
+        chunked_optimizer_state_offload = (
+            self.chunked_optimizer_state_offload or self.offload_optimizer_states
+        )
+
+        assert (
+            self.optimizer_state_offload_chunk_size_mb >= 0
+        ), "optimizer_state_offload_chunk_size_mb must be non-negative"
+        assert (
+            0.0 <= self.optimizer_state_offload_fraction <= 1.0
+        ), "optimizer_state_offload_fraction must be in [0.0, 1.0]"
+
+        if chunked_optimizer_state_offload and self.optimizer_state_offload_fraction > 0.0:
+            # 'dist_muon' is the deprecated alias for muon + the layer-wise path.
+            is_muon = self.optimizer in ('muon', 'dist_muon')
+            if used_deprecated_optimizer_state_offload:
+                assert self.optimizer == 'adam', (
+                    "the deprecated --offload-optimizer-states alias currently supports only "
+                    "Adam; use --chunked-optimizer-state-offload for supported Muon offload"
+                )
+            else:
+                assert (
+                    self.optimizer == 'adam' or is_muon
+                ), "chunked optimizer state offload currently supports Adam and Muon"
+
+            assert (
+                not self.optimizer_cpu_offload
+            ), "chunked_optimizer_state_offload and optimizer_cpu_offload are mutually exclusive"
+            assert (
+                not self.optimizer_cuda_graph
+            ), "chunked optimizer state offload does not support optimizer CUDA graphs"
+
+            if self.use_precision_aware_optimizer:
+                assert self.main_params_dtype in fp32, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "main_params_dtype=torch.float32"
+                )
+                supported_state_dtypes = (torch.float32, torch.bfloat16, 'fp32', 'bf16')
+                assert self.exp_avg_dtype in supported_state_dtypes, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "exp_avg_dtype to be torch.float32 or torch.bfloat16"
+                )
+                assert self.exp_avg_sq_dtype in supported_state_dtypes, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "exp_avg_sq_dtype to be torch.float32 or torch.bfloat16"
+                )
+
+            if is_muon:
+                assert (
+                    will_be_layer_wise
+                ), "Muon optimizer state offload requires LayerWiseDistributedOptimizer"
+                assert self.bf16, "Muon optimizer state offload currently requires bf16"
+                assert self.layer_wise_param_layout == "compact", (
+                    "Muon optimizer state offload requires the compact LayerWise layout "
+                    "(--layer-wise-param-layout compact)"
                 )
             else:
                 assert not self.use_layer_wise_distributed_optimizer, (
@@ -501,88 +830,145 @@ class OptimizerConfig:
                     self.use_distributed_optimizer
                 ), "Adam optimizer state offload requires use_distributed_optimizer"
 
-        # The following condition is used to avoid repetition in distrib_optimizer.py.
-        # This is because in distrib_optimizer.py, the process to handle parameters are
-        # different for different training precision settings. FP8 cases require different
-        # handling while FP8 delayed scaling is an exception because the Adam optimizer in
-        # TransformerEngine supports it in the kernel computation.
-        # This is also the flag to determine the usage of param.grad or param.decoupled_grad
-        self.use_precision_aware_optimizer_no_fp8_or_ds_fp8 = (
+        if self.overlap_param_gather_with_optimizer_step:
+            assert self.use_distributed_optimizer, (
+                '--overlap-param-gather-with-optimizer-step only supported with '
+                'distributed optimizer'
+            )
+            assert (
+                self.overlap_param_gather
+            ), 'Must use --overlap-param-gather-with-optimizer-step with --overlap-param-gather'
+
+    def validate_run(
+        self,
+        *,
+        ddp_config: "DistributedDataParallelConfig",
+        use_torch_fsdp2: bool,
+        ckpt_format: str | None,
+    ) -> None:
+        """Check settings shared with DDP and checkpointing without modifying them."""
+        if self.optimizer_cpu_offload:
+            assert not ddp_config.fp8_param_gather or self.fp8_recipe == "delayed", (
+                "When `--fp8-param-gather` is enabled, the optimizer cpu offload "
+                "must be used in conjunction with `--fp8-recipe delayed`."
+            )
+
+        if self.overlap_param_gather:
+            # Explicit LayerWise selection and deprecated dist_* aliases also support overlap.
+            assert (
+                self.use_distributed_optimizer
+                or self.uses_layer_wise_distributed_optimizer()
+                or ddp_config.use_megatron_fsdp
+            ), (
+                '--overlap-param-gather requires the distributed optimizer, Megatron FSDP, '
+                'or the layer-wise distributed optimizer'
+            )
+            assert (
+                ddp_config.overlap_grad_reduce
+            ), 'Must use --overlap-param-gather with --overlap-grad-reduce'
+
+        if self.use_distributed_optimizer:
+            assert (
+                not use_torch_fsdp2
+            ), "--use-torch-fsdp2 is not supported with MCore's distributed optimizer"
+
+        if self.overlap_param_gather_with_optimizer_step:
+            assert ckpt_format == "torch", (
+                '--overlap-param-gather-with-optimizer-step not supported with '
+                'distributed checkpointing yet'
+            )
+
+        if ckpt_format == "torch" and self.uses_layer_wise_distributed_optimizer():
+            raise ValueError(
+                "--ckpt-format torch does not save the state of the DistributedOptimizer that the "
+                "LayerWise layouts chain next to the layer-wise optimizer. Use "
+                "--ckpt-format torch_dist."
+            )
+
+    def validate_model(
+        self, *, moe_single_grouped_weight: bool, virtual_pipeline_model_parallel_size: int | None
+    ) -> None:
+        """Check model-dependent constraints at the native or legacy model boundary."""
+        will_be_layer_wise = self.uses_layer_wise_distributed_optimizer()
+        assert not (will_be_layer_wise and moe_single_grouped_weight), (
+            "The LayerWise distributed optimizer does not support --moe-single-grouped-weight: "
+            "Muon semantics for a single grouped [E, N, K] expert weight are not defined. "
+            "Disable --moe-single-grouped-weight or use Adam/DistributedOptimizer."
+        )
+
+        if self.overlap_param_gather_with_optimizer_step:
+            assert virtual_pipeline_model_parallel_size is not None, (
+                '--overlap-param-gather-with-optimizer-step only supported with '
+                'interleaved pipeline parallelism'
+            )
+
+    def uses_layer_wise_distributed_optimizer(self) -> bool:
+        """Whether this config runs as LayerWiseDistributedOptimizer, before or after
+        :meth:`finalize_optimizer_config` (see :func:`resolve_layer_wise_distributed_optimizer`).
+        """
+        return resolve_layer_wise_distributed_optimizer(
+            self.optimizer,
+            self.use_distributed_optimizer,
+            self.use_layer_wise_distributed_optimizer,
+        )[1]
+
+    @property
+    def use_precision_aware_optimizer_no_fp8_or_ds_fp8(self) -> bool:
+        """Whether decoupled grads / precision-aware handling applies outside FP8 (except delayed).
+
+        The following condition is used to avoid repetition in distrib_optimizer.py.
+        This is because in distrib_optimizer.py, the process to handle parameters are
+        different for different training precision settings. FP8 cases require different
+        handling while FP8 delayed scaling is an exception because the Adam optimizer in
+        TransformerEngine supports it in the kernel computation.
+        This is also the flag to determine the usage of param.grad or param.decoupled_grad
+        Derived on access so configs built directly (without finalize_optimizer_config) work.
+        """
+        return bool(
             self.use_precision_aware_optimizer
             and (
-                self.main_params_dtype != torch.float32
+                self.main_params_dtype not in (torch.float32, 'fp32')
                 or (self.fp8_recipe is None or self.fp8_recipe == "delayed")
                 or self.optimizer_cpu_offload
             )
         )
 
-        if self.fp8_recipe == "mxfp8":
-            if not self.reuse_grad_buf_for_mxfp8_param_ag:
-                warnings.warn(
-                    "mxfp8 without using reuse_grad_buf_for_mxfp8_param_ag and fp8_param_gather"
-                    "will use significant amount additional GPU memory."
-                    "Setting --reuse-grad-buf-for-mxfp8-param-ag and --fp8-param-gather is "
-                    "recommended for mxfp8 training."
-                )
+    def finalize_optimizer_config(self) -> None:
+        """Resolve dtypes, derived flags and optimizer aliases once the config is validated."""
+        # Map string data-type to torch.dtype.
+        dtype_map = {
+            'fp32': torch.float32,
+            'bf16': torch.bfloat16,
+            'fp16': torch.float16,
+            'fp8': torch.uint8,
+            'auto': None,
+            None: None,
+        }
+        map_dtype = lambda d: d if isinstance(d, torch.dtype) else dtype_map[d]
 
-        if self.reuse_grad_buf_for_mxfp8_param_ag and self.overlap_param_gather_with_optimizer_step:
-            raise ValueError(
-                "overlap_param_gather_with_optimizer_step is not supported with "
-                "reuse_grad_buf_for_mxfp8_param_ag."
+        self.main_grads_dtype = map_dtype(self.main_grads_dtype)
+        self.main_params_dtype = map_dtype(self.main_params_dtype)
+        self.exp_avg_dtype = map_dtype(self.exp_avg_dtype)
+        self.exp_avg_sq_dtype = map_dtype(self.exp_avg_sq_dtype)
+
+        if self.use_precision_aware_optimizer and not is_te_min_version("2.1.0"):
+            self.store_param_remainders = False
+
+        # Resolve the deprecated optimizer-state offload alias; validate() warns about it and
+        # checks the resulting chunked_optimizer_state_offload configuration.
+        if self.offload_optimizer_states:
+            self.chunked_optimizer_state_offload = True
+            self.offload_optimizer_states = False
+
+        # Resolve the optimizer name and LayerWise wrapper while preserving the requested
+        # distributed-optimizer setting. The factory routes emerging optimizers separately.
+        self.optimizer, self.use_layer_wise_distributed_optimizer = (
+            resolve_layer_wise_distributed_optimizer(
+                self.optimizer,
+                self.use_distributed_optimizer,
+                self.use_layer_wise_distributed_optimizer,
             )
-
-        if self.use_precision_aware_optimizer:
-            assert (
-                self.optimizer == 'adam'
-            ), '--use-precision-aware-optimizer only supported with adam'
-            assert (
-                self.use_distributed_optimizer
-            ), '--use-precision-aware-optimizer only supported with distributed optimizer'
-
-            if not is_te_min_version("2.1.0"):
-                self.store_param_remainders = False
-
-            # Only the FusedAdam in TE and HybridDeviceOptimizer supports
-            # --use-precision-aware-optimizer.
-            # TODO: Remove this check when apex's FusedAdam is no longer used.
-            if self.optimizer_cpu_offload:
-                return
-            try:
-                import inspect
-
-                # TODO: Move this below?
-                from transformer_engine.pytorch.optimizers import FusedAdam as Adam
-
-                adam_args = inspect.signature(Adam).parameters
-                arg_names = [
-                    'master_weight_dtype',
-                    'exp_avg_dtype',
-                    'exp_avg_sq_dtype',
-                    'use_decoupled_grad',
-                ]
-                for name in arg_names:
-                    assert name in adam_args, (
-                        "Current FusedAdam of TE doesn't support --use-precision-aware-optimizer, "
-                        "please update TE version."
-                    )
-            except ImportError:
-                raise RuntimeError(
-                    '--use-precision-aware-optimizer requires FusedAdam from TransformerEngine, '
-                    'but not found.'
-                )
-        else:
-            assert (
-                self.main_grads_dtype == torch.float32
-            ), "main_grads_dtype can only be fp32 when not using precision-aware optimizer"
-            assert (
-                self.main_params_dtype == torch.float32
-            ), "main_params_dtype can only be fp32 when not using precision-aware optimizer"
-            assert (
-                self.exp_avg_dtype == torch.float32
-            ), "exp_avg_dtype can only be fp32 when not using precision-aware optimizer"
-            assert (
-                self.exp_avg_sq_dtype == torch.float32
-            ), "exp_avg_sq_dtype can only be fp32 when not using precision-aware optimizer"
+        )
 
 
 # Backward-compatible aliases (deprecated; use OptimizerConfig directly).

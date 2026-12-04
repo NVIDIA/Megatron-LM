@@ -1,15 +1,20 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-import functools
+
 import math
-from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 
 from megatron.core import parallel_state
-from megatron.core.extensions.transformer_engine import HAVE_TE
+from megatron.core.extensions.transformer_engine import (
+    HAVE_TE,
+    TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
+    te_supports_deterministic_moe_aux_loss,
+)
 from megatron.core.fp4_utils import get_fp4_align_size
 from megatron.core.fp8_utils import get_fp8_align_size
+from megatron.core.inference.moe.sigmoid_topk import HAVE_TRITON as HAVE_SIGMOID_TOPK_KERNEL
+from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, sigmoid_topk_routing
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import (
     get_cuda_rng_tracker,
@@ -17,8 +22,13 @@ from megatron.core.tensor_parallel import (
     get_expert_parallel_rng_tracker_name,
 )
 from megatron.core.tensor_parallel.mappings import reduce_from_tensor_model_parallel_region
-from megatron.core.transformer.cuda_graphs import is_graph_capturing
-from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+    is_batch_invariant_mode_enabled,
+)
+from megatron.core.transformer.moe.batch_invariant import (
+    build_inverse_permutation_map as build_batch_invariant_inverse_permutation_map,
+)
+from megatron.core.transformer.moe.batch_invariant import unpermute as batch_invariant_unpermute
 from megatron.core.transformer.moe.moe_logging import (
     get_moe_metrics_tracker,
     get_moe_overload_factor_tracker,
@@ -53,11 +63,11 @@ else:
         fused_sort_chunks_by_index,
         fused_sort_chunks_by_index_with_probs,
         fused_topk_with_score_function,
+        fused_topk_with_score_function_supports_topk_indices,
         fused_unpermute,
         te_general_gemm,
-    ) = (None, None, None, None, None, None, None, None, None, None)
+    ) = (None, None, None, None, None, None, None, None, False, None, None)
     fused_topk_with_score_function_supports_qb = False
-    fused_topk_with_score_function_supports_topk_indices = False
 
 
 def switch_load_balancing_loss_func(
@@ -69,6 +79,7 @@ def switch_load_balancing_loss_func(
     moe_aux_loss_coeff: float,
     fused: bool = False,
     padding_mask: Optional[torch.Tensor] = None,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """Calculate the auxiliary loss for load balancing.
     Refer to the Switch Transformer (https://arxiv.org/abs/2101.03961)
@@ -121,6 +132,7 @@ def switch_load_balancing_loss_func(
         padding_mask (torch.Tensor, optional): Boolean mask indicating non-padding tokens.
                                                Shape in [num_tokens]. True for valid tokens,
                                                False for padding tokens. Defaults to None.
+        deterministic (bool): Require deterministic fused loss execution.
 
     Returns:
         torch.Tensor: The auxiliary loss for load balancing.
@@ -147,6 +159,14 @@ def switch_load_balancing_loss_func(
     if fused:
         if not HAVE_TE or fused_moe_aux_loss is None:
             raise ValueError("fused_moe_aux_loss is not available. Please install TE >= 2.7.0.")
+        supports_deterministic = te_supports_deterministic_moe_aux_loss()
+        if deterministic and not supports_deterministic:
+            raise ValueError(
+                "Deterministic fused MoE auxiliary loss requires Transformer Engine with "
+                "fused_moe_aux_loss(deterministic=...) support. Upgrade Transformer Engine "
+                "or set moe_router_aux_loss_fusion=False (--no-moe-router-aux-loss-fusion)."
+            )
+        deterministic_kwargs = {"deterministic": deterministic} if supports_deterministic else {}
         return fused_moe_aux_loss(
             probs=probs,
             tokens_per_expert=tokens_per_expert,
@@ -154,6 +174,7 @@ def switch_load_balancing_loss_func(
             topk=topk,
             num_experts=num_experts,
             coeff=moe_aux_loss_coeff,
+            **deterministic_kwargs,
         )
 
     aggregated_probs_per_expert = probs.sum(dim=0)
@@ -220,6 +241,44 @@ def sinkhorn(cost: torch.Tensor, tol: float = 0.0001) -> torch.Tensor:
     return d1 * cost * d0.unsqueeze(1)
 
 
+def qb_dual_update(
+    scores: torch.Tensor, k: int, beta: torch.Tensor, update_beta: bool = True
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Dual coordinate-descent quantile-balancing routing assignment.
+
+    Picks the top-k experts per token from ``scores - beta``. When ``update_beta`` is
+    True, also returns the raw column quantile of ``scores`` that drives each expert
+    toward ``m * k / n`` tokens.
+
+    Args:
+        scores (torch.Tensor): Scores of shape ``[m, n]`` (tokens, experts).
+        k (int): Experts to select per token.
+        beta (torch.Tensor): Current per-expert bias of shape ``[n]``.
+        update_beta (bool): If False, return ``beta`` unchanged (eval/inference).
+
+    Returns:
+        Tuple[torch.Tensor, torch.Tensor]: indices of shape ``[m, k]`` and either
+        ``beta`` (when ``update_beta`` is False) or the column quantile ``[n]``.
+    """
+    num_tokens, num_experts = scores.shape
+
+    topk_result = (scores - beta).topk(k + 1, dim=1)
+    indices = topk_result.indices[:, :-1]
+
+    if not update_beta:
+        return indices, beta
+
+    assert (num_tokens * k) % num_experts == 0, (
+        "Quantile balancing requires the number of routed assignments "
+        f"({num_tokens} tokens * top-{k}) to be divisible by "
+        f"{num_experts} experts."
+    )
+    col_target = num_tokens * k // num_experts
+    alpha = topk_result.values[:, -1:]
+    beta_local = (scores - alpha).topk(col_target + 1, dim=0).values[-1].contiguous()
+    return indices, beta_local
+
+
 def get_capacity(
     num_tokens: int, num_experts: int, capacity_factor: float, min_capacity: Optional[int] = None
 ) -> int:
@@ -243,19 +302,25 @@ def get_capacity(
 
 def get_tokens_per_expert_and_token_count(
     routing_map: torch.Tensor,
-    reduce_group: torch.distributed.ProcessGroup,
-    reduce_groups: Optional[Sequence[torch.distributed.ProcessGroup]] = None,
+    reduce_group: Union[torch.distributed.ProcessGroup, Tuple[torch.distributed.ProcessGroup, ...]],
     topk: int = None,
     with_padding_mask: bool = False,
+    *,
+    reduce_groups: Optional[Sequence[torch.distributed.ProcessGroup]] = None,
 ) -> Tuple[torch.Tensor, Union[int, torch.Tensor], Union[int, torch.Tensor]]:
     """
     Compute global_tokens_per_expert, local_num_tokens and total_num_tokens with padding mask.
+
+    ``reduce_group`` accepts one group or an ordered tuple of orthogonal groups
+    (for example runtime CP followed by TP). The single-group positional API is preserved.
     """
     local_tokens_per_expert = routing_map.sum(dim=0)
     if reduce_groups is None:
-        reduce_groups = (reduce_group,)
+        reduce_groups = reduce_group if isinstance(reduce_group, tuple) else (reduce_group,)
 
-    global_tokens_per_expert = local_tokens_per_expert
+    # The reduction all-reduces contiguous tensors in place; reduce a copy so
+    # local_tokens_per_expert keeps this rank's counts for local_num_tokens below.
+    global_tokens_per_expert = local_tokens_per_expert.clone()
     reduce_world_size = 1
     for group in reduce_groups:
         global_tokens_per_expert = reduce_from_tensor_model_parallel_region(
@@ -319,10 +384,16 @@ class MoEAuxLossAutoScaler(torch.autograd.Function):
             scale (torch.Tensor): The scale value to set. Please ensure that the scale passed in
                                   matches the scale of the main_loss.
         """
-        if MoEAuxLossAutoScaler.main_loss_backward_scale is None:
+        current = MoEAuxLossAutoScaler.main_loss_backward_scale
+        if current is None:
             MoEAuxLossAutoScaler.main_loss_backward_scale = scale
+        elif current.numel() == 1 and scale.numel() == 1:
+            # A backward that ran before the first scale was set (the eager passes of a CUDA
+            # graph capture at the first iteration) created the default as a 0-dim tensor, and
+            # a captured backward keeps its address; the training loop's scale has shape [1].
+            current.copy_(scale.detach().reshape(current.shape))
         else:
-            MoEAuxLossAutoScaler.main_loss_backward_scale.copy_(scale)
+            current.copy_(scale)
 
 
 def permute(
@@ -334,6 +405,7 @@ def permute(
     drop_and_pad: bool = False,
     tokens_per_expert: Optional[torch.Tensor] = None,
     align_size: int = 0,
+    return_batch_invariant_inverse_map: bool = False,
 ) -> Tuple[
     torch.Tensor,
     Optional[torch.Tensor],
@@ -366,6 +438,8 @@ def permute(
         tokens_per_expert (torch.Tensor, optional): Tensor of shape `[num_experts]` containing
                                                     actual token counts per expert.
         align_size (int, optional): The alignment size for the input tensor for fp8 or fp4.
+        return_batch_invariant_inverse_map (bool, optional): Return a fixed-shape
+            batch-invariant inverse map in the `pad_offsets` slot for graph-safe unpermute.
 
     Returns:
         Tuple[
@@ -378,6 +452,10 @@ def permute(
             The permuted tokens, (optional) permuted probs, sorted indices,
             (optional) pad_offsets, (optional) padded_tokens_per_expert.
     """
+    if return_batch_invariant_inverse_map:
+        assert not fused, "batch-invariant MoE permute requires the unfused path"
+        assert not drop_and_pad, "batch-invariant MoE supports dynamic dropless routing only"
+
     if fused and probs is None:
         if not HAVE_TE or fused_permute is None:
             raise ValueError("fused_permute is not available. Please install TE >= 2.1.0.")
@@ -412,6 +490,7 @@ def permute(
     num_tokens, hidden = tokens.shape
     num_experts = routing_map.shape[1]
     permuted_probs = None
+    batch_invariant_inverse_map = None
     if drop_and_pad and not (num_out_tokens is None):
         capacity = num_out_tokens // num_experts
         assert not routing_map.requires_grad
@@ -438,6 +517,7 @@ def permute(
         assert (
             num_out_tokens is not None
         ), "num_out_tokens is required for the argsort-based permute"
+        routing_map_for_inverse = routing_map
 
         # mask [num_tokens, num_experts] -> [num_experts, num_tokens]
         routing_map = routing_map.bool().T.contiguous()
@@ -452,10 +532,21 @@ def permute(
         if probs is not None:
             permuted_probs = probs.T.contiguous().reshape(-1)[flat_sorted]
 
+        if return_batch_invariant_inverse_map:
+            batch_invariant_inverse_map = build_batch_invariant_inverse_permutation_map(
+                routing_map_for_inverse, flat_sorted, sorted_indices, num_out_tokens
+            )
+
     # use the mapping to permute the tokens
     permuted_input = tokens.index_select(0, sorted_indices)
 
-    return permuted_input, permuted_probs, sorted_indices, None, tokens_per_expert
+    return (
+        permuted_input,
+        permuted_probs,
+        sorted_indices,
+        batch_invariant_inverse_map,
+        tokens_per_expert,
+    )
 
 
 def unpermute(
@@ -467,6 +558,8 @@ def unpermute(
     fused: bool = False,
     drop_and_pad: bool = False,
     pad_offsets: Optional[torch.Tensor] = None,
+    batch_invariant_inverse_map: Optional[torch.Tensor] = None,
+    ep_invariant_combine: bool = False,
 ) -> torch.Tensor:
     """
     Restore the original order of tokens after permutation. If probs are provided, it
@@ -492,10 +585,22 @@ def unpermute(
             Tensor of per-expert cumulative padding offsets used to remove padding added
             during permutation. This is the fourth output of `moe_permute_and_pad_with_probs`
             and is required when unpermuting padded outputs. Defaults to None.
+        batch_invariant_inverse_map (torch.Tensor, optional): Fixed-shape
+            `[2, num_tokens, topk]` map from token/top-k slot to permuted row and
+            global expert id. Used by batch-invariant CUDA graph paths.
+        ep_invariant_combine (bool, optional): Under batch-invariant mode, sum each
+            token's expert rows over the fixed combine tree of ``ep_invariant_combine``
+            so the result does not depend on the expert-parallel size
+            (``moe_ep_invariant_combine``).
 
     Returns:
         torch.Tensor: The tokens restored to their original order.
     """
+    batch_invariant_mode = is_batch_invariant_mode_enabled()
+    if batch_invariant_mode:
+        assert not fused, "batch-invariant MoE unpermute requires the unfused path"
+        assert not drop_and_pad, "batch-invariant MoE supports dynamic dropless routing only"
+
     if fused:
         if not HAVE_TE or fused_unpermute is None:
             raise ValueError("fused_unpermute is not available. Please install TE >= 2.1.0.")
@@ -508,6 +613,20 @@ def unpermute(
             merging_probs=probs,
             restore_shape=restore_shape,
             **extra_kwargs,
+        )
+
+    if batch_invariant_mode:
+        assert routing_map is not None, "batch-invariant MoE unpermute requires routing_map"
+        assert (
+            batch_invariant_inverse_map is not None
+        ), "batch-invariant MoE unpermute requires the AllToAll inverse map"
+        return batch_invariant_unpermute(
+            permuted_tokens,
+            restore_shape,
+            probs=probs,
+            num_experts=routing_map.size(1),
+            inverse_map=batch_invariant_inverse_map,
+            ep_invariant=ep_invariant_combine,
         )
 
     _, hidden = restore_shape
@@ -546,9 +665,6 @@ def unpermute(
     if torch.are_deterministic_algorithms_enabled():
         # Use index_add which is deterministic when deterministic algorithms are enabled
         # and is CUDA graph compatible
-        output_tokens = torch.zeros(
-            restore_shape, dtype=permuted_tokens.dtype, device=permuted_tokens.device
-        )
         # index_add is deterministic when torch.use_deterministic_algorithms(True) is set
         # and is CUDA graph compatible unlike scatter_add
         output_tokens.index_add_(0, sorted_indices, permuted_tokens)
@@ -557,7 +673,14 @@ def unpermute(
         output_tokens.scatter_add_(
             0, sorted_indices.unsqueeze(1).expand(-1, hidden), permuted_tokens
         )
-    return output_tokens.to(dtype=input_dtype)
+    out = output_tokens.to(dtype=input_dtype)
+    # Explicitly release intermediate tensor references to enable CUDA
+    # caching allocator to reclaim memory immediately during full
+    # recomputation. Without this, scatter_add_/index_add_ autograd
+    # references prevent GC until the next training iteration.
+    # See: https://github.com/NVIDIA/Megatron-LM/issues/3221
+    del output_tokens, permuted_tokens, sorted_indices
+    return out
 
 
 def sort_chunks_by_idxs(
@@ -679,8 +802,10 @@ def pad_routing_map(routing_map: torch.Tensor, pad_multiple: int) -> torch.Tenso
     Returns:
         torch.Tensor: The padded routing map of shape [num_tokens, num_experts].
     """
-    # Transpose to [num_experts, num_tokens] for easier row-wise operations
-    routing_map = routing_map.transpose(0, 1)  # [num_experts, num_tokens]
+    # Work on a copy because fused router autograd saves the returned routing
+    # map for backward. Padding a transposed view in place would increment the
+    # saved tensor's version counter and make backward fail.
+    routing_map = routing_map.clone().transpose(0, 1)  # [num_experts, num_tokens]
 
     # Calculate how many tokens need to be padded for each expert
     num_ones = routing_map.sum(dim=1)
@@ -698,6 +823,107 @@ def pad_routing_map(routing_map: torch.Tensor, pad_multiple: int) -> torch.Tenso
     return routing_map
 
 
+class _BatchInvariantSigmoidTopK(torch.autograd.Function):
+    """Sigmoid top-k routing whose forward is the Triton kernel and whose backward is eager.
+
+    The forward returns the kernel's probabilities, so training sees exactly the values
+    the inference engine computes. The backward differentiates the reference formula
+    (s_j / (sum_i s_i + 1e-20)) * scaling_factor, with s = sigmoid(logits), at the
+    kernel's indices; the expert bias only selects experts and receives no gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, logits, expert_bias, topk, scaling_factor):
+        """Route with the kernel; returns probs [tokens, topk] and int64 indices."""
+        # The backward always normalizes; the reference leaves top-1 scores unnormalized.
+        assert topk > 1, "the batch-invariant sigmoid top-k path requires topk > 1"
+        probs, top_indices = sigmoid_topk_routing(
+            logits, expert_bias, topk, scaling_factor, batch_invariant=True
+        )
+        ctx.mark_non_differentiable(top_indices)
+        ctx.save_for_backward(logits, top_indices)
+        ctx.scaling_factor = scaling_factor
+        return probs, top_indices
+
+    @staticmethod
+    def backward(ctx, grad_probs, _grad_indices):
+        """Gradient of the reference formula at the kernel's indices."""
+        logits, top_indices = ctx.saved_tensors
+        with torch.enable_grad():
+            x = logits.detach().requires_grad_()
+            scores = torch.sigmoid(x).gather(1, top_indices)
+            probs = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
+            if ctx.scaling_factor:
+                probs = probs * ctx.scaling_factor
+            (grad_logits,) = torch.autograd.grad(probs, x, grad_probs)
+        return grad_logits, None, None, None
+
+
+def _use_batch_invariant_sigmoid_topk(
+    logits, topk, score_function, expert_bias, use_pre_softmax, num_groups, group_topk
+) -> bool:
+    """Whether batch-invariant routing runs the Triton sigmoid top-k kernel.
+
+    The kernel computes each row independently with a launch configuration that does
+    not depend on the number of tokens, so it is batch invariant. Training and inference
+    both reach it through topk_routing_with_score_function, so the two sides compute
+    the same routing bit for bit.
+    """
+    return (
+        is_batch_invariant_mode_enabled()
+        and HAVE_SIGMOID_TOPK_KERNEL
+        and score_function == "sigmoid"
+        # Top-1 keeps unnormalized scores in the reference, which this path does not.
+        and topk > 1
+        and expert_bias is not None
+        and not use_pre_softmax
+        and num_groups is None
+        and group_topk is None
+        and logits.is_cuda
+        and logits.dtype == torch.float32
+        and is_sigmoid_topk_supported(logits.shape[-1], topk)
+    )
+
+
+def accumulate_qb_histogram(
+    scores: torch.Tensor,
+    cutoff: torch.Tensor,
+    qb_histogram: torch.Tensor,
+    qb_bin_bounds: torch.Tensor,
+    valid_mask: Optional[torch.Tensor] = None,
+) -> None:
+    """Add one K3 Quantile Balancing margin sample per (token, expert) to ``qb_histogram``.
+
+    Args:
+        scores (torch.Tensor): Unbiased routing scores, shape [num_tokens, num_experts].
+        cutoff (torch.Tensor): Biased score of each token's (topk+1)-th expert, shape
+                               [num_tokens, 1]; ``cutoff - score`` is the margin that is binned.
+        qb_histogram (torch.Tensor): Caller-owned int32 histogram, shape [num_experts, num_bins].
+        qb_bin_bounds (torch.Tensor): FP32 lower and upper margin bounds, shape [2].
+        valid_mask (torch.Tensor, optional): Boolean mask over tokens, True = count the token.
+                                             Padded packed-sequence slots pass False so they
+                                             do not contribute samples. Defaults to all tokens.
+    """
+    with torch.no_grad():
+        num_experts = scores.shape[1]
+        num_bins = qb_histogram.shape[1]
+        lower, upper = qb_bin_bounds.unbind()
+        bin_indices = torch.floor(
+            (cutoff - scores.detach() - lower) * (num_bins / (upper - lower))
+        ).to(torch.int64)
+        bin_indices.clamp_(0, num_bins - 1)
+        expert_offsets = (
+            torch.arange(num_experts, device=scores.device, dtype=torch.int64) * num_bins
+        )
+        flat_indices = (bin_indices + expert_offsets).reshape(-1)
+        if valid_mask is None:
+            src = torch.ones_like(flat_indices, dtype=torch.int32)
+        else:
+            # Static-shape alternative to gathering the valid rows: padded tokens add 0.
+            src = valid_mask.to(torch.int32).unsqueeze(1).expand(-1, num_experts).reshape(-1)
+        qb_histogram.view(-1).scatter_add_(0, flat_indices, src)
+
+
 def topk_routing_with_score_function(
     logits: torch.Tensor,
     topk: int,
@@ -713,6 +939,9 @@ def topk_routing_with_score_function(
     qb_histogram: Optional[torch.Tensor] = None,
     qb_bin_bounds: Optional[torch.Tensor] = None,
     topk_indices: Optional[torch.Tensor] = None,
+    precomputed_indices: Optional[torch.Tensor] = None,
+    allow_batch_invariant_sigmoid_topk: bool = True,
+    qb_valid_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute the routing probabilities and map for top-k selection with score function.
 
@@ -743,6 +972,18 @@ def topk_routing_with_score_function(
                                                 K3 Quantile Balancing histogram bounds.
         topk_indices (torch.Tensor, optional): Optional dense top-k index output buffer with shape
                                                [num_tokens, topk]. Only used by the fused TE path.
+        precomputed_indices (torch.Tensor, optional): Top-k indices [num_tokens, topk]
+                                       selected by the caller. When given, the score function's
+                                       own top-k is bypassed and probs are computed at these
+                                       indices (e.g. for quantile balancing). Defaults to None.
+        allow_batch_invariant_sigmoid_topk (bool): Allow the batch-invariant Triton sigmoid top-k
+            optimization. Set False when routing must keep the reference implementation across
+            passes. Defaults to True.
+        qb_valid_mask (torch.Tensor, optional): Boolean mask with shape [num_tokens], True for
+                                                real tokens. Padded packed-sequence slots are
+                                                routed like any other token but are left out of
+                                                the Quantile Balancing histogram. Requires
+                                                qb_histogram/qb_bin_bounds. Defaults to None.
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]:
@@ -762,6 +1003,9 @@ def topk_routing_with_score_function(
     """
     assert logits.dim() == 2, f"Expected 2D logits [num_tokens, num_experts], got {logits.dim()}."
     num_tokens, num_experts = logits.shape
+    assert not (
+        fused and precomputed_indices is not None
+    ), "precomputed_indices is not supported with the fused top-k score function."
     use_quantile_balancing = qb_histogram is not None or qb_bin_bounds is not None
     if use_quantile_balancing and (qb_histogram is None or qb_bin_bounds is None):
         raise ValueError("qb_histogram and qb_bin_bounds must be provided together.")
@@ -778,6 +1022,8 @@ def topk_routing_with_score_function(
             raise ValueError("Quantile Balancing does not support group-limited routing.")
         if router_replay is not None:
             raise ValueError("Quantile Balancing does not support router replay.")
+        if precomputed_indices is not None:
+            raise ValueError("Histogram Quantile Balancing computes its own top-(k+1).")
         if qb_histogram.dim() != 2 or qb_histogram.shape[0] != num_experts:
             raise ValueError(
                 "qb_histogram must have shape [num_experts, num_bins], got "
@@ -787,6 +1033,14 @@ def topk_routing_with_score_function(
             raise ValueError("qb_histogram must have dtype torch.int32.")
         if qb_bin_bounds.shape != (2,) or qb_bin_bounds.dtype != torch.float32:
             raise ValueError("qb_bin_bounds must be an FP32 tensor with shape [2].")
+    if qb_valid_mask is not None:
+        if not use_quantile_balancing:
+            raise ValueError("qb_valid_mask requires qb_histogram and qb_bin_bounds.")
+        if qb_valid_mask.dtype != torch.bool or qb_valid_mask.shape != (num_tokens,):
+            raise ValueError(
+                "qb_valid_mask must be a bool tensor with shape [num_tokens], got "
+                f"{qb_valid_mask.dtype} {tuple(qb_valid_mask.shape)}."
+            )
     if fused:
         if not HAVE_TE or fused_topk_with_score_function is None:
             raise ValueError(
@@ -814,14 +1068,45 @@ def topk_routing_with_score_function(
                     "Balancing histogram outputs. Upgrade Transformer Engine or disable "
                     "moe_router_fusion."
                 )
-            kwargs.update(
-                qb_histogram=qb_histogram,
-                qb_bin_bounds=qb_bin_bounds,
-                qb_histogram_mode="fused_atomic",
-            )
+            if qb_valid_mask is None:
+                kwargs.update(
+                    qb_histogram=qb_histogram,
+                    qb_bin_bounds=qb_bin_bounds,
+                    qb_histogram_mode="fused_atomic",
+                )
         if fused_topk_with_score_function_supports_topk_indices and topk_indices is not None:
             kwargs["topk_indices"] = topk_indices
-        return fused_topk_with_score_function(**kwargs)
+        outputs = fused_topk_with_score_function(**kwargs)
+        if use_quantile_balancing and qb_valid_mask is not None:
+            # The fused kernel's atomic histogram has no token mask, so with padded
+            # packed-sequence slots the margin samples are recomputed here for the
+            # real tokens only (one extra sigmoid + top-(k+1) over the micro-batch).
+            scores = torch.sigmoid(logits.float())
+            cutoff = torch.topk(scores + expert_bias.float(), topk + 1, dim=1, sorted=True).values[
+                :, -1:
+            ]
+            accumulate_qb_histogram(scores, cutoff, qb_histogram, qb_bin_bounds, qb_valid_mask)
+        return outputs
+
+    if (
+        allow_batch_invariant_sigmoid_topk
+        and router_replay is None
+        and precomputed_indices is None
+        and not use_quantile_balancing
+        and _use_batch_invariant_sigmoid_topk(
+            logits, topk, score_function, expert_bias, use_pre_softmax, num_groups, group_topk
+        )
+    ):
+        bias = expert_bias.float()
+        if torch.is_grad_enabled() and logits.requires_grad:
+            probs, top_indices = _BatchInvariantSigmoidTopK.apply(
+                logits.contiguous(), bias, topk, scaling_factor
+            )
+        else:
+            probs, top_indices = sigmoid_topk_routing(
+                logits.contiguous(), bias, topk, scaling_factor, batch_invariant=True
+            )
+        return _topk_routing_output(logits, probs, top_indices, dense_output)
 
     def _compute_topk(
         scores: torch.Tensor,
@@ -853,7 +1138,12 @@ def topk_routing_with_score_function(
             )
         else:
             # Sorting top-k turned off during inference
-            return torch.topk(scores, k=topk, dim=1, sorted=torch.is_grad_enabled())
+            return torch.topk(
+                scores,
+                k=topk,
+                dim=1,
+                sorted=torch.is_grad_enabled() or is_batch_invariant_mode_enabled(),
+            )
 
     def compute_topk(scores, topk, num_groups=None, group_topk=None):
         # Default behavior if no replay is active
@@ -872,36 +1162,35 @@ def topk_routing_with_score_function(
     if score_function == "softmax":
         if use_pre_softmax:
             scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
-            probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
+            if precomputed_indices is not None:
+                top_indices = precomputed_indices
+                probs = torch.gather(scores, dim=1, index=top_indices)
+            else:
+                probs, top_indices = compute_topk(scores, topk, num_groups, group_topk)
         else:
-            scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)
+            if precomputed_indices is not None:
+                top_indices = precomputed_indices
+                scores = torch.gather(logits, dim=1, index=top_indices)
+            else:
+                scores, top_indices = compute_topk(logits, topk, num_groups, group_topk)
             probs = torch.softmax(scores, dim=-1, dtype=torch.float32)
     elif score_function in ("sigmoid", "sqrtsoftplus"):
         if score_function == "sigmoid":
             scores = torch.sigmoid(logits.float())
         else:
             scores = torch.nn.functional.softplus(logits.float()).sqrt()
-        if expert_bias is not None:
+        if precomputed_indices is not None:
+            top_indices = precomputed_indices
+            scores = torch.gather(scores, dim=1, index=top_indices)
+        elif expert_bias is not None:
             scores_for_routing = scores + expert_bias.float()
             if use_quantile_balancing:
                 topk_result = torch.topk(scores_for_routing, topk + 1, dim=1, sorted=True)
                 cutoff = topk_result.values[:, -1:]
                 top_indices = topk_result.indices[:, :-1]
-                with torch.no_grad():
-                    num_bins = qb_histogram.shape[1]
-                    lower, upper = qb_bin_bounds.unbind()
-                    bin_indices = torch.floor(
-                        (cutoff - scores.detach() - lower) * (num_bins / (upper - lower))
-                    ).to(torch.int64)
-                    bin_indices.clamp_(0, num_bins - 1)
-                    expert_offsets = (
-                        torch.arange(num_experts, device=logits.device, dtype=torch.int64)
-                        * num_bins
-                    )
-                    flat_indices = (bin_indices + expert_offsets).reshape(-1)
-                    qb_histogram.view(-1).scatter_add_(
-                        0, flat_indices, torch.ones_like(flat_indices, dtype=torch.int32)
-                    )
+                accumulate_qb_histogram(
+                    scores, cutoff, qb_histogram, qb_bin_bounds, valid_mask=qb_valid_mask
+                )
             else:
                 _, top_indices = compute_topk(scores_for_routing, topk, num_groups, group_topk)
             scores = torch.gather(scores, dim=1, index=top_indices)
@@ -915,10 +1204,17 @@ def topk_routing_with_score_function(
         probs = probs * scaling_factor
 
     probs = probs.type_as(logits)
+    return _topk_routing_output(logits, probs, top_indices, dense_output)
 
+
+def _topk_routing_output(
+    logits: torch.Tensor, probs: torch.Tensor, top_indices: torch.Tensor, dense_output: bool
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return top-k routing as dense [num_tokens, topk] or [num_tokens, num_experts] maps."""
     if dense_output:
         return probs, top_indices
 
+    num_tokens = logits.shape[0]
     if torch.are_deterministic_algorithms_enabled():
         # build [num_tokens, num_experts] from [num_tokens, topk]
         routing_probs = torch.zeros_like(logits)
@@ -936,6 +1232,31 @@ def topk_routing_with_score_function(
         routing_map = torch.zeros_like(logits).int().scatter(1, top_indices, 1).bool()
 
     return routing_probs, routing_map
+
+
+def compute_normalized_router_scores(logits: torch.Tensor, score_function: str) -> torch.Tensor:
+    """Compute the normalized score distribution over all experts.
+
+    Args:
+        logits: Router logits with experts in the final dimension.
+        score_function: Score function to use. Must be `softmax`, `sigmoid`, or
+            `sqrtsoftplus`.
+
+    Returns:
+        Float32 normalized router scores with the same shape as `logits`.
+
+    Raises:
+        ValueError: If `score_function` is unsupported.
+    """
+    if score_function == "softmax":
+        return torch.softmax(logits, dim=-1, dtype=torch.float32)
+    if score_function == "sigmoid":
+        scores = torch.sigmoid(logits.float())
+    elif score_function == "sqrtsoftplus":
+        scores = torch.nn.functional.softplus(logits.float()).sqrt()
+    else:
+        raise ValueError(f"Invalid score_function: {score_function}")
+    return scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
 
 
 def compute_routing_scores_for_aux_loss(
@@ -974,16 +1295,7 @@ def compute_routing_scores_for_aux_loss(
             logits=logits, topk=topk, score_function=score_function
         )
     else:
-        if score_function == "softmax":
-            scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
-        elif score_function == "sigmoid":
-            scores = torch.sigmoid(logits.float())
-            scores = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
-        elif score_function == "sqrtsoftplus":
-            scores = torch.nn.functional.softplus(logits.float()).sqrt()
-            scores = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20)
-        else:
-            raise ValueError(f"Invalid score_function: {score_function}")
+        scores = compute_normalized_router_scores(logits, score_function)
 
         _, top_indices = torch.topk(scores, k=topk, dim=1)
         routing_map = torch.zeros_like(logits).int().scatter(1, top_indices, 1).bool()
@@ -1227,6 +1539,7 @@ def track_moe_metrics(
     force_initialize: bool = False,
     track_names: Optional[List[str]] = None,
     num_layers: Optional[int] = None,
+    num_moe_layers: Optional[int] = None,
     moe_layer_freq: Optional[Union[int, List[int]]] = None,
     mtp_num_layers: Optional[int] = None,
     pg_collection: Optional[ProcessGroupCollection] = None,
@@ -1244,6 +1557,7 @@ def track_moe_metrics(
         force_initialize=force_initialize,
         track_names=track_names,
         num_layers=num_layers,
+        num_moe_layers=num_moe_layers,
         moe_layer_freq=moe_layer_freq,
         mtp_num_layers=mtp_num_layers,
         pg_collection=pg_collection,
@@ -1278,9 +1592,15 @@ def get_updated_expert_bias(
 
         # All Reduce Across TPxCPxDP group
         torch.distributed.all_reduce(tokens_per_expert, group=tp_dp_cp_group)
-        average_tokens = tokens_per_expert.sum(dim=-1, keepdim=True) / tokens_per_expert.shape[-1]
-        offset = average_tokens - tokens_per_expert
-        updated_expert_bias = expert_bias + torch.sign(offset) * expert_bias_update_rate
+        num_experts = tokens_per_expert.shape[-1]
+        total_tokens = tokens_per_expert.sum(dim=-1, keepdim=True)
+        # Compare each tokens_per_expert value with the row average without converting the integer
+        # counts to floating point: tokens_per_expert < total / num_experts iff
+        # tokens_per_expert * num_experts < total.
+        update_direction = torch.sign(total_tokens - tokens_per_expert * num_experts)
+        updated_expert_bias = (
+            expert_bias + update_direction.to(dtype=expert_bias.dtype) * expert_bias_update_rate
+        )
         return updated_expert_bias
 
 
@@ -1564,9 +1884,9 @@ def get_align_size_for_quantization(config: TransformerConfig) -> int:
     Returns:
         int: The alignment size for quantization.
     """
-    # TE's grouped-tensor and fused grouped-MLP kernels require 256-token alignment.
+    # TE's grouped-tensor and fused grouped-MLP kernels share an expert-token alignment.
     if config.use_transformer_engine_op_fuser or config.moe_use_grouped_tensor:
-        return 256
+        return TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT
     if config.fp8:
         return get_fp8_align_size(config.fp8_recipe)
     if config.fp4:
@@ -1576,11 +1896,11 @@ def get_align_size_for_quantization(config: TransformerConfig) -> int:
 
 
 def _deepep_permute_pads_grouped_tensor_input(config: TransformerConfig) -> bool:
-    """Whether DeepEP fused permutation pads input for TE grouped-tensor GEMM."""
+    """Whether DeepEP v1/v2 fused permutation pads input for TE grouped-tensor GEMM."""
     return (
         config.moe_use_grouped_tensor
         and config.moe_token_dispatcher_type == "flex"
-        and config.moe_flex_dispatcher_backend == "deepep"
+        and config.moe_flex_dispatcher_backend in ("deepep", "deepepv2")
         and config.moe_permute_fusion
         and fused_permute_and_pad_with_probs is not None
     )
@@ -1617,235 +1937,13 @@ def get_default_pg_collection() -> ProcessGroupCollection:
     pg_collection.tp = parallel_state.get_tensor_model_parallel_group()
     pg_collection.cp = parallel_state.get_context_parallel_group()
     pg_collection.expt_tp = parallel_state.get_expert_tensor_parallel_group()
-    pg_collection.expt_dp = parallel_state.get_expert_data_parallel_group()
+    pg_collection.expt_dp = parallel_state.get_expert_data_parallel_group(with_gtp_remat=False)
+    pg_collection.expt_dp_gtp_remat = parallel_state.get_expert_data_parallel_group(
+        check_initialized=False
+    )
     pg_collection.tp_ep = parallel_state.get_expert_tensor_and_model_parallel_group()
     pg_collection.tp_cp = parallel_state.get_tensor_and_context_parallel_group()
     pg_collection.tp_dp_cp = parallel_state.get_tensor_and_data_parallel_group(
         with_context_parallel=True
     )
     return pg_collection
-
-
-class MoECudaGraphPartialCaptureSignal(Exception):
-    """
-    Used to early-return from a MoE layer forward pass in CUDA graph capture.
-    This signal is raised when we are partially capturing the CUDA graph of the MoE layer,
-    and the related intermediate tensors are recorded in self.kwargs.
-    Call self.get_early_return_outputs() to collect the CUDA graph outputs.
-    """
-
-    def __init__(self, moe_layer, return_step: str, **kwargs):
-        self.moe_layer = moe_layer
-        self.return_step = return_step
-        self.kwargs = kwargs
-
-    def get_early_return_outputs(
-        self, hidden_states: torch.Tensor, shared_expert_output: torch.Tensor
-    ) -> List[torch.Tensor]:
-        """
-        Get the CUDA graph early return outputs for the MoE layer, including the intermediate
-        tensors and the intermediate attributes of the token dispatcher.
-
-        The returned output tensors are in the order of:
-        - routed experts path outputs
-          - hidden states, probs, and routing map for capturing router
-          - hidden states and probs for capturing router and preprocess
-        - intermediate attributes of the token dispatcher (if capturing the preprocess step)
-        - shared expert path output (if exists)
-        """
-        if self.return_step == "route":
-            # Capturing the router step returns three intermediate tensors:
-            # hidden states, routing probabilities, and routing map.
-            outputs = [hidden_states, self.kwargs['probs'], self.kwargs['routing_map']]
-        elif self.return_step == "preprocess":
-            # Capturing the preprocess step returns two intermediate tensors:
-            # hidden states and routing probabilities.
-            # It also returns the intermediate attributes of the token dispatcher, recorded in
-            # "token_dispatcher.cudagraph_attrs".
-            outputs = [self.kwargs['hidden_states'], self.kwargs['probs']]
-            valid_cudagraph_attrs = []
-            for attr_name in self.moe_layer.token_dispatcher.cudagraph_attrs:
-                attr = self.moe_layer.token_dispatcher.get_cudagraph_attr(attr_name)
-                if isinstance(attr, torch.Tensor):
-                    outputs.append(attr)
-                    valid_cudagraph_attrs.append(attr_name)
-            if self.moe_layer.token_dispatcher.valid_cudagraph_attrs is None:
-                self.moe_layer.token_dispatcher.valid_cudagraph_attrs = valid_cudagraph_attrs
-            else:
-                assert (
-                    self.moe_layer.token_dispatcher.valid_cudagraph_attrs == valid_cudagraph_attrs
-                ), (
-                    "valid_cudagraph_attrs mismatch: "
-                    f"{self.moe_layer.token_dispatcher.valid_cudagraph_attrs} != "
-                    f"{valid_cudagraph_attrs}"
-                )
-        # Also return the shared expert output, if it is not None.
-        if shared_expert_output is not None:
-            outputs.append(shared_expert_output)
-        return outputs
-
-
-@internal_api
-@dataclass
-class MoECudaGraphTensorStore:
-    """Storage for tensors used in CUDA graph replay for MoE layers.
-
-    This dataclass stores intermediate tensors computed during CUDA graph replay
-    that need to be resumed from the end of the CUDA graph scope to skip redundant computations.
-
-    Attributes:
-        hidden_states (Optional[torch.Tensor]): The hidden states output from the CUDA graph replay.
-        probs (Optional[torch.Tensor]): The routing probabilities for each token-expert pair.
-        routing_map (Optional[torch.Tensor]): The sparse mapping indicating which experts
-            were selected for each token. Used to skip the normal router step.
-        shared_expert_output (Optional[torch.Tensor]): The output from shared experts
-            computation. Used to skip the normal shared expert computation step.
-    """
-
-    hidden_states: Optional[torch.Tensor] = None
-    probs: Optional[torch.Tensor] = None
-    routing_map: Optional[torch.Tensor] = None
-    shared_expert_output: Optional[torch.Tensor] = None
-
-    def is_empty(self) -> bool:
-        """Check if the store has any non-None tensors.
-
-        Returns:
-            bool: True if all fields are None, False otherwise.
-        """
-        return all(
-            getattr(self, field_name) is None
-            for field_name in ['hidden_states', 'probs', 'routing_map', 'shared_expert_output']
-        )
-
-    def set(self, **kwargs):
-        """Set the tensors in the store from keyword arguments."""
-        for field_name, value in kwargs.items():
-            assert field_name in [
-                'hidden_states',
-                'probs',
-                'routing_map',
-                'shared_expert_output',
-            ], f"Invalid field name: {field_name}"
-            if value is not None:
-                assert isinstance(
-                    value, torch.Tensor
-                ), f"Value must be a torch.Tensor, got {type(value)} for field {field_name}"
-                setattr(self, field_name, value)
-
-    def clear(self):
-        """Reset all stored tensors to None."""
-        for field_name in ['hidden_states', 'probs', 'routing_map', 'shared_expert_output']:
-            setattr(self, field_name, None)
-
-
-def maybe_skip_or_early_return_by_cudagraph(step_condition):
-    """
-    Decorator to skip certain codepaths in the MoE layer forward pass in CUDA graph replay,
-    or early return from the MoE layer forward pass in CUDA graph capture.
-
-    Args:
-        step_condition: The step condition to check. Can be "shared_experts_compute", "route",
-        or "preprocess". If "shared_experts_compute", the shared experts computation will be
-        skipped in replay if it is in the CUDA graph scope. If "route" or "preprocess", the
-        router or preprocess will be skipped in replay if it is in the CUDA graph scope, or
-        early return from the MoE layer forward pass if it is in CUDA graph capturing mode.
-
-    Returns:
-        A decorator function that wraps the MoE layer forward pass.
-    """
-
-    def maybe_raise_signal(moe_layer, **kwargs):
-        """
-        Check if the MoE layer should early return for CUDA graph capture.
-        If so, raise a MoECudaGraphPartialCaptureSignal.
-        """
-        if (
-            moe_layer.config.cuda_graph_impl == "transformer_engine"
-            and moe_layer.training
-            and is_graph_capturing()
-        ):
-            if (
-                step_condition == "route"
-                and CudaGraphModule.moe_router in moe_layer.config.cuda_graph_modules
-                and CudaGraphModule.moe_preprocess not in moe_layer.config.cuda_graph_modules
-            ):
-                raise MoECudaGraphPartialCaptureSignal(moe_layer, "route", **kwargs)
-            elif (
-                step_condition == "preprocess"
-                and CudaGraphModule.moe_preprocess in moe_layer.config.cuda_graph_modules
-            ):
-                raise MoECudaGraphPartialCaptureSignal(moe_layer, "preprocess", **kwargs)
-
-    def decorator(func):
-
-        @functools.wraps(func)
-        def wrapped_func(moe_layer, *args, **kwargs):
-            """
-            Check if we should skip executing the original function based on the current
-            step condition and the tensor store status. If the tensor can be found in the store,
-            it indicates that it is already computed by the CUDA graph replay, so we can skip it.
-            Otherwise, we execute the original function and check if we should raise a signal to
-            early return in CUDA graph capture.
-            """
-
-            if moe_layer.config.cuda_graph_impl != "transformer_engine":
-                return func(moe_layer, *args, **kwargs)
-
-            # The non-cudagraph codepath just calls the original function.
-            if not is_graph_capturing() and moe_layer.cudagraph_tensor_store.is_empty():
-                return func(moe_layer, *args, **kwargs)
-
-            assert (
-                not is_graph_capturing() or moe_layer.cudagraph_tensor_store.is_empty()
-            ), "cudagraph_tensor_store cannot be used when it is capturing cuda graph."
-            if step_condition == "shared_experts_compute":
-                if moe_layer.cudagraph_tensor_store.shared_expert_output is None:
-                    # Don't skip the shared expert computation.
-                    shared_expert_output = func(moe_layer, *args, **kwargs)
-                else:
-                    # Skip the shared expert computation and get value from store.
-                    shared_expert_output = moe_layer.cudagraph_tensor_store.shared_expert_output
-                return shared_expert_output
-            elif step_condition == "route":
-                if moe_layer.cudagraph_tensor_store.probs is None:
-                    # Don't skip the router.
-                    assert (
-                        moe_layer.cudagraph_tensor_store.routing_map is None
-                    ), "routing_map must be None if probs is None"
-                    probs, routing_map = func(moe_layer, *args, **kwargs)
-
-                    # Maybe early return after the router.
-                    maybe_raise_signal(moe_layer, probs=probs, routing_map=routing_map)
-                else:
-                    # Skip the router and get value from store.
-                    probs, routing_map = (
-                        moe_layer.cudagraph_tensor_store.probs,
-                        moe_layer.cudagraph_tensor_store.routing_map,
-                    )
-                return probs, routing_map
-            elif step_condition == "preprocess":
-                if (
-                    moe_layer.cudagraph_tensor_store.is_empty()
-                    or moe_layer.cudagraph_tensor_store.routing_map is not None
-                ):
-                    # Don't skip the preprocess.
-                    hidden_states, probs = func(moe_layer, *args, **kwargs)
-
-                    # Maybe early return after the preprocess.
-                    maybe_raise_signal(moe_layer, hidden_states=hidden_states, probs=probs)
-                else:
-                    # Skip the preprocess and get value from store.
-                    assert (
-                        moe_layer.cudagraph_tensor_store.hidden_states is not None
-                        and moe_layer.cudagraph_tensor_store.probs is not None
-                    ), "hidden_states and probs must be given in moe_preprocess cudagraph replay"
-                    hidden_states, probs = (
-                        moe_layer.cudagraph_tensor_store.hidden_states,
-                        moe_layer.cudagraph_tensor_store.probs,
-                    )
-                return hidden_states, probs
-
-        return wrapped_func
-
-    return decorator
