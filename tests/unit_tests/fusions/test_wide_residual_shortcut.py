@@ -55,7 +55,7 @@ from tests.unit_tests.test_utilities import Utils
 try:
     import transformer_engine.pytorch as te
     from transformer_engine.common.recipe import MXFP8BlockScaling
-    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
     from transformer_engine_torch import DType
 
     from megatron.core.extensions.transformer_engine import TELinear
@@ -135,15 +135,12 @@ def run(raw, streams=3, epsilon=1e-5, **options):
 
 def handoff(outputs, interval=None):
     """Seam options for reader ``outputs`` as the stack wires them: a ColumnSlot per MXFP8 read,
-    recorded into ``interval`` (default: a new one), which ``consume`` replays before its
-    consumer's backward."""
+    recorded into ``interval`` (default: a new one)."""
     interval = ReplayInterval() if interval is None else interval
     slots = []
     for fmt in outputs:
         uses = ("bf16", "mxfp8") if fmt == "both" else (fmt,) if isinstance(fmt, str) else fmt
         slots.append(ColumnSlot() if "mxfp8" in uses else None)
-        if slots[-1] is not None:
-            slots[-1].interval = interval  # the trigger ``consume`` registers
     return dict(outputs=tuple(outputs), columns=tuple(slots), interval=interval)
 
 
@@ -671,6 +668,19 @@ def test_batch_invariant_inference_across_prefill(rows, outputs):
 
 
 @QUALIFIED
+@torch.no_grad()
+@pytest.mark.parametrize("fmt", ["bf16", "mxfp8", "mxfp8_bf16"])
+def test_two_decode_outputs(fmt):
+    _, (router, projection) = run(mx_inputs(1, 2048, 1), outputs=(fmt,), return_two_outputs=True)
+    if fmt == "mxfp8_bf16":
+        assert type(router) is torch.Tensor and router.dtype == BF16
+        assert isinstance(projection, MXFP8Tensor)
+    else:
+        assert router is projection
+        assert isinstance(projection, MXFP8Tensor) == (fmt == "mxfp8")
+
+
+@QUALIFIED
 def test_rejects_invalid_inputs():
     """Inputs, shapes, alignment, grids and counter capacity are checked before any compile or
     launch."""
@@ -851,7 +861,7 @@ def test_replay_matches_saved_states(ops, interval, dtype, streams, hidden, rete
                 options = {}
                 if replay:  # every N seams start an interval, as a fused stack's reads do
                     if len(storages) % interval == 0:
-                        intervals.append(ReplayInterval(intervals[-1] if intervals else None))
+                        intervals.append(ReplayInterval())
                     options["interval"] = intervals[-1]
                 storages.append(StorageWeakRef(current.untyped_storage()))
                 current, *ys = run((current, us, controllers, gammas), streams, **options)
@@ -938,14 +948,12 @@ def linear(h, *, mcore=False, bias=False):
 
 def consume(layer, q):
     """Run ``layer`` on ``q`` under MXFP8, hooked as the stack hooks a read's MXFP8 consumer: its
-    backward unpacks the read's replayed columns, replayed first (as the stack's next seam or
-    output does)."""
+    backward unpacks the read's columns on demand."""
     with te.fp8_autocast(enabled=True, fp8_recipe=MXFP8BlockScaling()):
         y = layer(q)[0] if isinstance(layer, TELinear) else layer(q)
         slot = column_slot(q)
         if slot is not None and torch.is_grad_enabled():
             install_columns(y, q, slot)
-            slot.interval.replay_before(y)
     return y
 
 
@@ -1103,8 +1111,9 @@ def test_saved_weight_keeps_identity_and_metadata(native_fp8_weight):
     layer.weight.prefetch_identity = object()
     out = boundary(raw)
     y = consume(layer, out[1])
-    column_slot(out[1]).interval.replay()  # unpacking in forward needs the columns already
+    assert column_slot(out[1]).columns is None
     weights = [t for t in y.grad_fn.saved_tensors if t is layer.weight]
+    assert column_slot(out[1]).columns is not None
     assert weights
     assert weights[0].prefetch_identity is layer.weight.prefetch_identity
     torch.autograd.backward((y, out[0]), (torch.ones_like(y), torch.ones_like(out[0])))
@@ -1277,7 +1286,9 @@ def test_generic_norm_matches_unfused_oracle(hidden, compact):
 
 
 @QUALIFIED
-@pytest.mark.parametrize("formats,counts", [(("both",), (2,)), (("mxfp8", "both"), (1, 1))])
+@pytest.mark.parametrize(
+    "formats,counts", [(("both",), (2,)), (("mxfp8", "both"), (1, 1)), (("mxfp8",), (2,))]
+)
 def test_reads_feed_every_declared_linear_from_one_column_take(monkeypatch, formats, counts):
     """Declared Linears take each MXFP8 read directly (a "both" read is a (BF16, MXFP8) pair: BF16
     modules read its first half); per read the replay emits the columnwise operand once, every
@@ -1306,10 +1317,14 @@ def test_reads_feed_every_declared_linear_from_one_column_take(monkeypatch, form
     spy(monkeypatch, kernel, "run", lambda *a, **k: k.get("warmup") or launches.append(1))
     spy(monkeypatch, ReplayInterval, "record", lambda i, *a, **k: intervals.append(weakref.ref(i)))
     spy(monkeypatch, backward_kernel, "backward", lambda s, p, dys, *a, **k: seam_dys.append(dys))
-    out = run(raw, 3, **handoff(formats))
+    share = formats == ("mxfp8",)
+    out = run(raw, 3, return_two_outputs=share, **handoff(formats))
     slots, results, extra, halves = [], [], [], []
     for reader, (fmt, linears) in enumerate(zip(formats, consumers)):
         read = out[1 + reader]
+        if share:
+            assert read[0] is read[1]
+            read = read[0]
         assert isinstance(read, tuple) == (fmt == "both")
         if fmt == "both":
             plain, read = read
@@ -1433,29 +1448,22 @@ def test_fused_wgrad_accumulation_matches_ddp(readers, retention, logits, main, 
 @REQUIRES_FUSED_BACKWARD
 @pytest.mark.parametrize("readers", [1, 2])
 @pytest.mark.parametrize("dtype", [F32, BF16])
-def test_two_consumers_gradients_reach_the_kernel_separately(monkeypatch, dtype, readers):
-    """A reader with two BF16 consumers returns two outputs sharing its storage; their gradients
-    reach the backward kernel as a pair (no add before it), and the seam's gradients match one
-    pre-summed gradient up to that sum's BF16 rounding."""
+def test_shared_read_accumulates_both_gradients(dtype, readers):
+    """Both uses of one BF16 operand contribute to its single autograd edge."""
     raw = inputs(3, readers, 2048, 2048, residual_dtype=dtype, logit_dtype=dtype, pad=0)
-    seen = []
-    spy(monkeypatch, backward_kernel, "backward", lambda s, p, dys, *a, **k: seen.append(dys))
-    out = run(raw, 3, outputs=("bf16",) * (readers - 1) + (("bf16", "bf16"),))
+    out = run(raw, 3, return_two_outputs=True)
     first, second = out[readers]
-    assert first.data_ptr() == second.data_ptr() and first is not second
+    assert first is second
     g0, g1 = torch.randn_like(first), torch.randn_like(first)
     zeros = tuple(map(torch.zeros_like, out[1:readers]))
     torch.autograd.backward((*out[1:readers], first, second), (*zeros, g0, g1))
-    (dys,) = seen
-    assert isinstance(dys[-1], tuple) and torch.equal(dys[-1][0], g0)
-    assert torch.equal(dys[-1][1], g1)
     paired = [t.grad.clone() for t in (raw[0], *raw[1])]
 
     raw_ref = clone_inputs(raw)
     ref = run(raw_ref, 3)
     torch.autograd.backward(ref[1 : readers + 1], (*zeros, g0 + g1))
     for actual, expected in zip(paired, (raw_ref[0].grad, *(u.grad for u in raw_ref[1]))):
-        torch.testing.assert_close(actual.float(), expected.float(), rtol=2e-2, atol=2e-2)
+        assert torch.equal(actual, expected)
 
 
 @QUALIFIED
@@ -1482,7 +1490,6 @@ def test_frozen_mxfp8_consumer_preserves_input_gradients(checkpointed):
             y = torch.utils.checkpoint.checkpoint(project, x, use_reentrant=True)
         else:
             y = project(x)
-        interval.replay_before(y)
         layer.weight.main_grad.zero_()
         y.backward(dy)
         assert bool(torch.count_nonzero(layer.weight.main_grad)) == trainable
@@ -1528,100 +1535,74 @@ def test_direct_mxfp8_consumer_selection(monkeypatch, eligible):
 
     layers = {n: SimpleNamespace(layer_number=n) for n in range(1, 5)}
 
-    def gemm_format(module, layer):
+    def gemm_format(stack_config, module, layer):
         if eligible and hasattr(module, "projection") and layer.layer_number in (2, 3):
-            return "mxfp8"
-        return "bf16"
+            return "mxfp8", True
+        return "bf16", False
 
-    def read(*consumers):
+    def read(layer, *consumers):
         module = object.__new__(wide_residual.WriteReadNorm)
         torch.nn.Module.__init__(module)
-        module.consumers = list(consumers)
         module.fuse_wgrad_accumulation = False
-        module.resolve_formats(gemm_format)
-        module.register_wgrad_hooks()
+        monkeypatch.setattr(module, "_gemm_format", gemm_format)
+        module.link_consumers(consumers, layer, None)
         return module
 
     with pytest.raises(RuntimeError, match="one or two linked consumers"):
-        read()
+        read(None)
     linear = projection()
-    only = read((linear, layers[2]))
-    assert only.consumer_formats == (("mxfp8",) if eligible else ("bf16",))
+    only = read(layers[2], linear)
+    assert only.output_format == ("mxfp8" if eligible else "bf16")
     assert len(linear._forward_hooks) == eligible and not linear._forward_pre_hooks
     with pytest.raises(RuntimeError, match="at most one") if eligible else nullcontext():
-        read((linear, layers[3]))
-    mixed = read((torch.nn.Linear(4, 4), layers[3]), (projection(), layers[3]))
-    assert mixed.consumer_formats == ("bf16", "mxfp8" if eligible else "bf16")
-    assert read((projection(), layers[4])).consumer_formats == ("bf16",)
+        read(layers[3], linear)
+    mixed = read(layers[3], torch.nn.Linear(4, 4), projection())
+    assert mixed.return_two_outputs and mixed.output_format == ("mxfp8_bf16" if eligible else "bf16")
+    assert read(layers[4], projection()).output_format == "bf16"
 
     seen = []
-    monkeypatch.setattr(wide_residual, "check_mxfp8_call", lambda tensor: None)
     monkeypatch.setattr(wide_residual, "fused_seam", lambda *a, **k: seen.append(k))
     only.num_streams, only.eps, only.weight = 3, 1e-5, None
     only.read_map = lambda return_logits: None
-    only.previous_read, only.starts_replay = None, True
-    pending = PendingWideResidualWrites(None, None, None, None, None)
+    only.starts_replay = True
+    routed = torch.empty(2048, 2048, device="meta")
+    pending = PendingWideResidualWrites(None, routed, None, None, None)
     with torch.enable_grad():
         wide_residual.WriteReadNorm.apply_write(only, pending)
     (options,) = seen
     (slot,) = options["columns"]
-    assert options["outputs"] == (only.consumer_formats,)
+    assert options["outputs"] == (only.output_format,)
     assert options["compact_scales_for_tp"] == (eligible,)
-    assert isinstance(options["interval"], ReplayInterval) and options["interval"] is only.interval
+    assert isinstance(options["interval"], ReplayInterval)
     assert (slot is not None) == eligible
 
 
 @QUALIFIED
-@pytest.mark.parametrize("refit", [False, True])
-def test_linked_handoff_after_weight_conversion(monkeypatch, refit):
-    from megatron.core.inference.quantization.utils import (
-        quantize_model_to_mxfp8,
-        quantize_params_to_mxfp8,
-    )
+def test_link_inference_handoff_from_weight_storage():
     from megatron.core.tensor_parallel.inference_layers import InferenceColumnParallelLinear
 
-    def projection(tp_size):
+    config = SimpleNamespace(transformer_impl="inference_optimized", fp8_recipe="mxfp8")
+    quantizer = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    weight = torch.randn(64, 128, device="cuda", dtype=BF16)
+
+    def projection(tp_size, weight):
         linear = object.__new__(InferenceColumnParallelLinear)
         torch.nn.Module.__init__(linear)
-        linear.tp_size, linear.parallel_mode, linear.sequence_parallel = tp_size, "column", False
-        weight = torch.randn(64, 128, device="cuda", dtype=BF16)
-        quantizer = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=False)
-        linear.weight = torch.nn.Parameter(quantizer(weight), requires_grad=False)
-        return linear.eval()
+        linear.tp_size = tp_size
+        linear.weight = torch.nn.Parameter(weight)
+        return linear
 
-    local, gathered = projection(1), projection(2)
+    local = projection(1, quantizer(weight))
+    gathered = projection(2, quantizer(weight))
+    plain = projection(1, weight)
     read = object.__new__(wide_residual.WriteReadNorm)
     torch.nn.Module.__init__(read)
-    read.consumers = ((local, None), (gathered, None))
-    weights = (local.weight, gathered.weight)
-    for _ in range(2):
-        read.resolve_formats(lambda *_: "mxfp8")
-    for linear, weight in zip((local, gathered), weights):
-        assert linear.get_parameter("weight") is weight
-        assert not linear._forward_hooks
-    read.read_map = lambda **_: None
-    read.num_streams, read.eps, read.weight, read.fuse_wgrad_accumulation = 3, 1e-5, None, False
-    monkeypatch.setattr(wide_residual, "fused_seam", lambda *args, **kw: kw["outputs"][0])
-
-    @torch.no_grad()
-    def formats(rows):
-        routed = torch.empty(rows, 128)
-        # Format binding must already be complete before prefill or decode starts.
-        with monkeypatch.context() as patch:
-            patch.setattr(read, "consumers", None)
-            return read.apply_write(PendingWideResidualWrites(None, routed, None, None, None))
-
-    decoder = torch.nn.ModuleList([read, local, gathered]).eval()
-    model = torch.nn.ModuleList([decoder]).eval()
-    assert formats(1) == formats(32) == ("bf16", "bf16")
-    convert = quantize_params_to_mxfp8 if refit else quantize_model_to_mxfp8
-    convert(decoder if refit else model, backend="triton")
-    assert formats(1) == formats(32) == ("mxfp8", "bf16")
-    model.train()
-    assert formats(1) == ("bf16", "bf16")
-    assert formats(32) == ("mxfp8", "mxfp8")
-    model.eval()
-    assert formats(1) == ("mxfp8", "bf16")
+    for consumer in (gathered, plain):
+        read.link_consumers((consumer,), None, config)
+        assert read.output_format == "bf16"
+        read.link_consumers((consumer, local), None, config)
+        assert read.output_format == "mxfp8_bf16" and read.return_two_outputs
+        assert not read.requires_aligned_rows and not read.compact_scales_for_tp
 
 
 def _recipe(**overrides):
@@ -1649,7 +1630,7 @@ def _recipe(**overrides):
         ("evaluation", "mxfp8", "e4m3", False, False),  # another evaluation recipe
     ],
 )
-def test_takes_mxfp8_follows_precision_overrides(
+def test_gemm_format_follows_precision_overrides(
     monkeypatch, override, autocast_recipe, fmt, takes, takes_gradients
 ):
     """A seam hands a Linear MXFP8 (its read; its update gradient, which also needs E4M3) exactly
@@ -1668,9 +1649,18 @@ def test_takes_mxfp8_follows_precision_overrides(
         linear.te_quant_params = SimpleNamespace(
             training_recipe=_recipe(**override), evaluation_recipe=None
         )
-    assert wide_residual.takes_mxfp8(linear, autocast_recipe, fmt) == takes
-    assert (
-        wide_residual.takes_mxfp8(linear, autocast_recipe, fmt, gradients=True) == takes_gradients
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=1,
+        fp8=fmt if autocast_recipe else None,
+        fp8_recipe=autocast_recipe or Fp8Recipe.delayed,
+    )
+    layer = SimpleNamespace(config=config, layer_number=1)
+    gemm_format = wide_residual.WriteReadNorm._gemm_format
+    assert gemm_format(config, linear, layer) == ("mxfp8" if takes else "bf16", takes)
+    assert gemm_format(config, linear, layer, output_grad=True) == (
+        "mxfp8" if takes_gradients else "bf16", takes_gradients
     )
 
 
@@ -1685,36 +1675,49 @@ def test_mxfp8_handoff_uses_effective_backward_override(monkeypatch):
         training_recipe=_recipe(override_nonquantized_autocast=True), evaluation_recipe=None
     )
     # The module opens its own MXFP8 context, replacing the layer's recipe attributes.
-    attrs = {"backward_override": "high_precision"}
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=1,
+        fp8="e4m3",
+        fp8_recipe=Fp8Recipe.mxfp8,
+        fp8_recipe_attrs={"backward_override": "high_precision"},
+    )
+    layer = SimpleNamespace(config=config, layer_number=1)
+    gemm_format = wide_residual.WriteReadNorm._gemm_format
     monkeypatch.setattr(MXFP8BlockScaling, "backward_override", None, raising=False)
-    assert wide_residual.takes_mxfp8(linear, "mxfp8", recipe_attrs=attrs)
+    assert gemm_format(config, linear, layer) == ("mxfp8", True)
     # On a BF16 stack the new context still inherits TE's environment-derived default.
     monkeypatch.setattr(MXFP8BlockScaling, "backward_override", "high_precision")
-    assert not wide_residual.takes_mxfp8(linear, None)
-    assert not wide_residual.takes_mxfp8(linear, None, gradients=True)
+    config.fp8 = None
+    assert gemm_format(config, linear, layer) == ("bf16", False)
+    assert gemm_format(config, linear, layer, output_grad=True) == ("bf16", False)
 
 
-def test_deferred_write_uses_linked_producer_format():
+def test_write_read_norm_uses_linked_producer_format(monkeypatch):
     """Each update's declared producer determines its gradient format."""
     write = object.__new__(wide_residual.DeferredWrite)
     torch.nn.Module.__init__(write)
     write.layer_number, write.retention = 3, None
     write.write_map = lambda return_logits: None
-    handoff = ResidualStreamHandoff()
+    read = object.__new__(wide_residual.WriteReadNorm)
+    torch.nn.Module.__init__(read)
     linear, layer = torch.nn.Linear(4, 4), SimpleNamespace(config=SimpleNamespace(fp8="e4m3"))
     linear.parallel_mode = "row"
     linear.sequence_parallel = True
 
-    def gemm_format(module, layer, *, gradients):
-        return "mxfp8" if module is linear and gradients else "bf16"
+    def gemm_format(stack_config, module, layer, *, output_grad):
+        return ("mxfp8", True) if module is linear and output_grad else ("bf16", False)
 
-    write.producers = (linear, None)
-    write.link(handoff, layer, gemm_format)
+    read.link_write(write)
+    assert isinstance(read.handoff, ResidualStreamHandoff)
+    monkeypatch.setattr(read, "_gemm_format", gemm_format)
+    read.link_producers((linear, None), layer, None)
     assert not linear._forward_hooks
     routed = linear(torch.randn(2, 4))
     shared = torch.randn_like(routed)
     write((routed, None), state=(routed,), dropout_probability=0.0, training=True, shared=shared)
-    pending = handoff.take()
+    pending = read.handoff.take()
     assert pending.routed is routed and pending.shared is shared
-    assert pending.update_formats == ("mxfp8", "bf16")
-    assert pending.compact_grad_scales_for_tp
+    assert read.update_formats == ("mxfp8", "bf16")
+    assert read.compact_grad_scales_for_tp

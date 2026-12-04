@@ -250,35 +250,13 @@ class ShortcutMoEBlock(MegatronModule):
                     "The shortcut predecessor and routed read must carry the same "
                     "residual-stream width."
                 )
-        if self.fuses_residual_seams:
-            # The stack links the layer-to-layer seams after grouping (link_residual_seams). In a
-            # block the MoE read feeds only the shared expert (its first Linear; TransformerConfig
-            # rejects the gate and grouped shared experts with MXFP8 fusion); the router and the
-            # latent projection take the shortcut read from the same two-reader seam.
-            mlp = moe_layer.mlp
-            shared = mlp.shared_experts
-            plain = type(shared).forward is SharedExpertMLP.forward
-            shared_input = shared.linear_fc1 if plain else shared
-            moe_layer.residual_read_mlp.consumers = ((shared_input, moe_layer),)
-            if self.defers_shortcut_add:
-                moe_layer.residual_write_mlp.producers = (
-                    getattr(mlp, "fc2_latent_proj", None),
-                    shared.linear_fc2 if plain else None,
+        if self.fused_shortcut_read:
+            if compute_layer.config.sequence_parallel != moe_layer.config.sequence_parallel:
+                raise ValueError(
+                    "Fusing the shortcut RMSNorm requires matching sequence_parallel "
+                    "settings on the compute and MoE layers."
                 )
-            if self.fused_shortcut_read:
-                if compute_layer.config.sequence_parallel != moe_layer.config.sequence_parallel:
-                    raise ValueError(
-                        "Fusing the shortcut RMSNorm requires matching sequence_parallel "
-                        "settings on the compute and MoE layers."
-                    )
-                read = self.shortcut_residual_read
-                preprocess = (
-                    mlp.fc1_latent_proj
-                    if moe_layer.config.moe_latent_size
-                    else mlp.token_dispatcher
-                )
-                read.consumers = ((mlp.router, moe_layer), (preprocess, moe_layer))
-                read.link(compute_read)
+            self.shortcut_residual_read.link(compute_read)
 
         shortcut_norm_spec = TENorm
         self.shortcut_pre_mlp_layernorm = build_module(
@@ -328,6 +306,27 @@ class ShortcutMoEBlock(MegatronModule):
                 sharded_state_dict, {f"{prefix}{k}": f"{prefix}{v}" for k, v in keys_map.items()}
             )
         return sharded_state_dict
+
+    def seam_read_consumers(self, read):
+        """Return the consumers of the given shortcut or MoE read in operand order."""
+        mlp = self.moe_layer.mlp
+        if read is self.shortcut_residual_read:
+            if self.moe_layer.config.moe_latent_size:
+                return mlp.router, mlp.fc1_latent_proj
+            return mlp.router, mlp.token_dispatcher
+        if read is self.moe_layer.residual_read_mlp:
+            shared = mlp.shared_experts
+            if type(shared).forward is SharedExpertMLP.forward:
+                return (shared.linear_fc1,)
+            return (shared,)
+        raise ValueError("expected the shortcut routing read or the MoE residual read")
+
+    def seam_write_producers(self):
+        """Return the routed and shared output projections for the deferred shortcut add."""
+        mlp = self.moe_layer.mlp
+        shared = mlp.shared_experts
+        shared_fc2 = shared.linear_fc2 if type(shared).forward is SharedExpertMLP.forward else None
+        return getattr(mlp, "fc2_latent_proj", None), shared_fc2
 
     def _read_shortcut_hidden(
         self,

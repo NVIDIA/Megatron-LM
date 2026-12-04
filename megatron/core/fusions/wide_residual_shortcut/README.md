@@ -11,6 +11,11 @@ parameters, RMSNorm, 2-6 streams, a shared expert in shortcut blocks, no dropout
 at most 65536 local tokens per call, 16384 above hidden 4096, a GB300 for training, ...) are
 listed in the `moe_shortcut_wide_residual_norm_fusion` docstring.
 
+HybridModel binds seam formats once after finalizing module precision recipes.
+Callers constructing a fused HybridStack directly call `link_residual_seams(stack)`
+after finalizing their module recipes.
+RL rollout/training mode switching and weight refits are outside the supported scope.
+
 With tensor and sequence parallelism, a TE column-parallel linear all-gathers a fused
 read and its replayed weight-gradient operand. A row-parallel linear all-gathers its
 output gradient. The seam sets `compact_scales_for_tp` on operands used by these all-gathers.
@@ -40,8 +45,7 @@ Shortcut layer pairs stay together. Each block retains its first input residual 
 write's tape. Backward reconstructs intermediate residuals within the block. With or without
 residual checkpointing, MXFP8 weight gradients need columnwise operands prepared from the tape.
 A second kernel swizzles scales for operands that need Transformer Engine's GEMM layout.
-Each interval triggers replay for its predecessor. A stack output hook handles the final
-interval when its consumers need columns.
+The first seam backward or weight-gradient GEMM that needs an interval triggers its replay.
 Replay hands out each predecessor once, so a second backward on a retained graph raises.
 
 Residual writes are bit-identical across schedules and to replay; reader outputs differ by at

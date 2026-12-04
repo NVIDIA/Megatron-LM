@@ -19,11 +19,14 @@ from megatron.core.fusions.wide_residual_shortcut import (
     ColumnSlot,
     PendingWideResidualWrites,
     ReplayInterval,
-    check_mxfp8_call,
     fused_seam,
     install_columns,
 )
 from megatron.core.fusions.wide_residual_shortcut.residual_replay import column_slot
+from megatron.core.fusions.wide_residual_shortcut.validation import (
+    resolve_handoff_formats,
+    validate_shortcut_fusion_config,
+)
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.residual_connection import (
@@ -42,10 +45,8 @@ from megatron.core.transformer.streamwise_residual_ops import (
     streamwise_sigmoid_read,
     streamwise_sigmoid_writeback,
 )
-from megatron.core.transformer.transformer_config import (
-    TransformerConfig,
-    _validate_shortcut_fusion_config,
-)
+from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.utils import ensure_params_ready
 
 _MIN_CONTROLLER_NUMEL = 128
 
@@ -225,6 +226,13 @@ class StreamwiseSigmoidWideResidualConnection(ResidualConnection):
         operation: ResidualConnectionOperation,
     ) -> None:
         del pg_collection, name
+        if (
+            isinstance(self, (WriteReadNorm, DeferredWrite))
+            and not config.moe_shortcut_wide_residual_norm_fusion
+        ):
+            raise ValueError(
+                "a fused residual spec requires moe_shortcut_wide_residual_norm_fusion"
+            )
         if config.wide_residual is None:
             raise ValueError(
                 "StreamwiseSigmoidWideResidualConnection requires wide_residual config."
@@ -510,21 +518,15 @@ def wide_residual_recompute_enabled(config: TransformerConfig, training: bool) -
     )
 
 
-class _FusedWideResidualConnection(StreamwiseSigmoidWideResidualConnection):
-    def __init__(self, config, *args, **kwargs):
-        if not config.moe_shortcut_wide_residual_norm_fusion:
-            raise ValueError(
-                "a fused residual spec requires moe_shortcut_wide_residual_norm_fusion"
-            )
-        super().__init__(config, *args, **kwargs)
-
-
-class WriteReadNorm(_FusedWideResidualConnection):
+class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
     """Apply a deferred write, streamwise read and RMSNorm in one kernel.
 
-    Each linked consumer receives its own BF16 or MXFP8 operand. A shortcut block
+    Consumers that use the same format share a normalized operand. A shortcut block
     can apply both reads early and hand the compute layer its completed read result.
     """
+
+    update_formats: tuple | None = None
+    compact_grad_scales_for_tp = False
 
     def __init__(
         self,
@@ -544,55 +546,131 @@ class WriteReadNorm(_FusedWideResidualConnection):
         self.weight.is_rmsnorm_weight = True
         self.eps = config.layernorm_epsilon
         self.fuse_wgrad_accumulation = config.gradient_accumulation_fusion
-        # Stack links must not register neighboring layers as checkpoint submodules.
-        self.consumers, self.previous_read = (), None
-        self.consumer_formats = ()
-        self.interval = None
-        self.handoff = ResidualStreamHandoff()
+        self.output_format = "bf16"
+        self.return_two_outputs = False
+        self.handoff: ResidualStreamHandoff | None = None
         self.starts_replay = True
 
-    def resolve_formats(self, gemm_format) -> None:
-        """Record the linked TE formats and scale layout on this read."""
-        if not 1 <= len(self.consumers) <= 2:
-            raise RuntimeError("a fused read feeds one or two linked consumers")
-        self.consumer_formats = tuple(gemm_format(*consumer) for consumer in self.consumers)
-        self.compact_scales_for_tp = any(
-            fmt == "mxfp8" and module.parallel_mode == "column" and module.sequence_parallel
-            for (module, _), fmt in zip(self.consumers, self.consumer_formats)
-        )
-        self.bind_inference_seam_formats()
+    def link_write(self, write: DeferredWrite) -> None:
+        """Share a handoff slot with the preceding write."""
+        self.handoff = write.handoff = ResidualStreamHandoff()
 
-    def bind_inference_seam_formats(self) -> None:
-        """Bind eval GEMM formats after linking or installing inference weights."""
-        from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+    @staticmethod
+    def _gemm_format(stack_config, linear, layer, *, output_grad=False) -> tuple[str, bool]:
+        """Resolve the input activation (or output gradient) format and whether it uses TE MXFP8."""
+        from megatron.core.extensions.transformer_engine import TELinear
+        from megatron.core.fp8_utils import is_first_last_bf16_layer
+        from megatron.core.ssm.kda_layer_config import KDALayerConfig
         from megatron.core.tensor_parallel.inference_layers import (
             InferenceColumnParallelLinear,
             InferenceLinear,
         )
 
-        aligned = list(self.consumer_formats)
-        tail = ["bf16"] * len(aligned)
-        for i, (linear, _) in enumerate(self.consumers):
-            if isinstance(linear, (InferenceLinear, InferenceColumnParallelLinear)):
-                # TP column projections gather BF16 before their inference GEMM.
-                local = isinstance(linear, InferenceLinear) or linear.tp_size == 1
-                aligned[i] = tail[i] = (
-                    "mxfp8" if local and isinstance(linear.weight, MXFP8Tensor) else "bf16"
-                )
-        # Index by module training mode, then token alignment.
-        self.no_grad_formats = (
-            (tuple(tail), tuple(aligned)),
-            (("bf16",) * len(aligned), self.consumer_formats),
-        )
+        if not isinstance(linear, TELinear):
+            return "bf16", False
 
-    def register_wgrad_hooks(self) -> None:
-        """Attach the TE training replay hooks."""
-        for (module, _), fmt in zip(self.consumers, self.consumer_formats):
-            if fmt != "mxfp8":
-                continue
-            if self._install_replayed_columns_for_wgrad in module._forward_hooks.values():
-                raise RuntimeError("a Linear takes at most one fused read as MXFP8")
-            module.register_forward_hook(self._install_replayed_columns_for_wgrad, with_kwargs=True)
+        if (
+            not output_grad
+            and stack_config.transformer_impl == "inference_optimized"
+            and isinstance(linear, (InferenceLinear, InferenceColumnParallelLinear))
+        ):
+            from megatron.core.inference.quantization.utils import _has_mxfp8_storage
+
+            # TP column projections gather BF16 before their inference GEMM.
+            local = isinstance(linear, InferenceLinear) or linear.tp_size == 1
+            uses_mxfp8 = (
+                local
+                and stack_config.fp8_recipe == Fp8Recipe.mxfp8
+                and _has_mxfp8_storage(linear.weight)
+            )
+            return ("mxfp8" if uses_mxfp8 else "bf16"), False
+
+        # Check quant autocast inherited from HybridStack.forward
+        config = layer.config
+        if isinstance(config, KDALayerConfig) and config.kda_disable_fp8:
+            layer_recipe = None
+        elif stack_config.fp8 and stack_config.fp8_recipe == Fp8Recipe.delayed:
+            layer_recipe = Fp8Recipe.delayed
+        elif is_first_last_bf16_layer(config, layer.layer_number - 1):
+            layer_recipe = None
+        elif stack_config.fp8 and config.fp8:
+            layer_recipe = config.fp8_recipe
+        elif not stack_config.fp8 and stack_config.fp4 and config.fp4:
+            layer_recipe = config.fp4_recipe
+        else:
+            layer_recipe = None
+        # Now check per module quantization recipe overrides
+        params = getattr(linear, "te_quant_params", None)
+        override = getattr(params, "training_recipe", None)
+        if override is not None and (
+            override.override_quantized_autocast
+            if layer_recipe
+            else override.override_nonquantized_autocast
+        ):
+            uses_mxfp8 = (
+                override.fp8_quantization_recipe == Fp8Recipe.mxfp8
+                and override.fp4_quantization_recipe is None
+                and not override.recipe_attrs
+            )
+            fp8_format = override.fp8_format
+            recipe_attrs = override.recipe_attrs
+        else:
+            uses_mxfp8 = layer_recipe == Fp8Recipe.mxfp8
+            fp8_format = config.fp8
+            recipe_attrs = config.fp8_recipe_attrs
+
+        if not uses_mxfp8:
+            return "bf16", False
+
+        from transformer_engine.common.recipe import MXFP8BlockScaling
+
+        # A TE backward override can require BF16 operands even on the forward pass.
+        default_backward = getattr(MXFP8BlockScaling, "backward_override", None)
+        backward_override = (recipe_attrs or {}).get("backward_override", default_backward)
+        # The seam binds one format for both training and evaluation.
+        shared_recipe = override is None or params.evaluation_recipe in (None, override)
+        can_handoff = (
+            shared_recipe
+            and backward_override is None
+            and (not output_grad or fp8_format == "e4m3")
+        )
+        if can_handoff and params is not None:
+            # An override can opt in on a BF16 stack, after initial config validation.
+            validate_shortcut_fusion_config(config, mxfp8_handoff=True)
+        return ("mxfp8", True) if can_handoff else ("bf16", False)
+
+    def link_consumers(self, consumers, layer, stack_config) -> None:
+        """Bind the seam output to the consumer GEMMs at construction."""
+        if not 1 <= len(consumers) <= 2:
+            raise RuntimeError("a fused read feeds one or two linked consumers")
+        formats = []
+        self.requires_aligned_rows = False
+        self.compact_scales_for_tp = False
+        for linear in consumers:
+            fmt, te_mxfp8 = self._gemm_format(stack_config, linear, layer)
+            if te_mxfp8:
+                self.requires_aligned_rows = True
+                self.compact_scales_for_tp |= (
+                    linear.parallel_mode == "column" and linear.sequence_parallel
+                )
+                hook = self._install_replayed_columns_for_wgrad
+                if hook in linear._forward_hooks.values():
+                    raise RuntimeError("a Linear takes at most one fused read as MXFP8")
+                linear.register_forward_hook(hook, with_kwargs=True)
+            formats.append(fmt)
+        self.return_two_outputs = len(formats) == 2
+        self.output_format = formats[0] if formats[0] == formats[-1] else "mxfp8_bf16"
+
+    def link_producers(self, producers, layer, stack_config) -> None:
+        """Bind the backward formats for the preceding write's producers."""
+        self.update_formats = tuple(
+            self._gemm_format(stack_config, p, layer, output_grad=True)[0] for p in producers
+        )
+        # Shared updates use one gradient. Compact scales also work for a local GEMM.
+        self.compact_grad_scales_for_tp = any(
+            fmt == "mxfp8" and p.parallel_mode == "row" and p.sequence_parallel
+            for p, fmt in zip(producers, self.update_formats)
+        )
 
     @staticmethod
     def _install_replayed_columns_for_wgrad(module, args, kwargs, output):
@@ -608,26 +686,6 @@ class WriteReadNorm(_FusedWideResidualConnection):
             raise RuntimeError("an MXFP8 consumer took a fused read emitted without gradients")
         install_columns(output, operand, slot)
 
-    def _open_interval(self) -> ReplayInterval:
-        """Start a linked replay interval or continue the previous read's interval."""
-        previous = self.previous_read.interval if self.previous_read is not None else None
-        if self.starts_replay or not self.training:
-            self.interval = ReplayInterval(previous)
-        else:
-            self.interval = previous
-        return self.interval
-
-    def _hooked_weight(self) -> Tensor:
-        """The norm weight after the forward pre-hooks calling this read would run (DDP's
-        overlapped parameter all-gather waits for the weight there), for a kernel applying it
-        before this read is called."""
-        for hook_id, hook in tuple(self._forward_pre_hooks.items()):
-            if hook_id in self._forward_pre_hooks_with_kwargs:
-                hook(self, (), {})
-            else:
-                hook(self, ())
-        return self.weight
-
     def apply_write(self, pending, shortcut: WriteReadNorm | None = None):
         """Apply the write and emit normalized operands for one or two reads."""
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
@@ -638,26 +696,29 @@ class WriteReadNorm(_FusedWideResidualConnection):
         # Inference builds no autograd graph (and uses the inference MXFP8 eligibility) even with
         # gradients enabled.
         with torch.no_grad() if InferenceMode.is_active() else nullcontext():
-            compact = tuple(read.compact_scales_for_tp for read in reads)
+            outputs, compact = resolve_handoff_formats(pending.routed, reads)
             if torch.is_grad_enabled():
-                outputs = tuple(read.consumer_formats for read in reads)
-                if any("mxfp8" in formats for formats in outputs):
-                    check_mxfp8_call(pending.routed)
-                interval = self._open_interval()
+                # The pending residual is the preceding seam's output. Its autograd node
+                # owns the interval for this forward, including when other graphs are live.
+                interval = None
+                if self.training and not self.starts_replay:
+                    interval = getattr(pending.residual.grad_fn, "_shortcut_replay", None)
+                if interval is None or interval.predecessors is not None:
+                    interval = ReplayInterval()
                 slots = tuple(ColumnSlot() if "mxfp8" in formats else None for formats in outputs)
             else:
                 interval, slots = None, (None,) * len(reads)
-                aligned = (pending.routed.numel() // pending.routed.shape[-1]) % 32 == 0
-                outputs = tuple(read.no_grad_formats[read.training][aligned] for read in reads)
-                if not aligned:
-                    compact = (False,) * len(reads)
-            # A shortcut seam runs before this read's layer calls it: run its weight's hooks now.
-            weight = self.weight if shortcut is None else self._hooked_weight()
+            if shortcut is not None:
+                # The shortcut reads this weight before the compute read's DDP pre-hook.
+                ensure_params_ready((self.weight,))
             return fused_seam(
                 pending,
                 tuple(read.read_map(return_logits=True) for read in reads),
-                (weight, *(read.weight for read in reads[1:])),
+                tuple(read.weight for read in reads),
                 outputs=outputs,
+                return_two_outputs=reads[-1].return_two_outputs,
+                update_formats=self.update_formats,
+                compact_grad_scales_for_tp=self.compact_grad_scales_for_tp,
                 compact_scales_for_tp=compact,
                 columns=slots,
                 interval=interval,
@@ -698,7 +759,6 @@ class ShortcutAddWideResidualWriteReadNorm(WriteReadNorm):
     def link(self, compute_read: WriteReadNorm) -> None:
         """Serve ``compute_read``, the block's compute layer read (references, not submodules)."""
         object.__setattr__(self, "compute_read", compute_read)
-        object.__setattr__(compute_read, "shortcut", self)
 
     def forward(self) -> tuple[Tensor, Tensor]:  # pylint: disable=arguments-differ
         compute_read = self.compute_read
@@ -710,23 +770,8 @@ class ShortcutAddWideResidualWriteReadNorm(WriteReadNorm):
         return residual, shortcut_input
 
 
-class DeferredWrite(_FusedWideResidualConnection):
+class DeferredWrite(StreamwiseSigmoidWideResidualConnection):
     """Hand branch updates to the next layer's read and return the unwritten residual."""
-
-    # Shortcut adds supply both producers in forward argument order (routed, shared).
-    producers: tuple = ()
-    update_formats: tuple | None = None
-
-    def link(self, handoff, layer, gemm_format) -> None:
-        """Bind the next read and resolve each update's gradient format."""
-        self.handoff = handoff
-        producers = self.producers or (layer.seam_output_projection(),)
-        self.update_formats = tuple(gemm_format(p, layer, gradients=True) for p in producers)
-        # Shared updates use one gradient. Compact scales also work for a local GEMM.
-        self.compact_grad_scales_for_tp = any(
-            fmt == "mxfp8" and p.parallel_mode == "row" and p.sequence_parallel
-            for p, fmt in zip(producers, self.update_formats)
-        )
 
     def forward(  # pylint: disable=arguments-differ
         self,
@@ -745,72 +790,9 @@ class DeferredWrite(_FusedWideResidualConnection):
             raise ValueError("fused residual seams require a bias-free branch projection")
         retain = None if self.retention is None else self.retention(return_logits=True)
         write_logits = self.write_map(return_logits=True)
-        pending = PendingWideResidualWrites(
-            state[0],
-            update,
-            shared,
-            write_logits,
-            retain,
-            update_formats=self.update_formats,
-            compact_grad_scales_for_tp=self.compact_grad_scales_for_tp,
-        )
+        pending = PendingWideResidualWrites(state[0], update, shared, write_logits, retain)
         self.handoff.put(pending)
         return state[0]
-
-
-def takes_mxfp8(
-    linear, autocast_recipe, fp8_format="e4m3", *, gradients=False, recipe_attrs=None
-) -> bool:
-    """Resolve a TE Linear's MXFP8 handoff using its inherited recipe and module override.
-    An MXFP8 gradient handoff also requires E4M3 grad_output."""
-
-    from megatron.core.extensions.transformer_engine import TELinear
-
-    if not isinstance(linear, TELinear):
-        return False
-    params = getattr(linear, "te_quant_params", None)
-    if params is not None and params.training_recipe is not None:
-        recipe = params.training_recipe
-        if params.evaluation_recipe not in (None, recipe):
-            return False
-        applies = (
-            recipe.override_quantized_autocast
-            if autocast_recipe
-            else recipe.override_nonquantized_autocast
-        )
-        if applies:
-            if recipe.fp4_quantization_recipe is not None or recipe.recipe_attrs:
-                return False
-            autocast_recipe, fp8_format = recipe.fp8_quantization_recipe, recipe.fp8_format
-            recipe_attrs = recipe.recipe_attrs
-    if autocast_recipe != Fp8Recipe.mxfp8 or (gradients and fp8_format != "e4m3"):
-        return False
-
-    from transformer_engine.common.recipe import MXFP8BlockScaling
-
-    # TE initializes this default from NVTE_BACKWARD_OVERRIDE at import. An override
-    # can require the original BF16 input for wgrad and a BF16 output gradient for dgrad.
-    default_backward = getattr(MXFP8BlockScaling, "backward_override", None)
-    return (recipe_attrs or {}).get("backward_override", default_backward) is None
-
-
-def _gemm_autocast_recipe(stack_config, layer):
-    """The recipe a GEMM inherits from HybridStack.forward before its own TE override."""
-    from megatron.core.fp8_utils import is_first_last_bf16_layer
-    from megatron.core.ssm.kda_layer_config import KDALayerConfig
-
-    config = layer.config
-    if isinstance(config, KDALayerConfig) and config.kda_disable_fp8:
-        return None
-    if stack_config.fp8 and stack_config.fp8_recipe == Fp8Recipe.delayed:
-        return Fp8Recipe.delayed
-    if is_first_last_bf16_layer(config, layer.layer_number - 1):
-        return None
-    if stack_config.fp8 and config.fp8:
-        return config.fp8_recipe
-    if not stack_config.fp8 and stack_config.fp4 and config.fp4:
-        return config.fp4_recipe
-    return None
 
 
 def _unfused_error(layer) -> ValueError:
@@ -833,102 +815,69 @@ def _unfused_error(layer) -> ValueError:
     )
 
 
-def link_residual_seams(stack, *, prefix: str) -> None:
-    """Link adjacent writes and reads in physical layer order, then close the replay chain.
+def link_residual_seams(stack) -> None:
+    """Link adjacent residual seams using the finalized module precision settings."""
+    if (
+        not getattr(stack, "uses_wide_residual_stream", False)
+        or not stack.config.moe_shortcut_wide_residual_norm_fusion
+    ):
+        return
 
-    Standalone MoE reads serve the whole MoE as one BF16 consumer. Shortcut blocks
-    have already linked their individual consumers.
-    """
-    from megatron.core.quantization.utils import get_quant_config_or_none
-    from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
-        DSGroupedSelfAttention,
-    )
-    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 
-    # Grouping changes recipe paths. Apply the stack recipe to the final names before
-    # binding formats, including clearing any override inherited from a layer config.
-    recipe = stack.config.quant_recipe
-    if recipe is not None or any(c.quant_recipe is not None for c in stack.layer_config_list):
-        for path, module in stack.named_modules(prefix=prefix):
-            if hasattr(module, "finish_init"):
-                module.finish_init(get_quant_config_or_none(path, recipe))
-
-    # A shortcut block contains two physical layers. Each has its own read and write.
-    connections = []
-    for layer in stack.physical_layers():
-        if not hasattr(layer, "seam_connections"):
-            raise _unfused_error(layer)
-        try:
-            connections.append((layer, *layer.seam_connections()))
-        except ValueError:
-            raise _unfused_error(layer) from None
-
-    # The consumer GEMM determines the activation format, and the producer GEMM the gradient format.
-    def gemm_format(linear, layer, *, gradients=False):
-        if linear is not None and takes_mxfp8(
-            linear,
-            _gemm_autocast_recipe(stack.config, layer),
-            layer.config.fp8,
-            gradients=gradients,
-            recipe_attrs=layer.config.fp8_recipe_attrs,
-        ):
-            if getattr(linear, "te_quant_params", None) is not None:
-                # An override can opt in on a BF16 stack, after initial config validation.
-                _validate_shortcut_fusion_config(layer.config, mxfp8_handoff=True)
-            return "mxfp8"
-        return "bf16"
-
-    # A seam applies the preceding physical layer's write. Start a new interval after
-    # each replay block ends, or at every write when residual checkpointing is disabled.
-    starts = (True,) * len(connections)
-    if "residual_stream" in stack.config.recompute_modules:
+    config = stack.config
+    replay_starts = None
+    if "residual_stream" in config.recompute_modules:
         ends = build_recompute_block_end_plan(
-            len(connections),
-            stack.config.residual_stream_recompute_num_layers,
+            len(stack.layer_config_list),
+            config.residual_stream_recompute_num_layers,
             atomic_layer_pairs=stack._residual_stream_atomic_layer_pairs,
         )
-        starts = (True, *ends[:-1])
-    last_read = None
-    for (layer, _, write), (successor, read, _), start in zip(connections, connections[1:], starts):
-        if not isinstance(write, DeferredWrite):
-            raise _unfused_error(layer)
-        if not isinstance(read, WriteReadNorm):
-            raise _unfused_error(successor)
-        write.link(read.handoff, layer, gemm_format)
-        object.__setattr__(read, "previous_read", last_read)
-        read.starts_replay = start
-        last_read = read
-        if not read.consumers:
-            if isinstance(getattr(successor, "mlp", None), MoELayer):
-                consumer = successor.mlp
-            else:
-                location = successor.get_input_layernorm_module(successor.submodules_config)
-                if len(location) != 2:
-                    raise _unfused_error(successor)
-                branch_name, projection = location
-                consumer = getattr(successor, branch_name)
-                # DSA shares this input with an indexer that runs in BF16. Let QKV quantize
-                # inside its own GEMM so the indexer receives the original BF16 activation.
-                if not isinstance(consumer, DSGroupedSelfAttention):
-                    consumer = getattr(consumer, projection)
-            read.consumers = ((consumer, successor),)
-        for fused in (read, getattr(read, "shortcut", None)):
-            if fused is not None:
-                fused.resolve_formats(gemm_format)
-                fused.register_wgrad_hooks()
-    if connections:
-        layer, _, write = connections[-1]
-        if isinstance(write, DeferredWrite):
-            raise ValueError(
-                "moe_shortcut_wide_residual_norm_fusion requires at least two layers: the "
-                f"write of layer {layer.layer_number} is deferred to no following read"
-            )
-        # The final write hooks the output gradient so the last interval can replay before its GEMMs.
-        if last_read is not None:
-            write.register_forward_hook(
-                lambda module, args, output: (
-                    output
-                    if last_read.interval is None
-                    else last_read.interval.replay_before(output)
+        replay_starts = iter((True, *ends[:-1]))
+
+    prev_layer = prev_write = None
+    prev_write_owner = None
+    for layer in stack.layers:
+        if isinstance(layer, ShortcutMoEBlock):
+            physical_layers = ((layer.compute_layer, False), (layer.moe_layer, True))
+        else:
+            physical_layers = ((layer, False),)
+
+        for physical_layer, is_shortcut_moe in physical_layers:
+            if not hasattr(physical_layer, "seam_connections"):
+                raise _unfused_error(physical_layer)
+            try:
+                read, write = physical_layer.seam_connections()
+            except ValueError:
+                raise _unfused_error(physical_layer) from None
+
+            if prev_layer is not None:
+                if not isinstance(prev_write, DeferredWrite):
+                    raise _unfused_error(prev_layer)
+                if not isinstance(read, WriteReadNorm):
+                    raise _unfused_error(physical_layer)
+                read.link_write(prev_write)
+                read.starts_replay = next(replay_starts) if replay_starts is not None else True
+                read.link_producers(
+                    prev_write_owner.seam_write_producers(), prev_layer, config
                 )
-            )
+
+                if is_shortcut_moe:
+                    if layer.fused_shortcut_read:
+                        shortcut_read = layer.shortcut_residual_read
+                        shortcut_read.link_consumers(
+                            layer.seam_read_consumers(shortcut_read), physical_layer, config
+                        )
+                    consumers = layer.seam_read_consumers(read)
+                else:
+                    consumers = physical_layer.seam_read_consumers()
+                read.link_consumers(consumers, physical_layer, config)
+
+            prev_layer, prev_write = physical_layer, write
+            prev_write_owner = layer if is_shortcut_moe else physical_layer
+
+    if isinstance(prev_write, DeferredWrite):
+        raise ValueError(
+            "moe_shortcut_wide_residual_norm_fusion requires at least two layers: the "
+            f"write of layer {prev_layer.layer_number} is deferred to no following read"
+        )

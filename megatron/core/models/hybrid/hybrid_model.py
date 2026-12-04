@@ -36,6 +36,7 @@ from megatron.core.transformer.multi_token_prediction import (
     process_mtp_loss,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.wide_residual import link_residual_seams
 from megatron.core.utils import (
     WrappedTensor,
     deprecate_inference_params,
@@ -619,6 +620,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             if hasattr(module, 'finish_init'):
                 quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
                 module.finish_init(quant_config)
+        if self.config.moe_shortcut_wide_residual_norm_fusion:
+            link_residual_seams(self.decoder)
 
     def estimate_flops(
         self,

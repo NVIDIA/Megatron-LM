@@ -12,7 +12,6 @@ from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
 
 from megatron.core.fusions.wide_residual_shortcut import (
     ColumnSlot,
-    check_mxfp8_call,
     forward_kernel,
     replay_kernel,
 )
@@ -889,12 +888,51 @@ def _relative_error(actual, expected, floor=1e-12):
     return (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(floor)
 
 
+@seam.REQUIRES_FUSED_BACKWARD
+def test_nested_stacks_keep_separate_replay_intervals(model_parallel, monkeypatch):
+    outer, inner = [_hybrid_model("---", hidden=256, **_residual_replay()) for _ in range(2)]
+    tokens = torch.randint(128, (1, 1024), device="cuda")
+    positions = torch.arange(1024, device="cuda")[None]
+    outputs, replays = [], []
+    seam.spy(
+        monkeypatch, replay_kernel, "replay_interval", lambda *a, **k: replays.append(len(a[1]))
+    )
+    # Run the inner stack between the outer stack's two writes in the same replay interval.
+    outer.decoder.layers[1].register_forward_hook(
+        lambda *args: outputs.append(inner(tokens, positions, None))
+    )
+    outputs.append(outer(tokens, positions, None))
+    for logits in outputs:
+        logits.float().square().mean().backward()
+    assert replays == [2, 2]
+
+
+@seam.REQUIRES_FUSED_BACKWARD
+def test_last_linear_replays_without_stack_output(model_parallel, monkeypatch):
+    """Two live forwards can backpropagate from the last FC1 without visiting the final write."""
+    model = _hybrid_model("---", hidden=2048, **MXFP8, **_residual_replay())
+    fc1 = model.decoder.layers[-1].mlp.linear_fc1
+    activations, replays = [], []
+    fc1.register_forward_hook(lambda _, args, output: activations.append(output[0]))
+    seam.spy(
+        monkeypatch, replay_kernel, "replay_interval", lambda *a, **k: replays.append(len(a[1]))
+    )
+    positions = torch.arange(2048, device="cuda")[None]
+    for offset in (0, 1):
+        model((positions + offset) % 128, positions, None)
+    assert not replays
+    for activation in reversed(activations):
+        (gradient,) = torch.autograd.grad(activation.float().square().mean(), fc1.weight)
+        assert torch.isfinite(gradient).all() and gradient.count_nonzero()
+    assert replays == [2, 2]
+
+
 def test_disabled_fusion_skips_seam_setup(model_parallel, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("disabled fusion entered seam setup")
 
     monkeypatch.setattr(specs, "shortcut_fusion_stack_spec", unexpected)
-    monkeypatch.setattr("megatron.core.models.hybrid.hybrid_block.link_residual_seams", unexpected)
+    monkeypatch.setattr(WriteReadNorm, "link_write", unexpected)
     model = _hybrid_model("M-*E", hidden=256, moe_shortcut_wide_residual_norm_fusion=False)
     _train_step(model, 128)
     assert not any(isinstance(module, WriteReadNorm) for module in model.modules())
@@ -902,9 +940,13 @@ def test_disabled_fusion_skips_seam_setup(model_parallel, monkeypatch):
 
 def test_fusion_leaves_ordinary_width_mtp_unfused(model_parallel):
     """A fused decoder's MTP stack (ordinary-width shortcut pairs) builds with plain seams."""
-    model = _hybrid_model("M*E-/*E/*E", hidden=256, mtp_num_layers=2, mtp_use_repeated_layer=True)
+    recipe = _gemm_recipe("mtp.*.compute_layer.self_attention.linear_proj", mxfp8=False)
+    model = _hybrid_model(
+        "M*E-/*E/*E", hidden=256, mtp_num_layers=2, mtp_use_repeated_layer=True, quant_recipe=recipe
+    )
     mtp_blocks = [m for m in model.mtp.modules() if isinstance(m, ShortcutMoEBlock)]
     assert mtp_blocks and not any(block.fuses_residual_seams for block in mtp_blocks)
+    assert all(b.compute_layer.self_attention.linear_proj.te_quant_params for b in mtp_blocks)
 
 
 def _unfused_names(model):
@@ -1015,6 +1057,45 @@ def _dynamic_prefill_decode(model):
         if step == 0:  # decode and prefill requests in one step
             request(2, prompts[0][:32], 3)
     return outputs
+
+
+@seam.QUALIFIED
+def test_standalone_inference_uses_linked_mxfp8_seam(model_parallel, monkeypatch):
+    """The format bound at construction feeds the converted GEMM in prefill and one-token decode."""
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.inference import utils
+
+    model = _hybrid_model("---", hidden=2048, optimized=True, fp8_param=True, **MXFP8)
+    args = SimpleNamespace(
+        transformer_impl="inference_optimized",
+        fp8_recipe="mxfp8",
+        inference_grouped_gemm_backend="torch",
+        inference_ckpt_non_strict=False,
+    )
+    cfg = SimpleNamespace(model=None, checkpoint=SimpleNamespace(load="fixture"), tokenizer=None)
+    monkeypatch.setattr(utils, "get_args", lambda: args)
+    monkeypatch.setattr(utils, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(utils, "load_checkpoint", lambda **kwargs: None)
+    builder = SimpleNamespace(build_distributed_models=lambda **kwargs: [model])
+    monkeypatch.setattr(utils, "get_model_builder", lambda *a, **kw: builder)
+    serving = utils.get_model_for_inference(ProcessGroupCollection.use_mpu_process_groups())
+
+    fc1 = serving.decoder.layers[-1].mlp.linear_fc1
+    operands = []
+    fc1.register_forward_pre_hook(lambda _, args: operands.append(args[0]))
+    context = StaticInferenceContext(1, 33)
+    with torch.inference_mode(), InferenceMode.active():
+        for start, end in [(0, 32), (32, 33)]:
+            if start:
+                context.sequence_len_offset = start
+                context.enable_decode_mode()
+            positions = torch.arange(start, end, device="cuda")[None]
+            logits = serving(
+                positions, positions, None, inference_context=context, runtime_gather_output=True
+            )
+            assert logits.isfinite().all()
+            assert len(operands) == 1
+            assert isinstance(operands.pop(), MXFP8Tensor)
 
 
 # Expected update counts per fused launch across prefill and decode.
@@ -1213,8 +1294,9 @@ def test_mxfp8_high_precision_backward_uses_bf16_handoffs(model_parallel):
     model = _hybrid_model(
         "---", hidden=2048, **MXFP8, fp8_recipe_attrs={"backward_override": "high_precision"}
     ).train()
-    read, write = model.decoder.layers[1].seam_connections()
-    assert read.consumer_formats == write.update_formats == ("bf16",)
+    read, _ = model.decoder.layers[1].seam_connections()
+    next_read, _ = model.decoder.layers[2].seam_connections()
+    assert (read.output_format,) == next_read.update_formats == ("bf16",)
     _train_step(model, 2048)
     assert torch.isfinite(model.decoder.layers[1].mlp.linear_fc1.weight.grad).all()
 
@@ -1229,26 +1311,50 @@ def _gemm_recipe(pattern, *, mxfp8):
     return RecipeConfig(matchers=[GlobMatcher(pattern, "gemm")], config_dict={"gemm": params})
 
 
-@pytest.mark.parametrize("standalone", [True, False])
-def test_stack_links_with_grouped_precision_names(model_parallel, standalone):
+def test_stack_links_with_grouped_precision_names(model_parallel):
+    path = "layers.1.compute_layer.self_attention.linear_proj"
+    recipe = _gemm_recipe("decoder." + path, mxfp8=True)
+    stack = _hybrid_model("-*E", hidden=2048, quant_recipe=recipe).decoder
+    assert stack.get_submodule(path).te_quant_params is not None
+    read, _ = stack.layers[1].compute_layer.seam_connections()
+    next_read, _ = stack.layers[1].moe_layer.seam_connections()
+    assert read.output_format == "bf16"
+    assert next_read.update_formats == ("mxfp8",)
+
+
+@pytest.mark.parametrize("standalone,fused", [(True, False), (True, True), (False, True)])
+def test_seams_use_finalized_layer_recipe(model_parallel, standalone, fused):
     from megatron.core.models.hybrid.hybrid_block import HybridStack
+    from megatron.core.models.hybrid.hybrid_layer_allocation import validate_segment_layers
     from megatron.core.process_groups_config import ProcessGroupCollection
 
-    path = "layers.1.compute_layer.self_attention.linear_proj"
-    recipe = _gemm_recipe(path if standalone else "decoder." + path, mxfp8=True)
+    config = _fused_config(hidden_size=2048, moe_shortcut_wide_residual_norm_fusion=fused)
+    layers = validate_segment_layers("--", config)
+    layers[1].quant_recipe = _gemm_recipe("decoder.layers.1.mlp.linear_fc1", mxfp8=True)
+    spec = specs.wide_residual_hybrid_stack_spec
+    if fused:
+        spec = specs.shortcut_fusion_stack_spec(spec)
     if standalone:
         stack = HybridStack(
-            _fused_config(num_layers=3, hidden_size=2048, ffn_hidden_size=256, quant_recipe=recipe),
-            specs.shortcut_fusion_stack_spec(specs.wide_residual_hybrid_stack_spec).submodules,
-            layer_type_list=list("-*E"),
+            config,
+            spec.submodules,
+            name="decoder",
+            layer_config_list=layers,
             pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
+        if fused:
+            wide_residual.link_residual_seams(stack)
     else:
-        stack = _hybrid_model("-*E", hidden=2048, quant_recipe=recipe).decoder
-    assert stack.get_submodule(path).te_quant_params is not None
-    read, write = stack.layers[1].compute_layer.seam_connections()
-    assert read.consumer_formats == ("bf16",)
-    assert write.update_formats == ("mxfp8",)
+        stack = HybridModel(
+            config, spec, vocab_size=128, max_sequence_length=32, hybrid_layer_config_list=layers
+        ).decoder
+    assert stack.layers[0].mlp.linear_fc1.te_quant_params is None
+    # HybridModel finalizes from its model-wide recipe. A standalone stack retains its layer recipe.
+    assert (stack.layers[1].mlp.linear_fc1.te_quant_params is not None) == standalone
+    if fused:
+        assert stack.layers[1].seam_connections()[0].output_format == (
+            "mxfp8" if standalone else "bf16"
+        )
 
 
 @pytest.mark.parametrize("stack_mxfp8", [False, True])
@@ -1261,29 +1367,38 @@ def test_mxfp8_handoff_uses_gemm_override(model_parallel, stack_mxfp8):
         with pytest.raises(ValueError, match="MXFP8 at a hidden_size"):
             _hybrid_model("---", hidden=256, quant_recipe=recipe)
     model = _hybrid_model("---", hidden=2048, quant_recipe=recipe, **options).train()
-    first, middle, last = model.decoder.layers
+    _, middle, last = model.decoder.layers
     inherited, overridden = ("mxfp8", "bf16") if stack_mxfp8 else ("bf16", "mxfp8")
-    assert first.seam_connections()[1].update_formats == (inherited,)
-    assert middle.seam_connections()[0].consumer_formats == (overridden,)
-    assert middle.seam_connections()[1].update_formats == (overridden,)
-    assert last.seam_connections()[0].consumer_formats == (inherited,)
+    middle_read, _ = middle.seam_connections()
+    last_read, _ = last.seam_connections()
+    assert middle_read.update_formats == (last_read.output_format,) == (inherited,)
+    assert last_read.update_formats == (middle_read.output_format,) == (overridden,)
     _train_step(model, 2048)
     assert torch.isfinite(middle.mlp.linear_fc1.weight.grad).all()
 
 
-def _linked_consumers(reads):
-    for read in reads:
-        for (module, _), fmt in zip(read.consumers, read.consumer_formats, strict=True):
-            yield module, fmt
+def _expected_read_inputs(model):
+    """Actual projection call sites in the MXFP8 attention/MLP/MoE training fixtures."""
+    for layer in model.decoder.layers[1:]:
+        if isinstance(layer, ShortcutMoEBlock):
+            mlp = layer.moe_layer.mlp
+            yield mlp.router, torch.Tensor
+            yield mlp.fc1_latent_proj, MXFP8Tensor
+            yield mlp.shared_experts.linear_fc1, MXFP8Tensor
+            layer = layer.compute_layer
+        if getattr(layer, "is_moe_layer", False):
+            yield layer.mlp, torch.Tensor
+        elif hasattr(layer, "self_attention") and hasattr(layer.self_attention, "linear_qkv"):
+            yield layer.self_attention.linear_qkv, MXFP8Tensor
+        else:
+            yield layer.mlp.linear_fc1, MXFP8Tensor
 
 
-def _observe_read_consumers(model, expected_formats):
-    reads = [m for m in model.decoder.modules() if isinstance(m, WriteReadNorm)]
-    assert sorted(read.consumer_formats for read in reads) == expected_formats
-    received = {module: [] for module, _ in _linked_consumers(reads)}
+def _observe_read_consumers(model):
+    received = {module: [] for module, _ in _expected_read_inputs(model)}
     for module in received:
         module.register_forward_pre_hook(lambda mod, args: received[mod].append(type(args[0])))
-    return reads, received
+    return received
 
 
 @pytest.mark.parametrize("recompute_shared_experts", [False, True])
@@ -1299,7 +1414,7 @@ def test_mxfp8_training_absorbs_every_read_quantization(
     model = _hybrid_model(
         "-*E*E-", hidden=2048, moe_latent_size=256, **MXFP8, **_residual_replay(2, *other_modules)
     ).train()
-    reads, received = _observe_read_consumers(model, [("bf16", "mxfp8")] * 2 + [("mxfp8",)] * 5)
+    received = _observe_read_consumers(model)
     slots = []
     monkeypatch.setattr(
         wide_residual, "ColumnSlot", lambda: slots.append(ColumnSlot()) or slots[-1]
@@ -1308,9 +1423,8 @@ def test_mxfp8_training_absorbs_every_read_quantization(
     calls = 2 if recompute_shared_experts else 1  # a recomputed shared expert runs twice
     shared = {block.moe_layer.mlp.shared_experts.linear_fc1 for block in model.decoder.layers
               if isinstance(block, ShortcutMoEBlock)}  # fmt: skip
-    for module, fmt in _linked_consumers(reads):
-        if fmt == "mxfp8":
-            assert received[module] == [MXFP8Tensor] * (calls if module in shared else 1), module
+    for module, dtype in _expected_read_inputs(model):
+        assert received[module] == [dtype] * (calls if module in shared else 1), module
     # One slot per MXFP8 read, filled by its replay for all of its consumers.
     assert len(slots) == 7 and all(slot.columns is not None for slot in slots)
 
@@ -1330,17 +1444,16 @@ def test_mxfp8_update_gradients_match_te_quantization(
     if recompute:
         options.update(recompute_granularity="selective", recompute_modules=["shared_experts"])
     model = _hybrid_model("-*E*E-", hidden=2048, **options).train()
-    writes = [m for m in model.decoder.modules() if isinstance(m, wide_residual.DeferredWrite)]
-    shortcut_adds = [w for w in writes if len(w.update_formats) == 2]
+    reads = [m for m in model.decoder.modules() if isinstance(m, WriteReadNorm)]
+    shortcut_adds = [read for read in reads if read.update_formats == ("mxfp8", "mxfp8")]
     assert len(shortcut_adds) == 2
-    assert all(w.update_formats == ("mxfp8", "mxfp8") for w in shortcut_adds)
-    lone = [w for w in writes if w.update_formats == ("mxfp8",)]
+    lone = [read for read in reads if read.update_formats == ("mxfp8",)]
     assert lone
     twin = _hybrid_model("-*E*E-", hidden=2048, **options).train()
     twin.load_state_dict(model.state_dict())
-    for write in twin.decoder.modules():  # the twin's producers quantize their BF16 gradients
-        if isinstance(write, wide_residual.DeferredWrite):
-            write.update_formats = None
+    for read in twin.decoder.modules():  # the twin's producers quantize their BF16 gradients
+        if isinstance(read, WriteReadNorm):
+            read.update_formats = None
 
     seen = []
     seam.spy(
@@ -1373,12 +1486,12 @@ def test_mxfp8_training_with_standalone_moe_layers(model_parallel):
     included, takes its read as one BF16 tensor (its router, shared expert and dispatcher share
     it; its Linears quantize it themselves)."""
     model = _hybrid_model("-*E-EE*E", hidden=2048, **MXFP8, **_residual_replay(), **NO_SHORTCUT)
-    reads, received = _observe_read_consumers(model, [("bf16",)] * 4 + [("mxfp8",)] * 3)
-    assert all(len(read.consumers) == 1 for read in reads)
+    received = _observe_read_consumers(model)
+    assert all(not r.return_two_outputs for r in model.modules() if isinstance(r, WriteReadNorm))
     _train_step(model, 2048)
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
-    for module, fmt in _linked_consumers(reads):
-        assert set(received[module]) == {MXFP8Tensor if fmt == "mxfp8" else torch.Tensor}
+    for module, dtype in _expected_read_inputs(model):
+        assert set(received[module]) == {dtype}
 
 
 @pytest.mark.parametrize(
@@ -1413,9 +1526,8 @@ def test_mxfp8_tensor_parallel_matches_unfused(tp, sequence_parallel, pattern):
                 not (module.parallel_mode == "column" and module.sequence_parallel)
             )
 
-        reads = (module for module in model.modules() if isinstance(module, WriteReadNorm))
-        for module, fmt in _linked_consumers(reads):
-            if fmt == "mxfp8":
+        for module, dtype in _expected_read_inputs(model):
+            if dtype is MXFP8Tensor:
                 module.register_forward_pre_hook(check_layout)
         tokens = 2048 * tp if sequence_parallel else 2048
         positions = torch.arange(tokens, device="cuda")[None]
@@ -1544,7 +1656,7 @@ def test_gdp_dsa_fuses_residuals_with_shared_indexer_input(model_parallel, optim
     _, gdp, dsa = model.decoder.layers
     assert isinstance(gdp.seam_connections()[0], WriteReadNorm)
     read = dsa.seam_connections()[0]
-    assert isinstance(read, WriteReadNorm) and read.consumer_formats == ("bf16",)
+    assert isinstance(read, WriteReadNorm) and read.output_format == "bf16"
     qkv, indexer = dsa.self_attention.linear_qkv, dsa.self_attention.core_attention.indexer
     assert not hasattr(qkv, "layer_norm_weight")
     inputs = []
@@ -1580,50 +1692,55 @@ def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
     layer (BF16, also under MXFP8 and without shortcut blocks). Building rejects an unfused layer
     (with its reason) and a one-layer stack."""
 
-    def linked(read):
-        """``(module, takes it as MXFP8)`` per consumer, in link order."""
-        return [(m, f == "mxfp8") for (m, _), f in zip(read.consumers, read.consumer_formats)]
+    def check_read(read, fmt, *projections):
+        assert read.output_format == fmt
+        assert read.return_two_outputs == (len(projections) == 2)
+        for i, projection in enumerate(projections):
+            takes_mx = fmt == "mxfp8" or (fmt == "mxfp8_bf16" and i == 1)
+            hook = WriteReadNorm._install_replayed_columns_for_wgrad
+            assert (hook in getattr(projection, "_forward_hooks", {}).values()) == takes_mx
 
-    with monkeypatch.context() as patch:
-        # Every layer inherits MXFP8. The router still receives BF16.
-        patch.setattr(wide_residual, "_gemm_autocast_recipe", lambda config, layer: "mxfp8")
-        model = _hybrid_model("M-*EME-", hidden=256)
-        # The shortcut read runs in the BF16 compute layer and feeds the MXFP8 MoE layer.
-        patch.setattr(
-            wide_residual,
-            "_gemm_autocast_recipe",
-            lambda config, layer: "mxfp8" if layer.layer_number == 3 else None,
-        )
-        latent = _hybrid_model("-*E", hidden=256, moe_latent_size=64)
+    model = _hybrid_model("M-*EME-", hidden=2048, mamba_num_heads=16, **MXFP8)
+    # The shortcut read runs in the BF16 compute layer and feeds the MXFP8 MoE layer.
+    latent = _hybrid_model(
+        "-*E",
+        hidden=2048,
+        moe_latent_size=64,
+        first_last_layers_bf16=True,
+        num_layers_at_start_in_bf16=2,
+        num_layers_at_end_in_bf16=0,
+        **MXFP8,
+    )
     for block in (b for b in model.decoder.layers if isinstance(b, ShortcutMoEBlock)):
         compute, moe = block.compute_layer, block.moe_layer
         branch = compute.mixer if isinstance(compute, MambaLayer) else compute.self_attention
         projection = getattr(branch, "in_proj", None) or branch.linear_qkv
-        assert linked(compute.seam_connections()[0]) == [(projection, True)]
+        check_read(compute.seam_connections()[0], "mxfp8", projection)
         fc1 = moe.mlp.shared_experts.linear_fc1
-        assert linked(moe.seam_connections()[0]) == [(fc1, True)]
-        # The router and the dispatcher: two BF16 consumers, each handed its own output.
+        check_read(moe.seam_connections()[0], "mxfp8", fc1)
+        # The router and the dispatcher: two BF16 consumers sharing the same output.
         dispatcher = moe.mlp.token_dispatcher
         shortcut = block.shortcut_residual_read
-        assert linked(shortcut) == [(moe.mlp.router, False), (dispatcher, False)]
+        assert shortcut.handoff is None
+        check_read(shortcut, "bf16", moe.mlp.router, dispatcher)
     plain = [layer for layer in model.decoder.layers if not isinstance(layer, ShortcutMoEBlock)]
     mlp_read = plain[1].seam_connections()[0]  # an MLP layer
-    assert linked(mlp_read) == [(plain[1].mlp.linear_fc1, True)]
+    check_read(mlp_read, "mxfp8", plain[1].mlp.linear_fc1)
     block = latent.decoder.layers[-1]
     mlp, shortcut = block.moe_layer.mlp, block.shortcut_residual_read
-    assert linked(shortcut) == [(mlp.router, False), (mlp.fc1_latent_proj, True)]
+    check_read(shortcut, "mxfp8_bf16", mlp.router, mlp.fc1_latent_proj)
     for hidden, precision in [(256, {}), (2048, MXFP8)]:
         lone_moe = _hybrid_model("-*EE-", hidden=hidden, blocks=1, **precision).decoder.layers[2]
         assert not isinstance(lone_moe, ShortcutMoEBlock)
-        assert linked(lone_moe.seam_connections()[0]) == [(lone_moe.mlp, False)]
+        check_read(lone_moe.seam_connections()[0], "bf16", lone_moe.mlp)
     standalone = _hybrid_model("M*EE-", hidden=256, **NO_SHORTCUT)
     for layer in standalone.decoder.layers[1:]:
         read = layer.seam_connections()[0]
         moe = getattr(layer, "mlp", None)
         if layer.layer_number in (3, 4):  # the two E layers
-            assert linked(read) == [(moe, False)]
+            check_read(read, "bf16", moe)
         else:
-            assert len(read.consumers) == 1 and read.consumers[0][0] is not moe
+            assert not read.return_two_outputs
     layers = []
     for layer in model.decoder.layers:
         if isinstance(layer, ShortcutMoEBlock):
@@ -1653,24 +1770,38 @@ def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
         mla.module.get_input_layernorm_module(mla.submodules)
 
 
-def test_mxfp8_handoff_never_falls_back():
-    """Validate MXFP8 shapes even when the seam executes outside FP8 autocast."""
-    rows = lambda m, h=3072: torch.empty(m, h, device="cuda", dtype=torch.bfloat16)
+def test_mxfp8_training_handoff_shape():
+    from megatron.core.fusions.wide_residual_shortcut.validation import resolve_handoff_formats
+
+    read = SimpleNamespace(output_format="mxfp8", compact_scales_for_tp=False)
     with torch.enable_grad():
-        check_mxfp8_call(rows(2048))
+        assert resolve_handoff_formats(torch.empty(2048, 3072, device="meta"), (read,)) == (
+            ("mxfp8",), (False,)
+        )
         with pytest.raises(ValueError, match="1024 tokens .* in training"):
-            check_mxfp8_call(rows(1024))
-    with torch.no_grad():
-        check_mxfp8_call(rows(64))
-        with pytest.raises(ValueError, match="33 tokens .* in inference"):
-            check_mxfp8_call(rows(33))
+            resolve_handoff_formats(torch.empty(1024, 3072, device="meta"), (read,))
 
 
 @pytest.mark.parametrize("training", [False, True])
 def test_deferred_writes_are_consumed_within_one_forward(model_parallel, training):
     """Each forward consumes every deferred write exactly once and leaves all reads empty."""
+    from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
+
     model = _hybrid_model("M-*E-ME", hidden=256).train(training)
-    reads = [m for m in model.modules() if isinstance(m, WriteReadNorm)]
+    compute_read = next(
+        block.compute_layer.seam_connections()[0]
+        for block in model.decoder.layers
+        if isinstance(block, ShortcutMoEBlock) and block.fused_shortcut_read
+    )
+    events = []
+    setattr(compute_read.weight, PARAM_READY_CALLBACK_ATTR, lambda: events.append("weight ready"))
+
+    def observe_read(module, args):
+        assert isinstance(args[0], torch.Tensor)
+        events.append("compute read")
+
+    compute_read.register_forward_pre_hook(observe_read)
+    reads = [layer.seam_connections()[0] for layer in model.decoder.physical_layers()[1:]]
     handoff = reads[0].handoff
     tensor = torch.zeros(1)
     prepared = ResidualBranchInput(tensor, (tensor,))
@@ -1689,6 +1820,8 @@ def test_deferred_writes_are_consumed_within_one_forward(model_parallel, trainin
     for _ in range(2):
         with torch.set_grad_enabled(training):
             out = model(ids, positions[None], None)
+        assert events == ["weight ready", "compute read"]
+        events.clear()
         for read in reads:
             with pytest.raises(RuntimeError, match="no residual stream handoff"):
                 read.handoff.take()

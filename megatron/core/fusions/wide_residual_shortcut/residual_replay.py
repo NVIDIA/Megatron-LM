@@ -5,11 +5,9 @@ Every training seam records its write into a ``ReplayInterval`` (one write per i
 checkpoint replay). An interval keeps only its first input residual (the checkpoint) and the
 writes' tapes, which the seams save for their backward anyway. Replay rebuilds
 every seam's input residual bit-exactly and fills its readers' ``ColumnSlot``s with the
-columnwise MXFP8 operands their consumers' weight-gradient GEMMs unpack. It runs before any
-backward GEMM of the interval: in the backward of the next interval's first seam, or for a
-stack's last interval with column slots in a gradient hook on the stack's output
-(``replay_before``); a seam's own backward replays it at the latest. TE Linears consuming an
-MXFP8 read unpack its slot (``install_columns``). The caller decides where intervals start.
+columnwise MXFP8 operands their consumers' weight-gradient GEMMs unpack. The first seam
+backward or consumer that needs columns replays the interval. The caller decides where
+intervals start.
 
 Fusion admits only schedules whose forwards and backwards alternate on one stream (no pipeline
 parallelism, overlapped expert-parallel communication or full recompute), so the replay needs no
@@ -32,9 +30,7 @@ class ColumnSlot:
 class ReplayInterval:
     """Consecutive fused writes replayed together from their first input residual."""
 
-    def __init__(self, previous: "ReplayInterval | None" = None):
-        # The interval whose last write this one's first seam applies (replayed in its backward).
-        self.previous = previous
+    def __init__(self):
         self.checkpoint = self.last = self.predecessors = None
         self.tapes, self.slots = [], []
 
@@ -68,14 +64,6 @@ class ReplayInterval:
         self.predecessors = list(predecessors)
         self.checkpoint, self.tapes, self.slots = None, (), ()
 
-    def replay_before(self, tensor):
-        """Replay when ``tensor``'s gradient is consumed if a reader needs columns: for a stack's
-        last interval, whose readers' consumers run their backward after the stack output's and
-        before any seam's (without columns, its last seam's backward replays it, later)."""
-        if tensor.requires_grad and any(any(slots) for slots in self.slots):
-            tensor.register_hook(lambda grad: self.replay())
-        return tensor
-
     def take(self, index):
         """Write ``index``'s input residual, handed out once."""
         self.replay()
@@ -99,13 +87,16 @@ def install_columns(output, operand, slot) -> None:
     metadata). TE's backward, including weight-gradient accumulation and distributed-weight
     finalization, runs unchanged."""
 
+    data = operand._rowwise_data
+    interval = (data if data._base is None else data._base)._shortcut_replay
+
     def unpack(size):
         if slot.columns is None:
-            raise RuntimeError("a fused read's replay did not run before its consumer's backward")
+            interval.replay()
         return slot.columns.view(size)
 
     node = (output[0] if isinstance(output, tuple) else output).grad_fn
-    key = operand._rowwise_data.untyped_storage()._cdata
+    key = data.untyped_storage()._cdata
     matched = 0
     for value, saved in zip(node.saved_tensors, node._raw_saved_tensors):
         data = getattr(value, "_rowwise_data", None)
