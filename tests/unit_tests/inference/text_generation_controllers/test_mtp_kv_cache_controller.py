@@ -1169,6 +1169,41 @@ class TestGraphedCommitMoeBookkeeping:
         assert (got is dispatcher) if found else (got is None)
 
     @pytest.mark.parametrize(
+        "sp_enabled, tp_size, max_rows, slot, expected",
+        [
+            (True, 2, 8, 2048, 4),
+            (True, 2, 7, 2048, 4),
+            (True, 4, 12, 2048, 3),
+            (True, 4, 13, 2048, 4),
+            (True, 4, 0, 2048, 1),
+            (True, 4, 30, 5, 5),
+            (False, 4, 13, 2048, 13),
+        ],
+        ids=[
+            "sp-tp2-divisible",
+            "sp-tp2-remainder",
+            "sp-tp4-divisible",
+            "sp-tp4-remainder",
+            "at-least-one-row",
+            "at-most-the-slot",
+            "no-sp-no-split",
+        ],
+    )
+    def test_refresh_bound_is_the_per_rank_share_of_max_rows(
+        self, sp_enabled, tp_size, max_rows, slot, expected
+    ):
+        """Under SP each rank holds ceil(max_rows / TP) of the scattered rows; the bound is
+        clamped to one row (a dummy commit) and to the dispatcher's per-rank buffer slot."""
+        context = _make_context(num_decode_requests=1)
+        model = _make_model()
+        controller = _make_controller(context, model, sp_enabled=sp_enabled, tp_size=tp_size)
+        dispatcher = _fake_nvls_dispatcher(tp_size)
+        controller._mtp_nvls_metadata_dispatcher = lambda *_: dispatcher
+        with mock.patch.object(NVLSAllGatherVDispatcher, "_per_rank_worst_case_token_count", slot):
+            controller._mtp_refresh_nvls_metadata(context, model, max_rows)
+        dispatcher.update_metadata.assert_called_once_with(expected)
+
+    @pytest.mark.parametrize(
         "path, rows_bound",
         [
             # max(padded_count * NUM_SPEC, main forward tokens) on the real ranks.
