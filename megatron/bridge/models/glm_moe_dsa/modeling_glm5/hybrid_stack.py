@@ -176,7 +176,10 @@ class GLMHybridMTPLayer(MultiTokenPredictionLayer):
                 packed_seq_params_by_layout=kwargs.get("packed_seq_params_by_layout"),
                 cp_layout_plan=kwargs.get("cp_layout_plan"),
             )
-        return self._postprocess(hidden_states)
+        # As in Core, mHC leaves the residual-stream reduction to the enclosing MTP block.
+        if not self.mhc_enabled:
+            hidden_states = self._postprocess(hidden_states)
+        return hidden_states
 
 
 def glm_hybrid_stack_spec(config: Any) -> ModuleSpec:

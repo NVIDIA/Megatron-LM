@@ -160,6 +160,16 @@ class GLM5Bridge(MegatronModelBridge):
         config["indexer_types"] = _indexer_types_from_schedule(
             num_layers, skip_topk_offset, topk_freq
         )
+        # The indexer shapes describe this model; the reference checkpoint's may differ.
+        for hf_name, megatron_name in (
+            ("index_head_dim", "dsa_indexer_head_dim"),
+            ("index_n_heads", "dsa_indexer_n_heads"),
+            ("index_topk", "dsa_indexer_topk"),
+            ("indexer_rope_interleave", "dsa_indexer_rope_interleaved"),
+        ):
+            value = getattr(provider, megatron_name, None)
+            if value is not None:
+                config[hf_name] = value
         # Training seq_length is not the pretrained context limit. Let the HF
         # reference config supply max_position_embeddings (or use its default).
         config.pop("max_position_embeddings", None)
@@ -242,7 +252,8 @@ class GLM5Bridge(MegatronModelBridge):
             dsa_indexer_head_dim=hf_config.index_head_dim,
             dsa_indexer_n_heads=hf_config.index_n_heads,
             dsa_indexer_topk=hf_config.index_topk,
-            dsa_indexer_rope_interleaved=hf_config.indexer_rope_interleave,
+            # Transformers' GLM-5 indexer always applies interleaved RoPE; the released configs also say so.
+            dsa_indexer_rope_interleaved=getattr(hf_config, "indexer_rope_interleave", True),
             dsa_indexer_topk_freq=dsa_topk_freq,
             dsa_indexer_skip_topk_offset=dsa_skip_topk_offset,
             dsa_indexer_rotate_activation=False,

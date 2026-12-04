@@ -640,6 +640,11 @@ class TestGLM5BridgeModelConfig:
                 {"recompute_granularity": "selective", "recompute_modules": ["core_attn"]},
                 "core_attn recompute",
             ),
+            # Megatron Core recomputes core_attn when selective recompute names no modules.
+            (
+                {"recompute_granularity": "selective", "recompute_modules": None},
+                "core_attn recompute",
+            ),
             ({"fp8": "hybrid"}, "requires BF16/FP32"),
         ],
         ids=[
@@ -648,6 +653,7 @@ class TestGLM5BridgeModelConfig:
             "too-many-stages",
             "reuse-boundary",
             "core-attn-recompute",
+            "default-selective-recompute",
             "fp8",
         ],
     )
@@ -672,6 +678,17 @@ class TestGLM5BridgeModelConfig:
             model_config.validate()
         with pytest.raises(ValueError, match=message):
             model_config.finalize()
+
+    @pytest.mark.parametrize("modules", [[], ["moe_act"]], ids=["no-modules", "moe-act"])
+    def test_selective_recompute_outside_core_attn_is_accepted(self, modules) -> None:
+        model_config = GLM5Bridge().hf_config_to_model_config(_glm5_hf_config())
+        model_config.recompute_granularity = "selective"
+        model_config.recompute_modules = modules
+
+        validate_glm_hybrid_pattern(model_config)
+        model_config.finalize()
+
+        assert model_config.recompute_modules == modules
 
     def test_builder_uses_the_glm_hybrid_stack(self) -> None:
         model_config = GLM5Bridge().hf_config_to_model_config(
@@ -839,6 +856,17 @@ def test_model_config_rejects_invalid_hf_mlp_layer_types(
         _model_config_from_hf_config(num_hidden_layers=4, mlp_layer_types=mlp_layer_types)
 
 
+def test_model_config_defaults_to_interleaved_indexer_rope() -> None:
+    """Transformers' GLM-5 indexer always applies interleaved RoPE, so a config may omit the field."""
+    hf_config = _glm5_hf_config(num_hidden_layers=4, first_k_dense_replace=1)
+    del hf_config.indexer_rope_interleave
+    assert not hasattr(hf_config, "indexer_rope_interleave")
+
+    model_config = AutoBridge.from_hf_config(hf_config).get_model_config()
+
+    assert model_config.dsa_indexer_rope_interleaved is True
+
+
 def _export_against_reference(
     model_hf_config: GlmMoeDsaConfig, reference: GlmMoeDsaConfig
 ) -> GlmMoeDsaConfig:
@@ -945,3 +973,54 @@ def test_megatron_config_export_keeps_released_per_layer_types(overrides: dict) 
     assert exported.mlp_layer_types == reference.mlp_layer_types
     assert exported.indexer_types == reference.indexer_types
     assert exported.layer_types == reference.layer_types
+
+
+def test_megatron_config_export_writes_the_model_indexer_settings() -> None:
+    """The indexer shapes come from the model, not from a reference checkpoint with other settings."""
+    model_hf_config = _glm5_hf_config(
+        num_hidden_layers=4,
+        first_k_dense_replace=1,
+        index_head_dim=64,
+        index_n_heads=16,
+        index_topk=512,
+        indexer_rope_interleave=False,
+    )
+
+    exported = _export_against_reference(model_hf_config, _glm5_hf_config())
+
+    assert (exported.index_head_dim, exported.index_n_heads, exported.index_topk) == (64, 16, 512)
+    assert exported.indexer_rope_interleave is False
+
+
+@pytest.mark.parametrize("mhc_enabled", [False, True], ids=["single-stream", "mhc"])
+def test_mtp_layer_leaves_the_mhc_stream_reduction_to_the_mtp_block(
+    monkeypatch, mhc_enabled
+) -> None:
+    """As in Megatron Core, the MTP layer post-processes its output only without mHC residual streams."""
+    from megatron.bridge.models.glm_moe_dsa.modeling_glm5 import hybrid_stack
+
+    stack_output = torch.full((3, 1, 8), 2.0)
+    monkeypatch.setattr(
+        hybrid_stack,
+        "_forward_glm_stack",
+        lambda stack, hidden_states, mask, **kwargs: stack_output,
+    )
+    postprocessed = []
+    # Only the attributes the GLM override reads; the projection and the stack are stand-ins.
+    layer = object.__new__(hybrid_stack.GLMHybridMTPLayer)
+    layer.config = SimpleNamespace(sequence_parallel=False)
+    layer.mhc_enabled = mhc_enabled
+    layer.mtp_model_layer = object()
+    layer._concat_embeddings = lambda hidden_states, decoder_input: hidden_states
+    layer._postprocess = (
+        lambda hidden_states: postprocessed.append(hidden_states) or hidden_states[..., :2]
+    )
+
+    output = layer._proj_and_transformer_layer(torch.zeros(3, 1, 8), torch.zeros(3, 1, 8))
+
+    if mhc_enabled:
+        assert postprocessed == []
+        assert output is stack_output
+    else:
+        assert len(postprocessed) == 1 and postprocessed[0] is stack_output
+        assert output.shape == (3, 1, 2)

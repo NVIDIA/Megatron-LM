@@ -157,9 +157,11 @@ def validate_glm_hybrid_pattern(config: Any) -> None:
                 "GLM pipeline stage starts on a DSA reuse layer; move the boundary to a compute layer."
             )
         offset += len(segment) // 2
-    if config.recompute_granularity == "selective" and "core_attn" in (
-        config.recompute_modules or []
-    ):
+    # Megatron Core recomputes core_attn when selective recompute names no modules.
+    recompute_modules = (
+        ["core_attn"] if config.recompute_modules is None else config.recompute_modules
+    )
+    if config.recompute_granularity == "selective" and "core_attn" in recompute_modules:
         raise ValueError(
             "GLM Hybrid selective core_attn recompute cannot preserve forward-local DSA state. "
             "Use full-stage recompute or selective modules outside core_attn."
