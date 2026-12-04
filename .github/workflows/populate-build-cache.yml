@@ -96,24 +96,26 @@ jobs:
           BUILDS: ${{ needs.populate-build-cache.outputs.build-matrix }}
           SOURCE_SHA: ${{ github.sha }}
         run: |
-          yq -o json '[.products[] | select(.testmon != false) | .test_case[]]' tests/test_utils/recipes/h100/unit-tests.yaml > h100.json
-          yq -o json '[.products[] | select(.testmon != false) | .test_case[]]' tests/test_utils/recipes/gb200/unit-tests.yaml > gb200.json
-          # Testmon keys H100 data by recipe platform and bucket, not by cloud.
-          # Publish one H100 baseline (AWS) to avoid concurrent writers for the
+          yq -o json '[.products[] | select(.testmon != false)]' tests/test_utils/recipes/h100/unit-tests.yaml > h100.json
+          yq -o json '[.products[] | select(.testmon != false)]' tests/test_utils/recipes/gb200/unit-tests.yaml > gb200.json
+          # Testmon keys H100 data by recipe platform and bucket (and bucket shard), not by
+          # cloud. Publish one H100 baseline (AWS) to avoid concurrent writers for the
           # same cache key; the Singapore image build remains a separate matrix job.
-          MATRIX=$(jq -cn --argjson builds "$BUILDS" --arg sha "$SOURCE_SHA" \
+          # A product with `shards: N` records one baseline per shard (unit_test_buckets.jq).
+          MATRIX=$(jq -cn -L .github/scripts --argjson builds "$BUILDS" --arg sha "$SOURCE_SHA" \
             --slurpfile h100 h100.json --slurpfile gb200 gb200.json '
+            include "unit_test_buckets";
             [$builds.include[] | select(.cloud != "gcp-h100") as $build
-              | (if $build.cloud == "aws-h100" then {platform: "dgx_h100", buckets: $h100[0]}
-                 elif $build.cloud == "gb-gpu" then {platform: "dgx_gb200", buckets: $gb200[0]}
+              | (if $build.cloud == "aws-h100" then {platform: "dgx_h100", products: $h100[0]}
+                 elif $build.cloud == "gb-gpu" then {platform: "dgx_gb200", products: $gb200[0]}
                  else error("Unsupported unit-test platform") end) as $suite
-              | $suite.buckets[] as $bucket
-              | {bucket: $bucket, platform: $suite.platform, runner: $build.runner,
+              | $suite.products[] | unit_test_entries
+              | . + {platform: $suite.platform, runner: $build.runner,
                  image: ($build.registry + "/megatron-lm:" + $sha + "-" + $build.cloud)}]')
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
   populate-testmon-cache:
-    name: "Testmon ${{ matrix.platform }} / ${{ matrix.bucket }}"
+    name: "Testmon ${{ matrix.platform }} / ${{ matrix.shard && format('{0} [{1}]', matrix.bucket, matrix.shard) || matrix.bucket }}"
     needs: parse-unit-tests
     if: needs.parse-unit-tests.outputs.matrix != '[]'
     strategy:
@@ -132,6 +134,7 @@ jobs:
         with:
           script: ""
           test_case: ${{ matrix.bucket }}
+          unit_test_shard: ${{ matrix.shard || '' }}
           platform: ${{ matrix.platform }}
           container-image: ${{ matrix.image }}
           sha: ${{ github.sha }}

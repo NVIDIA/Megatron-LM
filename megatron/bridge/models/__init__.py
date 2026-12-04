@@ -1,7 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Register the supported DeepSeek-V3, GPT-OSS, Llama, Nemotron and Qwen conversion families."""
+"""Register the supported conversion families."""
 
+from megatron.bridge.models.beam.beam_bridge import BeamBridge
 from megatron.bridge.models.conversion.auto_bridge import AutoBridge
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
@@ -15,9 +16,24 @@ from megatron.bridge.models.conversion.param_mapping import (
     RowParallelMapping,
 )
 from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
+from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge
 from megatron.bridge.models.gpt_oss.gpt_oss_bridge import GPTOSSBridge
+from megatron.bridge.models.kimi.kimi_k3_bridge import KimiK3Bridge
 from megatron.bridge.models.llama.llama_bridge import LlamaBridge
+from megatron.bridge.models.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge
+from megatron.bridge.models.muse_spark_open.muse_spark_open_bridge import (
+    MuseSparkBridge,
+    MuseSparkTextBridge,
+)
 from megatron.bridge.models.nemotron_3.nemotron_3_bridge import Nemotron3Bridge
 from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLBridge
 from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
+
+# isort: split
+from packaging.version import Version as _Version
+from transformers import __version__ as _transformers_version
+
+# Inkling 2's configuration classes ship with Transformers 5.23.
+if _Version(_transformers_version) >= _Version("5.23"):
+    from megatron.bridge.models.inkling.inkling2_bridge import Inkling2Bridge
