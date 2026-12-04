@@ -28,6 +28,7 @@ from megatron.core.inference.inference_request import (
     PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
     prepare_multimodal_data,
 )
+from megatron.core.inference.media_preprocessing import get_media_token_ids, resolve_media_token_id
 from megatron.core.inference.utils import model_eos_token_ids
 from megatron.core.tokenizers.text.parsers import PARSER_MAPPING
 
@@ -47,8 +48,6 @@ from .common import (
     build_usage,
     failed_requests_response,
     generation_finish_reason,
-    get_media_token_ids,
-    get_token_id,
     parse_sampling_params,
     parse_stream_options,
     reply_prompt_length,
@@ -762,7 +761,7 @@ def _tokenize_with_media_slots(
         )
         # Get the model media token ID.
         spec = multimodal_prompt_config.get_spec(modality)
-        resolved_id = get_token_id(chat_tok, spec.model_token)
+        resolved_id = resolve_media_token_id(chat_tok, spec.model_token)
         if resolved_id is None:
             raise ValueError(f"Tokenizer does not define media token {spec.model_token!r}.")
         # Add the media prefix, e.g. <img>.

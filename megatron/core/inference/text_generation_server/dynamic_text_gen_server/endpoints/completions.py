@@ -5,6 +5,7 @@ import dataclasses
 import logging
 
 from megatron.core.inference.inference_request import prepare_multimodal_data
+from megatron.core.inference.media_preprocessing import get_media_token_ids
 
 from ..incremental_detokenizer import (
     HuggingFaceFastIncrementalDetokenizer,
@@ -17,7 +18,6 @@ from .common import (
     build_usage,
     failed_requests_response,
     generation_finish_reason,
-    get_media_token_ids,
     parse_sampling_params,
     parse_stream_options,
     reply_prompt_length,

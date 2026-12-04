@@ -18,6 +18,7 @@ from megatron.core.inference.inference_request import InferenceRequest, Status, 
 from megatron.core.inference.media_preprocessing import (
     dynamic_media_embedding_count_groups,
     dynamic_media_embedding_counts,
+    resolve_media_token_id,
 )
 from megatron.core.inference.model_inference_wrappers.multimodal.nemotron_omni_inference_wrapper import (
     NemotronOmniInferenceWrapper,
@@ -64,7 +65,10 @@ def test_vlm_wrapper_resolves_media_id_from_tokenizer_not_model_sentinel():
     )
 
     assert wrapper.multimodal_prompt_config.image_spec.model_token == "<image>"
-    assert wrapper.resolve_media_token_id(tokenizer, "image") == 99
+    assert (
+        resolve_media_token_id(tokenizer, wrapper.multimodal_prompt_config.image_spec.model_token)
+        == 99
+    )
 
 
 @pytest.mark.internal
@@ -74,7 +78,10 @@ def test_vlm_wrapper_resolves_media_id_with_encode_fallback():
     wrapper._cache_model_attributes()
     tokenizer = SimpleNamespace(encode=lambda token, add_special_tokens: [99])
 
-    assert wrapper.resolve_media_token_id(tokenizer, "image") == 99
+    assert (
+        resolve_media_token_id(tokenizer, wrapper.multimodal_prompt_config.image_spec.model_token)
+        == 99
+    )
 
 
 @pytest.mark.internal

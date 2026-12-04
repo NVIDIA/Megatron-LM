@@ -33,6 +33,7 @@ from megatron.core.inference.inference_request import (
     normalize_media_cache_keychain,
     resolve_multimodal_data_for_engine,
 )
+from megatron.core.inference.media_preprocessing import get_media_token_ids
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.utils import await_process_call
 from megatron.core.utils import (
@@ -255,13 +256,18 @@ class CoordinatorMixin:
             dp_pipe, dp_process_pipe = spawn_context.Pipe()
             coordinator_ready_event = spawn_context.Event()
             wrapper = self.controller.inference_wrapped_model
+            prompt_config = getattr(wrapper, "multimodal_prompt_config", None)
             expandable_token_ids = (
-                {
-                    wrapper.resolve_media_token_id(self.controller.tokenizer, modality)
-                    for modality in ("image", "video")
-                    if getattr(wrapper, f"supports_{modality}", False)
-                }
-                if hasattr(wrapper, "resolve_media_token_id")
+                get_media_token_ids(
+                    self.controller.tokenizer,
+                    prompt_config,
+                    [
+                        modality
+                        for modality in ("image", "video")
+                        if getattr(wrapper, f"supports_{modality}", False)
+                    ],
+                )
+                if prompt_config is not None
                 else set()
             )
 

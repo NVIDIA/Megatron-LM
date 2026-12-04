@@ -9,15 +9,22 @@ import pytest
 import torch
 
 from megatron.core.inference import media_preprocessing
-from megatron.core.inference.config import ImageProcessingConfig, VideoProcessingConfig
+from megatron.core.inference.config import (
+    ImageProcessingConfig,
+    MediaPromptSpec,
+    MultimodalPromptConfig,
+    VideoProcessingConfig,
+)
 from megatron.core.inference.media_preprocessing import (
     _decode_sampled_video_frames,
     _load_frame_sequence_manifest,
     _video_sample_indices,
     dynamic_res_preprocess,
+    get_media_token_ids,
     preprocess_image,
     preprocess_image_bytes_list,
     preprocess_video_bytes_list,
+    resolve_media_token_id,
 )
 
 
@@ -314,3 +321,65 @@ def test_video_manifest_rejects_wrong_frame_count(monkeypatch):
 
     with pytest.raises(ValueError, match="Frame-sequence count must match"):
         preprocess_video_bytes_list([b"frames:{}"], config)
+
+
+def test_resolve_media_token_id_uses_nested_tokenizer_and_list_conversion_fallback():
+    class _Tokenizer:
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, tokens):
+            if isinstance(tokens, str):
+                raise TypeError("this tokenizer requires a list")
+            return [42]
+
+    tokenizer = SimpleNamespace(_tokenizer=SimpleNamespace(tokenizer=_Tokenizer()))
+
+    assert resolve_media_token_id(tokenizer, "<image>") == 42
+
+
+def test_resolve_media_token_id_ignores_unknown_id_and_uses_tensor_encode_fallback():
+    tokenizer = SimpleNamespace(
+        unk_token_id=0,
+        convert_tokens_to_ids=lambda _token: 0,
+        encode=lambda _token, add_special_tokens=False: torch.tensor([57]),
+    )
+
+    assert resolve_media_token_id(tokenizer, "<video>") == 57
+
+
+@pytest.mark.parametrize(
+    ("tokenizer", "model_token"),
+    [
+        (SimpleNamespace(), "<image>"),
+        (SimpleNamespace(), ""),
+        (
+            SimpleNamespace(
+                encode=lambda _token, add_special_tokens=False: [1, 2],
+                tokenize=lambda _token: [1, 2],
+            ),
+            "<image>",
+        ),
+        (SimpleNamespace(convert_tokens_to_ids=lambda _token: -1), "<image>"),
+    ],
+)
+def test_resolve_media_token_id_returns_none_when_undefined_or_ambiguous(tokenizer, model_token):
+    assert resolve_media_token_id(tokenizer, model_token) is None
+
+
+def test_get_media_token_ids_skips_undefined_tokens_and_honors_modalities():
+    tokenizer = SimpleNamespace(
+        unk_token_id=0,
+        convert_tokens_to_ids=lambda token: {"<image>": 9, "<video>": 8}.get(token, 0),
+    )
+    config = MultimodalPromptConfig(
+        image_spec=MediaPromptSpec(model_token="<image>"),
+        video_spec=MediaPromptSpec(model_token="<video>"),
+    )
+    assert get_media_token_ids(tokenizer, config) == {8, 9}
+    assert get_media_token_ids(tokenizer, config, ["image"]) == {9}
+
+    config = MultimodalPromptConfig(
+        image_spec=MediaPromptSpec(model_token="<image>"),
+        video_spec=MediaPromptSpec(model_token="<missing>"),
+    )
+    assert get_media_token_ids(tokenizer, config) == {9}
