@@ -1294,12 +1294,14 @@ def preprocess_common_state_dict(common_state_dict):
     return preprocessed_common_state_dict
 
 
-def _get_train_full_dataset_sample_count(args, dataset_provider):
+def _get_train_full_dataset_sample_count(args, dataset_provider, pg_collection=None):
     """Measure the training horizon without restoring a temporary dataloader.
 
     Opt-in providers must accept ``restore_dataloader_state=False`` and expose
     the finite loader through ``_dataloader`` on ranks that own training data.
     Actual restoration happens after model setup resolves the checkpoint iteration.
+    The sample counts are reduced over the groups of ``pg_collection``, or over
+    the global parallel state when it is None.
     """
     cfg = get_run_config()
     if not getattr(dataset_provider, 'supports_train_full_dataset', False):
@@ -1324,7 +1326,9 @@ def _get_train_full_dataset_sample_count(args, dataset_provider):
             with_context_parallel=getattr(
                 args, 'deduplicate_dataloader_across_context_parallel', False
             ),
-        )
+            pg_collection=pg_collection,
+        ),
+        group=pg_collection.mp if pg_collection is not None else None,
     )
     if total_num_samples is None:
         raise ValueError("--train-full-dataset resolved to an empty training dataset")
@@ -1470,10 +1474,12 @@ def pretrain(
     train_state = get_train_state()
     timers = get_timers()
 
-    # initialize_megatron built the global parallel grid; from here on the model takes its
-    # process groups from this one collection. The training and
-    # evaluation schedules keep the caller's pg_collection/p2p_communicator pair, so a default
-    # run leaves the schedules on their own defaults.
+    # initialize_megatron built the global parallel grid; from here on the model and its
+    # optimizer take their process groups from this one collection. The collection
+    # carries the Gloo groups the distributed optimizer uses for checkpoint I/O
+    # (``intra_dp_cp_gloo`` and ``intra_expt_dp_gloo``), or None for those the job did not create.
+    # The training and evaluation schedules keep the caller's pg_collection/p2p_communicator pair,
+    # so a default run leaves the schedules on their own defaults.
     schedule_pg_collection = pg_collection
     if pg_collection is None:
         pg_collection = (
@@ -1738,8 +1744,13 @@ def pretrain(
 
     if getattr(args, 'train_full_dataset', False):
         # The scheduler must know the training horizon before model and optimizer setup.
+        # A multi-module collection leaves the probe on the global parallel state.
         cfg_container.train.train_samples = _get_train_full_dataset_sample_count(
-            args, train_valid_test_dataset_provider
+            args,
+            train_valid_test_dataset_provider,
+            pg_collection=(
+                pg_collection if isinstance(pg_collection, ProcessGroupCollection) else None
+            ),
         )
 
     # Retain bootstrap groups for model setup without changing the schedule's
@@ -2473,16 +2484,26 @@ def get_optimizer_param_scheduler(optimizer):
 
 
 def _reduce_sum_across_data_parallel_group(
-    stat: float | None, with_context_parallel: bool = False
+    stat: float | None,
+    with_context_parallel: bool = False,
+    pg_collection: ProcessGroupCollection | None = None,
 ) -> float | None:
-    """Sum an optional scalar across the data-parallel group, optionally including CP."""
+    """Sum an optional scalar across the data-parallel group, optionally including CP.
+
+    The group spans the GTP weight-remat axis and comes from ``pg_collection``, or from the
+    global parallel state when it is None.
+    """
+    if pg_collection is None:
+        group = mpu.get_data_parallel_group(with_context_parallel=with_context_parallel)
+    else:
+        group = (
+            pg_collection.dp_cp_gtp_remat if with_context_parallel else pg_collection.dp_gtp_remat
+        )
+        if group is None:
+            raise ValueError("pg_collection must define dp_gtp_remat and dp_cp_gtp_remat")
     value = 0.0 if stat is None else stat
     value = torch.tensor([value], dtype=torch.float32, device=torch.cuda.current_device())
-    torch.distributed.all_reduce(
-        value,
-        op=torch.distributed.ReduceOp.SUM,
-        group=mpu.get_data_parallel_group(with_context_parallel=with_context_parallel),
-    )
+    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.SUM, group=group)
     return None if value.item() == 0.0 else value.item()
 
 
@@ -2494,7 +2515,13 @@ def setup_model_and_optimizer(
     cfg_container: PretrainConfigContainer | None = None,
     pg_collection: ProcessGroupCollection | MultiModuleProcessGroupCollection | None = None,
 ):
-    """Setup model and optimizer."""
+    """Setup model and optimizer.
+
+    pg_collection: process groups that the model and its optimizer are built on. With Gloo
+        process groups enabled, a ProcessGroupCollection also supplies them
+        (``intra_dp_cp_gloo`` and ``intra_expt_dp_gloo``). None makes get_model() build the
+        model on the global parallel state, and the optimizer reads it as well.
+    """
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use cfg_container; remaining settings still use legacy args.
     cfg = cfg_container if cfg_container is not None else get_run_config()
@@ -2676,9 +2703,8 @@ def setup_model_and_optimizer(
             model,
             config_overrides=optim_cfg_overrides,
             use_gloo_process_groups=cfg.dist.use_gloo_process_groups,
-            # Without Gloo groups the optimizer takes its groups from the collection. With them
-            # it still builds every group, the Gloo ones included, from parallel_state.
-            pg_collection=None if cfg.dist.use_gloo_process_groups else pg_collection,
+            # With Gloo process groups, the optimizer takes them from this collection as well.
+            pg_collection=pg_collection,
             dump_param_to_param_group_map=cfg.logger.dump_param_to_param_group_map,
         )
         opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
@@ -2687,7 +2713,7 @@ def setup_model_and_optimizer(
     # Memory at the setup boundaries. The in-loop report_memory() calls only fire once an
     # iteration has completed, so a run that dies during startup (e.g., an OOM while loading
     # a checkpoint into a grid that fits fine from scratch) otherwise leaves no memory trace.
-    setup_dp_group = _get_memory_report_dp_group(_get_model_pg_collection(model[0]))
+    setup_dp_group = _get_memory_report_dp_group(_get_model_pg_collection(model[0], pg_collection))
     report_memory("(after model and optimizer build)", process_group=setup_dp_group)
 
     if getattr(args, 'moe_use_upcycling', False):
@@ -2778,14 +2804,8 @@ def setup_model_and_optimizer(
                 skip_load_to_model_and_opt=HAVE_FSDP2
                 and isinstance(cfg.ddp, TorchFullyShardedDataParallelConfig)
                 and cfg.checkpoint.ckpt_format == "torch_dist",
-                tp_group=ckpt_pgc.tp if ckpt_pgc is not None else None,
-                pp_group=ckpt_pgc.pp if ckpt_pgc is not None else None,
-                # Replica_id must match the save path (see save_checkpoint_and_time): use the
-                # gtp_remat-inclusive group, not replicate dp_cp, or gtp_remat peers collide.
-                dp_cp_group=getattr(ckpt_pgc, "dp_cp_gtp_remat", None),
-                dp_group=ckpt_pgc.dp if ckpt_pgc is not None else None,
-                expt_dp_group=ckpt_pgc.expt_dp if ckpt_pgc is not None else None,
                 rng_state_key_prefix=getattr(unwrapped_model[0], "rng_state_key_prefix", ""),
+                pg_collection=ckpt_pgc,
             )
             train_state.resume_iteration = train_state.iteration
             train_state.resume_num_floating_point_operations = (
@@ -2842,18 +2862,16 @@ def setup_model_and_optimizer(
     # is too small for the number of data-parallel replicas.
     num_microbatches = get_num_microbatches()
     current_global_batch_size = get_current_global_batch_size()
-    data_parallel_size = (
-        mpu.get_data_parallel_world_size()
-        if mpu.model_parallel_is_initialized()
-        else cfg.get_batch_parallel_size()
-    )
-    assert num_microbatches is not None and num_microbatches >= 1, (
-        f'current global batch size ({current_global_batch_size}) is too small for '
-        f'micro_batch_size ({cfg.train.micro_batch_size}) * data_parallel_size ({data_parallel_size}) = '
-        f'{cfg.train.micro_batch_size * data_parallel_size}. The world size cannot accommodate the '
-        f'batch size. This can happen when resuming with more GPUs than the current batch size '
-        f'schedule entry supports.'
-    )
+    if num_microbatches is None or num_microbatches < 1:
+        # The microbatch calculator splits the global batch over the batch-parallel ranks.
+        data_parallel_size = cfg.get_batch_parallel_size()
+        raise ValueError(
+            f'current global batch size ({current_global_batch_size}) is too small for '
+            f'micro_batch_size ({cfg.train.micro_batch_size}) * data_parallel_size '
+            f'({data_parallel_size}) = {cfg.train.micro_batch_size * data_parallel_size}. The '
+            f'world size cannot accommodate the batch size. This can happen when resuming with '
+            f'more GPUs than the current batch size schedule entry supports.'
+        )
 
     # get model without FP16 and/or DDP wrappers
     if (
@@ -2980,13 +2998,15 @@ def _get_samples_seen_in_iteration(losses_reduced, args, pg_collection):
     is_last_stage = is_pp_last_stage(pg_collection.pp)
 
     if is_last_stage and local_samples_seen is not None:
+        # The ranks that read distinct samples, which spans the GTP weight-remat axis.
+        sample_group = pg_collection.dp_gtp_remat
+        if sample_group is None:
+            raise ValueError("pg_collection must define dp_gtp_remat to count samples")
         samples_seen = (
             torch.as_tensor(local_samples_seen).detach().to(dtype=torch.int64).view(1)
         )
         torch.distributed.all_reduce(
-            samples_seen,
-            op=torch.distributed.ReduceOp.SUM,
-            group=mpu.get_data_parallel_group(with_context_parallel=False),
+            samples_seen, op=torch.distributed.ReduceOp.SUM, group=sample_group
         )
     else:
         samples_seen = torch.tensor([-1], dtype=torch.int64, device=torch.cuda.current_device())
@@ -3032,17 +3052,25 @@ def _get_memory_report_dp_group(
 
 def _get_model_pg_collection(
     model_chunk,
+    pg_collection: Optional[ProcessGroupCollection | MultiModuleProcessGroupCollection] = None,
 ) -> ProcessGroupCollection | MultiModuleProcessGroupCollection:
-    """Return a model's process groups, falling back to the MPU compatibility collection."""
-    while not hasattr(model_chunk, "pg_collection"):
-        model_chunk = getattr(model_chunk, "module", None)
-        if model_chunk is None:
-            return ProcessGroupCollection.use_mpu_process_groups()
+    """Return the process groups that a model chunk runs on.
 
-    pg_collection = model_chunk.pg_collection
-    if pg_collection is None:
-        return ProcessGroupCollection.use_mpu_process_groups()
-    return pg_collection
+    A model built on a collection carries it, possibly under wrappers; under a multi-module
+    collection it holds the groups of this rank's module. A model without one runs on
+    ``pg_collection`` when that is a single-grid collection. Only a caller that passes neither
+    reads the global parallel state.
+    """
+    try:
+        model_pg_collection = get_attr_wrapped_model(model_chunk, "pg_collection")
+    except RuntimeError:
+        # No wrapper level defines a collection.
+        model_pg_collection = None
+    if model_pg_collection is not None:
+        return model_pg_collection
+    if isinstance(pg_collection, ProcessGroupCollection):
+        return pg_collection
+    return ProcessGroupCollection.use_mpu_process_groups()
 
 
 def _reduce_microbatch_losses(losses_reduced, *, is_sft, sft_loss_log_mode, group):
@@ -3124,7 +3152,8 @@ def train_step(
 
     pg_collection: process groups forwarded to the schedule: the model's collection, or a
         multi-module collection for the cross-grid case. None makes the schedule use the global
-        parallel state. Reductions source per-rank groups from the model.
+        parallel state. Reductions source per-rank groups from the model, or from a single-grid
+        pg_collection when the model carries none.
     p2p_communicator: pipeline communicator forwarded to the schedule; the pipelined schedules
         take it together with pg_collection.
     tensor_metric_observer: optional callback invoked after backward and immediately before the
@@ -3255,7 +3284,7 @@ def train_step(
             tensor_metric_observer, "observe_forward_backward", None
         )
         if observe_forward_backward is not None:
-            metric_pg_collection = _get_model_pg_collection(model[0])
+            metric_pg_collection = _get_model_pg_collection(model[0], pg_collection)
             tensor_metric_context = observe_forward_backward(
                 model=model,
                 iteration=iteration,
@@ -3332,15 +3361,13 @@ def train_step(
         unwrapped_model = unwrap_model(model[0])
         unwrapped_model.cancel_gradients_last_layer(get_train_state().iteration)
 
-    model_pg_collection = get_attr_wrapped_model(model[0], "pg_collection")
-    if model_pg_collection is None:
-        model_pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+    model_pg_collection = _get_model_pg_collection(model[0], pg_collection)
     samples_seen_in_iteration = _get_samples_seen_in_iteration(
         losses_reduced, args, model_pg_collection
     )
 
     if tensor_metric_observer is not None:
-        metric_pg_collection = _get_model_pg_collection(model[0])
+        metric_pg_collection = model_pg_collection
         tensor_metric_observer(
             model=model,
             optimizer=optimizer,
@@ -3375,7 +3402,7 @@ def train_step(
         _save_state_dict(attr_name="data", label="params")
 
     # Reductions source per-rank groups from the model (encoder rank -> encoder groups).
-    pg_collection = _get_model_pg_collection(model[0])
+    pg_collection = model_pg_collection
     for _required in ("mp", "pp", "dp_cp"):
         assert getattr(pg_collection, _required, None) is not None, (
             f"model pg_collection used by train_step must define {_required}"
@@ -4169,18 +4196,9 @@ def save_checkpoint_and_time(
         timer_key = 'save-checkpoint-non-persistent' if non_persistent_ckpt else 'save-checkpoint'
         timers(timer_key, log_level=0).start(barrier=False)
 
-        # Resolve checkpoint groups from this rank's module PGC; None for stock runs
-        # falls back to the mpu groups inside save_checkpoint (byte-identical).
+        # Checkpointing runs on the process groups of the model it saves.
         ckpt_pgc = getattr(unwrap_model(model)[0], "pg_collection", None)
-        tp_group = getattr(ckpt_pgc, "tp", None) if ckpt_pgc is not None else None
-        pp_group = getattr(ckpt_pgc, "pp", None) if ckpt_pgc is not None else None
-        cp_group = getattr(ckpt_pgc, "cp", None) if ckpt_pgc is not None else None
-        dp_group = getattr(ckpt_pgc, "dp", None) if ckpt_pgc is not None else None
-        # Dataloader state is indexed by the rank the loader shards on, which spans gtp_remat.
-        dp_gtp_remat_group = getattr(ckpt_pgc, "dp_gtp_remat", None) if ckpt_pgc is not None else None
-        # Replica_id needs the gtp_remat-inclusive group (dp_cp_gtp_remat), not replicate dp_cp.
-        dp_cp_group = getattr(ckpt_pgc, "dp_cp_gtp_remat", None) if ckpt_pgc is not None else None
-        expt_dp_group = getattr(ckpt_pgc, "expt_dp", None) if ckpt_pgc is not None else None
+        dp_gtp_remat_group = ckpt_pgc.dp_gtp_remat if ckpt_pgc is not None else None
         # Per-grid rng key namespace set by a multi-grid model; '' for stock single-grid.
         rng_state_key_prefix = getattr(unwrap_model(model)[0], "rng_state_key_prefix", "")
 
@@ -4204,15 +4222,9 @@ def save_checkpoint_and_time(
                 non_persistent_ckpt=non_persistent_ckpt,
                 train_data_iterator=train_data_iterator,
                 preprocess_common_state_dict_fn=preprocess_common_state_dict,
-                tp_group=tp_group,
-                pp_group=pp_group,
-                dp_cp_group=dp_cp_group,
-                dp_group=dp_group,
-                dp_gtp_remat_group=dp_gtp_remat_group,
-                expt_dp_group=expt_dp_group,
                 rng_state_key_prefix=rng_state_key_prefix,
-                cp_group=cp_group,
                 on_saved=on_saved,
+                pg_collection=ckpt_pgc,
             )
 
             # Stop timer and compute time elapsed to save checkpoint. Stop timer before timers.log() call as it resets the timer.
@@ -4280,6 +4292,27 @@ def _run_gpu_sniff_test(tag, span_name='megatron.train.sniff_test'):
     print_datetime(f'finished GPU sniff test ({tag})')
 
 
+def _param_hashes_match_across_dp_replicas(model):
+    """Return whether every data-parallel replica of the model holds the same parameters.
+
+    The replicas are those of the model's process-group collection; a model without one is
+    checked across the replicas of the global parallel state. For a collection without an
+    expert data-parallel group, the expert replicas are those of the group that
+    DistributedDataParallel built in its place.
+    """
+    model_pg_collection = get_attr_wrapped_model(model[0], "pg_collection")
+    if model_pg_collection is None:
+        model_pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+    expt_dp_group = model_pg_collection.expt_dp
+    if expt_dp_group is None:
+        # DistributedDataParallel accepts a collection without expt_dp and reduces the expert
+        # gradients over single-rank groups of its own; compare the expert hashes over the same.
+        expt_dp_group = getattr(model[0], "expt_dp_group", None)
+    return check_param_hashes_across_dp_replicas(
+        model, cross_check=True, dp_group=model_pg_collection.dp, expt_dp_group=expt_dp_group
+    )
+
+
 def post_training_step_callbacks(
     model,
     optimizer,
@@ -4316,8 +4349,8 @@ def post_training_step_callbacks(
     ):
         if should_disable_forward_pre_hook(args, optimizer):
             disable_forward_pre_hook(model, optimizer=optimizer)
-        assert check_param_hashes_across_dp_replicas(
-            model, cross_check=True
+        assert _param_hashes_match_across_dp_replicas(
+            model
         ), "Parameter hashes not matching across DP replicas"
         torch.distributed.barrier()
         print_rank_0(f">>> Weight hashes match after {iteration} iterations...")
@@ -4495,6 +4528,27 @@ def checkpoint_and_decide_exit(
     return False
 
 
+def _get_data_parallel_world_size(pg_collection, cfg):
+    """Return the number of ranks that read distinct sequences.
+
+    This independent-sequence degree spans the GTP weight-remat axis, so it can differ from the
+    number of weight replicas. It comes from the ``dp_gtp_remat`` group of ``pg_collection``, or
+    from the global parallel state when ``pg_collection`` is None. ``cfg`` is the run config,
+    whose model settings size a collection without ``dp_gtp_remat`` and the bootstrap fallback.
+    """
+    if pg_collection is not None:
+        sample_group = pg_collection.dp_gtp_remat
+        if sample_group is None:
+            if cfg.model.transformer.gtp_remat_num_sequence_shards == 1:
+                return pg_collection.dp.size() * cfg.model.transformer.gtp_weight_remat_size
+            raise ValueError("The training process groups must include dp_gtp_remat")
+        return sample_group.size()
+    if mpu.model_parallel_is_initialized():
+        return mpu.get_data_parallel_world_size()
+    # Bootstrap fallback before process groups are initialized.
+    return cfg.get_batch_parallel_size()
+
+
 def _get_forward_backward_func(pg_collection, config):
     """Select the schedule for the process groups the training loop runs on.
 
@@ -4588,26 +4642,20 @@ def train(
         if should_setup_fault_injection_at_start(fault_injector_config):
             setup_fault_injection(fault_injector_config)
 
-    lang_pgc = (
-        pg_collection.get_language_model_collection()
-        if isinstance(pg_collection, MultiModuleProcessGroupCollection)
-        and pg_collection.has_language_model()
-        else None
-    )
-
-    def _dp_world_size():
-        # Independent-sequence degree, which can differ from the weight-replica degree.
-        if lang_pgc is not None:
-            sample_group = getattr(lang_pgc, "dp_gtp_remat", None)
-            if sample_group is None:
-                if cfg.model.transformer.gtp_remat_num_sequence_shards == 1:
-                    return lang_pgc.dp.size() * cfg.model.transformer.gtp_weight_remat_size
-                raise ValueError("Language process groups must include dp_gtp_remat")
-            return sample_group.size()
-        if mpu.model_parallel_is_initialized():
-            return mpu.get_data_parallel_world_size()
-        # Bootstrap fallback before process groups are initialized.
-        return cfg.get_batch_parallel_size()
+    # A single-grid run counts its samples on its own collection. A multi-module run counts
+    # them on its language model's groups.
+    if isinstance(pg_collection, MultiModuleProcessGroupCollection):
+        sample_pg_collection = (
+            pg_collection.get_language_model_collection()
+            if pg_collection.has_language_model()
+            else None
+        )
+    else:
+        # Without a caller's collection, samples are counted on the groups the model was
+        # built with.
+        sample_pg_collection = (
+            pg_collection if pg_collection is not None else _get_model_pg_collection(model[0])
+        )
 
     energy_monitor = get_energy_monitor()
     one_logger = get_one_logger()
@@ -4853,8 +4901,8 @@ def train(
     # span (parented to megatron.startup, still open here).
     if cfg.train.check_weight_hash_across_dp_replicas_interval is not None:
         with _otel_managed_span('job', 'megatron.startup.weight_hash_check', is_goodput_span=True):
-            assert check_param_hashes_across_dp_replicas(
-                model, cross_check=True
+            assert _param_hashes_match_across_dp_replicas(
+                model
             ), "Parameter hashes not matching across DP replicas"
             torch.distributed.barrier()
         print_rank_0(f">>> Weight hashes match after {iteration} iterations...")
@@ -5017,7 +5065,9 @@ def train(
             train_state.iteration += 1
             iteration = train_state.iteration
             batch_size = (
-                _dp_world_size() * cfg.train.micro_batch_size * get_num_microbatches()
+                _get_data_parallel_world_size(sample_pg_collection, cfg)
+                * cfg.train.micro_batch_size
+                * get_num_microbatches()
             )
             train_state.consumed_train_samples += batch_size
             train_state.skipped_train_samples += batch_size
@@ -5179,7 +5229,9 @@ def train(
             iteration_sequences = samples_seen_in_iteration
         else:
             batch_size = (
-                _dp_world_size() * cfg.train.micro_batch_size * get_num_microbatches()
+                _get_data_parallel_world_size(sample_pg_collection, cfg)
+                * cfg.train.micro_batch_size
+                * get_num_microbatches()
             )
             iteration_sequences = batch_size
 
@@ -5519,9 +5571,7 @@ def evaluate(
     )
     forward_backward_func = _get_forward_backward_func(pg_collection, config)
     # Reductions source per-rank groups from the model (encoder rank -> encoder groups).
-    eval_pgc = get_attr_wrapped_model(model[0], "pg_collection")
-    if eval_pgc is None:
-        eval_pgc = ProcessGroupCollection.use_mpu_process_groups()
+    eval_pgc = _get_model_pg_collection(model[0], pg_collection)
     # gtp_remat-inclusive, mirroring train_step: gtp_remat peers hold distinct micro-batches, so
     # the reduction must cover every distinct-data rank. Reducing over the replicate dp_cp would
     # average a 1/gtp_remat subsample of the eval batch (768 sequences read, 12 averaged at
@@ -5743,7 +5793,7 @@ def evaluate_and_print_results(
         assert len(eval_iters) == len(data_iterators)
 
         # with full validation we need to distribute eval_iters to all ranks
-        if mpu.get_tensor_model_parallel_rank() == 0:
+        if _get_model_pg_collection(model[0], pg_collection).tp.rank() == 0:
             eval_iters = torch.tensor(cfg.validation.eval_iters, dtype=torch.long, device='cuda')
         else:
             eval_iters = torch.tensor([0] * len(eval_iters), dtype=torch.long, device='cuda')
@@ -5911,9 +5961,20 @@ def build_train_valid_test_datasets(build_train_valid_test_datasets_provider, tr
 
 
 def build_train_valid_test_data_loaders(
-    build_train_valid_test_datasets_provider, *, build_train_dataloader=True
+    build_train_valid_test_datasets_provider, pg_collection=None, *, build_train_dataloader=True
 ):
-    """Build pretraining data loaders."""
+    """Build pretraining data loaders.
+
+    Args:
+        build_train_valid_test_datasets_provider: Function that builds the train, validation
+            and test datasets.
+        pg_collection: Process groups of the run. Unless the provider is distributed-aware,
+            the first rank of its tensor-parallel group builds the data pipeline, and the
+            loaders shard samples over its data-parallel group. None uses the global
+            parallel state.
+        build_train_dataloader: Whether to build the training data loader. False leaves the
+            training data to a caller-provided iterator.
+    """
 
     train_state = get_train_state()
     # Temporary args/config duplication during the training-loop refactor:
@@ -5937,7 +5998,13 @@ def build_train_valid_test_data_loaders(
     is_distributed = getattr(build_train_valid_test_datasets_provider, "is_distributed", False)
 
     # Construct the data pipeline
-    if is_distributed or mpu.get_tensor_model_parallel_rank() == 0:
+    if is_distributed:
+        build_data_pipeline = True
+    elif pg_collection is None:
+        build_data_pipeline = mpu.get_tensor_model_parallel_rank() == 0
+    else:
+        build_data_pipeline = get_pg_rank(pg_collection.tp) == 0
+    if build_data_pipeline:
 
         # Build datasets.
         train_ds, valid_ds, test_ds = build_train_valid_test_datasets(build_train_valid_test_datasets_provider)
@@ -5945,20 +6012,28 @@ def build_train_valid_test_data_loaders(
         if cfg.validation.skip_train or not build_train_dataloader:
             train_dataloader = None
         else:
-            train_dataloader = build_pretraining_data_loader(train_ds, consumed_train_samples_in_current_phase)
+            train_dataloader = build_pretraining_data_loader(
+                train_ds, consumed_train_samples_in_current_phase, pg_collection=pg_collection
+            )
         valid_dataloaders = []
         for valid_d in valid_ds:
             if cfg.validation.skip_train or cfg.validation.full_validation:
-                valid_dataloaders.append(build_pretraining_data_loader(valid_d, 0))
+                valid_dataloaders.append(
+                    build_pretraining_data_loader(valid_d, 0, pg_collection=pg_collection)
+                )
             else:
                 if cfg.validation.multiple_validation_sets:
                     # TODO(bnorick): for multiple validation sets without full validation, args.consumed_valid_samples is not
                     # correct and needs to be calculated/set per validation set
                     raise NotImplementedError("--multiple-validation-sets currently requires --full-validation")
-                valid_dataloaders.append(build_pretraining_data_loader(valid_d, train_state.consumed_valid_samples))
+                valid_dataloaders.append(
+                    build_pretraining_data_loader(
+                        valid_d, train_state.consumed_valid_samples, pg_collection=pg_collection
+                    )
+                )
         if not cfg.validation.multiple_validation_sets:
             assert len(valid_dataloaders) == 1
-        test_dataloader = build_pretraining_data_loader(test_ds, 0)
+        test_dataloader = build_pretraining_data_loader(test_ds, 0, pg_collection=pg_collection)
         if build_train_dataloader:
             do_train = train_dataloader is not None and (
                 cfg.validation.skip_train or cfg.train.train_iters > 0
@@ -6009,16 +6084,43 @@ def broadcast_data_flags(*, do_train, do_valid, do_test):
     train_state.do_test = train_state.do_test or flags[2].item()
 
 
+def _data_parallel_group_with_cp(pg_collection):
+    """Return the data-parallel group with context-parallel ranks of ``pg_collection``.
+
+    The group includes the GTP weight-remat axis, like the global
+    ``get_data_parallel_group(with_context_parallel=True)``. Collections that predate the GTP
+    weight-remat fields carry only the replicate group. None reads the global parallel state.
+    """
+    if pg_collection is None:
+        return mpu.get_data_parallel_group(with_context_parallel=True)
+    group = pg_collection.dp_cp_gtp_remat or pg_collection.dp_cp
+    if group is None:
+        raise ValueError("pg_collection requires dp_cp_gtp_remat or dp_cp")
+    return group
+
+
 def build_train_valid_test_data_iterators(
-    build_train_valid_test_datasets_provider, *, build_train_dataloader=True
+    build_train_valid_test_datasets_provider, pg_collection=None, *, build_train_dataloader=True
 ):
-    """Build pretraining data iterators."""
+    """Build pretraining data iterators.
+
+    Args:
+        build_train_valid_test_datasets_provider: Function that builds the train, validation
+            and test datasets.
+        pg_collection: Process groups of the run, used to build the data loaders and to agree
+            on the number of full-validation iterations across its data-parallel ranks. None
+            uses the global parallel state.
+        build_train_dataloader: Whether to build the training data loader. False leaves the
+            training data to a caller-provided iterator.
+    """
 
     cfg = get_run_config()
 
     # Build loaders.
     train_dataloader, valid_dataloaders, test_dataloader = build_train_valid_test_data_loaders(
-        build_train_valid_test_datasets_provider, build_train_dataloader=build_train_dataloader
+        build_train_valid_test_datasets_provider,
+        pg_collection=pg_collection,
+        build_train_dataloader=build_train_dataloader,
     )
 
     # Build iterators.
@@ -6058,7 +6160,7 @@ def build_train_valid_test_data_iterators(
                     torch.distributed.all_reduce(
                         eval_iters_tensor,
                         op=torch.distributed.ReduceOp.MAX,
-                        group=mpu.get_data_parallel_group(with_context_parallel=True),
+                        group=_data_parallel_group_with_cp(pg_collection),
                     )
                     cfg.validation.eval_iters = eval_iters_tensor.tolist()
             else:
@@ -6067,7 +6169,7 @@ def build_train_valid_test_data_iterators(
                 torch.distributed.all_reduce(
                     eval_iters_tensor,
                     op=torch.distributed.ReduceOp.MAX,
-                    group=mpu.get_data_parallel_group(with_context_parallel=True),
+                    group=_data_parallel_group_with_cp(pg_collection),
                 )
                 cfg.validation.eval_iters = eval_iters_tensor.item()
 
