@@ -236,15 +236,6 @@ class DBuffer:
 
         if _is_ranges_contiguous(ranges):
             return list(local_buffer.split([part.numel for part in ranges]))
-
-        order = sorted(range(len(ranges)), key=lambda i: (ranges[i].start, ranges[i].numel))
-        ordered = [ranges[i] for i in order]
-        if _is_ranges_contiguous(ordered):
-            # Split in buffer order, then restore the process group's peer order.
-            chunks: list[torch.Tensor] = [None] * len(ranges)  # type: ignore[list-item]
-            for peer, chunk in zip(order, local_buffer.split([part.numel for part in ordered])):
-                chunks[peer] = chunk
-            return chunks
         return [local_buffer.narrow(0, part.start - start, part.numel) for part in ranges]
 
     def _get_owned_range(self, tensor_index: int) -> _OwnedRange | None:
