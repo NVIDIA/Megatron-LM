@@ -2,6 +2,7 @@
 
 """Test Triton's real Autotuner, with focused CUDA and distributed coverage."""
 
+import gc
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from megatron.core.tuning.policy import AutotunePolicy
 triton = pytest.importorskip("triton")
 import triton.language as tl
 from triton.runtime.autotuner import Autotuner
+from triton.runtime.errors import OutOfResources
 
 
 def make_tuner(*, prune=None, fail=False, module="mamba_ssm.ops.triton.test"):
@@ -54,6 +56,65 @@ def make_tuner(*, prune=None, fail=False, module="mamba_ssm.ops.triton.test"):
 def forbid_benchmark(*args, **kwargs):
     """A pinned launch must never time even a single candidate."""
     pytest.fail("pinned execution benchmarked a config")
+
+
+def make_out_of_resources_tuner():
+    """A tuner whose smaller config raises ``OutOfResources`` the way Triton's loader does.
+
+    The exception is raised from a nested function that holds it in a local, so exception,
+    traceback and frame form a reference cycle once ``_bench`` swallows it.
+    """
+
+    class Kernel:
+        def __init__(self):
+            self.fn = lambda *args, **kwargs: None
+            self.fn.__module__ = "mamba_ssm.ops.triton.test"
+            self.fn.__name__ = "oor_kernel"
+
+        def run(self, *args, **kwargs):
+            if kwargs["BLOCK_SIZE"] == 32:
+
+                def raise_(err):
+                    raise err
+
+                raise_(OutOfResources(239904, 232448, "shared memory"))
+            return kwargs["BLOCK_SIZE"]
+
+    configs = [triton.Config({"BLOCK_SIZE": size}) for size in (32, 128)]
+    return Autotuner(
+        Kernel(), ["x", "size"], configs, ["size"], reset_to_zero=None, restore_value=None
+    )
+
+
+def lingering_out_of_resources():
+    found = []
+    for obj in gc.get_objects():
+        try:
+            if isinstance(obj, OutOfResources):
+                found.append(obj)
+        except ReferenceError:  # a dead weakref.proxy raises on isinstance
+            pass
+    return found
+
+
+def test_failed_benchmark_garbage_is_collected(isolated_policy):
+    """A swallowed ``OutOfResources`` must not outlive the tuning run."""
+    gc.collect()
+    gc.disable()  # as under --manual-gc
+    try:
+        tuner = make_out_of_resources_tuner()
+        tuner.run(object(), 16, grid=(1,), warmup=False)
+        assert lingering_out_of_resources(), "Triton no longer leaves the cycle"
+        gc.collect()
+
+        interception.install(AutotunePolicy(mode="auto"))
+        assert not interception._installed  # auto mode patches nothing else
+        tuner = make_out_of_resources_tuner()
+        result = tuner.run(object(), 16, grid=(1,), warmup=False)
+        assert result == 128
+        assert not lingering_out_of_resources()
+    finally:
+        gc.enable()
 
 
 def test_install_is_cuda_lazy(isolated_policy, monkeypatch):

@@ -11,8 +11,10 @@ the intervention at all.
 from __future__ import annotations
 
 import atexit
+import gc
 import json
 import logging
+import math
 import os
 from collections.abc import Mapping
 from functools import wraps
@@ -261,8 +263,45 @@ def _autotuner_class():
     return Autotuner
 
 
+def _benchmark_failed(timings) -> bool:
+    """Whether ``Autotuner._bench`` could not run the config: its timings are then all inf."""
+    values = timings if isinstance(timings, (list, tuple)) else [timings]
+    try:
+        return bool(values) and all(math.isinf(float(v)) for v in values)
+    except (TypeError, ValueError):
+        return False
+
+
+def _install_bench_collector() -> None:
+    """Run a young-generation collection after each failed autotune candidate.
+
+    ``Autotuner._bench`` swallows the exception of a config that cannot run (typically
+    ``OutOfResources``). The exception and its traceback form a reference cycle that keeps
+    the kernel arguments alive until the next cyclic collection, which ``--manual-gc`` delays.
+    """
+    try:
+        autotuner_class = _autotuner_class()
+    except ImportError:
+        return
+    original = getattr(autotuner_class, "_bench", None)
+    if original is None or getattr(original, "_mcore_collects_after_failure", False):
+        return
+
+    @wraps(original)
+    def collecting_bench(self, *args, **kwargs):
+        timings = original(self, *args, **kwargs)
+        if _benchmark_failed(timings):
+            gc.collect(1)
+        return timings
+
+    collecting_bench._mcore_collects_after_failure = True
+    autotuner_class._bench = collecting_bench
+
+
 def _install(policy: AutotunePolicy) -> None:
     global _installed, _policy
+
+    _install_bench_collector()  # for every policy, also one that patches nothing else
 
     # Look the autotuner up before changing any state, so that a policy which
     # cannot be carried out leaves the previous one in place.
