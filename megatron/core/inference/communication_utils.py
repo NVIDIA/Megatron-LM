@@ -4,7 +4,6 @@ from typing import List, Optional
 import torch
 from torch.distributed import ProcessGroup
 
-from megatron.core import parallel_state
 from megatron.core.process_groups_config import resolve_process_groups
 
 
@@ -177,70 +176,103 @@ def send_to_next_pipeline_rank(
     torch.cuda.synchronize()
 
 
-def broadcast_tensor(size, dtype, tensor=None, rank=0, data_parallel=False):
+def broadcast_tensor(
+    size, dtype, tensor=None, rank=0, data_parallel=False, mp_group: Optional[ProcessGroup] = None
+):
     """Given size and type of a tensor on all ranks and the tensor value
     only on a specific rank, broadcast from that rank to all other ranks.
 
     Args:
         data_parallel (bool): Broadcast across a single data parallel model replica.
+        mp_group: Model-parallel group of the model, used with `data_parallel`: the tensor is
+            broadcast within it from its first rank, and `rank` is ignored. If None, the global
+            model-parallel group is used; that fallback is deprecated.
     """
+    group = None
     if data_parallel:
-        rank = parallel_state.get_model_parallel_src_rank()
+        group = _resolve_group(mp_group, field="mp", argument="mp_group", owner="broadcast_tensor")
+        rank = torch.distributed.get_global_rank(group, 0)
 
     if torch.distributed.get_rank() == rank:
         _is_cuda_contiguous(tensor)
     else:
         tensor = torch.empty(size, dtype=dtype, device=torch.cuda.current_device())
 
-    group = None
-    if data_parallel:
-        group = parallel_state.get_model_parallel_group()
-
     torch.distributed.broadcast(tensor, rank, group=group)
 
     return tensor
 
 
-def broadcast_list(size, dtype, list_values=None, rank=0, data_parallel=False):
+def broadcast_list(
+    size,
+    dtype,
+    list_values=None,
+    rank=0,
+    data_parallel=False,
+    mp_group: Optional[ProcessGroup] = None,
+):
     """Broadcast a list of values with a given type.
 
     Args:
         data_parallel (bool): Broadcast across a single data parallel model replica.
+        mp_group: Model-parallel group of the model, used with `data_parallel`: the values are
+            broadcast within it from its first rank, and `rank` is ignored. If None, the global
+            model-parallel group is used; that fallback is deprecated.
     """
 
     tensor = None
 
     if data_parallel:
-        if parallel_state.get_model_parallel_src_rank() == torch.distributed.get_rank():
+        mp_group = _resolve_group(mp_group, field="mp", argument="mp_group", owner="broadcast_list")
+        rank = torch.distributed.get_global_rank(mp_group, 0)
+        if rank == torch.distributed.get_rank():
             tensor = torch.tensor(list_values, dtype=dtype, device=torch.cuda.current_device())
-
-        rank = parallel_state.get_model_parallel_src_rank()
     else:
         if torch.distributed.get_rank() == rank:
             tensor = torch.tensor(list_values, dtype=dtype, device=torch.cuda.current_device())
 
-    return broadcast_tensor(size, dtype, tensor=tensor, rank=rank, data_parallel=data_parallel)
+    return broadcast_tensor(
+        size, dtype, tensor=tensor, rank=rank, data_parallel=data_parallel, mp_group=mp_group
+    )
 
 
-def broadcast_int_list(size, int_list=None, rank=0, data_parallel=False):
+def broadcast_int_list(
+    size, int_list=None, rank=0, data_parallel=False, mp_group: Optional[ProcessGroup] = None
+):
     """Broadcast a list of integer values.
 
     Args:
         data_parallel (bool): Broadcast across a single data parallel model replica.
+        mp_group: Model-parallel group of the model, used with `data_parallel`; see
+            `broadcast_list`.
     """
 
     return broadcast_list(
-        size, torch.int64, list_values=int_list, rank=rank, data_parallel=data_parallel
+        size,
+        torch.int64,
+        list_values=int_list,
+        rank=rank,
+        data_parallel=data_parallel,
+        mp_group=mp_group,
     )
 
 
-def broadcast_float_list(size, float_list=None, rank=0, data_parallel=False):
+def broadcast_float_list(
+    size, float_list=None, rank=0, data_parallel=False, mp_group: Optional[ProcessGroup] = None
+):
     """Broadcast a list of float values.
 
     Args:
         data_parallel (bool): Broadcast across a single data parallel model replica.
+        mp_group: Model-parallel group of the model, used with `data_parallel`; see
+            `broadcast_list`.
     """
 
     return broadcast_list(
-        size, torch.float32, list_values=float_list, rank=rank, data_parallel=data_parallel
+        size,
+        torch.float32,
+        list_values=float_list,
+        rank=rank,
+        data_parallel=data_parallel,
+        mp_group=mp_group,
     )
