@@ -26,10 +26,14 @@ import torch
 import torch.nn.functional as F
 import yaml
 from transformers import AutoConfig, AutoModelForCausalLM, MistralConfig, MistralForCausalLM
+from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.models.mistral.mistral_bridge import MistralBridge
+from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
+    _yarn_get_concentration_factor,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.training.config import (
     CheckpointConfig,
@@ -178,6 +182,30 @@ def test_yarn_rope_scaling_maps_to_yarn_fields():
     assert built.yarn_mscale == 0.8
     assert built.yarn_mscale_all_dim == 0.5
     assert built.yarn_correction_range_round_to_int is False
+    # Megatron Core scales attention by the factor Transformers applies to this checkpoint.
+    _, hf_attention_factor = ROPE_INIT_FUNCTIONS["yarn"](config, device="cpu")
+    applied = _yarn_get_concentration_factor(
+        built.yarn_rotary_scaling_factor, built.yarn_mscale, built.yarn_mscale_all_dim
+    )
+    assert applied == pytest.approx(hf_attention_factor, rel=1e-12)
+
+
+@pytest.mark.parametrize(
+    "rope_scaling",
+    [dict(_YARN, attention_factor=1.7), dict(_YARN, mscale_all_dim=0.0)],
+    ids=["explicit_attention_factor", "zero_mscale_all_dim"],
+)
+def test_rejects_yarn_attention_factors_megatron_core_cannot_apply(rope_scaling):
+    """A YaRN attention factor that Megatron Core would compute differently fails conversion."""
+    config = _mistral_config(sliding_window=None, rope_scaling=rope_scaling)
+    _, hf_attention_factor = ROPE_INIT_FUNCTIONS["yarn"](config, device="cpu")
+    megatron_core_factor = _yarn_get_concentration_factor(
+        rope_scaling["factor"], rope_scaling["mscale"], rope_scaling["mscale_all_dim"]
+    )
+    assert hf_attention_factor != pytest.approx(megatron_core_factor)
+
+    with pytest.raises(ValueError, match="Unsupported YaRN attention factor"):
+        MistralBridge().hf_config_to_model_config(config)
 
 
 @pytest.mark.parametrize(

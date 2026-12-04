@@ -15,6 +15,7 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c436ee3a9a484643e40cc6814dcd1e531073ef/src/megatron/bridge/models/mistral/mistral_bridge.py
 # Source license: Apache-2.0.
 
+import math
 from typing import Any
 
 import torch.nn.functional as F
@@ -26,8 +27,23 @@ from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedML
 from megatron.bridge.models.conversion.transformers_compat import rope_theta_from_hf
 from megatron.bridge.models.conversion.utils import mcore_to_hf_window_size
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
+    _yarn_get_concentration_factor,
+    _yarn_get_mscale,
+)
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.transformer.utils import is_layer_window_attention
+
+
+def _hf_yarn_attention_factor(rope_scaling: dict[str, Any]) -> float:
+    """Return the YaRN attention factor Transformers applies (its ``_compute_yarn_parameters``)."""
+    factor = rope_scaling["factor"]
+    if rope_scaling.get("attention_factor") is not None:
+        return float(rope_scaling["attention_factor"])
+    mscale, mscale_all_dim = rope_scaling.get("mscale"), rope_scaling.get("mscale_all_dim")
+    if mscale and mscale_all_dim:
+        return _yarn_get_mscale(factor, mscale) / _yarn_get_mscale(factor, mscale_all_dim)
+    return _yarn_get_mscale(factor)
 
 
 @MegatronModelBridge.register_bridge(source=MistralForCausalLM, target=GPTModel)
@@ -60,8 +76,9 @@ class MistralBridge(MegatronModelBridge):
         ``position_embedding_type="yarn"`` and the ``yarn_*`` fields.
 
         Raises:
-            ValueError: If the checkpoint uses a RoPE type that this bridge does not convert, or
-                ``layer_types`` that are not one sliding or full attention type per layer.
+            ValueError: If the checkpoint uses a RoPE type, or a YaRN attention factor, that this
+                bridge does not convert, or ``layer_types`` that are not one sliding or full
+                attention type per layer.
         """
         rope_scaling = getattr(hf_config, "rope_scaling", None) or {}
         rope_type = rope_scaling.get("type") or rope_scaling.get("rope_type")
@@ -71,6 +88,21 @@ class MistralBridge(MegatronModelBridge):
                 "to Mistral models, so converting this checkpoint would change its rotary "
                 "frequencies."
             )
+        if rope_type == "yarn":
+            # Megatron Core computes YaRN's attention factor from the factor, mscale and
+            # mscale_all_dim only.
+            expected = _hf_yarn_attention_factor(rope_scaling)
+            applied = _yarn_get_concentration_factor(
+                rope_scaling["factor"],
+                rope_scaling.get("mscale"),
+                rope_scaling.get("mscale_all_dim"),
+            )
+            if not math.isclose(expected, applied, rel_tol=1e-9, abs_tol=0.0):
+                raise ValueError(
+                    f"Unsupported YaRN attention factor {expected!r}. Megatron Core would apply "
+                    f"{applied!r}, computed from the factor, mscale and mscale_all_dim, so "
+                    "converting this checkpoint would change its attention scaling."
+                )
 
         config_kwargs = super().hf_config_to_model_config_kwargs(hf_config)
 
