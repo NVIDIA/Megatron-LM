@@ -393,9 +393,10 @@ class NCCLM2NCopyService(CopyService):
                 )
             if set(spec.src_ranks) & set(spec.dst_ranks):
                 raise RuntimeError(f"NCCL M2N meshes overlap for {spec.resolved_name}")
-            if spec.dst_mesh is not None and len(spec.dst_mesh) > 1:
+            if spec.dst_mesh is not None and spec.dst_mesh != (spec.dst_ranks,):
                 raise RuntimeError(
-                    f"NCCLM2NCopyService does not support 2-D dst_mesh for {spec.resolved_name}"
+                    f"NCCLM2NCopyService does not support custom dst_mesh {spec.dst_mesh} "
+                    f"for {spec.resolved_name} (expected {(spec.dst_ranks,)})"
                 )
 
     def _broadcast_unique_id(self, root_rank: int) -> Any:

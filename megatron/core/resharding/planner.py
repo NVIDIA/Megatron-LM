@@ -947,7 +947,7 @@ def collapse_2d_dst_specs(specs: list[TensorReshardSpec]) -> list[TensorReshardS
             spec.dst_local_shape,
             spec.src_slice,
             spec.dst_slice,
-            len(spec.src_ranks),
+            spec.src_ranks,
             len(spec.dst_ranks),
         )
         groups.setdefault(key, []).append(index)
