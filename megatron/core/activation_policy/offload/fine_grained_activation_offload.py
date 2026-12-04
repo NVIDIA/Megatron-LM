@@ -1111,12 +1111,13 @@ class ChunkOffloadHandler:
         debug_rank(
             f"------finish_all_groups {self} {self._max_group_size} {self._offloaded_group_index}"
         )
-        # TODO: check if this is correct
-        # Mark it as finished when there are no groups to offload or reload
+        # Margin groups leave no pending transfers, even while later forward
+        # groups in this chunk remain. Empty queues alone do not finish a chunk.
         if (
             len(self._groups_to_reload) == 0
             and len(self._groups_to_offload) == 0
             and self._offloaded_group_index > 0
+            and self._offloaded_group_index >= self._max_group_size
         ):
             return True
         assert name is not None, "Name is required"

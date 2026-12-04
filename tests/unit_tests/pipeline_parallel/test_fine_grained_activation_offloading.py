@@ -42,6 +42,55 @@ EPSILON_A2A = 0.35
 DELTA = 20  # MiB
 
 
+@pytest.mark.parametrize(
+    "group_names", [("core_attn", "attn_proj"), ("core_attn", "core_attn"), ("core_attn",)]
+)
+def test_margin_only_chunk_keeps_forward_groups_and_backward_identity(monkeypatch, group_names):
+    """An early backward chunk can contain only resident margin groups under VPP."""
+
+    def make_chunk(margin):
+        chunk = ChunkOffloadHandler.__new__(ChunkOffloadHandler)
+        chunk.do_offload = True
+        chunk.is_warmup = False
+        chunk.offload_groups = [
+            SimpleNamespace(_name=name, is_offload_margin=margin, offload=False)
+            for name in group_names
+        ]
+        chunk._max_group_size = len(group_names)
+        chunk._offloaded_group_index = 0
+        chunk._groups_to_offload = []
+        chunk._groups_to_reload = []
+        chunk._reloading_group = []
+        return chunk
+
+    first, second = make_chunk(True), make_chunk(False)
+    manager = PipelineOffloadManager.__new__(PipelineOffloadManager)
+    manager.do_offload = True
+    manager._is_warmup = False
+    manager._cur_forward_chunk = None
+    manager._cur_backward_chunk = None
+    manager._cached_chunks_forward = [first, second]
+    manager._cached_chunks_backward = [first, second]
+    manager._cached_chunks_index_forward = 0
+    manager._cached_chunks_index_backward = 0
+    monkeypatch.setattr(PipelineOffloadManager, "OFFLOAD_MGR", manager)
+
+    commits = []
+    for name in group_names:
+        chunk = manager.pop_forward_chunk(name)
+        assert chunk is first
+        chunk.on_group_start_forward(name)
+        chunk.bulk_offload(name, [])
+        assert not chunk._groups_to_offload and not chunk._groups_to_reload
+        commits.append((chunk, name))
+
+    # The next microbatch still advances immediately once every group was seen.
+    assert manager.pop_forward_chunk(group_names[0]) is second
+    for chunk, name in reversed(commits):
+        chunk.on_group_commit_backward(name)
+        assert manager.cur_backward_chunk() is first
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
 @pytest.mark.parametrize("fraction", [0.0, 0.5, 0.7, 0.8, 1.0])
 def test_partial_offload_backward_does_not_accumulate_reloaded_groups(monkeypatch, fraction):
