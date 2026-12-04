@@ -1,21 +1,57 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Opt-in Nemotron local experts using FlashInfer's public fixed-bucket API."""
+"""Native Nemotron local experts using FlashInfer's public fixed-bucket API."""
+
+import warnings
 
 import torch
 
+from megatron.core.activations import squared_relu
+from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 
 
-def require_flashinfer_nemotron():
-    """Load the public native API without requiring unrelated CUTLASS cache wheels."""
-    try:
-        from flashinfer.fused_moe.nemotron_mxfp8 import (
-            pack_nemotron_mxfp8_weights,
-            prepare_nemotron_mxfp8_local_experts,
+def supports_native_nemotron(config):
+    """Select the native kernel only when it can serve and refit this configuration."""
+    if not (
+        config.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+        and config.fp8
+        and config.fp8_recipe == "mxfp8"
+        and config.fp8_param
+        and config.bf16
+        and config.tensor_model_parallel_size == 1
+        and config.expert_tensor_parallel_size == 1
+        and config.expert_model_parallel_size == 4
+        and config.inference_moe_token_dispatcher_type == 'nvls'
+        and config.num_moe_experts == 512
+        and config.moe_router_topk == 10
+        and config.activation_func == squared_relu
+        and config.activation_func_tanh_clamp_scale == 16.0
+        and not config.gated_linear_unit
+        and not config.add_bias_linear
+        and not config.batch_invariant_mode
+        and config.inference_flashinfer_mxfp8_token_capacity is None
+        and (
+            config.moe_latent_size or config.hidden_size,
+            config.moe_ffn_hidden_size or config.ffn_hidden_size,
         )
-    except ImportError as exc:
-        raise RuntimeError("Native Nemotron experts require flashinfer-python>=0.7.7rc1") from exc
-    return pack_nemotron_mxfp8_weights, prepare_nemotron_mxfp8_local_experts
+        in ((768, 4096), (1536, 7168))
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (10, 3)
+    ):
+        return False
+    try:
+        from flashinfer.fused_moe import nemotron_mxfp8
+    except ImportError:
+        nemotron_mxfp8 = None
+    if not callable(getattr(nemotron_mxfp8, "refit_nemotron_mxfp8_weights", None)):
+        warnings.warn(
+            "Native Nemotron MXFP8 refit is unavailable in this FlashInfer installation. "
+            "Refit is targeted for an upcoming FlashInfer release (#10411). "
+            "Using the existing FlashInfer backend.",
+            stacklevel=2,
+        )
+        return False
+    return True
 
 
 def _raw_scales(weight: MXFP8Tensor) -> torch.Tensor:
@@ -40,24 +76,6 @@ def _raw_scales(weight: MXFP8Tensor) -> torch.Tensor:
     )
 
 
-def reject_nemotron_refit(*args, **kwargs):
-    """The RC requires packed weights to remain immutable while plans live."""
-    raise RuntimeError(
-        "Native Nemotron supports fixed-weight inference only; rebuild the model to refit"
-    )
-
-
-def release_nemotron_canonical_weight(weight: MXFP8Tensor) -> None:
-    """Retain refit metadata, release duplicate storage, and reject writes.
-
-    As with routed-MXFP8 writeback placeholders, these tensors are metadata only
-    after packing. Execution must read the packed owner, never these values.
-    """
-    weight.data = weight.data.new_empty(1).expand(weight.data.shape)
-    weight.scale = weight.scale.new_empty(1).expand(weight.scale.shape)
-    weight.writeback = reject_nemotron_refit
-
-
 class FlashInferNemotronExperts:
     """Own packed weights and a plan per gathered bucket and execution stream.
 
@@ -68,21 +86,33 @@ class FlashInferNemotronExperts:
     """
 
     def __init__(self, fc1: MXFP8Tensor, fc2: MXFP8Tensor, local_expert_offset: int):
-        pack_nemotron_mxfp8_weights, prepare_nemotron_mxfp8_local_experts = (
-            require_flashinfer_nemotron()
+        from flashinfer.fused_moe.nemotron_mxfp8 import (
+            pack_nemotron_mxfp8_weights,
+            prepare_nemotron_mxfp8_local_experts,
         )
+
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Prepare Nemotron weights before CUDA graph capture")
         if torch.cuda.get_device_capability(fc1.data.device) != (10, 3):
             raise ValueError("Native Nemotron experts require GB300 / SM103")
         if fc1.backend != "triton" or fc2.backend != "triton":
             raise ValueError("Nemotron experts require canonical Triton/cuBLAS MXFP8 weights")
+        self._canonical = (fc1, fc2)
         self._prepare = prepare_nemotron_mxfp8_local_experts
         self.weights = pack_nemotron_mxfp8_weights(
             fc1.data, _raw_scales(fc1), fc2.data, _raw_scales(fc2)
         )
         self.local_expert_offset = local_expert_offset
         self._plans: dict = {}
+
+    def refit(self):
+        """Refresh the buffers referenced by every captured plan for this layer."""
+        from flashinfer.fused_moe.nemotron_mxfp8 import refit_nemotron_mxfp8_weights
+
+        fc1, fc2 = self._canonical
+        refit_nemotron_mxfp8_weights(
+            self.weights, fc1.data, _raw_scales(fc1), fc2.data, _raw_scales(fc2)
+        )
 
     def run(self, hidden_states, expert_ids, routing_weights, *, out):
         """Write FP32 local contributions into the caller's NVLS reduce buffer."""

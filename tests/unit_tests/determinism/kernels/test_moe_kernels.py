@@ -2449,7 +2449,9 @@ def test_flashinfer_nemotron_local_experts_replays(hidden, intermediate, monkeyp
     """Exercise native packing, padded routing and graph replay."""
     if torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("Native Nemotron requires SM103")
-    pytest.importorskip("flashinfer.fused_moe.nemotron_mxfp8")
+    api = pytest.importorskip("flashinfer.fused_moe.nemotron_mxfp8")
+    if not hasattr(api, "refit_nemotron_mxfp8_weights"):
+        pytest.skip("requires FlashInfer Nemotron refit")
     from megatron.core.inference.moe.flashinfer_nemotron import FlashInferNemotronExperts
     from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 
@@ -2529,6 +2531,14 @@ def test_flashinfer_nemotron_local_experts_replays(hidden, intermediate, monkeyp
         assert torch.equal(out, expected)
     # New routing through the captured pointers must not retain the old local work.
     ids.fill_(-1)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(out) == 0
+    ids[:, 0] = 128
+    graph.replay()
+    assert torch.count_nonzero(out) > 0
+    weights[1].data.zero_()
+    owner.refit()
     graph.replay()
     torch.cuda.synchronize()
     assert torch.count_nonzero(out) == 0

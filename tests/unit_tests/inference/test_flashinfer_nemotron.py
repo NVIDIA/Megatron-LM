@@ -62,23 +62,16 @@ def test_bucket_warmup_reuse_and_capture_guard(monkeypatch):
         owner.run(x, ids, probs, out=out.bfloat16())
 
 
-def test_fixed_weights_release_storage_and_reject_refit():
-    from megatron.core.inference.moe.flashinfer_nemotron import release_nemotron_canonical_weight
-
-    weight = MXFP8Tensor(
-        data=torch.zeros(128, 128), scale=torch.zeros(512, dtype=torch.uint8), backend="triton"
-    )
-    release_nemotron_canonical_weight(weight)
-    assert weight.data.shape == (128, 128)
-    assert weight.scale.shape == (512,)
-    assert weight.data.untyped_storage().nbytes() == 4
-    assert weight.scale.untyped_storage().nbytes() == 1
-    with pytest.raises(RuntimeError, match="fixed-weight inference"):
-        weight.copy_(torch.ones(128, 128))
-
-
 @pytest.mark.parametrize("shape", [(768, 4096), (1536, 7168)])
-def test_native_config_accepts_supported_shapes(shape):
+def test_native_config_accepts_supported_shapes(shape, monkeypatch):
+    import flashinfer.fused_moe as fused_moe
+
+    from megatron.core.inference.moe.flashinfer_nemotron import supports_native_nemotron
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
+    api = SimpleNamespace()
+    monkeypatch.setattr(fused_moe, "nemotron_mxfp8", api, raising=False)
     from tests.unit_tests.inference.test_flashinfer_mxfp8 import _make_bounded_mxfp8_config
 
     config = _make_bounded_mxfp8_config(
@@ -90,9 +83,11 @@ def test_native_config_accepts_supported_shapes(shape):
         moe_router_topk=10,
         activation_func_tanh_clamp_scale=16.0,
         inference_flashinfer_mxfp8_token_capacity=None,
-        inference_flashinfer_nemotron=True,
     )
-    assert config.inference_flashinfer_nemotron
+    with pytest.warns(UserWarning, match="upcoming FlashInfer release"):
+        assert not supports_native_nemotron(config)
+    api.refit_nemotron_mxfp8_weights = lambda: None
+    assert supports_native_nemotron(config)
 
 
 @pytest.mark.parametrize(
@@ -121,11 +116,13 @@ def test_native_config_rejects_unsupported_contract(override):
         moe_router_topk=10,
         activation_func_tanh_clamp_scale=16.0,
         inference_flashinfer_mxfp8_token_capacity=None,
-        inference_flashinfer_nemotron=True,
     )
-    values.update(override)
-    with pytest.raises(ValueError, match="Native Nemotron"):
-        _make_bounded_mxfp8_config(**values)
+    from megatron.core.inference.moe.flashinfer_nemotron import supports_native_nemotron
+
+    config = _make_bounded_mxfp8_config(**values)
+    for key, value in override.items():
+        setattr(config, key, value)
+    assert not supports_native_nemotron(config)
 
 
 def test_grouped_mlp_dispatches_native_into_nvls(monkeypatch):
@@ -165,7 +162,12 @@ def test_vlm_loader_converts_native_weights_after_checkpoint(monkeypatch, enable
     provider = ModuleType("model")
     provider.model_provider = lambda: model
     monkeypatch.setitem(sys.modules, "model", provider)
-    args = SimpleNamespace(inference_flashinfer_nemotron=enabled, inference_ckpt_non_strict=False)
+    args = SimpleNamespace(
+        transformer_impl="inference_optimized",
+        fp8_recipe="mxfp8" if enabled else None,
+        inference_grouped_gemm_backend="flashinfer",
+        inference_ckpt_non_strict=False,
+    )
     checkpoint = SimpleNamespace(load="checkpoint")
     monkeypatch.setattr(vlm, "get_args", lambda: args)
     monkeypatch.setattr(vlm, "get_run_config", lambda: SimpleNamespace(checkpoint=checkpoint))
