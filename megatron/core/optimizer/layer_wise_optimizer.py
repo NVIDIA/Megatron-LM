@@ -1413,10 +1413,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
 
         return success
 
-    # TODO(deyuf): need to improve dist checkpointing design to properly handle this
-    # fp32_from_fp16_params is list, each sub list could be empty if group is empty
-    # this breaks dist checkpointing assumption since extract_sharded_base drop list structure
-    # for now, we convert it to dict with index as key and convert back in load_state_dict
+    # Keep the legacy indexed master format for children using the old field.
+    # Float16OptimizerWithFloat16Params now handles the new indexed field itself.
     def load_state_dict(self, state_dict):
         if len(self.chained_optimizers) == 1:
             wrapped_state_dict = {1: state_dict}
@@ -1469,10 +1467,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
 
         # Adjust dict rank 0 output correct global metadata into common_dict
         for sd in wrapped_sharded_state_dict.values():
-            # wrap empty containers into LocalNonpersistentObject so it won't be saved/loaded
-            # params is already wrapped, we only need to handle fp32_from_fp16_params and state
-            # more details in load_state_dict comment
-            if 'fp32_from_fp16_params' in sd:
+            # `Float16OptimizerWithFloat16Params` already indexes master groups and marks
+            # empty groups nonpersistent. Keep the conversion for legacy sharded state
+            # dicts that still store master groups as a list.
+            if isinstance(sd.get('fp32_from_fp16_params'), list):
                 sd['fp32_from_fp16_params'][:] = [
                     group if group else LocalNonpersistentObject(group)
                     for group in sd['fp32_from_fp16_params']
