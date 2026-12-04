@@ -21,7 +21,10 @@ from megatron.core.ops.norm.fused_layer_norm import FusedLayerNorm
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import is_vp_first_stage, is_vp_last_stage
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    warn_global_process_group_fallback,
+)
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
@@ -35,7 +38,10 @@ from megatron.core.transformer.transformer_layer import (
     BaseTransformerLayer,
     get_transformer_layer_offset,
 )
-from megatron.core.transformer.utils import sharded_state_dict_default
+from megatron.core.transformer.utils import (
+    ensure_metadata_has_dp_cp_group,
+    sharded_state_dict_default,
+)
 from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import (
     WrappedTensor,
@@ -79,21 +85,29 @@ def get_num_layers_to_build(
     Args:
         config (TransformerConfig): Configuration object containing transformer model parameters.
         vp_stage (Optional[int]): Virtual pipeline stage number.
-        pp_rank (Optional[int]): Pipeline parallel rank.
+        pp_rank (Optional[int]): Rank of this stage in the model's pipeline-parallel group. A
+            model with a single pipeline stage does not need it. With pipeline parallelism,
+            omitting it is deprecated: the global pipeline rank in ``parallel_state`` is used
+            instead, with a ``ProcessGroupFallbackWarning``.
 
     Returns:
         int: The number of layers to be built for the current pipeline stage.
     """
+    if pp_rank is None:
+        if config.pipeline_model_parallel_size == 1:
+            pp_rank = 0
+        else:
+            warn_global_process_group_fallback(
+                "get_num_layers_to_build", "pp_rank", deprecated_in="0.21", removed_in="0.23"
+            )
+            pp_rank = parallel_state.get_pipeline_model_parallel_rank()
+
     # If we have a custom PP layout, straightforwardly
     # return the number of decoders in the layout array.
     if config.pipeline_model_parallel_layout is not None:
         return config.pipeline_model_parallel_layout.get_num_layers_to_build(
             layer_type=LayerType.decoder, vp_stage=vp_stage, pp_rank=pp_rank
         )
-
-    # Fallback for legacy tests.
-    if pp_rank is None:
-        pp_rank = parallel_state.get_pipeline_model_parallel_rank()
 
     is_first_pp_stage = pp_rank == 0
     is_last_pp_stage = pp_rank == config.pipeline_model_parallel_size - 1
@@ -844,6 +858,12 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     ' Setting non_homogeneous_layers=True.'
                 )
             non_homogeneous_layers = True
+
+        # Guard for cases metadata is not provided: replica ids span the block's GTP-inclusive
+        # DP x CP group, the group the global default stands for.
+        metadata = ensure_metadata_has_dp_cp_group(
+            metadata, self.pg_collection.dp_cp_gtp_remat or self.pg_collection.dp_cp
+        )
 
         sharded_state_dict = {}
 
