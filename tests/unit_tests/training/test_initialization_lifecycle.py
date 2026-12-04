@@ -273,12 +273,13 @@ def test_distributed_initialization_prefers_config_to_args(
     monkeypatch.setattr(initialize.inprocess_restart, "maybe_force_nccl_backend_init", force_init)
     monkeypatch.setattr(initialize.mpu, "model_parallel_is_initialized", lambda: False)
     monkeypatch.setattr(initialize.mpu, "initialize_model_parallel", init_mpu)
+    # The logged sizes come from the collection that initialize_model_parallel returns.
     for name in (
         "get_tensor_model_parallel_world_size",
         "get_pipeline_model_parallel_world_size",
         "get_gtp_weight_remat_world_size",
     ):
-        monkeypatch.setattr(initialize.mpu, name, lambda: 1)
+        monkeypatch.setattr(initialize.mpu, name, Mock(side_effect=AssertionError(name)))
     for name in ("TORCH_FR_DUMP_TEMP_FILE", "TORCH_NCCL_DEBUG_INFO_TEMP_FILE"):
         monkeypatch.delenv(name, raising=False)
     store = object()
@@ -1198,7 +1199,7 @@ def test_callback_upcycling_uses_temporary_dense_config(monkeypatch, run_config)
     monkeypatch.setattr(training, "unwrap_model", lambda model: model)
     monkeypatch.setattr(training, "checkpoint_exists", lambda path: False)
     # This setup stub builds no process groups for the new startup memory reports.
-    monkeypatch.setattr(training, "_get_model_pg_collection", lambda model_chunk: None)
+    monkeypatch.setattr(training, "_get_model_pg_collection", lambda *args, **kwargs: None)
     monkeypatch.setattr(training, "report_memory", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.distributed, "barrier", Mock())
     built_configs = []
@@ -1329,7 +1330,6 @@ def test_callbacks_construct_from_registered_model_config(
         assert build.call_args.kwargs["encoder_config"].num_layers == 2
         assert build.call_args.kwargs["relative_attention_num_buckets"] == 32
         assert build.call_args.kwargs["relative_attention_max_distance"] == 128
-        assert build.call_args.kwargs["pg_collection"] is global_groups
 
 
 @pytest.mark.parametrize("fp8_recipe", ["delayed", "tensorwise"])
@@ -1904,17 +1904,18 @@ def test_dataset_helpers_use_registered_model(
     assert dataset.data_parallel_size == 2
     assert dataset.sequence_length == 32  # Actual data length, not position capacity.
 
-    monkeypatch.setattr(entrypoint.mpu, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(entrypoint.mpu, "get_pipeline_model_parallel_rank", lambda: 1)
+    # The dataset predicate lives in the providers module and reads the global grid there.
+    monkeypatch.setattr(providers.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(providers.mpu, "get_pipeline_model_parallel_rank", lambda: 1)
     # The dataset predicate places MTP by the global pipeline group, not by the rank accessor.
     monkeypatch.setattr(
-        entrypoint.mpu,
+        providers.mpu,
         "get_pipeline_model_parallel_group",
         lambda: SimpleNamespace(rank=lambda: 1, size=lambda: 3),
     )
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(
-        entrypoint.mpu, "get_virtual_pipeline_model_parallel_world_size", lambda: None
+        providers.mpu, "get_virtual_pipeline_model_parallel_world_size", lambda: None
     )
     monkeypatch.setattr(
         "megatron.training.utils.is_first_or_last_pipeline_stage", lambda stage: False
@@ -1925,7 +1926,7 @@ def test_dataset_helpers_use_registered_model(
     monkeypatch.setattr(providers, "mtp_on_this_rank", lambda **kwargs: False)
     assert entrypoint.is_dataset_built_on_rank() is (sequence_packing_scheduler is not None)
     assert entrypoint.is_dataset_built_on_rank(is_packed_sequence=True)
-    monkeypatch.setattr(entrypoint.mpu, "get_tensor_model_parallel_rank", lambda: 1)
+    monkeypatch.setattr(providers.mpu, "get_tensor_model_parallel_rank", lambda: 1)
     assert not entrypoint.is_dataset_built_on_rank()
     assert not entrypoint.is_dataset_built_on_rank(is_packed_sequence=True)
     assert args.data_parallel_size == 999

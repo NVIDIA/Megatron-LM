@@ -7,7 +7,7 @@ from typing import Optional, Union
 
 import torch
 
-from megatron.core import mpu, parallel_state
+from megatron.core import mpu
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -17,15 +17,13 @@ from megatron.core.num_microbatches_calculator import (
 )
 from megatron.core.parallel_state import (
     get_context_parallel_group,
-    get_data_parallel_rank,
-    get_data_parallel_world_size,
     get_dynamic_data_context_parallel_groups,
-    get_pipeline_model_parallel_rank,
-    get_pipeline_model_parallel_world_size,
-    get_tensor_model_parallel_group,
-    get_tensor_model_parallel_rank,
 )
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    resolve_process_groups,
+    warn_global_process_group_fallback,
+)
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.multi_token_prediction import (
@@ -35,8 +33,10 @@ from megatron.core.transformer.spec_utils import import_module
 from megatron.core.utils import (
     StragglerDetector,
     flatten_batch_for_packed_sequences,
+    get_attr_wrapped_model,
     get_batch_on_this_cp_rank,
     get_batch_on_this_tp_rank,
+    get_pg_size,
 )
 from megatron.elastification.arguments import add_flextron_args
 from megatron.training import (
@@ -119,12 +119,17 @@ def model_provider(pre_process=True, post_process=True, vp_stage: Optional[int] 
     Args:
         pre_process (bool, optional): Set to true if you need to compute embeddings. Defaults to True.
         post_process (bool, optional): Set to true if you need to want to compute output logits/loss. Defaults to True.
+        pg_collection (ProcessGroupCollection, optional): Process groups the model is built on.
+            None falls back to the global process groups with a deprecation warning.
 
 
     Returns:
         HybridModel: The returned model
     """
     if pg_collection is None:
+        warn_global_process_group_fallback(
+            "pretrain_hybrid_flex.model_provider", deprecated_in="0.21", removed_in="0.23"
+        )
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
     args = get_args()
@@ -226,6 +231,7 @@ def get_batch(data_iterator, vp_stage=None):
         ignore_virtual=False,
         vp_stage=vp_stage,
         pp_group=mpu.get_pipeline_model_parallel_group(),
+        vp_size=config.virtual_pipeline_model_parallel_size or 1,
     )
 
     if not is_first_or_last_pipeline_stage(vp_stage) and not mtp_on_this_rank and not has_cu_seqlens:
@@ -377,9 +383,32 @@ def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, model: Optio
     else:
         return (loss, num_tokens, {'lm loss': reporting_loss})
 
-def get_grad_acc_based_random_choice(args, choices=None, prob=None, base_seed=42, training=True):
 
-    dp_size = get_data_parallel_world_size()
+def get_grad_acc_based_random_choice(
+    args, choices=None, prob=None, base_seed=42, training=True, pg_collection=None
+):
+    """Draw a random choice seeded by the training iteration and the micro-batch index in it.
+
+    Args:
+        args: Megatron arguments.
+        choices: Values to choose from; None draws a uniform number in [0, 1).
+        prob: Probabilities of ``choices``; None chooses uniformly.
+        base_seed: Seed offset of the draws.
+        training: Whether the draw is for a training step; evaluation after the last executed
+            step uses the schedule of that step.
+        pg_collection: Process groups of the model. The size of its ``dp_gtp_remat`` group,
+            whose ranks train on distinct samples, sets the number of gradient-accumulation
+            steps. None falls back to the global process groups with a deprecation warning.
+    """
+
+    pg_collection = resolve_process_groups(
+        pg_collection,
+        owner="pretrain_hybrid_flex.get_grad_acc_based_random_choice",
+        required=("dp_gtp_remat",),
+        deprecated_in="0.21",
+        removed_in="0.23",
+    )
+    dp_size = get_pg_size(pg_collection.dp_gtp_remat)
     grad_accumulation_steps = get_current_global_batch_size() // (get_micro_batch_size() * dp_size)
     global _global_choice_counter
 
@@ -445,6 +474,9 @@ def forward_step(data_iterator, model: HybridModel):
         for grp, sq in sorted(groups.items()):
             print_rank_0(f"[PARAMS_NORM]   {grp}: {sq**0.5:.2f}")
 
+    # The budget schedule uses the process groups the model was built on.
+    pg_collection = get_attr_wrapped_model(model, "pg_collection")
+
     # Get the batch.
     timers('batch-generator', log_level=2).start()
     global stimer
@@ -461,7 +493,9 @@ def forward_step(data_iterator, model: HybridModel):
     timers('batch-generator').stop()
 
     if (
-        get_grad_acc_based_random_choice(args=args, training=model.training)
+        get_grad_acc_based_random_choice(
+            args=args, training=model.training, pg_collection=pg_collection
+        )
         < args.original_model_sample_prob
     ):
         # Funnel "full-model sample" through the regular router-driven path
@@ -479,7 +513,11 @@ def forward_step(data_iterator, model: HybridModel):
         budget_probs = [float(p) for p in budget_probs]
         budget_probs = [p / sum(budget_probs) for p in budget_probs]
         selected_budget = get_grad_acc_based_random_choice(
-            args=args, choices=args.budget_list, prob=budget_probs, training=model.training
+            args=args,
+            choices=args.budget_list,
+            prob=budget_probs,
+            training=model.training,
+            pg_collection=pg_collection,
         )
         flextron_kwargs = {'budget': selected_budget}
 
@@ -489,7 +527,6 @@ def forward_step(data_iterator, model: HybridModel):
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses
     return output_tensor, partial(loss_func, loss_mask, model=model, selected_budget=selected_budget)
-
 
 
 def is_dataset_built_on_rank(vp_stage=None, is_packed_sequence=False):

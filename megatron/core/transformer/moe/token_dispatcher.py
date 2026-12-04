@@ -914,6 +914,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             drop_and_pad=self.drop_and_pad,
             batch_invariant_inverse_map=self.batch_invariant_inverse_permutation_mapping,
             ep_invariant_combine=self.config.moe_ep_invariant_combine,
+            ep_size=self.ep_size,
         )
 
         # Reshape the output tensor
