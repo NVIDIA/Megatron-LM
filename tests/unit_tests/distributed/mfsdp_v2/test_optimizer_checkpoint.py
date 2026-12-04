@@ -15,6 +15,10 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataPa
 from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
     preprocess_state_dict_for_uneven_dtensor,
 )
+from megatron.core.extensions.transformer_engine import (
+    TEColumnParallelGroupedLinear,
+    TERowParallelGroupedLinear,
+)
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
@@ -22,14 +26,12 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP
 from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.dist_checkpointing import TempNamedDir
-from tests.unit_tests.distributed.mfsdp_v2.mcore_utils import (
-    destroy_model_parallel,
-    require_canonical_grouped_glu,
-)
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.distributed.mfsdp_v2.mcore_utils import destroy_model_parallel
+from tests.unit_tests.test_utilities import Utils, require_canonical_grouped_glu
 
 
 @pytest.fixture
@@ -278,12 +280,6 @@ class _CanonicalGroupedExperts(MegatronModule):
 
     def __init__(self, config, pg_collection):
         super().__init__(config=config)
-        from megatron.core.extensions.transformer_engine import (
-            TEColumnParallelGroupedLinear,
-            TERowParallelGroupedLinear,
-        )
-        from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP
-
         self.experts = TEGroupedMLP(
             3,
             config,

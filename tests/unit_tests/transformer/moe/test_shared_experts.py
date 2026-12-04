@@ -1,22 +1,32 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import dataclasses
+import inspect
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from megatron.core.extensions.transformer_engine import (
+    TEColumnParallelLinear,
+    TEQuantizationParams,
+    TEQuantizationRecipe,
+    TERowParallelLinear,
+)
+from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.models.gpt import moe_module_specs
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_submodules
 from megatron.core.parallel_state import get_tensor_model_parallel_world_size
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.moe import shared_experts as shared_experts_module
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP, SharedExpertMLP
 from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.initialize import _set_random_seed
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, require_canonical_grouped_glu
 
 
 class _FakeTELinear(torch.nn.Module):
@@ -446,17 +456,7 @@ class TestSharedExperts:
         self, monkeypatch, overlap, precision, glu_interleave_size
     ):
         """The shared expert selects fused forward/backward ops using explicit alignment."""
-        import inspect
-
         import transformer_engine.pytorch as te
-
-        from megatron.core.extensions.transformer_engine import (
-            TEColumnParallelLinear,
-            TERowParallelLinear,
-        )
-        from megatron.core.fp8_utils import get_fp8_context
-        from megatron.core.process_groups_config import ProcessGroupCollection
-        from megatron.core.transformer.mlp import MLPSubmodules
 
         grouped_linear = getattr(getattr(te, "ops", None), "GroupedLinear", None)
         if (
@@ -468,6 +468,8 @@ class TestSharedExperts:
         mxfp8_available, reason = te.is_mxfp8_available(return_reason=True)
         if not mxfp8_available:
             pytest.skip(reason)
+        if glu_interleave_size is None:
+            require_canonical_grouped_glu("bf16" if precision == "bf16_override" else precision)
         fused_cls = (
             te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16
             if precision in ("bf16", "bf16_override")
@@ -503,11 +505,6 @@ class TestSharedExperts:
                 pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         if precision == "bf16_override":
-            from megatron.core.extensions.transformer_engine import (
-                TEQuantizationParams,
-                TEQuantizationRecipe,
-            )
-
             override = TEQuantizationParams(
                 training_recipe=TEQuantizationRecipe(), evaluation_recipe=None
             )

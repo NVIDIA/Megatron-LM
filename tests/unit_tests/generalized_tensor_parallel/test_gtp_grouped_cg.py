@@ -40,7 +40,10 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noq
     reset_fp8_state,
     reset_gtp_globals,
 )
-from tests.unit_tests.test_utilities import te_reads_legacy_grouped_env
+from tests.unit_tests.test_utilities import (
+    require_canonical_grouped_glu,
+    te_reads_legacy_grouped_env,
+)
 
 
 @pytest.fixture
@@ -196,6 +199,7 @@ def test_grouped_full_iteration_replay(expert_group, monkeypatch, mxfp8, registe
 @pytest.mark.launch_on_gb200
 def test_canonical_grouped_full_iteration_replay(expert_group, monkeypatch):
     """Native MXFP8 GTP4: fused cuDNN canonical MLPs survive six graph/Adam replays."""
+    require_canonical_grouped_glu("mxfp8")
     _check_grouped_full_iteration_replay(
         expert_group, monkeypatch, mxfp8=True, registered=True, fused_canonical=True
     )

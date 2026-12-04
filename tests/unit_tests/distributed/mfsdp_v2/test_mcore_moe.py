@@ -40,11 +40,8 @@ from megatron.core.utils import is_te_min_version
 from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
     run_forward_backward_on_microbatches,
 )
-from tests.unit_tests.distributed.mfsdp_v2.mcore_utils import (
-    destroy_model_parallel,
-    require_canonical_grouped_glu,
-)
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.distributed.mfsdp_v2.mcore_utils import destroy_model_parallel
+from tests.unit_tests.test_utilities import Utils, require_canonical_grouped_glu
 
 logger = logging.getLogger(__name__)
 
@@ -86,35 +83,17 @@ def process_group_collections(distributed_setup):
 
 @pytest.mark.parametrize(
     ("optimizer_name", "layer_pattern", "grouped_gemm"),
-    [
-        ("adam", "*E", True),
-        ("adam", "*E", False),
-        ("muon", "*E", True),
-        ("muon", "*-*E", True),
-        ("adam", "*E", "canonical"),
-    ],
-    ids=["adam-grouped", "adam-sequential", "muon", "muon-dense-mlp", "adam-canonical"],
+    [("adam", "*E", True), ("adam", "*E", False), ("muon", "*E", True), ("muon", "*-*E", True)],
+    ids=["adam-grouped", "adam-sequential", "muon", "muon-dense-mlp"],
 )
 def test_standard_moe_training_and_clipping(
-    process_group_collections,
-    distributed_setup,
-    optimizer_name,
-    layer_pattern,
-    grouped_gemm,
-    monkeypatch,
+    process_group_collections, distributed_setup, optimizer_name, layer_pattern, grouped_gemm
 ):
     """Compare ordinary MoE training and clipping against an EP=1 reference."""
     process_group_collection, reference_process_group_collection = process_group_collections
-    canonical = grouped_gemm == "canonical"
-    if canonical:
-        require_canonical_grouped_glu("bf16")
-        if distributed_setup.world_size < 4:
-            pytest.skip("Canonical EP=2 experts require EDP>=2 to exercise parameter sharding.")
-        monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
-        grouped_gemm = True
     config = TransformerConfig(
         num_layers=len(layer_pattern),
-        hidden_size=256 if canonical else 64,
+        hidden_size=64,
         num_attention_heads=4,
         num_moe_experts=4,
         expert_model_parallel_size=2,
@@ -122,17 +101,11 @@ def test_standard_moe_training_and_clipping(
         moe_token_dispatcher_type="alltoall",
         moe_router_topk=2,
         moe_grouped_gemm=grouped_gemm,
-        moe_ffn_hidden_size=256 if canonical else 128,
+        moe_ffn_hidden_size=128,
         moe_shared_expert_intermediate_size=128,
-        moe_use_grouped_tensor=canonical,
-        use_transformer_engine_op_fuser=canonical,
-        moe_mlp_glu_interleave_size=None,
-        gated_linear_unit=canonical,
-        activation_func=torch.nn.functional.silu if canonical else torch.nn.functional.gelu,
         add_bias_linear=False,
         use_cpu_initialization=True,
-        bf16=canonical,
-        params_dtype=torch.bfloat16 if canonical else torch.float32,
+        params_dtype=torch.float32,
         attention_dropout=0.0,
         hidden_dropout=0.0,
         gradient_accumulation_fusion=False,
@@ -191,8 +164,6 @@ def test_standard_moe_training_and_clipping(
         muon_split_qkv=False,
         # FP32 Newton-Schulz avoids BF16 rounding differences between EP and the reference.
         muon_fp32_matmul_prec="highest",
-        bf16=canonical,
-        params_dtype=config.params_dtype,
     )
     reference_optimizer = get_megatron_optimizer(
         optimizer_config,
@@ -236,23 +207,149 @@ def test_standard_moe_training_and_clipping(
     assert torch.isfinite(losses).all()
     assert torch.isfinite(reference_losses).all()
     assert losses[-1] < losses[0]
-    if canonical:
-        import transformer_engine.pytorch as te
+    torch.testing.assert_close(losses, reference_losses)
+    torch.testing.assert_close(norms, reference_norms)
 
-        for experts in (layer.mlp.experts, reference_model.decoder.layers[1].mlp.experts):
-            fused = experts._fused_ops[0]._module_groups[0]._forward_ops[0][0]
-            assert isinstance(fused, te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16)
-            assert fused._gate_then_up
-        assert all(
-            group.mesh.size() == distributed_setup.world_size // 2
-            for group in layer.mlp.experts.parameter_groups
-        )
-        # BF16 gradient reductions use different accumulation orders in the EP=1
-        # full-batch reference and the EP=2/EDP=2 training path.
-        torch.testing.assert_close(losses, reference_losses, rtol=2e-3, atol=2e-4)
-    else:
-        torch.testing.assert_close(losses, reference_losses)
-        torch.testing.assert_close(norms, reference_norms)
+
+@pytest.mark.launch_on_gb200
+def test_canonical_moe_training_and_clipping(
+    process_group_collections, distributed_setup, monkeypatch
+):
+    """Compare canonical BF16 EP=2/EDP>=2 MoE training with an EP=1 reference."""
+    require_canonical_grouped_glu("bf16")
+    if distributed_setup.world_size < 4:
+        pytest.skip("Canonical EP=2 experts require EDP>=2 to exercise parameter sharding.")
+    import transformer_engine.pytorch as te
+
+    monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+    process_group_collection, reference_process_group_collection = process_group_collections
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=256,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        expert_model_parallel_size=2,
+        moe_layer_freq=[0, 1],
+        moe_token_dispatcher_type="alltoall",
+        moe_router_topk=2,
+        moe_grouped_gemm=True,
+        moe_ffn_hidden_size=256,
+        moe_shared_expert_intermediate_size=128,
+        moe_use_grouped_tensor=True,
+        use_transformer_engine_op_fuser=True,
+        moe_mlp_glu_interleave_size=None,
+        gated_linear_unit=True,
+        activation_func=torch.nn.functional.silu,
+        add_bias_linear=False,
+        use_cpu_initialization=True,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        gradient_accumulation_fusion=False,
+        attention_backend=AttnBackend.unfused,
+    )
+    stack_spec = deepcopy(hybrid_stack_spec)
+    stack_spec.submodules.moe_layer.submodules.mlp = get_moe_module_spec(
+        use_te=True, num_experts=config.num_moe_experts, moe_grouped_gemm=True
+    )
+    torch.manual_seed(123)
+    reference_model = HybridModel(
+        config=replace(config, expert_model_parallel_size=1),
+        hybrid_stack_spec=stack_spec,
+        vocab_size=128,
+        max_sequence_length=8,
+        hybrid_layer_pattern="*E",
+        pg_collection=reference_process_group_collection,
+    ).cuda()
+    model = HybridModel(
+        config=config,
+        hybrid_stack_spec=stack_spec,
+        vocab_size=128,
+        max_sequence_length=8,
+        hybrid_layer_pattern="*E",
+        pg_collection=process_group_collection,
+    ).cuda()
+    _sync_model_parameters(reference_model, model)
+    reference_model.ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=False)
+    model = FullyShardedDataParallel(
+        config=model.config,
+        ddp_config=DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            use_distributed_optimizer=False,
+            data_parallel_sharding_strategy="optim_grads_params",
+            fsdp_all_gather_in_start_param_sync=False,
+        ),
+        module=model,
+        pg_collection=process_group_collection,
+    )
+    assert isinstance(model.module, FsdpModule)
+    layer = model.module.decoder.layers[-1]
+    assert isinstance(layer, FsdpModule)
+    assert not isinstance(layer.mlp, FsdpModule)
+    assert not isinstance(layer.mlp.router, FsdpModule)
+    assert not isinstance(layer.mlp.shared_experts, FsdpModule)
+    assert isinstance(layer.mlp.experts, FsdpModule)
+    assert all(
+        group.mesh.size() == distributed_setup.world_size // 2
+        for group in layer.mlp.experts.parameter_groups
+    )
+
+    optimizer_config = OptimizerConfig(
+        optimizer="adam",
+        lr=1.0e-3,
+        weight_decay=0.0,
+        use_distributed_optimizer=False,
+        clip_grad=1.0e-4,
+        bf16=True,
+        params_dtype=config.params_dtype,
+    )
+    reference_optimizer = get_megatron_optimizer(
+        optimizer_config,
+        [reference_model],
+        pg_collection=reference_process_group_collection,
+        use_gloo_process_groups=False,
+    )
+    optimizer = get_megatron_optimizer(
+        optimizer_config,
+        [model],
+        pg_collection=process_group_collection,
+        use_gloo_process_groups=False,
+    )
+    assert isinstance(optimizer, FullyShardedOptimizer)
+    optimizer.reload_model_params()
+
+    world_size = distributed_setup.world_size
+    local_batch_size = 2
+    torch.manual_seed(4321)
+    input_ids = torch.randint(0, 128, (world_size * local_batch_size, 8), device="cuda")
+    position_ids = torch.arange(8, device="cuda").repeat(world_size * local_batch_size, 1)
+    targets = torch.randn(world_size * local_batch_size, 8, 128, device="cuda")
+    input_slice = slice(
+        torch.distributed.get_rank() * local_batch_size,
+        (torch.distributed.get_rank() + 1) * local_batch_size,
+    )
+    reference_losses, _ = _train(
+        reference_model, reference_optimizer, input_ids, position_ids, targets
+    )
+    losses, _ = _train(
+        model, optimizer, input_ids[input_slice], position_ids[input_slice], targets[input_slice]
+    )
+    torch.distributed.all_reduce(losses, op=torch.distributed.ReduceOp.AVG)
+    if torch.distributed.get_rank() == 0:
+        logger.info("MFSDP v2 canonical EP loss curve: %s", losses.tolist())
+        logger.info("MFSDP v2 canonical EP reference loss curve: %s", reference_losses.tolist())
+    assert torch.isfinite(losses).all()
+    assert torch.isfinite(reference_losses).all()
+    assert losses[-1] < losses[0]
+    for experts in (layer.mlp.experts, reference_model.decoder.layers[-1].mlp.experts):
+        fused = experts._fused_ops[0]._module_groups[0]._forward_ops[0][0]
+        assert isinstance(fused, te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16)
+        assert fused._gate_then_up
+    # BF16 gradient reductions use different accumulation orders in the EP=1
+    # full-batch reference and the EP=2/EDP>=2 training path.
+    torch.testing.assert_close(losses, reference_losses, rtol=2e-3, atol=2e-4)
 
 
 @pytest.mark.parametrize("overlap", [False, True], ids=["no-overlap", "overlap"])

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 from typing import Literal
 
+import pytest
 import torch
 from torch._C._distributed_c10d import PrefixStore
 from torch.distributed import rendezvous
@@ -45,6 +46,18 @@ _NVTE_ATTN_ENV_VARS = (
     'NVTE_FLASH_ATTN_V3',
     'NVTE_FLASH_ATTN_V4',
 )
+
+
+def require_canonical_grouped_glu(precision):
+    """Skip canonical grouped-GLU tests on hardware or optional backends without support."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("Canonical grouped GLU requires SM100/103.")
+    cudnn = pytest.importorskip("cudnn")
+    grouped_mlp = pytest.importorskip("transformer_engine.pytorch.ops.fused.grouped_mlp")
+    supports = getattr(grouped_mlp, "_cudnn_frontend_supports_gate_then_up", None)
+    if supports is None or not supports(precision):
+        pytest.skip(f"Installed TE/cuDNN does not advertise canonical {precision} grouped GLU.")
+    return cudnn
 
 
 def make_flops_test_layer(module_type, config, **children):
