@@ -93,16 +93,19 @@ def apply_sarvam_moe_pipeline_layout(config: BridgeGPTModelConfig) -> None:
     Sarvam MoE has 19 transformer layers, so uneven PP requires an explicit
     layout rather than a generic first-stage override. Use known-good layouts
     for PP=2/4/8 unless the caller has already configured a custom flexible
-    pipeline split.
+    pipeline split, including counting the embedding or the loss as a layer.
 
     Args:
         config: Sarvam MoE builder-backed model config, updated in place.
     """
     pp = config.pipeline_model_parallel_size or 1
+    # Megatron Core rejects a layout combined with any of the other pipeline split settings.
     has_explicit_flexible_pp = (
         getattr(config, "pipeline_model_parallel_layout", None) is not None
         or getattr(config, "num_layers_in_first_pipeline_stage", None) is not None
         or getattr(config, "num_layers_in_last_pipeline_stage", None) is not None
+        or getattr(config, "account_for_embedding_in_pipeline_split", False)
+        or getattr(config, "account_for_loss_in_pipeline_split", False)
     )
     if pp > 1 and config.num_layers % pp != 0 and not has_explicit_flexible_pp:
         config.pipeline_model_parallel_layout = _get_sarvam_moe_pipeline_layout(pp)

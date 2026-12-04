@@ -22,6 +22,7 @@ import pytest
 import yaml
 from transformers import PretrainedConfig
 
+from megatron.bridge.models.common.base import ModelConfig
 from megatron.bridge.models.conversion.checkpoint import load_model_config
 from megatron.bridge.models.sarvam.sarvam_config import (
     SarvamMoEModelConfig,
@@ -75,7 +76,7 @@ def _model_config(**overrides) -> SarvamMoEModelConfig:
     return SarvamMoEBridge().hf_config_to_model_config(PretrainedConfig(**values))
 
 
-def _save_run_config(model_config: SarvamMoEModelConfig, directory) -> None:
+def _save_run_config(model_config: ModelConfig, directory) -> None:
     """Write the model config as a torch_dist checkpoint's run_config.yaml."""
     with safe_yaml_representers():
         (directory / "run_config.yaml").write_text(
@@ -169,6 +170,26 @@ class TestSarvamMoEModelConfigFinalize:
 
         assert model_config.pipeline_model_parallel_layout is None
         assert model_config.num_layers_in_first_pipeline_stage == 9
+
+    @pytest.mark.parametrize(
+        ("account_for_embedding", "account_for_loss"),
+        [(True, False), (False, True)],
+        ids=["embedding", "loss"],
+    )
+    def test_finalize_respects_an_embedding_or_loss_pipeline_split(
+        self, account_for_embedding, account_for_loss
+    ):
+        # Counting the embedding or the loss as a layer splits the 19 decoder layers evenly at PP2.
+        model_config = _model_config()
+        model_config.pipeline_model_parallel_size = 2
+        model_config.account_for_embedding_in_pipeline_split = account_for_embedding
+        model_config.account_for_loss_in_pipeline_split = account_for_loss
+
+        model_config.finalize()
+
+        assert model_config.pipeline_model_parallel_layout is None
+        assert model_config.account_for_embedding_in_pipeline_split is account_for_embedding
+        assert model_config.account_for_loss_in_pipeline_split is account_for_loss
 
 
 class TestSarvamMoEModelConfigCheckpoint:
