@@ -2694,6 +2694,9 @@ class MultiTokenPredictionBlock(MegatronModule):
             required_pgs = ["cp", "hcp", "tp", "pp", "tp_cp", "tp_dp_cp"] + (
                 ['dp', 'gtp_remat'] if self.config.mtp_hsm else []
             )
+            # An MoE MTP layer requires the expert groups, and its experts read the expert
+            # data-parallel groups: the fields that get_default_pg_collection sets.
+            required_pgs += ['ep', 'expt_tp', 'tp_ep', 'expt_dp', 'expt_dp_gtp_remat']
             if self.config.test_mode and self.config.qk_layernorm:
                 # SelfAttention.run_realtime_tests in the MTP layers compares the Q/K layernorm
                 # parameters across the data-parallel group.
