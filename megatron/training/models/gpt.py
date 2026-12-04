@@ -76,6 +76,8 @@ def default_layer_spec(config: "GPTModelConfig", vp_stage: int, pp_rank: int | N
             real_quant_cfg=options.real_quant_cfg,
             use_default_te_spec=options.default_te_spec,
             moe_grouped_gemm=options.moe_grouped_gemm,
+            vp_stage=vp_stage,
+            pp_rank=pp_rank,
         )
     elif (
         transformer_cfg.transformer_impl == "inference_optimized"
@@ -107,6 +109,8 @@ def default_layer_spec(config: "GPTModelConfig", vp_stage: int, pp_rank: int | N
             remap_te_layernorm=True,
             real_quant_cfg="None",
             use_arbitrary_attention_mask=use_arbitrary_attention_mask,
+            vp_stage=vp_stage,
+            pp_rank=pp_rank,
         )
     elif transformer_cfg.experimental_attention_variant is not None:
         return get_transformer_block_with_experimental_attention_variant_spec(

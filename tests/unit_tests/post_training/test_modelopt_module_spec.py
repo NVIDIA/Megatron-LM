@@ -1,5 +1,6 @@
 # Copyright (c) 2024-2026, NVIDIA CORPORATION. All rights reserved.
 import inspect
+import logging
 import tempfile
 from dataclasses import replace
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ import pytest
 import torch
 from packaging.version import Version
 
-from megatron.core import dist_checkpointing, parallel_state
+from megatron.core import _rank_utils, dist_checkpointing, parallel_state
 from megatron.core.dist_checkpointing.layer_key_aliases import remap_sharded_state_dict_for_load
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.dist_checkpointing.optimizer import make_sharded_optimizer_tensor
@@ -31,7 +32,7 @@ from megatron.core.post_training.modelopt.gpt.state_dict_hooks import (
     mcore_gpt_load_te_state_dict_pre_hook,
 )
 from megatron.core.post_training.modelopt.hybrid.model_specs import get_hybrid_stack_modelopt_spec
-from megatron.core.post_training.modelopt.layers import Linear, Norm
+from megatron.core.post_training.modelopt.layers import Linear, Norm, RealQuantTransformerLayer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
@@ -369,6 +370,8 @@ def test_get_gpt_modelopt_spec_interface():
         "real_quant_cfg": inspect.Parameter.POSITIONAL_OR_KEYWORD,
         "qk_l2_norm": inspect.Parameter.POSITIONAL_OR_KEYWORD,
         "use_arbitrary_attention_mask": inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        "vp_stage": inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        "pp_rank": inspect.Parameter.POSITIONAL_OR_KEYWORD,
     }
 
     expected_defaults = {
@@ -377,6 +380,8 @@ def test_get_gpt_modelopt_spec_interface():
         "real_quant_cfg": "None",
         "qk_l2_norm": False,
         "use_arbitrary_attention_mask": False,
+        "vp_stage": None,
+        "pp_rank": None,
     }
 
     # Check expected parameters are in function signature
@@ -523,8 +528,10 @@ def _modelopt_layer_spec_config(**overrides):
 def test_get_gpt_modelopt_layer_spec_heterogeneous_takes_precedence():
     config = _modelopt_layer_spec_config(heterogeneous_block_specs=True)
     with patch(f"{_GPT_MODELOPT_SPECS}.get_gpt_heterogeneous_layer_spec") as get_spec:
-        result = get_gpt_modelopt_layer_spec(config, use_default_te_spec=True)
-    get_spec.assert_called_once_with(config=config, use_te=True)
+        result = get_gpt_modelopt_layer_spec(
+            config, use_default_te_spec=True, vp_stage=1, pp_rank=1
+        )
+    get_spec.assert_called_once_with(config=config, use_te=True, vp_stage=1, pp_rank=1)
     assert result is get_spec.return_value
 
 
@@ -547,12 +554,16 @@ def test_get_gpt_modelopt_layer_spec_local_spec(cp_size, expected_local):
             local_core_attention=True,
             remap_te_layernorm=True,
             real_quant_cfg="fp8_real_quant",
+            vp_stage=1,
+            pp_rank=1,
         )
     get_spec.assert_called_once_with(
         config=config,
         local_core_attention=expected_local,
         remap_te_layernorm=True,
         real_quant_cfg="fp8_real_quant",
+        vp_stage=1,
+        pp_rank=1,
     )
     assert result is get_spec.return_value
 
@@ -565,3 +576,44 @@ def test_get_gpt_modelopt_mtp_layer_spec_uses_standard_decoder_spec():
     ) as get_specs:
         assert get_gpt_modelopt_mtp_layer_spec(config) is layer_specs[-1]
     get_specs.assert_called_once_with(config, use_transformer_engine=False)
+
+
+def test_real_quant_report_logs_without_collectives(monkeypatch, caplog):
+    """RealQuant's verbose report logs on the default log ranks and issues no collective.
+
+    The report runs once per layer while the model is built. Pipeline stages build
+    different numbers of layers, and a model's grid need not span every rank, so a WORLD
+    barrier there pairs across stages or hangs.
+    """
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("the real-quant report must not issue a collective")
+
+    for name in ("barrier", "monitored_barrier", "all_reduce", "all_gather", "broadcast"):
+        monkeypatch.setattr(torch.distributed, name, _fail)
+
+    layer = SimpleNamespace(
+        state_dict=lambda: {
+            "mlp.linear_fc1.weight": torch.zeros(8, 4, dtype=torch.uint8),
+            "mlp.linear_fc1._extra_state": None,
+        },
+        _original_tensor_info={"mlp.linear_fc1.weight": ("torch.bfloat16", "torch.Size([8, 4])")},
+    )
+    logger_name = RealQuantTransformerLayer.__module__
+    rank = _rank_utils.safe_get_rank()
+
+    # This rank is a log rank: one line per tensor, with the original and quantized dtype.
+    monkeypatch.setattr(_rank_utils, "_DEFAULT_LOG_RANKS", (rank,))
+    with caplog.at_level(logging.INFO, logger=logger_name):
+        RealQuantTransformerLayer._report_quantize_tensor_info(layer)
+    messages = [r.getMessage() for r in caplog.records if r.name == logger_name]
+    assert len(messages) == 1
+    assert "mlp.linear_fc1.weight" in messages[0]
+    assert "torch.bfloat16" in messages[0] and "torch.uint8" in messages[0]
+
+    # Any other rank stays silent.
+    caplog.clear()
+    monkeypatch.setattr(_rank_utils, "_DEFAULT_LOG_RANKS", (rank + 1,))
+    with caplog.at_level(logging.INFO, logger=logger_name):
+        RealQuantTransformerLayer._report_quantize_tensor_info(layer)
+    assert not [r for r in caplog.records if r.name == logger_name]
