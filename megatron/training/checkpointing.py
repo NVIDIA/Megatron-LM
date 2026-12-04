@@ -56,7 +56,6 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     global_process_group_fallback,
     require_process_groups,
-    warn_global_process_group_fallback,
 )
 from megatron.core.rerun_state_machine import RerunState, get_rerun_state_machine
 from megatron.core.tokenizers import MegatronTokenizer
@@ -455,20 +454,13 @@ def _model_pg_collection(model):
         return None
 
 
-def _warn_global_grid_fallback(owner, argument):
-    """Warn that ``owner`` was called without ``argument`` and reads the global parallel grid.
+def _global_grid_fallback(owner, argument):
+    """Warn that ``owner`` was called without ``argument``, and return a block that reads the grid.
 
     Checkpointing keeps these fallbacks for callers that do not pass their process groups yet.
-    They warn from Megatron Core 0.21 on and are removed in 0.23.
-    """
-    warn_global_process_group_fallback(owner, argument, deprecated_in='0.21', removed_in='0.23')
-
-
-def _global_grid_fallback(owner, argument):
-    """Warn as ``_warn_global_grid_fallback`` does, and return a block that reads the grid.
-
-    The accessors of ``mpu`` called in the block belong to this fallback, so they do not warn
-    again.
+    They warn from Megatron Core 0.21 on and are removed in 0.23. The accessors of ``mpu`` and
+    ``ProcessGroupCollection.use_mpu_process_groups()`` called in the block belong to this
+    fallback, so they do not warn again.
     """
     return global_process_group_fallback(owner, argument, deprecated_in='0.21', removed_in='0.23')
 
@@ -496,10 +488,10 @@ def _checkpoint_pg_collection(model, pg_collection, owner):
         pg_collection = _model_pg_collection(model)
     if pg_collection is None:
         # Compatibility fallback for model classes that carry no collection.
-        _warn_global_grid_fallback(owner, 'pg_collection')
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-            required_pgs=_CHECKPOINT_PROCESS_GROUPS
-        )
+        with _global_grid_fallback(owner, 'pg_collection'):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=_CHECKPOINT_PROCESS_GROUPS
+            )
     if isinstance(pg_collection, MultiModuleProcessGroupCollection):
         raise ValueError(
             'Checkpointing needs the process groups of the module that this rank saves or '
@@ -514,13 +506,14 @@ def _first_group(*groups):
     return next((group for group in groups if group is not None), None)
 
 
-def _data_parallel_group(group, pg_collection, *fields):
+def _data_parallel_group(group, pg_collection, *fields, owner):
     """Return ``group``, or the first of ``fields`` that ``pg_collection`` holds a group for.
 
     A collection that sets none of ``fields`` says nothing about that group: a language model
     needs only its tp, cp, pp and embd groups. The group is then read from the global parallel
-    grid, as it was before checkpointing took a collection. A field that is set to None means
-    that the axis is not used, and without torch.distributed there is no group to read.
+    grid, as it was before checkpointing took a collection, with a deprecation warning naming
+    ``owner``. A field that is set to None means that the axis is not used, and without
+    torch.distributed there is no group to read.
     """
     if group is not None:
         return group
@@ -528,7 +521,8 @@ def _data_parallel_group(group, pg_collection, *fields):
         field in vars(pg_collection) for field in fields
     ):
         # Compatibility fallback for collections that leave these groups out.
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=[fields[0]])
+        with _global_grid_fallback(owner, f'pg_collection.{fields[0]}'):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=[fields[0]])
     return _first_group(*(getattr(pg_collection, field) for field in fields))
 
 
@@ -1063,7 +1057,7 @@ def save_checkpoint(
         pg_collection: Process groups of the model being saved. Defaults to the collection the
             model was built on, and to the global parallel grid for a model built without one.
             The data-parallel groups that a collection leaves out are also read from the
-            global parallel grid.
+            global parallel grid, which is deprecated and warns.
     """
     start_ckpt = time()
     args = get_args()
@@ -1132,12 +1126,16 @@ def save_checkpoint(
     tp_group = _first_group(tp_group, pg_collection.tp)
     pp_group = _first_group(pp_group, pg_collection.pp)
     cp_group = _first_group(cp_group, pg_collection.cp)
-    dp_group = _data_parallel_group(dp_group, pg_collection, 'dp')
+    dp_group = _data_parallel_group(dp_group, pg_collection, 'dp', owner='save_checkpoint')
     dp_gtp_remat_group = _data_parallel_group(
-        dp_gtp_remat_group, pg_collection, 'dp_gtp_remat', 'dp'
+        dp_gtp_remat_group, pg_collection, 'dp_gtp_remat', 'dp', owner='save_checkpoint'
     )
-    dp_cp_group = _data_parallel_group(dp_cp_group, pg_collection, 'dp_cp_gtp_remat', 'dp_cp')
-    expt_dp_group = _data_parallel_group(expt_dp_group, pg_collection, 'expt_dp')
+    dp_cp_group = _data_parallel_group(
+        dp_cp_group, pg_collection, 'dp_cp_gtp_remat', 'dp_cp', owner='save_checkpoint'
+    )
+    expt_dp_group = _data_parallel_group(
+        expt_dp_group, pg_collection, 'expt_dp', owner='save_checkpoint'
+    )
 
     # Collect rng state across data parallel ranks.
     rng_state = get_rng_state(
@@ -1250,6 +1248,7 @@ def save_checkpoint(
                 model_sd_kwargs=dict(metadata=sharded_sd_metadata),
                 rerun_state=rerun_state,
                 dp_cp_group=dp_cp_group,
+                dp_group=dp_group,
                 ckpt_format=save_format,
                 save=save_root,
                 verify_integrity=verify_integrity,
@@ -2052,6 +2051,7 @@ def generate_state_dict(
     ckpt_format: Optional[str] = None,
     save: Optional[str] = None,
     verify_integrity: Optional[bool] = None,
+    dp_group: Optional[torch.distributed.ProcessGroup] = None,
 ):
     """Generate a state dict from given model, optimizer, scheduler, rng state and others.
 
@@ -2064,6 +2064,10 @@ def generate_state_dict(
     dict serves (a save, or the load template of a load) where they differ from the run's
     checkpoint section: the format shapes the template, and all three are recorded in the
     persisted arguments.
+
+    dp_group: Data-parallel group whose size a torch_dist state dict records for a run without a
+        pretraining config. Omitting it takes the group from the model's collection, or reads the
+        global parallel grid with a deprecation warning.
     """
     checkpoint = get_run_config().checkpoint
     if ckpt_format is None:
@@ -2095,7 +2099,14 @@ def generate_state_dict(
             'data_parallel_size': (
                 cfg.get_data_parallel_size()
                 if isinstance(cfg, PretrainConfigContainer)
-                else mpu.get_data_parallel_world_size(with_gtp_remat=False)
+                else get_pg_size(
+                    _data_parallel_group(
+                        dp_group,
+                        _model_pg_collection(model) or ProcessGroupCollection(),
+                        'dp',
+                        owner='generate_state_dict',
+                    )
+                )
             ),
         }
     if iteration is not None:
@@ -3186,7 +3197,8 @@ def load_checkpoint(
     pg_collection: Process groups of the model being loaded; each group argument above
         overrides the matching group. Defaults to the collection the model was built on, and to
         the global parallel grid for a model built without one. The data-parallel groups that a
-        collection leaves out are also read from the global parallel grid.
+        collection leaves out are also read from the global parallel grid, which is deprecated
+        and warns.
     """
     cfg = get_run_config()
     args = get_args()
@@ -3389,9 +3401,13 @@ def load_checkpoint(
     # data-parallel groups stand in for them.
     tp_group = _first_group(tp_group, pg_collection.tp)
     pp_group = _first_group(pp_group, pg_collection.pp)
-    dp_group = _data_parallel_group(dp_group, pg_collection, 'dp')
-    dp_cp_group = _data_parallel_group(dp_cp_group, pg_collection, 'dp_cp_gtp_remat', 'dp_cp')
-    expt_dp_group = _data_parallel_group(expt_dp_group, pg_collection, 'expt_dp')
+    dp_group = _data_parallel_group(dp_group, pg_collection, 'dp', owner='load_checkpoint')
+    dp_cp_group = _data_parallel_group(
+        dp_cp_group, pg_collection, 'dp_cp_gtp_remat', 'dp_cp', owner='load_checkpoint'
+    )
+    expt_dp_group = _data_parallel_group(
+        expt_dp_group, pg_collection, 'expt_dp', owner='load_checkpoint'
+    )
 
     if ckpt_format == 'torch_dist':
         if not hasattr(ckpt_args, 'tensor_model_parallel_size'):
@@ -3422,7 +3438,7 @@ def load_checkpoint(
         run_dp = (
             cfg.get_data_parallel_size()
             if isinstance(cfg, PretrainConfigContainer)
-            else mpu.get_data_parallel_world_size(with_gtp_remat=False)
+            else get_pg_size(dp_group)
         )
         mismatch_msg = '(TP, PP) mismatch after resume ({} vs {} from checkpoint)'.format(
             run_tp_pp, ckpt_tp_pp
@@ -3610,6 +3626,7 @@ def load_checkpoint(
                 model_sd_kwargs=model_sd_kwargs,
                 rerun_state=gen_sd_rerun_state,
                 dp_cp_group=dp_cp_group,
+                dp_group=dp_group,
                 ckpt_format=load_format,
             )
 
@@ -3727,6 +3744,7 @@ def load_checkpoint(
                 rerun_state=gen_sd_rerun_state,
                 iteration=1,
                 dp_cp_group=dp_cp_group,
+                dp_group=dp_group,
                 ckpt_format=load_format,
             )
         finally:

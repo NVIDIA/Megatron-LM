@@ -48,7 +48,10 @@ except ImportError:
 
 from megatron.core import parallel_state as mpu
 from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    global_process_group_fallback,
+)
 from megatron.training import get_train_state
 from megatron.training.global_vars import get_run_config
 
@@ -107,7 +110,7 @@ LOGPROBS_FORMAT_VERSION = 2
 # Cache to not have to re-run the glob operation for the same pattern, which is expensive for MSC.
 _STORAGE_GLOB_CACHE: dict[str, List[str]] = {}
 
-# Process-group fields of the model's collection that the cached-logits saver uses.
+# Process-group fields of the model's collection that the cached-logits saver and KD loss use.
 _DISTILLATION_PROCESS_GROUPS = ('tp', 'cp', 'dp_gtp_remat', 'tp_dp_cp')
 
 
@@ -194,26 +197,28 @@ def storage_glob(pattern: str) -> List[str]:
 def resolve_distillation_process_groups(
     pg_collection: Optional[ProcessGroupCollection], owner: str
 ) -> ProcessGroupCollection:
-    """Return the process groups the cached-logits saver runs on.
+    """Return the process groups the cached-logits saver and KD loss run on.
 
-    The saver uses four groups of the model it serves: ``tp`` for the
+    Both use four groups of the model they serve: ``tp`` for the
     vocab-parallel logits, ``cp`` for the sequence shards, ``dp_gtp_remat``
     (every rank that owns distinct samples) to name and reshard the cached
     shards, and ``tp_dp_cp`` (every rank of the pipeline stage) to share
     remote directory listings.
 
     Args:
-        pg_collection: Process groups of the model. ``None`` selects the
-            groups of the global parallel state.
-        owner: Name of the caller, used in error messages.
+        pg_collection: Process groups of the model. Omitting it is deprecated:
+            the groups of the global parallel state are then selected, with a
+            ``ProcessGroupFallbackWarning``.
+        owner: Name of the caller, used in the warning and in error messages.
 
     Raises:
         ValueError: If *pg_collection* does not set one of the four groups.
     """
     if pg_collection is None:
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-            required_pgs=list(_DISTILLATION_PROCESS_GROUPS)
-        )
+        with global_process_group_fallback(owner, deprecated_in="0.21", removed_in="0.23"):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=list(_DISTILLATION_PROCESS_GROUPS)
+            )
     groups = vars(pg_collection)
     missing = [name for name in _DISTILLATION_PROCESS_GROUPS if groups.get(name) is None]
     if missing:
@@ -233,13 +238,17 @@ def _broadcast_without_pp(
     deadlock under PP>1.  All ranks on the calling stage must enter this
     collective.  On a single process, just calls *factory* locally.
 
-    *tp_dp_cp_group* is that group in the model's grid; ``None`` selects the
-    group of the global parallel state.
+    *tp_dp_cp_group* is that group in the model's grid. Omitting it is
+    deprecated: the group of the global parallel state is then used, with a
+    ``ProcessGroupFallbackWarning``.
     """
     if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
         return factory()
     if tp_dp_cp_group is None:
-        tp_dp_cp_group = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
+        with global_process_group_fallback(
+            "_broadcast_without_pp", "tp_dp_cp_group", deprecated_in="0.21", removed_in="0.23"
+        ):
+            tp_dp_cp_group = mpu.get_tensor_and_data_parallel_group(with_context_parallel=True)
     src = dist.get_process_group_ranks(tp_dp_cp_group)[0]
     payload = [factory() if dist.get_rank() == src else None]
     dist.broadcast_object_list(payload, src=src, group=tp_dp_cp_group)

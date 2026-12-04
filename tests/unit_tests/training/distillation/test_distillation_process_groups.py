@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""The cached-logits saver runs on the process groups of the model it serves.
+"""The cached-logits saver and KD loss run on the process groups of the model they serve.
 
 The distributed tests build a grid unlike the global one and make every read of the global grid
 raise, so a group, rank or size taken from the global grid fails the test instead of silently
@@ -17,6 +17,12 @@ from megatron.core import parallel_state
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training.distillation import cached_logits_loss, logits_saver
 from megatron.training.distillation import utils as distillation_utils
+from megatron.training.distillation.cached_logits_loss import (
+    CachedLogitsKDLoss,
+    LossFuncCallable,
+    make_teacher_tar_dataset,
+    topk_kl_div,
+)
 from megatron.training.distillation.logits_saver import LogitsSaverHooks
 from megatron.training.distillation.utils import resolve_distillation_process_groups
 from tests.unit_tests.test_utilities import Utils, destroy_test_pg_collection
@@ -64,6 +70,30 @@ def test_resolve_rejects_a_collection_without_a_required_group(missing, explicit
 
     with pytest.raises(ValueError, match=f"LogitsSaverHooks requires .*'{missing}'"):
         resolve_distillation_process_groups(pg_collection, "LogitsSaverHooks")
+
+
+@pytest.mark.parametrize("wrappers", [0, 2])
+@pytest.mark.parametrize("carries_collection", [True, False])
+def test_loss_func_builds_the_kd_loss_on_the_model_collection(
+    monkeypatch, wrappers, carries_collection
+):
+    pg_collection = ProcessGroupCollection()
+    model = SimpleNamespace(training=False)
+    if carries_collection:
+        model.pg_collection = pg_collection
+    for _ in range(wrappers):
+        model = SimpleNamespace(training=False, module=model)
+    built = []
+    monkeypatch.setattr(
+        cached_logits_loss,
+        "CachedLogitsKDLoss",
+        lambda **kwargs: built.append(kwargs["pg_collection"]),
+    )
+
+    LossFuncCallable(logprobs_dir="unused")(torch.ones(2, 3), torch.zeros(2, 3), model)
+
+    # A model that carries no collection leaves the loss on the global groups.
+    assert [id(groups) for groups in built] == [id(pg_collection if carries_collection else None)]
 
 
 # ---------------------------------------------------------------------------
@@ -163,6 +193,24 @@ class TestDistillationProcessGroups:
         )
         assert saver._tp_dst_rank_global == parallel_state.get_tensor_model_parallel_src_rank()
 
+    def test_kd_loss_selects_the_global_groups_without_a_collection(self, monkeypatch):
+        _patch_run_state(monkeypatch)
+
+        kd_loss = CachedLogitsKDLoss(logprobs_dir="unused")
+
+        assert kd_loss.tp_group is parallel_state.get_tensor_model_parallel_group()
+        assert kd_loss._tp_dp_cp_group is parallel_state.get_tensor_and_data_parallel_group(
+            with_context_parallel=True
+        )
+        assert (kd_loss.dp_rank, kd_loss.dp_size) == (
+            parallel_state.get_data_parallel_rank(),
+            parallel_state.get_data_parallel_world_size(),
+        )
+        assert (kd_loss.cp_rank, kd_loss.cp_size) == (
+            parallel_state.get_context_parallel_rank(),
+            parallel_state.get_context_parallel_world_size(),
+        )
+
     def test_saver_computes_top_k_over_the_model_tensor_parallel_group(
         self, pg_collection, monkeypatch
     ):
@@ -216,3 +264,115 @@ class TestDistillationProcessGroups:
         assert existing_tars == [
             f"msc://bucket/logits/dp{saver.dp_rank}__0-{stage_first_rank + 8}.tar"
         ]
+
+    @pytest.mark.parametrize("format_version", [1, 2])
+    def test_teacher_loader_lists_remote_shards_once_per_model_pipeline_stage(
+        self, pg_collection, monkeypatch, format_version
+    ):
+        _patch_run_state(monkeypatch)
+        _forbid_global_process_groups(monkeypatch)
+        root = "msc://bucket/teacher"
+        if format_version == 2:
+            # The listing rank records its rank in the shard names and the saved DP size.
+            _fake_remote_listing(
+                monkeypatch, lambda rank: [f"dp{dp}__{rank}-{rank + 8}.tar" for dp in range(2)]
+            )
+            meta = lambda path: {
+                "saver": {
+                    "format_version": 2,
+                    "mbs_save": 1,
+                    "dp_size_save": 1 + dist.get_rank(),
+                    "gbs_save": 8,
+                }
+            }
+        else:
+            # The listing rank records its rank in the iteration and in the number of DP shards.
+            _fake_remote_listing(
+                monkeypatch, lambda rank: [f"cp0_dp{dp}__{rank}.tar" for dp in range(1 + rank)]
+            )
+            meta = lambda path: {"saver": {}}
+        monkeypatch.setattr(distillation_utils, "peek_logprobs_metadata", meta)
+
+        dataset = make_teacher_tar_dataset(
+            root,
+            cp_rank=pg_collection.cp.rank(),
+            cp_size=pg_collection.cp.size(),
+            dp_rank=pg_collection.dp_gtp_remat.rank(),
+            dp_size=pg_collection.dp_gtp_remat.size(),
+            ignore_hash=True,
+            tp_dp_cp_group=pg_collection.tp_dp_cp,
+        )
+
+        stage_first_rank = dist.get_process_group_ranks(pg_collection.tp_dp_cp)[0]
+        assert stage_first_rank == dist.get_rank() % 2
+        if format_version == 2:
+            assert dataset._plan.dp_save == 1 + stage_first_rank
+            expected_shard = f"{root}/dp0__{stage_first_rank}-{stage_first_rank + 8}.tar"
+        else:
+            assert dataset._num_mb_save == 8 // (1 + stage_first_rank)
+            expected_shard = f"{root}/cp0_dp0__{stage_first_rank}.tar"
+        assert dataset._discover_shards(set(), 0) == [expected_shard]
+
+    def test_kd_loss_builds_the_teacher_loader_on_the_model_groups(
+        self, pg_collection, monkeypatch
+    ):
+        _patch_run_state(monkeypatch)
+        _forbid_global_process_groups(monkeypatch)
+        built = {}
+
+        def _make_teacher_tar_dataset(logprobs_dir, cp_rank, cp_size, dp_rank, dp_size, **kwargs):
+            built.update(cp=(cp_rank, cp_size), dp=(dp_rank, dp_size), **kwargs)
+            return []
+
+        monkeypatch.setattr(
+            cached_logits_loss, "make_teacher_tar_dataset", _make_teacher_tar_dataset
+        )
+        kd_loss = CachedLogitsKDLoss(logprobs_dir="unused", pg_collection=pg_collection)
+
+        kd_loss._init_dataloader(start_sample=0)
+
+        assert built["cp"] == (0, 1)
+        assert built["dp"] == (pg_collection.dp_gtp_remat.rank(), pg_collection.dp_gtp_remat.size())
+        assert built["tp_dp_cp_group"] is pg_collection.tp_dp_cp
+
+    def test_kd_loss_reduces_over_the_model_tensor_parallel_group(self, pg_collection, monkeypatch):
+        _patch_run_state(monkeypatch)
+        _forbid_global_process_groups(monkeypatch)
+        tp_rank, tp_size = pg_collection.tp.rank(), pg_collection.tp.size()
+        student_logits = _random(3, 2, 16, seed=2)
+        teacher_values, teacher_indices = torch.log_softmax(_random(3, 2, 16, seed=3), -1).topk(4)
+        # The cached teacher top-K of the first iteration, and the student logits of this rank.
+        monkeypatch.setattr(
+            CachedLogitsKDLoss,
+            "_init_dataloader",
+            lambda self, start_sample: setattr(
+                self, "_dataloader_iter", iter([(0, [teacher_values], [teacher_indices])])
+            ),
+        )
+        monkeypatch.setattr(cached_logits_loss, "get_consumed_train_samples", lambda: 0)
+        local_logits = _vocab_shard(student_logits, tp_rank, tp_size)
+        monkeypatch.setattr(
+            cached_logits_loss,
+            "get_student_logits_capture",
+            lambda: SimpleNamespace(pop=lambda: local_logits),
+        )
+        loss_func = LossFuncCallable(logprobs_dir="unused", kd_loss_alpha=1.0)
+        model = SimpleNamespace(training=True, pg_collection=pg_collection)
+        loss_mask = torch.ones(2, 3, device="cuda")
+
+        _, _, report = loss_func(loss_mask, torch.zeros(2, 3, device="cuda"), model)
+
+        assert loss_func.kd_func.tp_group is pg_collection.tp
+        # The whole vocabulary on one rank, without collectives.
+        expected = topk_kl_div(
+            student_logits.cuda(),
+            teacher_values.cuda(),
+            teacher_indices.cuda(),
+            tp_size=1,
+            tp_rank=0,
+            tp_group=None,
+            add_ghost_token=True,
+        ).sum()
+        torch.testing.assert_close(
+            report["logits distillation loss"][0], expected, rtol=1e-5, atol=1e-5
+        )
