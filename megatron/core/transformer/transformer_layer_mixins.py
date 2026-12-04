@@ -523,6 +523,9 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         counterpart of ``_reconstruct_packed_graph_inputs``.
         """
         packed = kwargs.get("packed_seq_params")
+        # The attention graph split of a layer with hyper connections comes here without the
+        # check of _te_cuda_graph_prepare_replay, and the graph gets only the flat offsets.
+        require_flat(packed, "Transformer Engine CUDA graphs (TransformerLayer)")
         if packed is None or self.config.sequence_packing_scheduler is None:
             return kwargs
         kwargs = dict(kwargs)
