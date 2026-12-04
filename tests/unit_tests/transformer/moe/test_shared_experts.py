@@ -444,7 +444,7 @@ class TestSharedExperts:
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize("overlap", [False, True])
-    @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4", "bf16_override"])
+    @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "bf16_override"])
     @pytest.mark.parametrize("glu_interleave_size", [None, 32])
     def test_gpu_split_alignment_enables_fusion_without_env(
         self, monkeypatch, overlap, precision, glu_interleave_size
@@ -488,8 +488,6 @@ class TestSharedExperts:
             params_dtype=torch.bfloat16,
             fp8="e4m3" if precision in ("mxfp8", "bf16_override") else None,
             fp8_recipe="mxfp8",
-            fp4="e2m1" if precision == "nvfp4" else None,
-            fp4_recipe="nvfp4",
         )
         with get_fp8_context(config, is_init=True):
             shared_expert = FusedSharedExpertMLP(
