@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import sys
+import warnings
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -822,7 +823,11 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
 
 
 def _hybrid_model_flops(hybrid_models, pp_group, **kwargs):
-    """Combine local chunk estimates across PP, without counting TP/DP replicas."""
+    """Combine PP estimates; NaN means an estimator is not implemented.
+
+    Reduce a separate error flag so an unsupported layer on one stage cannot
+    hide a broken estimator on another. All stages enter the same collective.
+    """
     error = None
     try:
         flops = float(
@@ -830,6 +835,8 @@ def _hybrid_model_flops(hybrid_models, pp_group, **kwargs):
         )
         if not math.isfinite(flops) or flops < 0:
             raise ValueError("The local model returned an invalid FLOP estimate.")
+    except NotImplementedError:
+        flops = float("nan")
     except Exception as exc:
         # Every PP rank must enter the collective even if a local layer cannot estimate.
         error = exc
@@ -840,11 +847,23 @@ def _hybrid_model_flops(hybrid_models, pp_group, **kwargs):
             if torch.distributed.get_backend(pp_group) == "nccl"
             else "cpu"
         )
-        total = torch.tensor(flops, dtype=torch.float64, device=device)
+        total = torch.tensor([flops, error is not None], dtype=torch.float64, device=device)
         torch.distributed.all_reduce(total, group=pp_group)
-        flops = total.item()
+        flops, failed_stages = total.tolist()
+    else:
+        failed_stages = int(error is not None)
     if error is not None:
         raise error
+    if failed_stages:
+        raise ValueError("A pipeline stage returned an invalid FLOP estimate or could not estimate.")
+    if math.isnan(flops):
+        warnings.warn(
+            "FLOPs are unavailable because a model layer has no estimate_flops implementation. "
+            "Training will continue without FLOPs-derived metrics.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return flops
     if not math.isfinite(flops) or flops < 0:
         raise ValueError("A pipeline stage returned an invalid FLOP estimate or could not estimate.")
     return flops
@@ -885,6 +904,11 @@ def num_floating_point_operations(
             CP-alignment padding or end-of-sequence padding, so neither kind of
             padding shows up in the reported FLOPs.
         hybrid_models: All local, unwrapped model chunks for a hybrid language backbone.
+
+    Returns:
+        Batch FLOPs, or NaN when a Hybrid layer has not implemented its estimator.
+        Other estimator errors remain fatal. NaN also marks cumulative compute as
+        unavailable, so checkpoints cannot turn a partial count into a valid total.
     """
     llm_seq_length = sequence_length
     if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
@@ -900,11 +924,13 @@ def num_floating_point_operations(
 
     if hybrid_models:
         pp_group = hybrid_models[0].pg_collection.pp
-        if isinstance(model_config, LLaVAModelConfig) and not isinstance(
-            hybrid_models[0], HybridModel
-        ):
-            # Encoder-only chunks contribute zero language FLOPs but still join the PP reduction.
-            hybrid_models = (chunk.language_model for chunk in hybrid_models if chunk.add_decoder)
+        # Keep the outer chunk's PP group: encoder-only stages have no local decoder
+        # but must still join the reduction. Resolve each virtual chunk independently.
+        hybrid_models = (
+            chunk if isinstance(chunk, HybridModel) else chunk.language_model
+            for chunk in hybrid_models
+            if isinstance(chunk, HybridModel) or getattr(chunk, "add_decoder", True)
+        )
         return _hybrid_model_flops(
             hybrid_models,
             pp_group,
@@ -1185,6 +1211,12 @@ def preprocess_common_state_dict(common_state_dict):
 
     # Convert args key of type namespace to dictionary
     preprocessed_common_state_dict = copy.deepcopy(common_state_dict)
+    # This copy is only used for cross-rank comparison. Equal unavailable counts
+    # must compare equal; the checkpoint itself still retains the NaN value.
+    flops_key = 'num_floating_point_operations_so_far'
+    flops = preprocessed_common_state_dict.get(flops_key)
+    if isinstance(flops, float) and math.isnan(flops):
+        preprocessed_common_state_dict[flops_key] = None
     if 'args' in preprocessed_common_state_dict:
         preprocessed_common_state_dict['args'] = vars(preprocessed_common_state_dict['args'])
         # CLI launch metadata differs by rank and is absent in config-only runs.
@@ -3424,13 +3456,21 @@ def _hybrid_config_list_moe_logging_metadata(model):
 
 def _hybrid_model_chunks_for_runtime_metrics(model, model_config):
     """Return the local chunks when training a hybrid language backbone."""
+    hybrid_config = isinstance(model_config, HybridModelConfig) or is_hybrid_model(model_config)
     if model:
         chunks = unwrap_model(model)
-        if isinstance(chunks[0], HybridModel) or (
-            isinstance(model_config, LLaVAModelConfig) and is_hybrid_model(model_config)
+        if all(
+            isinstance(chunk, HybridModel)
+            or isinstance(getattr(chunk, "language_model", None), HybridModel)
+            or (
+                hybrid_config
+                and hasattr(chunk, "language_model")
+                and getattr(chunk, "add_decoder", None) is False
+            )
+            for chunk in chunks
         ):
             return chunks
-    if isinstance(model_config, HybridModelConfig):
+    if hybrid_config:
         raise ValueError("Hybrid training requires constructed HybridModel chunks to estimate FLOPs.")
     return None
 
@@ -3790,7 +3830,8 @@ def training_log(
             elapsed_time_per_iteration * 10**12 * llm_world_size
         )
 
-        one_logger_utils.track_e2e_metrics(cfg.logger.log_throughput, throughput)
+        log_throughput = cfg.logger.log_throughput and math.isfinite(throughput)
+        one_logger_utils.track_e2e_metrics(log_throughput, throughput if log_throughput else None)
 
         # We log to stdout after the first iteration (controlled by `is_first_iteration`)
         # to document initialization overhead. Log statistics to TensorBoard and
@@ -3815,7 +3856,7 @@ def training_log(
         log_string += ' elapsed time per iteration (ms): {:.1f} |'.format(
             elapsed_time_per_iteration * 1000.0
         )
-        if cfg.logger.log_throughput:
+        if log_throughput:
             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
             if cfg.logger.log_timers_to_tensorboard:
                 if writer:
@@ -3902,7 +3943,7 @@ def training_log(
         callback_manager.callback_context.timers_to_log = timers_to_log
         callback_manager.callback_context.batch_size = batch_size
         callback_manager.callback_context.elapsed_time_per_iteration = elapsed_time_per_iteration
-        callback_manager.callback_context.throughput = throughput if cfg.logger.log_throughput else None
+        callback_manager.callback_context.throughput = throughput if log_throughput else None
         callback_manager.trigger("on_log")
         log_string += "".join(log_fragments)
         print_rank_last(log_string)
@@ -3922,7 +3963,7 @@ def training_log(
                 meter=_otel_telemetry_log.meter,
                 step_duration_ms=elapsed_time_per_iteration * 1000.0,
                 loss=_avg_loss,
-                throughput_tflops=throughput if cfg.logger.log_throughput else None,
+                throughput_tflops=throughput if log_throughput else None,
                 grad_norm=grad_norm,
                 learning_rate=learning_rate,
                 skipped_iters=_otel_skipped_iters_snapshot,
