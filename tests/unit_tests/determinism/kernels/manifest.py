@@ -821,9 +821,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/distributed/test_gradient_scaling.py",
             "tests/unit_tests/rl/test_rl_utils.py",
             "tests/unit_tests/test_layer_wise_optimizer.py",
+            "tests/unit_tests/distributed/test_post_param_sync_nvfp4_rowwise_only.py",
         ),
         kind="external-lib",
         notes="NCCL reduce-scatter / all-gather; covered by the FSDP/DP cells of the model-level suite. "
+        "Post-gather processing leaves NVFP4 GTP shards that keep only their rowwise half, with and "
+        "without grad-buffer reuse, so their columnwise copy is never rebuilt. "
         "Relocated parameter storage is checked exactly after all-gather and CUDA graph replay; "
         "the RL test checks exact classic-DDP reduce-scatter after gradient-buffer restoration. "
         "Token scaling is compared exactly with FP32 multiplication in eager and CUDA graph "
@@ -1165,16 +1168,27 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="te_tp_collectives",
         sources=("megatron/core/tensor_parallel/generalized_tensor_parallelism.py",),
         kind="dispatch",
-        tests=("tests/unit_tests/determinism/kernels/test_gtp_capture_collectives.py",),
+        tests=(
+            "tests/unit_tests/determinism/kernels/test_gtp_capture_collectives.py",
+            "tests/unit_tests/generalized_tensor_parallel/test_gtp_nvfp4_rowwise_only.py",
+        ),
         notes="Multi-rank bit-exact CUDA graph replay of repeated single/grouped TE weight "
-        "gathers and gradient reduce-scatters, including automatic full-iteration GTP-stream dispatch.",
+        "gathers and gradient reduce-scatters, including automatic full-iteration GTP-stream dispatch. "
+        "Native NVFP4 shards that keep only their rowwise half are gathered rowwise into scratch and "
+        "transposed: eager sync/async gathers and a 4-rank CUDA graph replay with changing shard "
+        "values match the stored-columnwise gather bit-exactly, into stable data/scale buffers.",
     ),
     KernelEntry(
         name="gtp_fp8_checkpoint_casts",
         sources=("megatron/core/tensor_parallel/generalized_tensor_parallelism.py",),
-        tests=("tests/unit_tests/generalized_tensor_parallel/test_gtp_dcp.py",),
+        tests=(
+            "tests/unit_tests/generalized_tensor_parallel/test_gtp_dcp.py",
+            "tests/unit_tests/generalized_tensor_parallel/test_gtp_nvfp4_rowwise_only.py",
+        ),
         kind="dispatch",
-        notes="Native-FP8 checkpoint copy/dequantization, with legacy TE class compatibility.",
+        notes="Native-FP8 checkpoint copy/dequantization, with legacy TE class compatibility. "
+        "Updating a rowwise-only NVFP4 shard through copy_ keeps it rowwise-only, as the CUDA graph "
+        "replay test checks between replays.",
     ),
     KernelEntry(
         name="te_thd_partitioned_indices",
