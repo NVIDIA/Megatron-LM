@@ -64,7 +64,10 @@ from ..fp8_utils import (
     quantize_param_shard,
 )
 from ..full_cuda_graph import FullIterationGradCopy
-from ..transformer.fsdp_dtensor_checkpoint import handle_experts_in_state_dict
+from ..transformer.fsdp_dtensor_checkpoint import (
+    handle_experts_in_state_dict,
+    pack_fsdp_cpu_offload_state,
+)
 from ..transformer.module import MegatronModule
 from .grad_scaler import MegatronGradScaler
 from .optimizer import (
@@ -1797,7 +1800,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 ):
                     # Avoid FusedAdam errors on empty tensor input.
                     continue
-                param.grad = torch.zeros_like(param)
+                if isinstance(self.optimizer, HybridDeviceOptimizer) and hasattr(
+                    param, "decoupled_grad"
+                ):
+                    param.decoupled_grad = torch.zeros_like(param)
+                else:
+                    param.grad = torch.zeros_like(param)
         self.optimizer.step()
         self.optimizer.zero_grad()
 
@@ -2026,10 +2034,24 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # Get the optimizer's parameter groups in distributed key value format.
         param_to_group_meta = self._param_groups_to_param2group_meta(self.optimizer.param_groups)
 
-        # Remap state to use order indices as keys
+        optimizer_state = self.state
+        if (
+            isinstance(self.optimizer, HybridDeviceOptimizer)
+            and self.optimizer.gpu_params_map_cpu_copy
+        ):
+            param_names = {
+                param: self._param_name(param)
+                for group in self.optimizer.param_groups
+                for param in group["params"]
+            }
+            optimizer_state = pack_fsdp_cpu_offload_state(
+                optimizer_state, param_names, self.optimizer.gpu_params_map_cpu_copy
+            )
+
+        # Remap state to use FQNs as keys
         packed_state = {
             (self._param_name(k) if isinstance(k, torch.Tensor) else k): v
-            for k, v in self.state.items()
+            for k, v in optimizer_state.items()
         }
 
         state_dict = {"state": packed_state, "param_to_group_meta": param_to_group_meta}

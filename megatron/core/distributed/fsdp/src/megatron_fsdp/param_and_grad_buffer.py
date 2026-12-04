@@ -46,7 +46,11 @@ from .mixed_precision import (
     is_float8tensor,
     is_te_min_version,
 )
-from .uneven_dtensor import update_uneven_dtensor_chunk_metadata, validate_uneven_dtensor
+from .uneven_dtensor import (
+    checkpoint_device_mesh,
+    update_uneven_dtensor_chunk_metadata,
+    validate_uneven_dtensor,
+)
 from .utils import (
     _MODEL_PARALLEL_RNG_TRACKER_NAME,
     FSDPDistributedIndex,
@@ -5621,6 +5625,7 @@ def make_fsdp_dtensor(
     run_check: bool = False,
     update_uneven_dtensor_chunk_meta: bool = False,
     force_sync_tp_duplicated_param: bool = False,
+    preserve_local_device: bool = False,
 ):
     """
     Creates a distributed tensor (DTensor) from a local tensor with support for
@@ -5643,6 +5648,7 @@ def make_fsdp_dtensor(
             DTensor. Defaults to False.
         update_uneven_dtensor_chunk_meta (bool, optional): Whether to update metadata
             for uneven chunk distributions. Defaults to False.
+        preserve_local_device (bool, optional): Keep CPU-backed checkpoint views on CPU.
 
     Returns:
         DTensor: A DTensor object sharded appropriately across devices.
@@ -5697,6 +5703,7 @@ def make_fsdp_dtensor(
 
     # Save original parameter for later use
     orig_param = param
+    cpu_checkpoint = preserve_local_device and local_tensor.device.type == "cpu"
 
     # Handle tensor model parallel specific logic
     if not isinstance(param, DTensor) and using_tensor_parallel(
@@ -5736,11 +5743,12 @@ def make_fsdp_dtensor(
         # Construct TP-sharded DTensor using Megatron-style placement
         param = DTensor.from_local(
             local_tensor=local_tensor,
-            device_mesh=tp_mesh,
+            device_mesh=checkpoint_device_mesh(tp_mesh, "cpu") if cpu_checkpoint else tp_mesh,
             placements=placements,
-            run_check=run_check,
+            # Replicate checks in from_local broadcast the data over CUDA process groups.
+            run_check=run_check and not cpu_checkpoint,
             shape=tuple(global_shape),
-            stride=torch.empty(global_shape).stride(),
+            stride=torch.empty(global_shape, device="meta").stride(),
         )
 
     # Get FSDP-configured mesh and placements from provided param
@@ -5757,7 +5765,7 @@ def make_fsdp_dtensor(
     # Create the FSDP-compliant DTensor
     fsdp_tensor = DTensor.from_local(
         local_tensor=local_tensor.view(local_shape),
-        device_mesh=device_mesh,
+        device_mesh=(checkpoint_device_mesh(device_mesh, "cpu") if cpu_checkpoint else device_mesh),
         placements=placements,
         run_check=False,
         shape=param.shape,

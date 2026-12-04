@@ -4,6 +4,8 @@ from typing import Dict
 
 import torch
 
+from megatron.core.utils import to_local_if_dtensor
+
 
 def _param_generator(cpu_optimizer):
     for group in cpu_optimizer.param_groups:
@@ -111,7 +113,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     )
 
                 param.grad = self.cpu_copy_map_grad[param]
-                self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
+                param.grad.copy_(to_local_if_dtensor(grad).detach(), non_blocking=True)
             self._cpu_optimizer_map_data_event[optimizer] = self._d2h_stream.record_event()
 
     def _register_param_copy_back_gpu_hook(self):
@@ -121,7 +123,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 with torch.cuda.stream(self._h2d_stream):
                     for param in _param_generator(optimizer):
                         gpu_param = self.cpu_copys_map_gpu_param[param]
-                        gpu_param.data.copy_(param.data, non_blocking=True)
+                        to_local_if_dtensor(gpu_param).detach().copy_(param, non_blocking=True)
                 self._h2d_stream.record_event().wait(torch.cuda.current_stream())
 
             return param_copy_back_gpu_hook
@@ -199,8 +201,6 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     inner_param = param
                 self.param_to_inner_param[param] = inner_param
                 self.inner_param_to_orig_param[inner_param] = param
-        self.fp32_param_to_orig_param = {v: k for k, v in self.param_to_fp32_param.items()}
-
         self.cpu_optimizers = []
         if self.overlap_cpu_optimizer_d2h_h2d:
             self.cpu_optimizers = self.build_cpu_optimizer_list(
@@ -270,20 +270,25 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             cpu_group["params"] = []
             for param in group["params"]:
                 orig_param = param
-                cpu_copy = False
-                if offload_params_numel < offload_threshold and param.is_cuda:
-                    param = param.detach().clone().cpu().pin_memory()
-                    offload_params_numel += param.numel()
-                    cpu_copy = True
-                if self.param_update_in_fp32 and param.dtype != torch.float32:
-                    param = param.detach().clone().float()
-                    if cpu_copy and self.pin_cpu_params:
-                        param = param.pin_memory()
-                    param_to_fp32_param[orig_param] = param
-
+                cpu_copy = offload_params_numel < offload_threshold and param.is_cuda
+                cast_to_fp32 = self.param_update_in_fp32 and param.dtype != torch.float32
                 if cpu_copy:
+                    # FSDP retains the DTensor, while CPU Adam owns only the local shard.
+                    local_param = to_local_if_dtensor(param).detach()
+                    param = torch.empty_like(
+                        local_param,
+                        dtype=torch.float32 if cast_to_fp32 else local_param.dtype,
+                        device="cpu",
+                        pin_memory=self.pin_cpu_params,
+                    )
+                    param.copy_(local_param)
+                    offload_params_numel += orig_param.numel()
                     gpu_params_map_cpu_copy[orig_param] = param
                     cpu_copys_map_gpu_param[param] = orig_param
+                elif cast_to_fp32:
+                    param = param.detach().clone().float()
+                if cast_to_fp32:
+                    param_to_fp32_param[orig_param] = param
 
                 if param.is_cuda:
                     gpu_group["params"].append(param)
@@ -360,7 +365,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             for group in optimizer.param_groups:
                 for param in group["params"]:
                     orig_param = self.inner_param_to_orig_param[param]
-                    new_state[param] = self.state[orig_param]
+                    if orig_param in self.state:
+                        new_state[param] = self.state[orig_param]
             optimizer.state = new_state
         self._update_fp32_params_by_new_state()
         self._move_new_state_to_right_device()
@@ -397,7 +403,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     orig_param = self.inner_param_to_orig_param.get(param, param)
                     # Both owners may use the same Torch optimizer class.
                     if optimizer is not self.gpu_optimizer:
-                        self.state[orig_param][k] = state[k] = v.to("cpu")
+                        self.state[orig_param][k] = state[k] = to_local_if_dtensor(v).to("cpu")
                     else:
                         self.state[orig_param][k] = state[k] = v.to("cuda")
 
@@ -412,6 +418,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             inner_param = self.param_to_inner_param[param]
             master_param = v.get("master_param")
             if master_param is not None and master_param is not inner_param:
+                if param in self.gpu_params_map_cpu_copy:
+                    master_param = to_local_if_dtensor(master_param)
                 inner_param.data.copy_(master_param)
 
     @torch.no_grad()
@@ -425,55 +433,57 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         """
         for param, inner_param in self.param_to_inner_param.items():
             if inner_param is not param:
-                inner_param.copy_(param)
+                source = (
+                    to_local_if_dtensor(param) if param in self.gpu_params_map_cpu_copy else param
+                )
+                inner_param.copy_(source)
 
     def _register_load_state_dict_hooks(self):
         def pre_load_state_dict_hook(self, state_dict):
-            """
-            Pre-load state dictionary hook to prevent loss of precision in
-            mixed-precision training.
-
-            When loading a state dictionary with `torch.load_state_dict`,
-            optimizer states are reset and cast from `float32` to `bfloat16`/`float16`,
-            potentially losing precision. This hook replaces parameters with
-            their `float32` copies to mitigate this issue.
-
-            Args:
-                state_dict (dict): The state dictionary to be loaded.
-
-            Returns:
-                dict: The modified state dictionary with `float32` parameters.
-            """
-            if not self.param_update_in_fp32:
+            # Torch casts saved tensors to their parameter's dtype and device.
+            # Load into the optimizer's owning parameters to retain FP32 moments
+            # and avoid allocating CPU-offloaded DTensor state on the GPU.
+            saved_groups = state_dict["param_groups"]
+            if len(saved_groups) != len(self.param_groups) or any(
+                len(saved["params"]) != len(group["params"])
+                for saved, group in zip(saved_groups, self.param_groups)
+            ):
+                # Let Torch report the mismatch while the original groups are intact.
                 return state_dict
 
-            new_state = {}
-            for param, v in self.state.items():
-                param = self.param_to_fp32_param.get(param, param)
-                new_state[param] = v
-            self.state = new_state
+            cpu_state_params = {
+                key: self.gpu_params_map_cpu_copy[param]
+                for saved, group in zip(saved_groups, self.param_groups)
+                for key, param in zip(saved["params"], group["params"])
+                if param in self.gpu_params_map_cpu_copy
+            }
+            if cpu_state_params:
+                saved_state = state_dict["state"].copy()
+                for key in cpu_state_params.keys() & saved_state.keys():
+                    if cpu_state_params[key].numel() == 0:
+                        # DCP placeholders carry layout information for other ranks.
+                        del saved_state[key]
+                        continue
+                    saved_state[key] = {
+                        name: to_local_if_dtensor(value) for name, value in saved_state[key].items()
+                    }
+                state_dict = {**state_dict, "state": saved_state}
 
+            self.state = {self.param_to_inner_param.get(p, p): v for p, v in self.state.items()}
             for group in self.param_groups:
-                for i, param in enumerate(group["params"]):
-                    group["params"][i] = self.param_to_fp32_param.get(param, param)
+                group["params"] = [self.param_to_inner_param[p] for p in group["params"]]
 
             return state_dict
 
         self.register_load_state_dict_pre_hook(pre_load_state_dict_hook)
 
         def post_load_state_dict_hook(self):
-            # 1. Replace the temporarily replaced fp32 parameters back. Please
-            # refer to the documentation in `pre_load_state_dict_hook`.
-            if self.param_update_in_fp32:
-                new_state = {}
-                for param, v in self.state.items():
-                    orig_param = self.fp32_param_to_orig_param.get(param, param)
-                    new_state[orig_param] = v
-                self.state = new_state
-
-                for group in self.param_groups:
-                    for i, param in enumerate(group["params"]):
-                        group["params"][i] = self.fp32_param_to_orig_param.get(param, param)
+            # Restore the parameter identities owned by Megatron-FSDP or DDP.
+            self.state = {
+                self.inner_param_to_orig_param.get(p, p): v for p, v in self.state.items()
+            }
+            for group in self.param_groups:
+                group["params"] = [self.inner_param_to_orig_param[p] for p in group["params"]]
 
             # 2. After loading state_dict, the parameters may change, and we need to
             # reinitialize the sub-optimizers to regenerate the new parameters and

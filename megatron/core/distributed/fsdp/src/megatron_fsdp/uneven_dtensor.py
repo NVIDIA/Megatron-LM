@@ -23,7 +23,22 @@ from torch.distributed.checkpoint.metadata import (
     TensorProperties,
 )
 from torch.distributed.checkpoint.planner import TensorWriteData, WriteItem, WriteItemType
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor.placement_types import Replicate, Shard, _StridedShard
+
+
+def checkpoint_device_mesh(mesh: DeviceMesh, device_type: str) -> DeviceMesh:
+    """Retain the checkpoint's rank layout while aliasing shards on their storage device."""
+    if mesh.device_type == device_type:
+        return mesh
+
+    groups = mesh.get_group() if mesh.ndim == 1 else mesh.get_all_groups()
+    checkpoint_mesh = DeviceMesh.from_group(
+        groups, device_type, mesh=mesh.mesh, mesh_dim_names=mesh.mesh_dim_names
+    )
+    if hasattr(mesh, "_shard_order"):
+        checkpoint_mesh._shard_order = mesh._shard_order
+    return checkpoint_mesh
 
 
 def gather_and_compute_chunk_metadata(dtensor: DTensor) -> ChunkStorageMetadata:

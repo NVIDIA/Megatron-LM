@@ -14,6 +14,7 @@
 
 import logging
 import re
+from collections import defaultdict
 
 import torch
 import torch.distributed as dist
@@ -34,6 +35,7 @@ try:
         make_fsdp_dtensor,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
+        checkpoint_device_mesh,
         split_dtensor,
         uneven_dtensor_to_full_tensor,
     )
@@ -52,6 +54,81 @@ from megatron.core.dist_checkpointing.validation import StrictHandling, parse_st
 from megatron.core.tensor_parallel.layers import copy_tensor_model_parallel_attributes
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import get_attr_wrapped_model
+
+
+def pack_fsdp_cpu_offload_state(state, param_names, cpu_copies):
+    """Wrap locally offloaded optimizer shards for DCP without moving their storage."""
+    cpu_dtensors = {p: local for p, local in cpu_copies.items() if isinstance(p, DTensor)}
+    if not cpu_dtensors:
+        return state
+
+    packed = {param: values.copy() for param, values in state.items()}
+    params_by_mesh = defaultdict(list)
+    for param in param_names:
+        if isinstance(param, DTensor):
+            params_by_mesh[param.device_mesh].append(param)
+
+    for mesh in sorted(
+        params_by_mesh, key=lambda mesh: (tuple(mesh.mesh.flatten().tolist()), mesh.shape)
+    ):
+        params = params_by_mesh[mesh]
+        # Exchange state metadata, so empty shards have the same DTensor keys
+        # during DCP preprocessing. Actual optimizer data stays on its owner.
+        state_dtypes = {}
+        for param in params:
+            values = packed.get(param, {})
+            local = cpu_dtensors.get(param)
+            state_dtypes[param_names[param]] = {
+                name: value.dtype
+                for name, value in values.items()
+                if isinstance(value, DTensor)
+                or (
+                    local is not None
+                    and name != "step"
+                    and isinstance(value, torch.Tensor)
+                    and value.shape == local.shape
+                )
+            }
+        shard_axes = sorted(
+            {
+                axis
+                for param in params
+                for axis, placement in enumerate(param.placements)
+                if isinstance(placement, Shard) and mesh.size(axis) > 1
+            }
+        )
+        for axis in shard_axes:
+            group = mesh.get_group(axis)
+            gathered = [None] * dist.get_world_size(group)
+            dist.all_gather_object(gathered, state_dtypes, group=group)
+            for rank_dtypes in gathered:
+                for name, dtypes in rank_dtypes.items():
+                    state_dtypes.setdefault(name, {}).update(dtypes)
+
+        cpu_mesh = (
+            checkpoint_device_mesh(mesh, "cpu") if any(p in cpu_dtensors for p in params) else None
+        )
+        for param in params:
+            cpu_copy = cpu_dtensors.get(param)
+            original_local = param.to_local()
+            state_mesh = cpu_mesh if cpu_copy is not None else mesh
+            local = cpu_copy if cpu_copy is not None else original_local
+            for name, dtype in state_dtypes[param_names[param]].items():
+                values = packed.setdefault(param, {})
+                value = values.get(name)
+                if value is None:
+                    if local.numel() != 0:
+                        continue
+                    value = torch.empty_like(local, dtype=dtype)
+                if not isinstance(value, DTensor):
+                    values[name] = DTensor.from_local(
+                        value.detach(),
+                        state_mesh,
+                        param.placements,
+                        shape=param.shape,
+                        stride=param.stride(),
+                    )
+    return packed
 
 
 def _strip_wrapper_prefixes(path):
@@ -345,6 +422,7 @@ def handle_swiglu_in_state_dict(model, model_state_dict, optimizer_state_dict):
             is_expert_param=is_expert_param,
             run_check=True,
             update_uneven_dtensor_chunk_meta=True,
+            preserve_local_device=True,
         )
         weight_v = make_fsdp_dtensor(
             weight_v.data,
@@ -353,6 +431,7 @@ def handle_swiglu_in_state_dict(model, model_state_dict, optimizer_state_dict):
             is_expert_param=is_expert_param,
             run_check=True,
             update_uneven_dtensor_chunk_meta=True,
+            preserve_local_device=True,
         )
         return weight_w, weight_v
 
@@ -524,6 +603,7 @@ def handle_gdn_in_state_dict(model, model_state_dict, optimizer_state_dict):
                 is_expert_param=False,
                 run_check=True,
                 update_uneven_dtensor_chunk_meta=True,
+                preserve_local_device=True,
             )
             results.append(dtensor)
             flat_offset += comp_flat
@@ -656,6 +736,7 @@ def split_fused_fsdp_param(data, dist_param, split_sizes, is_expert_param=False,
                 is_expert_param=is_expert_param,
                 run_check=True,
                 update_uneven_dtensor_chunk_meta=True,
+                preserve_local_device=True,
             )
         )
         flat_offset += section_numel
