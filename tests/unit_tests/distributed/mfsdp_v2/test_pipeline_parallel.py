@@ -27,6 +27,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
     ExecutionEvent,
+    ExecutionEventKind,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
     current_fully_shard_context,
@@ -139,7 +140,11 @@ def test_shared_context_across_virtual_pipeline_chunks(
     ) * 2
     # With two GPUs, PP1 exercises inner RS and PP2 exercises the singleton DP case.
     expected_grad_packs = (
-        [ExecutionEvent(chunk.module, Phase.BACKWARD) for chunk in reversed(wrapped_chunks)] * 2
+        [
+            ExecutionEvent(chunk.module, Phase.BACKWARD, ExecutionEventKind.GRADIENT_PACK)
+            for chunk in reversed(wrapped_chunks)
+        ]
+        * 2
         if process_group_collection.dp.size() > 1
         else []
     )
@@ -176,9 +181,17 @@ def test_shared_context_across_virtual_pipeline_chunks(
             # in finalize_model_grads cannot be hidden by calling it directly in the test.
             finalize_model_grads(wrapped_chunks, pg_collection=process_group_collection)
             assert not context.is_recording_execution_order
-            assert list(context.execution_order) == expected
+            assert [
+                event
+                for event in context.execution_order
+                if event.kind is ExecutionEventKind.UNSHARD
+            ] == expected
             assert context.execution_order.position == 0
-            assert list(context.gradient_pack_order) == expected_grad_packs
+            assert [
+                event
+                for event in context.execution_order
+                if event.kind is ExecutionEventKind.GRADIENT_PACK
+            ] == expected_grad_packs
             # Each of two microbatches contributes two to every weight gradient.
             for chunk in wrapped_chunks:
                 for parameter in chunk.parameters():

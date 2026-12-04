@@ -10,6 +10,7 @@ from torch import nn
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
     ExecutionEvent,
+    ExecutionEventKind,
     ExecutionOrder,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.phase import Phase
@@ -34,6 +35,28 @@ def test_cursor_wraps_across_phases():
             assert order.peek() == event
             order.advance()
         assert order.position == 0
+
+
+def test_cursor_skips_gradient_packs():
+    """Pack events stay in the trace and out of the unshard cursor, including later appends."""
+    first, second = nn.Module(), nn.Module()
+    unshards = [
+        ExecutionEvent(first, Phase.FORWARD),
+        ExecutionEvent(second, Phase.BACKWARD),
+    ]
+    packs = [
+        ExecutionEvent(first, Phase.BACKWARD, ExecutionEventKind.GRADIENT_PACK),
+        ExecutionEvent(second, Phase.BACKWARD, ExecutionEventKind.GRADIENT_PACK),
+    ]
+    order = ExecutionOrder([unshards[0], packs[0], unshards[1]])
+    order.append(packs[1])
+    for _ in range(2):
+        for index, event in enumerate(unshards):
+            assert order.peek() == event
+            assert list(order.successors()) == unshards[index + 1 :]
+            order.advance()
+        assert order.position == 0
+    assert [event for event in order if event.kind is ExecutionEventKind.GRADIENT_PACK] == packs
 
 
 def test_empty_order_can_be_populated():

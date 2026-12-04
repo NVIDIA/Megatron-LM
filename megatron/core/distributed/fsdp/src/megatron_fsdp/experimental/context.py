@@ -25,7 +25,7 @@ import torch
 from torch import nn
 
 from .dbuffer import DBuffer
-from .execution_order import ExecutionEvent, ExecutionOrder
+from .execution_order import ExecutionEvent, ExecutionEventKind, ExecutionOrder
 from .parameter_group import FsdpParameterGroup
 from .phase import Phase
 from .runtime_policy import PrefetchOrder, RuntimePolicy
@@ -120,7 +120,6 @@ class FsdpContext:
             raise ValueError("The RS prefetch depth must be nonnegative.")
         if self.rs_prefetch_window and self.use_symmetric_memory:
             raise ValueError("RS input prefetch requires ordinary buffers.")
-        self.gradient_pack_order = ExecutionOrder()
         self._recording_gradient_pack_order = self.rs_prefetch_window > 0
         self._rs_requests: Iterator[FsdpParameterGroup] | None = None
         self._rs_ready: deque[tuple[FsdpParameterGroup, DBuffer, torch.cuda.Event]] = deque()
@@ -314,15 +313,21 @@ class FsdpContext:
             self._prefetch_rs_inputs()
 
     def record_gradient_pack(self, module: "FsdpModule") -> None:
-        """Record each module occurrence that packs an inner RS input."""
+        """Record each module occurrence that packs an inner reduce-scatter input."""
         if self._recording_gradient_pack_order and any(
             group.requires_grad and group.requires_inner_reduction
             for group in module.parameter_groups
         ):
-            self.gradient_pack_order.append(ExecutionEvent(cast(nn.Module, module), Phase.BACKWARD))
+            self.execution_order.append(
+                ExecutionEvent(
+                    cast(nn.Module, module), Phase.BACKWARD, ExecutionEventKind.GRADIENT_PACK
+                )
+            )
 
     def _rs_input_requests(self) -> Iterator[FsdpParameterGroup]:
-        for event in self.gradient_pack_order:
+        for event in self.execution_order:
+            if event.kind is not ExecutionEventKind.GRADIENT_PACK:
+                continue
             for group in cast("FsdpModule", event.module).parameter_groups:
                 if group.requires_grad and group.requires_inner_reduction:
                     yield group
