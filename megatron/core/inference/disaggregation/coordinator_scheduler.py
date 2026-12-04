@@ -53,6 +53,13 @@ class DisaggCoordinatorScheduler:
         self._prefill_slot_cost: Dict[Any, int] = {}
         self._prefill = _RoleState(PREFILL)
         self._decode = _RoleState(DECODE)
+        # Requests routed to each prefill engine that have not finished decoding: the prefill
+        # pool's routing load. Prefill reservations end at the handoff, so their count is a
+        # handful of in-flight prompts that swings by one per request and outweighs prefix
+        # affinity; counting each request until it leaves decode balances the agents whose
+        # prefixes an engine holds, as aggregated routing does with its running requests.
+        self._prefill_sessions: Dict[int, Any] = {}
+        self._prefill_session_counts: Dict[Any, int] = {}
 
     def _state(self, role: str) -> _RoleState:
         if role == PREFILL:
@@ -150,6 +157,8 @@ class DisaggCoordinatorScheduler:
             self._prefill_slot_cost[identity] = prefill_slot_cost
         state.usage[identity] = 0
         state.counts[identity] = 0
+        if role == PREFILL:
+            self._prefill_session_counts[identity] = 0
         return capacity
 
     def remove_engine(self, identity) -> None:
@@ -165,6 +174,10 @@ class DisaggCoordinatorScheduler:
             for request_id, (reserved_identity, _) in list(state.reservations.items()):
                 if reserved_identity == identity:
                     state.reservations.pop(request_id)
+        self._prefill_session_counts.pop(identity, None)
+        for request_id, session_identity in list(self._prefill_sessions.items()):
+            if session_identity == identity:
+                self._prefill_sessions.pop(request_id)
 
     def assign_engine(self, role: str, request_id: int, identity: Any) -> None:
         """Record the shared coordinator's selection for one handoff stage."""
@@ -172,6 +185,20 @@ class DisaggCoordinatorScheduler:
         if identity not in state.counts:
             raise ValueError(f"engine {identity!r} is not registered for {role}")
         state.assignments[request_id] = identity
+        if role == PREFILL:
+            self._end_prefill_session(request_id)
+            self._prefill_sessions[request_id] = identity
+            self._prefill_session_counts[identity] += 1
+
+    def _end_prefill_session(self, request_id: int) -> None:
+        identity = self._prefill_sessions.pop(request_id, None)
+        if identity in self._prefill_session_counts:
+            self._prefill_session_counts[identity] -= 1
+
+    def prefill_sessions(self, identity) -> int:
+        """Return the requests routed to a prefill engine that have not finished decoding."""
+
+        return self._prefill_session_counts.get(identity, 0)
 
     def assigned_engine(self, role: str, request_id: int) -> Any | None:
         """Return the engine assigned to a request, if any."""
@@ -194,6 +221,7 @@ class DisaggCoordinatorScheduler:
 
         self._prefill.assignments.pop(request_id, None)
         self._decode.assignments.pop(request_id, None)
+        self._end_prefill_session(request_id)
 
     def requests_involving(self, identity) -> List[int]:
         """Return requests assigned to an engine on either hop."""
