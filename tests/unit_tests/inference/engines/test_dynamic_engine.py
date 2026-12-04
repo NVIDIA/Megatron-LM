@@ -179,8 +179,11 @@ def _build_mock_vlm_engine(image_embeddings):
     engine = object.__new__(DynamicInferenceEngine)
     wrapper = mock.Mock()
     wrapper._forward_vision_encoder.return_value = image_embeddings
-    wrapper.resolve_media_token_id.return_value = 99
+    wrapper.multimodal_prompt_config.get_spec.return_value.model_token = "<image>"
     controller = mock.Mock()
+    controller.tokenizer = types.SimpleNamespace(
+        convert_tokens_to_ids=mock.Mock(return_value=99), unk_token_id=None
+    )
     controller.pp_group = None
     controller.inference_wrapped_model = wrapper
     engine.controller = controller
@@ -294,7 +297,7 @@ def test_build_vlm_request_preserves_preexpanded_tokens_and_derives_mask():
     assert torch.equal(request.prompt_tokens, tokens)
     assert request.image_token_mask.tolist() == [-1, 0, 1, -1]
     wrapper.expand_image_tokens.assert_not_called()
-    wrapper.resolve_media_token_id.assert_not_called()
+    engine.controller.tokenizer.convert_tokens_to_ids.assert_not_called()
     wrapper.build_preexpanded_media_token_mask.assert_called_once_with(tokens, "image")
 
 

@@ -20,6 +20,65 @@ from megatron.core.models.vision.encoder_registry import REGISTRY as _ENCODER_RE
 logger = logging.getLogger(__name__)
 
 
+def resolve_media_token_id(tokenizer, model_token: str) -> Optional[int]:
+    """Resolve a compact media marker to one nonnegative tokenizer ID, or None if undefined."""
+    if not model_token:
+        return None
+    candidates = [
+        getattr(getattr(tokenizer, "_tokenizer", None), "tokenizer", None),
+        getattr(tokenizer, "_tokenizer", None),
+        getattr(tokenizer, "tokenizer", None),
+        tokenizer,
+    ]
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        resolved_id = None
+        if hasattr(candidate, "convert_tokens_to_ids"):
+            try:
+                resolved_id = candidate.convert_tokens_to_ids(model_token)
+            except (TypeError, ValueError):
+                resolved_id = candidate.convert_tokens_to_ids([model_token])
+            if isinstance(resolved_id, (list, tuple)):
+                resolved_id = resolved_id[0] if len(resolved_id) == 1 else None
+            if resolved_id == getattr(candidate, "unk_token_id", None):
+                resolved_id = None
+        if resolved_id is None and hasattr(candidate, "encode"):
+            try:
+                encoded = candidate.encode(model_token, add_special_tokens=False)
+            except TypeError:
+                encoded = candidate.encode(model_token)
+            if torch.is_tensor(encoded):
+                encoded = encoded.reshape(-1).tolist()
+            if isinstance(encoded, (list, tuple)) and len(encoded) == 1:
+                resolved_id = encoded[0]
+        if resolved_id is None and hasattr(candidate, "tokenize"):
+            encoded = candidate.tokenize(model_token)
+            if torch.is_tensor(encoded):
+                encoded = encoded.reshape(-1).tolist()
+            if isinstance(encoded, (list, tuple)) and len(encoded) == 1:
+                resolved_id = encoded[0]
+        try:
+            resolved_id = int(resolved_id) if resolved_id is not None else None
+        except (TypeError, ValueError):
+            resolved_id = None
+        if resolved_id is not None and resolved_id >= 0:
+            return resolved_id
+    return None
+
+
+def get_media_token_ids(
+    tokenizer, multimodal_prompt_config, modalities=("image", "video")
+) -> set[int]:
+    """Token IDs of the compact media placeholders the engine expands, skipping undefined ones."""
+    token_ids = {
+        resolve_media_token_id(tokenizer, multimodal_prompt_config.get_spec(modality).model_token)
+        for modality in modalities
+    }
+    token_ids.discard(None)
+    return token_ids
+
+
 def dynamic_media_embedding_counts(
     imgs_sizes: torch.Tensor,
     patch_dim: int,
@@ -616,12 +675,3 @@ def preprocess_video_bytes_list(
         "video_frame_indices": video_frame_indices,
         "video_fps": video_fps,
     }
-
-
-def compute_media_block_salt_indices():
-    """
-    Given an expanded sequence of tokens and per-image, per-frame, per-tubelet,
-    or per-video embedding counts, compute a mapping from token position to
-    media hash string for salting multimodal prefix block hashes.
-    """
-    pass

@@ -15,6 +15,7 @@ from megatron.core.inference.inference_request import (
     DynamicVLMInferenceRequest,
     compute_media_cache_keychain,
 )
+from megatron.core.inference.media_preprocessing import resolve_media_token_id
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.utils import internal_api, nvtx_range_pop, nvtx_range_push
 
@@ -739,9 +740,12 @@ class MultimodalRequestMixin:
                 mask_tensor = inference_wrapper.build_preexpanded_media_token_mask(tokens, modality)
                 expected_embedding_count = int((mask_tensor >= 0).sum().item())
             else:
-                media_token_id = inference_wrapper.resolve_media_token_id(
-                    self.controller.tokenizer, modality
+                media_token_id = resolve_media_token_id(
+                    self.controller.tokenizer,
+                    inference_wrapper.multimodal_prompt_config.get_spec(modality).model_token,
                 )
+                if media_token_id is None:
+                    raise ValueError(f"Tokenizer does not define a {modality} media token.")
                 prefix_tokens = None
                 suffix_media_metadata = None
                 if prefix_stitching_metadata is not None:
