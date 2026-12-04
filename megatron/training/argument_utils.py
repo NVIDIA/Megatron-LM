@@ -1259,7 +1259,10 @@ def pretrain_cfg_container_from_args(
         )
         rerunsm_kwargs["rerun_mode"] = "report_determinism_stats"
 
-    optim_cfg = _default_config_from_args(OptimizerConfig, args)
+    optim_kwargs = _default_config_from_args(OptimizerConfig, args, return_instance=False)
+    if not getattr(args, "fp8", None) and not getattr(args, "fp4", None):
+        optim_kwargs["fp8_recipe"] = None
+    optim_cfg = OptimizerConfig(**optim_kwargs)
     ddp_config = get_megatron_ddp_config(args, use_torch_fsdp2=getattr(args, "use_torch_fsdp2", False))
 
     training = _default_config_from_args(TrainingConfig, args)
