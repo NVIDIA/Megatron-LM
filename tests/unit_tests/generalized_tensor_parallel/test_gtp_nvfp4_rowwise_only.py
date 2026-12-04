@@ -101,3 +101,53 @@ def test_backward_gather_matches_stored_columnwise_shards(async_op):
     """Gathering rowwise and transposing gives the weight that gathering columnwise gave."""
     _requires_nvfp4()
     _run_distributed(_worker_backward_gather_is_unchanged, 4, async_op)
+
+
+def _worker_backward_gather_replays_in_a_cuda_graph(rank, world_size, port):
+    gtp_remat_group = dist.new_group(list(range(world_size)))
+    default = gtp.GTP_CONFIG.nvfp4_rowwise_only_shards
+    try:
+        reference = _make_nvfp4_shard_linear(rank, gtp_remat_group, False).weight
+        weight = _make_nvfp4_shard_linear(rank, gtp_remat_group, True).weight
+
+        # Warm up on a side stream, then capture the rowwise gather, scratch and transpose once.
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            weight._all_gather_weight(async_op=False, fwd=False)
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured, _ = weight._all_gather_weight(async_op=False, fwd=False)
+        data_ptr = captured._columnwise_data.data_ptr()
+        scale_ptr = captured._columnwise_scale_inv.data_ptr()
+
+        previous = None
+        for step in range(3):
+            # New shard values every replay, the same on both weights.
+            torch.manual_seed(4321 + 17 * step + rank)
+            values = torch.randn(_SHARD_ROWS, _IN_FEATURES, device="cuda", dtype=torch.bfloat16)
+            with torch.no_grad():
+                reference.copy_(values)
+                weight.copy_(values)
+            assert weight._columnwise_data is None
+            graph.replay()
+            expected = _gather_for_backward(reference, async_op=False)
+            assert captured._columnwise_data.data_ptr() == data_ptr
+            assert captured._columnwise_scale_inv.data_ptr() == scale_ptr
+            assert torch.equal(captured._columnwise_data, expected._columnwise_data)
+            assert torch.equal(captured._columnwise_scale_inv, expected._columnwise_scale_inv)
+            if previous is not None:
+                assert not torch.equal(captured._columnwise_data, previous)
+            previous = captured._columnwise_data.clone()
+    finally:
+        torch.cuda.synchronize()
+        gtp.update_gtp_config(nvfp4_rowwise_only_shards=default)
+
+
+@pytest.mark.launch_on_gb200
+def test_backward_gather_replays_in_a_cuda_graph():
+    """A captured rowwise-only backward gather replays bit-exactly as shard values change."""
+    _requires_nvfp4()
+    _run_distributed(_worker_backward_gather_replays_in_a_cuda_graph, 4)
