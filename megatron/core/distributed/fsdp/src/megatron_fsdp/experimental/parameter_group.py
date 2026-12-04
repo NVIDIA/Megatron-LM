@@ -168,6 +168,7 @@ class FsdpParameterGroup:
         )
         self._owning_module = ref(owning_module)
         self._unshard_events = {}
+        self._retain_unsharded_storage = False
         self.mesh = mesh
         self.grad_scale = grad_scale
         self.shard_layout = shard_layout
@@ -535,8 +536,20 @@ class FsdpParameterGroup:
                 fsdp_parameter.unsharded.data = tensor_view
             else:
                 update_mxfp8_tensor(
-                    tensor_view, fsdp_parameter.unsharded, rowwise=rowwise, columnwise=columnwise
+                    tensor_view,
+                    fsdp_parameter.unsharded,
+                    rowwise=rowwise,
+                    columnwise=columnwise,
+                    # Captured CUDA graphs read the installed scales by address.
+                    keep_scale_addresses=self._retain_unsharded_storage,
                 )
+
+    def gathered_weight_planes(self) -> tuple[DBuffer, ...]:
+        """Gathered compute-weight buffers, every MXFP8 plane included; none if they alias shards."""
+        weight = self._unsharded_model_weight
+        if weight.is_alias_of(self.model_weight):
+            return ()
+        return (weight,) if isinstance(weight, DBuffer) else weight.planes
 
     def _allgather_model_weight(self, *, rowwise: bool = True, columnwise: bool = True) -> None:
         """Allocate the gather buffer and fill it from sharded compute weights.
@@ -551,7 +564,11 @@ class FsdpParameterGroup:
             buffers = unsharded_model_weight.planes_for(rowwise=rowwise, columnwise=columnwise)
         with self._symmetric_memory_context():
             for buffer in buffers:
-                buffer.reallocate_storage()
+                # CUDA Storage.resize_ can move an allocation at the same size.
+                # Skip the resize only for retained graph buffers. Their contents
+                # still refresh below, and eager follows its usual allocation path.
+                if not self._retain_unsharded_storage or not buffer.is_allocated:
+                    buffer.reallocate_storage()
 
         # This buffer backs unsharded Parameters whose views may be saved by autograd.
         # Autograd records a tensor's version counter when saving it for backward, and
@@ -590,7 +607,7 @@ class FsdpParameterGroup:
 
         # Clear readiness so the next unshard refreshes Parameter data/scales,
         # but never free persistent compute weights or their padded scale copies.
-        if unsharded_model_weight.is_alias_of(self.model_weight):
+        if unsharded_model_weight.is_alias_of(self.model_weight) or self._retain_unsharded_storage:
             return
         if isinstance(unsharded_model_weight, DBuffer):
             assert not rowwise_only

@@ -63,3 +63,27 @@ def test_order_does_not_keep_modules_alive():
     assert second_ref() is None
     assert list(order) == [ExecutionEvent(first, Phase.FORWARD)]
     assert list(order.successors()) == []
+
+
+def test_excluded_modules_leave_and_rejoin_the_trace():
+    """Excluded modules' events are skipped, recorded events included, until included again."""
+    outer, inner = nn.Module(), nn.Module()
+    events = [
+        ExecutionEvent(outer, Phase.FORWARD),
+        ExecutionEvent(inner, Phase.FORWARD),
+        ExecutionEvent(inner, Phase.BACKWARD),
+        ExecutionEvent(outer, Phase.BACKWARD),
+    ]
+    order = ExecutionOrder(events[:3])
+    order.exclude([inner])
+    order.append(events[3])
+    assert list(order) == [events[0], events[3]]
+    order.advance()
+    assert order.peek() == events[3]
+    with pytest.raises(RuntimeError, match="only between iterations"):
+        order.include([inner])
+    order.advance()
+    assert order.position == 0
+    order.include([inner])
+    assert list(order) == events
+    assert order.peek() == events[0]
