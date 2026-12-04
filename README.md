@@ -82,7 +82,7 @@ Megatron-LM/
 
 # Performance Benchmarking
 
-Keep [Megatron](https://github.com/NVIDIA/Megatron-LM/releases) up to date to benefit from continued improvements in training performance and optimized recipes.
+Keep [Megatron](https://github.com/NVIDIA/Megatron-LM/releases) up to date for the latest training optimizations and support for new model architectures.
 
 ## DeepSeek-V3 performance on Blackwell
 
@@ -94,14 +94,18 @@ See the [performance summary](https://docs.nvidia.com/nemo/megatron-bridge/lates
 
 ## Selected training results
 
-Selected results from published Megatron training recipes:
+Selected results from published Megatron training recipes (26.10):
 
 | Model | System | GPUs | Precision | Sequence length | Tokens/s/GPU | Model TFLOPs/s/GPU |
 | --- | --- | ---: | --- | ---: | ---: | ---: |
 | DeepSeek-V3 | DGX-GB300 | 256 | MXFP8 | 4,096 | 6,432 | 1,675 |
 | DeepSeek-V3 | DGX-GB200 | 256 | MXFP8 | 4,096 | 4,896 | 1,271 |
+| DeepSeek-V4 Flash | DGX-GB300 | 128 | MXFP8 | 4,096 | 8,992 | 818 |
+| DeepSeek-V4 Flash | DGX-GB200 | 128 | MXFP8 | 4,096 | 8,096 | 737 |
 | Qwen3-235B-A22B | DGX-GB300 | 256 | MXFP8 | 4,096 | 9,152 | 1,355 |
 | Nemotron 3 Ultra | DGX-GB300 | 256 | NVFP4 | 8,192 | 4,000 | 1,440 |
+
+DeepSeek-V4 Flash benchmarks use the [`dev` branch](https://github.com/NVIDIA/Megatron-LM/tree/dev).
 
 These results measure performance under the published benchmark conditions; throughput depends on the model, precision, hardware, and configuration.
 
