@@ -86,10 +86,7 @@ from megatron.core.optimizer import (
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-from megatron.core.optimizer.layer_wise_optimizer import (
-    LayerWiseDistributedOptimizer,
-    tag_params_for_buffer_routing,
-)
+from megatron.core.optimizer.layer_wise_optimizer import configure_ddp_for_layer_wise_optimizer
 from megatron.core.optimizer.optimizer import param_group_identifier_keys
 from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
 from megatron.core.optimizer.qk_clip import clip_qk
@@ -1250,12 +1247,13 @@ def preprocess_common_state_dict(common_state_dict):
 
     # Convert args key of type namespace to dictionary
     preprocessed_common_state_dict = copy.deepcopy(common_state_dict)
-    preprocessed_common_state_dict['args'] = vars(preprocessed_common_state_dict['args'])
-    # Remove rank and local rank from state dict if it exists, since they are expected to be different
-    preprocessed_common_state_dict['args'].pop('local_rank', None)
-    preprocessed_common_state_dict['args'].pop('rank', None)
+    if 'args' in preprocessed_common_state_dict:
+        preprocessed_common_state_dict['args'] = vars(preprocessed_common_state_dict['args'])
+        # CLI launch metadata differs by rank and is absent in config-only runs.
+        preprocessed_common_state_dict['args'].pop('local_rank', None)
+        preprocessed_common_state_dict['args'].pop('rank', None)
     if (
-        preprocessed_common_state_dict['args']['use_distributed_optimizer']
+        get_run_config().optimizer.use_distributed_optimizer
         and "optimizer" in preprocessed_common_state_dict
     ):
         def reorder_inner_param_groups(optimizer_state_dict):
@@ -1389,8 +1387,8 @@ def pretrain(
             to set already parse arguments.
         get_embedding_ranks: a function that takes a list of ranks for a pipeline
             group and returns those ranks that should have word embeddings.
-            For most models, these are the first and last pipeline stages.
-            If None, defaults to returning the first and last pipeline stages.
+            If None, GPT/Hybrid configs select input, tied-output, and MTP stages
+            automatically; other models default to the first and last stages.
         get_position_embedding_ranks: a function that takes a list of ranks for
             a pipeline group and returns those ranks that should have position
             embeddings. For most models, this is only the first pipeline stage.
@@ -1728,7 +1726,7 @@ def pretrain(
     callback_manager.callback_context.checkpointing_context = checkpointing_context
     callback_manager.trigger("on_setup_start")
 
-    if args.train_full_dataset:
+    if getattr(args, 'train_full_dataset', False):
         # The scheduler must know the training horizon before model and optimizer setup.
         cfg_container.train.train_samples = _get_train_full_dataset_sample_count(
             args, train_valid_test_dataset_provider
@@ -1757,7 +1755,6 @@ def pretrain(
                 if model_pg_collection is not None
                 else ProcessGroupCollection.use_mpu_process_groups()
             ),
-            run_train_loop_without_updates=run_train_loop_without_updates,
         )
     timers('model-and-optimizer-setup').stop()
     print_datetime('after model, optimizer, and learning rate ' 'scheduler are built')
@@ -1889,7 +1886,6 @@ def pretrain(
             print_rank_0('training ...')
 
         iteration = 0
-        args.curr_iteration = iteration
         # Mirrors train()'s own loop-entry condition, so the "misaligned save_interval"
         # fallback below can skip when there was nothing left to train this invocation
         # (e.g. resubmitting an already-finished job) instead of redoing a redundant save.
@@ -2020,7 +2016,7 @@ def wrap_model_chunks_with_ddp(
     ddp_config,
     *,
     use_layer_wise_distributed_optimizer=False,
-    use_layer_wise_param_layout=True,
+    layer_wise_param_layout="padded",
     DP=DDP,
     pg_collection=None,
     bucket_sizes=None,
@@ -2031,18 +2027,16 @@ def wrap_model_chunks_with_ddp(
     Centralises the DDP-wrapping wiring shared between :func:`get_model` and
     unit tests.
 
-    For ``use_layer_wise_distributed_optimizer=True`` and ``use_layer_wise_param_layout=True``:
-    forces ``ddp_config.use_distributed_optimizer=True`` (mutated in place; needed
-    for reduce-scatter), and computes per-chunk shard-aligned layouts via
-    :meth:`LayerWiseDistributedOptimizer.compute_full_param_layout`. With
-    ``use_layer_wise_param_layout=False``, no layout is supplied and LayerWise falls back
-    to its legacy ``allgather_params`` sync path.
+    For standard DDP, :func:`configure_ddp_for_layer_wise_optimizer` decides the layout
+    (mutating ``ddp_config`` in place):
 
-    For non-layerwise with ``ddp_config.use_distributed_optimizer=True``:
-    computes per-chunk byte-level layouts via
-    :meth:`DistributedOptimizer.compute_full_param_layout`.
-
-    Otherwise: no layouts are computed.
+    - ``use_layer_wise_distributed_optimizer=True`` forces
+      ``ddp_config.use_distributed_optimizer=True`` and computes per-chunk layouts via
+      :meth:`LayerWiseDistributedOptimizer.compute_full_param_layout` for
+      ``layer_wise_param_layout``.
+    - Non-layerwise with ``ddp_config.use_distributed_optimizer=True`` computes per-chunk
+      byte-level layouts via :meth:`DistributedOptimizer.compute_full_param_layout`.
+    - Otherwise no layouts are computed.
 
     Layouts are only computed when ``DP is DDP`` (i.e. the standard
     ``DistributedDataParallel``); FSDP variants don't accept
@@ -2052,11 +2046,10 @@ def wrap_model_chunks_with_ddp(
         model_chunks: List of model chunks to wrap (un-DDP-wrapped).
         config: :class:`TransformerConfig`.
         ddp_config: :class:`DistributedDataParallelConfig`. Mutated in place when
-            ``use_layer_wise_distributed_optimizer=True`` and ``use_layer_wise_param_layout=True``.
+            ``use_layer_wise_distributed_optimizer=True``.
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
-        use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
-            controls whether to compute and supply a shard-aligned param layout
-            to DDP. ``False`` keeps LayerWise on its legacy sync path.
+        layer_wise_param_layout: See
+            ``OptimizerConfig.layer_wise_param_layout``.
         DP: The DDP class to construct (``DistributedDataParallel`` or an FSDP
             variant).
         pg_collection: Optional :class:`ProcessGroupCollection`. When provided,
@@ -2079,18 +2072,12 @@ def wrap_model_chunks_with_ddp(
     # Compute per-chunk layouts (DDP only).
     per_chunk_layouts = [None] * n
     if DP is DDP:
-        if use_layer_wise_distributed_optimizer and use_layer_wise_param_layout:
-            ddp_config.use_distributed_optimizer = True
-            compute_layout = LayerWiseDistributedOptimizer.compute_full_param_layout
-            # Tag params so DDP buffer grouping routes LayerWise-managed matrices
-            # (Muon's Newton-Schulz domain) to a shard-aligned buffer and routes
-            # everything else (embeddings, biases, layernorm) to a separate
-            # DistOpt-style buffer.
-            tag_params_for_buffer_routing(model_chunks)
-        elif not use_layer_wise_distributed_optimizer and ddp_config.use_distributed_optimizer:
-            compute_layout = DistributedOptimizer.compute_full_param_layout
-        else:
-            compute_layout = None
+        compute_layout = configure_ddp_for_layer_wise_optimizer(
+            model_chunks,
+            ddp_config,
+            use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
+            layer_wise_param_layout=layer_wise_param_layout,
+        )
         if compute_layout is not None:
             layout_pgs = (
                 pg_collection
@@ -2255,7 +2242,8 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
     args = get_args()
     if config is None:
         config = cfg.model.transformer
-    args.model_type = model_type
+    if args is not None:
+        args.model_type = model_type
     if pg_collection is None:
         if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
             raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
@@ -2423,7 +2411,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
                 config,
                 ddp_config,
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
-                use_layer_wise_param_layout=cfg.optimizer.use_layer_wise_param_layout,
+                layer_wise_param_layout=cfg.optimizer.layer_wise_param_layout,
                 DP=DP,
                 pg_collection=pg_collection if ddp_config.use_megatron_fsdp else None,
                 bucket_sizes=per_chunk_bucket_sizes,
@@ -2444,7 +2432,6 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
 def get_optimizer_param_scheduler(optimizer):
     """Build the learning rate scheduler."""
     cfg = get_run_config()
-    args = get_args()
 
     if cfg.train.train_iters is None and cfg.train.train_samples is None:
         raise Exception('either train-iters or train-samples should be provided.')
@@ -2493,7 +2480,6 @@ def setup_model_and_optimizer(
     *,
     cfg_container: PretrainConfigContainer | None = None,
     pg_collection: ProcessGroupCollection | MultiModuleProcessGroupCollection | None = None,
-    run_train_loop_without_updates: bool = False,
 ):
     """Setup model and optimizer."""
     # Temporary args/config duplication during the training-loop refactor:
@@ -2504,9 +2490,7 @@ def setup_model_and_optimizer(
     timers = get_timers()
     one_logger = get_one_logger()
 
-    build_optimizer = not cfg.validation.skip_train and not (
-        run_train_loop_without_updates and not cfg.checkpoint.load_optim
-    )
+    build_optimizer = cfg.builds_optimizer()
     wrap_with_ddp = build_optimizer
 
     # A typed model config owns inputs without replacing an explicit application callback.
@@ -2552,6 +2536,9 @@ def setup_model_and_optimizer(
                 )
 
             builder = builder_cls(model_config)
+            layout_kwargs = {}
+            if wrap_with_ddp and cfg.optimizer.use_layer_wise_distributed_optimizer:
+                layout_kwargs["layer_wise_param_layout"] = cfg.optimizer.layer_wise_param_layout
             return builder.build_distributed_models(
                 pg_collection=pg_collection,
                 ddp_config=cfg.ddp,
@@ -2561,7 +2548,7 @@ def setup_model_and_optimizer(
                 wrap_with_ddp=wrap_with_ddp,
                 data_parallel_random_init=cfg.rng.data_parallel_random_init,
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
-                use_layer_wise_param_layout=cfg.optimizer.use_layer_wise_param_layout,
+                **layout_kwargs,
             )
         else:
             assert model_provider_func is not None, "Must provide a model config via config_container or a model_provider_func."
@@ -2676,7 +2663,7 @@ def setup_model_and_optimizer(
             model,
             config_overrides=optim_cfg_overrides,
             use_gloo_process_groups=cfg.dist.use_gloo_process_groups,
-            dump_param_to_param_group_map=args.dump_param_to_param_group_map,
+            dump_param_to_param_group_map=cfg.logger.dump_param_to_param_group_map,
         )
         opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
 
@@ -2687,7 +2674,7 @@ def setup_model_and_optimizer(
     setup_dp_group = _get_memory_report_dp_group(_get_model_pg_collection(model[0]))
     report_memory("(after model and optimizer build)", process_group=setup_dp_group)
 
-    if args.moe_use_upcycling:
+    if getattr(args, 'moe_use_upcycling', False):
         torch.distributed.barrier()
         assert not checkpoint_exists(cfg.checkpoint.save), (
             "The upcycling destination directory already exists. "
@@ -2757,7 +2744,7 @@ def setup_model_and_optimizer(
 
     if (
         cfg.checkpoint.load is not None or cfg.checkpoint.pretrained_checkpoint is not None
-    ) and not args.moe_use_upcycling:
+    ) and not getattr(args, 'moe_use_upcycling', False):
         one_logger and one_logger.log_metrics(
             {'load_checkpoint_start_time': one_logger_utils.get_timestamp_in_ms()}
         )
@@ -4379,7 +4366,6 @@ def checkpoint_and_decide_exit(
     --exit-duration-in-mins is set). Actual exit happens in main training loop
     based on the return value of this function."""
     cfg = get_run_config()
-    args = get_args()
     timers = get_timers()
 
     # Exit based on signal handler.
@@ -4471,8 +4457,8 @@ def checkpoint_and_decide_exit(
         cfg.train.exit_interval
         and iteration % cfg.train.exit_interval == 0
     ) or (
-        args.phase_transition_iterations
-        and iteration in args.phase_transition_iterations
+        cfg.train.phase_transition_iterations
+        and iteration in cfg.train.phase_transition_iterations
     ):
         if cfg.checkpoint.save and not saved_checkpoint:
             save_checkpoint_and_time(
@@ -5224,7 +5210,7 @@ def train(
             embedding_min_norm_metrics = None
 
             if (
-                getattr(args, "embedding_min_norm", None) is not None
+                cfg.optimizer.embedding_min_norm is not None
                 and iteration % cfg.logger.log_interval == 0
             ):
                 embedding_min_norm_metrics = _consume_embedding_min_norm_metrics(optimizer)
@@ -5458,7 +5444,6 @@ def evaluate(
 ):
     """Evaluation."""
     callback_manager = normalize_callbacks(callback_manager)
-    args = get_args()
     cfg = get_run_config()
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
@@ -5697,7 +5682,6 @@ def evaluate_and_print_results(
     """Helper function to evaluate and dump results on screen."""
     cfg = get_run_config()
     callback_manager = normalize_callbacks(callback_manager)
-    args = get_args()
     train_state = get_train_state()
     if write_to_tensorboard:
         writer = get_tensorboard_writer()
@@ -5820,13 +5804,11 @@ def get_train_valid_test_num_samples():
     """Train/valid/test num samples."""
 
     cfg = get_run_config()
-    args = get_args()
     train_state = get_train_state()
 
     return calculate_train_valid_test_num_samples(
         cfg.train,
         cfg.validation,
-        phase_transition_iterations=args.phase_transition_iterations,
         iteration=train_state.iteration if train_state is not None else 0,
     )
 
@@ -5835,7 +5817,6 @@ def calculate_train_valid_test_num_samples(
     train: TrainingConfig,
     validation: ValidationConfig,
     *,
-    phase_transition_iterations: list[int] | None,
     iteration: int,
 ) -> tuple[int, int | None, int]:
     """Calculate dataset sample counts without model or runtime initialization."""
@@ -5867,8 +5848,8 @@ def calculate_train_valid_test_num_samples(
     test_samples = validation.eval_iters * eval_global_batch_size
 
     # Get train_samples in current phase.
-    if phase_transition_iterations:
-        phase_transition_samples = [0] + [t * train.global_batch_size for t in phase_transition_iterations] + [train.train_samples]
+    if train.phase_transition_iterations:
+        phase_transition_samples = [0] + [t * train.global_batch_size for t in train.phase_transition_iterations] + [train.train_samples]
         current_sample = iteration * train.global_batch_size
         last_transition_sample = max(s for s in phase_transition_samples if s <= current_sample)
         next_transition_sample = min(s for s in phase_transition_samples if s > current_sample)
@@ -5895,7 +5876,6 @@ def build_train_valid_test_data_loaders(
 ):
     """Build pretraining data loaders."""
 
-    args = get_args()
     train_state = get_train_state()
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use config; remaining settings still use legacy args.
@@ -5908,8 +5888,8 @@ def build_train_valid_test_data_loaders(
     backfill_consumed_samples_from_iteration()
 
     # Get consumed train samples in this phase.
-    if args.phase_transition_iterations:
-        last_transition = max(iteration for iteration in (0, *args.phase_transition_iterations) if iteration <= train_state.iteration)
+    if cfg.train.phase_transition_iterations:
+        last_transition = max(iteration for iteration in (0, *cfg.train.phase_transition_iterations) if iteration <= train_state.iteration)
         consumed_train_samples_in_current_phase = (train_state.iteration - last_transition) * cfg.train.global_batch_size
     else:
         consumed_train_samples_in_current_phase = train_state.consumed_train_samples
@@ -5996,7 +5976,6 @@ def build_train_valid_test_data_iterators(
     """Build pretraining data iterators."""
 
     cfg = get_run_config()
-    args = get_args()
 
     # Build loaders.
     train_dataloader, valid_dataloaders, test_dataloader = build_train_valid_test_data_loaders(

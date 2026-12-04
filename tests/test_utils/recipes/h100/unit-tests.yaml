@@ -38,6 +38,7 @@ spec:
     rm -f "${{HOME}}/.netrc"
     unset RO_API_TOKEN
     set -euo pipefail
+    trap 'echo "Command failed with exit code $?: $BASH_COMMAND" >&2' ERR
     ls
 
     TAG={tag}
@@ -118,10 +119,26 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # ~5 of the models job's ~29 minutes; split out to keep each job near 25 min.
+  - test_case: [tests/unit_tests/models/test_hybrid_model_batch_invariant_all_gather_cp.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/models/**/*.py]
     products:
       - environment: [lts, dev]
         tag: [latest, legacy]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  # ~21 of the data job's ~45 minutes; split out to keep each job near 25 min.
+  - test_case: [tests/unit_tests/data/test_preprocess_parallelism.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
@@ -168,6 +185,14 @@ products:
         n_repeat: [1]
         time_limit: [1800]
   - test_case: [tests/unit_tests/transformer/experimental_attention_variant/test_dsa_tilelang_kernels.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  # ~5 of the transformer job's ~32 minutes; split out to keep each job near 25 min.
+  - test_case: [tests/unit_tests/transformer/test_cuda_graphs.py]
     products:
       - environment: [lts, dev]
         tag: [latest]
@@ -293,6 +318,8 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # Kernel-compile bound: hash shards each recompile the same shapes (31+28 min vs 32
+  # unsharded), so it stays one job.
   - test_case: [tests/unit_tests/ssm/test_gdn_gated_output_norm_fusion.py]
     products:
       - environment: [lts, dev]
@@ -308,6 +335,28 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # Together ~22 of the SSM job's ~44 minutes; split out to keep each job near 25 min.
+  - test_case: [tests/unit_tests/ssm/ops/**/*.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/ssm/test_hybrid_block.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/ssm/test_gated_delta_product.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/ssm/**/*.py]
     products:
       - environment: [lts, dev]
@@ -316,6 +365,14 @@ products:
         n_repeat: [1]
         time_limit: [1800]
   - test_case: [tests/unit_tests/transformer/moe/test_token_dispatcher_capacity.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  # ~14 of the MoE job's ~38 minutes; split out to keep each job near 25 min.
+  - test_case: [tests/unit_tests/transformer/moe/test_token_dispatcher.py]
     products:
       - environment: [lts, dev]
         tag: [latest]
@@ -343,7 +400,25 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # ~9 of the MFSDP v2 job's ~33 minutes; split out to keep each job near 25 min.
+  - test_case: [tests/unit_tests/distributed/mfsdp_v2/test_mcore_hybrid.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/distributed/mfsdp_v2/**/*.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  # One file takes ~31 of the a2a_overlap job's ~44 minutes: split out, and `shards: 2` runs
+  # it as two jobs, split by pytest node id.
+  - test_case: [tests/unit_tests/a2a_overlap/test_schedule_chunk_1f1b.py]
+    shards: 2
     products:
       - environment: [lts, dev]
         tag: [latest]
@@ -382,6 +457,17 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # training/ (~8.7 of the catch-all's ~24 minutes) runs on its own, so the catch-all job
+  # drops to ~16 min. fusions/ stays there: alone, test_fused_mhc_kernels.py recompiles its
+  # kernels (10 min vs 1.6 there).
+  - test_case: [tests/unit_tests/training/**/*.py]
+    products:
+      # tag: [latest] only: legacy CI refs (core_r0.14.0) have no tests/unit_tests/training/.
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   # determinism/perf is in its own dedicated recipe (determinism-perf.yaml) —
   # the perf bucket wraps pytest in nsys for per-NVTX-range attribution and
   # can't share the generic ``run_ci_test.sh`` invocation used here.
@@ -400,6 +486,24 @@ products:
         n_repeat: [1]
         time_limit: [1800]
   - test_case: [tests/unit_tests/transformer/test_multi_token_prediction.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest, legacy]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  # The mHC training-parity files run many DDP iterations per case. Under the
+  # transformer bucket's non-blocking NCCL communicators they hang intermittently
+  # in the watchdog's NCCL error polling (#7744), so they run on their own with
+  # blocking communicators.
+  - test_case: [tests/unit_tests/transformer/test_mhc_full_iteration_training.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest, legacy]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/transformer/test_mhc_te_pipeline_training.py]
     products:
       - environment: [lts, dev]
         tag: [latest, legacy]
