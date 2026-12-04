@@ -6036,6 +6036,22 @@ class TransformerConfig(ModelParallelConfig):
         cp_layout_conversion_required = is_gated_delta_net_variant(
             self.experimental_attention_variant
         )
+        if (
+            (self.context_parallel_size > 1 or self.dynamic_context_parallel)
+            and graph_captures_attention
+            and cp_layout_conversion_required
+            and self.linear_cp_mode == "chunkwise"
+        ):
+            raise ValueError(
+                "CUDA graph capture that includes attention is not supported with GDN/KDA "
+                "chunkwise context parallelism (linear_cp_mode='chunkwise', "
+                f"cp_partition_mode={self.cp_partition_mode!r}, "
+                f"cuda_graph_impl={self.cuda_graph_impl!r}, "
+                f"cuda_graph_modules={self.cuda_graph_modules!r}): FLA's chunkwise CP training "
+                "kernels rely on host-side document boundary flags for convolution halos and "
+                "recurrent state exchange, which cannot safely replay changing pack layouts. "
+                "Use linear_cp_mode='headwise', disable attention capture, or disable CUDA graphs."
+            )
         # (dsa_cp_balance_indexer does NOT belong in this predicate: the balanced DSA
         # indexer operates natively on the contiguous layout and performs no
         # module-local THD CP layout conversion.)

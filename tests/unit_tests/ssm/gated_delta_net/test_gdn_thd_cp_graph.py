@@ -166,10 +166,9 @@ def _global_result(local, ownership, cp):
 @pytest.mark.parametrize(
     'backend,mode,size',
     [
-        pytest.param('fla', 'chunkwise', 2, id='A'),
-        pytest.param('fla', 'headwise', 2, id='B'),
-        pytest.param('transformer_engine', 'headwise', 2, id='C'),
-        pytest.param('fla', 'headwise', 1, id='CP1'),
+        pytest.param('fla', 'headwise', 2, id='fla-headwise-cp2'),
+        pytest.param('transformer_engine', 'headwise', 2, id='te-headwise-cp2'),
+        pytest.param('fla', 'headwise', 1, id='fla-cp1'),
     ],
 )
 def test_gdn_thd_replay(backend, mode, size):
@@ -274,6 +273,30 @@ def test_reject_headwise_contiguous(backend):
             linear_cp_mode='headwise',
             cp_partition_mode='contiguous',
             sequence_packing_scheduler='dp_balanced',
+            max_seqlen_per_dp_cp_rank=_T // 2,
+        )
+
+
+@pytest.mark.parametrize(
+    'cuda_graph_impl,cuda_graph_modules',
+    [
+        pytest.param('transformer_engine', ['attn'], id='te-attn'),
+        pytest.param('local', ['attn'], id='local-attn'),
+        pytest.param('full_iteration', [], id='full-iter'),
+    ],
+)
+def test_reject_chunkwise_cp_cuda_graph(cuda_graph_impl, cuda_graph_modules):
+    with pytest.raises(
+        ValueError, match='not supported with GDN/KDA chunkwise context parallelism'
+    ):
+        _make_gdn_config(
+            context_parallel_size=2,
+            gdn_kernel_backend='fla',
+            linear_cp_mode='chunkwise',
+            cp_partition_mode='zigzag',
+            linear_cp_layout='contiguous',
+            cuda_graph_impl=cuda_graph_impl,
+            cuda_graph_modules=cuda_graph_modules,
             max_seqlen_per_dp_cp_rank=_T // 2,
         )
 
