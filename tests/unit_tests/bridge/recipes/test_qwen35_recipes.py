@@ -124,6 +124,8 @@ def test_recipe_validates_serializes_and_finalizes(recipe, tmp_path, monkeypatch
     assert transformer.linear_attention_freq == [int(symbol == "G") for symbol in main_pattern]
     assert transformer.moe_layer_freq == [int(symbol == "E") for symbol in main_pattern]
     assert transformer.max_seq_length_per_sample == restored.data.dataset.sequence_length
+    # Transformer Engine CUDA graphs need the TE RNG tracker; finalization turns it on.
+    assert restored.rng.te_rng_tracker and transformer.use_te_rng_tracker
     assert restored.data.dataset_type is MockGPTDataset
     assert restored.optimizer.params_dtype is torch.bfloat16
     assert restored.ddp.overlap_param_gather == restored.optimizer.overlap_param_gather
