@@ -678,27 +678,21 @@ class FsdpParameterGroup:
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
 
     def copy_partial_gradients(self) -> None:
-        """Pack full local gradients on compute into the reduce-scatter input buffer.
-
-        With fuse_wgrad_accumulation, TE has already written the fused weight gradients, so add
-        the gradients autograd returned (e.g. biases and LayerNorm weights) and drop main_grad.
-        """
+        """Copy autograd gradients into the reduce-scatter input. TE writes fused weights directly."""
         partial_grad = self.partial_grad
         assert partial_grad is not None
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             parameter = fsdp_parameter.unsharded
             if self.fuse_wgrad_accumulation:
                 del parameter.main_grad
-                if parameter.grad is not None:
-                    # Fusion is tracked per group. A TE linear weight can write to main_grad
-                    # while its bias still receives its gradient through autograd.
-                    partial_grad.get_tensor_view(index).add_(parameter.grad)
-            else:
-                if parameter.grad is None:
+            if parameter.grad is None:
+                if not self.fuse_wgrad_accumulation:
                     raise RuntimeError(
                         f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
                     )
-                partial_grad.get_tensor_view(index).copy_(parameter.grad)
+                continue
+
+            partial_grad.get_tensor_view(index).copy_(parameter.grad)
             parameter.grad = None
 
     def accumulate_local_gradients(self) -> None:
@@ -710,11 +704,11 @@ class FsdpParameterGroup:
         assert self.main_grad is not None
         if self.fuse_wgrad_accumulation:
             # Include ordinary gradients before restoring the scaled accumulator.
-            for index, fsdp_parameter in enumerate(self.fsdp_parameters):
+            for fsdp_parameter in self.fsdp_parameters:
                 parameter = fsdp_parameter.unsharded
-                del parameter.main_grad
                 if parameter.grad is not None:
-                    self.main_grad.get_tensor_view(index).add_(parameter.grad)
+                    parameter.main_grad.add_(parameter.grad)
+                del parameter.main_grad
             if self.grad_scale != 1:
                 self.main_grad.local_buffer.mul_(self.grad_scale)
             return
