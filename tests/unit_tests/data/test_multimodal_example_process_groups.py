@@ -19,10 +19,11 @@ import torch
 
 from megatron.core import process_groups_config, tensor_parallel
 from megatron.core.distributed import DistributedDataParallelConfig
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import ProcessGroupCollection, ProcessGroupFallbackWarning
+from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models import LLaVAModelConfig
-from tests.unit_tests.test_utilities import forbid_global_process_groups
+from tests.unit_tests.test_utilities import Utils, forbid_global_process_groups
 
 _MULTIMODAL_DIR = Path(__file__).resolve().parents[3] / "examples" / "multimodal"
 
@@ -325,3 +326,97 @@ def test_forward_step_passes_the_model_groups(train, monkeypatch):
 
     assert batch_groups == [pg_collection]
     assert loss_function.keywords["pg_collection"] is pg_collection
+
+
+def test_internvit_rms_norm_without_tp_group_warns_and_reads_the_global_group(monkeypatch):
+    """A norm built without tp_group reads the global one, with a warning, once it needs it."""
+    pytest.importorskip("transformer_engine")
+    from examples.multimodal.nvlm import internvit
+
+    monkeypatch.setattr(process_groups_config, "_warned_global_process_group_fallbacks", set())
+    global_tp_group = _Group(0, 2)
+    monkeypatch.setattr(internvit, "get_tensor_model_parallel_group", lambda: global_tp_group)
+    config = TransformerConfig(
+        num_layers=1, hidden_size=64, num_attention_heads=8, use_cpu_initialization=True
+    )
+    norm = internvit.InternViTRMSNorm(config=config, hidden_size=64)
+
+    assert norm.tp_group is None
+    with pytest.warns(
+        ProcessGroupFallbackWarning, match="InternViTRMSNorm was called without `tp_group`"
+    ):
+        assert norm._resolve_tp_group() is global_tp_group
+    assert norm.tp_group is global_tp_group
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.skipif(Utils.world_size % 2 != 0, reason="needs an even world size")
+@pytest.mark.parametrize("grid_pg_collection", [{"tp": 2}], indirect=True)
+def test_internvit_attention_builds_its_layers_on_the_attention_tp_group(grid_pg_collection):
+    pytest.importorskip("transformer_engine")
+    from examples.multimodal.nvlm.internvit import get_internvit_layer_spec
+
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=8,
+        qk_layernorm=True,
+        tensor_model_parallel_size=2,
+        use_cpu_initialization=True,
+    )
+    attention_spec = get_internvit_layer_spec(use_te=False).submodules.self_attention
+
+    # The global grid is not initialized. The guard also fails a warned fallback to it, which
+    # would otherwise return None groups.
+    with forbid_global_process_groups():
+        attention = build_module(
+            attention_spec, config=config, layer_number=1, pg_collection=grid_pg_collection
+        )
+
+    assert attention.linear_qkv.tp_group is grid_pg_collection.tp
+    assert attention.q_layernorm.tp_group is grid_pg_collection.tp
+    assert attention.k_layernorm.tp_group is grid_pg_collection.tp
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.skipif(Utils.world_size % 2 != 0, reason="needs an even world size")
+@pytest.mark.parametrize("grid_pg_collection", [{"tp": 2}], indirect=True)
+@pytest.mark.filterwarnings(
+    "error::megatron.core.process_groups_config.ProcessGroupFallbackWarning"
+)
+def test_internvit_layer_checkpoints_its_norms_over_the_layer_tp_group(
+    grid_pg_collection, monkeypatch
+):
+    pytest.importorskip("transformer_engine")
+    from examples.multimodal.nvlm.internvit import get_internvit_layer_spec
+
+    monkeypatch.setattr(process_groups_config, "_warned_global_process_group_fallbacks", set())
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=8,
+        qk_layernorm=True,
+        tensor_model_parallel_size=2,
+        use_cpu_initialization=True,
+    )
+
+    # The global grid is not initialized. The guard also fails a warned fallback to it, which
+    # would otherwise return None groups.
+    with forbid_global_process_groups():
+        layer = build_module(
+            get_internvit_layer_spec(use_te=False),
+            config=config,
+            layer_number=1,
+            pg_collection=grid_pg_collection,
+        )
+        sharded_state_dict = layer.sharded_state_dict(
+            prefix="layer.", metadata={"dp_cp_group": grid_pg_collection.dp_cp}
+        )
+
+    assert layer.input_layernorm.tp_group is grid_pg_collection.tp
+    assert layer.pre_mlp_layernorm.tp_group is grid_pg_collection.tp
+    # The norm weights are replicated over the layer's tensor-parallel group.
+    tp_rank = grid_pg_collection.tp.rank()
+    for name in ("input_layernorm", "pre_mlp_layernorm"):
+        weight = sharded_state_dict[f"layer.{name}.weight"]
+        assert weight.replica_id[1] == tp_rank

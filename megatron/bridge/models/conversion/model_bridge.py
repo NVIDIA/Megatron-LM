@@ -90,6 +90,7 @@ from megatron.bridge.utils import fusions
 from megatron.bridge.utils.activation_map import ACTIVATION_FUNC_MAP
 from megatron.core import parallel_state
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
+from megatron.core.process_groups_config import global_process_group_fallback
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core.utils import get_pg_size
@@ -370,44 +371,78 @@ def _get_pg_collection_from_model(megatron_model: MegatronModule | List[Megatron
     return getattr(unwrapped, "pg_collection", None)
 
 
+def _registered_group(name: str):
+    """Return the ``name`` group of the registered process groups, or None if there is none."""
+    registered = parallel_state.get_registered_process_groups()
+    return getattr(registered, name, None) if registered is not None else None
+
+
+def _global_grid_fallback(owner: str):
+    """Warn that ``owner`` reads the global grid because no process groups were found."""
+    return global_process_group_fallback(
+        owner, "megatron_model.pg_collection", deprecated_in="0.21", removed_in="0.23"
+    )
+
+
 def _get_pp_group(megatron_model: MegatronModule | List[MegatronModule] | None):
-    """Return the pipeline-parallel group, preferring the model's pg_collection."""
+    """Return the pipeline-parallel group of the model's pg_collection.
+
+    Without one, the registered process groups are used. Reading the global grid when no groups
+    are registered is deprecated and warns.
+    """
     pg = _get_pg_collection_from_model(megatron_model)
     pp_group = getattr(pg, "pp", None) if pg is not None else None
+    if pp_group is None:
+        pp_group = _registered_group("pp")
     if pp_group is not None:
         return pp_group
-    return parallel_state.get_pipeline_model_parallel_group()
+    with _global_grid_fallback("_get_pp_group"):
+        return parallel_state.get_pipeline_model_parallel_group()
 
 
 def _get_pp_rank(megatron_model: MegatronModule | List[MegatronModule] | None) -> int:
-    """Return the pipeline-parallel rank, preferring the model's pg_collection."""
+    """Return the pipeline-parallel rank in the group that ``_get_pp_group`` returns."""
     pg = _get_pg_collection_from_model(megatron_model)
     pp_group = getattr(pg, "pp", None) if pg is not None else None
+    if pp_group is None:
+        pp_group = _registered_group("pp")
     if pp_group is not None:
         return torch.distributed.get_rank(group=pp_group)
-    return parallel_state.get_pipeline_model_parallel_rank()
+    with _global_grid_fallback("_get_pp_rank"):
+        return parallel_state.get_pipeline_model_parallel_rank()
 
 
 def _get_embedding_group(megatron_model: MegatronModule | List[MegatronModule] | None):
-    """Return the embedding group, preferring the model's pg_collection."""
+    """Return the embedding group of the model's pg_collection, else of the registered groups.
+
+    Reading the global grid when neither sets one is deprecated and warns.
+    """
     pg = _get_pg_collection_from_model(megatron_model)
     embd_group = getattr(pg, "embd", None) if pg is not None else None
+    if embd_group is None:
+        embd_group = _registered_group("embd")
     if embd_group is not None:
         return embd_group
-    return parallel_state.get_embedding_group()
+    with _global_grid_fallback("_get_embedding_group"):
+        return parallel_state.get_embedding_group()
 
 
 def _get_ep_group(megatron_model: MegatronModule | List[MegatronModule] | None):
-    """Return the expert-parallel group, preferring the model's pg_collection.
+    """Return the expert-parallel group of the model's pg_collection, else of the registered groups.
 
     Returns ``None`` if the model has a ``pg_collection`` whose ``ep`` is ``None``
     (typical for dense models in the decentralized PG path), so callers must
-    treat ``None`` as "EP size 1".
+    treat ``None`` as "EP size 1". Reading the global grid when no groups are
+    registered is deprecated and warns.
     """
     pg = _get_pg_collection_from_model(megatron_model)
     if pg is not None:
         return getattr(pg, "ep", None)
-    return parallel_state.get_expert_model_parallel_group()
+    registered = parallel_state.get_registered_process_groups()
+    if registered is not None:
+        return registered.ep
+    with _global_grid_fallback("_get_ep_group"):
+        return parallel_state.get_expert_model_parallel_group()
 
 
 def _megatron_local_name_to_global(
