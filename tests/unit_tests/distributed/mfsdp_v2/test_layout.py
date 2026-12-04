@@ -2,6 +2,8 @@
 
 """Unit tests for Megatron-FSDP global layout metadata."""
 
+import weakref
+
 import pytest
 import torch
 from torch.distributed.device_mesh import init_device_mesh
@@ -181,16 +183,29 @@ def test_get_local_range_rejects_mesh_size_mismatch(distributed_setup):
         [torch.Size((4, 4)), torch.Size((2, 4))], dp_size=2
     )
     assert layout.rank_to_offset == (0, 12)
-    assert layout.get_local_range(mesh, [Replicate()]) == Range(0, 24)
+    assert layout.get_local_range(mesh, (Replicate(),)) == Range(0, 24)
     with pytest.raises(ValueError, match="built for 2 shards"):
-        layout.get_local_range(mesh, [RowAtomic()])
+        layout.get_local_range(mesh, (RowAtomic(),))
 
     # A layout planned for more shards than the mesh has ranks hands each rank a
     # contiguous run of segments, matching the original uniform split.
     layout = layout_builder.build_for_row_atomic([torch.Size((8, 4))], dp_size=8)
     assert layout.rank_to_offset == tuple(range(0, 32, 4))
     rank = mesh.get_local_rank(0)
-    assert layout.get_local_range(mesh, [RowAtomic()]) == Range(rank * 8, 8)
+    assert layout.get_local_range(mesh, (RowAtomic(),)) == Range(rank * 8, 8)
+
+
+def test_rank_range_lookup_does_not_keep_layout_or_mesh_alive(distributed_setup):
+    """Release the layout and mesh after populating the rank range cache."""
+    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
+    layout = GlobalLayout([(4,)], [0], 4, [0])
+    assert layout.get_local_range(mesh, (Replicate(),)) == Range(0, 4)
+
+    layout_ref = weakref.ref(layout)
+    mesh_ref = weakref.ref(mesh)
+    del layout, mesh
+    assert layout_ref() is None
+    assert mesh_ref() is None
 
 
 def test_get_tensor_range():
