@@ -86,6 +86,18 @@ def _build_csa_submodule(spec, *args, **kwargs):
     return spec(*args, **kwargs)
 
 
+def csa_indexer_rotates_qk(config) -> bool:
+    """Whether the CSA indexer applies the Hadamard rotation to its query and compressed key.
+
+    The rotation is orthonormal and the indexer consumes q and k only through ``q @ k^T``, so
+    it is a no-op in exact arithmetic and only spreads outliers ahead of FP8/MXFP8 quantization.
+    ``csa_indexer_skip_bf16_hadamard`` drops it for the BF16 indexer. Every indexer path reads
+    this one predicate so that q and k are always rotated, or not, together.
+    """
+    skip = getattr(config, "csa_indexer_skip_bf16_hadamard", False)
+    return not (skip and getattr(config, "dsa_indexer_precision", "bf16") == "bf16")
+
+
 def _pool_compressor_values(kv, score, output_dtype):
     """Pool compressor groups using FP32 accumulation before casting the result."""
     weights = torch.softmax(score, dim=1, dtype=torch.float32)
@@ -1798,13 +1810,16 @@ class CSAIndexer(MegatronModule):
                 name=(name + ".linear_weights_proj") if name is not None else None,
             )
 
-        # Own compressor (smaller head_dim, with Hadamard rotation)
+        # Hadamard rotation of q and of the compressed k; always both or neither.
+        self.rotate_qk = csa_indexer_rotates_qk(config)
+
+        # Own compressor (smaller head_dim, with the Hadamard rotation when enabled)
         self.compressor = _build_csa_submodule(
             submodules.compressor,
             config=config,
             compress_ratio=compress_ratio,
             head_dim=self.index_head_dim,
-            rotate=True,
+            rotate=self.rotate_qk,
             rotary_pos_emb=rotary_pos_emb,
             pg_collection=pg_collection,
             name=(name + ".compressor") if name is not None else None,
@@ -1880,7 +1895,8 @@ class CSAIndexer(MegatronModule):
             cu_seqlens=cu_seqlens_q,
             max_seqlen_rope=max_seqlen_rope,
         )
-        q = rotate_activation(q)
+        if self.rotate_qk:
+            q = rotate_activation(q)
 
         # K path: own compressor. SBHD returns ``k``; THD returns the
         # 2-tuple ``(k_thd, cu_seqlens_compressed)``.
@@ -3498,6 +3514,7 @@ class CompressedSparseAttention(MegatronModule):
         compact_indexer_predict = None
         ratio = self.compress_ratio
         indexer = self.indexer
+        indexer_rotate_qk = csa_indexer_rotates_qk(self.config)
         indexer_loss_coeff = self.config.dsa_indexer_loss_coeff or 0.0
         training_with_grad = self.training and torch.is_grad_enabled()
         reconstruct_kv_for_backward = (
@@ -3563,6 +3580,15 @@ class CompressedSparseAttention(MegatronModule):
                 # Layout precondition (contiguous) is enforced module-wide above:
                 # CompressedSparseAttention raises for any CP run whose
                 # PackedSeqParams.cp_partition_mode is not "contiguous".
+
+                # On this path the indexer Q (here and in the balanced indexer) and the indexer
+                # compressor's K are produced separately; their Hadamard rotations must agree.
+                if indexer.compressor.rotate != indexer_rotate_qk:
+                    raise RuntimeError(
+                        "CSA THD CP indexer: the indexer compressor's Hadamard rotation "
+                        f"({indexer.compressor.rotate}) disagrees with the query rotation "
+                        f"({indexer_rotate_qk})."
+                    )
 
                 nvtx_range_push("dsv4_cp_indexer_k_compressor")
                 indexer_compressed_local, _ = indexer.compressor._forward_thd_cp(
@@ -3672,7 +3698,8 @@ class CompressedSparseAttention(MegatronModule):
                             global_start,
                             self.config,
                         )
-                    q_indexer_cp = rotate_activation(q_indexer_cp)
+                    if indexer_rotate_qk:
+                        q_indexer_cp = rotate_activation(q_indexer_cp)
                 weights_indexer_cp, _ = indexer.linear_weights_proj(indexer_x)
                 weights_indexer_cp = weights_indexer_cp.squeeze(1) * (indexer.index_n_heads**-0.5)
                 nvtx_range_pop("dsv4_cp_indexer_q_weights")
