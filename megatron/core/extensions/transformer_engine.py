@@ -33,7 +33,6 @@ from megatron.core.ops.norm.torch_norm import LayerNormInterface
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.parallel_state import (
     TeardownStage,
-    get_amax_reduction_group,
     get_context_parallel_group,
     get_hierarchical_context_parallel_groups,
     get_tensor_model_parallel_group,
@@ -44,6 +43,7 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     amax_reduction_group,
     resolve_gtp_remat_group,
+    resolve_process_groups,
     warn_global_process_group_fallback,
 )
 from megatron.core.quantization.quant_config import QuantizationConfig
@@ -485,16 +485,23 @@ def _get_fp8_model_init_for_quant_params(qparams: TEQuantizationParams | None, t
 
 
 def _get_fp8_autocast_for_quant_recipe(
-    qrecipe: TEQuantizationRecipe, *, pg_collection: Optional[ProcessGroupCollection] = None
+    qrecipe: TEQuantizationRecipe,
+    *,
+    owner: str,
+    pg_collection: Optional[ProcessGroupCollection] = None,
 ):
     """Return the autocast context that applies a per-module quantization recipe.
 
     Args:
         qrecipe: Recipe of the module.
+        owner: Name of the module class, used in the warning when ``pg_collection`` is omitted.
         pg_collection: Process groups of the model that owns the module. A quantized autocast
             reduces amaxes over ``amax_reduction_group(pg_collection, qrecipe.tp_only_amax_red)``.
-            When omitted, it uses the global amax reduction group of ``parallel_state`` if model
-            parallelism is initialized, and passes no group otherwise.
+            Omitting it is deprecated and emits a ``ProcessGroupFallbackWarning``: the autocast
+            then uses the global amax reduction group of ``parallel_state``, and raises
+            ``ValueError`` if an initialized ``parallel_state`` has none. When ``parallel_state``
+            is not initialized, it passes no group, which Transformer Engine reads as its default
+            group.
     """
     if FP8GlobalStateManager.is_fp8_enabled():
         if not qrecipe.override_quantized_autocast:
@@ -509,12 +516,21 @@ def _get_fp8_autocast_for_quant_recipe(
     else:
         if pg_collection is not None:
             amax_group = amax_reduction_group(pg_collection, qrecipe.tp_only_amax_red)
-        elif model_parallel_is_initialized():
-            amax_group = get_amax_reduction_group(
-                with_context_parallel=True, tp_only_amax_red=qrecipe.tp_only_amax_red
-            )
         else:
-            amax_group = None
+            # Deprecated fallback for modules built without the model's groups.
+            global_groups = resolve_process_groups(
+                None,
+                owner=owner,
+                required=("tp_cp", "tp_dp_cp"),
+                deprecated_in="0.21",
+                removed_in="0.23",
+            )
+            # An initialized grid without the group is an error, as it is for a collection.
+            amax_group = (
+                amax_reduction_group(global_groups, qrecipe.tp_only_amax_red)
+                if model_parallel_is_initialized()
+                else None
+            )
         if (
             qrecipe.fp8_quantization_recipe == Fp8Recipe.custom
             or qrecipe.fp4_quantization_recipe == Fp4Recipe.custom
@@ -605,7 +621,7 @@ def _get_fused_linears_quant_context(linear_fc1, linear_fc2, what: str):
     if recipe is None:
         return nullcontext()
     return _get_fp8_autocast_for_quant_recipe(
-        recipe, pg_collection=getattr(linear_fc1, "_pg_collection", None)
+        recipe, owner=what, pg_collection=getattr(linear_fc1, "_pg_collection", None)
     )
 
 
@@ -613,6 +629,7 @@ def _get_fp8_autocast_for_quant_params(
     qparams: TEQuantizationParams | None,
     training: bool,
     *,
+    owner: str,
     pg_collection: Optional[ProcessGroupCollection] = None,
 ):
     """Return the autocast context for the training or evaluation recipe in ``qparams``.
@@ -620,13 +637,14 @@ def _get_fp8_autocast_for_quant_params(
     Args:
         qparams: Per-module quantization parameters, or None if the module has none.
         training: Whether the module is in training mode.
+        owner: Name of the module class; see ``_get_fp8_autocast_for_quant_recipe``.
         pg_collection: Process groups of the model that owns the module; see
             ``_get_fp8_autocast_for_quant_recipe``.
     """
     recipe = _get_fp8_autocast_recipe_for_quant_params(qparams, training)
     if recipe is None:
         return nullcontext()
-    return _get_fp8_autocast_for_quant_recipe(recipe, pg_collection=pg_collection)
+    return _get_fp8_autocast_for_quant_recipe(recipe, owner=owner, pg_collection=pg_collection)
 
 
 def _get_should_context_be_quantized_recipe(
@@ -1803,7 +1821,10 @@ class TELinear(te.pytorch.Linear):
         """Run TE's linear; inference padding wraps this before any caller-side TP reduction."""
         _is_first_microbatch = _resolve_is_first_microbatch(self)
         quant_context = _get_fp8_autocast_for_quant_params(
-            self.te_quant_params, self.training, pg_collection=self._pg_collection
+            self.te_quant_params,
+            self.training,
+            owner=type(self).__name__,
+            pg_collection=self._pg_collection,
         )
 
         with quant_context:
@@ -2080,7 +2101,10 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         """Forward."""
         _is_first_microbatch = _resolve_is_first_microbatch(self)
         quant_context = _get_fp8_autocast_for_quant_params(
-            self.te_quant_params, self.training, pg_collection=self._pg_collection
+            self.te_quant_params,
+            self.training,
+            owner=type(self).__name__,
+            pg_collection=self._pg_collection,
         )
 
         # FP32 residual connections pass the FP32 residual stream into this fused module, but
@@ -2104,7 +2128,12 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         """Sharding along axis 0, bias sharded"""
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
+        # Guard for cases metadata is not provided. A layer built with a collection supplies its
+        # GTP-inclusive DP x CP group, the group the global default stands for.
+        dp_cp_group = None
+        if self._pg_collection is not None:
+            dp_cp_group = self._pg_collection.dp_cp_gtp_remat or self._pg_collection.dp_cp
+        metadata = ensure_metadata_has_dp_cp_group(metadata, dp_cp_group)
         state_dict = self.state_dict(prefix="", keep_vars=True)
         return make_sharded_tensors_for_checkpoint(
             state_dict,
@@ -3561,7 +3590,10 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
             else:
                 _is_first_microbatch = _resolve_is_first_microbatch(self)
             quant_context = _get_fp8_autocast_for_quant_params(
-                self.te_quant_params, self.training, pg_collection=self._pg_collection
+                self.te_quant_params,
+                self.training,
+                owner=type(self).__name__,
+                pg_collection=self._pg_collection,
             )
 
             with quant_context:
