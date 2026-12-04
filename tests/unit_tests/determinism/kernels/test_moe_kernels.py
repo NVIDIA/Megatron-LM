@@ -8,7 +8,7 @@ and TE-fused), group-limited routing, the load-balancing aux loss (torch and TE-
 the router gating GEMM, and virtual-expert planning against a CPU oracle in eager and CUDA
 graphs. Module level: ``TopKRouter``, ``TEGroupedMLP`` / ``SequentialMLP`` on
 deliberately uneven expert loads (including an empty expert), a full ``MoELayer`` through
-the all-gather and all-to-all dispatchers (plus the flex/DeepEP dispatcher from
+the all-gather and all-to-all dispatchers (plus the flex DeepEP and HybridEP dispatchers from
 ``fused_a2a.py`` when the dependency and the GPUs are available), the megakernel branch of
 ``MoELayer`` with a stand-in backend that applies the layer's padding mask in MOK's route
 compaction (eager and CUDA graphs, no MOK needed), and the inference ``MoELayer`` through
@@ -77,7 +77,15 @@ HAVE_TE = moe_utils.HAVE_TE
 HAVE_TE_PERMUTE = HAVE_TE and moe_utils.fused_permute is not None
 HAVE_TE_ROUTER = HAVE_TE and is_te_min_version("2.7.0")
 HAVE_TE_DETERMINISTIC_AUX_LOSS = moe_utils.te_supports_deterministic_moe_aux_loss()
-from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_DEEP_EP_V2
+from megatron.core.transformer.moe import fused_a2a
+from megatron.core.transformer.moe.fused_a2a import (
+    HAVE_DEEP_EP,
+    HAVE_DEEP_EP_V2,
+    HAVE_HYBRIDEP,
+    reset_hybrid_ep_buffer,
+)
+
+HAVE_HYBRIDEP_CUSTOM_AG = HAVE_HYBRIDEP and fused_a2a._hybridep_supports_custom_allgather()
 
 NUM_TOKENS, HIDDEN, NUM_EXPERTS, TOPK = 16384, 2048, 64, 8
 
@@ -1022,6 +1030,7 @@ def _megakernel_moe_layer(monkeypatch):
 
 class TestMoEModules:
     def teardown_method(self, method):
+        reset_hybrid_ep_buffer()
         Utils.destroy_model_parallel()
 
     def _init(self, ep=1):
@@ -2135,6 +2144,25 @@ class TestMoEModules:
                 id="flex-deepepv2-ep2",
                 marks=pytest.mark.skipif(not HAVE_DEEP_EP_V2, reason="DeepEP v2 not installed"),
             ),
+            pytest.param(
+                "flex",
+                2,
+                {"moe_flex_dispatcher_backend": "hybridep"},
+                id="flex-hybridep-ep2",
+                marks=pytest.mark.skipif(not HAVE_HYBRIDEP, reason="HybridEP not installed"),
+            ),
+            pytest.param(
+                "flex",
+                2,
+                {
+                    "moe_flex_dispatcher_backend": "hybridep",
+                    "moe_hybridep_enable_custom_allgather": True,
+                },
+                id="flex-hybridep-custom-allgather-ep2",
+                marks=pytest.mark.skipif(
+                    not HAVE_HYBRIDEP_CUSTOM_AG, reason="HybridEP custom allgather not available"
+                ),
+            ),
         ],
     )
     def test_moe_layer_replays(self, dispatcher, ep, extra):
@@ -2167,7 +2195,7 @@ class TestMoEModules:
         with deterministic_algorithms(True):
             prev_fill = torch.utils.deterministic.fill_uninitialized_memory
             try:
-                if extra.get("moe_flex_dispatcher_backend") in ("deepep", "deepepv2"):
+                if extra.get("moe_flex_dispatcher_backend") in ("deepep", "deepepv2", "hybridep"):
                     # PyTorch memory-fill kernels can race with DeepEP communication.
                     torch.utils.deterministic.fill_uninitialized_memory = False
                 assert_module_replays_bit_exact(
