@@ -15,7 +15,7 @@ from megatron.core.fp4_utils import get_fp4_align_size
 from megatron.core.fp8_utils import get_fp8_align_size
 from megatron.core.inference.moe.sigmoid_topk import HAVE_TRITON as HAVE_SIGMOID_TOPK_KERNEL
 from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, sigmoid_topk_routing
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import ProcessGroupCollection, resolve_process_groups
 from megatron.core.tensor_parallel import (
     get_cuda_rng_tracker,
     get_data_parallel_rng_tracker_name,
@@ -1827,26 +1827,41 @@ def skip_routed_expert_padding(config: TransformerConfig) -> bool:
     return False
 
 
-# TODO(Hepteract): delete the usage of the global parallel_state.
-# Initialize process groups with the global parallel_state.
-def get_default_pg_collection() -> ProcessGroupCollection:
-    """Get the default process groups for MoE.
+# Process groups that MoELayer, its router and its token dispatchers read from the collection.
+MOE_LAYER_PROCESS_GROUPS = ("ep", "tp", "cp", "expt_tp", "tp_ep", "tp_cp", "tp_dp_cp")
+
+
+def get_default_pg_collection(
+    *, owner: str = "get_default_pg_collection"
+) -> ProcessGroupCollection:
+    """Get the default process groups for MoE from the global grid in ``parallel_state``.
+
+    This is the deprecated fallback for callers that do not pass the owning model's collection.
+    It emits a ``ProcessGroupFallbackWarning`` that names ``owner``, once per process. It sets
+    the fields in ``MOE_LAYER_PROCESS_GROUPS`` and the experts' data-parallel groups ``expt_dp``
+    and ``expt_dp_gtp_remat``; every other field stays unset.
+
+    Args:
+        owner: Name of the class or function whose caller omitted ``pg_collection``.
 
     Returns:
         ProcessGroupCollection: The default process groups for MoE.
+
+    Raises:
+        RuntimeError: ``parallel_state`` has not created one of these groups.
     """
-    pg_collection = ProcessGroupCollection()
-    pg_collection.ep = parallel_state.get_expert_model_parallel_group()
-    pg_collection.tp = parallel_state.get_tensor_model_parallel_group()
-    pg_collection.cp = parallel_state.get_context_parallel_group()
-    pg_collection.expt_tp = parallel_state.get_expert_tensor_parallel_group()
-    pg_collection.expt_dp = parallel_state.get_expert_data_parallel_group(with_gtp_remat=False)
-    pg_collection.expt_dp_gtp_remat = parallel_state.get_expert_data_parallel_group(
-        check_initialized=False
+    pg_collection = resolve_process_groups(
+        None,
+        owner=owner,
+        required=MOE_LAYER_PROCESS_GROUPS + ("expt_dp", "expt_dp_gtp_remat"),
+        deprecated_in="0.21",
+        removed_in="0.23",
     )
-    pg_collection.tp_ep = parallel_state.get_expert_tensor_and_model_parallel_group()
-    pg_collection.tp_cp = parallel_state.get_tensor_and_context_parallel_group()
-    pg_collection.tp_dp_cp = parallel_state.get_tensor_and_data_parallel_group(
-        with_context_parallel=True
-    )
+    # The shim returns None for a group that parallel_state has not created.
+    missing = [name for name, group in vars(pg_collection).items() if group is None]
+    if missing:
+        raise RuntimeError(
+            f"{owner} was called without pg_collection, and parallel_state has not created the "
+            f"{', '.join(missing)} groups. Pass the owning model's process groups."
+        )
     return pg_collection
