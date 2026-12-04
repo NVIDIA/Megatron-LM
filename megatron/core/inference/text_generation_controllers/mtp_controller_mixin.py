@@ -258,7 +258,7 @@ class MTPControllerMixin:
         if dispatcher is None:
             return
         if self._sp_enabled:
-            max_rows = -(-max_rows // self._tp_size)
+            max_rows = round_up_to_nearest_multiple(max_rows, self._tp_size) // self._tp_size
         # At least the one row of a dummy commit forward, at most the dispatcher's buffer slot.
         dispatcher.update_metadata(
             min(max(max_rows, 1), NVLSAllGatherVDispatcher._per_rank_worst_case_token_count)
