@@ -499,8 +499,8 @@ def test_communication_stream_assignment(
 def test_each_mesh_gets_its_own_inner_reduction_stream(distributed_setup):
     """Units on different meshes reduce inner gradients on separate streams."""
     world_size = distributed_setup.world_size
-    if world_size < 2 or world_size % 2:
-        pytest.skip("Requires an even number of ranks for a second, smaller mesh.")
+    if world_size < 4 or world_size % 2:
+        pytest.skip("Requires at least four ranks and an even world size for distinct meshes.")
     device = distributed_setup.device
     full_mesh = init_device_mesh(device.type, (world_size,))
     half_mesh = init_device_mesh(device.type, (world_size // 2, 2), mesh_dim_names=("a", "b"))["b"]
