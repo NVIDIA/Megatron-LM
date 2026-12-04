@@ -309,7 +309,7 @@ class MLP(MegatronModule):
                 intermediate_parallel = intermediate_parallel * per_token_scale.unsqueeze(-1)
                 intermediate_parallel = intermediate_parallel.to(original_dtype)
         elif self.config.bias_activation_fusion:
-            if per_token_scale is not None:
+            if per_token_scale is not None and not is_tanh_gelu(self.activation_func):
                 if self.activation_func == F.silu and self.config.gated_linear_unit:
                     # dtype is handled inside the fused kernel
                     intermediate_parallel = weighted_bias_swiglu_impl(
@@ -332,7 +332,8 @@ class MLP(MegatronModule):
                     )
                 else:
                     raise ValueError(
-                        "Only support fusion of swiglu and quick_gelu with per_token_scale in MLP."
+                        "Only support fusion of swiglu, quick_gelu and tanh-approximate gelu with "
+                        "per_token_scale in MLP."
                     )
             else:
                 if self.activation_func == F.gelu or is_tanh_gelu(self.activation_func):
@@ -357,6 +358,12 @@ class MLP(MegatronModule):
                     )
                 else:
                     raise ValueError("Only support fusion of gelu and swiglu")
+                if per_token_scale is not None:
+                    # The fused GELU kernels take no router weights, so they are applied after the
+                    # activation, as on the unfused path.
+                    original_dtype = intermediate_parallel.dtype
+                    intermediate_parallel = intermediate_parallel * per_token_scale.unsqueeze(-1)
+                    intermediate_parallel = intermediate_parallel.to(original_dtype)
         else:
             if bias_parallel is not None:
                 intermediate_parallel = intermediate_parallel + bias_parallel

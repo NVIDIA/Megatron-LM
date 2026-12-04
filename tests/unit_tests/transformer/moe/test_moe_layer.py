@@ -4,17 +4,22 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 import megatron.core.transformer.moe.moe_layer as moe_layer_module
+from megatron.core.activations import fast_gelu
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_decoder_block_spec,
     get_gpt_layer_local_submodules,
     get_gpt_layer_with_transformer_engine_submodules,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer import mlp as mlp_module
 from megatron.core.transformer.cuda_graphs import _set_capture_end, _set_capture_start
 from megatron.core.transformer.enums import CudaGraphModule
-from megatron.core.transformer.moe.experts import TEGroupedMLP
+from megatron.core.transformer.moe import experts as experts_module
+from megatron.core.transformer.moe import shared_experts as shared_experts_module
+from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
 from megatron.core.transformer.spec_utils import get_submodules
@@ -861,3 +866,125 @@ class TestMoELayerRecompute:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+class TestTanhGeluFusionMoELayer:
+    """A MoE layer with tanh-approximate gelu gives the same output and gradients with
+    bias_activation_fusion as without. The routed experts run the fused bias-GELU kernels
+    and apply the router weights after them; with grouped GEMM, FC1 adds its bias in the GEMM,
+    so a non-gated gelu has nothing to fuse and runs unfused. The shared expert runs
+    MLP.forward, or its own activation when it overlaps with the token dispatch."""
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @staticmethod
+    def _build(
+        grouped_gemm,
+        gated_linear_unit,
+        add_bias_linear,
+        shared_expert_overlap,
+        bias_activation_fusion,
+        activation_func=fast_gelu,
+    ):
+        _set_random_seed(seed_=123, data_parallel_random_init=False)
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=16,
+            num_attention_heads=4,
+            num_moe_experts=4,
+            moe_ffn_hidden_size=32,
+            # Shared experts do not take linear biases.
+            moe_shared_expert_intermediate_size=None if add_bias_linear else 32,
+            moe_shared_expert_overlap=shared_expert_overlap,
+            moe_router_topk=2,
+            moe_router_load_balancing_type="none",
+            moe_token_dispatcher_type="alltoall",
+            moe_grouped_gemm=grouped_gemm,
+            activation_func=activation_func,
+            gated_linear_unit=gated_linear_unit,
+            add_bias_linear=add_bias_linear,
+            bias_activation_fusion=bias_activation_fusion,
+            use_cpu_initialization=True,
+        )
+        # Without grouped GEMM the experts are a SequentialMLP of Transformer Engine linears:
+        # SequentialMLP adds the FC2 bias in place, and the local RowParallelLinear returns a view
+        # that autograd does not let it modify.
+        submodules = get_submodules(
+            get_gpt_layer_with_transformer_engine_submodules(
+                num_experts=4, moe_grouped_gemm=grouped_gemm
+            ).mlp
+        )
+        return MoELayer(config, submodules).cuda()
+
+    @pytest.mark.parametrize("grouped_gemm", [False, True])
+    @pytest.mark.parametrize(
+        "gated_linear_unit, add_bias_linear, shared_expert_overlap",
+        [(True, False, False), (True, False, True), (True, True, False), (False, True, False)],
+    )
+    def test_fused_matches_unfused(
+        self, monkeypatch, grouped_gemm, gated_linear_unit, add_bias_linear, shared_expert_overlap
+    ):
+        if not is_te_min_version("1.7.0.dev0"):
+            pytest.skip("Expert with TE Linear is only supported in TE 1.7.0 and later.")
+        Utils.initialize_model_parallel(1, 1)
+        calls = {}
+        for module in (mlp_module, experts_module, shared_experts_module):
+            for name in ("bias_gelu_impl", "bias_geglu_impl"):
+                if hasattr(module, name):
+                    recorder = Mock(wraps=getattr(module, name))
+                    monkeypatch.setattr(module, name, recorder)
+                    calls[module.__name__.rsplit(".", 1)[-1], name] = recorder
+
+        args = (grouped_gemm, gated_linear_unit, add_bias_linear, shared_expert_overlap)
+        fused = self._build(*args, True)
+        unfused = self._build(*args, False)
+        unfused.load_state_dict(fused.state_dict())
+        assert isinstance(fused.experts, TEGroupedMLP if grouped_gemm else SequentialMLP)
+
+        torch.manual_seed(0)
+        hidden_states = torch.randn(8, 2, 16, device="cuda")
+        grad_output = torch.randn(8, 2, 16, device="cuda")
+        fused_in = hidden_states.clone().requires_grad_()
+        unfused_in = hidden_states.clone().requires_grad_()
+
+        fused_out, _ = fused(fused_in)
+        kernel = "bias_geglu_impl" if gated_linear_unit else "bias_gelu_impl"
+        # Each of the four SequentialMLP experts and the shared expert is an MLP.
+        shared_mlp_forward = not add_bias_linear and not shared_expert_overlap
+        mlp_calls = (0 if grouped_gemm else 4) + (1 if shared_mlp_forward else 0)
+        assert calls["mlp", kernel].call_count == mlp_calls
+        assert calls["shared_experts", kernel].call_count == (1 if shared_expert_overlap else 0)
+        if grouped_gemm:
+            routed_calls = calls["experts", "bias_geglu_impl"].call_count
+            assert routed_calls == (1 if gated_linear_unit else 0)
+        for recorder in calls.values():
+            recorder.reset_mock()
+        unfused_out, _ = unfused(unfused_in)
+        assert all(recorder.call_count == 0 for recorder in calls.values())
+        torch.testing.assert_close(fused_out, unfused_out, rtol=1e-5, atol=1e-5)
+
+        fused_out.backward(grad_output)
+        unfused_out.backward(grad_output)
+        torch.testing.assert_close(fused_in.grad, unfused_in.grad, rtol=1e-5, atol=1e-5)
+        unfused_params = dict(unfused.named_parameters())
+        for name, param in fused.named_parameters():
+            if param.grad is None:
+                assert unfused_params[name].grad is None, name
+                continue
+            torch.testing.assert_close(
+                param.grad, unfused_params[name].grad, rtol=1e-5, atol=1e-5, msg=name
+            )
+
+    @pytest.mark.parametrize("grouped_gemm", [False, True])
+    def test_exact_gelu_routed_experts_raise(self, grouped_gemm):
+        """The fused kernels compute the tanh approximation, so the routed experts reject exact
+        F.gelu under the fusion instead of changing its activation."""
+        if not is_te_min_version("1.7.0.dev0"):
+            pytest.skip("Expert with TE Linear is only supported in TE 1.7.0 and later.")
+        Utils.initialize_model_parallel(1, 1)
+        layer = self._build(grouped_gemm, True, False, False, True, activation_func=F.gelu)
+        hidden_states = torch.randn(8, 2, 16, device="cuda")
+        with pytest.raises(ValueError, match="tanh-approximate gelu"):
+            layer(hidden_states)
