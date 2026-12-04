@@ -152,6 +152,10 @@ def test_recipe_keeps_bridge_convergence_settings(
     assert optimizer.main_params_dtype is torch.float32
     assert optimizer.main_grads_dtype is torch.bfloat16
     assert optimizer.exp_avg_dtype is optimizer.exp_avg_sq_dtype is torch.bfloat16
+    # FP8 is off; with Bridge's recipe name Megatron Core keeps the FP32 main params and
+    # gradients (under "delayed", Transformer Engine's Adam would, with BF16 gradients).
+    assert model.fp8 is None and optimizer.fp8_recipe == model.fp8_recipe == "tensorwise"
+    assert not optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8
     assert not cfg.ddp.grad_reduce_in_fp32
 
     assert model.init_method_std == 0.02

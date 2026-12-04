@@ -212,6 +212,10 @@ def deepseek_v3_pretrain_1024gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.model.bf16 = True
     cfg.model.params_dtype = torch.bfloat16
     cfg.model.moe_router_padding_for_fp8 = False  # Pad router for FP8 alignment
+    # FP8 stays off, but the optimizer copies the recipe name: for any name but "delayed",
+    # Megatron Core, not Transformer Engine's Adam, keeps the FP32 main params and gradients,
+    # as Bridge (whose default this name is) does.
+    cfg.model.fp8_recipe = "tensorwise"
 
     # Optimizer settings - DeepSeek V3 uses precision-aware optimizer with bf16 moments
     cfg.optimizer.use_precision_aware_optimizer = True
@@ -414,6 +418,10 @@ def deepseek_v3_pretrain_256gpu_h100_bf16_32nodes_config() -> PretrainConfigCont
     cfg.model.bf16 = True
     cfg.model.params_dtype = torch.bfloat16
     cfg.model.moe_router_padding_for_fp8 = False
+    # FP8 stays off, but the optimizer copies the recipe name: for any name but "delayed",
+    # Megatron Core, not Transformer Engine's Adam, keeps the FP32 main params and gradients,
+    # as Bridge (whose default this name is) does.
+    cfg.model.fp8_recipe = "tensorwise"
 
     # Optimizer settings - precision-aware optimizer with bf16 moments
     cfg.optimizer.use_precision_aware_optimizer = True

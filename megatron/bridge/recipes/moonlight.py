@@ -209,6 +209,10 @@ def moonlight_16b_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.model.bf16 = True
     cfg.model.params_dtype = torch.bfloat16
     cfg.model.moe_router_padding_for_fp8 = False
+    # FP8 stays off, but the optimizer copies the recipe name: for any name but "delayed",
+    # Megatron Core, not Transformer Engine's Adam, keeps the FP32 main params and gradients,
+    # as Bridge (whose default this name is) does.
+    cfg.model.fp8_recipe = "tensorwise"
 
     # Communication overlap
     cfg.model.tp_comm_overlap = False
