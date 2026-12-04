@@ -61,6 +61,7 @@ from megatron.bridge.models.conversion.model_bridge import (
     MegatronModelBridge,
     MegatronWeightTuple,
     WeightConversionTask,
+    suppress_hf_passthrough,
 )
 from megatron.bridge.models.conversion.model_builder import build_distributed_models
 from megatron.bridge.models.conversion.utils import get_causal_lm_class_name_via_auto_map
@@ -1564,8 +1565,9 @@ class AutoBridge(Generic[MegatronModelT]):
             if rank == 0:
                 state_dict = {name: tensor.contiguous().cpu() for name, tensor in generator}
             else:
-                for _ in generator:
-                    pass
+                with suppress_hf_passthrough():
+                    for _ in generator:
+                        pass
                 state_dict = None
 
             if rank == 0:
