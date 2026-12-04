@@ -3,11 +3,13 @@
 """Deprecated global process-group fallbacks keep working and warn once per owner."""
 
 import warnings
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from megatron.core import parallel_state, process_groups_config
+from megatron.core.config_logger import log_config_to_disk
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.gpt.gpt_layer_specs import (
@@ -25,6 +27,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     ProcessGroupFallbackWarning,
+    resolve_process_groups,
     warn_global_process_group_fallback,
 )
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
@@ -134,10 +137,70 @@ def test_strict_mode_turns_every_fallback_into_an_error():
     assert [str(w.message) for w in record] == ["an unrelated FutureWarning"]
 
 
+def _forbid_global_collection(monkeypatch):
+    def forbid(*args, **kwargs):
+        raise AssertionError("resolve_process_groups read the global grid")
+
+    monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", forbid)
+
+
+def test_resolve_returns_an_explicit_collection_without_warning(monkeypatch):
+    _forbid_global_collection(monkeypatch)
+    # An explicit None marks an axis that is off, so it satisfies the requirement.
+    pg_collection = ProcessGroupCollection(tp=object(), embd=None)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        resolved = resolve_process_groups(pg_collection, owner="Owner", required=("tp", "embd"))
+    assert resolved is pg_collection
+
+
+def test_resolve_rejects_a_single_name_before_falling_back(monkeypatch):
+    _forbid_global_collection(monkeypatch)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(TypeError, match=r"\('tp',\), not the string 'tp'"):
+            resolve_process_groups(None, owner="Owner", required="tp")
+
+
+def test_resolve_requires_every_field_of_an_explicit_collection(monkeypatch):
+    _forbid_global_collection(monkeypatch)
+    with pytest.raises(ValueError, match="Owner requires pg_collection to set pp, embd"):
+        resolve_process_groups(
+            ProcessGroupCollection(tp=object()), owner="Owner", required=("tp", "pp", "embd")
+        )
+
+
+def test_resolve_in_strict_mode_raises_before_reading_the_global_grid(monkeypatch):
+    _forbid_global_collection(monkeypatch)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ProcessGroupFallbackWarning)
+        with pytest.raises(
+            ProcessGroupFallbackWarning, match="Owner was called without `tp_group`"
+        ):
+            resolve_process_groups(None, owner="Owner", required=("tp",), argument="tp_group")
+
+
 def test_mtp_placement_without_mtp_layers_needs_no_pp_group():
     with warnings.catch_warnings():
         warnings.simplefilter("error", FutureWarning)
         assert mtp_on_this_rank(mtp_num_layers=None, ignore_virtual=True) is False
+
+
+def test_config_logger_names_the_groups_a_partial_collection_does_not_set(monkeypatch, tmp_path):
+    # A collection without all six rank groups names the dump by the global ranks, like none.
+    monkeypatch.setattr(parallel_state, "get_all_ranks", lambda: "global_ranks")
+    config = SimpleNamespace(config_logger_dir=str(tmp_path))
+    partial = ProcessGroupCollection(tp=None, pp=None)
+    with pytest.warns(ProcessGroupFallbackWarning) as record:
+        log_config_to_disk(config, {"key": 1}, prefix="dump", pg_collection=partial)
+        log_config_to_disk(config, {"key": 1}, prefix="dump")
+    # The fields are listed in the order of the rank string: tp_gtp_dp_cp_pp_ep.
+    _fallback_warning(record, "log_config_to_disk", "pg_collection.gtp_remat/dp_gtp_remat/cp/ep")
+    _fallback_warning(record, "log_config_to_disk")
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "dump.rank_global_ranks.iter0.json",
+        "dump.rank_global_ranks.iter1.json",
+    ]
 
 
 class TestGlobalProcessGroupFallbacks:
@@ -484,6 +547,29 @@ class TestGlobalProcessGroupFallbacks:
             assert groups["dp_gtp_remat"] is parallel_state.get_data_parallel_group()
             assert groups["dp"] is parallel_state.get_data_parallel_group(with_gtp_remat=False)
             assert attention._realtime_test_dp_group() is groups["dp_gtp_remat"]
+
+    @pytest.mark.skipif(
+        Utils.world_size % 4 != 0, reason="four pipeline stages need a multiple of four ranks"
+    )
+    def test_resolve_without_collection_warns_and_uses_global_groups(self):
+        # With four pipeline stages, the middle stages are not in the embedding group.
+        Utils.initialize_model_parallel(pipeline_model_parallel_size=4)
+        with pytest.warns(ProcessGroupFallbackWarning) as record:
+            pg_collection = resolve_process_groups(
+                None,
+                owner="Owner",
+                required=("pp", "embd"),
+                deprecated_in="0.22",
+                removed_in="0.24",
+            )
+        message = str(_fallback_warning(record, "Owner").message)
+        assert "since Megatron Core 0.22 and will be removed in 0.24" in message
+        # Only the required fields are built, and a non-member's embd is an explicit None.
+        assert set(vars(pg_collection)) == {"pp", "embd"}
+        assert pg_collection.pp is parallel_state.get_pipeline_model_parallel_group()
+        assert pg_collection.embd is parallel_state.get_embedding_group(check_initialized=False)
+        middle_stage = parallel_state.get_pipeline_model_parallel_rank() in (1, 2)
+        assert (pg_collection.embd is None) == middle_stage
 
     def test_mtp_placement_without_pp_group_uses_global_group(self):
         Utils.initialize_model_parallel(pipeline_model_parallel_size=2)

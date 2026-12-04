@@ -6,7 +6,7 @@ import os
 import warnings
 from dataclasses import dataclass, field, fields
 from functools import partial
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import torch
 
@@ -15,7 +15,7 @@ from megatron.core import parallel_state
 # The fallbacks first warn in Megatron Core 0.21, so the N+2 policy in
 # docs/api-backwards-compatibility-check.md removes them in 0.23. These are the defaults; a
 # fallback that starts to warn in a later release passes its own versions to
-# warn_global_process_group_fallback.
+# warn_global_process_group_fallback or resolve_process_groups.
 _FALLBACK_DEPRECATED_IN = "0.21"
 _FALLBACK_REMOVED_IN = "0.23"
 
@@ -1137,3 +1137,104 @@ class MultiModuleProcessGroupCollection:
             else ""
         )
         return f"MultiModuleProcessGroupCollection(modules=[{modules_str}]{lm_str})"
+
+
+def require_process_groups(
+    pg_collection: ProcessGroupCollection, names: Sequence[str], *, owner: str
+) -> Tuple[Any, ...]:
+    """Return the fields ``names`` of ``pg_collection`` in order, or raise if any is absent.
+
+    A field is present once the caller assigns it, including an explicit ``None``, which means
+    that the axis is off or that this rank is not a member of the group (for example ``embd`` on
+    a middle pipeline stage, or ``gtp_remat`` without GTP). A field that was never assigned also
+    reads as ``None`` through ``ProcessGroupCollection.__getattr__``, so a component cannot tell
+    it apart from an axis that is off; this function treats it as a caller error instead.
+
+    Args:
+        pg_collection: The collection the caller passed.
+        names: Fields that ``owner`` and the modules it builds read.
+        owner: Name of the class or function, used in error messages.
+
+    Returns:
+        The groups, one per name and in the order of ``names``.
+
+    Raises:
+        ValueError: ``pg_collection`` is None, a field is absent, or a field holds
+            ``torch.distributed.GroupMember.NON_GROUP_MEMBER``.
+        TypeError: ``pg_collection`` is a ``MultiModuleProcessGroupCollection``. Its modules
+            have different groups, so the caller selects the module's collection. Also when
+            ``names`` is a single string rather than a sequence of names.
+    """
+    _reject_name_string(names, owner)
+    if pg_collection is None:
+        raise ValueError(f"{owner} requires a ProcessGroupCollection, got None.")
+    if isinstance(pg_collection, MultiModuleProcessGroupCollection):
+        raise TypeError(
+            f"{owner} requires the ProcessGroupCollection of one module, got a "
+            f"MultiModuleProcessGroupCollection with modules {list(pg_collection.keys())}. "
+            "Pass the collection of the module that owns these groups, for example "
+            "pg_collection.get_language_model_collection()."
+        )
+    groups = vars(pg_collection)
+    missing = [name for name in names if name not in groups]
+    if missing:
+        raise ValueError(
+            f"{owner} requires pg_collection to set {', '.join(missing)}. Set a field to None "
+            "only when its axis is off or this rank is not a member of the group."
+        )
+    non_members = [
+        name for name in names if groups[name] is torch.distributed.GroupMember.NON_GROUP_MEMBER
+    ]
+    if non_members:
+        raise ValueError(
+            f"{owner}: pg_collection sets {', '.join(non_members)} to NON_GROUP_MEMBER, which is "
+            "not a usable group. Use None on ranks that are not members of the group."
+        )
+    return tuple(groups[name] for name in names)
+
+
+def _reject_name_string(names: Sequence[str], owner: str) -> None:
+    """Raise if ``names`` is one string, which is a sequence of its characters."""
+    if isinstance(names, str):
+        raise TypeError(
+            f"{owner}: pass the process-group field names as a sequence, for example "
+            f"({names!r},), not the string {names!r}."
+        )
+
+
+def resolve_process_groups(
+    pg_collection: Optional[ProcessGroupCollection],
+    *,
+    owner: str,
+    required: Sequence[str],
+    argument: str = "pg_collection",
+    deprecated_in: str = _FALLBACK_DEPRECATED_IN,
+    removed_in: str = _FALLBACK_REMOVED_IN,
+) -> ProcessGroupCollection:
+    """Return the caller's collection, or warn and fall back to the global process groups.
+
+    This is the compatibility fallback for a component whose callers may still omit its process
+    groups. When ``pg_collection`` is None, it emits a ``ProcessGroupFallbackWarning`` (see
+    ``warn_global_process_group_fallback``) and builds a collection with only the ``required``
+    fields from ``megatron.core.parallel_state``. In both cases ``require_process_groups`` then
+    checks that every field in ``required`` is set.
+
+    Args:
+        pg_collection: The caller's collection, or None to fall back to the global groups.
+        owner: Name of the class or function, used in the warning and in error messages.
+        required: Fields that ``owner`` and the modules it builds read.
+        argument: Name of the argument the caller omitted.
+        deprecated_in: Megatron Core release in which this fallback started to warn.
+        removed_in: Megatron Core release that removes this fallback.
+
+    Returns:
+        ``pg_collection`` itself, or the collection built from the global groups.
+    """
+    _reject_name_string(required, owner)
+    if pg_collection is None:
+        warn_global_process_group_fallback(
+            owner, argument, deprecated_in=deprecated_in, removed_in=removed_in
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=list(required))
+    require_process_groups(pg_collection, required, owner=owner)
+    return pg_collection
