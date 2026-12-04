@@ -11,7 +11,7 @@
       "TorchFullyShardedDataParallel.__init__:guarded:resolve_process_groups"
     ],
     "megatron/core/export/trtllm/trtllm_weights_converter/distributed_trtllm_model_weights_converter.py": [
-      "DistributedTRTLLMModelWeightsConverter.__init__:shim:use_mpu_process_groups"
+      "DistributedTRTLLMModelWeightsConverter.__init__:guarded:resolve_process_groups"
     ],
     "megatron/core/extensions/transformer_engine.py": [
       "TEDotProductAttention.__init__:accessor:parallel_state.get_context_parallel_group",
@@ -64,8 +64,8 @@
       "LanguageModule.__init__:shim:use_mpu_process_groups"
     ],
     "megatron/core/models/mimo/partition/utils.py": [
-      "PartitionConfig.from_mp_config:accessor:parallel_state.get_context_parallel_group",
-      "PartitionConfig.from_mp_config:accessor:parallel_state.get_tensor_model_parallel_group"
+      "PartitionConfig.from_mp_config:guarded:resolve_process_groups",
+      "PartitionConfig.from_mp_config:guarded:resolve_process_groups"
     ],
     "megatron/core/models/multimodal/context_parallel.py": [
       "_gather_cp_group:guarded:resolve_process_groups",
@@ -214,17 +214,15 @@
       "make_sharded_tensors_for_checkpoint:accessor:parallel_state.get_data_parallel_group"
     ],
     "megatron/core/utils.py": [
-      "check_param_hashes_across_dp_replicas:accessor:parallel_state.get_data_parallel_group",
-      "check_param_hashes_across_dp_replicas:accessor:parallel_state.get_expert_data_parallel_group",
+      "check_param_hashes_across_dp_replicas:guarded:resolve_process_groups",
       "get_tensor_model_parallel_group_if_none:accessor:parallel_state.get_expert_tensor_parallel_group",
       "get_tensor_model_parallel_group_if_none:accessor:parallel_state.get_tensor_model_parallel_group",
-      "log_on_each_pipeline_stage:accessor:parallel_state.get_data_parallel_rank",
-      "log_on_each_pipeline_stage:accessor:parallel_state.get_tensor_model_parallel_rank",
+      "log_on_each_pipeline_stage:guarded:resolve_process_groups",
       "make_sharded_tensor_for_checkpoint:accessor:parallel_state.get_data_parallel_group",
       "make_sharded_tensor_for_checkpoint:accessor:parallel_state.get_tensor_model_parallel_group",
       "make_tp_sharded_tensor_for_checkpoint:accessor:parallel_state.get_data_parallel_group",
       "make_tp_sharded_tensor_for_checkpoint:accessor:parallel_state.get_tensor_model_parallel_group"
     ]
   },
-  "total": 130
+  "total": 128
 }
