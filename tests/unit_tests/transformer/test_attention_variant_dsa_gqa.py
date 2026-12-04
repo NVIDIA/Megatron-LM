@@ -1413,7 +1413,10 @@ class TestDSGQADynamicInference:
 
     @pytest.mark.parametrize("backend", ["reference", "min-memory-triton"])
     @pytest.mark.parametrize("head_dim", [128, 256])
-    @pytest.mark.parametrize("dsa_backend", ["triton", "flashinfer"])
+    # FlashInfer's DSA kernels need SM100/SM103, so the GB200 lane runs the flashinfer cases.
+    @pytest.mark.parametrize(
+        "dsa_backend", ["triton", pytest.param("flashinfer", marks=pytest.mark.launch_on_gb200)]
+    )
     def test_decode_logprobs_match_training(self, monkeypatch, backend, head_dim, dsa_backend):
         """The same weights and token histories give close full-vocabulary logprobs."""
         if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
