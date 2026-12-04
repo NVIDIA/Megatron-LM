@@ -909,6 +909,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             permutated_local_input_tokens,
             self.reversed_local_input_permutation_mapping,
             restore_shape=self.hidden_shape_before_permute,
+            probs=self.probs if self.config.moe_combine_in_fp32 else None,
             routing_map=self.routing_map,
             fused=self.config.moe_permute_fusion,
             drop_and_pad=self.drop_and_pad,
@@ -923,8 +924,9 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         if self.shared_experts is not None:
             shared_expert_output = self.shared_experts.get_output()
             output += shared_expert_output
-        # combine_preprocess is the last consumer of router probs. Retaining them
-        # here pins the recomputed MoE forward graph until the next iteration.
+        # Release router probs after combine_postprocess (which consumes them when
+        # moe_combine_in_fp32 is enabled). Retaining them here pins the recomputed MoE
+        # forward graph until the next iteration.
         self.probs = None
         return output
 

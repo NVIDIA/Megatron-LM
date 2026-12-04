@@ -870,3 +870,87 @@ class TestMoELayerRecompute:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+
+class TestMoECombineInFP32:
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize(
+        ("moe_grouped_gemm", "add_bias_linear"), [(False, False), (True, False), (True, True)]
+    )
+    def test_moe_layer_combine_in_fp32_forward_and_backward(
+        self, moe_grouped_gemm, add_bias_linear
+    ):
+        """Verify MoELayer applies FP32 router weights during combine and propagates gradients."""
+        if moe_grouped_gemm and not is_te_min_version("1.7.0"):
+            pytest.skip("TEGroupedMLP requires Transformer Engine >= 1.7.0.")
+
+        Utils.initialize_model_parallel(1, 1)
+        try:
+            model_parallel_cuda_manual_seed(123)
+            _set_random_seed(seed_=123, data_parallel_random_init=False)
+            num_experts, hidden_size = 4, 64
+            config = TransformerConfig(
+                num_layers=1,
+                hidden_size=hidden_size,
+                num_attention_heads=4,
+                num_moe_experts=num_experts,
+                moe_ffn_hidden_size=128,
+                moe_router_topk=2,
+                moe_router_dtype="fp32",
+                moe_router_load_balancing_type="none",
+                moe_grouped_gemm=moe_grouped_gemm,
+                moe_combine_in_fp32=True,
+                add_bias_linear=add_bias_linear,
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                use_cpu_initialization=False,
+            )
+            layer_spec = (
+                get_gpt_layer_with_transformer_engine_submodules(
+                    num_experts=num_experts, moe_grouped_gemm=True
+                )
+                if moe_grouped_gemm
+                else get_gpt_layer_local_submodules(num_experts=num_experts, moe_grouped_gemm=False)
+            )
+            moe_layer = MoELayer(config, get_submodules(layer_spec.mlp)).cuda()
+            if moe_grouped_gemm:
+                assert isinstance(moe_layer.experts, TEGroupedMLP)
+                assert not moe_layer.experts._with_fused_impl
+                assert not moe_layer.experts._is_fused_impl_supported()
+
+            hidden = torch.randn(
+                8, 2, hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            )
+            output, _ = moe_layer(hidden)
+            assert output.dtype == torch.bfloat16 and output.shape == hidden.shape
+            output_detached = output.detach().clone()
+            output.float().sum().backward()
+            assert hidden.grad is not None and moe_layer.router.weight.grad is not None
+            assert all(
+                p.grad is not None for p in moe_layer.experts.parameters() if p.requires_grad
+            )
+
+            with torch.no_grad():
+                probs, routing_map = moe_layer.route(hidden.detach())
+                assert probs.dtype == torch.float32
+                flat_hidden = hidden.detach().view(-1, hidden_size)
+                ref = torch.zeros_like(flat_hidden, dtype=torch.float32)
+                for e in range(num_experts):
+                    mask = routing_map[:, e]
+                    if not mask.any():
+                        continue
+                    tokens = flat_hidden[mask]
+                    ones = torch.ones(tokens.shape[0], dtype=torch.float32, device=tokens.device)
+                    if moe_grouped_gemm:
+                        tpe = torch.zeros(num_experts, dtype=torch.int64)
+                        tpe[e] = tokens.shape[0]
+                        expert_out, _ = moe_layer.experts(tokens, tpe, ones)
+                    else:
+                        expert_out, _ = moe_layer.experts.local_experts[e](tokens, ones)
+                    ref[mask] += expert_out.float() * probs[mask, e : e + 1]
+                expected = ref.to(torch.bfloat16).view_as(hidden)
+
+            torch.testing.assert_close(output_detached, expected)
+        finally:
+            Utils.destroy_model_parallel()
