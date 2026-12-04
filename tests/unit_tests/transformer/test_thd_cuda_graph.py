@@ -1270,8 +1270,10 @@ class TestDecomposeReconstruct:
 
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-    def test_reconstruct_preserves_cu_tensors_and_uses_conservative_padding_flag(self):
-        """Reconstruction preserves cu tensors and uses a graph-static padding flag."""
+    @pytest.mark.parametrize("scope", ["layer", "block"])
+    def test_reconstruct_preserves_cu_tensors_and_uses_conservative_padding_flag(self, scope):
+        """Reconstruction preserves cu tensors and uses a graph-static padding flag — for a layer
+        callable and for the chunk-wise block callable alike."""
         psp = _make_psp([100, 50, 30])
         orig = {
             k: getattr(psp, k).clone()
@@ -1282,7 +1284,10 @@ class TestDecomposeReconstruct:
                 'cu_seqlens_kv_padded',
             )
         }
-        layer = _build_layer(256, 4, 4, 1024, 128, 8)
+        if scope == "layer":
+            layer = _build_layer(256, 4, 4, 1024, 128, 8)
+        else:
+            layer = _build_chunk_gpt_model(256, 4, 4, 1024, 128, 8).decoder
         # Use the non-default mode so losing it during reconstruction is observable.
         layer.config.cp_partition_mode = "contiguous"
         kw = {'packed_seq_params': psp, 'other': 'kept'}
@@ -1333,6 +1338,1452 @@ class TestDecomposeReconstruct:
         assert set(kw.keys()) == keys
         layer._reconstruct_packed_graph_inputs(kw)
         assert set(kw.keys()) == keys
+
+
+def _build_chunk_gpt_model(
+    H,
+    nh,
+    nkv,
+    ffn,
+    max_seqlen,
+    max_num_seqs,
+    *,
+    tp=1,
+    sp=False,
+    mtp_layers=0,
+    vocab=128,
+    cuda_graph_impl="chunk_wise",
+    packed=True,
+    position_embedding_type="rope",
+    max_sequence_length=None,
+    pre_process=True,
+    **config_overrides,
+):
+    """GPTModel of a chunk-graph training run: packed sequences (THD) with a static capacity of
+    ``max_seqlen`` tokens, or with ``packed=False`` fixed-length batches of that sequence length.
+    ``cuda_graph_impl="none"`` builds the same run without graphs (see
+    ``_build_chunk_gpt_model_and_eager_twin``)."""
+    from megatron.core.models.gpt.gpt_layer_specs import (
+        get_gpt_layer_with_transformer_engine_spec,
+        get_gpt_mtp_block_spec,
+    )
+    from megatron.core.models.gpt.gpt_model import GPTModel
+
+    config_kwargs = dict(
+        num_layers=2,
+        hidden_size=H,
+        num_attention_heads=nh,
+        num_query_groups=nkv,
+        ffn_hidden_size=ffn,
+        tensor_model_parallel_size=tp,
+        sequence_parallel=sp,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        mtp_num_layers=mtp_layers or None,
+        cuda_graph_impl=cuda_graph_impl,
+        cuda_graph_modules=[],
+        use_cpu_initialization=True,
+    )
+    if packed:
+        config_kwargs.update(
+            max_seqlen_per_dp_cp_rank=max_seqlen,
+            thd_max_packed_sequences=max_num_seqs,
+            cuda_graph_dynamic_microbatches=cuda_graph_impl != "none",
+            sequence_packing_scheduler="dp_balanced",
+            pad_packed_seq_alignment="max",
+        )
+    config_kwargs.update(config_overrides)
+    config = TransformerConfig(**config_kwargs)
+    layer_spec = get_gpt_layer_with_transformer_engine_spec(
+        num_experts=config.num_moe_experts,
+        moe_grouped_gemm=config.moe_grouped_gemm,
+        enable_hyper_connection=config.enable_hyper_connections,
+    )
+    mtp_spec = (
+        get_gpt_mtp_block_spec(config, layer_spec, use_transformer_engine=True)
+        if mtp_layers
+        else None
+    )
+    model_parallel_cuda_manual_seed(42)
+    return _in_bf16(
+        GPTModel(
+            config=config,
+            transformer_layer_spec=layer_spec,
+            vocab_size=vocab,
+            max_sequence_length=max_sequence_length or max_seqlen,
+            pre_process=pre_process,
+            position_embedding_type=position_embedding_type,
+            mtp_block_spec=mtp_spec,
+        )
+    )
+
+
+def _in_bf16(model):
+    """The model on the GPU with its parameters in BF16, as a ``--bf16`` run holds them
+    (``Float16Module``). The layers create theirs in ``params_dtype`` already; a learned
+    position table is created in FP32, and with it the eager decoder would get FP32 hidden
+    states where the graph's static input is BF16."""
+    from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
+
+    return convert_module_to_dtype_except_fp32_marked(model.cuda(), torch.bfloat16)
+
+
+def _as_training_model_and_eager_twin(model, twin):
+    """Give the eager twin the model's weights and put both in training mode."""
+    twin.load_state_dict(model.state_dict(), strict=True)
+    model.train()
+    twin.train()
+    # The capture helper's post-capture reset calls the DDP wrapper's zero_grad_buffer(); the
+    # tests drive the bare model and zero the gradients themselves (_train_step).
+    model.zero_grad_buffer = lambda: None
+    return model, twin
+
+
+def _build_chunk_gpt_model_and_eager_twin(*args, **kwargs):
+    """A chunk-graph GPTModel and its eager twin: the same run with ``cuda_graph_impl="none"``
+    and the same weights. The twin never takes a chunk-graph code path (no post-process block,
+    no chunk-specific checkpoint or precision selection), so it is the reference a "matches
+    eager" comparison needs; the chunk-configured model's own forward before the capture runs
+    the post-process block and every ``chunk_wise``-gated branch already."""
+    model = _build_chunk_gpt_model(*args, **kwargs)
+    twin = _build_chunk_gpt_model(*args, cuda_graph_impl="none", **kwargs)
+    return _as_training_model_and_eager_twin(model, twin)
+
+
+def _build_chunk_hybrid_model(
+    max_seqlen,
+    max_num_seqs,
+    *,
+    tp=1,
+    sp=False,
+    cp=1,
+    vocab=128,
+    cuda_graph_impl="chunk_wise",
+    mtp_depths=1,
+    mtp_hsm=False,
+):
+    """HybridModel (``*-`` decoder, ``mtp_depths`` ``*-`` MTP depths) of a packed-sequence
+    chunk-graph run: attention and MLP are separate layers of the ``HybridStack`` the decoder
+    graph captures, and the MTP's inner stack runs inside the post-process graph."""
+    from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=256,
+        num_attention_heads=4,
+        num_query_groups=4,
+        ffn_hidden_size=512,
+        is_hybrid_model=True,
+        mtp_num_layers=mtp_depths,
+        mtp_hsm=mtp_hsm,
+        tensor_model_parallel_size=tp,
+        sequence_parallel=sp,
+        context_parallel_size=cp,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        cuda_graph_impl=cuda_graph_impl,
+        cuda_graph_modules=[],
+        cuda_graph_dynamic_microbatches=cuda_graph_impl != "none",
+        sequence_packing_scheduler="dp_balanced",
+        pad_packed_seq_alignment="max",
+        max_seqlen_per_dp_cp_rank=max_seqlen,
+        thd_max_packed_sequences=max_num_seqs,
+        use_cpu_initialization=True,
+    )
+    model_parallel_cuda_manual_seed(42)
+    return _in_bf16(
+        HybridModel(
+            config=config,
+            hybrid_stack_spec=hybrid_stack_spec,
+            vocab_size=vocab,
+            max_sequence_length=max_seqlen,
+            hybrid_layer_pattern="*-" + "/*-" * mtp_depths,
+            position_embedding_type="rope",
+        )
+    )
+
+
+def _build_chunk_hybrid_model_and_eager_twin(*args, **kwargs):
+    """Like ``_build_chunk_gpt_model_and_eager_twin``, for ``_build_chunk_hybrid_model``."""
+    model = _build_chunk_hybrid_model(*args, **kwargs)
+    twin = _build_chunk_hybrid_model(*args, cuda_graph_impl="none", **kwargs)
+    return _as_training_model_and_eager_twin(model, twin)
+
+
+def _build_chunk_dsa_gpt_model(cuda_graph_impl, max_seqlen, max_num_seqs, vocab):
+    """Packed-sequence GPTModel of DSA layers over MLA whose top-k is selected by every second
+    layer: of three decoder layers and one MTP layer, layers 1 and 3 select their keys, layer 2
+    reuses layer 1's and the MTP layer (number 4) reuses layer 3's, across the boundary of the
+    decoder block's graph."""
+    from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
+        get_transformer_block_with_experimental_attention_variant_spec,
+        get_transformer_layer_with_experimental_attention_variant_spec,
+    )
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_mtp_block_spec
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.transformer.transformer_config import MLATransformerConfig
+
+    config = MLATransformerConfig(
+        num_layers=3,
+        mtp_num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        q_lora_rank=32,
+        kv_lora_rank=32,
+        qk_head_dim=32,
+        qk_pos_emb_head_dim=16,
+        v_head_dim=32,
+        normalization="RMSNorm",
+        add_bias_linear=False,
+        experimental_attention_variant="dsa",
+        dsa_indexer_n_heads=4,
+        dsa_indexer_head_dim=32,
+        # Fewer keys than a sequence holds: the selection is sparse.
+        dsa_indexer_topk=16,
+        dsa_indexer_topk_freq=2,
+        dsa_indexer_loss_coeff=0.01,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        use_cpu_initialization=True,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        cuda_graph_impl=cuda_graph_impl,
+        cuda_graph_modules=[],
+        cuda_graph_dynamic_microbatches=cuda_graph_impl != "none",
+        max_seqlen_per_dp_cp_rank=max_seqlen,
+        thd_max_packed_sequences=max_num_seqs,
+        sequence_packing_scheduler="dp_balanced",
+        pad_packed_seq_alignment="max",
+        calculate_per_token_loss=True,
+    )
+    # As the model builder does: the MTP layer follows the decoder's attention pattern.
+    mtp_layer_spec = get_transformer_layer_with_experimental_attention_variant_spec(config=config)[
+        -1
+    ]
+    model_parallel_cuda_manual_seed(42)
+    return GPTModel(
+        config=config,
+        transformer_layer_spec=get_transformer_block_with_experimental_attention_variant_spec(
+            config
+        ),
+        vocab_size=vocab,
+        max_sequence_length=max_seqlen,
+        position_embedding_type="rope",
+        mtp_block_spec=get_gpt_mtp_block_spec(config, mtp_layer_spec, use_transformer_engine=True),
+    ).cuda()
+
+
+# Drop-and-pad MoE (static token shapes, which a captured block needs) whose routers read the
+# padding mask: the z-loss and the load-balancing loss are taken over the valid tokens only.
+# With top-2 of 4 experts no expert receives more than one copy of every token, so a capacity
+# factor of 2 never drops a token.
+_CHUNK_MOE = dict(
+    num_moe_experts=4,
+    moe_router_topk=2,
+    moe_token_dispatcher_type="alltoall",
+    moe_expert_capacity_factor=2.0,
+    moe_pad_expert_input_to_capacity=True,
+    moe_router_load_balancing_type="aux_loss",
+    moe_aux_loss_coeff=0.1,
+    moe_z_loss_coeff=0.1,
+)
+
+
+@pytest.mark.internal
+class TestChunkStaticInputs:
+
+    def setup_method(self):
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1)
+
+    def teardown_method(self):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_postprocess_block_is_attached_and_excluded_from_state_dict(self):
+        model = _build_chunk_gpt_model(256, 4, 4, 1024, 128, 8)
+        block = model.postprocess_block
+        assert block is not None and block.post_process and not block.pre_process
+        assert block.output_layer is model.output_layer
+        assert not any(key.startswith('postprocess_block.') for key in model.state_dict())
+        assert not any(key.startswith('postprocess_block.') for key in model.sharded_state_dict())
+        # Loading the model's own state dict must not report the shared block parameters missing.
+        model.load_state_dict(model.state_dict(), strict=True)
+        static_inputs = block.get_layer_static_inputs(seq_length=128, micro_batch_size=1)
+        assert static_inputs["labels"].shape == (1, 128)
+        assert static_inputs["hidden_states"].shape == (128, 1, 256)
+        # Without MTP the post-process consumes neither the tokens nor the padding mask, and a
+        # last stage without MTP does not even receive tokens / position ids (a captured keyword
+        # that is None at replay would make the graphed callable raise).
+        assert "input_ids" not in static_inputs
+        assert "position_ids" not in static_inputs
+        assert "padding_mask" not in static_inputs
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("packed", [True, False])
+    def test_mhc_decoder_takes_the_residual_streams_on_later_stages(self, packed):
+        """Hyper connections hand the ``num_residual_streams`` expanded streams from one decoder
+        chunk to the next; only the chunk that owns the embedding receives the model width."""
+        seq_length, hidden, streams = 32, 64, 4
+        micro_batch_size = 1 if packed else 2
+        for pre_process, width in ((True, hidden), (False, hidden * streams)):
+            block = _build_chunk_gpt_model(
+                hidden,
+                4,
+                4,
+                128,
+                seq_length,
+                8,
+                packed=packed,
+                pre_process=pre_process,
+                enable_hyper_connections=True,
+                num_residual_streams=streams,
+                mhc_sinkhorn_iterations=5,
+            ).decoder
+            assert block.pre_process is pre_process
+
+            static_inputs = block.get_layer_static_inputs(seq_length, micro_batch_size)
+
+            hidden_states = static_inputs["hidden_states"]
+            assert hidden_states.shape == (seq_length, micro_batch_size, width), pre_process
+            assert hidden_states.dtype == torch.bfloat16 and hidden_states.requires_grad
+            assert hidden_states.is_cuda
+
+
+@pytest.mark.internal
+class TestChunkTokenMetadata:
+    """``padding_mask`` and the hash router's ``input_ids`` of a chunk callable.
+
+    A graph input has one fixed shape and the graph one fixed keyword set, while the models
+    differ in what they hand the block: ``GPTModel`` scatters the padding mask to the
+    sequence-parallel shard on the first stage only and never the ids, ``HybridModel`` scatters
+    both. The block captures both in its own token frame (that of its ``hidden_states``) and
+    replay brings the runtime metadata to it, as the layers do in eager mode."""
+
+    @staticmethod
+    def _block(hidden_shape=(4, 1, 8), *, thd=True, moe=False, **config):
+        from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
+        from megatron.core.transformer.chunk_cuda_graph import ChunkCudaGraphBlockMixin
+        from megatron.core.transformer.moe.moe_layer import MoELayer
+
+        class Base(TECudaGraphMixin, torch.nn.Module):
+            """Stands in for the per-layer defaults the block mixin builds on."""
+
+            def __init__(self, config):
+                self.config = config  # the shared mixin reads it while it initializes
+                super().__init__()
+
+            def get_layer_static_inputs(self, seq_length, micro_batch_size):
+                return {"hidden_states": torch.ones(hidden_shape, requires_grad=True)}
+
+            def _is_thd_cuda_graph(self):
+                return thd
+
+        class Block(ChunkCudaGraphBlockMixin, Base):
+            pass
+
+        block = Block(
+            SimpleNamespace(
+                **{
+                    "cuda_graph_impl": "none",
+                    "fine_grained_activation_offloading": False,
+                    "sequence_parallel": True,
+                    "enable_hyper_connections": False,
+                    "max_seqlen_per_dp_cp_rank": 8,
+                    "context_parallel_size": 1,
+                    "thd_max_packed_sequences": 4,
+                    "create_attention_mask_in_dataloader": False,
+                    "moe_n_hash_layers": 0,
+                    **config,
+                }
+            )
+        )
+        block.pre_process = True
+        # Rank 1 of a TP group of two owns the second half of the CP-local tokens.
+        block.tp_group = SimpleNamespace(size=lambda: 2, rank=lambda: 1)
+        if moe:
+            block.mlp = MoELayer.__new__(MoELayer)
+            torch.nn.Module.__init__(block.mlp)
+        return block
+
+    def test_custom_layers_get_no_stand_in_for_a_missing_attention_mask(self):
+        """A stage that receives no batch calls a block captured with the dataloader's attention
+        mask without one. For the attention modules of Megatron and Transformer Engine the
+        replay passes the mask that means the same as none; what a missing mask means to a
+        custom layer is not known, so a stack with custom layers refuses."""
+        block = self._block((8, 2, 8), thd=False, sequence_parallel=False)
+        block._chunk_graph_captures_attention_mask = True
+        hidden_states = torch.zeros(8, 2, 8)
+
+        kwargs = {}
+        block._supply_attention_mask_of_a_fixed_length_graph(hidden_states, kwargs)
+        assert kwargs["attention_mask"].shape == (2, 1, 8, 8) and not kwargs["attention_mask"].any()
+
+        block._has_custom_layers = True
+        with pytest.raises(ValueError, match="holds custom layers"):
+            block._supply_attention_mask_of_a_fixed_length_graph(hidden_states, {})
+        # A mask the model does hand over is passed on.
+        mask = torch.zeros(2, 1, 8, 8, dtype=torch.bool)
+        kwargs = {"attention_mask": mask}
+        block._supply_attention_mask_of_a_fixed_length_graph(hidden_states, kwargs)
+        assert kwargs["attention_mask"] is mask
+
+    def test_replay_shards_full_length_metadata_like_the_layers_do(self):
+        block = self._block()
+        block._chunk_graph_captures_padding_mask = True
+        hidden_states = torch.zeros(4, 1, 8)
+        kwargs = {
+            "padding_mask": torch.tensor([[False] * 6 + [True] * 2]),
+            "input_ids": torch.arange(8).unsqueeze(0),
+        }
+
+        block._align_token_metadata_to_block(hidden_states, kwargs)
+
+        assert kwargs["padding_mask"].tolist() == [[False, False, True, True]]
+        assert kwargs["input_ids"].tolist() == [[4, 5, 6, 7]]
+
+    def test_mask_arriving_at_a_graph_captured_without_one(self):
+        """The graphed callable would drop the keyword silently. Nothing reads it in a block
+        without MoE routers or custom layers; with them the replay would diverge from eager, so
+        it raises."""
+        hidden_states = torch.zeros(4, 1, 8)
+        mask = torch.zeros(1, 4, dtype=torch.bool)
+
+        block = self._block()
+        block._chunk_graph_captures_padding_mask = False
+        kwargs = {"padding_mask": mask}
+        block._align_token_metadata_to_block(hidden_states, kwargs)
+        assert "padding_mask" not in kwargs
+
+        block = self._block(moe=True)
+        block._chunk_graph_captures_padding_mask = False
+        with pytest.raises(RuntimeError, match="captured without a padding_mask input"):
+            block._align_token_metadata_to_block(hidden_states, {"padding_mask": mask})
+        custom = self._block()
+        custom._has_custom_layers = True
+        custom._chunk_graph_captures_padding_mask = False
+        with pytest.raises(RuntimeError, match="captured without a padding_mask input"):
+            custom._align_token_metadata_to_block(hidden_states, {"padding_mask": mask})
+        # No mask, no complaint.
+        kwargs = {}
+        block._align_token_metadata_to_block(hidden_states, kwargs)
+        assert kwargs == {}
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_fixed_length_graph_refuses_packed_seq_params(self):
+        """A graph captured from fixed-length samples has no cu_seqlens inputs; the graphed
+        callable would drop them and replay causal attention across the sequence boundaries."""
+        block = self._block(thd=False)
+        with pytest.raises(RuntimeError, match="captured for fixed-length batches"):
+            block._decompose_packed_seq_params_to_kwargs({"packed_seq_params": _make_psp([4, 4])})
+        # Nothing to refuse without packed metadata.
+        kwargs = {"packed_seq_params": None}
+        block._decompose_packed_seq_params_to_kwargs(kwargs)
+        assert kwargs == {}
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_microbatch_scheduled_on_another_cp_group_is_refused(self):
+        """The context-parallel collectives of a captured block are those of the static CP
+        group; a microbatch that dynamic context parallelism scheduled on a group of another
+        size would be replayed on the wrong ranks."""
+        block = self._block(context_parallel_size=2)
+        packed_seq_params = _make_psp([4, 4])
+
+        packed_seq_params.local_cp_size = 1
+        with pytest.raises(RuntimeError, match="context-parallel group of size 1"):
+            block._decompose_packed_seq_params_to_kwargs({"packed_seq_params": packed_seq_params})
+
+        # The static size, spelled out or left to the default, replays.
+        for local_cp_size in (2, None):
+            packed_seq_params.local_cp_size = local_cp_size
+            kwargs = {"packed_seq_params": packed_seq_params}
+            block._decompose_packed_seq_params_to_kwargs(kwargs)
+            assert kwargs["cu_seqlens_q"] is packed_seq_params.cu_seqlens_q
+            assert "packed_seq_params" not in kwargs
+
+    def test_packed_chunkwise_cp_linear_layers_are_refused(self):
+        """Their CP metadata is derived on the host from each pack's sequence boundaries. The
+        stack only runs them chunkwise with more than one context-parallel rank: its flag names
+        the layers that would, whatever the size of the CP group."""
+        block = self._block(context_parallel_size=2)
+        block._has_linear_layer_with_chunkwise_cp = True
+        with pytest.raises(ValueError, match="chunkwise context parallelism"):
+            block.get_layer_static_inputs(seq_length=8, micro_batch_size=1)
+
+        block = self._block(context_parallel_size=1)
+        block._has_linear_layer_with_chunkwise_cp = True
+        assert "cu_seqlens_q" in block.get_layer_static_inputs(seq_length=8, micro_batch_size=1)
+
+
+def _thd_batch(seqlens, vocab, seed, capacity, max_num_seqs):
+    """One packed micro-batch padded to the static THD capacity exactly like the data pipeline
+    (``--pad-packed-seq-alignment max --thd-max-packed-sequences N``: tokens to ``capacity`` with a
+    dummy tail sequence, cu_seqlens to ``N + 1`` entries); identical on every rank (CPU seed)."""
+    total = sum(seqlens)
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    tokens = torch.randint(0, vocab, (1, total + 1), generator=generator).cuda()
+    position_ids = torch.cat([torch.arange(length) for length in seqlens]).unsqueeze(0).cuda()
+    alignment, target_len, padded_num_seqs = get_thd_padding_kwargs(
+        pad_packed_seq_alignment="max",
+        max_seqlen_per_dp_cp_rank=capacity,
+        thd_max_packed_sequences=max_num_seqs,
+        cuda_graph_static=True,
+    )
+    input_ids, labels, loss_mask, position_ids, packed_seq_params, padding_mask = (
+        pad_sequence_for_thd(
+            tokens[:, :-1].contiguous(),
+            tokens[:, 1:].contiguous(),
+            torch.ones(1, total, dtype=torch.float32, device="cuda"),
+            position_ids,
+            _make_psp(seqlens),
+            alignment=alignment,
+            target_len=target_len,
+            max_num_seqs=padded_num_seqs,
+            # The pack is padded before any context-parallel slicing (the callers slice it
+            # themselves where they need a rank's share), so ``capacity`` is its global length
+            # whatever the context-parallel size of the test.
+            cp_size=1,
+            cp_rank=0,
+        )
+    )
+    assert input_ids.shape == (1, capacity)
+    assert int(packed_seq_params.cu_seqlens_q_padded[-1]) == capacity
+    assert packed_seq_params.cu_seqlens_q.numel() == max_num_seqs + 1
+    return dict(
+        input_ids=input_ids,
+        labels=labels,
+        position_ids=position_ids,
+        loss_mask=loss_mask,
+        padding_mask=padding_mask,
+        packed_seq_params=packed_seq_params,
+    )
+
+
+def _train_step(model, batch, **forward_kwargs):
+    """Forward + backward without an optimizer step; returns (per-token loss, {name: grad}).
+    ``forward_kwargs`` are further keyword arguments of the model call."""
+    for param in model.parameters():
+        # Caller-owned leaf-grad buffers: with a leaf grad of None, AccumulateGrad may adopt TE's
+        # recyclable static grad buffer instead of copying out of it.
+        if param.grad is None:
+            param.grad = torch.zeros_like(param)
+        else:
+            param.grad.zero_()
+    per_token_loss = model(
+        input_ids=batch["input_ids"],
+        position_ids=batch["position_ids"],
+        attention_mask=batch.get("attention_mask"),
+        labels=batch["labels"],
+        loss_mask=batch["loss_mask"],
+        padding_mask=batch["padding_mask"],
+        packed_seq_params=batch["packed_seq_params"],
+        **forward_kwargs,
+    )
+    # Under graphs the model returns a view of TE's recyclable static output, owned only until
+    # its backward: retain the values before crossing that boundary.
+    loss_values = per_token_loss.detach().float().clone()
+    loss = (per_token_loss.float() * batch["loss_mask"]).sum() / batch["loss_mask"].sum()
+    loss.backward()
+    grads = {
+        name: param.grad.detach().float().clone()
+        for name, param in model.named_parameters()
+        if param.grad is not None
+    }
+    return loss_values, grads
+
+
+def _train_step_with_mtp_loss(model, batch, **forward_kwargs):
+    """``_train_step`` plus the MTP loss of the step, which never reaches the model output (it
+    is accumulated for logging); ``None`` when no model with MTP ran in this test."""
+    from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+
+    MTPLossLoggingHelper.clean_loss_in_tracker()
+    per_token_loss, grads = _train_step(model, batch, **forward_kwargs)
+    torch.cuda.synchronize()
+    mtp_loss = MTPLossLoggingHelper.tracker.get("loss_sums")
+    return per_token_loss, grads, None if mtp_loss is None else mtp_loss.clone()
+
+
+def _bitwise_equal(result, reference):
+    """Two results of a training step agree bit for bit: loss, MTP loss, every gradient."""
+    (loss, grads, mtp_loss), (ref_loss, ref_grads, ref_mtp_loss) = result, reference
+    return (
+        torch.equal(loss, ref_loss)
+        and (mtp_loss is None) == (ref_mtp_loss is None)
+        and (mtp_loss is None or torch.equal(mtp_loss, ref_mtp_loss))
+        and grads.keys() == ref_grads.keys()
+        and all(torch.equal(grads[name], ref_grad) for name, ref_grad in ref_grads.items())
+    )
+
+
+def _assert_matches_eager(result, reference, label, bitwise=False):
+    """One training step (``_train_step_with_mtp_loss``) against the eager twin's step on the
+    same microbatch: per-token loss, MTP loss and every parameter gradient, within a tolerance
+    or (``bitwise``) bit for bit."""
+    if bitwise:
+        assert _bitwise_equal(result, reference), label
+        return
+    per_token_loss, grads, mtp_loss = result
+    ref_per_token_loss, ref_grads, ref_mtp_loss = reference
+    torch.testing.assert_close(per_token_loss, ref_per_token_loss, rtol=1e-3, atol=1e-3)
+    assert (mtp_loss is None) == (ref_mtp_loss is None), label
+    if mtp_loss is not None:
+        torch.testing.assert_close(mtp_loss, ref_mtp_loss, rtol=1e-3, atol=1e-3)
+    assert grads.keys() == ref_grads.keys(), label
+    for name, ref_grad in ref_grads.items():
+        error = (grads[name] - ref_grad).norm()
+        assert error <= 2e-2 * ref_grad.norm() + 1e-6, (
+            label,
+            name,
+            error.item(),
+            ref_grad.norm().item(),
+        )
+
+
+def _pretrain_hybrid_batch(model, batch):
+    """One packed microbatch (``_thd_batch``) as ``pretrain_hybrid.py`` hands it to the model:
+    ``get_batch`` returns the packing scheduler's ``ContextParallelBatch`` (built by
+    ``get_batches_on_this_cp_rank``, metadata finalized by ``prepare_packed_seq_params``), and
+    ``forward_step`` passes the tensors and ``PackedSeqParams`` of its boundary layout next to
+    the ``ContextParallelBatch`` itself (``_pretrain_hybrid_step``)."""
+    from megatron.core.context_parallel import ContextParallelBatch, get_batches_on_this_cp_rank
+    from megatron.training.utils import prepare_packed_seq_params
+
+    config, pg_collection = model.config, model.pg_collection
+    packed_seq_params = batch["packed_seq_params"]
+    scheduler_batch = {
+        "tokens": batch["input_ids"],
+        "labels": batch["labels"],
+        "loss_mask": batch["loss_mask"],
+        "position_ids": batch["position_ids"],
+        "padding_mask": batch["padding_mask"],
+        "cu_seqlens": packed_seq_params.cu_seqlens_q.unsqueeze(0),
+        "cu_seqlens_padded": packed_seq_params.cu_seqlens_q_padded.unsqueeze(0),
+        "max_seqlen": torch.tensor(packed_seq_params.max_seqlen_q, dtype=torch.int32).cuda(),
+        "local_cp_size": None,
+        "dynamic_cp_group": None,
+    }
+    additional_layouts = set()
+    if config.linear_cp_layout != config.attention_cp_layout:
+        additional_layouts.add(config.attention_cp_layout)
+    cp_batch = get_batches_on_this_cp_rank(
+        scheduler_batch,
+        boundary_layout=config.linear_cp_layout,
+        dynamic_cp=False,
+        cp_group=pg_collection.cp,
+        additional_layouts=additional_layouts,
+        sequence_parallel=config.sequence_parallel,
+        tp_group=pg_collection.tp,
+        tp_cp_group=None,
+        tokens_per_sample=None,
+    )
+    prepare_packed_seq_params(cp_batch.get_packed_seq_params(), config, cp_group=pg_collection.cp)
+    assert isinstance(cp_batch, ContextParallelBatch) and cp_batch.thd_plan is None
+
+    view = cp_batch.get_batch()
+    return dict(
+        input_ids=view["tokens"],
+        labels=view["labels"],
+        position_ids=view["position_ids"],
+        loss_mask=view["loss_mask"],
+        padding_mask=view["padding_mask"],
+        packed_seq_params=cp_batch.get_packed_seq_params(),
+        cp_batch=cp_batch,
+    )
+
+
+def _pretrain_hybrid_step(model, batch, **forward_kwargs):
+    """``_train_step_with_mtp_loss`` with the model call of ``pretrain_hybrid.py``'s
+    ``forward_step`` (``batch`` from ``_pretrain_hybrid_batch``)."""
+    return _train_step_with_mtp_loss(model, batch, cp_batch=batch["cp_batch"], **forward_kwargs)
+
+
+def _fixed_length_batch(micro_batch_size, seq_length, vocab, seed, padding_mask=None):
+    """One fixed-length (SBHD) micro-batch with the dataloader's causal attention mask (True:
+    masked), optionally with a batch-first padding mask (True: padding) whose tokens do not
+    count in the loss."""
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    tokens = torch.randint(0, vocab, (micro_batch_size, seq_length + 1), generator=generator)
+    loss_mask = torch.ones(micro_batch_size, seq_length, dtype=torch.float32)
+    if padding_mask is not None:
+        loss_mask = loss_mask * (~padding_mask.cpu()).to(loss_mask.dtype)
+    causal = ~torch.tril(torch.ones(seq_length, seq_length, dtype=torch.bool))
+    return dict(
+        input_ids=tokens[:, :-1].contiguous().cuda(),
+        labels=tokens[:, 1:].contiguous().cuda(),
+        position_ids=torch.arange(seq_length).repeat(micro_batch_size, 1).cuda(),
+        loss_mask=loss_mask.cuda(),
+        attention_mask=causal.tile(micro_batch_size, 1, 1, 1).cuda(),
+        padding_mask=padding_mask,
+        packed_seq_params=None,
+    )
+
+
+def _record_graph_replays(monkeypatch):
+    """Record every CUDA graph replay from here on; returns the list the graphs go to."""
+    replays = []
+    original_replay = torch.cuda.CUDAGraph.replay
+
+    def recording_replay(graph, *args, **kwargs):
+        replays.append(graph)
+        return original_replay(graph, *args, **kwargs)
+
+    monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", recording_replay)
+    return replays
+
+
+@pytest.mark.internal
+class TestChunkCallableHostState:
+    """Host-side state a replay does not refresh: what a block hands back so that the next
+    replay finds what an eager forward would have left."""
+
+    _block = staticmethod(TestChunkTokenMetadata._block)
+
+    def test_module_evaluated_under_another_recipe_gets_the_state_of_the_graphs_back(self):
+        """A module with a quantized ``evaluation_recipe`` of another kind than its training
+        recipe changes its recipe type at every evaluation: Transformer Engine then drops its
+        cached weight and rebuilds its scaling state. The graphs address what the capture
+        left, so the block hands exactly that back before every replay; modules without an
+        evaluation recipe of their own are not touched."""
+        block = self._block(cuda_graph_impl="chunk_wise")
+
+        def te_module(evaluation_recipe):
+            module = torch.nn.Identity()
+            module.te_quant_params = SimpleNamespace(evaluation_recipe=evaluation_recipe)
+            module._fp8_workspaces = {"weight": object()}
+            module.quantizers = {"scaling_fwd": [object()]}
+            module.fp8_meta = {"recipe": object(), "scaling_fwd": object(), "other": 1}
+            return module
+
+        quantized = SimpleNamespace(fp8_quantization_recipe="mxfp8", fp4_quantization_recipe=None)
+        bf16 = SimpleNamespace(fp8_quantization_recipe=None, fp4_quantization_recipe=None)
+        block.own, block.bf16_eval, block.plain = (
+            te_module(quantized),
+            te_module(bf16),
+            te_module(None),
+        )
+        # Trains in BF16 and only evaluates quantized: recorded without any quantization state
+        # (Transformer Engine's initial, empty quantizers). Its graphs address none, and
+        # handing the empty lists back would take away what an evaluation built.
+        block.bf16_train = te_module(quantized)
+        block.bf16_train._fp8_workspaces = {}
+        block.bf16_train.quantizers = {"scaling_fwd": []}
+        block.bf16_train.fp8_meta = {"other": 1}
+
+        def snapshot(module):
+            return (
+                dict(module._fp8_workspaces),
+                dict(module.quantizers),
+                {key: module.fp8_meta[key] for key in ("recipe", "scaling_fwd")},
+            )
+
+        captured = snapshot(block.own)
+        block.keep_what_the_graphs_address()  # where the capture ends
+        assert [entry[0] for entry in block._state_of_modules_evaluated_otherwise()] == [block.own]
+
+        # An evaluation: another kind of recipe, the cache dropped, the scaling state rebuilt.
+        others = (block.bf16_eval, block.plain, block.bf16_train)
+        for module in (block.own,) + others:
+            module._fp8_workspaces.clear()
+            module._fp8_workspaces["weight"] = object()
+            module.quantizers["scaling_fwd"] = [object()]
+            module.fp8_meta.update(recipe=object(), scaling_fwd=object())
+        untouched = [snapshot(module) for module in others]
+
+        seen = []
+        block._replay_under_quantization_context(lambda: seen.append(snapshot(block.own)))
+        assert seen == [captured]
+        assert block.own.fp8_meta["other"] == 1
+        assert [snapshot(module) for module in others] == untouched
+
+
+class _ChunkCaptureEnv:
+    """The process-wide state a chunk-graph capture test sets up (the ``chunk_capture``
+    fixture puts it back)."""
+
+    def __init__(self):
+        self.cleanups = []
+        self.stream = None
+
+    def setup(self, tensor_model_parallel_size=1, micro_batch_size=1, context_parallel_size=1):
+        """Model-parallel state, the micro-batch count the capture sizes its Transformer Engine
+        warm-up from (two microbatches per step) and the Transformer Engine RNG tracker."""
+        from megatron.core.num_microbatches_calculator import (
+            destroy_num_microbatches_calculator,
+            init_num_microbatches_calculator,
+        )
+        from megatron.core.tensor_parallel.random import initialize_rng_tracker
+
+        Utils.destroy_model_parallel()
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=tensor_model_parallel_size,
+            context_parallel_size=context_parallel_size,
+        )
+        if self.stream is None:
+            # Read after the rank selected its device: setting a stream makes its device the
+            # current one, so a stream saved before that would move the rank back to device 0.
+            self.stream = torch.cuda.current_stream()
+        # A failed earlier test can leave the calculator initialized.
+        destroy_num_microbatches_calculator()
+        init_num_microbatches_calculator(
+            rank=0,
+            rampup_batch_size=None,
+            global_batch_size=2 * micro_batch_size,
+            micro_batch_size=micro_batch_size,
+            data_parallel_size=1,
+        )
+        # The conftest fixture puts the previous tracker back after the test.
+        initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
+
+    def capture(self, model, seq_length, micro_batch_size=1):
+        """Capture the chunk graphs of ``model``; returns the capture helper."""
+        from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
+
+        helper = TECudaGraphHelper(
+            model=[model],
+            config=model.config,
+            seq_length=seq_length,
+            micro_batch_size=micro_batch_size,
+        )
+        # Transformer Engine wraps the __call__ of the graphed classes while it captures and
+        # unwraps them only when the capture returns.
+        class_calls = {
+            type(block): vars(type(block)).get("__call__") for block in helper.flattened_callables
+        }
+
+        def release():
+            if helper.graphs_created():
+                helper.delete_cuda_graphs()
+            for cls, call in class_calls.items():
+                if call is not None:
+                    cls.__call__ = call
+                elif "__call__" in vars(cls):
+                    del cls.__call__
+
+        self.cleanups.append(release)
+        if hasattr(torch.autograd.graph, "set_override_stale_capture_stream"):
+            # The eager steps before a capture leave autograd nodes that refer to their stream,
+            # which a capture on another stream has to redirect. The redirection is a
+            # process-wide switch that every capture path turns on and leaves on: back to
+            # PyTorch's default, so that this capture turns it on itself (the fixture puts the
+            # previous setting back).
+            torch.autograd.graph.set_override_stale_capture_stream(False)
+        helper.create_cudagraphs()
+        assert helper.graphs_created()
+        assert len(model.decoder.te_cuda_graphs) > 0
+        return helper
+
+    def capture_and_replay_against_eager(
+        self, monkeypatch, model, twin, batches, seq_length, **options
+    ):
+        """The life of a chunk-graph run on ``batches``, every step compared with the eager
+        twin's step on the same microbatch (no optimizer step anywhere, the weights stay
+        equal): eager steps of the chunk-configured model (the ``cuda_graph_warmup_steps``,
+        which already take the chunk-graph forward path), the capture, then two rounds of
+        replays in different orders, so every replay must reflect the microbatch it was given.
+
+        Options: ``step`` (``_train_step_with_mtp_loss``), ``micro_batch_size`` (1),
+        ``replays_per_step``, the graph replays a post-capture step launches at least (4:
+        forward and backward of the decoder and of the post-process), and ``bitwise``: where
+        the twin reproduces itself bit for bit, every step has to be bit-identical to it (a
+        replay runs the same kernels on the same inputs). Returns the helper."""
+        step = options.pop("step", _train_step_with_mtp_loss)
+        micro_batch_size = options.pop("micro_batch_size", 1)
+        replays_per_step = options.pop("replays_per_step", 4)
+        bitwise = options.pop("bitwise", False)
+        assert not options, options
+
+        reference = [step(twin, batch) for batch in batches]
+        bitwise = bitwise and all(
+            _bitwise_equal(step(twin, batch), result) for batch, result in zip(batches, reference)
+        )
+        for first, second in zip(reference, reference[1:]):
+            assert not torch.allclose(first[0], second[0]), "batches must differ"
+        for index, batch in enumerate(batches):
+            _assert_matches_eager(step(model, batch), reference[index], ("eager", index), bitwise)
+
+        helper = self.capture(model, seq_length, micro_batch_size)
+
+        replays = _record_graph_replays(monkeypatch)
+        indices = list(range(len(batches)))
+        for order in (indices, indices[::-1]):
+            for index in order:
+                before = len(replays)
+                result = step(model, batches[index])
+                assert len(replays) - before >= replays_per_step, (index, len(replays) - before)
+                _assert_matches_eager(result, reference[index], ("replay", index), bitwise)
+        return helper
+
+
+@pytest.fixture
+def chunk_capture():
+    """A ``_ChunkCaptureEnv`` whose process-wide state is put back even when the test fails:
+    the captured graphs (and with them the shared graph pool), the ``__call__`` of the graphed
+    classes, the capture flags, autograd's redirection of stale stream references, the current
+    CUDA stream, the micro-batch calculator, the MoE metrics tracker and the model-parallel
+    state."""
+    from contextlib import ExitStack
+
+    from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+    from megatron.core.transformer import cuda_graphs
+    from megatron.core.transformer.moe.moe_logging import (
+        MoEMetricsTracker,
+        get_moe_metrics_tracker,
+        set_moe_metrics_tracker,
+    )
+
+    # The process-wide MoE metrics tracker keeps its entries, sized by the layer count of the
+    # first model that recorded into it: the test records into a tracker of its own.
+    moe_metrics_tracker = get_moe_metrics_tracker()
+    set_moe_metrics_tracker(MoEMetricsTracker())
+    # A capture turns the redirection on for the rest of the process; PyTorch keeps the getter
+    # of the switch private.
+    stale_stream_override = getattr(torch._C, "_override_stale_capture_stream", None)
+    redirects_stale_streams = None if stale_stream_override is None else stale_stream_override()
+    env = _ChunkCaptureEnv()
+    try:
+        yield env
+    finally:
+        # Callbacks run last-registered first, each even when an earlier one raised.
+        with ExitStack() as stack:
+            stack.callback(Utils.destroy_model_parallel)
+            stack.callback(set_moe_metrics_tracker, moe_metrics_tracker)
+            stack.callback(destroy_num_microbatches_calculator)
+            if env.stream is not None:
+                stack.callback(torch.cuda.set_stream, env.stream)
+            if redirects_stale_streams is not None:
+                stack.callback(
+                    torch.autograd.graph.set_override_stale_capture_stream, redirects_stale_streams
+                )
+            # Only still set if a capture raised.
+            stack.callback(cuda_graphs._set_capture_end)
+            if cuda_graphs.HAVE_TE_GRAPHS:
+                stack.callback(cuda_graphs.te_set_capture_end)
+            for cleanup in env.cleanups:
+                stack.callback(cleanup)
+            torch.cuda.synchronize()
+
+
+# Packings under the static capacity of 128 tokens and the bound of 4 sequences (the padding
+# tail becomes a dummy sequence, so at most 3 real ones).
+_THD_PACKINGS = ([120], [60, 60], [32, 88], [16, 40, 60])
+# The same with no document longer than a 64-entry position table.
+_THD_SHORT_DOCUMENT_PACKINGS = ([64, 56], [60, 60], [32, 64], [16, 40, 60])
+# Packs that fill the capacity exactly: no padding tail, hence no dummy sequence and no masked
+# token (one sample of the full length; two documents that add up to it).
+_THD_FULL_PACKINGS = ([128], [40, 88])
+
+
+@pytest.mark.internal
+class TestChunkGraphRegression:
+    """Real chunk-graph capture and replay on small models, every step checked against the
+    eager twin (``cuda_graph_impl="none"``, same weights) on the same microbatch.
+
+    Packed sequences (THD), where the post-process (MTP, LM head, loss) is a second captured
+    callable: tensor parallelism with sequence parallelism, with and without MTP; activation
+    recompute recorded inside the graphs (full, selective ``core_attn`` and ``mlp``); hyper
+    connections; the Transformer Engine fused cross entropy; a learned position table shorter
+    than a pack; a ``HybridModel`` called the way ``pretrain_hybrid.py`` calls it; grouped-tensor
+    experts with a per-expert bias; DSA top-k sharing into the MTP layer. Fixed-length batches:
+    the QK-clip statistic.
+    Numerical comparisons: no dropout, no MoE routing randomness.
+    """
+
+    @_REQUIRES_TWO_RANKS
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("mtp_layers", [1, 0])
+    def test_thd_tp2_sp_mtp_capture_replay_matches_eager(
+        self, chunk_capture, monkeypatch, mtp_layers
+    ):
+        chunk_capture.setup(tensor_model_parallel_size=2)
+        tokens, max_num_seqs, vocab = 128, 4, 128
+        model, twin = _build_chunk_gpt_model_and_eager_twin(
+            256, 4, 4, 512, tokens, max_num_seqs, tp=2, sp=True, mtp_layers=mtp_layers, vocab=vocab
+        )
+        # LM head + loss (+ MTP when present) are captured as the post-process callable; the
+        # eager twin has no such block.
+        assert model.postprocess_block is not None and twin.postprocess_block is None
+        assert model.mtp_process == bool(mtp_layers)
+        batches = [
+            _thd_batch(seqlens, vocab, seed, tokens, max_num_seqs)
+            for seed, seqlens in enumerate(_THD_PACKINGS + _THD_FULL_PACKINGS)
+        ]
+        # The full packs carry no padded token; every other pack does.
+        padded = [bool(batch["loss_mask"].eq(0).any()) for batch in batches]
+        assert padded == [True] * len(_THD_PACKINGS) + [False] * len(_THD_FULL_PACKINGS)
+
+        helper = chunk_capture.capture_and_replay_against_eager(
+            monkeypatch, model, twin, batches, tokens
+        )
+
+        assert helper.flattened_callables == [model.decoder, model.postprocess_block]
+        assert len(model.postprocess_block.te_cuda_graphs) > 0
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize(
+        "builder_kwargs, recomputed_module",
+        [
+            pytest.param(
+                dict(
+                    recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1
+                ),
+                "decoder.layers.0",
+                id="full_recompute",
+            ),
+            pytest.param(
+                dict(recompute_granularity="selective", recompute_modules=["core_attn"]),
+                "decoder.layers.0.self_attention.core_attention",
+                id="core_attn_recompute",
+            ),
+            pytest.param(
+                # Without bias, as in the recipes that recompute the MLP: with one, the MLP hands
+                # the checkpoint its bias parameter as an output, which the eager checkpoint of
+                # the twin cannot return (its backward re-enters itself).
+                dict(
+                    recompute_granularity="selective",
+                    recompute_modules=["mlp"],
+                    add_bias_linear=False,
+                ),
+                "decoder.layers.0.mlp",
+                id="mlp_recompute",
+            ),
+            pytest.param(
+                dict(
+                    enable_hyper_connections=True, num_residual_streams=4, mhc_sinkhorn_iterations=5
+                ),
+                None,
+                id="hyper_connections",
+            ),
+            pytest.param(
+                dict(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl="te"),
+                None,
+                id="te_fused_cross_entropy",
+            ),
+            pytest.param(
+                dict(position_embedding_type="learned_absolute", max_sequence_length=64),
+                None,
+                id="short_learned_position_table",
+            ),
+        ],
+    )
+    def test_thd_capture_replay_matches_eager(
+        self, chunk_capture, monkeypatch, builder_kwargs, recomputed_module
+    ):
+        """Packed sequences with one MTP layer, one configuration per row:
+
+        * activation recompute: the checkpoint is recorded inside the graphs, so every pass of
+          the capture runs the checkpointed module twice (in the forward, and again when the
+          backward recomputes it), like every eager step;
+        * hyper connections: the residual streams stay inside the decoder graph and the
+          pre-contraction streams are a second input of the post-process graph (for the MTP);
+        * Transformer Engine fused cross entropy: the loss is part of the post-process graph,
+          so its backward has to be the capturable variant;
+        * a learned position table shorter than a pack: the post-process sample feeds the MTP
+          embedding position ids, which must be valid rows of that table.
+        """
+        chunk_capture.setup()
+        tokens, max_num_seqs, vocab = 128, 4, 128
+        model, twin = _build_chunk_gpt_model_and_eager_twin(
+            256, 4, 4, 512, tokens, max_num_seqs, mtp_layers=1, vocab=vocab, **builder_kwargs
+        )
+        assert model.postprocess_block is not None and model.mtp_process
+        if builder_kwargs.get("cross_entropy_fusion_impl") == "te":
+            # The loss is recorded into the post-process graph, so the model holds the variant
+            # whose backward is capturable (it creates no host constant on the device to compare
+            # the incoming gradient with); the eager twin holds the default one.
+            assert model.vocab_parallel_cross_entropy.keywords == {"cuda_graph_capturable": True}
+            assert twin.vocab_parallel_cross_entropy.keywords == {"cuda_graph_capturable": False}
+        packings = (
+            _THD_SHORT_DOCUMENT_PACKINGS
+            if "max_sequence_length" in builder_kwargs
+            else _THD_PACKINGS
+        )
+        batches = [
+            _thd_batch(seqlens, vocab, seed, tokens, max_num_seqs)
+            for seed, seqlens in enumerate(packings)
+        ]
+
+        # Forward calls of the recomputed module and of a module no checkpoint covers.
+        calls = {}
+        if recomputed_module is not None:
+            for name, owner in (("model", model), ("twin", twin)):
+                for kind, path in (
+                    ("recomputed", recomputed_module),
+                    ("plain", "decoder.final_layernorm"),
+                ):
+                    counter = calls[name, kind] = []
+                    handle = owner.get_submodule(path).register_forward_hook(
+                        lambda *_, counter=counter: counter.append(None)
+                    )
+                    chunk_capture.cleanups.append(handle.remove)
+
+        helper = chunk_capture.capture_and_replay_against_eager(
+            monkeypatch, model, twin, batches, tokens
+        )
+
+        assert helper.flattened_callables == [model.decoder, model.postprocess_block]
+        assert len(model.postprocess_block.te_cuda_graphs) > 0
+        if recomputed_module is not None:
+            # The eager reference recomputes: once in the forward, once in the backward.
+            assert len(calls["twin", "plain"]) == len(batches)
+            assert len(calls["twin", "recomputed"]) == 2 * len(batches)
+            # So do the chunk-configured model's eager steps and every pass of the capture
+            # (Transformer Engine's warm-up passes and the recorded forward + backward); the
+            # replays run no Python.
+            assert len(calls["model", "plain"]) > len(batches)
+            assert len(calls["model", "recomputed"]) == 2 * len(calls["model", "plain"])
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize(
+        "tensor_model_parallel_size, context_parallel_size",
+        [
+            (1, 1),
+            pytest.param(2, 1, marks=_REQUIRES_TWO_RANKS),
+            pytest.param(1, 2, marks=_REQUIRES_TWO_RANKS),
+        ],
+        ids=["tp1", "tp2", "cp2"],
+    )
+    def test_hybrid_capture_replay_matches_eager_called_like_pretrain_hybrid(
+        self, chunk_capture, monkeypatch, tensor_model_parallel_size, context_parallel_size
+    ):
+        """``pretrain_hybrid.py`` passes every microbatch's ``ContextParallelBatch``, so the
+        ``HybridStack`` receives the per-layout dicts (``packed_seq_params_by_layout``,
+        ``padding_mask_by_layout``) and the layout plan next to the tensors on every call,
+        including the replays, which accept tensors only. With sequence parallelism the model
+        hands the stack the padding mask already scattered to its token frame. With context
+        parallelism every rank captures its share of the window (the zigzag slice of a pack of
+        ``context_parallel_size`` windows), and the attention layers exchange tokens over the
+        CP group inside the block graph."""
+        tp, cp = tensor_model_parallel_size, context_parallel_size
+        chunk_capture.setup(tensor_model_parallel_size=tp, context_parallel_size=cp)
+        tokens, max_num_seqs, vocab = 128, 4, 128
+        model, twin = _build_chunk_hybrid_model_and_eager_twin(
+            tokens, max_num_seqs, tp=tp, sp=tp > 1, cp=cp, vocab=vocab
+        )
+        assert model.postprocess_block is not None and twin.postprocess_block is None
+        assert model.mtp_process
+        # A pack spans the windows of all CP ranks; its documents are multiples of 2 x CP.
+        batches = [
+            _pretrain_hybrid_batch(
+                model,
+                _thd_batch(
+                    [cp * length for length in seqlens], vocab, seed, cp * tokens, max_num_seqs
+                ),
+            )
+            for seed, seqlens in enumerate(_THD_PACKINGS + _THD_FULL_PACKINGS)
+        ]
+        assert all(batch["input_ids"].shape[-1] == tokens for batch in batches)
+
+        helper = chunk_capture.capture_and_replay_against_eager(
+            monkeypatch, model, twin, batches, tokens, step=_pretrain_hybrid_step
+        )
+
+        assert helper.flattened_callables == [model.decoder, model.postprocess_block]
+        assert len(model.postprocess_block.te_cuda_graphs) > 0
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize(
+        "fp8_delayed_scaling, single_grouped_bias",
+        [(False, False), (True, False), (True, True)],
+        ids=["bf16", "fp8-delayed-scaling", "fp8-delayed-scaling-single-grouped-bias-off-in-te"],
+    )
+    def test_grouped_tensor_experts_with_a_per_expert_bias_capture_and_replay(
+        self, chunk_capture, monkeypatch, fp8_delayed_scaling, single_grouped_bias
+    ):
+        """Drop-and-pad MoE with ``moe_use_grouped_tensor`` and a per-expert bias. Grouped-tensor
+        experts move the token counts to the device, and a block capture cannot record a read
+        back from it (the capture raises). Where Transformer Engine runs grouped tensors
+        natively (BF16 on a recent device), the bias takes the counts the dispatch knew on the
+        host; where it does not (FP8 delayed scaling: its fallback reads the split sizes on
+        the host), the experts of the captured model hand it the host list instead. That
+        decision follows the parameters Transformer Engine built: with
+        ``moe_single_grouped_bias`` and without ``NVTE_GROUPED_LINEAR_SINGLE_PARAM`` it builds
+        per-expert biases, and the experts are those of the row before."""
+        from megatron.core.extensions import transformer_engine as te_extension
+        from megatron.core.transformer.moe import experts as experts_module
+        from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
+
+        if not getattr(te_extension, "_TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR", False):
+            pytest.skip("This Transformer Engine's GroupedLinear has no grouped-tensor path")
+        precision = {}
+        if fp8_delayed_scaling:
+            from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
+            fp8_available, reason = FP8GlobalStateManager.is_fp8_available()
+            if not fp8_available:
+                pytest.skip(f"FP8 not available on this device: {reason}")
+            precision = dict(
+                fp8="hybrid",
+                fp8_recipe="delayed",
+                fp8_amax_history_len=4,
+                fp8_amax_compute_algo="max",
+            )
+        if single_grouped_bias:
+            # Transformer Engine's default: the option is turned off with a warning.
+            monkeypatch.delenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", raising=False)
+            precision["moe_single_grouped_bias"] = True
+        micro_batch_size, seq_length, vocab = 2, 64, 128
+        chunk_capture.setup(micro_batch_size=micro_batch_size)
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
+        model, twin = _build_chunk_gpt_model_and_eager_twin(
+            256,
+            4,
+            4,
+            512,
+            seq_length,
+            None,
+            packed=False,
+            vocab=vocab,
+            moe_use_grouped_tensor=True,
+            **_CHUNK_MOE,
+            **precision,
+        )
+        natively = experts_module._te_runs_grouped_tensors_natively(model.config)
+        assert not (fp8_delayed_scaling and natively)
+        for captured, eager in zip(model.decoder.layers, twin.decoder.layers):
+            assert isinstance(captured.mlp.experts, experts_module.TEGroupedMLP)
+            assert captured.mlp.experts.linear_fc2.use_bias
+            assert not getattr(captured.mlp.experts.linear_fc2, "single_grouped_bias", False)
+            # Only a block capture changes what the configuration asks for, and it changes
+            # both sides of the boundary: the form of the counts and Transformer Engine's path.
+            assert captured.mlp.experts._use_grouped_tensor is natively
+            assert captured.mlp.experts.linear_fc1.use_grouped_tensor is natively
+            assert captured.mlp.experts.linear_fc2.use_grouped_tensor is natively
+            assert eager.mlp.experts._use_grouped_tensor is True
+        batches = [
+            _fixed_length_batch(micro_batch_size, seq_length, vocab, seed) for seed in range(2)
+        ]
+
+        if not fp8_delayed_scaling:
+            chunk_capture.capture_and_replay_against_eager(
+                monkeypatch,
+                model,
+                twin,
+                batches,
+                seq_length,
+                micro_batch_size=micro_batch_size,
+                replays_per_step=2,
+            )
+            return
+        # The scales of delayed scaling follow the history of forwards, which the capture's
+        # own passes are part of: no step-by-step comparison with the twin here (the training
+        # run of this configuration is compared end to end). The capture and the replays run.
+        model.zero_grad_buffer = lambda: None
+        for batch in batches:
+            _train_step(model, batch)
+        chunk_capture.capture(model, seq_length, micro_batch_size)
+        replays = _record_graph_replays(monkeypatch)
+        for batch in batches:
+            per_token_loss = _train_step(model, batch)[0]
+            assert torch.isfinite(per_token_loss).all()
+        assert len(replays) >= 2 * len(batches)
+
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_dsa_topk_shared_with_the_mtp_layer_capture_replay_matches_eager(
+        self, chunk_capture, monkeypatch
+    ):
+        """DSA top-k sharing (``dsa_indexer_topk_freq`` above 1) from a decoder layer into the
+        MTP layer: the MTP runs in the post-process graph, whose packed-sequence metadata is not
+        the decoder graph's. The decoder block hands the indices its captured forward computed
+        to the post-process capture, so the post-process graph reads the decoder graph's buffer
+        at every replay."""
+        pytest.importorskip("fast_hadamard_transform")
+        from megatron.core.transformer.experimental_attention_variant import dsa_logging
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            DSAIndexerLossAutoScaler,
+            DSAttention,
+        )
+
+        chunk_capture.setup()
+        tokens, max_num_seqs, vocab = 128, 4, 128
+        model, twin = _as_training_model_and_eager_twin(
+            _build_chunk_dsa_gpt_model("chunk_wise", tokens, max_num_seqs, vocab),
+            _build_chunk_dsa_gpt_model("none", tokens, max_num_seqs, vocab),
+        )
+        assert model.postprocess_block is not None and model.mtp_process
+        mtp_attention = [m for m in model.mtp.modules() if isinstance(m, DSAttention)]
+        assert [(m.layer_number, m.skip_topk, m.source_layer) for m in mtp_attention] == [
+            (4, True, 3)
+        ]
+        # The indexer loss goes through two process-wide objects: the metric tracker the layers
+        # write into (fixed storage a captured graph keeps the address of, sized before the
+        # first forward) and the backward scale ``forward_step`` publishes after every forward.
+        tracker = dsa_logging.DSAIndexerLossLoggingHelper.tracker
+        saved_tracker, saved_scale = (
+            dict(tracker),
+            DSAIndexerLossAutoScaler.main_loss_backward_scale,
+        )
+
+        def restore_indexer_loss_state():
+            tracker.clear()
+            tracker.update(saved_tracker)
+            DSAIndexerLossAutoScaler.main_loss_backward_scale = saved_scale
+
+        chunk_capture.cleanups.append(restore_indexer_loss_state)
+        tracker.clear()
+        dsa_logging.initialize_dsa_metric_tracker([model, twin])
+        DSAIndexerLossAutoScaler.set_loss_scale(torch.ones(1, device="cuda"))
+        batches = [
+            _thd_batch(seqlens, vocab, seed, tokens, max_num_seqs)
+            for seed, seqlens in enumerate(_THD_PACKINGS)
+        ]
+
+        chunk_capture.capture_and_replay_against_eager(
+            monkeypatch, model, twin, batches, tokens, bitwise=True
+        )
+
+        assert model.decoder._chunk_graph_dsa_topk_shared_layers == (3,)
+
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_qk_clip_statistic_follows_every_replay(self, chunk_capture, monkeypatch):
+        """QK clipping reads the max attention logit of every step; a replay has to refresh it.
+
+        The attention forward publishes the statistic and ``clip_qk()`` consumes and resets it
+        after every optimizer step. A block replay runs no Python: the statistic has to be a
+        tensor the captured forward updates in place, or clipping stops after the first replayed
+        step.
+        """
+        from megatron.core.utils import is_te_min_version
+
+        if not is_te_min_version("2.9.0"):
+            pytest.skip("Transformer Engine returns the max attention logit from 2.9.0")
+        seq_length, micro_batch_size, vocab = 64, 2, 128
+        chunk_capture.setup(micro_batch_size=micro_batch_size)
+        model, twin = _build_chunk_gpt_model_and_eager_twin(
+            128,
+            4,
+            4,
+            512,
+            seq_length,
+            None,
+            packed=False,
+            vocab=vocab,
+            qk_clip=True,
+            # Far below the logits of a freshly initialized model: every clip_qk() rescales Q, K.
+            qk_clip_threshold=1e-3,
+            # The batches carry no attention mask (causal attention).
+            create_attention_mask_in_dataloader=False,
+        )
+        batches = [
+            dict(
+                _fixed_length_batch(micro_batch_size, seq_length, vocab, seed), attention_mask=None
+            )
+            for seed in range(3)
+        ]
+        # Fixed-length batches: the post-process stays eager, a step replays the decoder graphs.
+        chunk_capture.capture_and_replay_against_eager(
+            monkeypatch,
+            model,
+            twin,
+            batches,
+            seq_length,
+            micro_batch_size=micro_batch_size,
+            replays_per_step=2,
+            bitwise=True,
+        )
+
+        def attentions(owner):
+            return [layer.self_attention for layer in owner.decoder.layers]
+
+        def statistics(owner):
+            values = [a.core_attention.current_max_attn_logits for a in attentions(owner)]
+            assert all(value is not None for value in values)
+            return [value.detach().float().clone() for value in values]
+
+        def qkv_weights(owner):
+            return [a.linear_qkv.weight.detach().float().clone() for a in attentions(owner)]
+
+        def assert_same(actual, expected, what):
+            for layer, (value, reference) in enumerate(zip(actual, expected)):
+                error = (value - reference).norm().item() / reference.norm().item()
+                assert error <= 1e-3, f"{what}, layer {layer}: relative error {error:.3e}"
+
+        # The two models have seen different numbers of forwards so far: start from a reset.
+        for attention in attentions(model) + attentions(twin):
+            attention.core_attention.current_max_attn_logits = None
+        clipped = False
+        for index in (0, 1, 2, 1):
+            # Two micro-batches per step: the statistic is the maximum over both.
+            for batch in (batches[index], batches[(index + 1) % len(batches)]):
+                _train_step(model, batch)
+                _train_step(twin, batch)
+            assert_same(statistics(model), statistics(twin), f"max attention logit, step {index}")
+            before = qkv_weights(model)
+            for attention in attentions(model) + attentions(twin):
+                attention.clip_qk()
+            after = qkv_weights(model)
+            assert_same(after, qkv_weights(twin), f"clipped QKV weight, step {index}")
+            clipped |= any(not torch.equal(old, new) for old, new in zip(before, after))
+            # Consumed: nothing above any threshold is left for a step without a forward.
+            assert all(torch.isneginf(value).all() for value in statistics(model))
+        assert clipped, "the threshold never triggered: the test would not see a stale statistic"
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_hybrid_mtp_stack_is_not_a_chunk_callable():
+    """Only the decoder stack of a hybrid model is a chunk CUDA graph callable. The MTP stack
+    (``HybridStack(..., is_mtp_layer=True)``) runs inside the post-process callable's capture
+    and must not re-enter the chunk-capture adapter there (it would open a second offload
+    handler and bump the paged-stash microbatch counter as if it were a new decoder chunk)."""
+    from megatron.core.models.hybrid.hybrid_block import HybridStack
+    from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+    from megatron.core.transformer import cuda_graphs
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1)
+    try:
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_query_groups=4,
+            ffn_hidden_size=128,
+            is_hybrid_model=True,
+            mtp_num_layers=1,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            use_cpu_initialization=True,
+            cuda_graph_impl="chunk_wise",
+            cuda_graph_modules=[],
+            cuda_graph_dynamic_microbatches=True,
+            sequence_packing_scheduler="dp_balanced",
+            pad_packed_seq_alignment="max",
+            max_seqlen_per_dp_cp_rank=64,
+            thd_max_packed_sequences=4,
+        )
+        model_parallel_cuda_manual_seed(42)
+        model = HybridModel(
+            config=config,
+            hybrid_stack_spec=hybrid_stack_spec,
+            vocab_size=128,
+            max_sequence_length=64,
+            hybrid_layer_pattern="*-/*-",
+            position_embedding_type="rope",
+        )
+        model.train()
+        mtp_stack = model.mtp.layers[0].mtp_model_layer
+        assert isinstance(mtp_stack, HybridStack) and mtp_stack.is_mtp_layer
+        assert model.decoder.is_cuda_graph_chunk_callable is True
+        assert mtp_stack.is_cuda_graph_chunk_callable is False
+        cuda_graphs._set_capture_start()
+        try:
+            assert model.decoder._should_call_te_cudagraph()
+            assert not mtp_stack._should_call_te_cudagraph()
+        finally:
+            cuda_graphs._set_capture_end()
+    finally:
+        Utils.destroy_model_parallel()
 
 
 class TestStaticInputs:
@@ -2256,6 +3707,70 @@ class TestDynamicMicrobatchSlots:
         monkeypatch.setattr(cuda_graphs, "get_current_running_global_batch_size", lambda: 1)
         with pytest.raises(ValueError, match="step_batch_size_schedule"):
             helper._get_dynamic_capture_plan(auto_num_slots=3, microbatch_group_size_per_vp_stage=2)
+
+    @staticmethod
+    def _slot_agreement_helper(monkeypatch, *, pipeline_size, dynamic_slots=True):
+        """A helper stand-in on pipeline rank 1 and the pipeline-group reductions it issues."""
+        from types import SimpleNamespace
+
+        from megatron.core import parallel_state
+        from megatron.core.transformer import cuda_graphs
+
+        helper = object.__new__(cuda_graphs.TECudaGraphHelper)
+        helper.pp_group = SimpleNamespace(size=lambda: pipeline_size)
+        helper.num_model_chunks = 1
+        helper.flattened_callables = []
+        helper._captures_dsa_metric_writes = False
+        helper.config = SimpleNamespace(
+            cuda_graph_dynamic_microbatches=dynamic_slots,
+            overlap_moe_expert_parallel_comm=False,
+            microbatch_group_size_per_vp_stage=None,
+            moe_paged_stash=False,
+        )
+        monkeypatch.setattr(
+            parallel_state, "get_pipeline_model_parallel_world_size", lambda: pipeline_size
+        )
+        monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", lambda: 1)
+        monkeypatch.setattr(
+            parallel_state, "get_virtual_pipeline_model_parallel_world_size", lambda: None
+        )
+        reductions = []
+
+        def record_reduction(tensor, op=None, group=None):
+            reductions.append((int(tensor.item()), op, group))
+            tensor.fill_(7)  # a peer stage reports a larger floor
+
+        monkeypatch.setattr(torch.distributed, "all_reduce", record_reduction)
+        return helper, reductions
+
+    @pytest.mark.internal
+    def test_rank_without_graphable_layers_joins_the_slot_agreement(self, monkeypatch):
+        """A stage with no decoder layer reduces the slot floor with its pipeline peers.
+
+        The slot floor of a run with dynamic microbatch slots is reduced over the pipeline group
+        while the capture inputs are built. A rank with nothing to capture (an embedding-only or
+        loss-only stage) skips that step; without its own reduction, its next pipeline-group
+        collective (the packing scheduler's "out of data" flag) pairs with the peers' slot floor.
+        """
+        from megatron.core.transformer import cuda_graphs
+
+        helper, reductions = self._slot_agreement_helper(monkeypatch, pipeline_size=4)
+        # What a rank with layers does while it builds the capture inputs.
+        assert helper._agree_on_dynamic_microbatch_slots(4) == 7
+        with_layers = list(reductions)
+        assert len(with_layers) == 1
+        floor, op, group = with_layers[0]
+        assert floor >= 1 and op == torch.distributed.ReduceOp.MAX and group is helper.pp_group
+
+        # The capture entry point of a rank without layers issues the same reduction.
+        reductions.clear()
+        monkeypatch.setattr(cuda_graphs, "validate_moe_cuda_graph_support", lambda config: None)
+        helper._start_capturing = lambda: 0.0
+        finished = []
+        helper._finish_capturing = finished.append
+        helper.create_cudagraphs()
+        assert reductions == with_layers
+        assert finished == [0.0]
 
     @pytest.mark.internal
     def test_pp2_slots_track_max_outstanding_microbatches(self):
