@@ -49,9 +49,9 @@ def test_runtime_cp_gdn_module_replays(variant):
     from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
         get_gated_delta_net_module_spec,
     )
+    from megatron.core.ops.ssm.gated_delta.common import _GDNBase
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.core.ssm.gated_delta_net.common import _GDNBase
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from megatron.core.transformer import TransformerConfig
 
@@ -127,8 +127,8 @@ def test_runtime_cp_gdn_module_replays(variant):
 
 def test_gdp_chunkwise_runtime_cp_full_head_gating_replays():
     """Replay GDP gating with two heads across CP1/4/2/1 without head partitioning."""
+    from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer
     from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
 
     Utils.initialize_distributed()
     seeded()
@@ -188,9 +188,9 @@ def test_runtime_cp_ssm_conv_and_collectives_replay(kind):
     Every CP size uses real groups, packed boundaries, convolution and backward.
     """
     from megatron.core import parallel_state
+    from megatron.core.ops.ssm.gdp.context_parallel import GDPContextParallel
+    from megatron.core.ops.ssm.mamba2.context_parallel import MambaContextParallel
     from megatron.core.packed_seq_params import PackedSeqParams
-    from megatron.core.ssm.gdp_context_parallel import GDPContextParallel
-    from megatron.core.ssm.mamba_context_parallel import MambaContextParallel
 
     if Utils.world_size < 4 or Utils.world_size % 4:
         pytest.skip("requires four distributed ranks")

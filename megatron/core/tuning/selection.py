@@ -65,6 +65,19 @@ def kernel_module(autotuner) -> str:
     return getattr(fn, "__module__", "") or ""
 
 
+def kernel_module_names(autotuner) -> tuple[str, ...]:
+    """Names accepted by module scopes and tuned tables, canonical name first."""
+    module = kernel_module(autotuner)
+    prefix = "megatron.core.ops.ssm."
+    if module.startswith(prefix):
+        family, kernels, name = module.removeprefix(prefix).partition(".kernels.")
+        if kernels and family in ("common", "gdp", "mamba2"):
+            # The SSM move put these families' kernels in a ``kernels`` package; scopes
+            # and tables recorded before it name the old kernel module.
+            return module, f"megatron.core.ssm.ops.{family}.{name}"
+    return (module,)
+
+
 def tuning_key(autotuner, args, kwargs) -> str:
     """Shape/dtype signature for one autotuner invocation.
 
@@ -140,15 +153,15 @@ def deterministic_choice(
     block-size override, then the cheapest config.
     """
     name = kernel_name(autotuner)
-    qualified = f"{kernel_module(autotuner)}.{name}"
+    qualified_names = [f"{module}.{name}" for module in kernel_module_names(autotuner)]
+    qualified = qualified_names[0]
     if table is not None:
         key = tuning_key(autotuner, args, kwargs)
-        # Recordings name kernels by module; older tables use the bare function name.
-        tuned = table.lookup(qualified, key, candidates)
-        if tuned is None:
-            tuned = table.lookup(name, key, candidates)
-        if tuned is not None:
-            return tuned
+        # Prefer the current qualified name, then historical qualified and bare names.
+        for recorded_name in (*qualified_names, name):
+            tuned = table.lookup(recorded_name, key, candidates)
+            if tuned is not None:
+                return tuned
     filtered = filter_configs_by_block_sizes(candidates, block_sizes)
     if filtered:
         return filtered[0]
@@ -230,7 +243,7 @@ def warn_if_mamba_env_ignored(policy) -> None:
     _mamba_env_warned = True
     logger.warning(
         "MAMBA_DETERMINISTIC=1 only affects the external mamba_ssm package. Megatron's "
-        "Triton kernels, including megatron.core.ssm.ops, follow deterministic_mode "
+        "Triton kernels, including megatron.core.ops.ssm, follow deterministic_mode "
         "(--deterministic-mode) or torch.use_deterministic_algorithms(True); set one of "
         "those, or AutotunePolicy(mode='pinned'), to pin their configurations."
     )

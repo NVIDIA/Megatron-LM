@@ -9,7 +9,7 @@ import torch
 
 from megatron.core.inference import batch_dimensions_utils
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
-from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
+from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.custom_layers import batch_invariant_kernels as bik
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import set_batch_invariant_mode

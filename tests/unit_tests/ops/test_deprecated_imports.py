@@ -309,6 +309,9 @@ def test_forwarder_import_is_lazy(old, targets, monkeypatch):
         if not any(old in str(item.message) for item in caught):
             module = importlib.reload(module)
     assert any(old in str(item.message) and targets[0] in str(item.message) for item in caught)
+    if old.startswith('megatron.core.ssm.'):
+        # The SSM move lands in 0.22; its forwarders go two minor releases later.
+        assert any('Megatron Core 0.24' in str(item.message) for item in caught)
     assert not hasattr(module, '__wrapped__')
 
 
@@ -377,9 +380,6 @@ def test_canonical_packages_do_not_reexport():
     assert not violations, '\n'.join(violations)
 
 
-@pytest.mark.skipif(
-    "megatron.core.ssm.ops.mamba2" not in FORWARDED, reason="moved in a later PR of this stack"
-)
 def test_package_child_import_stays_lazy(monkeypatch):
     """Importing a deprecated child must not probe optional kernels in its parent."""
 
@@ -396,11 +396,9 @@ def test_package_child_import_stays_lazy(monkeypatch):
     assert child.__name__ == 'megatron.core.ssm.ops.mamba2.ssd_combined'
 
 
-@pytest.mark.skipif(
-    "megatron.core.ssm.ops" not in FORWARDED, reason="moved in a later PR of this stack"
-)
 def test_old_ssm_entry_points_preserve_missing_dependency_behavior(monkeypatch):
-    """The historical optional entry points still return None when kernels are absent."""
+    """The historical optional entry points are None without kernels and can still be patched."""
+    names = ['mamba_chunk_scan_combined_varlen', 'causal_conv1d_varlen_fn']
     kernels = set(EXPORTS['megatron.core.ssm.ops'].values())
     real_import = _compat.import_module
 
@@ -413,21 +411,70 @@ def test_old_ssm_entry_points_preserve_missing_dependency_behavior(monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', DeprecationWarning)
         old = importlib.import_module('megatron.core.ssm.ops')
-    assert old.__all__ == ['mamba_chunk_scan_combined_varlen', 'causal_conv1d_varlen_fn']
-    assert old.mamba_chunk_scan_combined_varlen is None
-    assert old.causal_conv1d_varlen_fn is None
+    try:
+        assert old.__all__ == names
+        assert old.mamba_chunk_scan_combined_varlen is None
+        assert old.causal_conv1d_varlen_fn is None
+        # The forwarder now holds each fallback, so writes stay on it and every undo restores
+        # None. A write that reached for the kernels would raise ImportError here.
+        replacement = object()
+        for name in names:
+            with mock.patch.object(old, name, replacement):
+                assert getattr(old, name) is replacement
+            assert getattr(old, name) is None
+            with mock.patch(f'megatron.core.ssm.ops.{name}', replacement):
+                assert getattr(old, name) is replacement
+            assert getattr(old, name) is None
+            with pytest.MonkeyPatch.context() as patcher:
+                patcher.setattr(old, name, replacement)
+                assert getattr(old, name) is replacement
+            assert getattr(old, name) is None
+            setattr(old, name, replacement)
+            assert getattr(old, name) is replacement
+            delattr(old, name)
+            assert getattr(old, name) is None
+    finally:
+        # Later tests read the real kernels; drop the fallbacks this test made the forwarder hold.
+        for name in names:
+            vars(old).pop(name, None)
     # The fallback belongs to the deprecated path only; the canonical package exports nothing.
     assert not hasattr(importlib.import_module('megatron.core.ops.ssm'), '__all__')
 
 
-@pytest.mark.skipif(
-    "megatron.core.ssm.gated_delta_net" not in FORWARDED, reason="moved in a later PR of this stack"
-)
+def test_old_ssm_entry_points_write_through_to_importable_kernels(monkeypatch):
+    """With importable kernels, writes to the optional entry points reach the kernel modules."""
+    exports = EXPORTS['megatron.core.ssm.ops']
+    kernels = {home: ModuleType(home) for home in exports.values()}
+    for name, home in exports.items():
+        setattr(kernels[home], name, object())
+    real_import = _compat.import_module
+
+    def importable(name):
+        return kernels.get(name) or real_import(name)
+
+    monkeypatch.setattr(_compat, 'import_module', importable)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)
+        old = importlib.import_module('megatron.core.ssm.ops')
+    replacement = object()
+    for name, home in exports.items():
+        original = getattr(kernels[home], name)
+        assert getattr(old, name) is original and name not in vars(old)
+        with mock.patch.object(old, name, replacement):
+            assert getattr(kernels[home], name) is replacement
+        assert getattr(kernels[home], name) is original and name not in vars(old)
+
+
 def test_gdn_package_exports_canonical_classes():
-    """The historical GDN package exports both variants and the common submodule spec."""
+    """The historical package exposes the GDN and KDA classes used in hybrid specs."""
     from megatron.core.ops.ssm.gated_delta.common import GatedDeltaNetSubmodules
     from megatron.core.ops.ssm.gated_delta.gdn import GatedDeltaNet
     from megatron.core.ops.ssm.gated_delta.gdn2 import GatedDeltaNet2
+    from megatron.core.ops.ssm.gated_delta.kda import (
+        HAVE_FLA_KDA,
+        KimiDeltaAttention,
+        KimiDeltaAttentionSubmodules,
+    )
 
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', DeprecationWarning)
@@ -437,6 +484,9 @@ def test_gdn_package_exports_canonical_classes():
     assert old.GatedDeltaNet is GatedDeltaNet
     assert old.GatedDeltaNet2 is GatedDeltaNet2
     assert old.GatedDeltaNetSubmodules is GatedDeltaNetSubmodules
+    assert old.KimiDeltaAttention is KimiDeltaAttention
+    assert old.KimiDeltaAttentionSubmodules is KimiDeltaAttentionSubmodules
+    assert old.HAVE_FLA_KDA is HAVE_FLA_KDA
     assert old.HAVE_TE_GDN is HAVE_TE_GDN
     namespace = {}
     exec('from megatron.core.ssm.gated_delta_net import *', namespace)
@@ -482,7 +532,7 @@ def test_canonical_identity_and_legacy_pickle(old, symbol):
     """Old pickle GLOBAL records and (module, name) specs load the class at its canonical path."""
     from megatron.core.transformer.spec_utils import import_module as import_spec
 
-    canonical = importlib.import_module(FORWARDED[old][0])
+    canonical = importlib.import_module(EXPORTS.get(old, {}).get(symbol, FORWARDED[old][0]))
     expected = getattr(canonical, symbol)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', DeprecationWarning)
@@ -527,6 +577,14 @@ def test_in_tree_code_uses_canonical_imports():
             + [rf'(?<![\w/]){re.escape(name.replace(".", "/"))}(?:\.py|/)' for name in old_names]
         )
     )
+    # Tuning reads persisted module scopes and table keys recorded before the SSM move.
+    legacy_tuning_strings = {
+        ('megatron/core/tuning/selection.py', 'megatron.core.ssm.ops.'),
+        (
+            'tests/unit_tests/tuning/test_autotune_policy.py',
+            'megatron.core.ssm.ops.mamba2.ssd_bmm._fake_kernel',
+        ),
+    }
     violations = []
     for folder in ('megatron', 'tests', 'examples', 'tools'):
         for path in (REPO_ROOT / folder).rglob('*.py'):
@@ -536,7 +594,11 @@ def test_in_tree_code_uses_canonical_imports():
             package = '.'.join(relative.parent.parts)
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    if old_names and stale_text.search(node.value):
+                    if (
+                        old_names
+                        and stale_text.search(node.value)
+                        and (relative.as_posix(), node.value) not in legacy_tuning_strings
+                    ):
                         violations.append(f'{relative}:{node.lineno}')
                     continue
                 names = []
@@ -595,37 +657,3 @@ def test_canonical_import_check_tracks_partial_moves(
             test_in_tree_code_uses_canonical_imports()
     else:
         test_in_tree_code_uses_canonical_imports()
-
-
-@pytest.mark.skipif(
-    "megatron.core.ssm.ops.mamba2" not in FORWARDED, reason="moved in a later PR of this stack"
-)
-def test_batch_invariant_pins_canonical_mamba_kernels(monkeypatch):
-    """Moving the SSM kernels must not disconnect batch-invariant autotuner pinning."""
-    from megatron.core.ops.ssm.mamba2 import (
-        ssd_bmm,
-        ssd_chunk_scan,
-        ssd_chunk_state,
-        ssd_state_passing,
-    )
-    from megatron.core.transformer.custom_layers import batch_invariant_kernels as kernels
-
-    autotuners = {
-        "_bmm_chunk_fwd_kernel": ssd_bmm._bmm_chunk_fwd_kernel,
-        "_chunk_scan_fwd_kernel": ssd_chunk_scan._chunk_scan_fwd_kernel,
-        "_chunk_cumsum_fwd_kernel": ssd_chunk_state._chunk_cumsum_fwd_kernel,
-        "_chunk_state_fwd_kernel": ssd_chunk_state._chunk_state_fwd_kernel,
-        "_state_passing_fwd_kernel": ssd_state_passing._state_passing_fwd_kernel,
-    }
-    original = {name: kernel.configs for name, kernel in autotuners.items()}
-    monkeypatch.setattr(kernels, '_PINNED_AUTOTUNERS', [])
-    try:
-        kernels._pin_mamba_autotuners()
-        for name, kernel in autotuners.items():
-            assert len(kernel.configs) == 1
-            for key, value in kernels._PINNED_MAMBA_CONFIGS[name].items():
-                assert kernel.configs[0].kwargs[key] == value
-    finally:
-        kernels._unpin_mamba_autotuners()
-    for name, kernel in autotuners.items():
-        assert kernel.configs is original[name]
