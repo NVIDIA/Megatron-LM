@@ -254,32 +254,37 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placement):
     torch.testing.assert_close(grad, torch.full_like(grad, expected))
 
 
-def test_fused_wgrad_accumulates_across_uses_and_backward_calls(distributed_setup):
-    """A layer used twice per forward, and two backwards without zero_grad, accumulate correctly."""
+def test_fused_wgrad_accumulates_across_shared_layer_uses(distributed_setup):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    x = torch.randn(4, 16, device=device)
+    layer = te.Linear(16, 16, bias=False, device=device, fuse_wgrad_accumulation=True)
+    nn.init.eye_(layer.weight)
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
+        fully_shard(layer, mesh=mesh, placements=_placements(Replicate()))
 
-    def compute_grad(*, fuse):
-        torch.manual_seed(1234)
-        layer = te.Linear(16, 16, bias=False, device=device, fuse_wgrad_accumulation=fuse)
-        # Unit-scale weights keep both uses' contributions well above assert_close's atol.
-        with torch.no_grad():
-            nn.init.normal_(layer.weight, std=16**-0.5)
-        # Registration order has the layer once; execution calls it twice.
-        runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-        with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
-            fully_shard(layer, mesh=mesh, placements=_placements(Replicate()), grad_scale=1 / 3)
-        layer(layer(x)).square().sum().backward()
-        first = layer.weight.grad.to_local().clone()
-        layer(layer(x)).square().sum().backward()
-        second = layer.weight.grad.to_local()
-        torch.testing.assert_close(second, 2 * first)
-        return second
+    x = torch.ones(1, 16, device=device)
+    layer(layer(x)).sum().backward()
+    # The identity weight passes ones forward and backward. Each use contributes one per weight.
+    grad = layer.weight.grad.to_local()
+    torch.testing.assert_close(grad, torch.full_like(grad, 2), rtol=0, atol=0)
 
-    unfused_grad = compute_grad(fuse=False)
-    fused_grad = compute_grad(fuse=True)
-    torch.testing.assert_close(fused_grad, unfused_grad)
+
+def test_fused_wgrad_accumulates_across_backward_calls(distributed_setup):
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    layer = te.Linear(16, 16, bias=False, device=device, fuse_wgrad_accumulation=True)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(layer, mesh=mesh, placements=_placements(Replicate()), grad_scale=0.5)
+
+    # With summed outputs, each weight receives the input value times grad_scale.
+    layer(torch.full((1, 16), 2.0, device=device)).sum().backward()
+    grad = layer.weight.grad.to_local()
+    torch.testing.assert_close(grad, torch.ones_like(grad), rtol=0, atol=0)
+
+    layer(torch.full((1, 16), 4.0, device=device)).sum().backward()
+    grad = layer.weight.grad.to_local()
+    torch.testing.assert_close(grad, torch.full_like(grad, 3), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("backward_prefetch_size", [0, 1 << 30], ids=["disabled", "unbounded"])
