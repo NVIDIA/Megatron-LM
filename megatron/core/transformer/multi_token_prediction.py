@@ -932,6 +932,21 @@ def mtp_on_this_rank(
               True if any virtual sub-rank includes at least one MTP layer.
         - If no custom layout is provided, assumes all MTP layers (if any) are placed on the last
           pipeline stage. The function returns True only on the last pipeline stage.
+
+    Args:
+        layout: Custom pipeline layout of the model, if any.
+        mtp_num_layers: Number of MTP layers of the model; None without MTP.
+        ignore_virtual: Check all virtual pipeline stages of this pipeline rank instead of
+            ``vp_stage`` alone.
+        vp_stage: Virtual pipeline stage to check when ``ignore_virtual`` is False.
+        pp_group: Pipeline-parallel group of the model. Omitting it is deprecated: the global
+            pipeline group in ``parallel_state`` is used instead, with a
+            ``ProcessGroupFallbackWarning``.
+        vp_size: Number of virtual pipeline stages of the model, for example
+            ``config.virtual_pipeline_model_parallel_size or 1``; 1 means no virtual pipeline.
+            A layout provides its own size. Without a layout and with ``ignore_virtual`` False,
+            omitting it is deprecated: the global virtual pipeline size in ``parallel_state`` is
+            used instead, with a ``ProcessGroupFallbackWarning``.
     """
     if layout is None and mtp_num_layers is None:
         # No MTP layers anywhere, so the pipeline rank is not needed.
@@ -947,6 +962,9 @@ def mtp_on_this_rank(
     if vp_size is None and layout is not None:
         vp_size = layout.virtual_pipeline_model_parallel_size
     elif vp_size is None and not ignore_virtual:
+        warn_global_process_group_fallback(
+            "mtp_on_this_rank", "vp_size", deprecated_in="0.21", removed_in="0.23"
+        )
         vp_size = parallel_state.get_virtual_pipeline_model_parallel_world_size()
 
     if layout is not None:
@@ -1614,6 +1632,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             self.config, vp_stage, pp_rank=pg_collection.pp.rank()
         )
         self.vp_stage = vp_stage
+        self.pg_collection = pg_collection
         self.cp_group = pg_collection.cp
         self.tp_group = pg_collection.tp if pg_collection is not None else None
         self.mhc_enabled = self.config.enable_mhc_connections
@@ -1838,9 +1857,9 @@ class MultiTokenPredictionLayer(MegatronModule):
     def get_inner_quantization_context(self) -> AbstractContextManager:
         """Return the quantization context for fine-grained MTP execution."""
         if self.config.fp8 and self.config.fp8_recipe != Fp8Recipe.delayed:
-            return get_fp8_context(self.config)
+            return get_fp8_context(self.config, pg_collection=self.pg_collection)
         if self.config.fp4:
-            return get_fp4_context(self.config)
+            return get_fp4_context(self.config, pg_collection=self.pg_collection)
         return nullcontext()
 
     def _get_embeddings(
@@ -2083,11 +2102,15 @@ class MultiTokenPredictionLayer(MegatronModule):
         # different layers, currently MTP only uses a global quantization context.
         # FP8 and FP4 are mutually exclusive.
         if self.config.fp8:
-            quantization_context = get_fp8_context(self.config)
-            transformer_layer_quantization_context = get_fp8_context(self.config)
+            quantization_context = get_fp8_context(self.config, pg_collection=self.pg_collection)
+            transformer_layer_quantization_context = get_fp8_context(
+                self.config, pg_collection=self.pg_collection
+            )
         elif self.config.fp4:
-            quantization_context = get_fp4_context(self.config)
-            transformer_layer_quantization_context = get_fp4_context(self.config)
+            quantization_context = get_fp4_context(self.config, pg_collection=self.pg_collection)
+            transformer_layer_quantization_context = get_fp4_context(
+                self.config, pg_collection=self.pg_collection
+            )
         else:
             quantization_context = nullcontext()
             transformer_layer_quantization_context = nullcontext()
@@ -2295,7 +2318,9 @@ class MultiTokenPredictionLayer(MegatronModule):
         # the inner context entered inside ``_proj_and_transformer_layer``
         # is sufficient.
         if self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed:
-            outer_quantization_context = get_fp8_context(self.config)
+            outer_quantization_context = get_fp8_context(
+                self.config, pg_collection=self.pg_collection
+            )
         else:
             outer_quantization_context = nullcontext()
 
@@ -2664,8 +2689,9 @@ class MultiTokenPredictionBlock(MegatronModule):
         # to the roll_tensor function for proper boundary communication
         if pg_collection is None:
             warn_global_process_group_fallback(type(self).__name__)
-            # hcp feeds TEDotProductAttention's a2a+p2p path in the MTP layers.
-            required_pgs = ['cp', 'hcp', 'tp', 'pp'] + (
+            # hcp feeds TEDotProductAttention's a2a+p2p path in the MTP layers. tp_cp and tp_dp_cp
+            # are the FP8/FP4 amax reduction groups of the MTP layers.
+            required_pgs = ["cp", "hcp", "tp", "pp", "tp_cp", "tp_dp_cp"] + (
                 ['dp', 'gtp_remat'] if self.config.mtp_hsm else []
             )
             if self.config.test_mode and self.config.qk_layernorm:

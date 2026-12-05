@@ -139,6 +139,7 @@ def get_batch(
         ignore_virtual=False,
         vp_stage=vp_stage,
         pp_group=pp_group,
+        vp_size=cfg.model.transformer.virtual_pipeline_model_parallel_size or 1,
     )
     # Dynamic CP always uses the sequence-packing path above.
     assert not cfg.model.transformer.dynamic_context_parallel
