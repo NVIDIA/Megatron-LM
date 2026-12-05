@@ -4,6 +4,7 @@
 
 import warnings
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -200,6 +201,32 @@ def test_config_logger_names_the_groups_a_partial_collection_does_not_set(monkey
     assert sorted(path.name for path in tmp_path.iterdir()) == [
         "dump.rank_global_ranks.iter0.json",
         "dump.rank_global_ranks.iter1.json",
+    ]
+
+
+def test_config_logger_keeps_dumps_of_disjoint_grids_apart(monkeypatch, tmp_path):
+    # Two models on disjoint grids can share every group-local rank; the global rank tells
+    # their dumps apart, so the second does not overwrite the first.
+    from megatron.core import config_logger as config_logger_module
+
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    config = SimpleNamespace(config_logger_dir=str(tmp_path))
+    group = Mock()
+    group.rank.return_value = 1
+    pg_collection = ProcessGroupCollection(
+        tp=group, gtp_remat=None, dp_gtp_remat=group, cp=None, pp=group, ep=None
+    )
+    for global_rank in (3, 7):
+        # Each process counts its own dumps from zero.
+        monkeypatch.setattr(config_logger_module, "__config_logger_path_counts", {})
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda rank=global_rank: rank)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ProcessGroupFallbackWarning)
+            log_config_to_disk(config, {"key": 1}, prefix="dump", pg_collection=pg_collection)
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "dump.rank_1_0_1_0_1_0_g3.iter0.json",
+        "dump.rank_1_0_1_0_1_0_g7.iter0.json",
     ]
 
 
