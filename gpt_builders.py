@@ -17,6 +17,7 @@ from megatron.core.models.gpt.heterogeneous.heterogeneous_layer_specs import (
     get_gpt_heterogeneous_layer_spec,
 )
 from megatron.core.transformer.spec_utils import import_module
+from megatron.core.utils import get_pg_rank
 from megatron.training import get_args, print_rank_0
 from megatron.training.arguments import core_transformer_config_from_args
 from megatron.training.global_vars import get_run_config
@@ -32,7 +33,7 @@ def gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_
             config = core_transformer_config_from_args(args)
     # The block specs keep only the layers of this pipeline stage. Without a collection,
     # the model and the specs both use the global pipeline rank.
-    pp_rank = pg_collection.pp.rank() if pg_collection is not None else None
+    pp_rank = get_pg_rank(pg_collection.pp) if pg_collection is not None else None
     if args.spec is not None:
         transformer_layer_spec = import_module(args.spec)
     else:
