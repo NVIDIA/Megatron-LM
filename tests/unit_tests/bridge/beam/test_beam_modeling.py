@@ -619,7 +619,7 @@ def test_absent_sublayer_keeps_its_identity_bda():
 @pytest.mark.parametrize("post_norm", [False, True])
 @pytest.mark.parametrize("whole_layer", [False, True])
 def test_graph_replay_hooks_cover_captured_parameters(factory, scope, post_norm, whole_layer):
-    from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
+    from megatron.training.utils.cuda_graph import set_cuda_graph_modules
 
     layer = factory(_layer_config(post_norm, True), 1)
     if scope == "moe":
@@ -641,7 +641,7 @@ def test_graph_replay_hooks_cover_captured_parameters(factory, scope, post_norm,
 @pytest.mark.unit
 @pytest.mark.parametrize("scopes", [["moe_router"], ["moe_router", "moe_preprocess"]])
 def test_router_graph_hooks_leave_eager_post_norm_outside_capture(scopes):
-    from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
+    from megatron.training.utils.cuda_graph import set_cuda_graph_modules
 
     layer = _mlp_layer(_layer_config(True, True), 2)
     # Use the inherited MoE hook selection with real parameter-owning modules.

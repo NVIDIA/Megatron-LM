@@ -654,6 +654,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="triton_autotune_policy",
         sources=(
+            "megatron/core/tuning/cutile.py",
             "megatron/core/tuning/interception.py",
             "megatron/core/tuning/policy.py",
             "megatron/core/tuning/selection.py",
@@ -664,7 +665,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Bit-exact reduction replay through the Autotuner adapter using min-cost and "
         "JSON-table choices; every candidate of each config-invariant kernel must give "
         "bit-identical outputs; SSM replay runs the real SSM autotuners through runtime "
-        "pinning, with autotune caching on and off.",
+        "pinning, with autotune caching on and off; the cuDNN frontend's cuTile GDN engine "
+        "replays from cold launch caches with its timed picks recorded, merged and pinned.",
     ),
     KernelEntry(
         name="triton_block_pointer_compat",
@@ -977,10 +979,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="mtp_speculative_decoding_kernels",
         sources=("megatron/core/inference/text_generation_controllers/mtp_utils_triton.py",),
-        tests=("tests/unit_tests/inference/text_generation_controllers/test_mtp_utils.py",),
+        tests=(
+            "tests/unit_tests/inference/text_generation_controllers/test_mtp_utils.py",
+            K + "test_mtp_commit_metadata.py",
+        ),
         kind="triton",
         training_path=False,
-        notes="Integer bookkeeping and state copies checked for exact equality against the torch reference.",
+        notes="Integer bookkeeping and state copies checked for exact equality against the torch reference; "
+        "the graphed commit-pass metadata kernel is also replayed bit-exactly.",
     ),
     KernelEntry(
         name="inference_integer_bookkeeping",
@@ -1294,6 +1300,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "real non-CP attention replay exercises deterministic cuDNN backward independently. "
         "Deterministic learned-indexer SBHD forwards preserve key order and output bits across "
         "no-grad and training dispatch, including zero and positive sparse indexer loss.",
+    ),
+    KernelEntry(
+        name="minimax_m3_vision_attention",
+        sources=("megatron/bridge/models/minimax_m3/modeling_minimax_m3_vl/model.py",),
+        tests=(K + "test_minimax_m3_vision_attention.py",),
+        kind="dispatch",
+        notes="The MiniMax-M3 vision tower calls F.scaled_dot_product_attention once per image or "
+        "video segment (BF16, head width 80), which PyTorch dispatches to its flash or "
+        "memory-efficient kernels. The replay covers two images and a two-frame video with the "
+        "input and parameter gradients under torch.use_deterministic_algorithms(True), as "
+        "--deterministic-mode sets it.",
     ),
     # ---------------------------------------------------------------- Compressed sparse attention teacher LSE
     KernelEntry(

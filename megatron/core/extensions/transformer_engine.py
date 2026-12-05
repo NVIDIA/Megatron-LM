@@ -23,6 +23,7 @@ from torch import Tensor
 from torch.nn.parameter import Parameter
 from typing_extensions import override
 
+from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
@@ -4302,7 +4303,8 @@ def te_checkpoint(
             initial_forward = False
             return forward_func(*forward_args, **forward_kwargs)
 
-        with suspend_tensor_observations():
+        # Preserve MCore's replay marker even if a nested checkpoint clears TE's phase flag.
+        with activation_recompute_context(), suspend_tensor_observations():
             return forward_func(*forward_args, **forward_kwargs)
 
     if is_te_min_version("1.5.0"):
