@@ -283,6 +283,9 @@ navigation:
               - page: "CUDA Graph"
                 path: ./user-guide/features/cuda_graph.md
                 slug: cuda-graph
+              - page: "Cross-Layer Tensor State"
+                path: ./user-guide/features/cross_layer_state.md
+                slug: cross-layer-state
               - page: "Low-Precision Training Guide"
                 path: ./user-guide/features/low_precision_training.md
                 slug: low-precision-training
