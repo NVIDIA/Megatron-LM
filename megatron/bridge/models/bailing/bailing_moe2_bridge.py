@@ -156,6 +156,28 @@ class BailingMoeV2Bridge(MegatronModelBridge):
 
     MODEL_CONFIG_CLASS = BridgeGPTModelConfig
 
+    @property
+    def SUPPORTS_HF_PRETRAINED_EXPORT(self) -> bool:  # pylint: disable=invalid-name
+        """Allow a Hugging Face export only when it can include the releases' remote code.
+
+        Transformers has no Ling 2.0 classes, so an exported checkpoint loads only through the
+        remote code that its ``auto_map`` names. AutoBridge keeps that ``auto_map`` and copies the
+        code files only when it trusts remote code. It reads this flag on every rank before it
+        writes anything, so an export without that trust fails here.
+
+        Raises:
+            ValueError: If the bridge does not trust remote code.
+        """
+        if not self.trust_remote_code:
+            raise ValueError(
+                "A Ling 2.0 export loads only through the remote code of the released checkpoints, "
+                "which AutoBridge exports only when it trusts remote code. Export from a bridge "
+                "created with trust_remote_code=True from a checkpoint that has that code: "
+                "AutoBridge.from_hf_pretrained(path, trust_remote_code=True) or "
+                "AutoBridge.from_auto_config(megatron_path, hf_model_id, trust_remote_code=True)."
+            )
+        return True
+
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face Ling MoE V2 config to builder config kwargs.
 

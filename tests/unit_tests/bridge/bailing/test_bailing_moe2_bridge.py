@@ -18,14 +18,23 @@
 """Unit tests for the Ling 2.0 (Bailing MoE V2) bridge.
 
 Transformers has no Ling 2.0 model and the released checkpoints load their config class as remote
-code, so these tests set the equivalent config fields on a plain ``PretrainedConfig``.
+code, so these tests set the equivalent config fields on a plain ``PretrainedConfig``. The export
+tests use a stand-in for the releases' configuration module.
 """
 
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
-from transformers import PretrainedConfig
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
@@ -153,10 +162,9 @@ def _release_config(name: str) -> PretrainedConfig:
     return PretrainedConfig(**values)
 
 
-def _toy_config(**overrides) -> PretrainedConfig:
-    """A four-layer toy without MTP layers; its other fields are Ling-mini-base-2.0's."""
+def _toy_config_dict(**overrides) -> dict:
+    """config.json of a four-layer toy without MTP layers, otherwise Ling-mini-base-2.0's."""
     values = _release_config_dict("Ling-mini-base-2.0")
-    values.pop("model_type")
     values.update(
         vocab_size=128,
         hidden_size=64,
@@ -178,7 +186,48 @@ def _toy_config(**overrides) -> PretrainedConfig:
         num_nextn_predict_layers=0,
     )
     values.update(overrides)
+    return values
+
+
+def _toy_config(**overrides) -> PretrainedConfig:
+    """The toy's config fields, as its remote config class sets them."""
+    values = _toy_config_dict(**overrides)
+    values.pop("model_type")
     return PretrainedConfig(**values)
+
+
+# A stand-in for the configuration module that the releases ship as remote code.
+_REMOTE_CONFIG_MODULE = '''from transformers import PretrainedConfig
+
+
+class BailingMoeV2Config(PretrainedConfig):
+    model_type = "bailing_moe"
+'''
+
+
+class _RemoteConfig(PretrainedConfig):
+    """A stand-in for the releases' remote config class."""
+
+    model_type = "bailing_moe"
+
+
+def _remote_toy_config() -> _RemoteConfig:
+    """The toy's config, as the stand-in remote config class loads it."""
+    values = _toy_config_dict()
+    values.pop("model_type")
+    return _RemoteConfig(**values)
+
+
+def _write_remote_code_checkpoint(directory: Path) -> None:
+    """Write the toy's config.json, its remote code modules and a tokenizer, but no weights."""
+    directory.mkdir()
+    (directory / "config.json").write_text(json.dumps(_toy_config_dict()))
+    (directory / "configuration_bailing_moe_v2.py").write_text(_REMOTE_CONFIG_MODULE)
+    (directory / "modeling_bailing_moe_v2.py").write_text("# The released model classes.\n")
+    vocab = {f"token{i}": i for i in range(8)}
+    PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="token0")), unk_token="token0"
+    ).save_pretrained(directory)
 
 
 def _checkpoint_tensor_shapes(config: PretrainedConfig) -> dict[str, tuple[int, ...]]:
@@ -447,6 +496,57 @@ class TestBailingMoeV2HFExportConfig:
         )
 
         assert reimported == model_config
+
+
+class TestBailingMoeV2HFExport:
+    """An export includes the releases' remote code, or fails before writing anything."""
+
+    @pytest.mark.parametrize("with_source", [False, True])
+    def test_export_without_trusting_remote_code_raises(self, tmp_path, with_source):
+        bridge = AutoBridge.from_hf_config(_remote_toy_config())
+        source = None
+        if with_source:
+            source = tmp_path / "source"
+            _write_remote_code_checkpoint(source)
+        output = tmp_path / "export"
+
+        with (
+            patch.object(bridge, "save_hf_weights"),
+            pytest.raises(ValueError, match="trust_remote_code=True"),
+        ):
+            bridge.save_hf_pretrained([], output, source_path=source)
+
+        assert not output.exists()
+
+    def test_export_with_the_source_remote_code_reloads(self, tmp_path, monkeypatch):
+        # The artifacts are saved from rank 0 only; here every rank saves and reloads its own copy.
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+        # Ranks share Transformers' cache of remote-code modules, which is keyed by directory name.
+        source = tmp_path / f"ling-source-{os.getpid()}"
+        _write_remote_code_checkpoint(source)
+        config = _remote_toy_config()
+        bridge = AutoBridge.from_hf_config(config)
+        # AutoBridge.from_auto_config sets this for a reference checkpoint with remote code.
+        bridge.trust_remote_code = True
+        output = tmp_path / f"ling-export-{os.getpid()}"
+
+        with patch.object(bridge, "save_hf_weights"):
+            bridge.save_hf_pretrained([], output, source_path=source)
+
+        exported = json.loads((output / "config.json").read_text())
+        assert exported["model_type"] == "bailing_moe"
+        assert exported["auto_map"] == _AUTO_MAP
+        for name in ("configuration_bailing_moe_v2.py", "modeling_bailing_moe_v2.py"):
+            assert (output / name).read_text() == (source / name).read_text()
+        # Reload the config through the class that its auto_map names.
+        module_name, class_name = exported["auto_map"]["AutoConfig"].split(".")
+        spec = importlib.util.spec_from_file_location(module_name, output / f"{module_name}.py")
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, module_name, module)
+        spec.loader.exec_module(module)
+        reloaded = getattr(module, class_name).from_pretrained(output)
+        ling = BailingMoeV2Bridge()
+        assert ling.hf_config_to_model_config(reloaded) == ling.hf_config_to_model_config(config)
 
 
 class TestBailingMoeV2Mappings:
