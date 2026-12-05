@@ -1,10 +1,18 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import pytest
+import torch
 
 from megatron.core.tuning import AutotunePolicy, install
 from megatron.core.tuning.policy import DEFAULT_MODULES
 from tests.unit_tests.test_utilities import Utils
+
+
+@pytest.fixture(scope="package", autouse=True)
+def rank_device():
+    """Select this rank's GPU before torch.cuda.graph caches its default capture stream."""
+    if torch.cuda.is_available():
+        torch.cuda.set_device(Utils.local_rank % torch.cuda.device_count())
 
 
 @pytest.fixture(scope="package", autouse=True)
