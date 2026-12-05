@@ -70,6 +70,9 @@ async def test_server_exposes_multimodal_prompt_config(monkeypatch, provide_conf
         def listen(self, backlog):
             listened.append(backlog)
 
+        def detach(self):
+            return 19
+
         def close(self):
             closed_sockets.append(self)
 
@@ -112,7 +115,7 @@ async def test_server_exposes_multimodal_prompt_config(monkeypatch, provide_conf
     assert app.blueprints == ["completion-blueprint", "chat-blueprint"]
     assert served[0][0] is app
     assert served[0][1].bind == ["fd://19"]
-    assert len(closed_sockets) == 1, "the listener must be released once serve() returns"
+    assert closed_sockets == [], "hypercorn owns the descriptor and closes it"
     assert clients[0].address == "coordinator:1234"
     assert clients[0].deserialize is False
     assert clients[0].started is True
