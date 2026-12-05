@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from contextlib import nullcontext
+from dataclasses import replace
 
 import pytest
 import torch
@@ -61,6 +62,24 @@ class _DummyGDNLayer(_DummyHybridLayer):
         self.self_attention = _DummyRecurrentMixer()
 
 
+class _WeightedHCContraction(torch.nn.Module):
+    """Learnable weighted sum over the packed mHC residual streams."""
+
+    def __init__(
+        self, config: TransformerConfig, weights: tuple[float, float] = (0.25, 0.75)
+    ) -> None:
+        super().__init__()
+        self.num_streams = config.mhc_num_residual_streams
+        self.hidden_size = config.hidden_size
+        self.weights = torch.nn.Parameter(torch.tensor(weights))
+        if config.sequence_parallel:
+            setattr(self.weights, 'sequence_parallel', True)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        streams = hidden_states.unflatten(-1, (self.num_streams, self.hidden_size))
+        return (streams * self.weights[:, None]).sum(dim=-2)
+
+
 def _get_pg_collection() -> ProcessGroupCollection:
     return ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'pp', 'cp'])
 
@@ -83,13 +102,15 @@ def _get_dummy_stack_spec() -> ModuleSpec:
     )
 
 
-def _get_config(num_layers: int, **kwargs) -> TransformerConfig:
+def _get_config(
+    num_layers: int, *, enable_mhc_connections: bool = True, **kwargs
+) -> TransformerConfig:
     return TransformerConfig(
         num_layers=num_layers,
         hidden_size=32,
         num_attention_heads=4,
         use_cpu_initialization=True,
-        enable_mhc_connections=True,
+        enable_mhc_connections=enable_mhc_connections,
         mhc_num_residual_streams=2,
         hidden_dropout=0.0,
         mhc_sinkhorn_iterations=3,
@@ -127,6 +148,13 @@ def fresh_mhc_compile_cache():
     torch.compiler.reset()
     yield
     torch.compiler.reset()
+
+
+def test_custom_hc_head_contraction_marks_sequence_parallel_weights():
+    config = _get_config(num_layers=1, tensor_model_parallel_size=2, sequence_parallel=True)
+    contraction = _WeightedHCContraction(config)
+
+    assert contraction.weights.sequence_parallel is True
 
 
 def test_mhc_mtp_requires_hybrid_contract():
@@ -205,6 +233,78 @@ class TestHybridStackMHC:
             torch.testing.assert_close(
                 stream_grads[..., index, :], torch.full_like(streams[..., index, :], weight)
             )
+
+    @pytest.mark.parametrize("learned_output_contract", [False, True])
+    @pytest.mark.parametrize(
+        "contraction_spec",
+        [_WeightedHCContraction, ModuleSpec(module=_WeightedHCContraction)],
+        ids=["class", "module_spec"],
+    )
+    def test_custom_hc_head_contraction_forward_backward_and_sharded_state(
+        self, learned_output_contract, contraction_spec
+    ):
+        config = _get_config(num_layers=1, mhc_learned_output_contract=learned_output_contract)
+        stack = HybridStack(
+            config=config,
+            submodules=replace(_get_dummy_submodules(), hc_head_contraction=contraction_spec),
+            post_layer_norm=False,
+            layer_type_list=[Symbols.MAMBA],
+            pg_collection=_get_pg_collection(),
+        ).cuda()
+
+        contraction = stack.hc_head_contraction
+        assert isinstance(contraction, _WeightedHCContraction)
+        state = stack.sharded_state_dict(prefix="decoder.", metadata={})
+        key = "decoder.hc_head_contraction.weights"
+        assert state[key].key == key
+        for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+            assert not hasattr(stack, name)
+            assert f"decoder.{name}" not in state
+
+        residual_outputs = []
+
+        def capture_residual_streams(_module, _inputs, output):
+            output[0].retain_grad()
+            residual_outputs.append(output[0])
+
+        hidden = torch.randn(8, 2, config.hidden_size, device="cuda", requires_grad=True)
+        with stack.layers[-1].register_forward_hook(capture_residual_streams):
+            actual = stack(hidden, attention_mask=None)
+
+        (residual_states,) = residual_outputs
+        streams = residual_states.unflatten(-1, (2, config.hidden_size))
+        expected = 0.25 * streams[..., 0, :] + 0.75 * streams[..., 1, :]
+        torch.testing.assert_close(actual, expected)
+
+        actual.sum().backward()
+        stream_grads = residual_states.grad.unflatten(-1, (2, config.hidden_size))
+        for index, weight in enumerate((0.25, 0.75)):
+            torch.testing.assert_close(
+                stream_grads[..., index, :], torch.full_like(streams[..., index, :], weight)
+            )
+        torch.testing.assert_close(contraction.weights.grad, streams.detach().sum(dim=(0, 1, 3)))
+
+    @pytest.mark.parametrize(
+        "post_process, is_mtp_layer, enable_mhc_connections",
+        [(False, False, True), (True, True, True), (True, False, False)],
+        ids=["nonfinal_stage", "inner_mtp_stack", "mhc_disabled"],
+    )
+    def test_custom_hc_head_contraction_skipped_when_inactive(
+        self, post_process, is_mtp_layer, enable_mhc_connections
+    ):
+        config = _get_config(num_layers=1, enable_mhc_connections=enable_mhc_connections)
+        stack = HybridStack(
+            config=config,
+            submodules=replace(_get_dummy_submodules(), hc_head_contraction=_WeightedHCContraction),
+            post_process=post_process,
+            is_mtp_layer=is_mtp_layer,
+            post_layer_norm=False,
+            layer_type_list=[Symbols.MAMBA],
+            pg_collection=_get_pg_collection(),
+        )
+
+        assert stack.hc_head_contraction is None
+        assert not any(name.startswith("hc_head_") for name, _ in stack.named_parameters())
 
     def test_empty_pipeline_stage_preserves_input_after_output_deallocation(self):
         config = _get_config(num_layers=2, deallocate_pipeline_outputs=True)
@@ -647,6 +747,83 @@ class TestHybridStackMHC:
         mtp_params = [param for name, param in model.named_parameters() if name.startswith("mtp.")]
         assert mtp_params
         assert all(param.grad is not None for param in mtp_params)
+
+    @pytest.mark.parametrize("mtp_override", [False, True], ids=["inherited", "overridden"])
+    def test_hybrid_model_mtp_custom_hc_head_contraction(self, mtp_override):
+        config = _get_config(
+            num_layers=1,
+            mtp_num_layers=1,
+            mtp_loss_scaling_factor=0.1,
+            mhc_learned_output_contract=True,
+        )
+        submodules = replace(
+            hybrid_stack_spec.submodules, hc_head_contraction=_WeightedHCContraction
+        )
+        if mtp_override:
+            mtp_block_spec = submodules.mtp_block_spec
+            (mtp_layer_spec,) = mtp_block_spec.submodules.layer_specs
+            mtp_layer_spec = replace(
+                mtp_layer_spec,
+                submodules=replace(
+                    mtp_layer_spec.submodules,
+                    hc_head_contraction=ModuleSpec(
+                        module=_WeightedHCContraction, params={"weights": (0.75, 0.25)}
+                    ),
+                ),
+            )
+            submodules.mtp_block_spec = replace(
+                mtp_block_spec,
+                submodules=replace(mtp_block_spec.submodules, layer_specs=[mtp_layer_spec]),
+            )
+
+        model = HybridModel(
+            config=config,
+            hybrid_stack_spec=replace(hybrid_stack_spec, submodules=submodules),
+            vocab_size=64,
+            max_sequence_length=8,
+            hybrid_layer_pattern="-/-",
+            parallel_output=True,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+
+        mtp_layer = model.mtp.layers[0]
+        decoder_contraction = model.decoder.hc_head_contraction
+        mtp_contraction = mtp_layer.hc_head_contraction
+        assert isinstance(decoder_contraction, _WeightedHCContraction)
+        assert isinstance(mtp_contraction, _WeightedHCContraction)
+        assert decoder_contraction is not mtp_contraction
+        torch.testing.assert_close(
+            decoder_contraction.weights, decoder_contraction.weights.new_tensor([0.25, 0.75])
+        )
+        expected_mtp_weights = [0.75, 0.25] if mtp_override else [0.25, 0.75]
+        torch.testing.assert_close(
+            mtp_contraction.weights, mtp_contraction.weights.new_tensor(expected_mtp_weights)
+        )
+        for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+            assert not hasattr(mtp_layer, name)
+        assert mtp_layer.mtp_model_layer.hc_head_contraction is None
+        assert not any(
+            name.startswith("hc_head_") for name, _ in mtp_layer.mtp_model_layer.named_parameters()
+        )
+
+        state = model.sharded_state_dict()
+        for prefix in ("decoder.", "mtp.layers.0."):
+            key = f"{prefix}hc_head_contraction.weights"
+            assert state[key].key == key
+            for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+                assert f"{prefix}{name}" not in state
+
+        input_ids = torch.arange(8, dtype=torch.int64, device="cuda").repeat((2, 1))
+        position_ids = torch.arange(8, dtype=torch.int64, device="cuda").repeat((2, 1))
+        logits = model(input_ids=input_ids, position_ids=position_ids, attention_mask=None)
+
+        assert logits.shape == (2, 8, model.vocab_size)
+        assert torch.isfinite(logits).all()
+        logits.float().mean().backward()
+        for contraction in (decoder_contraction, mtp_contraction):
+            assert contraction.weights.grad is not None
+            assert torch.isfinite(contraction.weights.grad).all()
+            assert torch.count_nonzero(contraction.weights.grad) > 0
 
     def test_recompute_plan(self):
         config = _get_config(
