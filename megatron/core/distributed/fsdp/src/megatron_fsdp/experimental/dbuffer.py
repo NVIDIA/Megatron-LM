@@ -234,6 +234,8 @@ class DBuffer:
                 offset += part.numel
             return offset == end
 
+        # Peer ranges tile the buffer in process-group order, so one split replaces per-peer
+        # narrow calls. Behavior-preserving; see https://github.com/NVIDIA/Megatron-LM/pull/10146.
         if _is_ranges_contiguous(ranges):
             return list(local_buffer.split([part.numel for part in ranges]))
         return [local_buffer.narrow(0, part.start - start, part.numel) for part in ranges]
