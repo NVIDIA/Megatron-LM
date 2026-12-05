@@ -107,6 +107,8 @@ class InferenceMode:
     `self.training`, `torch.is_grad_enabled()`, or `inference_context is not None`.
     """
 
+    # Per-rank workspace bound for the coordinated SM107 decode graph.
+    megamoe_capacity: int = 0
     _is_active: bool = False
     _use_bounded_mxfp8_rows: bool = False
 
@@ -118,6 +120,7 @@ class InferenceMode:
     @classmethod
     def set_active(cls) -> None:
         """Mark the inference engine active and reset its phase to the safe default."""
+        cls.megamoe_capacity = 0
         cls._is_active = True
         cls._use_bounded_mxfp8_rows = False
 
@@ -134,6 +137,7 @@ class InferenceMode:
     @classmethod
     def unset_active(cls) -> None:
         """Mark the inference engine as inactive. Idempotent."""
+        cls.megamoe_capacity = 0
         cls._is_active = False
         cls._use_bounded_mxfp8_rows = False
 
