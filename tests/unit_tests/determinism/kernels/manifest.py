@@ -1622,12 +1622,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",
             K + "test_dsa_gqa_sp_replay.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/"
+            "test_dsa_gqa_batch_invariant.py",
         ),
         kind="torch-op",
         notes="index_add_ accumulates the key, value and indexer-K gradients where top-k selects "
         "one key more than once, so the sum order follows kernel scheduling. The accumulation runs "
         "in FP32 regardless of the parameter dtype, which "
-        "test_sparse_attention_backward_torch_accumulates_repeated_keys_in_fp32 pins.",
+        "test_sparse_attention_backward_torch_accumulates_repeated_keys_in_fp32 pins; "
+        "test_dsa_gqa_batch_invariant covers BI tile routing/attention and all-gather CP parity.",
     ),
     # ---------------------------------------------------------------- Inkling 2 (megatron.bridge)
     KernelEntry(
