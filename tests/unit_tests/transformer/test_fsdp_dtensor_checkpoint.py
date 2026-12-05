@@ -34,6 +34,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.core import CheckpointingException
 from megatron.core.dist_checkpointing.validation import StrictHandling
 from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import (
@@ -41,6 +42,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import (
     is_mcore_tensor_model_parallel,
     is_mcore_tensor_parallel_duplicated,
 )
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.tensor_parallel.layers import (
     copy_tensor_model_parallel_attributes,
     set_tensor_model_parallel_attributes,
@@ -52,9 +54,12 @@ from megatron.core.transformer.fsdp_dtensor_checkpoint import (
     _shift_slice,
     _strip_wrapper_prefixes,
     absorbed_input_layernorm_key,
+    expert_param_local_key,
     flatten_state_dict,
     get_expert_index_from_key,
+    get_global_unique_param_name,
     get_mla_fused_down_proj_splits,
+    get_model_ep_rank_and_size,
     get_mtp_inner_layer_paths,
     get_unexpected_model_keys,
     handle_mla_down_proj_in_state_dict,
@@ -148,6 +153,78 @@ class TestGetExpertIndexFromKey:
     def test_embedding_key_returns_none(self):
         key = "embedding.word_embeddings.weight"
         assert get_expert_index_from_key(key) is None
+
+
+# ============================================================================
+# Test that expert names follow the model's expert-parallel layout
+# ============================================================================
+class _FakeGroup:
+    """Stands in for an expert-parallel process group of the given rank and size."""
+
+    def __init__(self, rank, size) -> None:
+        self._rank = rank
+        self._size = size
+
+    def rank(self):
+        return self._rank
+
+    def size(self):
+        return self._size
+
+
+def _wrapped_expert_model(num_experts, ep_rank, ep_size):
+    """A wrapped model holding this EP rank's grouped-MLP experts and its own EP group."""
+    fc1 = torch.nn.Module()
+    for i in range(num_experts // ep_size):
+        fc1.register_parameter(f"weight{i}", torch.nn.Parameter(torch.zeros(1)))
+    experts = torch.nn.Module()
+    experts.linear_fc1 = fc1
+    mlp = torch.nn.Module()
+    mlp.experts = experts
+    layer = torch.nn.Module()
+    layer.mlp = mlp
+    decoder = torch.nn.Module()
+    decoder.layers = torch.nn.ModuleList([layer])
+    model = torch.nn.Module()
+    model.decoder = decoder
+    model.config = SimpleNamespace(num_moe_experts=num_experts)
+    model.pg_collection = SimpleNamespace(ep=_FakeGroup(ep_rank, ep_size))
+    wrapper = torch.nn.Module()
+    wrapper.module = model
+    wrapper.config = model.config
+    return wrapper, fc1
+
+
+class TestExpertNamesFollowModelEpLayout:
+    """Optimizer key producers and the SwiGLU consumer must agree on the model's EP layout."""
+
+    @pytest.fixture
+    def model_ep_differs_from_global(self, monkeypatch):
+        # The model is EP rank 1 of 2 while the global grid says EP rank 0 of 1.
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(parallel_state, "_MPU_EXPERT_MODEL_PARALLEL_WORLD_SIZE", 1)
+        monkeypatch.setattr(parallel_state, "_MPU_EXPERT_MODEL_PARALLEL_RANK", 0)
+        return _wrapped_expert_model(num_experts=8, ep_rank=1, ep_size=2)
+
+    def _consumer_resolves(self, wrapper, name):
+        """Resolve ``name`` to a parameter as ``handle_swiglu_in_state_dict`` does."""
+        ep_rank, ep_size = get_model_ep_rank_and_size(wrapper)
+        local_key = expert_param_local_key(name, 8, ep_rank=ep_rank, ep_size=ep_size)
+        parameters = {_strip_wrapper_prefixes(n): p for n, p in wrapper.named_parameters()}
+        return parameters[_strip_wrapper_prefixes(local_key)]
+
+    def test_global_unique_param_name_round_trips(self, model_ep_differs_from_global):
+        wrapper, fc1 = model_ep_differs_from_global
+        name = get_global_unique_param_name([wrapper], fc1.weight0)
+        assert name == "module.decoder.layers.0.mlp.experts.linear_fc1.weight4"
+        assert self._consumer_resolves(wrapper, name) is fc1.weight0
+
+    def test_distributed_optimizer_param_name_round_trips(self, model_ep_differs_from_global):
+        wrapper, fc1 = model_ep_differs_from_global
+        optimizer = SimpleNamespace(model_chunks=[wrapper])
+        name = DistributedOptimizer._param_name(optimizer, fc1.weight3)
+        assert name == "module.decoder.layers.0.mlp.experts.linear_fc1.weight7"
+        assert self._consumer_resolves(wrapper, name) is fc1.weight3
 
 
 # ============================================================================
