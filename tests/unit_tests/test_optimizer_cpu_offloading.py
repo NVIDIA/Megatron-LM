@@ -17,6 +17,7 @@ except:
     from torch.optim import SGD as GPUSGD
     from torch.optim import Adam as GPUAdam
 
+from megatron.core.optimizer import OptimizerConfig
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer.module import (
@@ -276,20 +277,29 @@ def test_gpu_only_hybrid_state_dict_saves_step_for_empty_group() -> None:
     Another data-parallel rank may own parameters of that group; without a saved
     step, its FusedAdam group would restart bias correction at step one.
     """
+    config = OptimizerConfig(
+        lr=0.1,
+        bf16=True,
+        use_distributed_optimizer=True,
+        use_precision_aware_optimizer=True,
+        optimizer_cpu_offload=True,
+        optimizer_offload_fraction=0.0,
+    )
     parameter = nn.Parameter(torch.ones(64, device='cuda', dtype=torch.bfloat16))
     optimizer = HybridDeviceOptimizer(
         [{'params': []}, {'params': [parameter]}],
-        offload_fraction=0.0,
+        offload_fraction=config.optimizer_offload_fraction,
         cpu_optimizer_cls=AdamW,
         gpu_optimizer_cls=GPUAdam,
         param_update_in_fp32=True,
-        lr=0.1,
+        lr=config.lr,
     )
     assert not optimizer.cpu_optimizers and optimizer.gpu_optimizer is not None
     for _ in range(3):
         parameter.decoupled_grad = torch.ones_like(parameter, dtype=torch.float32)
         optimizer.step()
     distributed_optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
+    distributed_optimizer.config = config
     distributed_optimizer.optimizer = optimizer
     distributed_optimizer.grad_scaler = None
     saved = distributed_optimizer.state_dict()
@@ -593,7 +603,7 @@ def test_distributed_optimizer_with_cpu_offload_and_fp32_marked_param():
     import os
 
     from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+    from megatron.core.optimizer import get_megatron_optimizer
     from megatron.core.transformer import TransformerConfig
     from tests.unit_tests.test_utilities import Utils
     from tests.unit_tests.test_utils import _init_distributed
