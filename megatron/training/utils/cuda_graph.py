@@ -14,6 +14,9 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/src/megatron/bridge/utils/cuda_graph.py
 # Source license: Apache-2.0.
+# The _member_names and has_cuda_graph_module helpers are adapted from:
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/6c0946590e375b3ee207ca26352d768fd7479e14/src/megatron/bridge/utils/cuda_graph.py
+# Source license for these additions: Apache-2.0.
 
 from typing import Any
 
@@ -50,6 +53,10 @@ def _member_name_list(value: Any) -> list[str]:
     return [_member_name(item) for item in _as_list(value)]
 
 
+def _member_names(value: Any) -> set[str]:
+    return set(_member_name_list(value))
+
+
 def _supports_cuda_graph_modules(config: Any) -> bool:
     return CudaGraphModule is not None and hasattr(config, "cuda_graph_modules")
 
@@ -76,3 +83,16 @@ def clear_cuda_graph_modules(config: Any) -> None:
     """Clear per-layer CUDA graph modules using the active MCore API."""
 
     set_cuda_graph_modules(config, [])
+
+
+def has_cuda_graph_module(config: Any, module: Any) -> bool:
+    """Return whether a per-layer CUDA graph module is enabled.
+
+    Supports both the current MCore ``cuda_graph_modules`` API and the deprecated
+    ``cuda_graph_scope`` values still present in older Bridge configs.
+    """
+
+    module_name = _member_name(module)
+    module_names = _member_names(getattr(config, "cuda_graph_modules", None))
+    legacy_scope_names = _member_names(getattr(config, "cuda_graph_scope", None))
+    return module_name in module_names or module_name in legacy_scope_names
