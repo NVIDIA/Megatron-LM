@@ -3348,6 +3348,8 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
 
             _set_expert_parameter_attributes(self, original_parallel_mode, use_expert_pgs)
             if getattr(self, "single_grouped_weight", False):
+                # Registration/storage is grouped; Muon still treats each expert as a matrix.
+                self.weight.is_grouped_expert_weight = True
                 from megatron.core.fp8_utils import (
                     is_grouped_mxfp8tensor,
                     prepare_grouped_mxfp8_weight_,
@@ -3357,6 +3359,9 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                     prepare_grouped_mxfp8_weight_(
                         self.weight, param_name=f"{name or type(self).__name__}.weight"
                     )
+            if getattr(self, "single_grouped_bias", False) and self.use_bias:
+                # Stacking expert vectors must not make them Muon matrices.
+                self.bias.use_muon = False
 
             self._register_load_state_dict_pre_hook(
                 type(self)._normalize_grouped_parameter_keys, with_module=True

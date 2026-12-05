@@ -1256,6 +1256,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "their own; the capture order is fixed by the callable list and adds no numerics.",
     ),
     KernelEntry(
+        name="grouped_muon_newton_schulz_dispatch",
+        sources=("megatron/core/optimizer/emerging_optimizers.py",),
+        tests=(
+            "tests/unit_tests/determinism/kernels/test_grouped_muon.py",
+            "tests/unit_tests/test_emerging_optimizers.py",
+        ),
+        kind="dispatch",
+        notes="TensorParallelMuon dispatches each grouped expert matrix to the existing 2-D "
+        "emerging-optimizers Newton-Schulz path. Replay tests compare weights and momentum "
+        "byte for byte under side-stream contention; fixed-gradient tests compare multiple "
+        "steps against independent 2-D expert parameters with zero tolerance.",
+    ),
+    KernelEntry(
         name="muon_newton_schulz_dispatch",
         sources=("megatron/core/optimizer/layer_sharded_muon.py",),
         tests=(

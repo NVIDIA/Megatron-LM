@@ -50,15 +50,16 @@ logger = logging.getLogger(__name__)
 def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
     """Whether a parameter is managed by :class:`LayerWiseDistributedOptimizer`.
 
-    Returns True for the 2D matrix-like weight parameters that Muon orthogonalizes
-    via Newton-Schulz, and False for parameters routed to Muon's scalar fallback:
+    Returns True for matrices and explicitly marked grouped expert matrices that Muon
+    orthogonalizes via Newton-Schulz, and False for parameters routed to its scalar fallback:
     explicit ``use_muon=False`` exclusions, embeddings, and non-matrix parameters.
 
     This DDP-buffer ownership rule must match Muon's parameter-group routing.
     """
     if not getattr(param, 'use_muon', True):
         return False
-    if not param.dim() == 2:
+    is_grouped_matrix = getattr(param, 'is_grouped_expert_weight', False) and param.dim() == 3
+    if param.dim() != 2 and not is_grouped_matrix:
         return False
     if getattr(param, 'is_embedding_or_output_parameter', False):
         return False

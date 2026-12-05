@@ -312,6 +312,8 @@ def copy_optimizer_param_metadata(destination: torch.Tensor, source: torch.Tenso
         setattr(destination, GRAD_NORM_GROUP_ATTR, getattr(source, GRAD_NORM_GROUP_ATTR))
     if hasattr(source, "is_word_embedding_parameter"):
         destination.is_word_embedding_parameter = source.is_word_embedding_parameter
+    if hasattr(source, 'is_grouped_expert_weight'):
+        destination.is_grouped_expert_weight = source.is_grouped_expert_weight
 
 
 class MegatronOptimizer(ABC):
