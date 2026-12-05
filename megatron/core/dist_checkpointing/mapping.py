@@ -85,6 +85,7 @@ class ShardedTensor(ShardedBase):
             a stored tensor does not have to match the expected global shape.
             Useful for representing tensors with flexible shape,
             e.g. padded.
+        gtp_pad_length: trailing rows added to a TP-local weight for GTP sharding.
         flattened_range: specifies a slice that should be applied to a
             flattened tensor with `local_shape` in order to get
             the tensor stored as `data`
@@ -101,6 +102,7 @@ class ShardedTensor(ShardedBase):
     prepend_axis_num: int = 0
     allow_shape_mismatch: bool = False
     flattened_range: Optional[slice] = None
+    gtp_pad_length: int = field(default=0, repr=False, compare=False)
 
     def __post_init__(self):
         self.validate_metadata_integrity()

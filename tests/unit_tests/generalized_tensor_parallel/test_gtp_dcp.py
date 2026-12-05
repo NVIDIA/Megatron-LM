@@ -1743,6 +1743,138 @@ def _worker_gdp_inproj_optim_param_map(rank, world_size, port):
         GTPShardedParam._chain_state.clear()
 
 
+def _fully_reshardable_adam_entries(param, model_sd, flat_state):
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    buffer = SimpleNamespace(buckets=[None], param_index_map={param: (0, param.numel(), 0)})
+    optimizer = SimpleNamespace(
+        gbuf_ranges=[{torch.float32: [None]}],
+        buffers=[buffer],
+        get_parameter_state_dp_zero=lambda **kwargs: {0: {torch.float32: flat_state}},
+    )
+    state = DistributedOptimizer.sharded_param_state_fully_reshardable(
+        optimizer, model_sd, metadata={}
+    )
+    return state[0]
+
+
+def _worker_split_factory_inproj_adam_fully_reshardable(ckpt_base, pp_size, prepend_layer_axis):
+    """State of a split-factory ``in_proj`` must pass Adam's ``fully_reshardable`` join.
+
+    Exercise keyed and stacked layer layouts. Each stage has local layer zero but
+    a different Adam moment, including on rows introduced by GTP padding.
+    """
+    from megatron.core.dist_checkpointing import load, save
+    from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
+    from megatron.core.ssm.gated_delta_product import _gtp_split_tensor_factory
+    from megatron.core.ssm.utils import _split_tensor_factory
+    from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+    local_prefix = "decoder.layers.0."
+    key = local_prefix + "mixer.in_proj.weight"
+    sections, names = [24, 24, 12], ["a", "b", "c"]
+    real_rows, in_features = sum(sections), 4
+
+    def _adam_moment_entry(param, model_sd, moment):
+        return _fully_reshardable_adam_entries(param, model_sd, {"exp_avg": moment})["exp_avg"]
+
+    def _model_entry(weight, pg):
+        """The entry a GDP or GDN layer builds for a GTP-sharded ``in_proj.weight``."""
+        per_shard = make_sharded_tensors_for_checkpoint_with_gtp_remat(
+            {"in_proj.weight": weight},
+            prefix=local_prefix + "mixer.",
+            sharded_offsets=((0, pp_rank, pp_size),) if prepend_layer_axis else (),
+            tensor_parallel_layers_axis_map={"in_proj.weight": 0},
+            tp_group=pg.tp,
+            dp_cp_group=pg.dp_cp_gtp_remat,
+        )[key]
+        factory = _gtp_split_tensor_factory(
+            per_shard, sections, names, gtp_remat_rank=gtp_remat_rank, tp_rank=0, tp_size=1
+        )
+
+        # HybridStack rewrites checkpoint keys after the layer builds its state dict.
+        replace_prefix_for_sharding({key: factory}, local_prefix, checkpoint_prefix)
+        return factory
+
+    ps.destroy_model_parallel()
+    ps.initialize_model_parallel(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=pp_size, gtp_remat_size=2
+    )
+    try:
+        # 60 rows on two shards of 32: the boundary cuts section "b", the last 4 rows are pad.
+        update_gtp_config(pad_for_alignment=16)
+        pg = ProcessGroupCollection.use_mpu_process_groups(
+            required_pgs=["tp", "cp", "gtp_remat", "dp_cp", "dp_cp_gtp_remat"]
+        )
+        weight = _make_gtp_shard(real_rows, in_features, pg.gtp_remat, replica_group=pg.dp_cp)
+        weight._debug_name = key
+        pp_rank = ps.get_pipeline_model_parallel_rank()
+        checkpoint_prefix = (
+            "decoder.layers." if prepend_layer_axis else f"decoder.layers.{pp_rank}."
+        )
+        gtp_remat_rank = torch.distributed.get_rank(weight.group)
+        local_rows = weight.shape[0]
+        assert local_rows == 32, tuple(weight.shape)
+        n_valid = min(local_rows, real_rows - gtp_remat_rank * local_rows)
+        golden = weight.data.clone()
+        # The replicas of a GTP shard hold the same state.
+        moment = torch.arange(weight.numel(), device=golden.device, dtype=torch.float32)
+        moment += 1000 * gtp_remat_rank + 10000 * pp_rank
+
+        model_entry = _model_entry(weight, pg)
+        entry = _adam_moment_entry(weight, {key: model_entry}, moment)
+        if pp_size == 2:
+            # At PP2/GTP2 there are four distinct shards and no DP replicas. Check on
+            # every rank before save so a collision fails before any rank enters I/O.
+            shards = [None] * dist.get_world_size()
+            dist.all_gather_object(shards, (entry.key, entry.global_offset))
+            assert len(set(shards)) == len(shards), shards
+
+        with TempNamedDir(ckpt_base / "gtp_split_factory_adam_state", sync=True) as ckpt_dir:
+            save({"model": {key: model_entry}, "optimizer": entry}, ckpt_dir)
+            with torch.no_grad():
+                weight.fill_(-999.0)  # scribble so a no-op load cannot pass
+            model_entry = _model_entry(weight, pg)
+            entry = _adam_moment_entry(weight, {key: model_entry}, torch.zeros_like(moment))
+            loaded = load({"model": {key: model_entry}, "optimizer": entry}, ckpt_dir)
+        assert isinstance(entry, ShardedTensor), type(entry)
+        assert entry.key == f"optimizer.state.exp_avg.{checkpoint_prefix}mixer.in_proj.weight"
+        assert entry.dtype == torch.float32
+        assert tuple(entry.local_shape) == tuple(weight.shape)
+        layer_offset = (pp_rank,) if prepend_layer_axis else ()
+        layer_shape = (pp_size,) if prepend_layer_axis else ()
+        assert entry.global_offset == layer_offset + (gtp_remat_rank * local_rows, 0)
+        assert entry.global_shape == layer_shape + (local_rows * weight.group.size(), in_features)
+        merged = loaded["model"][key]
+        torch.testing.assert_close(merged[:n_valid].cpu(), golden[:n_valid].cpu(), rtol=0, atol=0)
+        assert torch.equal(merged[n_valid:], torch.zeros_like(merged[n_valid:]))
+        assert loaded["optimizer"].dtype == torch.float32
+        assert torch.equal(loaded["optimizer"].flatten().cpu(), moment.cpu())
+
+        # Without GTP_remat the model entry exposes the param, so the state follows its factory.
+        plain = torch.nn.Parameter(torch.zeros(real_rows, in_features, device=golden.device))
+        plain_entry = _split_tensor_factory(
+            ShardedTensor.from_rank_offsets(key, plain), sections, names, 0
+        )
+        plain_moment = torch.zeros(plain.numel(), device=golden.device, dtype=torch.float32)
+        entry = _adam_moment_entry(plain, {key: plain_entry}, plain_moment)
+        assert isinstance(entry, ShardedTensorFactory), type(entry)
+        assert entry.key == f"optimizer.state.exp_avg.{key}", entry.key
+
+        if pp_size == 1:
+            # Mamba builds its factory from the gathered weight. Joining the same
+            # factory to the rank-local GTP parameter must still rebuild the per-rank shard.
+            entry = _adam_moment_entry(weight, {key: plain_entry}, moment)
+            assert isinstance(entry, ShardedTensor)
+            assert entry.key == f"optimizer.state.exp_avg.{weight._debug_name}"
+            assert entry.global_offset == (gtp_remat_rank * local_rows, 0)
+            torch.testing.assert_close(entry.data.flatten(), moment, rtol=0, atol=0)
+    finally:
+        ps.destroy_model_parallel()
+        ps.initialize_model_parallel()
+        GTPShardedParam._chain_state.clear()
+
+
 def _worker_save_load_roundtrip_needs_gtp_inclusive_group(rank, world_size, ckpt_base):
     """Save->load roundtrip: save and load must use the gtp_remat-INCLUSIVE replica group.
 
@@ -2307,6 +2439,62 @@ class TestGtpDcpHelper:
     def test_gdp_inproj_optim_param_map(self):
         _require_world_size(4)
         _worker_gdp_inproj_optim_param_map(dist.get_rank(), 4, None)
+
+    @pytest.mark.parametrize(
+        "pp_size, prepend_layer_axis",
+        [(1, False), (2, False), (2, True)],
+        ids=["pp1", "pp2_global_key", "pp2_layer_axis"],
+    )
+    def test_split_factory_inproj_adam_fully_reshardable(
+        self, tmp_path_dist_ckpt, pp_size, prepend_layer_axis
+    ):
+        _require_world_size(4)
+        _worker_split_factory_inproj_adam_fully_reshardable(
+            tmp_path_dist_ckpt, pp_size, prepend_layer_axis
+        )
+
+    def test_split_factory_adam_load_with_more_gtp_padding(self, tmp_path_dist_ckpt):
+        from megatron.core.dist_checkpointing import load, save
+        from megatron.core.ssm.gated_delta_product import _gtp_split_tensor_factory
+        from megatron.core.utils import grant_shape_mismatch_for_gtp_padding
+        from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+        _require_world_size(4)
+        update_gtp_config(pad_for_alignment=16)
+        rank = dist.get_rank()
+        tp = _cached_new_group([rank])
+        gtp2 = _cached_new_group([0, 1] if rank < 2 else [2, 3])
+        replicas = _cached_new_group([rank % 2, rank % 2 + 2])
+        gtp4 = _cached_new_group([0, 1, 2, 3])
+        key = "decoder.layers.0.mixer.in_proj.weight"
+        slots = ("exp_avg", "exp_avg_sq", "param")
+
+        def entries(group, replica_group, is_loading):
+            weight = _make_gtp_shard(72, 4, group, replica_group=replica_group)
+            shard = make_tp_sharded_tensor_for_checkpoint(
+                weight, key, tp_group=tp, dp_cp_group=gtp4
+            )
+            factory = _gtp_split_tensor_factory(shard, [48, 24], ["a", "b"], group.rank(), 0, 1)
+            start = group.rank() * weight.numel()
+            values = torch.arange(start, start + weight.numel(), device="cuda", dtype=torch.float32)
+            flat_state = {
+                slot: torch.full_like(values, -1) if is_loading else values + i * 1000
+                for i, slot in enumerate(slots)
+            }
+            return _fully_reshardable_adam_entries(weight, {key: factory}, flat_state)
+
+        # Both topologies pad 72 real rows, to 96 at GTP2 and 128 at GTP4.
+        with TempNamedDir(tmp_path_dist_ckpt / "adam_gtp_padding", sync=True) as checkpoint:
+            save(entries(gtp2, replicas, False), checkpoint)
+            request = entries(gtp4, tp, True)
+            grant_shape_mismatch_for_gtp_padding(request, checkpoint, pad_for_alignment=16)
+            loaded = load(request, checkpoint)
+
+        for i, slot in enumerate(slots):
+            shards = [torch.empty_like(loaded[slot]) for _ in range(4)]
+            dist.all_gather(shards, loaded[slot])
+            expected = torch.arange(72 * 4, device="cuda", dtype=torch.float32) + i * 1000
+            assert torch.equal(torch.cat(shards)[:72].flatten(), expected)
 
     def test_replicated_param_needs_gtp_inclusive_dp_cp(self):
         _require_world_size(4)
