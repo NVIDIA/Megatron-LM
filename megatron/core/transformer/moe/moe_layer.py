@@ -475,7 +475,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     "inference_grouped_gemm_backend to 'torch' or 'vllm'."
                 )
                 fp8_recipe = getattr(config.fp8_recipe, "value", config.fp8_recipe)
-                if config.fp8 and fp8_recipe == "mxfp8":
+                from megatron.core.inference.moe.flashinfer_nemotron import (
+                    supports_flashinfer_nemotron,
+                )
+
+                use_flashinfer_nemotron = supports_flashinfer_nemotron(config)
+                if not use_flashinfer_nemotron and config.fp8 and fp8_recipe == "mxfp8":
                     if config.activation_func_tanh_clamp_scale is not None:
                         require_flashinfer_cutlass_mxfp8()
                     else:
@@ -484,7 +489,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     # Per-token NVFP4 runs CuTe DSL JIT kernels, not the pre-compiled
                     # CUTLASS kernels shipped in flashinfer-jit-cache.
                     require_flashinfer_routed_nvfp4()
-                else:
+                elif not use_flashinfer_nemotron:
                     # Verify that pre-compiled FlashInfer CUTLASS kernels are available
                     # when using the FlashInfer backend. The flashinfer-jit-cache package
                     # must be installed ahead of time to avoid a multi-minute JIT

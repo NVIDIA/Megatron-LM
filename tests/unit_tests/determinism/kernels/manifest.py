@@ -1178,6 +1178,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "the default atomic top-k finalize and routed backend are not covered by that test.",
     ),
     KernelEntry(
+        name="inference_flashinfer_nemotron_moe",
+        sources=("megatron/core/inference/moe/flashinfer_nemotron.py",),
+        tests=(K + "test_moe_kernels.py",),
+        kind="dispatch",
+        training_path=False,
+        notes="FlashInfer Nemotron local experts: top-k 10, invalid padding routes, eager and "
+        "CUDA graph replay and refit on SM103 with FlashInfer Nemotron refit support.",
+    ),
+    KernelEntry(
         name="inference_flashinfer_nvfp4_moe",
         sources=("megatron/core/inference/moe/flashinfer_nvfp4.py",),
         tests=(

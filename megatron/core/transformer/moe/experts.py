@@ -1491,6 +1491,10 @@ class InferenceGroupedMLP(TEGroupedMLP):
         self._flashinfer_clamp_limit = None
         self._nvls_dispatcher = config.inference_moe_token_dispatcher_type == 'nvls'
         self._flashinfer_mxfp8_token_capacity = config.inference_flashinfer_mxfp8_token_capacity
+        self._nemotron_experts = None
+        from megatron.core.inference.moe.flashinfer_nemotron import supports_flashinfer_nemotron
+
+        self._use_flashinfer_nemotron = supports_flashinfer_nemotron(config)
 
     @torch.inference_mode(False)
     def _build_flashinfer_clamp_limit(self, device: torch.device) -> None:
@@ -1625,6 +1629,26 @@ class InferenceGroupedMLP(TEGroupedMLP):
         use_flashinfer = (
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
         )
+        if getattr(self, "_use_flashinfer_nemotron", False):
+            from megatron.core.inference.moe.flashinfer_nemotron import FlashInferNemotronExperts
+
+            if self.ep_group.size() != 4 or self.num_local_experts != 128:
+                raise ValueError("FlashInfer Nemotron requires EP4 and 128 local experts")
+            canonical = [
+                self._stack_mxfp8_linear_weight(name, "triton")
+                for name, _ in self._EXPERT_WEIGHT_GROUPS
+            ]
+            self._nemotron_experts = FlashInferNemotronExperts(
+                *canonical, local_expert_offset=self.ep_group.rank() * self.num_local_experts
+            )
+            # Refit writes through these per-expert views before refreshing the packed buffers.
+            for (name, _), stacked in zip(self._EXPERT_WEIGHT_GROUPS, canonical):
+                for i in range(self.num_local_experts):
+                    weight = self._unwrap_mxfp8_weight(getattr(getattr(self, name), f"weight{i}"))
+                    weight.data = stacked.data[i]
+                    weight.scale = stacked.scale[i]
+            self._uses_mxfp8_weights = True
+            return
         use_flashinfer_cutlass = use_flashinfer and self._activation_clamp_scale is not None
         backend = resolve_mxfp8_backend(self.inference_grouped_gemm_backend)
         if use_flashinfer_cutlass:
@@ -1687,6 +1711,10 @@ class InferenceGroupedMLP(TEGroupedMLP):
             or self.inference_grouped_gemm_backend != InferenceGroupedGemmBackend.FLASHINFER
         ):
             return False
+
+        if getattr(self, "_nemotron_experts", None) is not None:
+            self._nemotron_experts.refit()
+            return True
 
         if not self._uses_mxfp8_weights or isinstance(
             self._fc1_weight, FlashInferCutlassMXFP8Weight
@@ -1832,6 +1860,16 @@ class InferenceGroupedMLP(TEGroupedMLP):
             "inference_grouped_gemm_backend=vllm or torch for other activations."
         )
         assert probs.dtype == torch.float32, "FlashInfer forward path requires fp32 probabilities."
+        if getattr(self, "_nemotron_experts", None) is not None:
+            return (
+                self._nemotron_experts.run(
+                    hidden_states,
+                    routing_map,
+                    probs,
+                    out=NVLSAllGatherVDispatcher._get_rsv_tensor(),
+                ),
+                None,
+            )
         if self._uses_mxfp8_weights:
             if not isinstance(
                 self._fc1_weight, (FlashInferCutlassMXFP8Weight, FlashInferRoutedMXFP8Weight)

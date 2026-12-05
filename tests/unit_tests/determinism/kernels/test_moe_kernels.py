@@ -2440,3 +2440,70 @@ def test_ep_invariant_tree_replays(weighted):
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
     )
+
+
+@pytest.mark.parametrize("hidden,intermediate", [(768, 4096), (1536, 7168)])
+def test_flashinfer_nemotron_local_experts_replays(hidden, intermediate):
+    """Exercise FlashInfer weight packing, padded routing and graph replay."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("FlashInfer Nemotron requires SM103")
+    api = pytest.importorskip("flashinfer.fused_moe.nemotron_mxfp8")
+    if not hasattr(api, "refit_nemotron_mxfp8_weights"):
+        pytest.skip("requires FlashInfer Nemotron refit")
+    from megatron.core.inference.moe.flashinfer_nemotron import FlashInferNemotronExperts
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+
+    seeded()
+    weights = []
+    for rows, cols in ((intermediate, hidden), (hidden, intermediate)):
+        parts = [
+            MXFP8Tensor.from_bf16(
+                (torch.randn(rows, cols, device="cuda") / cols**0.5).bfloat16(), backend="triton"
+            )
+            for _ in range(128)
+        ]
+        weights.append(
+            MXFP8Tensor(
+                data=torch.stack([w.data for w in parts]),
+                scale=torch.stack([w.scale for w in parts]),
+                backend="triton",
+            )
+        )
+        del parts
+    owner = FlashInferNemotronExperts(*weights, local_expert_offset=128)
+    x = torch.randn(128, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = (torch.arange(1280, device="cuda").reshape(128, 10) % 512).int()
+    ids[-16:] = -1
+    probs = torch.rand(128, 10, device="cuda")
+    out = torch.empty(128, hidden, device="cuda", dtype=torch.float32)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            owner.run(x, ids, probs, out=out)
+        expected = out.clone()
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+    assert torch.isfinite(expected).all()
+    assert torch.count_nonzero(expected) > 0
+    assert torch.count_nonzero(expected[-16:]) == 0
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=side):
+        owner.run(x, ids, probs, out=out)
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, expected)
+    # New routing through the captured pointers must not retain the old local work.
+    ids.fill_(-1)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(out) == 0
+    ids[:, 0] = 128
+    graph.replay()
+    assert torch.count_nonzero(out) > 0
+    weights[1].data.zero_()
+    owner.refit()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.count_nonzero(out) == 0

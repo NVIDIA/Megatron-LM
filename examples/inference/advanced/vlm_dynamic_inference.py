@@ -585,4 +585,12 @@ def get_model(
     assert len(model) == 1, "Virtual PP not supported for VLM inference"
     model = model[0]
     model.eval()
+    if args.transformer_impl == "inference_optimized" and args.fp8_recipe == "mxfp8":
+        from megatron.core.inference.quantization.utils import (
+            quantize_model_to_mxfp8,
+            resolve_mxfp8_backend,
+        )
+
+        backend = resolve_mxfp8_backend(args.inference_grouped_gemm_backend)
+        quantize_model_to_mxfp8(unwrap_model(model), backend=backend)
     return model
