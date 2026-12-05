@@ -259,20 +259,37 @@ def _build_core_attention(config, cp_comm_type="all_gather"):
     ).cuda()
 
 
-def _packed_thd_params(seq_lengths: list[int], device: torch.device):
+def _packed_thd_params(
+    seq_lengths: list[int],
+    device: torch.device,
+    *,
+    padded_lengths: list[int] | None = None,
+    local_cp_size: int | None = None,
+    cp_group=None,
+):
     from megatron.core.packed_seq_params import PackedSeqParams
 
     cu_seqlens = torch.tensor([0] + seq_lengths, dtype=torch.int32, device=device).cumsum(
         0, dtype=torch.int32
     )
+    if padded_lengths is None:
+        cu_padded = cu_seqlens
+        max_len = max(seq_lengths)
+    else:
+        cu_padded = torch.tensor([0] + padded_lengths, dtype=torch.int32, device=device).cumsum(
+            0, dtype=torch.int32
+        )
+        max_len = max(padded_lengths)
     return PackedSeqParams(
         qkv_format="thd",
         cu_seqlens_q=cu_seqlens,
         cu_seqlens_kv=cu_seqlens,
-        cu_seqlens_q_padded=cu_seqlens,
-        cu_seqlens_kv_padded=cu_seqlens,
-        max_seqlen_q=max(seq_lengths),
-        max_seqlen_kv=max(seq_lengths),
+        cu_seqlens_q_padded=cu_padded,
+        cu_seqlens_kv_padded=cu_padded,
+        max_seqlen_q=max_len,
+        max_seqlen_kv=max_len,
+        local_cp_size=local_cp_size,
+        cp_group=cp_group,
     )
 
 
@@ -755,3 +772,269 @@ def test_dsa_gqa_gpt_model_train_matches_dynamic_generation_logprobs():
                     offset += pad_len
         finally:
             Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("sparse_loss", [True, False], ids=["sparse-loss", "dense-loss"])
+def test_dsa_gqa_packed_padding_excluded_from_indexer_loss(sparse_loss):
+    """Packed padding rows must not affect indexer loss or gradients (CP=1 and CP=2)."""
+    from megatron.core import parallel_state
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        set_batch_invariant_mode,
+    )
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        DSAIndexerLossLoggingHelper,
+    )
+    from tests.unit_tests.test_utilities import Utils
+
+    real_lengths = [160, 96]
+    padded_lengths = [256, 128]
+    real_total = sum(real_lengths)
+    padded_total = sum(padded_lengths)
+    hidden = 256
+
+    def _embed_padded(real_tensor: torch.Tensor, pad_value: float = 0.0) -> torch.Tensor:
+        out = torch.full(
+            (padded_total, *real_tensor.shape[1:]),
+            pad_value,
+            dtype=real_tensor.dtype,
+            device=real_tensor.device,
+        )
+        r_off = p_off = 0
+        for r_len, p_len in zip(real_lengths, padded_lengths):
+            out[p_off : p_off + r_len] = real_tensor[r_off : r_off + r_len]
+            r_off += r_len
+            p_off += p_len
+        return out
+
+    def _extract_real(padded_tensor: torch.Tensor) -> torch.Tensor:
+        parts, p_off = [], 0
+        for r_len, p_len in zip(real_lengths, padded_lengths):
+            parts.append(padded_tensor[p_off : p_off + r_len])
+            p_off += p_len
+        return torch.cat(parts, dim=0)
+
+    def _run_step(core, q, k, v, h, grad_out, packed_params):
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+        core.zero_grad(set_to_none=True)
+        q_in = q.detach().clone().requires_grad_(True)
+        k_in = k.detach().clone().requires_grad_(True)
+        v_in = v.detach().clone().requires_grad_(True)
+        out = core(
+            q_in,
+            k_in,
+            v_in,
+            None,
+            hidden_states=h,
+            use_indexer_rope=True,
+            attn_mask_type=AttnMaskType.padding_causal,
+            packed_seq_params=packed_params,
+        )
+        loss_val = DSAIndexerLossLoggingHelper.tracker["values"][0].detach().clone()
+        out.backward(grad_out)
+        dwq = core.indexer.linear_q.weight.grad.detach().clone()
+        dwk = core.indexer.linear_k.weight.grad.detach().clone()
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+        return out.detach(), loss_val, dwq, dwk
+
+    Utils.initialize_model_parallel(context_parallel_size=1)
+    try:
+        device = torch.device("cuda")
+        torch.manual_seed(31)
+        q_real = torch.randn(real_total, HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        k_real = torch.randn(real_total, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        v_real = torch.randn(real_total, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        h_real = torch.randn(real_total, 1, hidden, device=device, dtype=torch.bfloat16)
+        g_real = torch.randn(real_total, HEADS * HEAD_DIM, device=device, dtype=torch.bfloat16)
+
+        torch.manual_seed(37)
+        core1 = _build_core_attention(
+            _bi_cp_config(context_parallel_size=1, dsa_indexer_use_sparse_loss=sparse_loss)
+        )
+        state = {k: v.detach().clone() for k, v in core1.state_dict().items()}
+
+        unpadded_params = _packed_thd_params(real_lengths, device)
+        padded_params = _packed_thd_params(real_lengths, device, padded_lengths=padded_lengths)
+
+        q_pad0, k_pad0, v_pad0, h_pad0, g_pad = (
+            _embed_padded(q_real, 0.0),
+            _embed_padded(k_real, 0.0),
+            _embed_padded(v_real, 0.0),
+            _embed_padded(h_real, 0.0),
+            _embed_padded(g_real, 0.0),
+        )
+        q_pad1, k_pad1, v_pad1, h_pad1 = (
+            _embed_padded(q_real, 50.0),
+            _embed_padded(k_real, -40.0),
+            _embed_padded(v_real, 30.0),
+            _embed_padded(h_real, 25.0),
+        )
+
+        with set_batch_invariant_mode(True):
+            ref_out, ref_loss, ref_dwq, ref_dwk = _run_step(
+                core1, q_real, k_real, v_real, h_real, g_real, unpadded_params
+            )
+            pad0_out, pad0_loss, pad0_dwq, pad0_dwk = _run_step(
+                core1, q_pad0, k_pad0, v_pad0, h_pad0, g_pad, padded_params
+            )
+            pad1_out, pad1_loss, pad1_dwq, pad1_dwk = _run_step(
+                core1, q_pad1, k_pad1, v_pad1, h_pad1, g_pad, padded_params
+            )
+
+        # Real outputs match unpadded bitwise; padding values have zero effect on indexer loss
+        # and gradients (teacher KL uses atomic_add across heads and sparse dW_k uses index_add_,
+        # so allow FP32/BF16 atomic sum-order ULP drift).
+        assert torch.equal(_extract_real(pad0_out), ref_out)
+        assert torch.equal(_extract_real(pad1_out), ref_out)
+        torch.testing.assert_close(pad0_loss, pad1_loss, rtol=1e-5, atol=1e-7)
+        torch.testing.assert_close(pad0_dwq, pad1_dwq, rtol=1e-3, atol=1e-5)
+        torch.testing.assert_close(pad0_dwk, pad1_dwk, rtol=1e-3, atol=1e-5)
+        torch.testing.assert_close(pad0_loss, ref_loss, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(pad0_dwq, ref_dwq, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(pad0_dwk, ref_dwk, rtol=1e-3, atol=1e-3)
+    finally:
+        Utils.destroy_model_parallel()
+
+    if Utils.world_size >= 2:
+        Utils.initialize_model_parallel(context_parallel_size=2)
+        try:
+            device = torch.device("cuda")
+            cp_group = parallel_state.get_context_parallel_group()
+            padded_params = _packed_thd_params(real_lengths, device, padded_lengths=padded_lengths)
+            cu_pad = padded_params.cu_seqlens_q_padded
+            local_idx = _cp_local_indices("thd", padded_total, cu_pad, 2, cp_group.rank(), device)
+
+            core2 = _build_core_attention(
+                _bi_cp_config(context_parallel_size=2, dsa_indexer_use_sparse_loss=sparse_loss)
+            )
+            core2.load_state_dict(state)
+
+            with set_batch_invariant_mode(True):
+                cp_out, cp_loss, cp_dwq, cp_dwk = _run_step(
+                    core2,
+                    q_pad1.index_select(0, local_idx).contiguous(),
+                    k_pad1.index_select(0, local_idx).contiguous(),
+                    v_pad1.index_select(0, local_idx).contiguous(),
+                    h_pad1.index_select(0, local_idx).contiguous(),
+                    g_pad.index_select(0, local_idx).contiguous(),
+                    padded_params,
+                )
+
+            assert torch.equal(_extract_real(_cp_gather(cp_out, cp_group, cu_pad)), ref_out)
+            torch.distributed.all_reduce(cp_loss, op=torch.distributed.ReduceOp.AVG, group=cp_group)
+            torch.distributed.all_reduce(cp_dwq, op=torch.distributed.ReduceOp.AVG, group=cp_group)
+            torch.distributed.all_reduce(cp_dwk, op=torch.distributed.ReduceOp.AVG, group=cp_group)
+            torch.testing.assert_close(cp_loss, ref_loss, rtol=1e-4, atol=1e-5)
+            torch.testing.assert_close(cp_dwq, ref_dwq, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(cp_dwk, ref_dwk, rtol=2e-2, atol=2e-2)
+        finally:
+            Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("sparse_loss", [True, False], ids=["sparse-loss", "dense-loss"])
+def test_dsa_gqa_runtime_cp1_under_static_cp2(sparse_loss):
+    """Static CP=2 with runtime local_cp_size=1 runs each rank's microbatch independently."""
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        set_batch_invariant_mode,
+    )
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        DSAIndexerLossLoggingHelper,
+    )
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size < 2:
+        pytest.skip(f"Static CP=2 test requires at least 2 ranks, got {Utils.world_size}")
+
+    seq_lengths = [128, 64]
+    total_len = sum(seq_lengths)
+    hidden = 256
+
+    # Build a rank-unique microbatch and its CP=1 reference on every rank.
+    Utils.initialize_model_parallel(context_parallel_size=1)
+    try:
+        device = torch.device("cuda")
+        torch.manual_seed(100 + Utils.rank)
+        q_local = torch.randn(total_len, HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        k_local = torch.randn(total_len, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        v_local = torch.randn(total_len, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        h_local = torch.randn(total_len, 1, hidden, device=device, dtype=torch.bfloat16)
+        g_local = torch.randn(total_len, HEADS * HEAD_DIM, device=device, dtype=torch.bfloat16)
+
+        torch.manual_seed(55)
+        core1 = _build_core_attention(
+            _bi_cp_config(context_parallel_size=1, dsa_indexer_use_sparse_loss=sparse_loss)
+        )
+        state = {k: v.detach().clone() for k, v in core1.state_dict().items()}
+        ref_params = _packed_thd_params(seq_lengths, device)
+
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+        with set_batch_invariant_mode(True):
+            q1 = q_local.detach().clone().requires_grad_(True)
+            k1 = k_local.detach().clone().requires_grad_(True)
+            v1 = v_local.detach().clone().requires_grad_(True)
+            ref_out = core1(
+                q1,
+                k1,
+                v1,
+                None,
+                hidden_states=h_local,
+                use_indexer_rope=True,
+                attn_mask_type=AttnMaskType.padding_causal,
+                packed_seq_params=ref_params,
+            )
+            ref_loss = DSAIndexerLossLoggingHelper.tracker["values"][0].detach().clone()
+            ref_out.backward(g_local)
+            ref_dq, ref_dk, ref_dv = q1.grad.clone(), k1.grad.clone(), v1.grad.clone()
+            ref_dwq = core1.indexer.linear_q.weight.grad.detach().clone()
+            ref_dwk = core1.indexer.linear_k.weight.grad.detach().clone()
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+    finally:
+        Utils.destroy_model_parallel()
+
+    # Static CP=2, but PackedSeqParams overrides runtime CP to a singleton group (local_cp_size=1).
+    Utils.initialize_model_parallel(context_parallel_size=2)
+    try:
+        device = torch.device("cuda")
+        singleton_groups = [torch.distributed.new_group([r]) for r in range(Utils.world_size)]
+        my_cp_group = singleton_groups[Utils.rank]
+        runtime_params = _packed_thd_params(
+            seq_lengths, device, local_cp_size=1, cp_group=my_cp_group
+        )
+
+        core2 = _build_core_attention(
+            _bi_cp_config(context_parallel_size=2, dsa_indexer_use_sparse_loss=sparse_loss)
+        )
+        core2.load_state_dict(state)
+
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+        with set_batch_invariant_mode(True):
+            q2 = q_local.detach().clone().requires_grad_(True)
+            k2 = k_local.detach().clone().requires_grad_(True)
+            v2 = v_local.detach().clone().requires_grad_(True)
+            out = core2(
+                q2,
+                k2,
+                v2,
+                None,
+                hidden_states=h_local,
+                use_indexer_rope=True,
+                attn_mask_type=AttnMaskType.padding_causal,
+                packed_seq_params=runtime_params,
+            )
+            loss = DSAIndexerLossLoggingHelper.tracker["values"][0].detach().clone()
+            out.backward(g_local)
+            dq, dk, dv = q2.grad.clone(), k2.grad.clone(), v2.grad.clone()
+            dwq = core2.indexer.linear_q.weight.grad.detach().clone()
+            dwk = core2.indexer.linear_k.weight.grad.detach().clone()
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+
+        assert torch.equal(out, ref_out)
+        torch.testing.assert_close(loss, ref_loss, rtol=1e-5, atol=1e-7)
+        torch.testing.assert_close(dq, ref_dq, rtol=1e-2, atol=2e-2)
+        torch.testing.assert_close(dk, ref_dk, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(dv, ref_dv, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(dwq, ref_dwq, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(dwk, ref_dwk, rtol=2e-2, atol=2e-2)
+    finally:
+        Utils.destroy_model_parallel()

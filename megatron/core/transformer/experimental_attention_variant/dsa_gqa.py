@@ -14,7 +14,7 @@ from megatron.core.models.common.embeddings import (
     YarnRotaryEmbedding,
     apply_rotary_pos_emb,
 )
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.attention import SelfAttention
@@ -888,7 +888,7 @@ class DSGQACoreAttention(MegatronModule):
             )
 
         pg_collection = getattr(self.indexer, "pg_collection", None)
-        cp_group = getattr(pg_collection, "cp", None)
+        cp_group = resolve_cp_group(getattr(pg_collection, "cp", None), packed_seq_params)
         cp_size = get_pg_size(cp_group)
         cp_rank = cp_group.rank() if cp_size > 1 else 0
         if cp_size > 1:
@@ -920,14 +920,37 @@ class DSGQACoreAttention(MegatronModule):
                 raise NotImplementedError(
                     "Packed DSA-GQA requires matching query and key/value cu_seqlens."
                 )
-            segments = [
-                (cu_list[i], cu_list[i + 1])
-                for i in range(len(cu_list) - 1)
-                if cu_list[i + 1] > cu_list[i]
-            ]
+            unpadded_cu_q = packed_seq_params.cu_seqlens_q
+            if unpadded_cu_q is not None and unpadded_cu_q is not cu_seqlens_q:
+                unpadded_list = unpadded_cu_q.tolist()
+                if len(unpadded_list) != len(cu_list):
+                    raise ValueError(
+                        "Packed DSA-GQA requires cu_seqlens_q and cu_seqlens_q_padded to have "
+                        f"the same length, got {len(unpadded_list)} and {len(cu_list)}."
+                    )
+            else:
+                unpadded_list = None
+            segments = []
+            for i in range(len(cu_list) - 1):
+                start, end = cu_list[i], cu_list[i + 1]
+                if end <= start:
+                    continue
+                padded_len = end - start
+                if unpadded_list is None:
+                    valid_len = padded_len
+                else:
+                    valid_len = unpadded_list[i + 1] - unpadded_list[i]
+                    if valid_len < 0 or valid_len > padded_len:
+                        raise ValueError(
+                            f"Packed DSA-GQA sequence {i} has valid length {valid_len} outside "
+                            f"[0, {padded_len}]."
+                        )
+                segments.append((start, end, valid_len))
             if not segments:
                 raise ValueError("Packed DSA-GQA requires at least one non-empty sequence.")
-            if cp_size > 1 and any((end - start) % (2 * cp_size) != 0 for start, end in segments):
+            if cp_size > 1 and any(
+                (end - start) % (2 * cp_size) != 0 for start, end, _ in segments
+            ):
                 raise ValueError(
                     f"Packed DSA-GQA CP requires every sequence length divisible by {2 * cp_size}."
                 )
@@ -938,8 +961,10 @@ class DSGQACoreAttention(MegatronModule):
                 )
         else:
             cu_seqlens_q = cu_seqlens_kv = None
-            segments = [(0, query.size(0) * cp_size)]
-        total_tokens = sum(end - start for start, end in segments)
+            global_seq_len = query.size(0) * cp_size
+            segments = [(0, global_seq_len, global_seq_len)]
+        total_valid_tokens = sum(valid_len for _, _, valid_len in segments)
+        loss_denom = max(total_valid_tokens, 1) * query.size(1)
 
         def _gather_cp_kv(tensor: torch.Tensor, reorder_idx: torch.Tensor) -> torch.Tensor:
             return gather_from_sequence_parallel_region(tensor, group=cp_group).index_select(
@@ -1008,6 +1033,7 @@ class DSGQACoreAttention(MegatronModule):
             if cp_size > 1:
                 with torch.no_grad():
                     indexer_key = _gather_cp_kv(indexer_key, _kv_reorder_idx())
+            scaled_loss_coeff = (indexer_loss_coeff * cp_size) if total_valid_tokens > 0 else 0.0
             losses = [
                 dsa_dense_indexer_loss(
                     query=query[start // cp_size : end // cp_size].detach(),
@@ -1015,12 +1041,15 @@ class DSGQACoreAttention(MegatronModule):
                     hidden_states=hidden_states[start // cp_size : end // cp_size].detach(),
                     indexer=self.indexer,
                     softmax_scale=self.softmax_scale,
-                    loss_coeff=indexer_loss_coeff * ((end - start) / total_tokens),
+                    loss_coeff=scaled_loss_coeff,
                     use_indexer_rope=use_indexer_rope,
                     simplified_input_norm=indexer_input_norm,
                     use_triton=use_triton,
+                    cp_group=cp_group,
+                    valid_query_len=valid_len,
+                    loss_denominator=loss_denom,
                 )
-                for start, end in segments
+                for start, end, valid_len in segments
             ]
             indexer_loss = losses[0] if len(losses) == 1 else torch.stack(losses).sum()
             DSAIndexerLossLoggingHelper.save_loss_to_tracker(
@@ -1061,8 +1090,9 @@ class DSGQACoreAttention(MegatronModule):
                     simplified_input_norm=indexer_input_norm,
                     cache_indexer_k=_dsa_caches_indexer_k(self.config),
                     use_triton=use_triton,
+                    cp_group=cp_group,
                 )
-                for start, end in segments
+                for start, end, _ in segments
             ]
             return _finalize_outputs(outputs, segments[-1][1] // cp_size)
 
@@ -1079,12 +1109,12 @@ class DSGQACoreAttention(MegatronModule):
                 "for indexer training."
             )
         indexer_loss_coeff = configured_indexer_loss_coeff
-        sparse_loss_coeff = indexer_loss_coeff if sparse_indexer_loss else 0.0
+        scaled_loss_coeff = (indexer_loss_coeff * cp_size) if total_valid_tokens > 0 else 0.0
+        sparse_loss_coeff = scaled_loss_coeff if sparse_indexer_loss else 0.0
 
         outputs, losses = [], []
-        for start, end in segments:
+        for start, end, valid_len in segments:
             local_start, local_end = start // cp_size, end // cp_size
-            seq_weight = (end - start) / total_tokens
             q_seg = query[local_start:local_end]
             k_seg, v_seg = key[start:end], value[start:end]
             h_seg = hidden_states[local_start:local_end].detach()
@@ -1095,13 +1125,16 @@ class DSGQACoreAttention(MegatronModule):
                 hidden_states=h_seg,
                 indexer=self.indexer,
                 softmax_scale=self.softmax_scale,
-                loss_coeff=sparse_loss_coeff * seq_weight,
+                loss_coeff=sparse_loss_coeff,
                 use_indexer_rope=use_indexer_rope,
                 simplified_input_norm=indexer_input_norm,
                 cache_routing=_dsa_caches_routing(self.config),
                 cache_indexer_k=_dsa_caches_indexer_k(self.config),
                 cache_selected_scores=_dsa_caches_selected_scores(self.config),
                 use_triton=use_triton,
+                cp_group=cp_group,
+                valid_query_len=valid_len,
+                loss_denominator=loss_denom,
             )
             if sparse_fwd_dense_loss:
                 loss_seg = dsa_dense_indexer_loss(
@@ -1110,10 +1143,13 @@ class DSGQACoreAttention(MegatronModule):
                     hidden_states=h_seg,
                     indexer=self.indexer,
                     softmax_scale=self.softmax_scale,
-                    loss_coeff=indexer_loss_coeff * seq_weight,
+                    loss_coeff=scaled_loss_coeff,
                     use_indexer_rope=use_indexer_rope,
                     simplified_input_norm=indexer_input_norm,
                     use_triton=use_triton,
+                    cp_group=cp_group,
+                    valid_query_len=valid_len,
+                    loss_denominator=loss_denom,
                 )
             outputs.append(out_seg)
             losses.append(loss_seg)
