@@ -520,7 +520,10 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                     hidden_states,
                 )
             return tensor_parallel.checkpoint(
-                _checkpointed_forward, self.config.distribute_saved_activations, hidden_states
+                _checkpointed_forward,
+                self.config.distribute_saved_activations,
+                hidden_states,
+                tp_group=self.pg_collection.tp,
             )
 
         norm_out = self.forward_pre_attn_and_core_attn(
@@ -685,8 +688,11 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None, tp_group=None):
         """Provide a sharded state dictionary for distributed checkpointing."""
-        # Guard for cases metadata is not provided
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
+        # Guard for cases metadata is not provided: replica ids span the layer's GTP-inclusive
+        # DP x CP group, the group the global default stands for.
+        metadata = ensure_metadata_has_dp_cp_group(
+            metadata, self.pg_collection.dp_cp_gtp_remat or self.pg_collection.dp_cp
+        )
 
         sharded_state_dict = {}
         # Parameters
