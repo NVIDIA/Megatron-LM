@@ -6,37 +6,52 @@ import torch
 import triton
 import triton.language as tl
 
+# The row count and the sequence length change with the token count. Triton would type each as i32
+# or i64 by its value and specialize it on divisibility by 16 and on equality to 1, compiling the
+# kernels again whenever that changes, so the kernels take them as unspecialized int64. The strides
+# stay compile-time: they are fixed per model, and their exact values let the loads vectorize.
+# _layout passes 0 for the batch stride of a flat view, which follows the sequence length.
+_TOKEN_DEPENDENT_ARGS = ("rows", "sequence")
+
 
 @triton.jit
 def _row_offset(
     row,
-    SEQUENCE: tl.constexpr,
+    sequence,
     HEADS: tl.constexpr,
     STRIDE_B: tl.constexpr,
     STRIDE_S: tl.constexpr,
     STRIDE_H: tl.constexpr,
     FLAT_TOKENS: tl.constexpr,
 ):
-    """Address logical [batch, sequence, head] rows without copying tensor views."""
+    """Address logical [batch, sequence, head] rows without copying tensor views.
+
+    The token offsets are 64-bit, as a token's stride times the token count can pass 2**31. The
+    token index fits in 32 bits, as the row does, so the division by the sequence length stays
+    32-bit.
+    """
     token = row // HEADS
     if FLAT_TOKENS:
-        offset = token * STRIDE_S
+        offset = token.to(tl.int64) * STRIDE_S
     else:
-        offset = (token // SEQUENCE) * STRIDE_B + (token % SEQUENCE) * STRIDE_S
+        sequence32 = sequence.to(tl.int32)
+        batch_index = (token // sequence32).to(tl.int64)
+        sequence_index = (token % sequence32).to(tl.int64)
+        offset = batch_index * STRIDE_B + sequence_index * STRIDE_S
     return offset + (row % HEADS) * STRIDE_H
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_TOKEN_DEPENDENT_ARGS)
 def gated_norm_fwd(
     x,
     gate,
     weight,
     out,
     rstd,
-    ROWS: tl.constexpr,
+    rows: tl.int64,
     HEADS: tl.constexpr,
     D: tl.constexpr,
-    SEQUENCE: tl.constexpr,
+    sequence: tl.int64,
     X_STRIDES: tl.constexpr,
     GATE_STRIDES: tl.constexpr,
     X_FLAT_TOKENS: tl.constexpr,
@@ -48,15 +63,16 @@ def gated_norm_fwd(
     """Apply output RMSNorm and SiLU gating."""
     row = tl.program_id(0) * BT + tl.arange(0, BT)
     d = tl.arange(0, D)
-    off = row[:, None] * D + d[None, :]
+    # 64-bit, as the row count times D can pass 2**31.
+    off = row.to(tl.int64)[:, None] * D + d[None, :]
     if X_FLAT_TOKENS and X_STRIDES[1] == HEADS * D and X_STRIDES[2] == D and X_STRIDES[3] == 1:
         xoff = off
     else:
         xrow = _row_offset(
-            row, SEQUENCE, HEADS, X_STRIDES[0], X_STRIDES[1], X_STRIDES[2], X_FLAT_TOKENS
+            row, sequence, HEADS, X_STRIDES[0], X_STRIDES[1], X_STRIDES[2], X_FLAT_TOKENS
         )
         xoff = xrow[:, None] + d[None, :] * X_STRIDES[3]
-    xv = tl.load(x + xoff, row[:, None] < ROWS, 0).to(tl.float32)
+    xv = tl.load(x + xoff, row[:, None] < rows, 0).to(tl.float32)
     w = tl.load(weight + d).to(tl.float32)
     if ZERO_CENTERED:
         w += 1
@@ -64,16 +80,16 @@ def gated_norm_fwd(
     # TE materializes RMSNorm in the activation dtype before FP32 gating.
     norm = (xv * inv[:, None] * w[None, :]).to(x.dtype.element_ty).to(tl.float32)
     grow = _row_offset(
-        row, SEQUENCE, HEADS, GATE_STRIDES[0], GATE_STRIDES[1], GATE_STRIDES[2], GATE_FLAT_TOKENS
+        row, sequence, HEADS, GATE_STRIDES[0], GATE_STRIDES[1], GATE_STRIDES[2], GATE_FLAT_TOKENS
     )
     goff = grow[:, None] + d[None, :] * GATE_STRIDES[3]
-    gv = tl.load(gate + goff, row[:, None] < ROWS, 0).to(tl.float32)
+    gv = tl.load(gate + goff, row[:, None] < rows, 0).to(tl.float32)
     result = norm * (gv * tl.sigmoid(gv))
-    tl.store(out + off, result, row[:, None] < ROWS)
-    tl.store(rstd + row, inv, row < ROWS)
+    tl.store(out + off, result, row[:, None] < rows)
+    tl.store(rstd + row, inv, row < rows)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_TOKEN_DEPENDENT_ARGS)
 def gated_norm_bwd(
     x,
     gate,
@@ -83,10 +99,10 @@ def gated_norm_bwd(
     dx,
     dgate,
     dw_partial,
-    ROWS: tl.constexpr,
+    rows: tl.int64,
     HEADS: tl.constexpr,
     D: tl.constexpr,
-    SEQUENCE: tl.constexpr,
+    sequence: tl.int64,
     X_STRIDES: tl.constexpr,
     GATE_STRIDES: tl.constexpr,
     X_FLAT_TOKENS: tl.constexpr,
@@ -98,37 +114,50 @@ def gated_norm_bwd(
     tile = tl.program_id(0)
     row = tile * BT + tl.arange(0, BT)
     d = tl.arange(0, D)
-    off = row[:, None] * D + d[None, :]
+    # 64-bit, as the row count times D can pass 2**31.
+    off = row.to(tl.int64)[:, None] * D + d[None, :]
     if X_FLAT_TOKENS and X_STRIDES[1] == HEADS * D and X_STRIDES[2] == D and X_STRIDES[3] == 1:
         xoff = off
     else:
         xrow = _row_offset(
-            row, SEQUENCE, HEADS, X_STRIDES[0], X_STRIDES[1], X_STRIDES[2], X_FLAT_TOKENS
+            row, sequence, HEADS, X_STRIDES[0], X_STRIDES[1], X_STRIDES[2], X_FLAT_TOKENS
         )
         xoff = xrow[:, None] + d[None, :] * X_STRIDES[3]
-    xv = tl.load(x + xoff, row[:, None] < ROWS, 0).to(tl.float32)
+    xv = tl.load(x + xoff, row[:, None] < rows, 0).to(tl.float32)
     w = tl.load(weight + d).to(tl.float32)
     if ZERO_CENTERED:
         w += 1
-    inv = tl.load(rstd + row, row < ROWS, 0)
+    inv = tl.load(rstd + row, row < rows, 0)
     xn = xv * inv[:, None]
     norm = (xn * w[None, :]).to(x.dtype.element_ty).to(tl.float32)
-    grad = tl.load(dy + off, row[:, None] < ROWS, 0).to(tl.float32)
+    grad = tl.load(dy + off, row[:, None] < rows, 0).to(tl.float32)
     grow = _row_offset(
-        row, SEQUENCE, HEADS, GATE_STRIDES[0], GATE_STRIDES[1], GATE_STRIDES[2], GATE_FLAT_TOKENS
+        row, sequence, HEADS, GATE_STRIDES[0], GATE_STRIDES[1], GATE_STRIDES[2], GATE_FLAT_TOKENS
     )
     goff = grow[:, None] + d[None, :] * GATE_STRIDES[3]
-    gv = tl.load(gate + goff, row[:, None] < ROWS, 0).to(tl.float32)
+    gv = tl.load(gate + goff, row[:, None] < rows, 0).to(tl.float32)
     sig = tl.sigmoid(gv)
     grad_norm = (grad * (gv * sig)).to(x.dtype.element_ty).to(tl.float32)
     grad_gate = (grad * norm) * (sig * (1 + gv * (1 - sig)))
     weighted_grad = grad_norm * w[None, :]
     dot = tl.sum(weighted_grad * xn, 1) / D
     grad_x = (weighted_grad - xn * dot[:, None]) * inv[:, None]
-    tl.store(dx + off, grad_x, row[:, None] < ROWS)
-    tl.store(dgate + off, grad_gate, row[:, None] < ROWS)
-    dw = tl.sum(tl.where(row[:, None] < ROWS, grad_norm * xn, 0), 0)
-    tl.store(dw_partial + tile * D + d, dw)
+    tl.store(dx + off, grad_x, row[:, None] < rows)
+    tl.store(dgate + off, grad_gate, row[:, None] < rows)
+    dw = tl.sum(tl.where(row[:, None] < rows, grad_norm * xn, 0), 0)
+    tl.store(dw_partial + tile.to(tl.int64) * D + d, dw)
+
+
+def _layout(view: torch.Tensor) -> tuple[tuple[int, ...], bool]:
+    """Return the strides the kernels take for a [batch, sequence, head, dimension] view.
+
+    A view is flat when its batch folds into the token dimension. The kernels then ignore its batch
+    stride, which follows the token count, so it is passed as 0.
+    """
+    batch, sequence = view.shape[:2]
+    strides = view.stride()
+    flat = batch == 1 or strides[0] == sequence * strides[1]
+    return ((0, *strides[1:]) if flat else strides), flat
 
 
 def forward_impl(
@@ -143,7 +172,8 @@ def forward_impl(
     """Normalize and gate [batch, sequence, head, dimension] tensor views."""
     batch, sequence, heads, d = x.shape
     rows = batch * sequence * heads
-    x_strides, gate_strides = x.stride(), gate.stride()
+    x_strides, x_flat = _layout(x)
+    gate_strides, gate_flat = _layout(gate)
     out = torch.empty_like(x, memory_format=torch.contiguous_format)
     rstd = torch.empty((rows,), device=x.device, dtype=torch.float32)
     gated_norm_fwd[(triton.cdiv(rows, bt),)](
@@ -152,14 +182,14 @@ def forward_impl(
         weight,
         out,
         rstd,
-        ROWS=rows,
+        rows=rows,
         HEADS=heads,
         D=d,
-        SEQUENCE=sequence,
+        sequence=sequence,
         X_STRIDES=x_strides,
         GATE_STRIDES=gate_strides,
-        X_FLAT_TOKENS=batch == 1 or x_strides[0] == sequence * x_strides[1],
-        GATE_FLAT_TOKENS=batch == 1 or gate_strides[0] == sequence * gate_strides[1],
+        X_FLAT_TOKENS=x_flat,
+        GATE_FLAT_TOKENS=gate_flat,
         EPS=eps,
         ZERO_CENTERED=zero_centered,
         BT=bt,
@@ -183,7 +213,8 @@ def backward_impl(
     dy = dy.contiguous()
     batch, sequence, heads, d = x.shape
     rows = batch * sequence * heads
-    x_strides, gate_strides = x.stride(), gate.stride()
+    x_strides, x_flat = _layout(x)
+    gate_strides, gate_flat = _layout(gate)
     dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     dgate = torch.empty_like(gate, memory_format=torch.contiguous_format)
     dw = torch.empty((triton.cdiv(rows, bt), d), device=x.device, dtype=torch.float32)
@@ -196,14 +227,14 @@ def backward_impl(
         dx,
         dgate,
         dw,
-        ROWS=rows,
+        rows=rows,
         HEADS=heads,
         D=d,
-        SEQUENCE=sequence,
+        sequence=sequence,
         X_STRIDES=x_strides,
         GATE_STRIDES=gate_strides,
-        X_FLAT_TOKENS=batch == 1 or x_strides[0] == sequence * x_strides[1],
-        GATE_FLAT_TOKENS=batch == 1 or gate_strides[0] == sequence * gate_strides[1],
+        X_FLAT_TOKENS=x_flat,
+        GATE_FLAT_TOKENS=gate_flat,
         ZERO_CENTERED=zero_centered,
         BT=bt,
         num_warps=warps,
@@ -273,3 +304,5 @@ def validate_gated_norm(module: torch.nn.Module, x: torch.Tensor, gate: torch.Te
         raise ValueError(prefix + "a contiguous RMSNorm weight of size dim on the input device.")
     if weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError(prefix + "a BF16, FP16 or FP32 RMSNorm weight.")
+    if x.numel() // d >= 2**31:
+        raise ValueError(prefix + "fewer than 2**31 rows (batch x sequence x heads).")
