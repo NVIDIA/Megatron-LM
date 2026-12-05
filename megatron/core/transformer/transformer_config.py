@@ -5314,17 +5314,9 @@ class TransformerConfig(ModelParallelConfig):
                 "training and inference attention paths run the same batch-invariant "
                 f"FlashAttention kernel (got {self.flash_attention_version})."
             )
-            if self.is_hybrid_model:
-                from megatron.core.ssm.ops.common.determinism import use_deterministic_mode
-
-                # Checked rather than set: the autotune config lists are fixed at
-                # import, so setting the flag here would change nothing.
-                assert use_deterministic_mode(), (
-                    "Batch invariant mode on a hybrid model requires MAMBA_DETERMINISTIC=1 "
-                    "in the environment before Megatron is imported, so the SSM Triton "
-                    "kernels pin their autotune configs instead of choosing per call "
-                    "shape. Setting it after import has no effect; relaunch with it set."
-                )
+            # SSM layers also need their Triton kernels pinned. That is up to the installed
+            # autotune policy, which training installs after building this config, so the
+            # Mamba mixer checks it when built (assert_ssm_kernels_pinned).
 
             # Batch-invariant CP must give each query row the same FlashAttention call as CP=1.
             # Under all-gather CP, TE runs one FA4 call per local query chunk on the gathered
