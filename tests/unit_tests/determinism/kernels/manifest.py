@@ -205,7 +205,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Packed SelfAttention dispatch through RoPE and TE attention is replayed with runtime "
         "CP1/CP2/CP4, including input/parameter gradients and CP-state restoration, in "
         "test_runtime_cp_attention.py. The dynamic-inference flash_decode_and_prefill "
-        "dispatch (FA2 prefill/decode) is replayed there with a config-driven softmax_scale.",
+        "dispatch (FA2 and FA4 prefill/decode) is replayed there with a config-driven "
+        "softmax_scale, at KV lengths past FA4's split-KV threshold (split only on SM100/SM110).",
     ),
     KernelEntry(
         name="fused_vocab_parallel_cross_entropy",
@@ -613,8 +614,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="moe_shared_experts",
         sources=("megatron/core/transformer/moe/shared_experts.py",),
+        tests=(K + "test_moe_kernels.py",),
         kind="te-wrapper",
-        exempt_reason="Composes TE linears and the registered activation fusions; no kernel of its own.",
+        notes="FusedSharedExpertMLP's grouped TE ops replay on the unfused scaled-GLU route and on "
+        "TE's fused grouped MLP (test_fused_shared_expert_replays, Blackwell). The dense "
+        "SharedExpertMLP composes TE linears and the registered activation fusions.",
     ),
     KernelEntry(
         name="moe_paged_stash",
@@ -1119,6 +1123,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_fused_triton_kernels.py",
             K + "test_te_wrappers.py",
+            K + "test_runtime_cp_attention.py",
             R + 'test_mla_replay.py',
         ),
         kind="dispatch",
@@ -1130,8 +1135,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "(the use_fused_mla_kv_rope_quant path when TE has them), and the RoPE backward kernels "
         "writing the up-projection gradients in MXFP8 (its up-projection gradient path). "
         "The TE attention replay there also covers the config-derived "
-        "softmax_scale MultiLatentAttention hands to its core attention. The TE FusedMLAQUpProj "
-        "GEMM path and mxfp8_quantize_only are not replayed.",
+        "softmax_scale MultiLatentAttention hands to its core attention. The sink offset it hands "
+        "to the dynamic-inference flash_decode_and_prefill is replayed on the FA2 prefill path in "
+        "test_runtime_cp_attention.py; the FlashMLA decode branch (SM90 only) is not. Layers "
+        "FlashMLA does not cover (every device but SM90, Blackwell included) decode unabsorbed: "
+        "test_runtime_cp_attention.py replays such a co-batched decode-only step of the layer. In "
+        "batch-invariant mode decode-only steps skip FlashMLA for the unabsorbed varlen kernel "
+        "with one KV split; TestMLALatentCacheDecode in "
+        "tests/unit_tests/transformer/test_multi_latent_attention.py checks that path bitwise "
+        "across co-batches and against a prefill. The TE FusedMLAQUpProj GEMM path and "
+        "mxfp8_quantize_only are not replayed.",
     ),
     KernelEntry(
         name="dsa_indexer_weights_projection",
@@ -1163,6 +1176,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "is replayed by test_ordered_reduce_kernels.py and the quantized TE row-linear tests. "
         "The whole-param BF16 -> MXFP8 / blockwise requantization of LayerWise gathers is "
         "replayed in test_optimizer_kernels.py (blockwise on Hopper, MXFP8 on Blackwell).",
+    ),
+    KernelEntry(
+        name="fp8_inference_padding",
+        sources=("megatron/core/fp8_utils.py",),
+        tests=(K + "test_te_wrappers.py",),
+        kind="dispatch",
+        training_path=False,
+        notes="prepare_model_for_fp8_inference pads TE linear inputs with TE's Fp8Padding / "
+        "Fp8Unpadding; with sequence parallelism it pads each rank's chunk and leaves the "
+        "all-gather (column) or reduce-scatter (row) to the TE module. Replayed at TP=2 with "
+        "tensorwise FP8 by test_te_linear_fp8_inference_padding_sequence_parallel_replays.",
     ),
     KernelEntry(
         name="inference_mxfp8_quantization",
