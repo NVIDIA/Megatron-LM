@@ -64,38 +64,16 @@ with a record-and-replay mechanism.
 
 ![MFSDP backward runtime schedule with fused weight gradients][mfsdp-fused-wgrad-backward-schedule]
 
-Fused groups pre-allocate and zero reduce-scatter inputs one module ahead, before
-backward writes into them. Unfused groups allocate just before copying gradients
-after backward, keeping their buffer lifetime and memory peak unchanged.
+Fused backward writes directly into the reduce-scatter input, so AI (allocate and zero
+the input) must finish before backward starts.
 
-Transformer Engine modules built with `fuse_wgrad_accumulation=True` accumulate weight
-gradients into `weight.main_grad` during Bwd\_i instead of returning them to autograd, so the
-reduce-scatter input must exist before Bwd\_i starts. Compared with the backward schedule above
-(changes in purple):
-
-- AI\_{i-1}, which also zeroes the buffer, is issued when Bwd\_i starts, next to the AG\_{i-1}
-  prefetch. It is queued ahead of RS\_i, so Bwd\_{i-1} can wait for it without waiting for
-  RS\_i. The first module in backward order (layer 2 here) issues its own.
-- When Bwd\_i starts, compute waits for AI\_i and sets each parameter's `main_grad` to its view
-  of the buffer.
-- CI\_i only adds the gradients autograd still returns and removes `main_grad`. TE fuses only
-  GEMM weight gradients; bias and LayerNorm gradients still go through autograd, as with
-  Megatron's DDP.
-- DI\_i still follows RS\_i, so at most two buffers are alive: one being filled and one being
-  reduced.
-- A group that needs no DP-inner reduction, such as experts with DP-inner size 1, gets no
-  buffer. TE accumulates into `main_grad` itself, which is zeroed before the step's first
-  backward. Each backward temporarily undoes `grad_scale` before TE writes, then restores
-  scaling after all of the group's gradients are ready, including delayed wgrads.
-  Completed backwards leave `main_grad` scaled, even when outer reduction is skipped.
-
-The wait at the start of Bwd\_i is needed even when the order is right. Backward order lists a
-parent before its children, so a parent issues its last child's AI with no CI in between. With
-`delay_wgrad_compute=True`, the caller picks the order of the `backward_dw()` calls.
+MFSDP prefetches AI one layer ahead, before queuing the current layer’s reduce-scatter.
+Otherwise, the next layer’s backward would wait for that reduce-scatter to finish,
+preventing the two from overlapping.
 
 # Alternatives considered
 
-## FSDP1
+## Torch FSDP1
 
 FSDP1 uses `record_stream` to avoid deallocating allgather output too early. This has caused
 [non-determinism](https://dev-discuss.pytorch.org/t/fsdp-cudacachingallocator-an-outsider-newb-perspective/1486)
@@ -104,7 +82,7 @@ in memory usage. Therefore, FSDP2
 Instead, it adds extra stream synchronization so allocation and deallocation of a buffer
 happen on the same stream.
 
-## FSDP2
+## Torch FSDP2
 
 Due to per-parameter sharding, FSDP2 issues more data copy than MFSDP. This simplifies the
 implementation: for example, we don’t have to prefetch AG i+1 (or delay DO i) to overlap
@@ -139,6 +117,16 @@ streams, they can make independent progress and potentially overlap. Anecdotal m
 on some workloads have shown performance gains from this overlap, so consolidating
 communication onto one stream may trade away performance for lower allocator fragmentation.
 The trade-off is workload- and system-dependent and should be measured.
+
+## Allocating the Reduce-Scatter Input on the Default Stream
+
+PyTorch’s CUDA caching allocator reuses memory blocks per stream. Allocating the
+reduce-scatter input on the default stream could let it reuse blocks freed by compute.
+To avoid `record_stream`, MFSDP would also release it (DI) on that stream. In the current
+schedule, DI must wait for the current layer’s reduce-scatter and is queued before the
+next layer’s backward. That wait would prevent the two from overlapping. Keeping AI and
+DI on the reduce-scatter stream preserves overlap. Any benefit to peak reserved memory
+from moving them would need measurement. [PR #8856 discussion](https://github.com/NVIDIA/Megatron-LM/pull/8856#pullrequestreview-6126619505)
 
 ## Prefetching via Delayed Execution
 
