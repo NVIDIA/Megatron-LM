@@ -555,6 +555,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_moe_kernels.py",
             "tests/unit_tests/transformer/moe/test_virtual_experts.py",
             "tests/unit_tests/transformer/moe/test_aux_loss.py",
+            "tests/unit_tests/transformer/moe/test_chunked_seq_aux_loss.py",
             "tests/unit_tests/transformer/moe/test_routers.py",
         ),
         kind="torch.compile",
@@ -576,6 +577,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
+            "tests/unit_tests/transformer/moe/test_chunked_seq_aux_loss.py",
             K + "test_moe_kernels.py",
         ),
         kind="torch-op",
