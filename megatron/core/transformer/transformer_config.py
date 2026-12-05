@@ -1718,6 +1718,10 @@ class TransformerConfig(ModelParallelConfig):
     host-known EP-wide token ceiling fits. Prefill, mixed, static-inference,
     and oversized decode graphs retain the full dispatcher buffer. Requires
     the NVLS inference dispatcher and EP > 1.
+
+    FlashInfer routed MXFP8 MoE composes it with the dispatcher's device-side token count:
+    the capacity sets the prefix the kernels launch on (and so their grids), the device
+    count bounds the rows they touch within it.
     """
 
     inference_moe_nvfp4_recipe: Optional[Literal['per_token']] = None
