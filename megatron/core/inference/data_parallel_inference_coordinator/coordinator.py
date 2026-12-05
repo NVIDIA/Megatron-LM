@@ -309,15 +309,13 @@ class DataParallelInferenceCoordinator:
         """
         return select_engine(self._identities_list, self._pending_counts)
 
-    def _update_media_affinity(
-        self, media_cache_keychain: tuple[str, ...], identity: bytes
-    ) -> None:
+    def _update_media_affinity(self, media_hash_keychain: tuple[str, ...], identity: bytes) -> None:
         """Record every rank assigned the complete media keychain."""
         now = time.monotonic()
-        assigned_identities = self._media_cache_affinity.pop(media_cache_keychain, {})
+        assigned_identities = self._media_cache_affinity.pop(media_hash_keychain, {})
         assigned_identities[identity] = now
-        self._media_cache_affinity[media_cache_keychain] = assigned_identities
-        self._media_affinity_expiry.append((now, media_cache_keychain, identity))
+        self._media_cache_affinity[media_hash_keychain] = assigned_identities
+        self._media_affinity_expiry.append((now, media_hash_keychain, identity))
         if len(self._media_cache_affinity) > self._media_cache_affinity_max_entries:
             self._media_cache_affinity.popitem(last=False)
 
@@ -327,16 +325,16 @@ class DataParallelInferenceCoordinator:
         """Prune media-engine assignments that exceed the cache TTL."""
         ttl = self.prefix_cache_ttl_seconds
         while self._media_affinity_expiry:
-            touched, media_cache_keychain, identity = self._media_affinity_expiry[0]
+            touched, media_hash_keychain, identity = self._media_affinity_expiry[0]
             if now - touched <= ttl:
                 break
             self._media_affinity_expiry.popleft()
-            assigned_identities = self._media_cache_affinity.get(media_cache_keychain)
+            assigned_identities = self._media_cache_affinity.get(media_hash_keychain)
             if assigned_identities is None or assigned_identities.get(identity) != touched:
                 continue
             del assigned_identities[identity]
             if not assigned_identities:
-                del self._media_cache_affinity[media_cache_keychain]
+                del self._media_cache_affinity[media_hash_keychain]
 
     def _register_rank_identity(self, identity):
         """Register a new rank identity in the scoring data structures.
@@ -555,7 +553,7 @@ class DataParallelInferenceCoordinator:
         )
 
     def get_best_data_parallel_rank(
-        self, request_hashes, media_cache_keychain: tuple[str, ...] | None = None
+        self, request_hashes, media_hash_keychain: tuple[str, ...] | None = None
     ):
         """Select the best DP rank based on media affinity, prefix affinity, and load.
 
@@ -566,7 +564,7 @@ class DataParallelInferenceCoordinator:
 
         Args:
             request_hashes: List of block hashes for the request.
-            media_cache_keychain: Internally generated content keys for request media.
+            media_hash_keychain: Internally generated content keys for request media.
 
         Returns:
             bytes: The ZMQ identity of the selected data parallel rank.
@@ -575,7 +573,7 @@ class DataParallelInferenceCoordinator:
             self._identities_list,
             self._pending_counts,
             affinity_scores=self.get_routing_affinity(
-                self._identities_list, self._pending_counts, request_hashes, media_cache_keychain
+                self._identities_list, self._pending_counts, request_hashes, media_hash_keychain
             ),
             routing_alpha=self.prefix_caching_routing_alpha,
         )
@@ -585,7 +583,7 @@ class DataParallelInferenceCoordinator:
         identities: list[bytes],
         counts: np.ndarray,
         request_hashes: list[int],
-        media_cache_keychain: tuple[str, ...] | None = None,
+        media_hash_keychain: tuple[str, ...] | None = None,
     ) -> np.ndarray | None:
         """Read normalized cache affinity for an ordered eligible engine pool.
 
@@ -595,9 +593,9 @@ class DataParallelInferenceCoordinator:
         """
         # Use load-balancing if text or multimodal coordination affinity is deactivated.
         has_media = (
-            isinstance(media_cache_keychain, tuple)
-            and bool(media_cache_keychain)
-            and all(isinstance(key, str) and key for key in media_cache_keychain)
+            isinstance(media_hash_keychain, tuple)
+            and bool(media_hash_keychain)
+            and all(isinstance(key, str) and key for key in media_hash_keychain)
         )
         use_prefix_affinity = (
             self.enable_prefix_caching
@@ -627,7 +625,7 @@ class DataParallelInferenceCoordinator:
         media_hit = np.zeros(n_ranks, dtype=np.float64)
         if use_media_affinity:
             # Lookup engine ranks that have affinity with the keychain.
-            media_identities = self._media_cache_affinity.get(media_cache_keychain, {})
+            media_identities = self._media_cache_affinity.get(media_hash_keychain, {})
             for media_identity in media_identities:
                 if media_identity in identities:
                     media_rank_idx = identities.index(media_identity)

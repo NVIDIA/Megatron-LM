@@ -1063,13 +1063,13 @@ class DynamicInferenceEngine(
                 or request.request_id == self.context.chunked_prefill_request_id
             ):
                 continue
-            media_block_salt_keychain = (
-                request.media_block_salt_keychain
+            media_block_hash_index = (
+                request.media_block_hash_index
                 if isinstance(request, DynamicVLMInferenceRequest)
                 else None
             )
             request.resalt_block_hashes(
-                _weight_scoped_salt(self._weight_epoch, media_block_salt_keychain)
+                _weight_scoped_salt(self._weight_epoch, media_block_hash_index)
             )
 
     def _validate_async_sched_support_for_config(self) -> None:

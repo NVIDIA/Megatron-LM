@@ -13,7 +13,8 @@ from megatron.core.inference.inference_request import (
     PREFIX_MEDIA_COUNT_FIELD,
     PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
     DynamicVLMInferenceRequest,
-    compute_media_cache_keychain,
+    compute_media_hash_keychain,
+    salt_media_keychain_with_properties,
     split_packed_media_items,
 )
 from megatron.core.inference.media_preprocessing import resolve_media_token_id
@@ -345,13 +346,13 @@ class MultimodalRequestMixin:
         # holds; they are registered without inserting into the cache again.
         aliased_ids = set()
         for request in deferred:
-            media_cache_identity = request.media_cache_identity
-            cached = self._get_cached_vision_embedding(media_cache_identity)
+            media_hash_keychain = request.media_hash_keychain
+            cached = self._get_cached_vision_embedding(media_hash_keychain)
             if cached is not None:
                 encoded[request.request_id] = cached
                 aliased_ids.add(request.request_id)
                 continue
-            key = media_cache_identity or ()
+            key = media_hash_keychain or ()
             if key:
                 if key in first_request_by_key:
                     duplicates.append((request, first_request_by_key[key]))
@@ -471,7 +472,7 @@ class MultimodalRequestMixin:
         cache_on = self.vision_embedding_cache_max_bytes > 0
         return {
             request.request_id: (
-                piece.clone() if cache_on and request.media_block_salt_keychain else piece
+                piece.clone() if cache_on and request.media_block_hash_index else piece
             )
             for (request, _), piece in zip(group, torch.split(embeddings, counts, dim=split_dim))
         }
@@ -514,7 +515,7 @@ class MultimodalRequestMixin:
         request.deferred_image_embedding_count = None
         if cache:
             self._cache_vision_embedding(
-                request.media_cache_identity,
+                request.media_hash_keychain,
                 embeddings,
                 modality=modality,
                 imgs=imgs,
@@ -530,10 +531,10 @@ class MultimodalRequestMixin:
         )
 
     def _get_cached_vision_entry(
-        self, media_cache_keychain: Optional[Tuple[str, ...]], modality: Optional[str] = None
+        self, media_hash_keychain: Optional[Tuple[str, ...]], modality: Optional[str] = None
     ) -> Optional[_VisionCacheEntry]:
         """Return and promote a complete reusable vision-cache entry."""
-        cache_key = media_cache_keychain or ()
+        cache_key = media_hash_keychain or ()
         if (
             not cache_key
             or self.vision_embedding_cache_max_bytes == 0
@@ -547,14 +548,14 @@ class MultimodalRequestMixin:
         return entry
 
     def _get_cached_vision_embedding(
-        self, media_cache_keychain: Optional[Tuple[str, ...]]
+        self, media_hash_keychain: Optional[Tuple[str, ...]]
     ) -> Optional[Tensor]:
-        entry = self._get_cached_vision_entry(media_cache_keychain)
+        entry = self._get_cached_vision_entry(media_hash_keychain)
         return entry.embedding if entry is not None else None
 
     def _cache_vision_embedding(
         self,
-        media_cache_keychain: Optional[Tuple[str, ...]],
+        media_hash_keychain: Optional[Tuple[str, ...]],
         embedding: Tensor,
         *,
         modality: str,
@@ -566,7 +567,7 @@ class MultimodalRequestMixin:
         video_frame_indices: Optional[List[List[int]]] = None,
         video_fps: Optional[List[float]] = None,
     ) -> None:
-        cache_key = media_cache_keychain or ()
+        cache_key = media_hash_keychain or ()
         if not cache_key or self.vision_embedding_cache_max_bytes == 0:
             return
         entry = _VisionCacheEntry(
@@ -613,7 +614,7 @@ class MultimodalRequestMixin:
         video_fps: Optional[List[float]] = None,
         media_tokens_preexpanded: bool = False,
         offload_params: Optional[Dict] = None,
-        media_cache_keychain: Optional[Tuple[str, ...]] = None,
+        media_hash_keychain: Optional[Tuple[str, ...]] = None,
     ) -> DynamicVLMInferenceRequest:
         """Prepare media tokens, run the vision encoder, register per-request
         media data on the context, and return a DynamicVLMInferenceRequest.
@@ -624,7 +625,7 @@ class MultimodalRequestMixin:
             offload_params
         )
 
-        cached_vision_entry = self._get_cached_vision_entry(media_cache_keychain)
+        cached_vision_entry = self._get_cached_vision_entry(media_hash_keychain)
         if cached_vision_entry is not None:
             modality = cached_vision_entry.modality
             imgs = cached_vision_entry.imgs
@@ -677,28 +678,44 @@ class MultimodalRequestMixin:
         needs_media_identity = self.context.enable_prefix_caching or (
             self.vision_embedding_cache_max_bytes > 0
         )
-        if media_cache_keychain is None and imgs is not None and needs_media_identity:
-            # Compute multimodal media cache key, which is used by generators to
-            # skip re-computing multimodal embeddings if the cache is hit.
-            # Strongly recommend generating this hash upstream, such as via
-            # the InferenceClient or providing this argument in add_request().
-            media_inputs = {"imgs": imgs}
-            for name, value in (
-                ("num_tiles", num_tiles),
-                ("imgs_sizes", imgs_sizes),
-                ("num_frames", num_frames),
-                ("video_frame_indices", video_frame_indices),
-                ("video_fps", video_fps),
-            ):
-                if value is not None:
-                    media_inputs[name] = value
-            if num_img_embeddings_per_tile:
-                media_inputs["num_img_embeddings_per_tile"] = num_img_embeddings_per_tile
-            media_cache_keychain = compute_media_cache_keychain(
-                # Packed media Tensor hash keychain.
-                modality,
-                split_packed_media_items(media_inputs),
-            )
+        media_inputs = {"imgs": imgs}
+        for name, value in (
+            ("num_tiles", num_tiles),
+            ("imgs_sizes", imgs_sizes),
+            ("num_frames", num_frames),
+            ("video_frame_indices", video_frame_indices),
+            ("video_fps", video_fps),
+        ):
+            if value is not None:
+                media_inputs[name] = value
+        if num_img_embeddings_per_tile:
+            media_inputs["num_img_embeddings_per_tile"] = num_img_embeddings_per_tile
+
+        # Compute media_hash_keychain and media_block_hash_keychain which salts
+        # dynamic media preprocessing properties that vary from request to request.
+        media_block_hash_keychain = None
+        if needs_media_identity and imgs is not None:
+            if media_hash_keychain is None:
+                # Compute multimodal media cache key, which is used by generators to
+                # skip re-computing multimodal embeddings if the cache is hit.
+                # Strongly recommend generating this hash upstream, such as via
+                # the InferenceClient or providing this argument in add_request().
+                media_hash_keychain = compute_media_hash_keychain(
+                    # Packed media Tensor hash keychain.
+                    modality,
+                    split_packed_media_items(media_inputs),
+                )
+                media_block_hash_keychain = media_hash_keychain
+            else:
+                # For each media item, salt the preprocessed media characteristics
+                # into the media hashes used for the block hashes. This is necessary
+                # for dynamically-sized media that depend on the number of media items
+                # in a multimodal inference request, which can increase with multi-turn.
+                # The unsalted media_hash_keychain continues to be used with media
+                # caching and coordinator routing.
+                media_block_hash_keychain = salt_media_keychain_with_properties(
+                    media_hash_keychain, media_inputs
+                )
 
         device = torch.cuda.current_device()
         defer_image_encode = (
@@ -851,11 +868,11 @@ class MultimodalRequestMixin:
                     media_tokens_preexpanded = True
 
             # Compute the block salt indices for multimodal prefix block hashing.
-            media_block_salt_keychain = {}
-            if media_cache_keychain:
-                if len(media_cache_keychain) != len(media_item_embedding_counts):
+            media_block_hash_index = {}
+            if media_block_hash_keychain:
+                if len(media_block_hash_keychain) != len(media_item_embedding_counts):
                     raise ValueError(
-                        f"Cannot align {len(media_cache_keychain)} media hashes with "
+                        f"Cannot align {len(media_block_hash_keychain)} media hashes with "
                         f"{len(media_item_embedding_counts)} media items."
                     )
                 # Each hash in the keychain is associated with a full image or video.
@@ -868,18 +885,18 @@ class MultimodalRequestMixin:
                     )
                 embedding_offset = 0
                 for media_hash, embedding_count in zip(
-                    media_cache_keychain, embedding_counts_by_hash
+                    media_block_hash_keychain, embedding_counts_by_hash
                 ):
                     if embedding_count == 0:
                         # Skip empty media embeddings which do not affect the token sequence.
                         continue
                     # Construct a mapping from position to multimodal item hash.
-                    media_block_salt_keychain[media_positions[embedding_offset]] = media_hash
+                    media_block_hash_index[media_positions[embedding_offset]] = media_hash
                     # Increment to next media item's indices.
                     embedding_offset += embedding_count
 
             # Retrieve or compute the vision embedding.
-            image_embeddings = self._get_cached_vision_embedding(media_cache_keychain)
+            image_embeddings = self._get_cached_vision_embedding(media_hash_keychain)
             if image_embeddings is None and defer_image_encode:
                 # The encode runs together with the other waiting image requests right
                 # before they are scheduled for prefill (_encode_waiting_images), and its
@@ -916,7 +933,7 @@ class MultimodalRequestMixin:
                         f"{actual_embedding_count} embedding(s)."
                     )
                 self._cache_vision_embedding(
-                    media_cache_keychain,
+                    media_hash_keychain,
                     image_embeddings,
                     modality=modality,
                     imgs=imgs,
@@ -939,7 +956,7 @@ class MultimodalRequestMixin:
         # placeholder token sequences.
         request_has_images = has_images
         enable_prefix_caching = self.context.enable_prefix_caching and (
-            not request_has_images or bool(media_cache_keychain)
+            not request_has_images or bool(media_hash_keychain)
         )
         media_tensors = {
             name: tensor
@@ -960,14 +977,13 @@ class MultimodalRequestMixin:
             offload_params=offload_params,
             block_size_tokens=self.context.block_size_tokens,
             enable_prefix_caching=enable_prefix_caching,
-            # Recompute the block hashes for multimodal embeddings,
-            # which are injected dynamically into the sequence.
-            # The block_hash_salt will also align the media hashes
-            # associated with embeddings to the prefix block in
-            # which the associated embeddings start.
-            precomputed_block_hashes=[] if request_has_images else (precomputed_block_hashes or []),
+            # Block hashes passed in by the caller are used as-is. Otherwise the request
+            # computes them from the expanded prompt, where the block_hash_salt aligns the
+            # media hashes associated with embeddings to the prefix block in which the
+            # associated embeddings start.
+            precomputed_block_hashes=precomputed_block_hashes or [],
             block_hash_salt=_weight_scoped_salt(
-                self._weight_epoch, media_block_salt_keychain if request_has_images else None
+                self._weight_epoch, media_block_hash_index if request_has_images else None
             ),
             num_img_embeddings_per_tile=num_img_embeddings_per_tile,
             imgs=imgs,
@@ -977,7 +993,8 @@ class MultimodalRequestMixin:
             video_frame_indices=video_frame_indices,
             video_fps=video_fps,
             media_tokens_preexpanded=media_tokens_preexpanded,
-            media_block_salt_keychain=media_block_salt_keychain,
+            media_block_hash_index=media_block_hash_index,
+            media_hash_keychain=media_hash_keychain,
             decoder_seq_length=0,
             image_embeddings=image_embeddings,
             image_token_mask=mask_tensor,

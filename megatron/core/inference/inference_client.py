@@ -271,7 +271,7 @@ class InferenceClient:
         0 metadata
             Decoded and repacked by the coordinator on every request, so
             everything in it must be bounded. Carries the sampling params and
-            the media descriptor, whose ``media_cache_keychain`` the coordinator
+            the media descriptor, whose ``media_hash_keychain`` the coordinator
             reads for media affinity and, when nobody hashed upstream, as the
             salt for hashing there.
         1 prompt

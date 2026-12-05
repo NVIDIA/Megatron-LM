@@ -160,7 +160,7 @@ def normalize_media_cache_keychain(value: Any) -> Optional[Tuple[str, ...]]:
     if value is None:
         return None
     if not isinstance(value, (list, tuple)) or any(not isinstance(item, str) for item in value):
-        raise ValueError("media_cache_keychain must be a list or tuple of strings")
+        raise ValueError("media_hash_keychain must be a list or tuple of strings")
     return tuple(value)
 
 
@@ -276,7 +276,7 @@ def compute_media_cache_key(modality: str, modality_data: Any) -> str:
     return media_hash.hexdigest()
 
 
-def compute_media_cache_keychain(
+def compute_media_hash_keychain(
     modality: str, modality_data_batch: Sequence[Any]
 ) -> tuple[str, ...]:
     """Compute a tuple of media content keys for entries in a multimodal batch."""
@@ -334,6 +334,22 @@ def split_packed_media_items(media_inputs: Dict[str, Any]) -> List[Dict[str, Any
     return items
 
 
+def salt_media_keychain_with_properties(
+    media_keychain: Sequence[str], media_inputs: Dict[str, Any]
+) -> Tuple[str, ...]:
+    """Salt each media hash with its own item's preprocessed properties, excluding the pixels."""
+    items = split_packed_media_items(media_inputs)
+    if len(items) != len(media_keychain):
+        return tuple(media_keychain)
+    salted_keychain = []
+    for media_hash, item in zip(media_keychain, items):
+        salted_hash = hashlib.sha256()
+        update_inference_hash(salted_hash, media_hash)
+        update_inference_hash(salted_hash, {k: v for k, v in item.items() if k != "imgs"})
+        salted_keychain.append(salted_hash.hexdigest())
+    return tuple(salted_keychain)
+
+
 @dataclass(frozen=True)
 class _PreparedMultimodalData:
     """Multimodal wire data whose content identity has already been computed."""
@@ -384,9 +400,9 @@ def serialize_multimodal_data(multi_modal_data: Any) -> Optional[Dict[str, Any]]
         "media_tokens_preexpanded",
         "expandable_token_ids",
     }
-    if "media_cache_keychain" in unsupported:
+    if "media_hash_keychain" in unsupported:
         raise ValueError(
-            "multi_modal_data['media_cache_keychain'] is internal and must not be "
+            "multi_modal_data['media_hash_keychain'] is internal and must not be "
             "provided; media identity is computed automatically."
         )
     if unsupported:
@@ -424,19 +440,19 @@ def serialize_multimodal_data(multi_modal_data: Any) -> Optional[Dict[str, Any]]
     # Serialize.
     raw_items = _normalize_raw_media_items(modality_data)
     if raw_items is not None:  # list[bytes]
-        media_cache_keychain = compute_media_cache_keychain(modality, raw_items)
-        return {modality: raw_items, "media_cache_keychain": media_cache_keychain, **metadata}
+        media_hash_keychain = compute_media_hash_keychain(modality, raw_items)
+        return {modality: raw_items, "media_hash_keychain": media_hash_keychain, **metadata}
     elif isinstance(modality_data, dict):
         if not modality_data:
             return None
-        media_cache_keychain = compute_media_cache_keychain(
+        media_hash_keychain = compute_media_hash_keychain(
             # Use media characteristics to compute per-item media
             # hashes by slicing out each item in the packed Tensor.
             modality,
             split_packed_media_items(modality_data),
         )
         wire = _serialize_inference_value(modality_data)
-        return {modality: wire, "media_cache_keychain": media_cache_keychain, **metadata}
+        return {modality: wire, "media_hash_keychain": media_hash_keychain, **metadata}
     else:
         raise TypeError(
             f"multi_modal_data[{modality!r}] must be bytes, list[bytes], or a "
@@ -524,7 +540,7 @@ def resolve_multimodal_data_for_engine(
     unsupported = set(multi_modal_data) - {
         "image",
         "video",
-        "media_cache_keychain",
+        "media_hash_keychain",
         "media_tokens_preexpanded",
     }
     if unsupported:
@@ -547,15 +563,15 @@ def resolve_multimodal_data_for_engine(
             f"got {type(media_tokens_preexpanded)}."
         )
     metadata = {"media_tokens_preexpanded": True} if media_tokens_preexpanded else {}
-    media_cache_keychain = multi_modal_data.get("media_cache_keychain")
-    if media_cache_keychain is not None:
+    media_hash_keychain = multi_modal_data.get("media_hash_keychain")
+    if media_hash_keychain is not None:
         if (
-            not isinstance(media_cache_keychain, (list, tuple))
-            or not media_cache_keychain
-            or any(not isinstance(key, str) or not key for key in media_cache_keychain)
+            not isinstance(media_hash_keychain, (list, tuple))
+            or not media_hash_keychain
+            or any(not isinstance(key, str) or not key for key in media_hash_keychain)
         ):
-            raise ValueError("Internal media_cache_keychain must contain non-empty strings.")
-        metadata["media_cache_keychain"] = tuple(media_cache_keychain)
+            raise ValueError("Internal media_hash_keychain must contain non-empty strings.")
+        metadata["media_hash_keychain"] = tuple(media_hash_keychain)
     if isinstance(modality_data, list) and all(isinstance(item, bytes) for item in modality_data):
         if modality == "video":
             if video_preprocessing_config is None:
@@ -1233,7 +1249,8 @@ class DynamicInferenceRequest(InferenceRequest):
         # Engine-only prefix-cache salt maps use integer token positions as keys.
         # Remove them because reply decoding requires string/bytes MessagePack map keys.
         obj.pop("block_hash_salt", None)
-        obj.pop("media_block_salt_keychain", None)
+        obj.pop("media_block_hash_index", None)
+        obj.pop("media_hash_keychain", None)
         obj["prompt_length"] = prompt_len
         obj["payload_offloaded"] = payload_offloaded
         obj["payload_stage_metadata"] = dict(payload_stage_metadata or {})
@@ -1574,7 +1591,8 @@ class DynamicInferenceRequestRecord:
                 video_frame_indices=old_request.video_frame_indices,
                 video_fps=old_request.video_fps,
                 media_tokens_preexpanded=old_request.media_tokens_preexpanded,
-                media_block_salt_keychain=old_request.media_block_salt_keychain,
+                media_block_hash_index=old_request.media_block_hash_index,
+                media_hash_keychain=old_request.media_hash_keychain,
                 decoder_seq_length=old_request.decoder_seq_length,
                 image_embeddings=old_request.image_embeddings,
                 image_token_mask=old_request.image_token_mask,
@@ -2101,14 +2119,9 @@ class DynamicVLMInferenceRequest(DynamicInferenceRequest, VLMInferenceRequest):
     video_frame_indices: Optional[List[List[int]]] = None
     video_fps: Optional[List[float]] = None
     media_tokens_preexpanded: bool = False
-    media_block_salt_keychain: Optional[Dict[int, str]] = None
+    media_block_hash_index: Optional[Dict[int, str]] = None
+    media_hash_keychain: Optional[Tuple[str, ...]] = None
+    """Per-item media hashes before preprocessing; the key of the vision embedding cache."""
     deferred_image_embedding_count: Optional[int] = None
     """Embedding count of an image request admitted without encoding; the engine encodes it
     together with the other waiting requests right before prefill and clears this afterwards."""
-
-    @property
-    def media_cache_identity(self) -> Optional[Tuple[str, ...]]:
-        """Media cache keychain for storing and retrieving pre-computed multimodal embeddings."""
-        if not self.media_block_salt_keychain:
-            return None
-        return tuple(media_hash for _, media_hash in sorted(self.media_block_salt_keychain.items()))

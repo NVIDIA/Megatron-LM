@@ -4,10 +4,8 @@
 
 import io
 import json
-import logging
 import math
 from dataclasses import replace
-from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -16,8 +14,6 @@ import torch
 
 from megatron.core.inference.config import ImageProcessingConfig, VideoProcessingConfig
 from megatron.core.models.vision.encoder_registry import REGISTRY as _ENCODER_REGISTRY
-
-logger = logging.getLogger(__name__)
 
 
 def resolve_media_token_id(tokenizer, model_token: str) -> Optional[int]:
@@ -163,16 +159,6 @@ def dynamic_media_embedding_count_groups(
         frame_offset += frame_count
 
     return media_embedding_count_groups
-
-
-@lru_cache(maxsize=1)
-def _warn_multi_image_patch_budget() -> None:
-    """Warn once per process about Nemotron's counter-intuitive image budget."""
-    logger.warning(
-        "Nemotron VL 3.5 may use more patches per image when given more images. "
-        "This is counter-intuitive and likely a processor bug, but users can set "
-        "dynamic_resolution_max_patches to cap the patches used per image."
-    )
 
 
 def _resolve_pixel_stats(vision_model_type: str):
@@ -482,17 +468,22 @@ def preprocess_image_bytes_list(
         )
 
     if config.dynamic_resolution_model_length is not None:
+        # NOTE(@cspades): When dynamic_resolution_model_length is set, it specifies how many
+        # image token embeddings (after spatial merging) can fit in your model. Because some
+        # requests can have a mixture of extremely large or small images, using a per-image
+        # patch budget based on the model budget divided by the number of images can shrink
+        # above-average images even though dynamic_resolution_model_length can support it.
+        # Instead, take the full budget for each image respecting dynamic_resolution_min_patches
+        # as a cumulative lower bound for the per-image dynamic_resolution_max_patches, and tune
+        # the dynamic_resolution_max_patches variable if the dynamic_resolution_model_length
+        # per-image maximum ends up producing a context length that is too large for your
+        # model. Refer to this NT3-Nano-Omni as an example model that uses this strategy:
+        # https://huggingface.co/nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16/blob/main/image_processing.py#L98
         model_length = int(config.dynamic_resolution_model_length)
         if model_length <= 4:
             raise ValueError("dynamic_resolution_model_length must be greater than 4.")
         merge_size = max(int(config.spatial_merge_size), 1)
         model_patch_budget = (model_length - 4) * (merge_size * merge_size)
-        # NOTE(@cspades): Oddly, Nemotron VL 3.5 uses more patches per image when given more images.
-        # This is counter-intuitive and likely a bug:
-        # https://huggingface.co/nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16/blob/main/image_processing.py#L98
-        # Until fixed, manually control patches per image using dynamic_resolution_max_patches.
-        if len(image_bytes_list) > 1:
-            _warn_multi_image_patch_budget()
         request_patch_budget = max(
             model_patch_budget, int(config.dynamic_resolution_min_patches) * len(image_bytes_list)
         )

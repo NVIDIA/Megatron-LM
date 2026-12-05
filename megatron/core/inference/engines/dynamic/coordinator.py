@@ -827,8 +827,8 @@ class CoordinatorMixin:
                 try:
                     prompt = msgpack.unpackb(message[1], raw=False)
                     try:
-                        media_cache_keychain = normalize_media_cache_keychain(
-                            media_meta.get("media_cache_keychain")
+                        media_hash_keychain = normalize_media_cache_keychain(
+                            media_meta.get("media_hash_keychain")
                             if isinstance(media_meta, dict)
                             else None
                         )
@@ -841,7 +841,7 @@ class CoordinatorMixin:
                         media_meta.get("modality") if isinstance(media_meta, dict) else None
                     )
                     cached_vision_entry = self._get_cached_vision_entry(
-                        media_cache_keychain, media_modality
+                        media_hash_keychain, media_modality
                     )
                     if cached_vision_entry is None:
                         media_payload = msgpack.unpackb(message[2], raw=False)
@@ -872,7 +872,7 @@ class CoordinatorMixin:
                 try:
                     if cached_vision_entry is not None:
                         vlm_kwargs = {
-                            "media_cache_keychain": media_cache_keychain,
+                            "media_hash_keychain": media_hash_keychain,
                             "media_tokens_preexpanded": bool(
                                 media_meta.get("media_tokens_preexpanded", False)
                             ),
