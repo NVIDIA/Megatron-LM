@@ -43,7 +43,9 @@ from megatron.core.tensor_parallel.random import (
     HAVE_TE,
     CheckpointWithoutOutput,
     _probe_cudagraph_needs_generator_registration,
+    checkpoint,
     initialize_rng_tracker,
+    is_checkpointing,
     model_parallel_cuda_manual_seed,
 )
 from megatron.core.transformer.cuda_graphs import (
@@ -95,6 +97,99 @@ from tests.unit_tests.test_utilities import (
 
 fp8_available, _ = check_fp8_support()
 mxfp8_available, _ = check_mxfp8_support()
+
+
+@pytest.fixture
+def eval_graph_manager(monkeypatch):
+    manager = object.__new__(CudaGraphManager)
+    torch.nn.Module.__init__(manager)
+    manager.eval()
+    manager.func = torch.neg
+    manager.need_backward = False
+    manager.reuse_cudagraphs = True
+    manager.cudagraph_runners = []
+    manager.is_first_microbatch = False
+    manager._inline_capture = False
+    manager._num_warmup_steps = None
+    monkeypatch.setattr(manager, "_initialize_mempool", lambda: None)
+
+    return manager
+
+
+def test_no_grad_checkpoint_records_eval_graph_for_replay(monkeypatch, eval_graph_manager):
+    """An eval forward still records its graph when checkpoint() skips recomputation."""
+    manager = eval_graph_manager
+    calls = []
+
+    def record(args, kwargs):
+        calls.append("record")
+        assert not is_checkpointing()
+        return manager.func(*args, **kwargs)
+
+    def replay(first_microbatch, args, kwargs):
+        calls.append("replay")
+        return manager.func(*args, **kwargs)
+
+    runner = SimpleNamespace(
+        mempool=None,
+        fwd_graph_recorded=True,
+        record_graph_capture=record,
+        replay_graph_capture=replay,
+        get_mismatch_errors=lambda args, kwargs: [],
+    )
+    monkeypatch.setattr(cuda_graphs_module, "_CudaGraphRunner", lambda *args: runner)
+    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", False)
+    x = torch.tensor([2.0])
+    with torch.no_grad():
+        result = checkpoint(lambda value: manager(None, (value,), {}), False, x)
+        torch.testing.assert_close(result, -x)
+        # An ordinary eval forward still runs eagerly after exiting the checkpoint.
+        torch.testing.assert_close(manager(None, (x,), {}), -x)
+        monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", True)
+        manager.train()
+        torch.testing.assert_close(manager(None, (x,), {}), -x)
+    assert calls == ["record", "replay"]
+
+
+@pytest.mark.parametrize("reuse_runners", [False, True])
+def test_failed_nested_eval_recording_retries_with_a_fresh_runner(
+    eval_graph_manager, isolated_cuda_graph_record, monkeypatch, reuse_runners
+):
+    manager = eval_graph_manager
+    manager.reuse_cudagraphs = reuse_runners
+    manager.need_backward = reuse_runners
+    monkeypatch.setattr(_CudagraphGlobalRecord, "_enable_saved_tensors_observer", lambda: None)
+    module = MegatronModule(config=None)
+    attempts = iter([True, False])
+
+    def forward(value):
+        if next(attempts):
+            raise RuntimeError("eval forward failed")
+        return -value
+
+    manager.func = forward
+
+    def outer(value):
+        value = checkpoint(torch.neg, False, value)
+        return manager(module, (value,), {})
+
+    x = torch.tensor([2.0], requires_grad=True)
+    with pytest.raises(RuntimeError, match="eval forward failed"):
+        checkpoint(outer, False, x)
+    if reuse_runners:
+        # A training retry needs a grad-enabled runner for the same input shape.
+        manager.train()
+        manager(module, (-x,), {}).sum().backward()
+    else:
+        torch.testing.assert_close(checkpoint(outer, False, x), x)
+
+    # Only the successful retry has a graph available for the first replay.
+    (record,) = (entry for entry in _CudagraphGlobalRecord.cudagraph_record if entry[1] == "fwd")
+    replay_output = torch.tensor([3.0])
+    monkeypatch.setattr(record[0], "replay_graph_capture", lambda *args: replay_output)
+    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", True)
+    with torch.no_grad():
+        assert manager(module, (x,), {}) is replay_output
 
 
 def test_cuda_graph_runner_stream_pool_is_bounded(monkeypatch):

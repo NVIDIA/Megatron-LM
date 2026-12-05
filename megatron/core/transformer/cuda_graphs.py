@@ -10,6 +10,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
 from enum import Enum
@@ -108,6 +109,7 @@ except:
 
 _IS_GRAPH_CAPTURING = False
 _IS_GRAPH_WARMUP = False
+_RECORD_NO_GRAD_CHECKPOINT = ContextVar("record_no_grad_checkpoint", default=False)
 _CUDA_GRAPH_STREAM_POOL_SIZE = 3
 _CUDA_GRAPH_STREAM_POOLS = None
 _CUDA_GRAPH_STREAM_NEXT_SLOT = 0
@@ -288,6 +290,16 @@ def no_gc_during_capture(freeze: bool = False):
             gc.unfreeze()
         if gc_was_enabled:
             gc.enable()
+
+
+@contextmanager
+def record_no_grad_checkpoint() -> Iterator[None]:
+    """Keep eval graph recording active when checkpoint() skips recomputation."""
+    token = _RECORD_NO_GRAD_CHECKPOINT.set(True)
+    try:
+        yield
+    finally:
+        _RECORD_NO_GRAD_CHECKPOINT.reset(token)
 
 
 def is_graph_capturing():
@@ -2329,11 +2341,18 @@ class CudaGraphManager(torch.nn.Module):
 
                 # Now replay the graph
                 out = runner.replay_graph_capture(self.is_first_microbatch, args, kwargs)
-            elif self.training or is_in_checkpoint_fwd:
+            elif self.training or is_in_checkpoint_fwd or _RECORD_NO_GRAD_CHECKPOINT.get():
                 runner = self.get_cudagraph_runner(
                     megatron_module, args, kwargs, self.reuse_cudagraphs
                 )
-                out = runner.record_graph_capture(args, kwargs)
+                try:
+                    out = runner.record_graph_capture(args, kwargs)
+                except BaseException:
+                    # A failed first forward leaves this runner without a graph for replay.
+                    # A runner recorded on an earlier microbatch is still usable.
+                    if not runner.fwd_graph_recorded:
+                        self.cudagraph_runners.remove(runner)
+                    raise
             else:
                 # No cudagraphs were found in training mode with grad disabled, so fallback to
                 # eager since autograd is needed to correctly trace the backward graph.
