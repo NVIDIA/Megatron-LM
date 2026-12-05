@@ -1111,7 +1111,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="triton",
         notes="Prepared single-table symmetric lookup captures GPU dedup/count exchange and "
-        "forward/backward with fixed buffers. Replay changes hash IDs and parameter values, "
+        "forward/backward with fixed buffers, local bounds validation, int32 single-table "
+        "row IDs, direct LSA table reads, zero-copy registered GIN sources, alternating "
+        "slot cursors, and sequential FP32 duplicate reduction (accumulate and overwrite). "
+        "Replay changes hash IDs and parameter values, "
         "and compares BF16/MXFP8 outputs and FP32 main_grad bit-exactly against the eager "
         "NCCL runtime, including duplicate IDs, empty owners and zero tokens. "
         "Fixed-runtime graphs cover two tables with two ring slots each, cross-stream "

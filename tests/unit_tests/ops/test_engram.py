@@ -266,20 +266,26 @@ def test_engram_table_barrier_selects_and_caches_scope(monkeypatch, has_gin):
 @pytest.mark.parametrize("has_gin,remote_only", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("word_bytes", [1, 4])
 @pytest.mark.parametrize('segment_count', [0, 3])
-def test_engram_device_exchange_compiles(has_gin, remote_only, word_bytes, segment_count):
+@pytest.mark.parametrize('direct_source', [False, True])
+def test_engram_device_exchange_compiles(
+    has_gin, remote_only, word_bytes, segment_count, direct_source
+):
     """Compile actual NCCL bitcode for Blackwell, including both signal protocols."""
+    if direct_source and (not has_gin or segment_count > 0):
+        pytest.skip("direct_source applies only to unsegmented GIN exchanges")
     pytest.importorskip("nccl.core.device.cute", exc_type=ImportError)
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
     from nccl.core.device.cute.runtime import make_fake_dev_comm, make_fake_window
 
-    from megatron.core.ops.engram import _exchange, _table_barrier
+    from megatron.core.ops.engram import _drain_acks, _exchange, _table_barrier
 
     dtype = cutlass.Int32 if word_bytes == 4 else cutlass.Uint8
     result = cute.compile(
         _exchange,
         make_fake_dev_comm(),
+        make_fake_window(),
         make_fake_window(),
         make_fake_tensor(dtype, (cute.sym_int64(),), (1,)),
         make_fake_tensor(dtype, (cute.sym_int64(),), (1,)),
@@ -289,19 +295,36 @@ def test_engram_device_exchange_compiles(has_gin, remote_only, word_bytes, segme
             if segment_count
             else make_fake_tensor(cutlass.Int64, (4, 4), (4, 1))
         ),
-        make_fake_tensor(cutlass.Int64, (16,), (1,)),
+        make_fake_tensor(cutlass.Int64, (24,), (1,)),
         cutlass.Int64(4096),
         cutlass.Int64(65536),
+        cutlass.Int64(0),
         cutlass.Int64(264 // word_bytes),
         segment_count,
         4,
         1,
         has_gin,
         remote_only,
+        direct_source,
         make_fake_stream(),
         options="--gpu-arch sm_100a",
     )
     assert result is not None
+    assert (
+        cute.compile(
+            _drain_acks,
+            make_fake_dev_comm(),
+            make_fake_window(),
+            make_fake_tensor(cutlass.Int64, (24,), (1,)),
+            cutlass.Int64(65536),
+            4,
+            1,
+            has_gin,
+            make_fake_stream(),
+            options="--gpu-arch sm_100a",
+        )
+        is not None
+    )
     assert (
         cute.compile(
             _table_barrier,
@@ -323,7 +346,7 @@ def test_engram_device_lookup_compiles(local_requests, data_bytes, scale_bytes):
     from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
     from nccl.core.device.cute.runtime import make_fake_dev_comm, make_fake_window
 
-    from megatron.core.ops.engram import _lookup
+    from megatron.core.ops.engram import _lookup, _lookup_prepared
 
     word_bytes = 4 if data_bytes % 4 == scale_bytes % 4 == 0 else 1
     dtype = cutlass.Int32 if word_bytes == 4 else cutlass.Uint8
@@ -345,6 +368,25 @@ def test_engram_device_lookup_compiles(local_requests, data_bytes, scale_bytes):
         options="--gpu-arch sm_100a",
     )
     assert result is not None
+    if local_requests:
+        for req_dtype in (cutlass.Int32, cutlass.Int64):
+            prepared = cute.compile(
+                _lookup_prepared,
+                make_fake_dev_comm(),
+                make_fake_window(),
+                make_fake_window(),
+                make_fake_tensor(cutlass.Int64, (1, 4, 4), (16, 4, 1)),
+                make_fake_tensor(req_dtype, (cute.sym_int64(),), (1,)),
+                make_fake_tensor(cutlass.Int64, (4, 4), (4, 1)),
+                make_fake_tensor(dtype, (cute.sym_int64(),), (1,)),
+                make_fake_tensor(cutlass.Int64, (4,), (1,)),
+                data_bytes // word_bytes,
+                scale_bytes // word_bytes,
+                4,
+                make_fake_stream(),
+                options="--gpu-arch sm_100a",
+            )
+            assert prepared is not None
 
 
 @pytest.fixture
@@ -826,7 +868,7 @@ def test_engram_device_exchange_reuses_slots(device_group, stripes, channels):
                     if expected_stripes is None:
                         expected_stripes = (
                             min(8, 1 << max(0, (32 // transport.channels).bit_length() - 1))
-                            if transport.has_gin and transport.comm.gin_type == NcclGinType.PROXY
+                            if transport.has_gin
                             else 32
                         )
                     assert transport.stripes == expected_stripes
@@ -1552,4 +1594,81 @@ def test_engram_prepared_splits_reused_across_streams(device_group, prepared):
         torch.testing.assert_close(first, expected, rtol=0, atol=0)
         torch.testing.assert_close(second, expected + 5, rtol=0, atol=0)
     finally:
+        transport.close()
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize('dtype,width', [(torch.float32, 256), (torch.uint8, 264)])
+def test_engram_registered_buffer_direct_source_exchange(device_group, dtype, width):
+    """Registered buffers and sub-slices exchange bit-identically in eager and graph replay."""
+    from megatron.core.ops.engram import EngramDeviceTransport
+
+    rank, size = dist.get_rank(device_group), dist.get_world_size(device_group)
+    transport = EngramDeviceTransport(device_group)
+    transport.channels, transport.max_stripes = min(4, size), 1
+    workspace = 4096 * 2 * (size + transport.channels) + size * 32
+    graph = torch.cuda.CUDAGraph()
+    buf = None
+    try:
+        device = torch.device('cuda', torch.cuda.current_device())
+        row_bytes = width * dtype.itemsize
+        max_rows = size * 13
+        offset_bytes = 512
+        buf = transport.allocate_registered_buffer(
+            offset_bytes + max_rows * row_bytes, device, workspace
+        )
+        source = (
+            buf[offset_bytes : offset_bytes + max_rows * row_bytes]
+            .view(dtype)
+            .view(max_rows, width)
+        )
+        output = torch.empty_like(source)
+        splits = torch.zeros(size, 4, dtype=torch.int64, device=device)
+        launch = transport.prepare_exchange(source, output, splits, workspace)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            launch()
+        stream.synchronize()
+        with torch.cuda.graph(graph, stream=stream):
+            launch()
+        for epoch in range(4):
+            counts = torch.tensor(
+                [[(src + dst + epoch) % 7 + 1 for dst in range(size)] for src in range(size)],
+                dtype=torch.int64,
+            )
+            if epoch == 2:
+                counts.zero_()
+            send, recv = counts[rank].tolist(), counts[:, rank].tolist()
+            send_starts = [sum(send[:p]) for p in range(size)]
+            recv_starts = [sum(recv[:p]) for p in range(size)]
+            splits.copy_(
+                torch.tensor(
+                    [[send_starts[p], send[p], recv_starts[p], recv[p]] for p in range(size)],
+                    dtype=torch.int64,
+                )
+            )
+            raw = (
+                torch.arange(source.numel() * dtype.itemsize, device=device) + rank * 19 + epoch * 7
+            ).to(torch.uint8)
+            source.view(torch.uint8).reshape(-1).copy_(raw)
+            expected = torch.empty((sum(recv), width), dtype=dtype, device=device)
+            dist.all_to_all_single(expected, source[: sum(send)], recv, send, group=device_group)
+            plan = SimpleNamespace(peer_counts=counts, max_rows=int(counts.sum(1).max()))
+            eager_out = transport.exchange(source[: sum(send)], recv, send, plan, workspace)
+            torch.testing.assert_close(
+                eager_out.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0
+            )
+            output.zero_()
+            graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
+            torch.testing.assert_close(
+                output[: sum(recv)].view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0
+            )
+    finally:
+        torch.cuda.synchronize()
+        graph.reset()
+        if buf is not None:
+            transport.release_registered_buffer(buf)
         transport.close()

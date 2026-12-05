@@ -146,7 +146,12 @@ class DeepSeekV41Model(HybridModel):
                         )
                         lookups.append((engram.embed, ids, width, engram.wkv.weight.requires_grad))
                         keys.append((index, layer.layer_number - 1))
-            self.engram_runtime.prepare_graph(lookups, schedule=stage)
+            choose_rounds = getattr(self.engram_runtime, 'choose_graph_backward_rounds', None)
+            if choose_rounds is not None:
+                rounds = choose_rounds(lookups)
+                self.engram_runtime.prepare_graph(lookups, backward_rounds=rounds, schedule=stage)
+            else:
+                self.engram_runtime.prepare_graph(lookups, schedule=stage)
             self._engram_graph_inputs[stage] = (sources, keys)
         else:
             sources, _ = self._engram_graph_inputs[stage]

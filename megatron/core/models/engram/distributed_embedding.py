@@ -219,6 +219,131 @@ if HAVE_TRITON:
         tl.store(reverse + 3, sent, peers < PEERS)
 
     @triton.jit
+    def _engram_validate_clamp_key_kernel(
+        addresses,
+        low,
+        high,
+        keys,
+        violations,
+        N,
+        COLUMNS: tl.constexpr,
+        USE_INT32: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Validate column bounds, clamp into range, and emit single-table sort keys."""
+        index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        valid = index < N
+        col = index % COLUMNS
+        row = tl.load(addresses + index, valid, other=0)
+        lo = tl.load(low + col, valid, other=0)
+        hi = tl.load(high + col, valid, other=0)
+        out_of_range = (row < lo) | (row > hi)
+        bad = tl.sum((valid & out_of_range).to(tl.int32), axis=0)
+        if bad > 0:
+            tl.atomic_add(violations, bad)
+        clamped = tl.minimum(tl.maximum(row, lo), hi)
+        if USE_INT32:
+            tl.store(keys + index, clamped.to(tl.int32), valid)
+        else:
+            tl.store(keys + index, clamped, valid)
+
+    @triton.jit
+    def _engram_compact_single_table_kernel(
+        keys,
+        sources,
+        segments,
+        requests,
+        order,
+        inverse,
+        starts,
+        counts,
+        N,
+        base,
+        remainder,
+        large_end,
+        small_base,
+        TWO_COL_REQUESTS: tl.constexpr,
+        WRITE_ORDER: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Compact sorted single-table global rows directly into local IDs and peer counts."""
+        index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        valid = index < N
+        key = tl.load(keys + index, valid, other=0).to(tl.int64)
+        previous = tl.load(keys + index - 1, (index > 0) & valid, other=0).to(tl.int64)
+        following = tl.load(keys + index + 1, index + 1 < N, other=0).to(tl.int64)
+        owner = tl.where(
+            key < large_end, key // (base + 1), remainder + (key - large_end) // small_base
+        )
+        prev_owner = tl.where(
+            previous < large_end,
+            previous // (base + 1),
+            remainder + (previous - large_end) // small_base,
+        )
+        next_owner = tl.where(
+            following < large_end,
+            following // (base + 1),
+            remainder + (following - large_end) // small_base,
+        )
+        segment = tl.load(segments + index, valid, other=0)
+        source = tl.load(sources + index, valid, other=0)
+        first = (index == 0) | (key != previous)
+        local_row = key - owner * base - tl.minimum(owner, remainder)
+        if TWO_COL_REQUESTS:
+            destination = (segment - 1) * 2
+            tl.store(requests + destination, 0, valid & first)
+            tl.store(requests + destination + 1, local_row, valid & first)
+        else:
+            tl.store(
+                requests + (segment - 1), local_row.to(requests.dtype.element_ty), valid & first
+            )
+        tl.store(inverse + source, segment - 1, valid)
+        if WRITE_ORDER:
+            tl.store(order + index, index, valid)
+        tl.store(starts + owner, segment - 1, valid & ((index == 0) | (owner != prev_owner)))
+        tl.store(counts + owner, segment, valid & ((index == N - 1) | (owner != next_owner)))
+
+    @triton.jit
+    def _engram_prepared_splits_kernel(
+        send_counts,
+        recv_counts,
+        send_ends,
+        recv_ends,
+        splits,
+        local_ranges,
+        LSA_START: tl.constexpr,
+        LSA_END: tl.constexpr,
+        PEERS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Compute cumulative peer ends, forward/reverse splits, and LSA row ranges in one launch."""
+        peer = tl.arange(0, BLOCK)
+        valid = peer < PEERS
+        sent = tl.load(send_counts + peer, valid, other=0)
+        received = tl.load(recv_counts + peer, valid, other=0)
+        send_end = tl.cumsum(sent, axis=0)
+        recv_end = tl.cumsum(received, axis=0)
+        send_start = send_end - sent
+        recv_start = recv_end - received
+        tl.store(send_ends + peer, send_end, valid)
+        tl.store(recv_ends + peer, recv_end, valid)
+        fwd = splits + peer * 4
+        tl.store(fwd, send_start, valid)
+        tl.store(fwd + 1, sent, valid)
+        tl.store(fwd + 2, recv_start, valid)
+        tl.store(fwd + 3, received, valid)
+        rev = splits + PEERS * 4 + peer * 4
+        tl.store(rev, recv_start, valid)
+        tl.store(rev + 1, received, valid)
+        tl.store(rev + 2, send_start, valid)
+        tl.store(rev + 3, sent, valid)
+        if LSA_END > LSA_START:
+            tl.store(local_ranges + (peer - LSA_START), send_start, peer == LSA_START)
+            tl.store(local_ranges + 1 + (peer - (LSA_END - 1)), send_end, peer == (LSA_END - 1))
+            tl.store(local_ranges + 2 + (peer - LSA_START), recv_start, peer == LSA_START)
+            tl.store(local_ranges + 3 + (peer - (LSA_END - 1)), recv_end, peer == (LSA_END - 1))
+
+    @triton.jit
     def _engram_accumulate_rows_kernel(
         target,
         rows,
@@ -232,62 +357,125 @@ if HAVE_TRITON:
         BLOCK_D: tl.constexpr,
         BLOCK_ROWS: tl.constexpr,
         DEVICE_COUNT: tl.constexpr = False,
+        ACCUMULATE: tl.constexpr = True,
     ):
-        """One writer per sorted segment; sum duplicates in FP32 without atomics."""
+        """One writer per sorted segment; sum duplicates sequentially in FP32 without atomics."""
         if DEVICE_COUNT:
             N = tl.load(N)
-        first = tl.program_id(0)
-        source = tl.load(order + first, first < N, other=0)
-        row = tl.load(rows + source * ROW_STRIDE, first < N, other=-1)
-        previous = tl.load(order + first - 1, (first > 0) & (first < N), other=0)
-        previous_row = tl.load(rows + previous * ROW_STRIDE, first < N, other=-1)
-        if (first < N) & ((first == 0) | (row != previous_row)):
-            cols = tl.arange(0, BLOCK_D)
-            values = tl.full((BLOCK_D,), 0, tl.float32)
-            more = True
-            start = first
-            while more:
-                positions = start + tl.arange(0, BLOCK_ROWS)
-                indices = tl.load(order + positions, positions < N, other=0)
-                ids = tl.load(rows + indices * ROW_STRIDE, positions < N, other=-1)
-                valid = (positions < N) & (ids == row)
-                chunk = tl.load(
-                    gradients + indices[:, None] * GRAD_STRIDE + cols[None, :],
-                    valid[:, None] & (cols[None, :] < D),
-                    other=0,
+        first = tl.program_id(0).to(tl.int64)
+        if first < N:
+            source = tl.load(order + first).to(tl.int64)
+            row = tl.load(rows + source * ROW_STRIDE)
+            previous = tl.load(order + first - 1, first > 0, other=0).to(tl.int64)
+            previous_row = tl.load(rows + previous * ROW_STRIDE, first > 0, other=0)
+            if (first == 0) | (row != previous_row):
+                cols = tl.arange(0, BLOCK_D)
+                col_mask = cols < D
+                # Fast path for the common single-row segment (no BLOCK_ROWS x D register tile).
+                values = tl.zeros((BLOCK_D,), dtype=tl.float32) + tl.load(
+                    gradients + source * GRAD_STRIDE + cols, col_mask, other=0.0
                 ).to(tl.float32)
-                values += tl.sum(chunk, axis=0)
-                start += BLOCK_ROWS
-                more = (start < N) & (tl.sum(valid.to(tl.int32), axis=0) == BLOCK_ROWS)
-            old = tl.load(target + row * TARGET_STRIDE + cols, cols < D, other=0).to(tl.float32)
-            tl.store(target + row * TARGET_STRIDE + cols, old + values, cols < D)
+                start = first + 1
+                in_b = start < N
+                next_idx = tl.load(order + start, in_b, other=0).to(tl.int64)
+                next_row = tl.load(rows + next_idx * ROW_STRIDE, in_b, other=0)
+                more = in_b & (next_row == row)
+                while more:
+                    for step in tl.static_range(BLOCK_ROWS):
+                        pos = start + step
+                        p_in = pos < N
+                        idx = tl.load(order + pos, p_in, other=0).to(tl.int64)
+                        rid = tl.load(rows + idx * ROW_STRIDE, p_in, other=0)
+                        match = p_in & (rid == row)
+                        grad_row = tl.load(
+                            gradients + idx * GRAD_STRIDE + cols, match & col_mask, other=0.0
+                        ).to(tl.float32)
+                        values = tl.where(match, values + grad_row, values)
+                    start += BLOCK_ROWS
+                    in_b = start < N
+                    next_idx = tl.load(order + start, in_b, other=0).to(tl.int64)
+                    next_row = tl.load(rows + next_idx * ROW_STRIDE, in_b, other=0)
+                    more = in_b & (next_row == row)
+                pointer = target + row.to(tl.int64) * TARGET_STRIDE + cols
+                if ACCUMULATE:
+                    old = tl.load(pointer, col_mask, other=0.0).to(tl.float32)
+                    values = old + values
+                tl.store(pointer, values.to(target.dtype.element_ty), col_mask)
 
     @triton.jit
     def _engram_prepared_gather_kernel(
-        requests,
+        owner_rows,
         count,
+        local_ranges,
         data,
         scales,
         output,
         WIDTH: tl.constexpr,
+        SCALE_WIDTH: tl.constexpr,
         DATA_STRIDE: tl.constexpr,
         SCALE_STRIDE: tl.constexpr,
+        OUT_STRIDE: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        BLOCK_SCALE: tl.constexpr,
+        BLOCK_ROWS: tl.constexpr,
         HAS_SCALES: tl.constexpr,
+        SKIP_LOCAL: tl.constexpr,
+    ):
+        """Gather valid (optionally remote-only) owner rows into a fixed-capacity wire buffer."""
+        total = tl.load(count)
+        if SKIP_LOCAL:
+            skip_lo = tl.load(local_ranges + 2)
+            skip_hi = tl.load(local_ranges + 3)
+            skip_len = skip_hi - skip_lo
+            work = total - skip_len
+        else:
+            skip_lo = tl.zeros((), dtype=tl.int64)
+            skip_len = tl.zeros((), dtype=tl.int64)
+            work = total
+        step = tl.num_programs(0).to(tl.int64) * BLOCK_ROWS
+        cols = tl.arange(0, BLOCK_W)
+        col_mask = cols < WIDTH
+        base = tl.program_id(0).to(tl.int64) * BLOCK_ROWS
+        while base < work:
+            k = base + tl.arange(0, BLOCK_ROWS)
+            valid = k < work
+            pos = tl.where(k < skip_lo, k, k + skip_len) if SKIP_LOCAL else k
+            row = tl.load(owner_rows + pos, valid, other=0).to(tl.int64)
+            mask = valid[:, None] & col_mask[None, :]
+            values = tl.load(data + row[:, None] * DATA_STRIDE + cols[None, :], mask=mask, other=0)
+            tl.store(output + pos[:, None] * OUT_STRIDE + cols[None, :], values, mask=mask)
+            if HAS_SCALES:
+                scale_cols = tl.arange(0, BLOCK_SCALE)
+                scale_mask = valid[:, None] & (scale_cols[None, :] < SCALE_WIDTH)
+                svals = tl.load(
+                    scales + row[:, None] * SCALE_STRIDE + scale_cols[None, :],
+                    mask=scale_mask,
+                    other=0,
+                )
+                tl.store(
+                    output + pos[:, None] * OUT_STRIDE + WIDTH + scale_cols[None, :],
+                    svals,
+                    mask=scale_mask,
+                )
+            base += step
+
+    @triton.jit
+    def _engram_fill_owner_keys_kernel(
+        owner_rows,
+        recv_count,
+        owner_keys,
+        CAPACITY: tl.constexpr,
+        SENTINEL: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        """Gather only the valid owner prefix into a fixed-capacity wire buffer."""
-        width: tl.constexpr = WIDTH + (WIDTH // 32 if HAS_SCALES else 0)
-        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-        position, column = offsets // width, offsets % width
-        valid = position < tl.load(count)
-        row = tl.load(requests + position * 2 + 1, valid, other=0)
-        values = tl.load(data + row * DATA_STRIDE + column, valid & (column < WIDTH), other=0)
-        if HAS_SCALES:
-            scale = tl.load(
-                scales + row * SCALE_STRIDE + column - WIDTH, valid & (column >= WIDTH), other=0
-            )
-            values = tl.where(column < WIDTH, values, scale)
-        tl.store(output + offsets, values, valid)
+        """Fill owner sort keys with valid rows and sentinel padding in one launch."""
+        count = tl.load(recv_count)
+        sentinel = tl.full((), SENTINEL, owner_keys.dtype.element_ty)
+        idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        in_bounds = idx < CAPACITY
+        valid = idx < count
+        row = tl.load(owner_rows + idx, valid, other=sentinel)
+        tl.store(owner_keys + idx, tl.where(valid, row, sentinel), in_bounds)
 
     @triton.jit
     def _engram_row_lower_bound(rows, start, end, key, STRIDE: tl.constexpr):
@@ -311,28 +499,31 @@ if HAVE_TRITON:
         ranges,
         PEERS: tl.constexpr,
         ROUNDS: tl.constexpr,
+        SENTINEL: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         """Match complete-row send/receive intervals without a host count readback."""
         round_id = tl.program_id(0)
         peer = tl.arange(0, BLOCK)
         valid = peer < PEERS
+        neg_one = tl.full((), -1, cuts.dtype.element_ty)
+        sentinel = tl.full((), SENTINEL, cuts.dtype.element_ty)
         send_start = tl.load(splits + peer * 4, valid, other=0)
         send_end = send_start + tl.load(splits + peer * 4 + 1, valid, other=0)
         recv_start = tl.load(splits + peer * 4 + 2, valid, other=0)
         recv_end = recv_start + tl.load(splits + peer * 4 + 3, valid, other=0)
         send_low = tl.load(
-            all_cuts + peer * (ROUNDS - 1) + round_id - 1, valid & (round_id > 0), other=-1
+            all_cuts + peer * (ROUNDS - 1) + round_id - 1, valid & (round_id > 0), other=neg_one
         )
         send_high = tl.load(
             all_cuts + peer * (ROUNDS - 1) + round_id,
             valid & (round_id < ROUNDS - 1),
-            other=0x7FFFFFFFFFFFFFFF,
+            other=sentinel,
         )
-        recv_low = tl.load(cuts + round_id - 1, round_id > 0, other=-1)
-        recv_high = tl.load(cuts + round_id, round_id < ROUNDS - 1, other=0x7FFFFFFFFFFFFFFF)
-        send_first = _engram_row_lower_bound(requests + 1, send_start, send_end, send_low, 2)
-        send_last = _engram_row_lower_bound(requests + 1, send_first, send_end, send_high, 2)
+        recv_low = tl.load(cuts + round_id - 1, round_id > 0, other=neg_one)
+        recv_high = tl.load(cuts + round_id, round_id < ROUNDS - 1, other=sentinel)
+        send_first = _engram_row_lower_bound(requests, send_start, send_end, send_low, 1)
+        send_last = _engram_row_lower_bound(requests, send_first, send_end, send_high, 1)
         recv_first = _engram_row_lower_bound(owner_rows, recv_start, recv_end, recv_low, 1)
         recv_last = _engram_row_lower_bound(owner_rows, recv_first, recv_end, recv_high, 1)
         output = ranges + (round_id * PEERS + peer) * 4
@@ -499,7 +690,15 @@ def _engram_fixed_bincount(indices, bins):
 
 
 def _engram_fixed_unique_requests(
-    hash_ids, bases, remainders, ep_size, tables, stride, *, source_order=None
+    hash_ids,
+    bases,
+    remainders,
+    ep_size,
+    tables,
+    stride,
+    *,
+    source_order=None,
+    single_table_partition=None,
 ):
     """CUDA deduplication with capacity N; only counts describe the valid row prefix.
 
@@ -515,6 +714,46 @@ def _engram_fixed_unique_requests(
     requests = rows.new_empty((capacity, 2))
     counts = rows.new_zeros(ep_size * tables)
     if not capacity:
+        return inverse, requests, order, counts
+
+    if (
+        tables == 1
+        and single_table_partition is not None
+        and stride <= torch.iinfo(torch.int32).max
+    ):
+        # Single-table row shards are a monotonic partition of global_row, so
+        # sorting int32 global rows directly produces the exact owner-major order
+        # at half the radix-sort key width without an owner-key encoding pass.
+        base, remainder = single_table_partition
+        keys = rows.to(torch.int32)
+        keys, sources = torch.sort(keys, stable=True)
+        if source_order is not None:
+            source_order.copy_(sources)
+        boundaries = torch.empty(capacity, dtype=torch.int32, device=rows.device)
+        _engram_mark_unique_kernel[(triton.cdiv(capacity, 256),)](
+            keys, keys, boundaries, capacity, True, 256
+        )
+        segments = torch.cumsum(boundaries, dim=0, dtype=torch.int64)
+        starts = torch.zeros_like(counts)
+        _engram_compact_single_table_kernel[(triton.cdiv(capacity, 256),)](
+            keys,
+            sources,
+            segments,
+            requests,
+            order,
+            inverse,
+            starts,
+            counts,
+            capacity,
+            base,
+            remainder,
+            (base + 1) * remainder,
+            max(base, 1),
+            True,
+            True,
+            256,
+        )
+        counts.sub_(starts)
         return inverse, requests, order, counts
 
     encoded = ep_size * tables * stride - 1 <= torch.iinfo(torch.int64).max
@@ -1492,6 +1731,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         # global row in closed form, without materializing per-request [N, ep_size] boundaries.
         device = self.tables[0].weight.device
         bases_and_remainders = [divmod(table_size, self.ep_size) for table_size in self.table_sizes]
+        self._table_bases_and_remainders = tuple(bases_and_remainders)
         self.register_buffer(
             "table_row_base",
             torch.tensor(
@@ -1744,6 +1984,9 @@ class EPShardedMultiTableEmbedding(MegatronModule):
                 self.ep_size,
                 tables,
                 stride,
+                single_table_partition=(
+                    self._table_bases_and_remainders[0] if tables == 1 else None
+                ),
             )
         # Keep scalar/key arithmetic signed int64; unusually large tables retain
         # the existing table-major unique followed by stable owner permutation.
@@ -1923,11 +2166,18 @@ def _symmetric_lookup_capacity(module, hash_ids, backward_rounds):
     payload_bytes = (
         width + width // 32 if table.fp8_storage else width * table.weight.element_size()
     )
+    max_local_rows = max((hi - lo for lo, hi in ranges), default=0)
+    row_bytes = 4 if max_local_rows < torch.iinfo(torch.int32).max else 8
     physical_owner = max(1, owner)
+    grad_offset = (round_capacity * width * 4 + 7) // 8 * 8
+    round_order_offset = grad_offset + (round_capacity * row_bytes + 7) // 8 * 8
+    sort_second_offset = (physical_owner * row_bytes + 7) // 8 * 8
+    # owner_rows receives request IDs directly in private per-slot storage, so
+    # the shared arena holds only payload, sort keys, or round gradients at once.
     arena = max(
-        physical_owner * (16 + payload_bytes),
-        round_capacity * (width * 4 + 16),
-        physical_owner * 17,
+        physical_owner * payload_bytes,
+        round_order_offset + round_capacity * 8,
+        sort_second_offset + physical_owner * row_bytes,
     )
     return layout, tokens, owner, round_capacity, (arena + 7) // 8 * 8
 
@@ -1936,9 +2186,9 @@ class _PreparedSymmetricEngramLookup:
     """Fixed buffers for one single-table forward/backward graph slot.
 
     Preparation is collective, outside capture. Capacities follow the declared
-    hash-column ranges, not observed sample counts. Short-lived owner request,
-    payload, sorting and round-gradient storage shares one arena. Rows/order and
-    other state needed from fetch to delivery remain private to each slot.
+    hash-column ranges, not observed sample counts. Short-lived owner payload,
+    sorting and round-gradient storage shares one arena. Rows/order and other
+    state needed from fetch to delivery remain private to each slot.
     """
 
     def __init__(
@@ -2013,6 +2263,20 @@ class _PreparedSymmetricEngramLookup:
         ) = _symmetric_lookup_capacity(module, hash_ids, backward_rounds)
         self.columns = layout.columns
         self.requests_count = hash_ids.numel()
+        self.partition_base, self.partition_remainder = divmod(
+            table.global_num_embeddings, self.shards
+        )
+        max_local_rows = self.partition_base + int(self.partition_remainder > 0)
+        self.row_dtype = (
+            torch.int32 if max_local_rows < torch.iinfo(torch.int32).max else torch.int64
+        )
+        self.row_sentinel = torch.iinfo(self.row_dtype).max
+        self.key_dtype = (
+            torch.int32
+            if table.global_num_embeddings <= torch.iinfo(torch.int32).max
+            else torch.int64
+        )
+        max_arena_bytes = self.owner_workspace_bytes
         if self.shards > 1:
             metadata = (
                 self.shape,
@@ -2027,25 +2291,32 @@ class _PreparedSymmetricEngramLookup:
                 backward_rounds,
             )
             peers = [None] * self.shards
-            torch.distributed.all_gather_object(peers, metadata, group=self.group)
-            if any(peer != metadata for peer in peers):
+            torch.distributed.all_gather_object(
+                peers, (metadata, self.owner_workspace_bytes), group=self.group
+            )
+            if any(peer_meta != metadata for peer_meta, _ in peers):
                 raise ValueError(
                     'Prepare Engram with identical lookup shapes/layouts on all shards'
                 )
+            max_arena_bytes = max(peer_arena for _, peer_arena in peers)
         # Even an empty logical route owns a nonempty physical DLPack allocation.
         local_capacity, owner_capacity = max(1, self.requests_count), max(1, self.owner_capacity)
         device = hash_ids.device
+        self.transport = module.communication.device_transport
+        if self.shards > 1:
+            self.transport._initialize(device, workspace_bytes)
         self.low = torch.tensor([o for o, _ in layout.column_ranges], device=device)
         self.high = torch.tensor([o + n - 1 for o, n in layout.column_ranges], device=device)
-        self.safe_ids = torch.empty_like(hash_ids)
-        self.valid = torch.empty((), dtype=torch.int32, device=device)
+        self.violations = torch.zeros(1, dtype=torch.int32, device=device)
+        self.local_ranges = torch.zeros(4, dtype=torch.int64, device=device)
         self.mapping = torch.empty(self.requests_count, dtype=torch.int64, device=device)
         # Private to this slot: another slot's prefetch must not overwrite the
         # forward permutation before this lookup's backward consumes it.
         self.requester_order = torch.empty_like(self.mapping)
-        self.requests = torch.empty((local_capacity, 2), dtype=torch.int64, device=device)
-        self.owner_rows = torch.empty(owner_capacity, dtype=torch.int64, device=device)
-        self.owner_order = torch.empty_like(self.owner_rows)
+        self.requests = torch.empty((local_capacity, 1), dtype=self.row_dtype, device=device)
+        self.owner_rows = torch.empty(owner_capacity, dtype=self.row_dtype, device=device)
+        self.owner_requests = self.owner_rows.view(owner_capacity, 1)
+        self.owner_order = torch.empty(owner_capacity, dtype=torch.int64, device=device)
         self.send_counts = torch.zeros((self.shards, 1), dtype=torch.int64, device=device)
         self.recv_counts = torch.zeros_like(self.send_counts)
         self.send_ends, self.recv_ends = torch.empty_like(self.send_counts), torch.empty_like(
@@ -2057,9 +2328,17 @@ class _PreparedSymmetricEngramLookup:
             (local_capacity, self.payload_width), dtype=self.data.dtype, device=device
         )
         if gradient_workspace is None:
-            gradient_workspace = torch.empty(
-                (local_capacity, self.width), dtype=torch.float32, device=device
-            )
+            grad_bytes = local_capacity * self.width * 4
+            if self.shards > 1 and self.transport.has_gin:
+                gradient_workspace = (
+                    self.transport.allocate_registered_buffer(grad_bytes, device, workspace_bytes)
+                    .view(torch.float32)
+                    .view(local_capacity, self.width)
+                )
+            else:
+                gradient_workspace = torch.empty(
+                    (local_capacity, self.width), dtype=torch.float32, device=device
+                )
         if (
             gradient_workspace.device != device
             or gradient_workspace.dtype != torch.float32
@@ -2070,15 +2349,20 @@ class _PreparedSymmetricEngramLookup:
                 'Prepared Engram gradient workspace has an incompatible shape or dtype'
             )
         self.unique_grad = gradient_workspace
-        # Request IDs and their gathered payload coexist during gather. Other
-        # phases reuse that storage only after the previous transport completes.
-        payload_offset = owner_capacity * 2 * 8
+        row_itemsize = 4 if self.row_dtype == torch.int32 else 8
         gradient_bytes = self.round_capacity * self.width * 4
         round_rows_offset = (gradient_bytes + 7) // 8 * 8
+        round_order_offset = round_rows_offset + (self.round_capacity * row_itemsize + 7) // 8 * 8
+        sorted_keys_offset = (owner_capacity * row_itemsize + 7) // 8 * 8
         if owner_workspace is None:
-            owner_workspace = torch.empty(
-                self.owner_workspace_bytes, dtype=torch.uint8, device=device
-            )
+            if self.shards > 1 and self.transport.has_gin:
+                owner_workspace = self.transport.allocate_registered_buffer(
+                    max_arena_bytes, device, workspace_bytes
+                )
+            else:
+                owner_workspace = torch.empty(
+                    self.owner_workspace_bytes, dtype=torch.uint8, device=device
+                )
         if (
             not isinstance(owner_workspace, Tensor)
             or owner_workspace.dtype != torch.uint8
@@ -2109,31 +2393,48 @@ class _PreparedSymmetricEngramLookup:
             size = torch.empty((), dtype=dtype).element_size()
             return owner_workspace.narrow(0, offset, count * size).view(dtype).view(shape)
 
-        self.owner_requests = arena_view(0, (owner_capacity, 2), torch.int64)
-        self.owner_payload = arena_view(
-            payload_offset, (owner_capacity, self.payload_width), self.data.dtype
-        )
+        self.owner_payload = arena_view(0, (owner_capacity, self.payload_width), self.data.dtype)
         self.owner_grad = arena_view(0, (self.round_capacity, self.width), torch.float32)
-        self.round_rows = arena_view(round_rows_offset, (self.round_capacity,), torch.int64)
-        self.round_order = arena_view(
-            round_rows_offset + self.round_capacity * 8, (self.round_capacity,), torch.int64
-        )
-        self.owner_keys = arena_view(0, (owner_capacity,), torch.int64)
-        self.sorted_keys = arena_view(owner_capacity * 8, (owner_capacity,), torch.int64)
-        self.owner_mask = arena_view(owner_capacity * 16, (owner_capacity,), torch.bool)
+        self.round_rows = arena_view(round_rows_offset, (self.round_capacity,), self.row_dtype)
+        self.round_order = arena_view(round_order_offset, (self.round_capacity,), torch.int64)
+        self.owner_keys = arena_view(0, (owner_capacity,), self.row_dtype)
+        self.sorted_keys = arena_view(sorted_keys_offset, (owner_capacity,), self.row_dtype)
         if self.backward_rounds > 1:
             rounds = self.backward_rounds
             self.cut_quantiles = torch.arange(1, rounds, device=device, dtype=torch.int64)
-            self.cuts = torch.empty(rounds - 1, device=device, dtype=torch.int64)
-            self.all_cuts = torch.empty((self.shards, rounds - 1), device=device, dtype=torch.int64)
+            self.cuts = torch.empty(rounds - 1, device=device, dtype=self.row_dtype)
+            self.all_cuts = torch.empty(
+                (self.shards, rounds - 1), device=device, dtype=self.row_dtype
+            )
             self.round_offsets = torch.empty(rounds + 1, device=device, dtype=torch.int64)
             self.round_ranges = torch.empty(
                 (rounds, self.shards, 4), device=device, dtype=torch.int64
             )
             self.round_splits = torch.empty_like(self.round_ranges)
             self.round_ends = torch.empty((rounds, self.shards), device=device, dtype=torch.int64)
-        self.transport = module.communication.device_transport
+        self.lsa_lookup = None
+        self.use_lsa_direct_lookup = False
+        self.lsa_start = self.lsa_end = 0
         if self.shards > 1:
+            try:
+                lsa_lookup = self.transport.prepare_lookup(
+                    module,
+                    self.data,
+                    self.scales,
+                    self.requests,
+                    self.splits[0],
+                    self.payload,
+                    self.local_ranges,
+                    workspace_bytes,
+                )
+            except RuntimeError:
+                lsa_lookup = None
+            statuses = [None] * self.shards
+            torch.distributed.all_gather_object(statuses, lsa_lookup is not None, group=self.group)
+            if all(statuses):
+                self.lsa_lookup = lsa_lookup
+                self.use_lsa_direct_lookup = True
+                self.lsa_start, self.lsa_end = self.transport.lsa_range()
             peers = torch.arange(self.shards, device=device)
             ones = torch.ones_like(peers)
             self.count_splits = torch.stack((peers, ones, peers, ones), dim=-1)
@@ -2143,8 +2444,16 @@ class _PreparedSymmetricEngramLookup:
             self.exchange_requests = self.transport.prepare_exchange(
                 self.requests, self.owner_requests, self.splits[0], workspace_bytes
             )
-            self.exchange_payload = self.transport.prepare_exchange(
-                self.owner_payload, self.payload, self.splits[1], workspace_bytes
+            self.exchange_payload = (
+                self.transport.prepare_exchange(
+                    self.owner_payload,
+                    self.payload,
+                    self.splits[1],
+                    workspace_bytes,
+                    remote_only=self.use_lsa_direct_lookup,
+                )
+                if (not self.use_lsa_direct_lookup or self.transport.has_gin)
+                else None
             )
             self.exchange_gradients = tuple(
                 self.transport.prepare_exchange(
@@ -2175,7 +2484,6 @@ class _PreparedSymmetricEngramLookup:
                 'owner_grad',
                 'owner_keys',
                 'sorted_keys',
-                'owner_mask',
                 'round_rows',
                 'round_order',
             )
@@ -2232,73 +2540,127 @@ class _PreparedSymmetricEngramLookup:
         return self.consume()
 
     @torch.no_grad()
-    def fetch(self):
-        """Prepare routes and payload on the caller's ordered communication stream."""
-        self._validate_bindings()
-        addresses = self.hash_ids.view(self.tokens, self.columns)
-        self.valid.copy_(((addresses >= self.low) & (addresses <= self.high)).all())
-        # Sanitization precedes owner/key generation even for invalid inputs.
-        self.safe_ids.view_as(addresses).copy_(addresses.clamp(min=self.low, max=self.high))
-        if self.shards > 1:
-            torch.distributed.all_reduce(
-                self.valid, op=torch.distributed.ReduceOp.MIN, group=self.group
-            )
-        torch._assert_async(self.valid != 0, 'Engram hash ID lies outside its column range')
-        inverse, requests, _, counts = _engram_fixed_unique_requests(
-            self.safe_ids,
-            self.module.table_row_base,
-            self.module.table_row_remainder,
-            self.shards,
-            len(self.module.tables),
-            max(self.module.table_sizes),
-            source_order=self.requester_order,
+    def _gather_owner_rows(self, output, *, skip_local):
+        scale_width = self.width // 32 if self.scales is not None else 0
+        block_rows = 16
+        grid = min(max(1, triton.cdiv(output.shape[0], block_rows)), 2048)
+        _engram_prepared_gather_kernel[(grid,)](
+            self.owner_rows,
+            self.recv_count,
+            self.local_ranges,
+            self.data,
+            self.scales if self.scales is not None else self.data,
+            output,
+            self.width,
+            scale_width,
+            self.data.stride(0),
+            self.scales.stride(0) if self.scales is not None else 0,
+            output.stride(0),
+            triton.next_power_of_2(self.width),
+            triton.next_power_of_2(max(scale_width, 1)),
+            block_rows,
+            self.scales is not None,
+            skip_local,
+            num_warps=4,
         )
-        self.mapping.copy_(inverse)
-        self.requests[: self.requests_count].copy_(requests)
-        self.send_counts[:, 0].copy_(counts)
+
+    @torch.no_grad()
+    def fetch_payload(self, *, managed_table_reads=False, needs_backward=True):
+        """Prepare routes and materialize payload on the caller's ordered stream."""
+        self._validate_bindings()
+        self.violations.zero_()
+        self.send_counts.zero_()
+        if self.requests_count:
+            use_int32 = self.key_dtype == torch.int32
+            keys = torch.empty(
+                self.requests_count, dtype=self.key_dtype, device=self.hash_ids.device
+            )
+            _engram_validate_clamp_key_kernel[(triton.cdiv(self.requests_count, 256),)](
+                self.hash_ids,
+                self.low,
+                self.high,
+                keys,
+                self.violations,
+                self.requests_count,
+                self.columns,
+                use_int32,
+                256,
+            )
+            torch._assert_async(
+                self.violations[0] == 0, 'Engram hash ID lies outside its column range'
+            )
+            sorted_keys = torch.empty_like(keys)
+            torch.sort(keys, stable=True, out=(sorted_keys, self.requester_order))
+            boundaries = torch.empty(
+                self.requests_count, dtype=torch.int32, device=self.hash_ids.device
+            )
+            _engram_mark_unique_kernel[(triton.cdiv(self.requests_count, 256),)](
+                sorted_keys, sorted_keys, boundaries, self.requests_count, True, 256
+            )
+            segments = torch.cumsum(boundaries, dim=0, dtype=torch.int64)
+            starts = torch.zeros(self.shards, dtype=torch.int64, device=self.hash_ids.device)
+            _engram_compact_single_table_kernel[(triton.cdiv(self.requests_count, 256),)](
+                sorted_keys,
+                self.requester_order,
+                segments,
+                self.requests,
+                self.mapping,
+                self.mapping,
+                starts,
+                self.send_counts,
+                self.requests_count,
+                self.partition_base,
+                self.partition_remainder,
+                (self.partition_base + 1) * self.partition_remainder,
+                max(self.partition_base, 1),
+                False,
+                False,
+                256,
+            )
+            self.send_counts[:, 0].sub_(starts)
         if self.shards > 1:
             self.exchange_counts()
         else:
             self.recv_counts.copy_(self.send_counts)
-        torch.cumsum(self.send_counts, dim=0, out=self.send_ends)
-        torch.cumsum(self.recv_counts, dim=0, out=self.recv_ends)
-        self.splits[0, :, 0].copy_((self.send_ends - self.send_counts)[:, 0])
-        self.splits[0, :, 1].copy_(self.send_counts[:, 0])
-        self.splits[0, :, 2].copy_((self.recv_ends - self.recv_counts)[:, 0])
-        self.splits[0, :, 3].copy_(self.recv_counts[:, 0])
-        # Avoid materializing a Python-list index tensor (and its host upload)
-        # during capture. Only fixed GPU views participate in descriptor writes.
-        for destination, source in enumerate((2, 3, 0, 1)):
-            self.splits[1, :, destination].copy_(self.splits[0, :, source])
-        if self.shards > 1:
-            self.exchange_requests()
-        else:
-            self.owner_requests.copy_(self.requests)
-        # Keep only the row IDs across other slots' arena use. The table column
-        # is always zero for this single-table interface.
-        self.owner_rows.copy_(self.owner_requests[:, 1])
-        _engram_prepared_gather_kernel[(triton.cdiv(self.owner_payload.numel(), 1024),)](
-            self.owner_requests,
-            self.recv_count,
-            self.data,
-            self.scales if self.scales is not None else self.data,
-            self.owner_payload,
-            self.width,
-            self.data.stride(0),
-            self.scales.stride(0) if self.scales is not None else 0,
-            self.scales is not None,
-            1024,
+        _engram_prepared_splits_kernel[(1,)](
+            self.send_counts,
+            self.recv_counts,
+            self.send_ends,
+            self.recv_ends,
+            self.splits,
+            self.local_ranges,
+            self.lsa_start if self.use_lsa_direct_lookup else 0,
+            self.lsa_end if self.use_lsa_direct_lookup else 0,
+            self.shards,
+            triton.next_power_of_2(self.shards),
         )
-        if self.shards > 1:
-            self.exchange_payload()
-        else:
-            self.payload.copy_(self.owner_payload)
-        # Payload is now in private requester storage. Reuse its owner arena for
-        # sorting; only owner_order survives until backward.
-        torch.arange(self.owner_rows.numel(), out=self.owner_keys)
-        torch.ge(self.owner_keys, self.recv_count, out=self.owner_mask)
-        self.owner_keys.copy_(self.owner_rows)
-        self.owner_keys.masked_fill_(self.owner_mask, torch.iinfo(torch.int64).max)
+        if self.shards == 1:
+            self.owner_rows[: self.requests_count].copy_(self.requests[: self.requests_count, 0])
+            self._gather_owner_rows(self.payload, skip_local=False)
+            return
+        if self.use_lsa_direct_lookup:
+            if needs_backward or self.transport.has_gin:
+                self.exchange_requests()
+            if not managed_table_reads:
+                self.transport.barrier(local_only=True)
+            self.lsa_lookup()
+            if not managed_table_reads:
+                self.transport.barrier(local_only=True)
+            if self.transport.has_gin:
+                self._gather_owner_rows(self.owner_payload, skip_local=True)
+                self.exchange_payload()
+            return
+        self.exchange_requests()
+        self._gather_owner_rows(self.owner_payload, skip_local=False)
+        self.exchange_payload()
+
+    @torch.no_grad()
+    def prepare_backward(self):
+        """Sort owner rows and compute backward round intervals after payload is ready."""
+        capacity = self.owner_rows.numel()
+        _engram_fill_owner_keys_kernel[(triton.cdiv(capacity, 256),)](
+            self.owner_rows, self.recv_count, self.owner_keys, capacity, self.row_sentinel, 256
+        )
         torch.sort(self.owner_keys, stable=True, out=(self.sorted_keys, self.owner_order))
         if self.backward_rounds > 1:
             positions = self.recv_count * self.cut_quantiles // self.backward_rounds
@@ -2320,12 +2682,19 @@ class _PreparedSymmetricEngramLookup:
                 self.round_ranges,
                 self.shards,
                 self.backward_rounds,
+                self.row_sentinel,
                 triton.next_power_of_2(self.shards),
             )
             torch.cumsum(self.round_ranges[:, :, 3], dim=1, out=self.round_ends)
             self.round_splits[:, :, :2].copy_(self.round_ranges[:, :, :2])
             self.round_splits[:, :, 2].copy_(self.round_ends - self.round_ranges[:, :, 3])
             self.round_splits[:, :, 3].copy_(self.round_ranges[:, :, 3])
+
+    @torch.no_grad()
+    def fetch(self):
+        """Prepare routes, payload, and backward plan on the caller's ordered stream."""
+        self.fetch_payload(managed_table_reads=False, needs_backward=True)
+        self.prepare_backward()
 
     def consume(self, runtime=None):
         """Attach the table autograd edge after the caller has waited for fetch."""
@@ -2349,22 +2718,28 @@ class _PreparedSymmetricEngramLookup:
     @torch.no_grad()
     def produce_grad(self, grad_output):
         """Form a private FP32 source; delivery may follow on another ordered stream."""
+        if not self.requests_count:
+            return
         grad = grad_output.reshape(-1)[: self.requests_count * self.width].view(
             self.requests_count, self.width
         )
         if grad.stride(1) != 1:
             grad = grad.contiguous()
-        self.unique_grad.zero_()
-        _accumulate_embedding_rows(self.unique_grad, self.mapping, grad, order=self.requester_order)
+        _accumulate_embedding_rows(
+            self.unique_grad, self.mapping, grad, order=self.requester_order, accumulate=False
+        )
 
     @torch.no_grad()
     def deliver_grad(self):
         """Deliver fixed complete-row rounds, serializing use of the shared arena."""
+        block_d = triton.next_power_of_2(self.width)
+        num_warps = 1 if block_d <= 512 else 4
         for round_id in range(self.backward_rounds):
             if self.shards > 1:
                 self.exchange_gradients[round_id]()
+                source_grad = self.owner_grad
             else:
-                self.owner_grad.copy_(self.unique_grad)
+                source_grad = self.unique_grad
             if self.backward_rounds > 1:
                 _engram_prepared_round_order_kernel[(triton.cdiv(self.round_capacity, 256),)](
                     self.owner_rows,
@@ -2384,19 +2759,21 @@ class _PreparedSymmetricEngramLookup:
                 count = self.round_ends[round_id, -1:]
             else:
                 rows, order, count = self.owner_rows, self.owner_order, self.recv_count
-            _engram_accumulate_rows_kernel[(self.owner_grad.shape[0],)](
+            _engram_accumulate_rows_kernel[(source_grad.shape[0],)](
                 self.target,
                 rows,
                 order,
-                self.owner_grad,
+                source_grad,
                 count,
                 self.width,
                 self.target.stride(0),
-                self.owner_grad.stride(0),
+                source_grad.stride(0),
                 rows.stride(0),
-                triton.next_power_of_2(self.width),
+                block_d,
                 16,
                 True,
+                True,
+                num_warps=num_warps,
             )
 
     def backward(self, grad_output):
@@ -2485,6 +2862,7 @@ class EngramLookupTicket:
     gradient_order: Tensor | None = None
     route_capacity: int = 0
     metadata_capacity: int = 0
+    order_is_identity: bool = False
 
 
 class _EngramStreamEvent(NamedTuple):
@@ -2533,8 +2911,12 @@ class _EngramStreamDependencies:
 class _EngramGradientStorage:
     """One resident allocation with deterministic, event-ordered range reuse."""
 
-    def __init__(self, capacity, device, *, dependencies=None):
-        self.buffer = torch.empty(capacity, dtype=torch.uint8, device=device)
+    def __init__(self, capacity, device, *, dependencies=None, buffer=None):
+        self.buffer = (
+            buffer
+            if buffer is not None
+            else torch.empty(capacity, dtype=torch.uint8, device=device)
+        )
         self.producers = set()
         self.dependencies = (
             dependencies if dependencies is not None else _EngramStreamDependencies()
@@ -2644,6 +3026,7 @@ class EngramRuntime:
         self.dependencies = _EngramStreamDependencies()
         self.gradient_targets = {}
         self.gradient_pool = None
+        self.gradient_pool_transport = None
         self.gradient_allocations = {}
         self.gradient_max_capacity = 0
         self.gradient_headroom = 0
@@ -2672,6 +3055,84 @@ class EngramRuntime:
         self.graph_buffer_bytes = 0
         self.graph_input_bytes = 0
         self.graph_active = False
+        self._graph_uses_lsa_lookup = False
+        self._graph_transport = None
+
+    def choose_graph_backward_rounds(self, lookups, *, max_rounds=4):
+        """Select the smallest backward_rounds in [1, max_rounds] that fits self.budget."""
+        if self._graph_backward_rounds is not None:
+            return self._graph_backward_rounds
+        lookups = tuple(lookups)
+        if not lookups:
+            return max_rounds
+        first_module, first_ids, _, _ = lookups[0]
+        shards = first_module.ep_size
+        if shards <= 1:
+            return 1
+        modules, examples, formats = [], {}, {}
+        for module, ids, width, needs_wgrad in lookups:
+            if module not in examples:
+                modules.append(module)
+                examples[module] = ids
+                formats[module] = (width, needs_wgrad)
+        # Account for retained input storages once across views.
+        source_storages = {}
+        for _, ids, _, _ in lookups:
+            storage = ids.untyped_storage()
+            source_storages[storage._cdata] = storage.nbytes()
+        fixed_bytes = sum(source_storages.values())
+        fixed_bytes += self.communication_workspace_bytes
+        # Conservative upper bound for transport sequence metadata (<= 32 stripes).
+        fixed_bytes += shards * 32 * 6 * 8
+        for module in modules:
+            ids = examples[module]
+            table = module.tables[0]
+            local_cap = max(1, ids.numel())
+            width = module.embedding_dim
+            payload_bytes = (
+                width + width // 32 if table.fp8_storage else width * table.weight.element_size()
+            )
+            _, _, owner_cap, _, _ = _symmetric_lookup_capacity(module, ids, 1)
+            phys_owner = max(1, owner_cap)
+            base, rem = divmod(table.global_num_embeddings, shards)
+            max_local = base + int(rem > 0)
+            row_bytes = 4 if max_local < torch.iinfo(torch.int32).max else 8
+            # One shared FP32 gradient source per table.
+            fixed_bytes += max(256, local_cap * width * 4)
+            # Two persistent lookup slots per table.
+            per_slot = (
+                ids.numel() * 8  # hash_ids
+                + ids.numel() * 8 * 2  # mapping + requester_order
+                + local_cap * row_bytes  # requests
+                + phys_owner * row_bytes  # owner_rows
+                + phys_owner * 8  # owner_order
+                + local_cap * payload_bytes  # payload
+                + shards * 8 * 16  # counts, ends, splits, count_splits
+                + 4096  # low, high, violations, local_ranges, rounding slack
+            )
+            fixed_bytes += 2 * per_slot
+        candidates = tuple(range(1, max_rounds + 1))
+        arenas = [
+            max(_symmetric_lookup_capacity(m, examples[m], r)[-1] for m in modules)
+            for r in candidates
+        ]
+        peers = [None] * shards
+        torch.distributed.all_gather_object(
+            peers, (fixed_bytes, arenas), group=first_module.ep_group
+        )
+        for idx, rounds in enumerate(candidates):
+            max_arena = max(peer_arenas[idx] for _, peer_arenas in peers)
+            round_meta = (
+                len(modules)
+                * 2
+                * (rounds * shards * 4 * 2 * 8 + rounds * shards * 8 + shards * rounds * 8 + 1024)
+                if rounds > 1
+                else 0
+            )
+            peak_total = max(peer_fixed + max_arena + round_meta for peer_fixed, _ in peers)
+            if peak_total <= self.budget:
+                return rounds
+        return max_rounds
 
     def prepare_graph(self, lookups, *, backward_rounds=4, schedule=None):
         """Prepare a fixed PP1-style lookahead schedule outside capture.
@@ -2775,6 +3236,8 @@ class EngramRuntime:
             for tickets, bindings in self.graph_schedules.values():
                 self._validate_graph_bindings(tickets, bindings)
         slots = self.graph_slots
+        created_registered = []
+        created_transport = None
         if not slots:
             slots = {}
             ensure_params_ready(table.weight for module in modules for table in module.tables)
@@ -2783,13 +3246,38 @@ class EngramRuntime:
                 _symmetric_lookup_capacity(module, examples[module], backward_rounds)[-1]
                 for module in modules
             )
-            arena = torch.empty(arena_bytes, dtype=torch.uint8, device=device)
+            max_arena_bytes = arena_bytes
+            if first_module.ep_size > 1:
+                arena_peers = [None] * first_module.ep_size
+                torch.distributed.all_gather_object(arena_peers, arena_bytes, group=group)
+                max_arena_bytes = max(arena_peers)
+                created_transport = first_module.communication.device_transport
+                created_transport._initialize(device, self.communication_workspace_bytes)
+                if created_transport.has_gin:
+                    arena = created_transport.allocate_registered_buffer(
+                        max_arena_bytes, device, self.communication_workspace_bytes
+                    )
+                    created_registered.append(arena)
+                else:
+                    arena = torch.empty(arena_bytes, dtype=torch.uint8, device=device)
+            else:
+                arena = torch.empty(arena_bytes, dtype=torch.uint8, device=device)
             for module in modules:
                 ids = examples[module]
                 _, width, needs_wgrad = specifications[module][:3]
-                gradient = torch.empty(
-                    (max(1, ids.numel()), module.embedding_dim), device=device, dtype=torch.float32
-                )
+                local_cap = max(1, ids.numel())
+                if created_transport is not None and created_transport.has_gin:
+                    grad_buf = created_transport.allocate_registered_buffer(
+                        local_cap * module.embedding_dim * 4,
+                        device,
+                        self.communication_workspace_bytes,
+                    )
+                    created_registered.append(grad_buf)
+                    gradient = grad_buf.view(torch.float32).view(local_cap, module.embedding_dim)
+                else:
+                    gradient = torch.empty(
+                        (local_cap, module.embedding_dim), device=device, dtype=torch.float32
+                    )
                 slots[module] = tuple(
                     _PreparedSymmetricEngramLookup(
                         module,
@@ -2828,12 +3316,21 @@ class EngramRuntime:
             totals = [None] * first_module.ep_size
             torch.distributed.all_gather_object(totals, total, group=group)
         if max(totals) > self.budget:
+            if created_transport is not None:
+                for buf in created_registered:
+                    created_transport.release_registered_buffer(buf)
             raise ValueError(
                 f'Engram fixed buffers need {max(totals)} bytes, exceeding budget {self.budget}; '
                 'captured operator scratch and activations are additional'
             )
         first_schedule = not self.graph_schedules
         self.graph_slots = slots
+        if first_schedule:
+            all_plans = [plan for pair in slots.values() for plan in pair]
+            self._graph_uses_lsa_lookup = any(plan.use_lsa_direct_lookup for plan in all_plans)
+            self._graph_transport = (
+                first_module.communication.device_transport if first_module.ep_size > 1 else None
+            )
         occurrence, tickets = {}, []
         for module, ids, _, _ in lookups:
             index = occurrence.get(module, 0)
@@ -2908,6 +3405,10 @@ class EngramRuntime:
         # Do not reuse the eager event-generation cache here: each replay needs
         # its own dependency after parameter AG/copy-back and staging cleanup.
         self.stream.wait_stream(current)
+        if self._graph_uses_lsa_lookup and self._graph_transport is not None:
+            # Publish all LSA table storage once for the entire fixed schedule.
+            with torch.cuda.stream(self.stream):
+                self._graph_transport.barrier(local_only=True)
         for _, done in self.graph_gradient_events.values():
             done.record(current)
         for plan, (_, consumed) in self.graph_events.items():
@@ -2931,12 +3432,19 @@ class EngramRuntime:
             raise RuntimeError(
                 'Engram graph slot reused before its previous backward was submitted'
             )
+        needs_backward = torch.is_grad_enabled() and plan.weight.requires_grad
         ready, consumed = self.graph_events[plan]
         with torch.cuda.stream(self.stream):
             self.stream.wait_event(consumed)
             plan.hash_ids.copy_(ticket.hash_ids)
-            plan.fetch()
+            plan.fetch_payload(
+                managed_table_reads=plan.use_lsa_direct_lookup, needs_backward=needs_backward
+            )
+            # Unblock forward consumption as soon as payload is ready; backward
+            # owner sorting and round planning proceed asynchronously afterward.
             ready.record(self.stream)
+            if needs_backward:
+                plan.prepare_backward()
         ticket.prefetched = True
         self.graph_states[plan] = 'fetched'
 
@@ -2988,6 +3496,10 @@ class EngramRuntime:
             state != 'delivered' for state in self.graph_states.values() if state != 'idle'
         ):
             raise RuntimeError('Finish every Engram graph lookup/backward before finalization')
+        if self._graph_uses_lsa_lookup and self._graph_transport is not None:
+            # Release all LSA table readers once before any optimizer table update.
+            with torch.cuda.stream(self.stream):
+                self._graph_transport.barrier(local_only=True)
         torch.cuda.current_stream(self.stream.device).wait_stream(self.stream)
         self.graph_active = False
 
@@ -3167,21 +3679,42 @@ class EngramRuntime:
             for producer in self.gradient_pool.producers:
                 self.stream.wait_stream(producer)
             self.stream.synchronize()
+            if self.gradient_pool_transport is not None:
+                self.gradient_pool_transport.release_registered_buffer(self.gradient_pool.buffer)
+                self.gradient_pool_transport = None
             self.gradient_pool = None
             self.used -= old_capacity
             self.resident -= old_capacity
         self._reserve(capacity, scratch=headroom)
-        with self._stream_context(tickets[0].requests.device):
-            self.gradient_pool = _EngramGradientStorage(
-                capacity, tickets[0].requests.device, dependencies=self.dependencies
+        device = tickets[0].requests.device
+        transports = list(dict.fromkeys(ticket.module.communication for ticket in tickets))
+        pool_buffer = None
+        pool_transport = None
+        if (
+            capacity > 0
+            and len(transports) == 1
+            and transports[0].backend == 'symmetric'
+            and transports[0].size > 1
+            and device.type == 'cuda'
+            and transports[0].device_transport is not None
+            and hasattr(transports[0].device_transport, 'allocate_registered_buffer')
+        ):
+            pool_transport = transports[0].device_transport
+            pool_buffer = pool_transport.allocate_registered_buffer(
+                capacity, device, transports[0].workspace_bytes
             )
+        with self._stream_context(device):
+            self.gradient_pool = _EngramGradientStorage(
+                capacity, device, dependencies=self.dependencies, buffer=pool_buffer
+            )
+        self.gradient_pool_transport = pool_transport
         self.resident += capacity
 
     @staticmethod
     def _gradient_capacity(ticket):
         return _EngramGradientStorage.aligned(ticket.gradient_capacity)
 
-    def _acquire_gradient(self, ticket, dtype, device):
+    def _acquire_gradient(self, ticket, dtype, device, *, zero=True):
         """Reserve a source range before the producer writes any gradient rows."""
         shape = (ticket.order.numel(), ticket.module.embedding_dim)
         if device.type != 'cuda' or not self.defer_grad_transfer:
@@ -3189,7 +3722,11 @@ class EngramRuntime:
                 ticket.gradient_capacity,
                 scratch=lambda: self._single_gradient_scratch(ticket, dtype),
             )
-            return torch.zeros(shape, dtype=dtype, device=device)
+            return (
+                torch.zeros(shape, dtype=dtype, device=device)
+                if zero
+                else torch.empty(shape, dtype=dtype, device=device)
+            )
         if self.gradient_pool is None:
             raise RuntimeError('Engram CUDA gradient storage must be prepared before backward')
         capacity = self._gradient_capacity(ticket)
@@ -3231,7 +3768,8 @@ class EngramRuntime:
             self.dependencies.wait(producer, ready)
         gradient = storage[: shape[0] * shape[1] * dtype.itemsize].view(dtype).view(shape)
         self.gradient_allocations[id(gradient)] = (start, capacity)
-        gradient.zero_()
+        if zero:
+            gradient.zero_()
         return gradient
 
     def _uses_indexed_gradient(self, ticket, dtype):
@@ -3472,6 +4010,9 @@ class EngramRuntime:
                         registrations.get(module),
                     )
                     tickets[index].table_read_token = read_token
+                    tickets[index].order_is_identity = (
+                        bool(HAVE_TRITON and requests.is_cuda) or module.ep_size == 1
+                    )
                 # Attribute the shared reservation once; _make_ticket recognizes
                 # the arena's storage and does not reserve it a second time.
                 tickets[indices[0]].metadata_capacity += metadata_capacity
@@ -4092,6 +4633,9 @@ class EngramRuntime:
         self.gradient_targets.clear()
         if self.gradient_pool is not None:
             capacity = self.gradient_pool.buffer.numel()
+            if self.gradient_pool_transport is not None:
+                self.gradient_pool_transport.release_registered_buffer(self.gradient_pool.buffer)
+                self.gradient_pool_transport = None
             self.gradient_pool = None
             self.used -= capacity
             self.resident -= capacity
@@ -4100,8 +4644,8 @@ class EngramRuntime:
                 transport.device_transport.close()
 
 
-def _accumulate_embedding_rows(target, rows, gradients, *, order=None):
-    """Deterministically sum duplicates in FP32 and add only touched rows to main_grad."""
+def _accumulate_embedding_rows(target, rows, gradients, *, order=None, accumulate=True):
+    """Deterministically sum duplicates in FP32 and add/write only touched rows."""
     if order is None:
         order = torch.argsort(rows, stable=True)
     if not order.numel():
@@ -4113,6 +4657,7 @@ def _accumulate_embedding_rows(target, rows, gradients, *, order=None):
         and gradients.dtype != torch.float64
         and target.stride(1) == gradients.stride(1) == 1
     ):
+        block_d = triton.next_power_of_2(target.shape[1])
         _engram_accumulate_rows_kernel[(order.numel(),)](
             target,
             rows,
@@ -4123,14 +4668,20 @@ def _accumulate_embedding_rows(target, rows, gradients, *, order=None):
             target.stride(0),
             gradients.stride(0),
             rows.stride(0),
-            triton.next_power_of_2(target.shape[1]),
+            block_d,
             16,
+            False,
+            accumulate,
+            num_warps=1 if block_d <= 512 else 4,
         )
         return
     ids, counts = torch.unique_consecutive(rows[order], return_counts=True)
-    values = gradients[order].to(torch.float64 if target.dtype == torch.float64 else torch.float32)
+    acc_dtype = torch.float64 if target.dtype == torch.float64 else torch.float32
+    values = gradients[order].to(acc_dtype)
     values = torch.segment_reduce(values, 'sum', lengths=counts)
-    target.index_copy_(0, ids, (target.index_select(0, ids) + values).to(target.dtype))
+    if accumulate:
+        values = target.index_select(0, ids).to(acc_dtype) + values
+    target.index_copy_(0, ids, values.to(target.dtype))
 
 
 class _PrefetchedEngramLookup(torch.autograd.Function):
@@ -4138,9 +4689,14 @@ class _PrefetchedEngramLookup(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, runtime, ticket, output_width, needs_wgrad, *weights):
-        inverse_order = torch.empty_like(ticket.order)
-        inverse_order[ticket.order] = torch.arange(ticket.order.numel(), device=ticket.order.device)
-        mapping = inverse_order[ticket.inverse]
+        if ticket.order_is_identity:
+            mapping = ticket.inverse
+        else:
+            inverse_order = torch.empty_like(ticket.order)
+            inverse_order[ticket.order] = torch.arange(
+                ticket.order.numel(), device=ticket.order.device
+            )
+            mapping = inverse_order[ticket.inverse]
         ctx.runtime, ctx.ticket = runtime, ticket
         ctx.save_for_backward(mapping)
         module = ticket.module
@@ -4164,8 +4720,8 @@ class _PrefetchedEngramLookup(torch.autograd.Function):
         count, width = mapping.numel(), module.embedding_dim
         grad = grad_output.reshape(-1)[: count * width].view(count, width)
         dtype = torch.float64 if grad.dtype == torch.float64 else torch.float32
-        unique_grad = ctx.runtime._acquire_gradient(ticket, dtype, grad.device)
-        _accumulate_embedding_rows(unique_grad, mapping, grad)
+        unique_grad = ctx.runtime._acquire_gradient(ticket, dtype, grad.device, zero=False)
+        _accumulate_embedding_rows(unique_grad, mapping, grad, accumulate=False)
         if ctx.runtime.defer_grad_transfer:
             ctx.runtime.enqueue(ticket, unique_grad)
             gradients = [None] * len(module.tables)

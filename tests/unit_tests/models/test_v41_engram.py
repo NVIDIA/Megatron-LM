@@ -6153,8 +6153,6 @@ def test_prepared_symmetric_produce_grad_reuses_requester_order(device):
         plan.mapping.copy_((positions * 7 + step) % 5)
         plan.requester_order.copy_(torch.argsort(plan.mapping, stable=True))
         expected = torch.zeros_like(plan.unique_grad)
-        # The existing path is the bit-exact oracle, including the CUDA kernel's
-        # 16-row reduction blocks; do not replace it with a different summation.
         embedding_impl._accumulate_embedding_rows(expected, plan.mapping, gradients)
         plan.unique_grad.fill_(29)
         with (
@@ -6162,7 +6160,9 @@ def test_prepared_symmetric_produce_grad_reuses_requester_order(device):
             patch.object(torch, 'sort', side_effect=AssertionError('backward sort')),
         ):
             embedding_impl._PreparedSymmetricEngramLookup.produce_grad(plan, padded)
-        assert torch.equal(plan.unique_grad.view(torch.uint8), expected.view(torch.uint8))
+        # Valid unique rows [0, 5) are overwritten bit-identically without zeroing the unused tail.
+        assert torch.equal(plan.unique_grad[:5].view(torch.uint8), expected[:5].view(torch.uint8))
+        assert torch.equal(plan.unique_grad[5:], torch.full_like(plan.unique_grad[5:], 29))
 
     # MXFP8 padding may still contain nonzero values for an empty logical lookup.
     plan.requests_count = 0
@@ -6171,4 +6171,64 @@ def test_prepared_symmetric_produce_grad_reuses_requester_order(device):
     plan.unique_grad.fill_(29)
     with patch.object(torch, 'argsort', side_effect=AssertionError('empty backward argsort')):
         embedding_impl._PreparedSymmetricEngramLookup.produce_grad(plan, padded)
-    assert torch.equal(plan.unique_grad, torch.zeros_like(plan.unique_grad))
+    assert torch.equal(plan.unique_grad, torch.full_like(plan.unique_grad, 29))
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_accumulate_embedding_rows_overwrite_matches_zeroed_accumulate(device):
+    """Overwrite mode skips reading old zeros while matching zeroed accumulation bit-for-bit."""
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA is required')
+    count, width = 193, 37
+    positions = torch.arange(count, device=device)
+    rows = (positions * 11) % 7
+    order = torch.argsort(rows, stable=True)
+    values = torch.tensor([2**24, 1, -(2**24), 3, -5], device=device).bfloat16()
+    gradients = values[(positions // 3) % 5, None].expand(-1, width).clone()
+    expected = torch.zeros((9, width), device=device, dtype=torch.float32)
+    embedding_impl._accumulate_embedding_rows(
+        expected, rows, gradients, order=order, accumulate=True
+    )
+    actual = torch.full((9, width), 42.0, device=device, dtype=torch.float32)
+    embedding_impl._accumulate_embedding_rows(
+        actual, rows, gradients, order=order, accumulate=False
+    )
+    assert torch.equal(actual[:7].view(torch.uint8), expected[:7].view(torch.uint8))
+    assert torch.equal(actual[7:], torch.full_like(actual[7:], 42.0))
+
+
+def test_choose_graph_backward_rounds_respects_budget_and_reuses_stage():
+    """Auto-selection picks the smallest round count within budget and freezes it across stages."""
+    config = _config()
+    config.params_dtype = torch.bfloat16
+    module = EPShardedMultiTableEmbedding(config, (32768,), 256, config.init_method)
+    ids = torch.zeros((1, 64, 4, 1), dtype=torch.int64)
+    # Single-shard always needs one round.
+    rt1 = embedding_impl.EngramRuntime(16, defer_grad_transfer=True, communication_workspace_mb=1)
+    assert rt1.choose_graph_backward_rounds([(module, ids, None, True)]) == 1
+    # Multi-shard steps up from 1 round only when a tighter budget requires more rounds.
+    module.ep_size = 32
+    module.ep_group = object()
+    module.tables[0].ep_rank = 0
+    module.tables[0].ep_size = 32
+    with patch.object(
+        dist,
+        'all_gather_object',
+        side_effect=lambda out, val, group=None: out.__setitem__(slice(None), [val] * len(out)),
+    ):
+        large = embedding_impl.EngramRuntime(
+            128, defer_grad_transfer=True, communication_workspace_mb=64
+        )
+        assert large.choose_graph_backward_rounds([(module, ids, None, True)]) == 1
+        # Simulate a second schedule reusing the already-prepared round count.
+        large._graph_backward_rounds = 2
+        assert large.choose_graph_backward_rounds([(module, ids, None, True)]) == 2
+        # 8192 owner rows -> rounds=1 arena ~8.1 MiB, rounds=2 ~4.1 MiB, rounds=4 ~2.1 MiB.
+        medium = embedding_impl.EngramRuntime(
+            70, defer_grad_transfer=True, communication_workspace_mb=64
+        )
+        assert medium.choose_graph_backward_rounds([(module, ids, None, True)]) == 2
+        tight = embedding_impl.EngramRuntime(
+            68, defer_grad_transfer=True, communication_workspace_mb=64
+        )
+        assert tight.choose_graph_backward_rounds([(module, ids, None, True)]) == 4
