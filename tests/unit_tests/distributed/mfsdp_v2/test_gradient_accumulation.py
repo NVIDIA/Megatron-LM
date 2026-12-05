@@ -134,6 +134,9 @@ def test_fused_wgrad_destination_dtype(distributed_setup, dp_inner_size):
         # With two, it writes into the BF16 reduce-scatter input.
         expected = torch.float32 if dp_inner_size == 1 else torch.bfloat16
         assert module.weight.main_grad.dtype == expected
+        if dp_inner_size == 1:
+            (group,) = module.parameter_groups
+            assert module.weight.main_grad.data_ptr() == group.main_grad.get_tensor_view(0).data_ptr()
 
     model.register_full_backward_pre_hook(check_te_wgrad_destination)
     x = torch.randn(4, 16, device=device, dtype=torch.bfloat16)
