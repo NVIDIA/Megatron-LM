@@ -498,6 +498,76 @@ def test_dsa_kernel_backend_loader_cache_and_import_errors(monkeypatch):
         dsa_kernels._load_backend(Config)
 
 
+def test_dsa_indexer_kernel_backend_routes_indexer_hooks(monkeypatch):
+    """dsa_indexer_kernel_backend routes only the indexer hooks and splits the fused DSA hook."""
+
+    class Config:
+        attention_backend = "auto"
+        dsa_kernel_backend = "cudnn"
+        dsa_indexer_kernel_backend = "tilelang"
+
+    hooks = (
+        "run_fused_qk_topk",
+        "run_fused_qk_topk_with_loss",
+        "run_fused_absorbed_sparse_attention",
+        "run_fused_dsa_attention",
+    )
+
+    def fake_import_module(module_name):
+        tag = module_name.rsplit("_", 2)[-2]  # "tilelang" or "cudnn"
+        return SimpleNamespace(**{hook: lambda *_a, _tag=tag, **_k: _tag for hook in hooks})
+
+    monkeypatch.setattr(dsa_kernels, "import_module", fake_import_module)
+    monkeypatch.setattr(dsa_kernels, "_BACKEND", None)
+    monkeypatch.setattr(dsa_kernels, "_BACKEND_SELECTION", None)
+    q = torch.zeros((1, 1, 1, 1))
+    starts = torch.tensor([0], dtype=torch.int32)
+    ends = torch.tensor([1], dtype=torch.int32)
+    topk_indices = torch.zeros((1, 1, 1), dtype=torch.int32)
+
+    def run_all():
+        return (
+            dsa_kernels.run_fused_qk_topk(Config, q, q, q[..., 0], 1, starts, ends, 128),
+            dsa_kernels.run_fused_qk_topk_with_loss(
+                Config, q, q, q[..., 0], 1, starts, ends, 128, q, q, 1.0, 0.01, object()
+            ),
+            dsa_kernels.run_fused_absorbed_sparse_attention(Config, q, q, topk_indices, 1.0, 1),
+            dsa_kernels.run_fused_dsa_attention(
+                config=Config,
+                **{name: None for name in ("query", "key", "value", "up_v_weight")},
+                **{name: None for name in ("q_indexer", "k_indexer", "indexer_weights")},
+                indexer_topk=1,
+                softmax_scale=1.0,
+                loss_coeff=0.0,
+                sparse_loss=False,
+                calculate_per_token_loss=False,
+                absorbed_mla=True,
+                cp_size=1,
+                attn_mask_type=AttnMaskType.causal,
+                packed_seq_params=None,
+                varlen_starts=None,
+                varlen_ends=None,
+                key_positions=None,
+                query_valid_rows=None,
+                use_relu=True,
+            ),
+        )
+
+    assert run_all() == ("tilelang", "tilelang", "cudnn", None)
+    Config.dsa_indexer_kernel_backend = None
+    assert run_all() == ("cudnn", "cudnn", "cudnn", "cudnn")
+    Config.dsa_indexer_kernel_backend = "cudnn"
+    assert run_all() == ("cudnn", "cudnn", "cudnn", "cudnn")
+
+    def failing_import_module(module_name):
+        raise ImportError(module_name)
+
+    Config.dsa_indexer_kernel_backend = "tilelang"
+    monkeypatch.setattr(dsa_kernels, "import_module", failing_import_module)
+    with pytest.raises(RuntimeError, match="dsa_tilelang_kernels"):
+        dsa_kernels.run_fused_qk_topk(Config, q, q, q[..., 0], 1, starts, ends, 128)
+
+
 def test_dsa_kernel_hooks_return_none_without_backend_function(monkeypatch):
     class Config:
         attention_backend = "auto"
