@@ -31,6 +31,7 @@ from megatron.core.transformer.moe.moe_utils import (
     get_default_pg_collection,
     get_tokens_per_expert_and_token_count,
     get_updated_expert_bias,
+    mul_by_token_count,
     router_gating_linear,
     topk_routing_with_score_function,
 )
@@ -438,6 +439,31 @@ def test_seq_aux_loss_restores_batch_size_for_per_token_scaling(monkeypatch):
     assert "aux_loss_scale_num_tokens" not in captured
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32, torch.float64])
+def test_mul_by_token_count_matches_python_int(dtype):
+    """A 0-d count tensor gives the bits of the equal Python int, in forward and backward.
+
+    A CUDA multiply would cast the tensor count to the value dtype first (1540 is 1536 in bf16),
+    while a Python int stays exact in the float32 (or float64) scalar.
+    """
+    generator = torch.Generator().manual_seed(0)
+    values = (torch.rand(256, generator=generator, dtype=torch.float64) + 0.5).to(dtype).cuda()
+    upstream = torch.rand(256, generator=generator, dtype=torch.float64).to(dtype).cuda()
+    for count in [*range(1531, 1561), 2**24 + 1]:
+        count_tensor = torch.full((), count, dtype=torch.int64, device="cuda")
+        results = []
+        for token_count in (count, count_tensor):
+            value = values.clone().requires_grad_()
+            product = mul_by_token_count(value, token_count)
+            (grad,) = torch.autograd.grad(product, value, upstream)
+            results.append((product.detach(), grad))
+        (expected, expected_grad), (actual, actual_grad) = results
+        assert actual.dtype == dtype and actual_grad.dtype == dtype
+        assert torch.equal(actual, expected), count
+        assert torch.equal(actual_grad, expected_grad), count
+
+
 class TestDynamicCPRouterDistributed:
     """Numerical and gradient coverage using real runtime process groups."""
 
@@ -617,6 +643,40 @@ class TestPerTokenAuxLossCudaGraph:
         assert isinstance(submodules, MoESubmodules)
         layer = MoELayer(config, submodules, layer_number=1)
         return cast(TopKRouter, layer.router).cuda().train()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_tensor_token_count_scales_like_python_int(self):
+        """A reduced count tensor scales a bf16 aux-loss gradient like the equal Python int."""
+        router = self._router("aux_loss")
+        # A non-unit scale exposes a rounded count: 255/256 * 1540 rounds to 1536 in bf16, but
+        # 255/256 * 1536 (1540 rounded to bf16) rounds to 1528.
+        MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(255 / 256, device="cuda"))
+        generator = torch.Generator().manual_seed(0)
+        aux_values = (torch.rand(4, generator=generator) + 0.5).to(torch.bfloat16).cuda()
+
+        def aux_grad(aux_value, token_count):
+            aux_source = aux_value.clone().requires_grad_()
+            activation = torch.zeros(1, device="cuda", requires_grad=True)
+            output = router.attach_and_log_load_balancing_loss(
+                activation,
+                aux_loss_coeff=1.0,
+                aux_loss=aux_source.square(),
+                aux_loss_name="token_count_dtype_test",
+                reduce_group=None,
+                needs_dp_avg=False,
+                aux_loss_scale_num_tokens=token_count,
+            )
+            output.sum().mul_(0).backward()
+            return aux_source.grad
+
+        for count in range(1531, 1561):
+            count_tensor = torch.full((), count, dtype=torch.int64, device="cuda")
+            for aux_value in aux_values:
+                expected = aux_grad(aux_value, count)
+                actual = aux_grad(aux_value, count_tensor)
+                assert actual.dtype == torch.bfloat16
+                assert torch.equal(actual, expected), (count, aux_value.item())
 
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

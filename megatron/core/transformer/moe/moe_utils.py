@@ -108,6 +108,20 @@ def _mul_by_count_ratio(
     return (value.to(compute_dtype) * ratio.to(compute_dtype)).to(value.dtype)
 
 
+def mul_by_token_count(value: torch.Tensor, count: Union[int, torch.Tensor]) -> torch.Tensor:
+    """Return ``value * count``, with the bits a Python int ``count`` gives, in forward and backward.
+
+    A CUDA multiply takes a Python int as a float32 scalar (float64 for float64 values), but casts
+    a 0-d integer tensor to the dtype of ``value`` first, so a bf16 or fp16 ``value`` would see
+    the count rounded (1540 becomes 1536 in bf16). Multiplying in the Python-scalar dtype keeps
+    the exact count without reading it back to the host.
+    """
+    if not isinstance(count, torch.Tensor):
+        return value * count
+    compute_dtype = torch.float64 if value.dtype == torch.float64 else torch.float32
+    return (value.to(compute_dtype) * count.to(compute_dtype)).to(value.dtype)
+
+
 def switch_load_balancing_loss_func(
     probs: torch.Tensor,
     tokens_per_expert: torch.Tensor,

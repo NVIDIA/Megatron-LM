@@ -32,6 +32,7 @@ from megatron.core.transformer.moe.moe_utils import (
     fused_topk_with_aux_loss_scores,
     fused_topk_with_score_function_supports_topk_indices,
     get_tokens_per_expert_and_token_count,
+    mul_by_token_count,
     qb_dual_update,
     router_gating_linear,
     sinkhorn,
@@ -947,7 +948,7 @@ class TopKRouter(Router):
                 for group in aux_loss_scale_reduce_groups:
                     torch.distributed.all_reduce(aux_loss_scale_num_tokens, group=group)
             activation = MoEAuxLossAutoScaler.apply(
-                activation, aux_loss * aux_loss_scale_num_tokens
+                activation, mul_by_token_count(aux_loss, aux_loss_scale_num_tokens)
             )
         else:
             activation = MoEAuxLossAutoScaler.apply(activation, aux_loss)
