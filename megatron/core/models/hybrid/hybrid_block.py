@@ -52,7 +52,11 @@ from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
     learned_output_contract,
 )
-from megatron.core.transformer.module import GraphableMegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import (
+    GraphableMegatronModule,
+    estimate_layer_flops,
+    mark_keep_in_fp32,
+)
 from megatron.core.transformer.residual_recompute import (
     build_recompute_block_end_plan,
     build_residual_stream_recompute_plan,
@@ -105,6 +109,7 @@ class HybridStackSubmodules:
     moe_layer: ModuleSpec | type | None = None
     mtp_block_spec: ModuleSpec | None = None
     mtp_stack_submodules: "HybridStackSubmodules | None" = None
+    final_norm: ModuleSpec | type = TENorm
 
 
 class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
@@ -500,7 +505,8 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
 
         if self.post_process and self.post_layer_norm:
             # Final layer norm before output.
-            self.final_norm = TENorm(
+            self.final_norm = build_module(
+                submodules.final_norm,
                 config=self.config,
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
@@ -640,6 +646,13 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
         used by internal code to bypass the input provided by the
         forward_step_func"""
         self.input_tensor = input_tensor
+
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
+        """Sum the layers executed on this pipeline chunk, including shortcut pairs."""
+        return sum(
+            estimate_layer_flops(layer, forward_grad_enabled=forward_grad_enabled, **kwargs)
+            for layer in self.physical_layers()
+        )
 
     def physical_layers(self) -> tuple[nn.Module, ...]:
         """Return one layer per layer_type_list entry, in execution order.
@@ -1209,7 +1222,10 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
                                 final_physical_idx, hidden_states
                             )
 
-                    if residual_stream_recompute_context is not None:
+                    if (
+                        residual_stream_recompute_context is not None
+                        and self.config.residual_stream_recompute_num_layers != 1
+                    ):
                         residual_stream_recompute_context.finalize(hidden_states)
                     self._finalize_mhc_recompute_layer(
                         manager=mhc_manager,

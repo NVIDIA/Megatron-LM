@@ -531,6 +531,12 @@ Megatron-FSDP is supported on the PP=1 combined schedule. Interleaved PP/VPP wit
 FSDP is not supported because the multi-chunk path does not yet manage the FSDP
 root pre/post-backward lifecycle.
 
+For v2, the Combined 1F1B scheduler explicitly unshards and reshards
+`FsdpModule` units to match its execution order. This integration does not use
+v1's fine-grained parameter-gather mechanism.
+See [M-FSDP v2 EP overlap integration](../../../megatron/core/distributed/fsdp/src/docs/ep_overlap_integration.md)
+for the module hooks, per-microbatch callbacks, and gradient-completion boundaries.
+
 Additional constraints are:
 
 - Use no per-layer CUDA Graphs: `cuda_graph_impl` must be `none` or

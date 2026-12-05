@@ -19,7 +19,7 @@ decision=$(gh api graphql --paginate -F owner="${GITHUB_REPOSITORY%/*}" -F repo=
           reviews(author: "svcnvidia-nemo-ci", states: [APPROVED, CHANGES_REQUESTED, DISMISSED], last: 1) {
             nodes { state commit { oid } }
           }
-          timelineItems(itemTypes: [READY_FOR_REVIEW_EVENT], last: 1) { totalCount }
+          timelineItems(itemTypes: [READY_FOR_REVIEW_EVENT], last: 1) { nodes { __typename } }
         }
       }
     }' | jq -ser --arg action "$PR_ACTION" '
@@ -29,7 +29,7 @@ decision=$(gh api graphql --paginate -F owner="${GITHUB_REPOSITORY%/*}" -F repo=
     | if $pr == null then error("Missing pull request")
       elif $pr.state != "OPEN" or $pr.isDraft then "ignore"
       elif $action == "opened" then
-        if $pr.timelineItems.totalCount == 0 then "draft" else "ignore" end
+        if ($pr.timelineItems.nodes | length) == 0 then "draft" else "ignore" end
       elif any($pages[].labels.nodes[]; .name == "skip-bot-approval") then "ready"
       elif $review.state == "APPROVED" and $review.commit.oid == $pr.headRefOid then "ready"
       else "draft" end')
