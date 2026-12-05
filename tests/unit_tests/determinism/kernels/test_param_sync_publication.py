@@ -13,6 +13,7 @@ from megatron.core.distributed.param_and_grad_buffer import (
     _resolve_param_gather_storage,
 )
 from megatron.core.fp8_utils import requantize_whole_params_from_high_precision
+from megatron.core.optimizer.param_layout import ParamShard
 from tests.unit_tests.determinism.kernels.harness import (
     assert_replays_bit_exact,
     bytes_equal,
@@ -64,7 +65,9 @@ def test_mxfp8_publication_replays(layout, borrow):
         group.num_optimizer_shards = None if layout == "compact" else 2
         group.intra_distributed_optimizer_instance_rank = 1
         if layout == "compact":
-            bucket.layerwise_params_list = [[params[0]], [params[1]]]
+            bucket.set_layerwise_param_shards(
+                [[ParamShard(param, 0, param.numel(), rank)] for rank, param in enumerate(params)]
+            )
             bucket.layerwise_gather_list = list(receive.split(sizes))
         if layout.startswith("padded-local"):
             group.num_optimizer_shards = 1

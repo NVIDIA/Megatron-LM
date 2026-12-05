@@ -48,8 +48,14 @@ from ..dist_checkpointing.optimizer import (
 from ..dist_checkpointing.utils import add_prefix_for_sharding
 from ..fp4_utils import validate_grouped_nvfp4_primary_weight
 from ..fp8_utils import (
-    is_blockwise_float8tensor,
+    copy_tensors_to_quantized_params,
+    get_high_precision_storage_view,
+    is_float8tensor,
+    is_grouped_mxfp8tensor,
+    is_grouped_tensor,
+    is_grouped_tensor_with_quantized_storage,
     is_mxfp8tensor,
+    prepare_grouped_mxfp8_weight_,
     requantize_whole_params_from_high_precision,
 )
 from ..optimizer_param_scheduler import ParamGroupOverride as _ParamGroupOverride
@@ -1289,7 +1295,7 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             self.fp32_from_fp32_groups = []
 
             # For all the groups in the original optimizer:
-            for param_group in self.optimizer.param_groups:
+            for group_index, param_group in enumerate(self.optimizer.param_groups):
                 float16_params_this_group = []
                 fp32_params_this_group = []
                 fp32_from_float16_params_this_group = []
@@ -1299,12 +1305,17 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
 
                         # float16 params:
                         if param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
+                            if is_grouped_mxfp8tensor(param):
+                                # Also support standalone TE parameters without a DDP or
+                                # MCore module initialization boundary. Preparation is idempotent.
+                                prepare_grouped_mxfp8_weight_(
+                                    param, param_name=f"optimizer group {group_index} parameter {i}"
+                                )
                             float16_params_this_group.append(param)
                             # Native quantized parameters may retain their pre-quantization
                             # BF16/FP16 initializer on CPU. Build the FP32 master from that value
                             # so primary-weight and non-primary-weight runs start identically.
-                            # Falling back to the model parameter is correct for ordinary
-                            # BF16/FP16 parameters and older quantized-tensor implementations.
+                            # Without a saved initializer, use the model parameter's values.
                             get_high_precision_init_val = getattr(
                                 param, 'get_high_precision_init_val', None
                             )
@@ -1313,13 +1324,19 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                                 if get_high_precision_init_val is not None
                                 else None
                             )
+                            shard = getattr(param, "optimizer_shard", None)
+                            source = (
+                                high_precision_init_val
+                                if high_precision_init_val is not None
+                                else param.detach().float()
+                            )
+                            if shard is not None:
+                                source = shard.select(source)
+                            main_param = source.to(
+                                device=param.device, dtype=torch.float32, copy=True
+                            ).detach()
                             if high_precision_init_val is not None:
-                                main_param = high_precision_init_val.to(
-                                    device=param.device, dtype=torch.float32, copy=True
-                                )
                                 param.clear_high_precision_init_val()
-                            else:
-                                main_param = param.detach().clone().float()
                             # Copy tensor model parallel attributes.
                             tensor_parallel.copy_tensor_model_parallel_attributes(main_param, param)
                             tensor_parallel.copy_gtp_attributes(main_param, param)
@@ -1395,7 +1412,24 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         main_data = []
         for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
             for model_param, main_param in zip(model_group, main_group):
-                model_data.append(model_param.data)
+                if getattr(model_param, "requantized_by_layer_wise_gather", False):
+                    continue
+                if is_float8tensor(model_param) or is_grouped_tensor_with_quantized_storage(
+                    model_param
+                ):
+                    # Keep quantized storage intact; it cannot be sliced like a dense tensor.
+                    data = model_param
+                else:
+                    data = (
+                        get_high_precision_storage_view(model_param)
+                        if is_grouped_tensor(model_param)
+                        and not is_grouped_tensor_with_quantized_storage(model_param)
+                        else model_param.data
+                    )
+                    shard = getattr(model_param, "optimizer_shard", None)
+                    if shard is not None:
+                        data = shard.select(data)
+                model_data.append(data)
                 main_data.append(main_param.data)
         return model_data, main_data
 
@@ -1403,11 +1437,12 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         # This only needs to be done for the float16 group.
         for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
             for model_param, main_param in zip(model_group, main_group):
-                if hasattr(model_param, 'main_grad'):
-                    main_param.grad = model_param.main_grad.float()
-                else:
-                    if model_param.grad is not None:
-                        main_param.grad = model_param.grad.float()
+                gradient = getattr(model_param, "main_grad", model_param.grad)
+                if gradient is not None:
+                    shard = getattr(model_param, "optimizer_shard", None)
+                    if shard is not None:
+                        gradient = shard.select(gradient)
+                    main_param.grad = gradient.float()
 
                 # Safe to deallocate model's grad/main_grad after copying.
                 # (If using contiguous buffers, main_grad's memory should
@@ -1425,9 +1460,26 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             return
         # Only needed for the float16 params.
         model_data, main_data = self._get_model_and_main_params_data_float16()
-        _multi_tensor_copy_this_to_that(
-            this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
-        )
+        ordinary_model_data, ordinary_main_data, quantized_params, bf16_values = [], [], [], []
+        for model_param, main_param in zip(model_data, main_data):
+            if is_grouped_mxfp8tensor(model_param) or (
+                is_mxfp8tensor(model_param) and model_param.ndim == 2
+            ):
+                # Keep grouped and discrete MXFP8 updates consistent with BF16
+                # all-gather publication, including replicated optimizers without AG.
+                quantized_params.append(model_param)
+                bf16_values.append(main_param.detach().to(torch.bfloat16))
+            else:
+                ordinary_model_data.append(model_param)
+                ordinary_main_data.append(main_param)
+        if ordinary_model_data:
+            _multi_tensor_copy_this_to_that(
+                this=ordinary_main_data,
+                that=ordinary_model_data,
+                overflow_buf=self._dummy_overflow_buf,
+            )
+        if quantized_params:
+            copy_tensors_to_quantized_params(quantized_params, bf16_values)
 
     def _copy_main_params_to_model_params_via_bf16(self):
         """Master-to-model copy of a LayerWise child on the compact layout.
@@ -1440,12 +1492,18 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         model_data, main_data, quantized_params, values = [], [], [], []
         for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
             for model_param, main_param in zip(model_group, main_group):
-                if is_mxfp8tensor(model_param) or is_blockwise_float8tensor(model_param):
+                if is_float8tensor(model_param) or is_grouped_tensor_with_quantized_storage(
+                    model_param
+                ):
                     if not getattr(model_param, 'requantized_by_layer_wise_gather', False):
                         quantized_params.append(model_param)
                         values.append(main_param.detach().to(torch.bfloat16))
                     continue
-                model_data.append(model_param.data)
+                destination = get_high_precision_storage_view(model_param)
+                shard = getattr(model_param, "optimizer_shard", None)
+                if shard is not None:
+                    destination = shard.select(destination)
+                model_data.append(destination)
                 main_data.append(main_param.data)
         if model_data:
             _multi_tensor_copy_this_to_that(
@@ -1457,7 +1515,22 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
     def _copy_model_params_to_main_params(self, state_dict=None):
         assert state_dict is None, "Initialize main params from state dict is not supported"
         # Only needed for the float16 params.
-        model_data, main_data = self._get_model_and_main_params_data_float16()
+        model_data, main_data = [], []
+        for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
+            for model_param, main_param in zip(model_group, main_group):
+                if is_grouped_tensor_with_quantized_storage(model_param):
+                    source = model_param.float()
+                else:
+                    source = (
+                        get_high_precision_storage_view(model_param)
+                        if is_grouped_tensor(model_param)
+                        else model_param.data
+                    )
+                shard = getattr(model_param, "optimizer_shard", None)
+                if shard is not None and shard.numel != model_param.numel():
+                    source = shard.select(source)
+                model_data.append(source)
+                main_data.append(main_param.data)
         _multi_tensor_copy_this_to_that(
             this=model_data, that=main_data, overflow_buf=self._dummy_overflow_buf
         )
