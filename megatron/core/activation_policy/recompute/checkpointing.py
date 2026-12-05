@@ -152,6 +152,7 @@ def is_checkpointing():
     return IS_CHECKPOINTING
 
 
+_RECORDING_WITHOUT_OUTPUT = ContextVar("recording_without_output", default=False)
 _ACTIVATION_RECOMPUTE = ContextVar("activation_recompute", default=False)
 
 
@@ -168,6 +169,20 @@ def activation_recompute_context() -> Iterator[None]:
 def is_activation_recomputing() -> bool:
     """Return whether execution is inside a checkpoint's replayed forward."""
     return _ACTIVATION_RECOMPUTE.get()
+
+
+@contextlib.contextmanager
+def _checkpointing_scope(enabled: bool = True) -> Iterator[None]:
+    """Only the outermost checkpoint clears the flag on exit."""
+    if not enabled or is_checkpointing():
+        yield
+        return
+
+    _set_checkpointing()
+    try:
+        yield
+    finally:
+        _unset_checkpointing()
 
 
 _R = TypeVar('_R')
@@ -191,8 +206,6 @@ class CheckpointFunction(torch.autograd.Function):
         *args: Unpack[_Ts],
     ) -> _R:
         """Forward pass."""
-        _set_checkpointing()
-
         ctx.run_function = run_function
         ctx.distribute_saved_activations = distribute_saved_activations
         # Activation recomputation must use the same autocast policy as the original forward.
@@ -204,26 +217,29 @@ class CheckpointFunction(torch.autograd.Function):
         # Copy the rng states.
         ctx.rng_states = _tp_random()._get_all_rng_states()
 
-        with torch.no_grad():
+        with _checkpointing_scope(), torch.no_grad():
             outputs = run_function(*args)
 
         # Divide hidden states across model parallel group and only keep
         # the chunk corresponding to the current rank.
+        saved_inputs: tuple[Any, ...] = args
         if distribute_saved_activations:
-            ctx.input_0_shape = args[0].data.shape
-            safely_set_viewless_tensor_data(
-                args[0],
-                _tp_utils().split_tensor_into_1d_equal_chunks(args[0].data, new_buffer=True),
-            )
+            first_input = saved_inputs[0]
+            ctx.input_0_shape = first_input.shape
+            shard = _tp_utils().split_tensor_into_1d_equal_chunks(first_input.data, new_buffer=True)
+            if is_checkpointing() or is_activation_recomputing():
+                # The enclosing checkpoint can still use the full input after this call.
+                saved_inputs = (shard.requires_grad_(first_input.requires_grad), *saved_inputs[1:])
+            else:
+                safely_set_viewless_tensor_data(first_input, shard)
 
-        # Store everything.
-        ctx.save_for_backward(*args)
+        ctx.save_for_backward(*saved_inputs)
 
-        _unset_checkpointing()
         return outputs
 
     # pylint: disable=missing-function-docstring
     @staticmethod
+    @_checkpointing_scope()
     def backward(ctx, *args):
         """Backward pass."""
         from megatron.core.transformer.cuda_graphs import is_graph_capturing
@@ -233,8 +249,6 @@ class CheckpointFunction(torch.autograd.Function):
                 "Checkpointing is not compatible with .grad(), "
                 "please use .backward() if possible"
             )
-        _set_checkpointing()
-
         inputs = ctx.saved_tensors
         if ctx.distribute_saved_activations:
             safely_set_viewless_tensor_data(
@@ -272,7 +286,6 @@ class CheckpointFunction(torch.autograd.Function):
         torch.autograd.backward(outputs, args)
         grads = tuple(inp.grad if isinstance(inp, torch.Tensor) else inp for inp in detached_inputs)
 
-        _unset_checkpointing()
         return (None, None) + grads
 
 
@@ -280,14 +293,28 @@ def checkpoint(
     function: Callable[[Unpack[_Ts]], _R], distribute_saved_activations: bool, *args: Unpack[_Ts]
 ) -> _R:
     """Checkpoint a model or part of the model.
-    This has been directly copied from torch.utils.checkpoint."""
-    from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
+    This has been directly copied from torch.utils.checkpoint.
+
+    When grad is disabled, call the function directly without saving or splitting its inputs.
+    A direct call inside another checkpoint remains part of the enclosing recomputation.
+    """
+    from megatron.core.transformer.cuda_graphs import (
+        is_graph_capturing,
+        is_graph_warmup,
+        record_no_grad_checkpoint,
+    )
 
     # Skip checkpointing during CUDA graph warmup and capture, matching the behavior of
     # CheckpointWithoutOutput. The graph captures all ops directly; recomputation cannot
     # run inside a captured graph.
     if is_graph_warmup() or is_graph_capturing():
         return function(*args)
+    if not torch.is_grad_enabled():
+        # An inner checkpoint in an output-discarding region will be replayed with
+        # grads enabled. Its forward must see the same checkpoint flag on both passes.
+        nested = _RECORDING_WITHOUT_OUTPUT.get() or is_activation_recomputing()
+        with record_no_grad_checkpoint(), _checkpointing_scope(enabled=nested):
+            return function(*args)
     return CheckpointFunction.apply(function, distribute_saved_activations, *args)
 
 
@@ -441,8 +468,12 @@ class _RecomputeRegion:
 
     def run_without_graph(self, tensors: tuple):
         """Body of the forward pass, called from `_RegionFunction.forward`."""
-        with torch.no_grad(), self._te_context.first_pass():
-            return self._function(*self._layout.rebuild(tensors))
+        token = _RECORDING_WITHOUT_OUTPUT.set(True)
+        try:
+            with torch.no_grad(), self._te_context.first_pass():
+                return self._function(*self._layout.rebuild(tensors))
+        finally:
+            _RECORDING_WITHOUT_OUTPUT.reset(token)
 
     def release(self, outputs: tuple) -> None:
         """Free the output storages; tensors and views over them stay valid handles."""
