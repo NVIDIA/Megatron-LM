@@ -75,12 +75,23 @@ def test_frozen_fused_linear_computes_input_grad(distributed_setup):
     assert x.grad is not None
 
 
+def _make_microbatches(distributed_setup, num_microbatches):
+    device = distributed_setup.device
+    torch.manual_seed(5678 + distributed_setup.rank)
+    # Inputs require grad: a reentrant checkpoint produces no parameter gradients otherwise.
+    return [
+        (torch.randn(2, 16, device=device, requires_grad=True), torch.randn(2, 16, device=device))
+        for _ in range(num_microbatches)
+    ]
+
+
 @pytest.mark.parametrize("num_microbatches", [1, 3])
 @pytest.mark.parametrize("set_to_none", [True, False])
 def test_fused_wgrad_losses_match_unfused(distributed_setup, num_microbatches, set_to_none):
     device = distributed_setup.device
     world_size = distributed_setup.world_size
     mesh = init_device_mesh(device.type, (world_size,))
+    microbatches = _make_microbatches(distributed_setup, num_microbatches)
 
     def run_training(*, fuse):
         torch.manual_seed(1234)
@@ -91,17 +102,27 @@ def test_fused_wgrad_losses_match_unfused(distributed_setup, num_microbatches, s
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
                 fully_shard(layer, mesh=mesh, placements=_placements(), grad_scale=0.5)
-        return _train(model, context, distributed_setup, num_microbatches, set_to_none=set_to_none)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+        fully_shard_optimizer(optimizer)
+        return train_model(
+            model,
+            optimizer,
+            microbatches,
+            fsdp_context=context,
+            num_steps=4,
+            set_to_none=set_to_none,
+        )
 
-    unfused_baseline = run_training(fuse=False)
-    fused_result = run_training(fuse=True)
-    torch.testing.assert_close(fused_result, unfused_baseline, rtol=1e-5, atol=1e-5)
+    unfused_losses = run_training(fuse=False)
+    fused_losses = run_training(fuse=True)
+    torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
 def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
     device = distributed_setup.device
     world_size = distributed_setup.world_size
     mesh = init_device_mesh(device.type, (world_size,))
+    microbatches = _make_microbatches(distributed_setup, 3)
 
     def run_training(*, fuse):
         torch.manual_seed(1234)
@@ -111,11 +132,13 @@ def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
         )
         with fully_shard_context(FsdpContext(device=device)) as context:
             fully_shard(model, mesh=mesh, placements=_placements(), grad_scale=0.5)
-        return _train(model, context, distributed_setup, num_microbatches=3)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+        fully_shard_optimizer(optimizer)
+        return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
 
-    unfused_baseline = run_training(fuse=False)
-    fused_result = run_training(fuse=True)
-    torch.testing.assert_close(fused_result, unfused_baseline, rtol=1e-5, atol=1e-5)
+    unfused_losses = run_training(fuse=False)
+    fused_losses = run_training(fuse=True)
+    torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("use_reentrant", [False, True])
@@ -127,6 +150,7 @@ def test_checkpointed_fused_wgrad_matches_unfused(distributed_setup, use_reentra
     device = distributed_setup.device
     world_size = distributed_setup.world_size
     mesh = init_device_mesh(device.type, (world_size,))
+    microbatches = _make_microbatches(distributed_setup, 3)
 
     def run_training(*, fuse):
         torch.manual_seed(1234)
@@ -137,11 +161,13 @@ def test_checkpointed_fused_wgrad_matches_unfused(distributed_setup, use_reentra
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
                 fully_shard(layer, mesh=mesh, placements=_placements(), grad_scale=0.5)
-        return _train(model, context, distributed_setup, num_microbatches=3)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+        fully_shard_optimizer(optimizer)
+        return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
 
-    unfused_baseline = run_training(fuse=False)
-    fused_result = run_training(fuse=True)
-    torch.testing.assert_close(fused_result, unfused_baseline, rtol=1e-5, atol=1e-5)
+    unfused_losses = run_training(fuse=False)
+    fused_losses = run_training(fuse=True)
+    torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
 def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
@@ -150,6 +176,7 @@ def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
     if world_size < 4 or world_size % 2 != 0:
         pytest.skip("HSDP requires an even number of at least 4 ranks for a 2-D DP mesh.")
     mesh = init_device_mesh(device.type, (2, world_size // 2))
+    microbatches = _make_microbatches(distributed_setup, 3)
 
     def run_training(*, fuse):
         torch.manual_seed(1234)
@@ -160,11 +187,13 @@ def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
                 fully_shard(layer, mesh=mesh, placements=_hsdp_placements(), grad_scale=0.5)
-        return _train(model, context, distributed_setup, num_microbatches=3)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+        fully_shard_optimizer(optimizer)
+        return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
 
-    unfused_baseline = run_training(fuse=False)
-    fused_result = run_training(fuse=True)
-    torch.testing.assert_close(fused_result, unfused_baseline, rtol=1e-5, atol=1e-5)
+    unfused_losses = run_training(fuse=False)
+    fused_losses = run_training(fuse=True)
+    torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("num_microbatches", [1, 3])
@@ -172,6 +201,7 @@ def test_fused_wgrad_without_inner_reduction_matches_unfused(distributed_setup, 
     device = distributed_setup.device
     world_size = distributed_setup.world_size
     mesh = init_device_mesh(device.type, (world_size, 1))
+    microbatches = _make_microbatches(distributed_setup, num_microbatches)
 
     def run_training(*, fuse):
         torch.manual_seed(1234)
@@ -182,30 +212,13 @@ def test_fused_wgrad_without_inner_reduction_matches_unfused(distributed_setup, 
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
                 fully_shard(layer, mesh=mesh, placements=_hsdp_placements(), grad_scale=0.5)
-        return _train(model, context, distributed_setup, num_microbatches=num_microbatches)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+        fully_shard_optimizer(optimizer)
+        return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
 
-    unfused_baseline = run_training(fuse=False)
-    fused_result = run_training(fuse=True)
-    torch.testing.assert_close(fused_result, unfused_baseline, rtol=1e-5, atol=1e-5)
-
-
-def _train(model, context, distributed_setup, num_microbatches, *, set_to_none=True):
-    device = distributed_setup.device
-    torch.manual_seed(5678 + distributed_setup.rank)
-    # Inputs require grad: a reentrant checkpoint produces no parameter gradients otherwise.
-    microbatches = [
-        (torch.randn(2, 16, device=device, requires_grad=True), torch.randn(2, 16, device=device))
-        for _ in range(num_microbatches)
-    ]
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
-    fully_shard_optimizer(optimizer)
-
-    losses = train_model(
-        model, optimizer, microbatches, fsdp_context=context, num_steps=4, set_to_none=set_to_none
-    )
-    # The row-atomic layout can place a whole parameter on one rank, which full_tensor()
-    # rejects. Both runs share one layout, so compare local shards.
-    return torch.stack(losses), [p.to_local().detach() for p in model.parameters()]
+    unfused_losses = run_training(fuse=False)
+    fused_losses = run_training(fuse=True)
+    torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("placement", [Shard(0), Replicate()], ids=["sharded", "replicated"])
