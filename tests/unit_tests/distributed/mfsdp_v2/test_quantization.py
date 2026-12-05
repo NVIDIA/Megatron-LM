@@ -272,7 +272,7 @@ def test_mxfp8_mlp_training_matches_reference(
                     mode=(
                         GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                         if index == num_microbatches - 1
-                        else GradientFinalizationMode.SKIP_OUTER
+                        else GradientFinalizationMode.REDUCE_INNER_ONLY
                     )
                 ):
                     with te.autocast(recipe=recipe):
