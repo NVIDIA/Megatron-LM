@@ -230,6 +230,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "mlp_chunks_for_prefill": 1,
     "mlp_chunks_for_training": 1,
     "moe_apply_probs_on_input": False,
+    "moe_combine_in_fp32": False,
     "moe_aux_loss_coeff": 0.0,
     "moe_deepep_num_sms": None,
     "moe_enable_deepep": False,

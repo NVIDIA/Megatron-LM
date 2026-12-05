@@ -1069,7 +1069,9 @@ def test_alltoall_combine_postprocess_releases_router_probs():
     the rest of backward). The combined output is unchanged.
     """
     dispatcher = object.__new__(MoEAlltoAllTokenDispatcher)
-    dispatcher.config = SimpleNamespace(moe_permute_fusion=False, moe_ep_invariant_combine=False)
+    dispatcher.config = SimpleNamespace(
+        moe_permute_fusion=False, moe_ep_invariant_combine=False, moe_combine_in_fp32=False
+    )
     dispatcher.drop_and_pad = False
     dispatcher.batch_invariant_inverse_permutation_mapping = None
     dispatcher.shared_experts = None
@@ -1093,6 +1095,178 @@ def test_alltoall_combine_postprocess_releases_router_probs():
     torch.testing.assert_close(output, expected)
     assert dispatcher.probs is None
     assert probs_ref() is None, "the router probs (and their graph) are still referenced"
+
+
+def test_moe_combine_in_fp32_config_validation():
+    """Validate TransformerConfig constraints for moe_combine_in_fp32."""
+    valid_cfg = TransformerConfig(
+        num_layers=1,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_router_dtype="fp32",
+        moe_token_dispatcher_type="alltoall",
+        moe_permute_fusion=False,
+        moe_combine_in_fp32=True,
+    )
+    assert valid_cfg.moe_combine_in_fp32 is True
+
+    invalid_cases = [
+        ({"moe_router_dtype": None}, "moe_router_dtype='fp32'"),
+        ({"moe_router_dtype": "fp64"}, "moe_router_dtype='fp32'"),
+        ({"moe_token_dispatcher_type": "allgather"}, "moe_token_dispatcher_type='alltoall'"),
+        ({"moe_token_dispatcher_type": "flex"}, "moe_token_dispatcher_type='alltoall'"),
+        ({"moe_permute_fusion": True}, "moe_permute_fusion"),
+        ({"moe_apply_probs_on_input": True}, "moe_apply_probs_on_input"),
+        ({"use_transformer_engine_op_fuser": True}, "use_transformer_engine_op_fuser"),
+        (
+            {"moe_training_matches_inference": True},
+            "moe_training_matches_inference is incompatible with moe_combine_in_fp32",
+        ),
+    ]
+    for overrides, expected_error in invalid_cases:
+        kwargs = {
+            "num_layers": 1,
+            "hidden_size": 32,
+            "num_attention_heads": 4,
+            "num_moe_experts": 4,
+            "moe_router_dtype": "fp32",
+            "moe_token_dispatcher_type": "alltoall",
+            "moe_permute_fusion": False,
+            "moe_combine_in_fp32": True,
+            **overrides,
+        }
+        with pytest.raises(ValueError, match=expected_error):
+            TransformerConfig(**kwargs)
+
+
+def test_alltoall_combine_postprocess_moe_combine_in_fp32():
+    """combine_postprocess weights BF16 expert outputs by FP32 probs and accumulates in FP32
+    before a single final cast back to BF16, while still releasing router probs afterwards.
+    """
+    dispatcher = object.__new__(MoEAlltoAllTokenDispatcher)
+    dispatcher.config = SimpleNamespace(
+        moe_permute_fusion=False, moe_ep_invariant_combine=False, moe_combine_in_fp32=True
+    )
+    dispatcher.drop_and_pad = False
+    dispatcher.batch_invariant_inverse_permutation_mapping = None
+    dispatcher.shared_experts = None
+
+    num_tokens, hidden, num_experts = 2, 4, 3
+    dispatcher.hidden_shape = torch.Size([num_tokens, 1, hidden])
+    dispatcher.hidden_shape_before_permute = torch.Size([num_tokens, hidden])
+    dispatcher.routing_map = torch.ones(num_tokens, num_experts, dtype=torch.bool)
+    # Permuted order matches routing_map.T: (e0, t0..1), (e1, t0..1), (e2, t0..1).
+    dispatcher.reversed_local_input_permutation_mapping = torch.tensor([0, 1, 0, 1, 0, 1])
+
+    # Craft expert outputs where BF16 sequential accumulation loses the +0.25 residual
+    # (1024.0 + 0.25 -> 1024.0 in BF16, then - 1024.0 -> 0.0), whereas FP32 preserves it.
+    permuted_data = torch.tensor(
+        [
+            [1024.0, 2.0, -3.0, 0.5],
+            [512.0, -1.5, 4.0, 0.25],
+            [0.25, 0.5, 1.25, -0.75],
+            [0.125, 3.0, -0.5, 2.0],
+            [-1024.0, 1.0, 2.0, 1.5],
+            [-512.0, 2.5, -1.0, 0.75],
+        ],
+        dtype=torch.bfloat16,
+    )
+    permuted = permuted_data.clone().detach().requires_grad_(True)
+
+    probs_data = torch.tensor(
+        [
+            [0.33333334, 0.5, 0.33333334],
+            [0.25, 0.6, 0.15],
+        ],
+        dtype=torch.float32,
+    )
+    probs = probs_data.clone().detach().requires_grad_(True)
+    dispatcher.probs = probs
+
+    output = dispatcher.combine_postprocess(permuted)
+
+    # Reference FP32 weighted sum followed by a single cast back to BF16.
+    ref_permuted = permuted_data.detach().clone().requires_grad_(True)
+    ref_probs = probs_data.detach().clone().requires_grad_(True)
+    permuted_probs = ref_probs.T.contiguous().masked_select(dispatcher.routing_map.T.contiguous())
+    ref_weighted = ref_permuted.float() * permuted_probs.unsqueeze(-1)
+    ref_sum = torch.zeros(num_tokens, hidden, dtype=torch.float32)
+    ref_sum.index_add_(0, dispatcher.reversed_local_input_permutation_mapping, ref_weighted)
+    expected = ref_sum.to(torch.bfloat16).view(num_tokens, 1, hidden)
+
+    assert output.dtype == torch.bfloat16
+    assert torch.equal(output, expected)
+    # Confirm FP32 accumulation preserves small residuals that BF16 accumulation drops.
+    assert output[0, 0, 0].item() == pytest.approx(0.125)
+    assert dispatcher.probs is None
+
+    output.float().sum().backward()
+    expected.float().sum().backward()
+    torch.testing.assert_close(permuted.grad, ref_permuted.grad)
+    torch.testing.assert_close(probs.grad, ref_probs.grad)
+
+
+def test_alltoall_combine_postprocess_moe_combine_in_fp32_drop_and_pad():
+    """combine_postprocess applies FP32 router weights correctly in drop_and_pad mode."""
+    dispatcher = object.__new__(MoEAlltoAllTokenDispatcher)
+    dispatcher.config = SimpleNamespace(
+        moe_permute_fusion=False, moe_ep_invariant_combine=False, moe_combine_in_fp32=True
+    )
+    dispatcher.drop_and_pad = True
+    dispatcher.batch_invariant_inverse_permutation_mapping = None
+    dispatcher.shared_experts = None
+
+    num_tokens, hidden, num_experts, capacity = 3, 4, 2, 2
+    dispatcher.hidden_shape = torch.Size([num_tokens, 1, hidden])
+    dispatcher.hidden_shape_before_permute = torch.Size([num_tokens, hidden])
+    dispatcher.routing_map = torch.tensor(
+        [
+            [True, False],
+            [True, True],
+            [False, True],
+        ],
+        dtype=torch.bool,
+    )
+    # Expert 0 receives tokens [0, 1]; expert 1 receives tokens [1, 2].
+    dispatcher.reversed_local_input_permutation_mapping = torch.tensor([0, 1, 1, 2])
+
+    permuted_data = torch.randn(num_experts * capacity, hidden, dtype=torch.bfloat16)
+    permuted = permuted_data.clone().detach().requires_grad_(True)
+    probs_data = torch.tensor(
+        [
+            [0.7, 0.0],
+            [0.3, 0.6],
+            [0.0, 0.8],
+        ],
+        dtype=torch.float32,
+    )
+    probs = probs_data.clone().detach().requires_grad_(True)
+    dispatcher.probs = probs
+
+    output = dispatcher.combine_postprocess(permuted)
+
+    ref_permuted = permuted_data.detach().clone().requires_grad_(True)
+    ref_probs = probs_data.detach().clone().requires_grad_(True)
+    selected_probs = torch.stack(
+        [ref_probs[0, 0], ref_probs[1, 0], ref_probs[1, 1], ref_probs[2, 1]]
+    )
+    ref_sum = torch.zeros(num_tokens, hidden, dtype=torch.float32)
+    ref_sum.index_add_(
+        0,
+        dispatcher.reversed_local_input_permutation_mapping,
+        ref_permuted.float() * selected_probs.unsqueeze(-1),
+    )
+    expected = ref_sum.to(torch.bfloat16).view(num_tokens, 1, hidden)
+
+    assert output.dtype == torch.bfloat16
+    assert torch.equal(output, expected)
+    assert dispatcher.probs is None
+
+    output.float().sum().backward()
+    expected.float().sum().backward()
+    torch.testing.assert_close(permuted.grad, ref_permuted.grad)
+    torch.testing.assert_close(probs.grad, ref_probs.grad)
 
 
 def test_hybridep_dropless_excludes_padding_rows(monkeypatch):
