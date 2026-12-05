@@ -1,6 +1,7 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
 import os
+import warnings
 from dataclasses import asdict, dataclass, field
 from typing import Optional, Tuple
 
@@ -106,13 +107,8 @@ class DistributedDataParallelConfig:
        perform the param all-gather in fp4."""
 
     reuse_grad_buf_for_mxfp8_param_ag: bool = False
-    """Stage MXFP8 parameter all-gathers in gradient storage. Enable only for the MXFP8
-    recipe with ``fp8_param_gather``, or for an FP4 model with ``fp4_param_gather`` whose
-    quant_recipe gives some linears MXFP8 params (fp8_quantization_recipe mxfp8 with
-    fp8_param). In the FP4 case only the buffers that hold MXFP8 params use gradient storage;
-    NVFP4 and high-precision buffers keep their own param buffer. Compact LayerWise also
-    receives into gradient storage whenever ``overlap_param_gather`` is enabled, even if this
-    field is False."""
+    """Deprecated and ignored. Parameter all-gather storage is selected automatically
+    from the communication format and the available buffers."""
 
     use_megatron_fsdp: bool = False
     """If true, use the FSDP code path for DDP."""
@@ -360,6 +356,13 @@ class DistributedDataParallelConfig:
         is checked by the training container and at DDP wrapper construction.
         Unresolved defaults are checked without requiring canonicalization first.
         """
+        if self.reuse_grad_buf_for_mxfp8_param_ag:
+            warnings.warn(
+                "reuse_grad_buf_for_mxfp8_param_ag is deprecated and ignored; "
+                "parameter all-gather storage is selected automatically.",
+                FutureWarning,
+                stacklevel=2,
+            )
         for name in (
             "data_parallel_sharding_strategy",
             "expert_data_parallel_sharding_strategy",

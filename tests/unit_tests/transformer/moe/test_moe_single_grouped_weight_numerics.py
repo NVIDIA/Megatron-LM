@@ -263,7 +263,6 @@ class TestMoESingleGroupedWeightNumerics:
             args.fp8 = "e4m3"
             args.fp8_recipe = "mxfp8"
             args.fp8_param_gather = primary_param_gather
-            args.reuse_grad_buf_for_mxfp8_param_ag = primary_param_gather
         elif precision == "nvfp4":
             args.fp4 = "e2m1"
             args.fp4_recipe = "nvfp4"
@@ -469,7 +468,7 @@ class TestMoESingleGroupedWeightNumerics:
     def run_one_mxfp8_overlap_train_step(self, args, model, optimizer, batch):
         model[0].zero_grad_buffer()
         optimizer.zero_grad()
-        if args.reuse_grad_buf_for_mxfp8_param_ag and args.overlap_param_gather:
+        if model[0].remove_forward_pre_hook_handles:
             optimizer.prepare_model_params_for_param_sync()
         model[0].set_is_first_microbatch()
         output = model[0].forward(
@@ -491,8 +490,7 @@ class TestMoESingleGroupedWeightNumerics:
         return loss.detach().float().cpu()
 
     def run_mxfp8_eval_step(self, args, model, optimizer, batch):
-        if args.reuse_grad_buf_for_mxfp8_param_ag and args.overlap_param_gather:
-            optimizer.prepare_model_params_for_param_sync()
+        optimizer.prepare_model_params_for_param_sync()
 
         model[0].disable_forward_pre_hook(param_sync=True)
         model[0].eval()
@@ -705,7 +703,17 @@ class TestMoESingleGroupedWeightNumerics:
 
     @pytest.mark.parametrize("precision", ["bf16", "nvfp4"])
     def test_single_grouped_weight_ddp_param_data_remap_data_ptr(self, precision):
-        """BF16/NVFP4 single grouped weights must alias DDP param_data after buffer setup."""
+        """BF16 grouped weights alias DDP storage; NVFP4 primary storage is rejected."""
+        if precision == "nvfp4":
+            with pytest.raises(ValueError, match="NVFP4 primary weights with single grouped"):
+                self.create_test_args(
+                    precision=precision,
+                    primary_param_gather=True,
+                    single_weight=True,
+                    gradient_accumulation_fusion=True,
+                    use_transformer_engine_op_fuser=True,
+                )
+            return
         _skip_if_unsupported(precision)
         self.run_remap_case(precision)
 
@@ -777,27 +785,22 @@ class TestMoESingleGroupedWeightNumerics:
 
         self.assert_all_ranks_passed(local_passed, local_error)
 
-    @pytest.mark.parametrize(
-        "precision",
-        [
-            "bf16",
-            "mxfp8",
-            pytest.param(
-                "nvfp4",
-                marks=pytest.mark.skip(
-                    reason=(
-                        "NVFP4 single grouped weights are not supported by the "
-                        "TransformerEngine native grouped-tensor path yet."
-                    )
-                ),
-            ),
-        ],
-    )
+    @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
     @pytest.mark.parametrize("gradient_accumulation_fusion", [False, True])
     def test_single_grouped_weight_parity_with_primary_param_gather(
         self, precision, gradient_accumulation_fusion, monkeypatch
     ):
         """Compare single vs discrete MoE weights with primary param gather enabled if applicable."""
+        if precision == "nvfp4":
+            with pytest.raises(ValueError, match="NVFP4 primary weights with single grouped"):
+                self.create_test_args(
+                    precision=precision,
+                    primary_param_gather=True,
+                    single_weight=True,
+                    gradient_accumulation_fusion=gradient_accumulation_fusion,
+                    use_transformer_engine_op_fuser=True,
+                )
+            return
         _skip_if_unsupported(precision)
         if precision == "bf16" and _bf16_grouped_mlp_fusion_supported():
             # Tolerance-based parity exercises the fused BF16 scale-gradient atomics.

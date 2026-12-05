@@ -9,6 +9,7 @@ from typing import Optional
 import torch
 
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
+from ..fp4_utils import validate_grouped_nvfp4_primary_weight
 from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
 from ..transformer.cuda_graphs import is_graph_capturing
@@ -119,27 +120,10 @@ class DistributedDataParallel(_BaseDataParallel):
                 "accumulation returns None."
             )
 
-        if ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
-            # With fp4_param_gather, the MXFP8 params are linears that the quant_recipe gives
-            # MXFP8 params in an FP4 model.
-            assert (
-                ddp_config.fp8_param_gather or ddp_config.fp4_param_gather
-            ), "Reuse grad buffer only when keeping params in MXFP8."
-            if ddp_config.grad_buffer_offload:
-                raise ValueError(
-                    "Gradient-buffer offload is incompatible with "
-                    "reuse_grad_buf_for_mxfp8_param_ag because parameters share gradient storage."
-                )
-
         if config.moe_virtual_expert_load_balance and config.fp8:
             if not ddp_config.fp8_param_gather:
                 raise ValueError(
                     "MoonEP with MXFP8 requires fp8_param_gather=True (--fp8-param-gather)."
-                )
-            if not ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
-                raise ValueError(
-                    "MoonEP with MXFP8 requires reuse_grad_buf_for_mxfp8_param_ag=True, which "
-                    "the training CLI sets for --fp8-recipe mxfp8 with --fp8-param-gather."
                 )
 
     def __init__(
@@ -222,6 +206,7 @@ class DistributedDataParallel(_BaseDataParallel):
         self.params_with_grad = []
         all_params = []
         for name, param in self.module.named_parameters():
+            validate_grouped_nvfp4_primary_weight(param, param_name=name)
             if not param.requires_grad:
                 continue
 
@@ -445,10 +430,13 @@ class DistributedDataParallel(_BaseDataParallel):
         # without use_distributed_optimizer.
         if self.ddp_config.overlap_param_gather:
             for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:
-                num_bucket_groups = len(bucket_groups)
+                gather_groups = [
+                    group for group in bucket_groups if group.param_sync_via_bucket_group
+                ]
+                num_bucket_groups = len(gather_groups)
                 for i in range(1, num_bucket_groups):
-                    bucket_groups[num_bucket_groups - i].next_param_gather_bucket_group = (
-                        bucket_groups[num_bucket_groups - i - 1]
+                    gather_groups[num_bucket_groups - i].next_param_gather_bucket_group = (
+                        gather_groups[num_bucket_groups - i - 1]
                     )
 
         # Set `previous_grad_reduce_bucket_group` so each bucket group can drain its predecessor's
@@ -477,6 +465,7 @@ class DistributedDataParallel(_BaseDataParallel):
                 ready_callback = (
                     _BucketParamReadyCallback(self, bucket_group)
                     if self.ddp_config.overlap_param_gather
+                    and bucket_group.param_sync_via_bucket_group
                     else None
                 )
                 for bucket in bucket_group.buckets:
@@ -613,6 +602,8 @@ class DistributedDataParallel(_BaseDataParallel):
 
     def _finish_param_sync_for_bucket_group(self, bucket_group):
         """Drain one bucket group's param all-gather and run its post-all-gather processing."""
+        if not bucket_group.param_sync_via_bucket_group:
+            return
         # If aligning param all-gather across pipeline stages, all-gather is dispatched
         # by start_param_sync calls in core/pipeline_parallelism/schedules.py.
         # If overlapping param all-gather with optimizer step, then all-gather has
@@ -683,11 +674,11 @@ class DistributedDataParallel(_BaseDataParallel):
         ``DistributedOptimizer`` pair) can sync only their own buckets without
         losing the post-processing that follows the collective.
 
-        Bucket groups that do not dispatch parameter sync through DDP are skipped:
-        their parameters are published by the owning optimizer (the compact LayerWise layout
-        without overlap or grad-buffer reuse gathers in ``allgather_params()``).
+        Replicated optimizer buffers have no parameter ownership shards and need no gather.
         """
         if not bucket_group.param_sync_via_bucket_group:
+            return
+        if bucket_group.param_gather_dispatched and bucket_group.param_gather_handle is None:
             return
         bucket_group.start_param_sync(force_sync=force_sync)
 
@@ -718,9 +709,11 @@ class DistributedDataParallel(_BaseDataParallel):
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             self._start_bucket_group_param_sync(bucket_group, force_sync=force_sync)
 
-    def reset_param_sync_dispatch_state(self):
-        """Mark DDP param all-gathers as not dispatched for the next forward pre-hook."""
-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+    def reset_param_sync_dispatch_state(self, bucket_groups=None):
+        """Mark newly staged groups as undispatched without resetting other optimizers' groups."""
+        if bucket_groups is None:
+            bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
+        for bucket_group in bucket_groups:
             # A non-None handle means the previous all-gather is still in flight. Resetting only
             # the dispatch flag would create the invalid state
             # `param_gather_dispatched=False, param_gather_handle!=None` and could dispatch a

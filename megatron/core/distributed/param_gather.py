@@ -35,17 +35,10 @@ def all_gather_v(
         slots = list(out[:total].split(sizes))
         if local.numel():
             slots[rank].copy_(local.detach())
+    if group.size() == 1:
+        return slots, None
     work = torch.distributed.all_gather(slots, slots[rank], group=group, async_op=async_op)
     return slots, work
-
-
-def _compact_param_gather_uses_grad_buffer(config) -> bool:
-    """Whether a compact LayerWise all-gather receives into ``bucket.grad_data``.
-
-    Configuring overlap selects gradient storage for all supported dtypes, even when the
-    call is forced synchronous. With overlap off, only the MXFP8 setting selects it.
-    """
-    return config.overlap_param_gather or config.reuse_grad_buf_for_mxfp8_param_ag
 
 
 def _layerwise_gather_sources(
@@ -103,7 +96,7 @@ def start_layerwise_param_gather(
     group: torch.distributed.ProcessGroup,
     quantized: bool,
     *,
-    grad_buffer: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
     async_op: bool = False,
 ) -> Tuple[Optional[List[torch.Tensor]], Optional[torch.distributed.Work]]:
     """Pack the local owner's parameters and start one gather per bucket or transport dtype."""
@@ -117,5 +110,4 @@ def start_layerwise_param_gather(
         first = next(params[0] for params in params_by_rank if params)
         dtype = torch.bfloat16 if quantized else first.dtype
         local = torch.empty(0, device=first.device, dtype=dtype)
-    out = grad_buffer.view(local.dtype) if grad_buffer is not None else None
     return all_gather_v(local, sizes, group, out=out, async_op=async_op)

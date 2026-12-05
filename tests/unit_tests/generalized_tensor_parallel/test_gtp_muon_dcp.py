@@ -262,16 +262,13 @@ class TestGTPMuonDCP:
         model_parallel_cuda_manual_seed(2)
         # _initialize_native_fp8_moe_model's dims are already sized as multiples of the MXFP8
         # block (32) times gtp_remat_size, so GTP_remat padding is a no-op here.
-        # MXFP8 params can't be aliased into the DDP param buffer (replace_raw_data unsupported);
-        # the production native-FP8 path sets reuse_grad_buf_for_mxfp8_param_ag to skip that
-        # aliasing. The shared harness builds its own mock args, so wrap init_basic_mock_args to
-        # flip the flags before the DDP config is built from them.
+        # Native MXFP8 parameters keep TE storage and use automatically resolved BF16 gather
+        # staging. The shared harness builds mock args, so enable native FP8 before DDP setup.
         _orig_init_args = _dc_utils.init_basic_mock_args
 
         def _init_args_fp8(args, tp, pp, bf16=True):
             _orig_init_args(args, tp, pp, bf16=bf16)
             args.fp8_param_gather = True
-            args.reuse_grad_buf_for_mxfp8_param_ag = True
             return args
 
         init_fn = partial(_initialize_native_fp8_moe_model, use_te=True, use_grouped_mlp=False)

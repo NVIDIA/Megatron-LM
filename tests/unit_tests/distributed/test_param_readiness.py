@@ -29,6 +29,8 @@ from megatron.core.utils import PARAM_READY_CALLBACK_ATTR, ensure_params_ready
 
 
 class _FakeBucketGroup:
+    param_sync_via_bucket_group = True
+
     def __init__(self):
         self.finished = []
         self.param_gather_dispatched = False

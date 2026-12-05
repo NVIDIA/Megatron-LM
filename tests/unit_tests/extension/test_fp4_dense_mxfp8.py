@@ -26,10 +26,7 @@ from megatron.core.fp8_utils import is_mxfp8tensor
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.optimizer import OptimizerConfig
-from megatron.core.optimizer.distrib_optimizer import (
-    DistributedOptimizer,
-    _check_reuse_grad_buf_config,
-)
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.quant_config import MatchContext, RecipeConfig
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -139,30 +136,25 @@ class TestParamStorageFollowsModelInit:
         assert stored is (fp8_param and (stores_quantized_weights or not follows))
 
 
-class TestReuseGradBufForFp4ParamGather:
-    """The MXFP8 params of an FP4 model may reuse the grad buffer for their all-gather."""
+class TestDeprecatedReuseGradBufConfig:
+    """The legacy field remains accepted but cannot select storage or restrict recipes."""
 
-    @staticmethod
-    def _validate(**overrides):
+    @pytest.mark.parametrize("legacy_reuse", [False, True])
+    @pytest.mark.parametrize("param_gather", [None, "fp8_param_gather", "fp4_param_gather"])
+    def test_accepts_legacy_value(self, legacy_reuse, param_gather):
+        overrides = {} if param_gather is None else {param_gather: True}
         ddp_config = DistributedDataParallelConfig(
-            use_distributed_optimizer=True, reuse_grad_buf_for_mxfp8_param_ag=True, **overrides
+            use_distributed_optimizer=True,
+            reuse_grad_buf_for_mxfp8_param_ag=legacy_reuse,
+            **overrides,
         )
         model_config = TransformerConfig(num_layers=1, hidden_size=64, num_attention_heads=4)
         DistributedDataParallel._validate_config(model_config, ddp_config)
-        return ddp_config
-
-    @pytest.mark.parametrize("param_gather", ["fp8_param_gather", "fp4_param_gather"])
-    def test_accepts_quantized_param_gather(self, param_gather):
-        assert self._validate(**{param_gather: True}).reuse_grad_buf_for_mxfp8_param_ag
-
-    def test_rejects_high_precision_params(self):
-        with pytest.raises(AssertionError, match="Reuse grad buffer only"):
-            self._validate()
+        assert ddp_config.reuse_grad_buf_for_mxfp8_param_ag is legacy_reuse
 
 
-class TestReuseGradBufWithPrecisionAwareOptimizer:
-    """The grad-buffer param all-gather stages FP32 main params that the distributed optimizer
-    does not keep when the precision-aware optimizer holds them."""
+class TestParamStagingWithPrecisionAwareOptimizer:
+    """Staging needs accessible masters even when MXFP8 comes from a module override."""
 
     @staticmethod
     def _optimizer_config(**overrides):
@@ -191,31 +183,66 @@ class TestReuseGradBufWithPrecisionAwareOptimizer:
             ddp_config=ddp_config, use_torch_fsdp2=False, ckpt_format="torch_dist"
         )
 
-    @pytest.mark.parametrize("fp8_recipe", [None, "delayed"])
-    def test_rejects_fp4_run(self, fp8_recipe):
-        """FP4 runs have no FP8 recipe (or the default delayed one) for the optimizer."""
+    @pytest.mark.parametrize("legacy_reuse", [False, True])
+    @pytest.mark.parametrize("fp8_recipe", [None, "delayed", "mxfp8"])
+    def test_config_defers_to_actual_buffer_storage(self, fp8_recipe, legacy_reuse):
+        """Global FP4 settings cannot distinguish native NVFP4 from mixed MXFP8 storage."""
         config = self._optimizer_config(fp8_recipe=fp8_recipe)
-        assert config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
-        with pytest.raises(ValueError, match="reuse_grad_buf_for_mxfp8_param_ag is not supported"):
-            self._validate_run(config, self._ddp_config())
+        self._validate_run(config, self._ddp_config(reuse_grad_buf_for_mxfp8_param_ag=legacy_reuse))
 
-    def test_accepts_mxfp8_recipe_with_fp32_main_params(self):
-        config = self._optimizer_config(fp8_recipe="mxfp8")
-        assert not config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
-        self._validate_run(config, self._ddp_config(fp4_param_gather=False, fp8_param_gather=True))
+    @pytest.mark.parametrize("legacy_values", [(False, False), (True, False), (False, True)])
+    @pytest.mark.parametrize("requires_staging", [False, True])
+    @pytest.mark.parametrize("external_masters", [False, True])
+    @pytest.mark.parametrize("overlap_optimizer_step", [False, True])
+    def test_constructor_checks_actual_staging_capabilities(
+        self, monkeypatch, legacy_values, requires_staging, external_masters, overlap_optimizer_step
+    ):
+        import megatron.core.optimizer.distrib_optimizer as distrib_optimizer
 
-    def test_accepts_without_reuse(self):
-        config = self._optimizer_config()
-        self._validate_run(config, self._ddp_config(reuse_grad_buf_for_mxfp8_param_ag=False))
+        class LayoutConstructionReached(Exception):
+            """Stop after capability validation, before allocating optimizer shards."""
 
-    def test_copy_to_param_buffer_raises(self):
-        """Direct Megatron-Core users that skip the config validation get a clear error before
-        any None main param is copied."""
-        optimizer = SimpleNamespace(
-            ddp_config=self._ddp_config(), config=self._optimizer_config(fp8_recipe=None)
+        def begin_layout(_):
+            raise LayoutConstructionReached
+
+        # Exercise the real constructor guard without allocating unrelated GPU optimizer state.
+        monkeypatch.setattr(
+            distrib_optimizer.MixedPrecisionOptimizer, "__init__", lambda *args, **kwargs: None
         )
-        with pytest.raises(NotImplementedError, match="precision-aware optimizer"):
-            DistributedOptimizer._copy_main_params_to_param_buffer(optimizer)
+        monkeypatch.setattr(distrib_optimizer, "has_config_logger_enabled", lambda _: False)
+        monkeypatch.setattr(
+            distrib_optimizer, "get_model_config", lambda _: SimpleNamespace(cuda_graph_impl="none")
+        )
+        monkeypatch.setattr(distrib_optimizer, "partition_buckets", begin_layout)
+        ddp_reuse, optimizer_reuse = legacy_values
+        config = self._optimizer_config(
+            fp8_recipe="mxfp8" if external_masters else None,
+            overlap_param_gather_with_optimizer_step=overlap_optimizer_step,
+            reuse_grad_buf_for_mxfp8_param_ag=optimizer_reuse,
+        )
+        ddp_config = self._ddp_config(reuse_grad_buf_for_mxfp8_param_ag=ddp_reuse)
+        buffer = SimpleNamespace(requires_param_staging=requires_staging)
+        if requires_staging and not external_masters:
+            expectation = pytest.raises(ValueError, match="requires accessible FP32 master weights")
+        elif requires_staging and overlap_optimizer_step:
+            expectation = pytest.raises(
+                ValueError, match="overlap_param_gather_with_optimizer_step"
+            )
+        else:
+            expectation = pytest.raises(LayoutConstructionReached)
+        with expectation:
+            DistributedOptimizer(
+                optimizer=SimpleNamespace(),
+                config=config,
+                grad_scaler=None,
+                init_state_fn=lambda _: None,
+                model_chunks=[SimpleNamespace(ddp_config=ddp_config)],
+                per_model_buffers={0: [buffer]},
+                data_parallel_group=None,
+                data_parallel_group_gloo=None,
+                data_parallel_group_idx=0,
+                distributed_optimizer_instance_id=0,
+            )
 
 
 @pytest.mark.internal
@@ -338,31 +365,6 @@ class TestFp4DenseMxfp8Model:
         for name, module in self._dense_linears(model).items():
             assert module.fp8_meta["recipe"].mxfp8(), name
             assert module.weight.grad is not None or hasattr(module.weight, "main_grad"), name
-
-
-class TestReuseGradBufConfigMismatch:
-    """DDP reusing the grad buffer for the MXFP8 param all-gather needs the optimizer to stage its
-    main params there too; a mismatch is rejected when the optimizer is built."""
-
-    @staticmethod
-    def _ddp_config(reuse):
-        return DistributedDataParallelConfig(
-            use_distributed_optimizer=True,
-            fp4_param_gather=True,
-            reuse_grad_buf_for_mxfp8_param_ag=reuse,
-        )
-
-    def test_rejects_ddp_reuse_without_optimizer_reuse(self):
-        with pytest.raises(ValueError, match="OptimizerConfig.reuse_grad_buf_for_mxfp8_param_ag"):
-            _check_reuse_grad_buf_config(
-                self._ddp_config(True), SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=False)
-            )
-
-    @pytest.mark.parametrize("reuse", [False, True])
-    def test_accepts_matching_settings(self, reuse):
-        _check_reuse_grad_buf_config(
-            self._ddp_config(reuse), SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=reuse)
-        )
 
 
 class TestDpZeroCheckpointLayout:

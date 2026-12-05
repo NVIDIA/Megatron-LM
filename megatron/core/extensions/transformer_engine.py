@@ -3274,6 +3274,17 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
             )
 
             with init_quant_context, init_gtp_remat_context as output_size:
+                # Resolve per-module overrides before checking primary storage. A model
+                # with NVFP4 dense layers can have BF16 or MXFP8 grouped experts.
+                if (
+                    extra_kwargs.get("single_grouped_weight", False)
+                    and FP8GlobalStateManager.with_fp8_parameters()
+                    and FP8GlobalStateManager.get_fp8_recipe().nvfp4()
+                ):
+                    raise ValueError(
+                        f"{name or type(self).__name__}.weight: NVFP4 primary weights with "
+                        "single grouped weights are not supported yet."
+                    )
                 super().__init__(
                     num_gemms=num_gemms + num_virtual_experts,
                     in_features=input_size,

@@ -426,7 +426,7 @@ class TestTEWrappers:
     def test_fp4_model_mxfp8_linear_replays(self, fp8_param):
         """A non-expert linear of an FP4 model that quant_recipe runs in MXFP8 inside the NVFP4
         autocast (examples/quantization/fp4_experts_mxfp8_other_linears.yaml)."""
-        from megatron.core.fp4_utils import get_fp4_context
+        from megatron.core.fp4_utils import get_fp4_context, validate_grouped_nvfp4_primary_weight
         from megatron.core.quantization.quant_config import RecipeConfig
 
         training_recipe = {"fp8_quantization_recipe": "mxfp8"}
@@ -467,6 +467,11 @@ class TestTEWrappers:
                 self.linear = module
 
             def forward(self, x):
+                # The actual-primary guard must preserve supported BF16/MXFP8 weights inside
+                # an FP4 model; rejection is restricted to grouped NVFP4 primary storage.
+                validate_grouped_nvfp4_primary_weight(
+                    self.linear.weight, param_name="linear.weight"
+                )
                 with get_fp4_context(config):
                     return self.linear(x)[0]
 

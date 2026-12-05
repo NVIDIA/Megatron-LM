@@ -1578,7 +1578,10 @@ def test_layer_wise_param_layout_cli(monkeypatch, layout):
 
 
 @pytest.mark.parametrize("param_gather,step_overlap", [(True, True), (True, False), (False, True)])
-def test_mxfp8_param_gather_optimizer_step_overlap(monkeypatch, param_gather, step_overlap):
+@pytest.mark.parametrize("legacy_reuse", [False, True])
+def test_legacy_reuse_parsing_defers_to_resolved_storage(
+    monkeypatch, param_gather, step_overlap, legacy_reuse
+):
     args = _minimal_training_args(monkeypatch)
     args.optimizer = "adam"
     args.use_distributed_optimizer = True
@@ -1586,19 +1589,15 @@ def test_mxfp8_param_gather_optimizer_step_overlap(monkeypatch, param_gather, st
     args.fp8 = "e4m3"
     args.fp8_recipe = "mxfp8"
     args.fp8_param_gather = param_gather
+    args.reuse_grad_buf_for_mxfp8_param_ag = legacy_reuse
     args.overlap_grad_reduce = True
     args.overlap_param_gather = True
     args.overlap_param_gather_with_optimizer_step = step_overlap
 
-    if param_gather and step_overlap:
-        message = (
-            r"--overlap-param-gather-with-optimizer-step.*--fp8-recipe mxfp8.*--fp8-param-gather"
-        )
-        with pytest.raises(ValueError, match=message):
-            validate_args(args)
-    else:
-        validate_args(args)
-        assert args.reuse_grad_buf_for_mxfp8_param_ag is param_gather
+    validate_args(args)
+    # Recipe overrides are resolved when parameters are built. The optimizer checks its
+    # actual staging buffers before allowing optimizer-step overlap; parsing is no policy.
+    assert args.reuse_grad_buf_for_mxfp8_param_ag is legacy_reuse
 
 
 @pytest.mark.parametrize("optimizer", ["adam", "sgd", "muon", "dist_muon"])

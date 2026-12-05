@@ -316,6 +316,43 @@ class TestLayerWiseOptimizer:
         assert any(not torch.equal(p, b) for p, b in zip(model.parameters(), before))
         _assert_replicas_equal(model)
 
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
+    def test_pure_layerwise_explicit_publication_resets_completed_gathers(self, param_layout):
+        """No scalar DistOpt may reset LayerWise dispatch on behalf of a newly restored master."""
+
+        class MatricesOnly(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([nn.Linear(16, 16, bias=False) for _ in range(3)])
+
+            def forward(self, x):
+                for layer in self.layers:
+                    x = layer(x)
+                return x
+
+        model, optimizer, _ = _create(
+            MatricesOnly, param_layout=param_layout, overlap_param_gather=True
+        )
+        layerwise = _layer_wise(optimizer)
+        assert all(
+            getattr(param, 'is_managed_by_layer_wise_optimizer', False)
+            for param in model.parameters()
+        )
+        for update in range(3):
+            for child in layerwise.chained_optimizers:
+                for main_group in child.fp32_from_float16_groups:
+                    for master in main_group:
+                        master.data.fill_(torch.distributed.get_rank() + update + 1)
+            layerwise.quantize_and_sync_model_params_from_main_params()
+            model.start_param_sync(force_sync=True)
+            for owner, params in enumerate(layerwise.dp_cp_params_list):
+                for param in params:
+                    expected = torch.full_like(param, owner + update + 1)
+                    assert torch.equal(param.detach().view(torch.uint8), expected.view(torch.uint8))
+            for group in model.bucket_groups:
+                assert group.param_gather_dispatched and group.param_gather_handle is None
+
     @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
     def test_frozen_stage_builds_an_optimizer(self, param_layout):
         """A pipeline stage whose params are all frozen has no routing tags; building the
@@ -570,7 +607,7 @@ class TestLayerWiseOptimizer:
         assert model.ddp_config.use_distributed_optimizer
         if param_layout == 'compact':
             assert layer_wise.param_layout == 'compact'
-            assert layer_wise.layerwise_param_sync_via_bucket_group == overlap
+            assert layer_wise.layerwise_param_sync_via_bucket_group
             for buffer in model.buffers + model.expert_parallel_buffers:
                 is_layer_wise = getattr(
                     buffer.params[0], 'is_managed_by_layer_wise_optimizer', False
@@ -587,8 +624,8 @@ class TestLayerWiseOptimizer:
                 }
                 assert len(owners) == 1, "A bucket group mixes LayerWise and DistOpt buckets"
                 if owners.pop():
-                    # Without overlap the optimizer gathers the LayerWise params after its step.
-                    assert bucket_group.param_sync_via_bucket_group == overlap
+                    # Compact storage selection does not change DDP ownership of the gather.
+                    assert bucket_group.param_sync_via_bucket_group
         _assert_trains_like_reference(model, optimizer, steps=3)
 
     def test_all_reduce_training_replays_bit_exact(self):

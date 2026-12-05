@@ -15,6 +15,7 @@ from megatron.core.models.mimo.optimizer import (
     _optimizer_config_for_module,
     get_mimo_optimizer,
 )
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer import MixedPrecisionOptimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 
@@ -107,32 +108,32 @@ def test_mimo_optimizer_exposes_inner_optimizers_to_stock_train_loop():
     assert optimizers == [dense, expert, standalone_optimizer]
 
 
-def test_encoder_optimizer_uses_nonoverlapped_mxfp8_param_copy():
-    global_config = OptimizerConfig(
-        fp8_recipe='mxfp8', reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True
-    )
+def test_encoder_optimizer_stages_using_its_module_ddp_overlap():
+    global_config = OptimizerConfig(fp8_recipe='mxfp8', overlap_param_gather=True)
     module = SimpleNamespace(ddp_config=SimpleNamespace(overlap_param_gather=False))
     module_config = _optimizer_config_for_module(global_config, module)
     assert module_config is not global_config
-    assert global_config.reuse_grad_buf_for_mxfp8_param_ag
     assert global_config.overlap_param_gather
-    assert module_config.reuse_grad_buf_for_mxfp8_param_ag
     assert not module_config.overlap_param_gather
     optimizer = SimpleNamespace(
         config=module_config,
+        ddp_config=module.ddp_config,
         timers=None,
         is_stub_optimizer=False,
         optimizer=MagicMock(),
         _copy_main_params_to_model_params=MagicMock(),
-        _copy_main_params_to_param_buffer=MagicMock(),
         # step_with_ready_grads calls this hook on the real class; the stub has
         # to carry it too, even though this test is about the copy path.
         _post_optimizer_step=MagicMock(),
     )
 
+    optimizer._stage_model_params_after_step = (
+        DistributedOptimizer._stage_model_params_after_step.__get__(optimizer)
+    )
     assert MixedPrecisionOptimizer.step_with_ready_grads(optimizer)
-    optimizer._copy_main_params_to_model_params.assert_not_called()
-    optimizer._copy_main_params_to_param_buffer.assert_called_once_with()
+    optimizer._copy_main_params_to_model_params.assert_called_once_with(
+        stage_bf16=True, reset_dispatch=True
+    )
 
 
 def test_optimizer_config_rejects_module_without_ddp_config():
