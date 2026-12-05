@@ -17,6 +17,7 @@ _REPO_ROOT = os.path.join(os.path.dirname(__file__), '..', '..', '..', '..')
 sys.path.insert(0, os.path.join(_REPO_ROOT, 'tools', 'checkpoint'))
 
 from saver_base import MegatronCheckpointSaverBase
+from utils import _ConverterFakeProcessGroup
 
 
 def test_target_derived_weight_shard_args_are_not_loaded_from_source_checkpoint():
@@ -124,7 +125,11 @@ def test_receive_lm_updates_vocab_before_model_construction(
 
     schema.set.side_effect = copy_embeddings
     monkeypatch.setattr(mpu, 'set_pipeline_model_parallel_rank', lambda rank: None)
+    # The converter installs a fake pipeline group whose rank receive_lm sets per stage.
+    fake_pp_group = _ConverterFakeProcessGroup(rank=-1, size=1)
+    monkeypatch.setattr(mpu, "_PIPELINE_MODEL_PARALLEL_GROUP", fake_pp_group)
     saver.receive_lm(schema)
+    assert fake_pp_group.rank() == 0
 
     weights = torch.cat(saver.models[0][0])
     preserved_rows = min(source_vocab, expected_vocab)
