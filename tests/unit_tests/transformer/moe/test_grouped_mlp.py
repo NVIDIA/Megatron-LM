@@ -29,7 +29,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 from megatron.training.arguments import _add_network_size_args, parse_args
 from megatron.training.initialize import _set_random_seed
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, te_reads_legacy_grouped_env
 
 
 def test_op_fuser_transformer_config_args_are_exposed():
@@ -428,6 +428,7 @@ def test_fused_forward_caches_ops_and_forwards_expected_arguments(fc2_bias):
     # reads `moe_token_dispatcher_type` and `moe_flex_dispatcher_backend` after the
     # `moe_router_padding_for_quantization` short-circuit fails.
     module.config = SimpleNamespace(
+        deterministic_mode=False,
         fp8=False,
         fp4=False,
         moe_router_padding_for_quantization=False,
@@ -564,6 +565,7 @@ def _make_precision_fused_forward_module(monkeypatch, *, fc2_bias=False):
     module.config = SimpleNamespace(
         fp8="e4m3",
         fp4=False,
+        deterministic_mode=False,
         moe_router_padding_for_quantization=True,
         moe_use_grouped_tensor=True,
         moe_paged_stash=False,
@@ -692,6 +694,132 @@ def test_apply_bias_returns_input_unchanged_when_bias_is_none():
     )
 
     assert output is intermediate
+
+
+def _fused_forward_shell(config, fused_ops, use_bias):
+    """A TEGroupedMLP with only the state `_fused_forward` reads."""
+    module = TEGroupedMLP.__new__(TEGroupedMLP)
+    module.config = config
+    module._use_grouped_tensor = True
+    module._fused_ops = (fused_ops,)
+    module.linear_fc1 = SimpleNamespace(te_quant_params=None, training=True)
+    module.linear_fc2 = SimpleNamespace(use_bias=use_bias, te_quant_params=None, training=True)
+    return module
+
+
+@pytest.mark.parametrize("global_mode", [False, True])
+@pytest.mark.parametrize("use_bias", [False, True])
+@pytest.mark.parametrize("unsupported", [None, "output_buffer", "mxfp8_combine_bwd"])
+def test_deterministic_fused_forward_probability_gradients(global_mode, use_bias, unsupported):
+    """The real dispatch method moves probability gradients outside the fused activation."""
+    seen = []
+    bias = 3.0 if use_bias else 0.0
+
+    def fused_ops(hidden, _tokens, probabilities, _fc2_tokens, *bias_scale, **_kwargs):
+        seen.extend(value.detach().clone() for value in (probabilities, *bias_scale))
+        output = hidden.square() + 1
+        # Stand-in for FC2's scaled bias: a constant bias times the per-token scale.
+        for scale in bias_scale:
+            output = output + bias * scale.unsqueeze(-1)
+        return output
+
+    module = _fused_forward_shell(
+        SimpleNamespace(
+            deterministic_mode=True,
+            fp8=False,
+            fp4=False,
+            moe_router_padding_for_quantization=True,
+            moe_paged_stash=False,
+            moe_combine_bwd_dtype="mxfp8" if unsupported == "mxfp8_combine_bwd" else "bf16",
+        ),
+        fused_ops,
+        use_bias=use_bias,
+    )
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4).requires_grad_()
+    probabilities = torch.tensor([0.25, 0.75], requires_grad=True)
+    kwargs = {"output_buffer": torch.empty_like(hidden)} if unsupported == "output_buffer" else {}
+    prior = torch.are_deterministic_algorithms_enabled()
+    prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    results = []
+    try:
+        torch.use_deterministic_algorithms(global_mode)
+        if unsupported is not None:
+            message = {
+                "output_buffer": "zero-copy",
+                "mxfp8_combine_bwd": "moe_combine_bwd_dtype='bf16'",
+            }[unsupported]
+            with pytest.raises(RuntimeError, match=message):
+                TEGroupedMLP._fused_forward(
+                    module, hidden, torch.tensor([1, 1]), probabilities, **kwargs
+                )
+            assert not seen
+            return
+        for _ in range(2):
+            output = TEGroupedMLP._fused_forward(
+                module, hidden, torch.tensor([1, 1]), probabilities
+            )
+            grads = torch.autograd.grad(output.sum(), (hidden, probabilities))
+            results.append((output.detach(), *grads))
+    finally:
+        torch.use_deterministic_algorithms(prior, warn_only=prior_warn_only)
+
+    # Independent formula for p * (FC2(act) + bias) and its input/probability gradients.
+    fc2_output = hidden.detach().square() + 1 + bias
+    expected = (
+        fc2_output * probabilities.detach().unsqueeze(-1),
+        2 * hidden.detach() * probabilities.detach().unsqueeze(-1),
+        fc2_output.sum(dim=-1),
+    )
+    for first, second, reference in zip(*results, expected):
+        torch.testing.assert_close(first, reference, rtol=0, atol=0)
+        assert torch.equal(
+            first.contiguous().view(torch.uint8), second.contiguous().view(torch.uint8)
+        )
+    # The fused activation and, with a bias, FC2's bias scale both receive unit probabilities.
+    assert len(seen) == 2 * (2 if use_bias else 1)
+    assert all(torch.equal(value, torch.ones_like(probabilities)) for value in seen)
+
+
+@pytest.mark.parametrize("use_bias", [False, True])
+@pytest.mark.parametrize("zero_copy", [False, True])
+def test_torch_flag_alone_preserves_fused_forward(use_bias, zero_copy):
+    """The torch flag alone preserves FC2 bias, probabilities, and zero-copy output storage."""
+    seen = {}
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    probabilities = torch.tensor([0.25, 0.75])
+    output_buffer = torch.empty_like(hidden) if zero_copy else None
+
+    def fused_ops(inputs, _tokens, probs, *_args, **kwargs):
+        seen.update(probs=probs, kwargs=kwargs)
+        if output_buffer is not None:
+            output_buffer.copy_(inputs)
+            return output_buffer
+        return inputs
+
+    module = _fused_forward_shell(
+        SimpleNamespace(
+            deterministic_mode=False,
+            fp8=False,
+            fp4=False,
+            moe_router_padding_for_quantization=True,
+            moe_paged_stash=False,
+        ),
+        fused_ops,
+        use_bias=use_bias,
+    )
+    prior = torch.are_deterministic_algorithms_enabled()
+    prior_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        output = TEGroupedMLP._fused_forward(
+            module, hidden, torch.tensor([1, 1]), probabilities, output_buffer=output_buffer
+        )
+    finally:
+        torch.use_deterministic_algorithms(prior, warn_only=prior_warn)
+    assert seen["probs"] is probabilities
+    assert output is (output_buffer if zero_copy else hidden)
+    if zero_copy:
+        assert output_buffer is next(iter(seen["kwargs"]["op_kwargs"][-1].values()))
 
 
 def test_apply_bias_combines_per_expert_bias_and_probs():
@@ -2229,7 +2357,7 @@ class TestTEGroupedMLP:
 
         if "scale_bias" not in inspect.signature(GroupedLinear.__init__).parameters:
             pytest.skip("Installed TE op fuser GroupedLinear lacks `scale_bias` support")
-        if single_grouped_bias:
+        if single_grouped_bias and te_reads_legacy_grouped_env():
             monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
 
         Utils.destroy_model_parallel()
@@ -2366,7 +2494,8 @@ class TestTEGroupedMLP:
         ):
             pytest.skip("Installed TE lacks native single grouped bias support")
 
-        monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
+        if te_reads_legacy_grouped_env():
+            monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
 
         def build_experts(single_weight, single_bias):
             config = TransformerConfig(
@@ -2516,15 +2645,14 @@ class TestTEGroupedMLP:
 
         IMPORTANT: this test does NOT verify that TE's underlying cuDSL fused grouped
         MLP kernel is actually invoked. That kernel additionally requires SM100
-        (Blackwell) compute capability, plus `NVTE_CUTEDSL_FUSED_GROUPED_MLP` set, plus
+        (Blackwell) compute capability, plus 256-row expert split alignment, plus
         a fusion-registration that happens at TE module import. On H100/A100 hardware
         (which is the current CI matrix) the kernel is unavailable regardless and TE
         falls back to its basic-op path — the Megatron wrapper still runs end-to-end
         and the loss still decreases. So this test covers the wrapper code this PR
         adds; it does not cover the cuDSL kernel selection. The functional test
-        `moe/gpt3_mcore_te_tp1_pp1_te_4experts_groupedGEMM_op_fuser` sets the env var
-        in its recipe as Blackwell forward-compat, but on current CI hardware it also
-        runs basic-op.
+        `moe/gpt3_mcore_te_tp1_pp1_te_4experts_groupedGEMM_op_fuser` also runs basic-op
+        on current CI hardware.
         """
         try:
             from transformer_engine.pytorch.ops import GroupedLinear  # noqa: F401
