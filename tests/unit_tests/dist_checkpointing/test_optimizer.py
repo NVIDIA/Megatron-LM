@@ -45,6 +45,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.optimizer import HAVE_EMERGING_OPTIMIZERS, ChainedOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer, get_legacy_grad_dtypes
+from megatron.core.optimizer.param_layout import ParamShard
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 from megatron.core.transformer import MLATransformerConfig, TransformerConfig
@@ -1947,6 +1948,54 @@ class TestOptimizerResharding:
 
 @pytest.mark.launch_on_gb200
 class TestCheckpointParameterIdentity:
+    @pytest.mark.parametrize("swiglu", [False, True])
+    @pytest.mark.parametrize("expert_range", [None, (0, 8), (0, 2), (2, 8)])
+    def test_grouped_optimizer_state_preserves_expert_shards(self, swiglu, expert_range):
+        """Full and partial parents preserve discrete expert keys, values and SwiGLU transforms."""
+        parent = torch.nn.Parameter(torch.arange(128, dtype=torch.float32).view(8, 4, 4))
+        parent.is_grouped_expert_weight = True
+        begin, end = (0, 8) if expert_range is None else expert_range
+        if expert_range is not None:
+            parent.optimizer_shard = ParamShard(parent, begin * 16, end * 16, owner_rank=0)
+        entries = {}
+        for index, member in enumerate(parent.unbind(0)):
+            member._checkpoint_grouped_parent_id = id(parent)
+            member._checkpoint_grouped_member_index = index
+            entry = ShardedTensor.from_rank_offsets(
+                'experts.weight', member, (0, index, 8), prepend_axis_num=1
+            )
+            if swiglu:
+                entry = apply_swiglu_sharded_factory(entry, ((0, index, 8),))
+            entries[str(index)] = entry
+        other = torch.nn.Parameter(torch.ones(4))
+        entries['norm'] = ShardedTensor.from_rank_offsets('norm', other)
+        mapping = get_param_id_to_sharded_param_map(entries, [other, parent])
+        momentum = (parent.detach()[begin:end] + 7).square()
+        grouped = make_sharded_optimizer_tensor(mapping[1], momentum, 'optimizer.momentum')
+        built = grouped.build()
+        loaded = []
+        assert len(built) == end - begin
+        for local_index, index in enumerate(range(begin, end)):
+            expected = make_sharded_optimizer_tensor(
+                entries[str(index)], momentum[local_index], 'optimizer.momentum'
+            )
+            expected_parts = expected.build() if swiglu else [expected]
+            actual_parts = built[local_index] if swiglu else [built[local_index]]
+            for actual, reference in zip(actual_parts, expected_parts, strict=True):
+                assert actual.key == reference.key
+                assert actual.global_offset == reference.global_offset
+                assert actual.global_shape == reference.global_shape
+                assert actual.dtype == torch.float32
+                torch.testing.assert_close(actual.data, reference.data, rtol=0, atol=0)
+            values = [part.data.clone() for part in actual_parts]
+            loaded.append(values if swiglu else values[0])
+        torch.testing.assert_close(grouped.merge_fn(loaded), momentum, rtol=0, atol=0)
+        if end - begin < parent.shape[0]:
+            with pytest.raises(ValueError, match="must match its owned expert range"):
+                make_sharded_optimizer_tensor(
+                    mapping[1], torch.zeros_like(parent), "optimizer.momentum"
+                ).build()
+
     @pytest.mark.parametrize("factory", [False, True])
     def test_optimizer_maps_original_parameter_and_keeps_moment_dtype(self, factory):
         param = torch.nn.Parameter(torch.ones(2, 4))

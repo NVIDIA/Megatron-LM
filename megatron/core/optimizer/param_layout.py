@@ -43,6 +43,48 @@ def pad_bucket_end(
 
 
 @dataclass(frozen=True)
+class ParamShard:
+    """A LayerWise owner's contiguous, matrix-aligned interval in a model parameter.
+
+    Offsets count elements of the high-precision parameter, including for quantized
+    storage. The model parameter remains intact; only masters and optimizer states
+    have ``shape``. Ordinary parameters are owned whole, grouped experts may split
+    along their leading dimension. ``owner_rank`` is local to the parameter's DP group.
+    """
+
+    param: torch.nn.Parameter
+    start: int
+    end: int
+    owner_rank: int
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.start < self.end <= self.param.numel():
+            raise ValueError("Optimizer shard must be a nonempty interval within its parameter.")
+        if getattr(self.param, "is_grouped_expert_weight", False) and self.param.ndim == 3:
+            matrix_size = math.prod(self.param.shape[1:])
+            if self.start % matrix_size or self.end % matrix_size:
+                raise ValueError("Grouped Muon ownership must preserve complete expert matrices.")
+        elif self.start != 0 or self.end != self.param.numel():
+            raise ValueError("LayerWise ownership must preserve an ordinary parameter whole.")
+
+    @property
+    def numel(self) -> int:
+        """Number of elements owned by this rank."""
+        return self.end - self.start
+
+    @property
+    def shape(self) -> tuple:
+        """Shape of the local master, gradient, and optimizer state."""
+        if self.numel == self.param.numel():
+            return tuple(self.param.shape)
+        return (self.numel // math.prod(self.param.shape[1:]), *self.param.shape[1:])
+
+    def select(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Select this interval from a complete, ordinary high-precision tensor."""
+        return tensor.reshape(-1)[self.start : self.end].view(self.shape)
+
+
+@dataclass(frozen=True)
 class BufferKey:
     """Identifies a distinct parameter buffer.
 
@@ -55,7 +97,7 @@ class BufferKey:
         is_expert_parallel: Whether the buffer holds expert-parallel parameters,
             which use a separate data-parallel group.
         is_managed_by_layer_wise_optimizer: Whether :class:`LayerWiseDistributedOptimizer`
-            assigns each parameter in this buffer to one owner rank. Its sibling
+            assigns matrix-aligned intervals in this buffer to owner ranks. Its sibling
             :class:`DistributedOptimizer` uses a separate buffer with a byte-level layout.
         is_nvfp4: Whether the buffer holds NVFP4 parameters. NVFP4 and other quantized
             parameters (e.g. the MXFP8 non-expert linears of an FP4 model) share the uint8
@@ -86,7 +128,7 @@ class PerBufferParamLayout:
             high-precision dtype for FP8/NVFP4 params). Needed for loading non-native-fp8
             checkpoints in native-fp8 mode. Order matches param_index_map iteration order.
         num_optimizer_shards: Number of equal-size shards in each DDP bucket, or ``None``
-            when the buffer has no such partition. Compact LayerWise tracks whole-parameter
+            when the buffer has no such partition. Compact LayerWise tracks interval
             ownership separately.
     """
 

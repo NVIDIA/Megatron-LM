@@ -3666,7 +3666,12 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                         full_state_dict[param_name], param_name
                     )
                 grouped_splits = grouped_split_cache[param_name]
-                return grouped_splits[gemm_idx]
+                member = grouped_splits[gemm_idx]
+                # Optimizer state belongs to the registered parent even though model
+                # checkpoints retain the per-expert tensor representation.
+                member._checkpoint_grouped_parent_id = id(full_state_dict[param_name])
+                member._checkpoint_grouped_member_index = gemm_idx
+                return member
 
             num_global_experts = get_pg_size(self._pg_collection.ep) * checkpoint_gemms
             local_expert_indices_offset = get_pg_rank(self._pg_collection.ep) * checkpoint_gemms
