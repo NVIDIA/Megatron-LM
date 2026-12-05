@@ -22,6 +22,11 @@ from megatron.core.transformer.cuda_graphs import (
     no_gc_during_capture,
     release_capture_constants,
 )
+from megatron.core.transformer.moe.megakernel.mok.runtime import (
+    cutemok_capture_groups,
+    reclaim_cutemok_plans,
+    reclaim_cutemok_plans_for_models,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -371,6 +376,7 @@ class FullCudaGraphWrapper:
         self.next_iter(training_str)
         # Validate before returning to the training loop's rerun/update decision.
         get_rerun_state_machine().run_deferred_validations(training_str)
+        reclaim_cutemok_plans_for_models(model)
         return FullCudaGraphWrapper.result[training_str]
 
     def curr_iter(self, stage):
@@ -383,7 +389,8 @@ class FullCudaGraphWrapper:
 
     @classmethod
     def reset_cuda_graph(cls, stage=None):
-        """Reset CUDA graph."""
+        """Reset graphs collectively over any EP groups whose CuTe MoK plans they use."""
+        cutemok_groups = set()
         captured = any(graph is not None for graph in cls.cuda_graph.values())
         if captured:
             torch.cuda.synchronize()
@@ -392,6 +399,7 @@ class FullCudaGraphWrapper:
                 continue
             if graph is not None:
                 # FullIterationGradCopy can still hold the training graph after reset.
+                cutemok_groups.update(cutemok_capture_groups(graph))
                 graph.reset()
                 release_capture_constants(graph)
                 cls.cuda_graph[graph_stage] = None
@@ -401,6 +409,8 @@ class FullCudaGraphWrapper:
         if captured:
             symmetric_wgrad_pool.reset_completed_reuse_events()
             gc.collect()
+        for group in sorted(cutemok_groups, key=lambda group: group.group_name):
+            reclaim_cutemok_plans(group)
 
 
 def _release_full_cuda_graphs() -> None:

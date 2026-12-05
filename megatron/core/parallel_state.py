@@ -3148,6 +3148,18 @@ def get_all_ranks():
     return "_".join(map(lambda x: str(x or 0), ranks))
 
 
+def _clear_model_parallel_cutemok_plans() -> None:
+    """Release the compatibility grid's plans after graph teardown, while its EP group is live."""
+    if _EXPERT_MODEL_PARALLEL_GROUP is not None:
+        from megatron.core.transformer.moe.megakernel.mok.runtime import clear_cutemok_plans
+
+        # Independent groups passed explicitly to other models are left to their owners.
+        clear_cutemok_plans(_EXPERT_MODEL_PARALLEL_GROUP)
+
+
+register_model_parallel_teardown(TeardownStage.RESET_STATE, _clear_model_parallel_cutemok_plans)
+
+
 def _destroy_created_process_groups():
     """Destroy this rank's created groups in reverse order, preserving WORLD."""
     global _global_process_group_list
