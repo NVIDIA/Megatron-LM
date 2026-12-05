@@ -1092,6 +1092,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             0.0,
             {
                 "moe_megakernel_backend": "te",
+                "use_cpu_initialization": False,
                 "expert_model_parallel_size": 2,
                 "expert_tensor_parallel_size": 1,
                 "params_dtype": torch.bfloat16,
@@ -1112,6 +1113,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             0.0,
             {
                 "moe_megakernel_backend": "te",
+                "use_cpu_initialization": False,
                 "expert_model_parallel_size": 2,
                 "expert_tensor_parallel_size": 1,
                 "params_dtype": torch.bfloat16,
@@ -1148,6 +1150,8 @@ def test_gpt_fine_grained_activation_offloading_correctness_and_memory(
     os.environ.pop("NVTE_UNFUSED_ATTN", None)
     # os.environ["NVTE_FLASH_ATTN"] = "1"
     config_overrides = config_overrides or {}
+    if config_overrides.get("fp8_recipe") == "mxfp8" and torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("MXFP8 requires Blackwell or newer")
     expert_parallel_size = config_overrides.get("expert_model_parallel_size", 1)
     is_te_moe = config_overrides.get("moe_megakernel_backend") == "te"
     if Utils.world_size % expert_parallel_size:
