@@ -16,6 +16,7 @@
 
 import bisect
 import dataclasses
+import functools
 import itertools
 from collections.abc import Iterable
 from typing import TypeAlias
@@ -170,7 +171,13 @@ class GlobalLayout:
         """Whether every rank's segment has the same numel."""
         return len({self.rank_size(rank) for rank in range(self.dp_size)}) == 1
 
-    def get_rank_range(self, mesh: DeviceMesh, placements: Iterable[Placement], rank: int) -> Range:
+    @functools.cached_property
+    def _rank_range_cache(self) -> dict[tuple[DeviceMesh, tuple[Placement, ...], int], Range]:
+        return {}
+
+    def get_rank_range(
+        self, mesh: DeviceMesh, placements: tuple[Placement, ...], rank: int
+    ) -> Range:
         """Return the global buffer element range for a global process rank.
 
         Args:
@@ -178,11 +185,16 @@ class GlobalLayout:
             placements: Per-mesh-axis placements.
             rank: Global process rank belonging to ``mesh``.
         """
+        cache = self._rank_range_cache
+        key = (mesh, placements, rank)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
         coordinates = (mesh.mesh == rank).nonzero(as_tuple=False)
         if coordinates.size(0) == 0:
             raise ValueError(f"Global rank {rank} is not in the device mesh.")
         coordinate = coordinates[0].tolist()
-        placements = tuple(placements)
         # Innermost Shard axis is the most significant digit of the shard index.
         shard_index = 0
         num_shards = 1
@@ -202,9 +214,11 @@ class GlobalLayout:
         first = shard_index * segments_per_rank
         last = first + segments_per_rank - 1
         start = self.rank_to_offset[first]
-        return Range(start, self.rank_to_offset[last] + self.rank_size(last) - start)
+        result = Range(start, self.rank_to_offset[last] + self.rank_size(last) - start)
+        cache[key] = result
+        return result
 
-    def get_local_range(self, mesh: DeviceMesh, placements: Iterable[Placement]) -> Range:
+    def get_local_range(self, mesh: DeviceMesh, placements: tuple[Placement, ...]) -> Range:
         """Return this rank's element range in the global buffer for ``placements``."""
         return self.get_rank_range(mesh, placements, mesh.get_rank())
 

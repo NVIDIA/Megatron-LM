@@ -23,6 +23,7 @@ from torch import Tensor
 from torch.nn.parameter import Parameter
 from typing_extensions import override
 
+from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
@@ -2317,12 +2318,6 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
             stride=stride,
         )
 
-        # With MTP the main and MTP heads use this weight in one backward pass, so autograd adds
-        # the dummy weight gradients TE returns once it has accumulated into main_grad: a
-        # [vocab, hidden] add whose result is discarded. TE versions that read this attribute
-        # return a ZeroTensor dummy, which costs nothing to add; older versions ignore it.
-        self.weight.zero_tensor_dummy_wgrad = True
-
         self.input_size = input_size
         self.output_size = output_size
         self.output_size_per_partition = divide(output_size, self.tp_size)
@@ -4339,7 +4334,8 @@ def te_checkpoint(
             initial_forward = False
             return forward_func(*forward_args, **forward_kwargs)
 
-        with suspend_tensor_observations():
+        # Preserve MCore's replay marker even if a nested checkpoint clears TE's phase flag.
+        with activation_recompute_context(), suspend_tensor_observations():
             return forward_func(*forward_args, **forward_kwargs)
 
     if is_te_min_version("1.5.0"):
