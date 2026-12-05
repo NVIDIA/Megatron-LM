@@ -292,6 +292,9 @@ class DiffusionGemmaModel(Gemma4VLModel):
     def _decoder_attention(
         self, key_values, encoder_attention_mask: Optional[torch.Tensor], canvas_length: int
     ):
+        # These hooks exist only for the decoder's forward pass, so a backward replay of core
+        # attention would run without them. DiffusionGemmaTransformerConfig.finalize() therefore
+        # rejects full and selective core_attn recompute.
         hooks = []
         for index, layer in enumerate(self.language_model.decoder.layers):
             core = layer.self_attention.core_attention

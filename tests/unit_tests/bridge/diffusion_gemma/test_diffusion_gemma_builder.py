@@ -234,6 +234,50 @@ class TestDiffusionGemmaModelConfigFromHF:
         with pytest.raises(AttributeError):
             model_config.num_kv_shared_layers = 0
 
+    @pytest.mark.parametrize(
+        ("settings", "message"),
+        [
+            (
+                {
+                    "recompute_granularity": "full",
+                    "recompute_method": "uniform",
+                    "recompute_num_layers": 1,
+                },
+                "recompute_granularity='full'",
+            ),
+            (
+                {"recompute_granularity": "selective", "recompute_modules": ["core_attn"]},
+                "selective core_attn recompute",
+            ),
+            # Megatron Core recomputes core_attn when selective recompute names no modules.
+            (
+                {"recompute_granularity": "selective", "recompute_modules": None},
+                "selective core_attn recompute",
+            ),
+        ],
+        ids=["full", "core-attn", "default-selective"],
+    )
+    def test_finalize_rejects_recompute_that_replays_core_attention(self, settings, message):
+        """A core-attention replay runs without the decoder's encoder-K/V hooks."""
+        model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
+        for name, value in settings.items():
+            if not hasattr(model_config, name):
+                raise ValueError(f"DiffusionGemmaModelConfig has no field {name!r}.")
+            setattr(model_config, name, value)
+
+        with pytest.raises(ValueError, match=message):
+            model_config.finalize()
+
+    @pytest.mark.parametrize("modules", [[], ["moe_act"]], ids=["no-modules", "moe-act"])
+    def test_finalize_accepts_selective_recompute_outside_core_attention(self, modules):
+        model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
+        model_config.recompute_granularity = "selective"
+        model_config.recompute_modules = modules
+
+        model_config.finalize()
+
+        assert model_config.transformer.recompute_modules == modules
+
     def test_checkpoint_run_config_reload(self, tmp_path):
         """A config saved to run_config.yaml reloads as the same config and exports identically."""
         model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())

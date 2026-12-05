@@ -18,8 +18,9 @@
 
 """GPU checks of the DiffusionGemma builder path on a two-layer toy checkpoint.
 
-The exact HF -> Megatron -> HF weight round trip, and the block-diffusion forward (the encoder's
-hidden states and the decoder's logits) against Hugging Face in FP32.
+The exact HF -> Megatron -> HF weight round trip, the block-diffusion forward (the encoder's
+hidden states and the decoder's logits) against Hugging Face in FP32, and the gradients with and
+without selective recompute outside core attention.
 """
 
 from pathlib import Path
@@ -367,3 +368,92 @@ class TestDiffusionGemmaForwardMatchesHF:
                 assert _relative_l2(hf_logits, output.logits) < 1e-2, label
                 assert _min_token_cosine(hf_logits, output.logits) > 0.9999, label
                 assert _relative_l2(encoder, output.encoder_last_hidden_state) < 1e-6, label
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
+class TestDiffusionGemmaRecomputeGradients:
+    """Selective recompute outside core attention matches the gradients without recompute.
+
+    Full and selective core_attn recompute are rejected when the config is finalized: their
+    backward replay of core attention would run without the decoder's encoder-K/V hooks, which
+    puts gradients off by O(1) and leaves the encoder K/V without any.
+
+    moe_act recompute gives bitwise-equal gradients. Whole-MoE recompute leaves the MoE's own
+    gradients bitwise equal but moves the gradients before it at the rounding level: on H100,
+    around 1e-6 of a parameter's largest gradient with TF32 off, and up to about 1e-3 with
+    Transformer Engine's TF32 GEMMs. Its gradients are compared by relative L2 distance.
+    """
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize(
+        ("recompute_modules", "flag", "max_relative_l2"),
+        [(["moe_act"], "activation_recompute", 0.0), (["moe"], "moe_layer_recompute", 1e-2)],
+        ids=["moe-act", "moe"],
+    )
+    def test_selective_recompute_outside_core_attention_keeps_gradients(
+        self, tmp_path_dist_ckpt, recompute_modules, flag, max_relative_l2
+    ):
+        from megatron.bridge.models import AutoBridge
+        from megatron.core.transformer.enums import AttnBackend
+        from megatron.core.utils import unwrap_model
+        from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(0)
+        config = _toy_config()
+        inputs = {key: value.cuda() for key, value in _image_case(config).items()}
+        decoder_ids = torch.tensor(
+            [[5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 102, 303, 707]],
+            device="cuda",
+        )
+        vocab_size = config.text_config.vocab_size
+        loss_weights = torch.linspace(
+            -1, 1, decoder_ids.numel() * vocab_size, device="cuda"
+        ).reshape(1, decoder_ids.shape[1], vocab_size)
+
+        grads = {}
+        with TempNamedDir(tmp_path_dist_ckpt / f"diffusion_gemma_recompute_{flag}") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                _toy_model(torch.float32).save_pretrained(hf_path)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(hf_path, torch_dtype=torch.float32)
+            for modules in (None, recompute_modules):
+                model_config = bridge.get_model_config()
+                model_config.params_dtype = torch.float32
+                model_config.bf16 = False
+                model_config.attention_backend = AttnBackend.unfused
+                # Without a DDP wrapper, parameters have no main_grad for fused accumulation.
+                model_config.gradient_accumulation_fusion = False
+                if modules is not None:
+                    model_config.recompute_granularity = "selective"
+                    model_config.recompute_modules = modules
+                model = unwrap_model(bridge.get_model(model_config, wrap_with_ddp=False)[0])
+                model.train()
+                recomputes = any(getattr(module, flag, False) for module in model.modules())
+                assert recomputes == (modules is not None)
+                output = model(
+                    input_ids=inputs["input_ids"],
+                    decoder_input_ids=decoder_ids,
+                    position_ids=inputs["position_ids"],
+                    pixel_values=inputs["pixel_values"],
+                    image_position_ids=inputs["image_position_ids"],
+                    mm_token_type_ids=inputs["mm_token_type_ids"],
+                    encoder_attention_mask=inputs["attention_mask"],
+                )
+                (output.logits * loss_weights).sum().backward()
+                grads[modules is not None] = {
+                    name: param.grad.detach().clone()
+                    for name, param in model.named_parameters()
+                    if param.grad is not None
+                }
+
+        reference, recomputed = grads[False], grads[True]
+        assert any(".self_attention." in name for name in reference), "no attention gradients"
+        assert set(recomputed) == set(reference)
+        for name, grad in reference.items():
+            if max_relative_l2:
+                assert _relative_l2(grad, recomputed[name]) <= max_relative_l2, name
+            else:
+                torch.testing.assert_close(recomputed[name], grad, rtol=0, atol=0, msg=name)
