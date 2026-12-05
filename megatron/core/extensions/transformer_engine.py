@@ -34,17 +34,17 @@ from megatron.core.ops.norm.torch_norm import LayerNormInterface
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.parallel_state import (
     TeardownStage,
-    get_amax_reduction_group,
     get_context_parallel_group,
     get_hierarchical_context_parallel_groups,
     get_tensor_model_parallel_group,
-    get_tensor_model_parallel_world_size,
     model_parallel_is_initialized,
     register_model_parallel_teardown,
 )
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
+    amax_reduction_group,
     resolve_gtp_remat_group,
+    resolve_process_groups,
     warn_global_process_group_fallback,
 )
 from megatron.core.quantization.quant_config import QuantizationConfig
@@ -485,7 +485,25 @@ def _get_fp8_model_init_for_quant_params(qparams: TEQuantizationParams | None, t
     return _get_fp8_model_init_for_quant_recipe(qrecipe)
 
 
-def _get_fp8_autocast_for_quant_recipe(qrecipe: TEQuantizationRecipe):
+def _get_fp8_autocast_for_quant_recipe(
+    qrecipe: TEQuantizationRecipe,
+    *,
+    owner: str,
+    pg_collection: Optional[ProcessGroupCollection] = None,
+):
+    """Return the autocast context that applies a per-module quantization recipe.
+
+    Args:
+        qrecipe: Recipe of the module.
+        owner: Name of the module class, used in the warning when ``pg_collection`` is omitted.
+        pg_collection: Process groups of the model that owns the module. A quantized autocast
+            reduces amaxes over ``amax_reduction_group(pg_collection, qrecipe.tp_only_amax_red)``.
+            Omitting it is deprecated and emits a ``ProcessGroupFallbackWarning``: the autocast
+            then uses the global amax reduction group of ``parallel_state``, and raises
+            ``ValueError`` if an initialized ``parallel_state`` has none. When ``parallel_state``
+            is not initialized, it passes no group, which Transformer Engine reads as its default
+            group.
+    """
     if FP8GlobalStateManager.is_fp8_enabled():
         if not qrecipe.override_quantized_autocast:
             return nullcontext()
@@ -497,10 +515,22 @@ def _get_fp8_autocast_for_quant_recipe(qrecipe: TEQuantizationRecipe):
         # Force BF16 for this layer and override autocast
         return fp8_autocast(enabled=False)
     else:
-        amax_group = None
-        if model_parallel_is_initialized():
-            amax_group = get_amax_reduction_group(
-                with_context_parallel=True, tp_only_amax_red=qrecipe.tp_only_amax_red
+        if pg_collection is not None:
+            amax_group = amax_reduction_group(pg_collection, qrecipe.tp_only_amax_red)
+        else:
+            # Deprecated fallback for modules built without the model's groups.
+            global_groups = resolve_process_groups(
+                None,
+                owner=owner,
+                required=("tp_cp", "tp_dp_cp"),
+                deprecated_in="0.21",
+                removed_in="0.23",
+            )
+            # An initialized grid without the group is an error, as it is for a collection.
+            amax_group = (
+                amax_reduction_group(global_groups, qrecipe.tp_only_amax_red)
+                if model_parallel_is_initialized()
+                else None
             )
         if (
             qrecipe.fp8_quantization_recipe == Fp8Recipe.custom
@@ -583,14 +613,39 @@ def _get_fused_linears_quant_recipe(linear_fc1, linear_fc2, what: str):
 
 
 def _get_fused_linears_quant_context(linear_fc1, linear_fc2, what: str):
-    """Context applying :func:`_get_fused_linears_quant_recipe` (nullcontext without one)."""
+    """Context applying :func:`_get_fused_linears_quant_recipe` (nullcontext without one).
+
+    The autocast reduces amaxes over the process groups of ``linear_fc1``, as the linears' own
+    forward would.
+    """
     recipe = _get_fused_linears_quant_recipe(linear_fc1, linear_fc2, what)
-    return nullcontext() if recipe is None else _get_fp8_autocast_for_quant_recipe(recipe)
+    if recipe is None:
+        return nullcontext()
+    return _get_fp8_autocast_for_quant_recipe(
+        recipe, owner=what, pg_collection=getattr(linear_fc1, "_pg_collection", None)
+    )
 
 
-def _get_fp8_autocast_for_quant_params(qparams: TEQuantizationParams | None, training: bool):
+def _get_fp8_autocast_for_quant_params(
+    qparams: TEQuantizationParams | None,
+    training: bool,
+    *,
+    owner: str,
+    pg_collection: Optional[ProcessGroupCollection] = None,
+):
+    """Return the autocast context for the training or evaluation recipe in ``qparams``.
+
+    Args:
+        qparams: Per-module quantization parameters, or None if the module has none.
+        training: Whether the module is in training mode.
+        owner: Name of the module class; see ``_get_fp8_autocast_for_quant_recipe``.
+        pg_collection: Process groups of the model that owns the module; see
+            ``_get_fp8_autocast_for_quant_recipe``.
+    """
     recipe = _get_fp8_autocast_recipe_for_quant_params(qparams, training)
-    return nullcontext() if recipe is None else _get_fp8_autocast_for_quant_recipe(recipe)
+    if recipe is None:
+        return nullcontext()
+    return _get_fp8_autocast_for_quant_recipe(recipe, owner=owner, pg_collection=pg_collection)
 
 
 def _get_should_context_be_quantized_recipe(
@@ -796,6 +851,7 @@ def split_te_layernorm_column_parallel_linear(
         is_expert=False,
         tp_comm_buffer_name=fused_layer.ub_name,
         tp_group=tp_group or fused_layer.tp_group,
+        pg_collection=fused_layer._pg_collection,
     ).to(device=fused_layer.weight.device)
 
     with torch.no_grad():
@@ -1107,14 +1163,20 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 f"{', '.join(missing_attrs)}."
             )
 
-    def _get_te_ops_tensor_parallel_context() -> (
-        Tuple[int, Optional[torch.distributed.ProcessGroup]]
-    ):
-        """Return tensor-parallel world size and group for TE ops."""
-        tp_world_size = get_tensor_model_parallel_world_size()
-        tp_group = None
-        if tp_world_size > 1:
-            tp_group = get_tensor_model_parallel_group()
+    def _get_te_ops_tensor_parallel_context(
+        tp_group: Optional[torch.distributed.ProcessGroup],
+    ) -> Tuple[int, Optional[torch.distributed.ProcessGroup]]:
+        """Return tensor-parallel world size and group for TE ops.
+
+        Args:
+            tp_group: Tensor-parallel group of the module that the TE ops implement.
+
+        Returns:
+            The size of ``tp_group``, and ``tp_group`` if that size is greater than 1, else None.
+        """
+        tp_world_size = get_pg_size(tp_group)
+        if tp_world_size == 1:
+            tp_group = None
         return tp_world_size, tp_group
 
     def _get_te_ops_rng_state_tracker_function() -> Optional[Callable]:
@@ -1428,10 +1490,19 @@ class TELinear(te.pytorch.Linear):
         name: str | None = None,
         gtp_remat_group: Optional[torch.distributed.ProcessGroup] = None,
         gtp_replica_group: Optional[torch.distributed.ProcessGroup] = None,
+        pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         """
         Args:
+            tp_group (Optional[torch.distributed.ProcessGroup]): tensor-parallel group of the
+                module that owns this layer. In "column" and "row" mode the weight is sharded
+                over it. In "duplicated" mode every rank of the group holds the full weight,
+                Transformer Engine runs the layer without TP communication, and the group only
+                sets the weight's checkpoint replica id. None falls back to the global group.
             name (str | None): module instance name passed top-down from its paranet module
+            pg_collection (ProcessGroupCollection | None): process groups of the model that owns
+                this layer. A per-module quantization recipe reduces amaxes over its amax
+                reduction group. Falls back to the MPU global process groups when not given.
         """
         if not HAVE_TE:
             raise ImportError(
@@ -1440,6 +1511,7 @@ class TELinear(te.pytorch.Linear):
             )
 
         self.config = config
+        self._pg_collection = pg_collection
 
         # TE returns a zero length Tensor when bias=False and
         # return_bias=True, but we prefer None.  So in that case we
@@ -1517,7 +1589,6 @@ class TELinear(te.pytorch.Linear):
             ), "Must have at least TE version 2.3 or higher to use symmetric memory all reduce"
             extra_kwargs["symmetric_ar_type"] = symmetric_ar_type
         if parallel_mode == "duplicated":
-            assert tp_group is None, "duplicated linear should not have tp_group set"
             tp_size = 1
         else:
             tp_size = get_pg_size(tp_group)
@@ -1750,7 +1821,12 @@ class TELinear(te.pytorch.Linear):
     def _te_forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run TE's linear; inference padding wraps this before any caller-side TP reduction."""
         _is_first_microbatch = _resolve_is_first_microbatch(self)
-        quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
+        quant_context = _get_fp8_autocast_for_quant_params(
+            self.te_quant_params,
+            self.training,
+            owner=type(self).__name__,
+            pg_collection=self._pg_collection,
+        )
 
         with quant_context:
             out = super().forward(x, is_first_microbatch=_is_first_microbatch)
@@ -1842,6 +1918,7 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
             )
 
         self.config = config
+        self._pg_collection = pg_collection
 
         if gather_output:
             raise ValueError("Transformer Engine linear layers do not support gather_output = True")
@@ -1925,7 +2002,9 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
             ), "Must have at least TE version 2.3 or higher to use symmetric memory all reduce"
             extra_kwargs["symmetric_ar_type"] = self.config.symmetric_ar_type
 
-        gtp_remat_group = resolve_gtp_remat_group(pg_collection, is_expert)
+        gtp_remat_group = resolve_gtp_remat_group(
+            pg_collection, is_expert, owner=type(self).__name__
+        )
         self.stride = stride
 
         self.te_quant_params: Optional[TEQuantizationParams] = None
@@ -2022,7 +2101,12 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
     def forward(self, x):
         """Forward."""
         _is_first_microbatch = _resolve_is_first_microbatch(self)
-        quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
+        quant_context = _get_fp8_autocast_for_quant_params(
+            self.te_quant_params,
+            self.training,
+            owner=type(self).__name__,
+            pg_collection=self._pg_collection,
+        )
 
         # FP32 residual connections pass the FP32 residual stream into this fused module, but
         # TE LayerNormLinear requires its input dtype to match its BF16/FP16 parameters outside
@@ -2045,7 +2129,12 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
         """Sharding along axis 0, bias sharded"""
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
+        # Guard for cases metadata is not provided. A layer built with a collection supplies its
+        # GTP-inclusive DP x CP group, the group the global default stands for.
+        dp_cp_group = None
+        if self._pg_collection is not None:
+            dp_cp_group = self._pg_collection.dp_cp_gtp_remat or self._pg_collection.dp_cp
+        metadata = ensure_metadata_has_dp_cp_group(metadata, dp_cp_group)
         state_dict = self.state_dict(prefix="", keep_vars=True)
         return make_sharded_tensors_for_checkpoint(
             state_dict,
@@ -2118,7 +2207,9 @@ class TEColumnParallelLinear(TELinear):
         world_size = get_pg_size(tp_group)
         rank = get_pg_rank(tp_group)
         self.stride = stride
-        gtp_remat_group = resolve_gtp_remat_group(pg_collection, is_expert)
+        gtp_remat_group = resolve_gtp_remat_group(
+            pg_collection, is_expert, owner=type(self).__name__
+        )
 
         super().__init__(
             input_size=input_size,
@@ -2140,6 +2231,7 @@ class TEColumnParallelLinear(TELinear):
             name=name,
             gtp_remat_group=gtp_remat_group,
             gtp_replica_group=getattr(pg_collection, "expt_dp" if is_expert else "dp_cp", None),
+            pg_collection=pg_collection,
         )
 
         # Set proper partition_stride
@@ -2343,7 +2435,7 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
                 ),
             )
         else:
-            lm_head_context = get_fp8_context(self.config)
+            lm_head_context = get_fp8_context(self.config, pg_collection=self._pg_collection)
         with lm_head_context:
             torch.cuda.nvtx.range_push("mxfp8_output_proj_telinear")
             try:
@@ -2399,7 +2491,9 @@ class TERowParallelLinear(TELinear):
             )
         tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self._tp_group = tp_group
-        gtp_remat_group = resolve_gtp_remat_group(pg_collection, is_expert)
+        gtp_remat_group = resolve_gtp_remat_group(
+            pg_collection, is_expert, owner=type(self).__name__
+        )
 
         super().__init__(
             input_size=input_size,
@@ -2422,6 +2516,7 @@ class TERowParallelLinear(TELinear):
             name=name,
             gtp_remat_group=gtp_remat_group,
             gtp_replica_group=getattr(pg_collection, "expt_dp" if is_expert else "dp_cp", None),
+            pg_collection=pg_collection,
         )
         if config.use_cpu_initialization:
             world_size = get_pg_size(tp_group)
@@ -2591,9 +2686,11 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
     """Wrapper for the Transformer-Engine's `DotProductAttention` layer
     that also has "flash attention" enabled.
 
-    Note that if Megatron's parallel_state has not been initialized yet, the
-    tp_group and cp_group passed to TE will be None and must be set later
-    via set_tensor_parallel_group() and set_context_parallel_group().
+    Note that if no pg_collection is passed and Megatron's parallel_state has
+    not been initialized yet, the tp_group and cp_group passed to TE will be
+    None and must be set later via set_tensor_parallel_group() and
+    set_context_parallel_group(). A pg_collection that is passed must hold the
+    context-parallel group when context_parallel_size > 1.
     """
 
     cp_stream: torch.cuda.Stream = None
@@ -3493,7 +3590,12 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 _is_first_microbatch = None
             else:
                 _is_first_microbatch = _resolve_is_first_microbatch(self)
-            quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
+            quant_context = _get_fp8_autocast_for_quant_params(
+                self.te_quant_params,
+                self.training,
+                owner=type(self).__name__,
+                pg_collection=self._pg_collection,
+            )
 
             with quant_context:
                 out = super().forward(x, m_splits, is_first_microbatch=_is_first_microbatch)
@@ -3807,7 +3909,8 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             # Container for fusible ops
             fused_impl = te.pytorch.ops.Sequential()
 
-            tp_world_size, tp_group = _get_te_ops_tensor_parallel_context()
+            # The ops alias FC1's and FC2's weights, which MLP shards over self.tp_group.
+            tp_world_size, tp_group = _get_te_ops_tensor_parallel_context(self.tp_group)
             rng_state_tracker_function = _get_te_ops_rng_state_tracker_function()
 
             # Check submodule types
@@ -3925,6 +4028,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 config=config,
                 submodules=submodules,
                 tp_group=pg_collection.tp,
+                pg_collection=pg_collection,
                 is_expert=is_expert,
                 input_size=input_size,
                 ffn_hidden_size=ffn_hidden_size,
@@ -3975,7 +4079,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         def _make_fused_impl(self) -> te.pytorch.ops.Sequential:
             """Construct fused module with GroupedLinear(num_groups=1) + ScaledSwiGLU."""
 
-            tp_world_size = get_tensor_model_parallel_world_size()
+            tp_world_size = get_pg_size(self.tp_group)
             if tp_world_size > 1:
                 return super()._make_fused_impl()
 
@@ -4080,7 +4184,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         ) -> None:
             """Register hook forwarding for the grouped and normalization boundaries."""
 
-            if get_tensor_model_parallel_world_size() > 1:
+            if get_pg_size(self.tp_group) > 1:
                 super()._register_hooks_on_fused_impl(
                     fused_impl, pre_forward_submodules=pre_forward_submodules
                 )
@@ -4109,7 +4213,7 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         def forward(self, hidden_states: torch.Tensor, **kwargs) -> Tuple[Tensor, Optional[Tensor]]:
             """Forward pass using GroupedLinear(num_groups=1) + ScaledSwiGLU."""
 
-            if get_tensor_model_parallel_world_size() > 1:
+            if get_pg_size(self.tp_group) > 1:
                 return super().forward(hidden_states, **kwargs)
 
             # This path picks its own recipe below and bypasses the linear wrappers, so it

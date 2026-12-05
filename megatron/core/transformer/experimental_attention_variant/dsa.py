@@ -2293,7 +2293,11 @@ class DSAIndexer(MegatronModule):
 
         if pg_collection is None:
             warn_global_process_group_fallback(type(self).__name__)
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
+            # The Transformer Engine linears built below reduce FP8/FP4 amaxes over tp_cp and
+            # tp_dp_cp.
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=["tp", "cp", "tp_cp", "tp_dp_cp"]
+            )
         self.pg_collection = pg_collection
 
         # Initialize Position Embedding.
@@ -2340,6 +2344,8 @@ class DSAIndexer(MegatronModule):
                 skip_bias_add=False,
                 skip_weight_param_allocation=False,
                 parallel_mode="duplicated",
+                tp_group=self.pg_collection.tp,
+                pg_collection=self.pg_collection,
             )
             self.linear_wk = build_module(
                 submodules.linear_wk,
@@ -2351,6 +2357,8 @@ class DSAIndexer(MegatronModule):
                 skip_bias_add=False,
                 skip_weight_param_allocation=False,
                 parallel_mode="duplicated",
+                tp_group=self.pg_collection.tp,
+                pg_collection=self.pg_collection,
             )
 
         k_norm_config = copy.copy(self.config)
@@ -2380,6 +2388,8 @@ class DSAIndexer(MegatronModule):
                 skip_bias_add=False,
                 skip_weight_param_allocation=False,
                 parallel_mode="duplicated",
+                tp_group=self.pg_collection.tp,
+                pg_collection=self.pg_collection,
             )
         self._weights_proj_te_gemm_supported: Optional[bool] = None
 
@@ -2958,7 +2968,11 @@ class DSAttention(MegatronModule):
 
         if pg_collection is None:
             warn_global_process_group_fallback(type(self).__name__)
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
+            # The indexer's Transformer Engine linears reduce FP8/FP4 amaxes over tp_cp and
+            # tp_dp_cp.
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=["tp", "cp", "tp_cp", "tp_dp_cp"]
+            )
         self.pg_collection = pg_collection
 
         self.indexer = None

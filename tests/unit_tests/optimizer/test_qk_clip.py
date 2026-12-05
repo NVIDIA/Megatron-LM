@@ -1,10 +1,18 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+"""``clip_qk`` reduces the maximum attention logits over the group its caller passes."""
+
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
 import torch
 
+from megatron.core import parallel_state
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.optimizer.qk_clip import clip_qk
 from megatron.core.transformer.attention import Attention
+from tests.unit_tests.test_utilities import Utils
 
 
 class _FakeCoreAttention(torch.nn.Module):
@@ -67,12 +75,8 @@ def test_clip_qk_reaches_nested_mtp(monkeypatch):
         "all_reduce",
         lambda tensor, **kwargs: all_reduce_calls.append((tensor, kwargs)),
     )
-    monkeypatch.setattr(
-        "megatron.core.optimizer.qk_clip.parallel_state.get_data_parallel_group",
-        lambda **kwargs: None,
-    )
 
-    assert clip_qk([model_chunk]) == 150.0
+    assert clip_qk([model_chunk], dp_cp_group=object()) == 150.0
     assert decoder_attention.clip_calls == 1
     assert mtp_attention.clip_calls == 1
     assert model.unrelated.clip_calls == 0
@@ -86,13 +90,86 @@ def test_clip_qk_log_only_resets_nested_mtp(monkeypatch):
     model_chunk = _ModelWrapper(model)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        "megatron.core.optimizer.qk_clip.parallel_state.get_data_parallel_group",
-        lambda **kwargs: None,
-    )
 
-    assert clip_qk([model_chunk], log_max_only=True) == 150.0
+    assert clip_qk([model_chunk], log_max_only=True, dp_cp_group=object()) == 150.0
     assert decoder_attention.clip_calls == 0
     assert mtp_attention.clip_calls == 0
     assert decoder_attention.core_attention.current_max_attn_logits is None
     assert mtp_attention.core_attention.current_max_attn_logits is None
+
+
+class _SelfAttention:
+    """The parts of an attention module that ``clip_qk`` touches."""
+
+    def __init__(self, max_attn_logits):
+        self.core_attention = SimpleNamespace(current_max_attn_logits=max_attn_logits)
+        self.clipped_with = None
+
+    def clip_qk(self):
+        self.clipped_with = self.core_attention.current_max_attn_logits.clone()
+
+
+def _model_with_logits(max_attn_logits):
+    """One model chunk, wrapped like the training loop's, with one attention layer."""
+    self_attention = _SelfAttention(max_attn_logits)
+    layer = SimpleNamespace(self_attention=self_attention)
+    decoder = SimpleNamespace(layers=[layer])
+    chunk = SimpleNamespace(module=SimpleNamespace(module=SimpleNamespace(decoder=decoder)))
+    return [chunk], self_attention
+
+
+def _rank_logits():
+    """Per-head maxima that differ on every rank: [rank, -rank]."""
+    rank = torch.distributed.get_rank()
+    return torch.tensor([float(rank), -float(rank)], device='cuda')
+
+
+class TestClipQKGroup:
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel()
+        self.created_groups = []
+
+    def teardown_method(self, method):
+        if self.created_groups:
+            # Every rank finishes its collectives before any communicator goes away.
+            torch.cuda.synchronize()
+            torch.distributed.barrier()
+            for group in self.created_groups:
+                torch.distributed.destroy_process_group(group)
+        Utils.destroy_model_parallel()
+
+    def test_reduces_over_the_given_group_without_global_reads(self):
+        world_size = Utils.world_size
+        if world_size % 2 != 0:
+            pytest.skip(f"world size {world_size} must be even to form pairs")
+
+        # The global DP x CP group spans every rank; the model's group pairs neighbours.
+        pair_group, _ = torch.distributed.new_subgroups_by_enumeration(
+            [[r, r + 1] for r in range(0, world_size, 2)]
+        )
+        self.created_groups.append(pair_group)
+        model, self_attention = _model_with_logits(_rank_logits())
+
+        with mock.patch.object(
+            parallel_state,
+            'get_data_parallel_group',
+            side_effect=AssertionError("clip_qk read the global data-parallel group"),
+        ):
+            log_max = clip_qk(model, dp_cp_group=pair_group)
+
+        rank = torch.distributed.get_rank()
+        low, high = rank - rank % 2, rank - rank % 2 + 1
+        expected = torch.tensor([float(high), -float(low)], device='cuda')
+        assert torch.equal(self_attention.clipped_with, expected)
+        assert log_max == float(high)
+
+    def test_without_a_group_reduces_over_the_global_dp_cp_group(self):
+        model, self_attention = _model_with_logits(_rank_logits())
+
+        log_max = clip_qk(model)
+
+        world_size = Utils.world_size
+        expected = torch.tensor([float(world_size - 1), 0.0], device='cuda')
+        assert torch.equal(self_attention.clipped_with, expected)
+        assert log_max == float(world_size - 1)

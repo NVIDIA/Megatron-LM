@@ -18,7 +18,11 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
 from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_routed_nvfp4
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    require_process_groups,
+    resolve_gtp_remat_group,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
@@ -30,7 +34,10 @@ from megatron.core.transformer.moe.moe_layer_mixins import (
     TEPartialCaptureMoEMixin,
     maybe_skip_or_early_return_by_te_cuda_graph,
 )
-from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
+from megatron.core.transformer.moe.moe_utils import (
+    MOE_LAYER_PROCESS_GROUPS,
+    get_default_pg_collection,
+)
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
@@ -293,13 +300,15 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
     ):
         """
         Args:
+            pg_collection (ProcessGroupCollection | None): process groups of the owning model.
+                It must set every field in ``MOE_LAYER_PROCESS_GROUPS``. If None, the groups are
+                built from the global grid in ``parallel_state``; this fallback is deprecated.
             name (str | None): module instance name passed top-down from its paranet module
         """
         self.submodules = not_none(submodules)
-        # TODO(Hepteract): delete the usage of the global parallel_state.
-        # Initialize process groups with the global parallel_state.
         if pg_collection is None:
-            pg_collection = get_default_pg_collection()
+            pg_collection = get_default_pg_collection(owner=type(self).__name__)
+        require_process_groups(pg_collection, MOE_LAYER_PROCESS_GROUPS, owner=type(self).__name__)
         super(MoELayer, self).__init__(
             config=config,
             layer_number=layer_number,
@@ -360,6 +369,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 skip_bias_add=False,
                 skip_weight_param_allocation=False,
                 is_expert=False,
+                tp_group=pg_collection.tp,
+                pg_collection=pg_collection,
                 name=(name + ".fc1_latent_proj") if name is not None else None,
                 **linear_gtp_kwargs,
             )
@@ -379,14 +390,11 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 skip_bias_add=False,
                 skip_weight_param_allocation=False,
                 is_expert=False,
+                tp_group=pg_collection.tp,
+                pg_collection=pg_collection,
                 name=(name + ".fc2_latent_proj") if name is not None else None,
                 **linear_gtp_kwargs,
             )
-            if linear_cls is TELinear:
-                # The duplicated operation has no TP execution group. TELinear uses
-                # `_tp_group` only to encode the owning TP replica coordinate in checkpoints.
-                self.fc1_latent_proj._tp_group = pg_collection.tp
-                self.fc2_latent_proj._tp_group = pg_collection.tp
 
         # Megakernel backends replace native dispatch, expert compute, and combine,
         # so only construct a token dispatcher for the native MoE path.
