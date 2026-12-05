@@ -6,7 +6,8 @@ Covers full decode, prefill and mixed steps of ``flashinfer_sparse_attention`` (
 selection, exact top-k, and sparse attention), with the plan built on the host. Steps replay
 bit-exactly only with ``deterministic=True`` (deterministic or batch-invariant mode), where every
 row takes an exact top-k with ties broken toward smaller positions: gvr_2 and the threshold
-select may admit different keys among scores tied at the cutoff from run to run.
+select may admit different keys among scores tied at the cutoff from run to run. With
+``batch_invariant=True`` a decode row's output is also the same bits at any batch size.
 """
 
 from types import SimpleNamespace
@@ -71,6 +72,8 @@ def _plan(
         num_tiles=sizes["tiles"],
         max_context=bound,
         page_table=page_table,
+        group=dsa_gqa_flashinfer.union_group(HEADS),
+        union_keys=bound,
         **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
     )
 
@@ -199,3 +202,69 @@ def test_flashinfer_deterministic_mode_replays_tied_scores(
         replay, (), replays=5, backward=False, what="FlashInfer DSA graph"
     )
     assert torch.equal(graphed["out"], eager["out"])
+
+
+def test_flashinfer_batch_invariant_decode_row_is_bitwise_identical_across_batches():
+    """With batch_invariant=True a decode row's output does not depend on the batch around it:
+    the same request decoded alone, among 399 others (more rows than the padding minimum), and
+    beside a prefill gives the same bits (trtllm-gen would otherwise split its keys over a
+    batch-dependent number of CTAs)."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    _require_flashinfer_dsa(device)
+    seeded()
+    bound, requests = 4096, 400
+    assert requests > dsa_gqa_flashinfer._invariant_core_rows(device)
+    max_pages = bound // PAGE
+    num_pages = requests * max_pages
+    keys = torch.randn(num_pages, PAGE, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    index_keys = torch.randn(num_pages, PAGE, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    table = torch.randperm(num_pages, device=device, dtype=torch.int32).view(requests, -1)
+    query = torch.randn(requests + 300, HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    index_query = torch.randn(requests + 300, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    lengths = [3000] + [int(n) for n in torch.randint(1, bound, (requests - 1,))]
+
+    def decode_row(query_lengths, kv_lengths, padded_rows, decode_only):
+        padded_requests = len(query_lengths)
+        arrays = dsa_gqa_flashinfer.build_step_plan(
+            query_lengths,
+            kv_lengths,
+            padded_rows=padded_rows,
+            padded_requests=padded_requests,
+            decode_only=decode_only,
+            heads=HEADS,
+        )
+        sizes = dsa_gqa_flashinfer.plan_sizes(padded_rows, padded_requests, decode_only)
+        page_table = torch.zeros(
+            padded_requests,
+            dsa_gqa_flashinfer.page_table_columns(max_pages, PAGE, bound, TOPK),
+            device=device,
+            dtype=torch.int32,
+        )
+        dsa_gqa_flashinfer.fill_page_table(table[:padded_requests], PAGE, page_table)
+        plan = dsa_gqa_flashinfer.StepPlan(
+            decode_rows=sizes["decode_rows"],
+            num_tiles=sizes["tiles"],
+            max_context=bound,
+            page_table=page_table,
+            group=dsa_gqa_flashinfer.union_group(HEADS),
+            union_keys=bound,
+            **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
+        )
+        return dsa_gqa_flashinfer.flashinfer_sparse_attention(
+            query=query[:padded_rows],
+            key_cache=keys,
+            value_cache=values,
+            index_query=index_query[:padded_rows],
+            index_key_cache=index_keys,
+            plan=plan,
+            index_topk=TOPK,
+            softmax_scale=HEAD_DIM**-0.5,
+            batch_invariant=True,
+        )[0]
+
+    alone = decode_row([1], lengths[:1], 1, True)
+    among_many = decode_row([1] * requests, lengths, requests, True)
+    beside_prefill = decode_row([1, 300], [lengths[0], 3000], 384, False)
+    assert torch.equal(alone.view(torch.int16), among_many.view(torch.int16))
+    assert torch.equal(alone.view(torch.int16), beside_prefill.view(torch.int16))
