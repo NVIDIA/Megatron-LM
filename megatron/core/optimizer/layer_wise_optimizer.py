@@ -17,7 +17,6 @@ from megatron.core.distributed.param_and_grad_buffer import (
     group_params_for_buffers,
 )
 from megatron.core.distributed.param_gather import (
-    _compact_param_gather_uses_grad_buffer,
     _copy_back_layerwise_gather,
     start_layerwise_param_gather,
 )
@@ -25,6 +24,7 @@ from megatron.core.full_cuda_graph import FullIterationGradCopy
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_single_rank
 
+from ..fp4_utils import validate_grouped_nvfp4_primary_weight
 from ..fp8_utils import is_blockwise_float8tensor, is_mxfp8tensor
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
 from .optimizer import (
@@ -726,6 +726,13 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                         ]:
                             param.main_param_sharded = True
 
+        for optimizer in optimizers:
+            for group_index, group in enumerate(optimizer.param_groups):
+                for index, param in enumerate(group['params']):
+                    validate_grouped_nvfp4_primary_weight(
+                        param, param_name=f"optimizer group {group_index} parameter {index}"
+                    )
+
         # The layout DDP was built with decides who owns which parameter and who gathers it.
         self.param_layout = self._resolve_param_layout(config, self.ddp_config, full_param_layouts)
         if self.param_layout == 'padded':
@@ -740,22 +747,23 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         # Fall back to OptimizerConfig only for direct construction without model chunks.
         sync_config = self.ddp_config if self.ddp_config is not None else config
         self.overlap_param_gather = sync_config.overlap_param_gather
-        # Who publishes the LayerWise params after the step. True: DDP bucket groups, which
-        # all-gather the padded layout's parameter buffer (whose views the step updated in
-        # place) or the compact layout's variable-size gather staged in grad_data. False: the
-        # optimizer calls allgather_params() after its step, with temporary buffers.
-        if self.param_layout == 'padded':
-            self.layerwise_param_sync_via_bucket_group = True
-        else:
-            self.layerwise_param_sync_via_bucket_group = _compact_param_gather_uses_grad_buffer(
-                sync_config
-            )
-            if self.layerwise_param_sync_via_bucket_group:
-                # Overlap gathers from forward pre-hooks, synchronous MXFP8 reuse from the step.
-                assert (
-                    model_chunks is not None
-                ), "model_chunks must be provided for bucket-based LayerWise parameter sync"
-                self.set_bucket_layerwise_params_list(model_chunks)
+        # DDP owns every distributed gather, regardless of overlap or receive backing.
+        # Direct construction without DDP retains the standalone gather implementation.
+        self.layerwise_param_sync_via_bucket_group = bool(model_chunks)
+        if model_chunks and config.overlap_param_gather_with_optimizer_step:
+            if any(
+                bucket.borrowed_grad_data is not None
+                for chunk in model_chunks
+                for group in chunk.bucket_groups + chunk.expert_parallel_bucket_groups
+                if group.buckets and _bucket_is_managed_by_layer_wise_optimizer(group.buckets[0])
+                for bucket in group.buckets
+            ):
+                raise ValueError(
+                    "Overlapping parameter gather with optimizer step is incompatible with "
+                    "borrowed gradient storage."
+                )
+        if self.layerwise_param_sync_via_bucket_group and self.param_layout == 'compact':
+            self.set_bucket_layerwise_params_list(model_chunks)
 
         if init_state_fn_list:
             assert len(init_state_fn_list) == len(
@@ -957,17 +965,16 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         """Reject quantized params whose scales the padded layout cannot publish.
 
         The padded layout all-gathers the parameter buffer as raw bytes, and FP8 scales live
-        outside that buffer. Only MXFP8 params staged as BF16 through the reused grad buffer
-        (``reuse_grad_buf_for_mxfp8_param_ag``) are requantized on every rank after the gather;
+        outside that buffer. Only MXFP8 params communicated as BF16 are requantized
+        on every rank after the gather, independent of the receive storage backing;
         any other quantized param would keep stale scales on the ranks that do not own it.
         """
-        reuse_grad_buf = getattr(ddp_config, 'reuse_grad_buf_for_mxfp8_param_ag', False)
         for optimizer in optimizers:
             for group in optimizer.param_groups:
                 for param in group['params']:
                     if not _param_uses_quantized_storage(param):
                         continue
-                    if is_mxfp8tensor(param) and reuse_grad_buf:
+                    if is_mxfp8tensor(param):
                         continue
                     hint = (
                         "Use --layer-wise-param-layout compact, which gathers "
@@ -977,8 +984,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                     )
                     raise ValueError(
                         "The padded layout all-gathers quantized params as raw "
-                        "bytes and keeps their scales consistent only for MXFP8 staged through "
-                        "the grad buffer (reuse_grad_buf_for_mxfp8_param_ag); got "
+                        "bytes and keeps their scales consistent only for MXFP8 communicated "
+                        "as BF16; got "
                         f"{type(param.data).__name__}. {hint}"
                     )
 
@@ -1363,12 +1370,41 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
     def _sync_unbuffered_model_params(self) -> None:
         """Gather owner-updated params when DDP bucket groups do not publish them.
 
-        Matches the gather that :meth:`step_with_ready_grads` runs for the compact layout
-        without parameter-gather overlap or grad-buffer reuse.
+        Used only by standalone LayerWise optimizers constructed without DDP chunks.
         """
         if self.is_stub_optimizer or self.layerwise_param_sync_via_bucket_group:
             return
         self.allgather_params()
+
+    def _reset_param_sync_dispatch_state(self, *, skip_in_flight: bool = False) -> None:
+        """Reset this optimizer's DDP groups before publishing a new set of master values."""
+        for model_chunk in self.model_chunks:
+            groups = [
+                group
+                for group in model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
+                if group.buckets
+                and _bucket_is_managed_by_layer_wise_optimizer(group.buckets[0])
+                and (not skip_in_flight or group.param_gather_handle is None)
+            ]
+            model_chunk.reset_param_sync_dispatch_state(groups)
+
+    def _stage_model_params_after_step(self) -> None:
+        # Check before copying native model-backed storage, which an outstanding gather may
+        # still be writing. All gradient consumers have finished at the enclosing chain.
+        self._reset_param_sync_dispatch_state()
+        super()._stage_model_params_after_step()
+
+    def _stage_model_params_from_main_params(self) -> None:
+        self._reset_param_sync_dispatch_state()
+        super()._stage_model_params_from_main_params()
+
+    def prepare_model_params_for_param_sync(self) -> None:
+        """Prepare eager, retry and graph paths; LayerWise packs masters at dispatch time."""
+        super().prepare_model_params_for_param_sync()
+        if self.overlap_param_gather:
+            # An in-flight gather already has valid inputs. Explicit synchronization drains it;
+            # resetting or staging over its receive storage would race the collective.
+            self._reset_param_sync_dispatch_state(skip_in_flight=True)
 
     def start_param_sync_for_bucket_group_subset(self) -> None:
         """Trigger ``start_param_sync`` on LayerWise-managed bucket groups only.
@@ -1389,29 +1425,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 ):
                     model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=False)
 
-    @torch.no_grad()
-    def step_with_ready_grads(self) -> bool:
-        """Step then all-gather LayerWise-managed param buffers.
-
-        Placed on ``step_with_ready_grads`` (not ``step``) so the param sync also
-        runs when this optimizer is a child of an outer ``ChainedOptimizer``,
-        which calls ``step_with_ready_grads`` directly on each child and bypasses
-        ``step``.
-        """
-        success = super().step_with_ready_grads()
-
-        # All-gather updated params. If overlap_param_gather is True, the all-gather
-        # is deferred to the forward pre-hooks via DDP bucket infrastructure.
+    def _sync_model_params_after_step(self) -> None:
         if not self.overlap_param_gather:
             if self.layerwise_param_sync_via_bucket_group:
-                # The padded layout uses the standard DDP buffer all-gather and the compact
-                # layout the variable-size path through grad_data. Both sync only the
-                # LayerWise-owned bucket groups.
                 self.start_param_sync_for_bucket_group_subset()
             else:
-                self.allgather_params()
-
-        return success
+                self._sync_unbuffered_model_params()
 
     # TODO(deyuf): need to improve dist checkpointing design to properly handle this
     # fp32_from_fp16_params is list, each sub list could be empty if group is empty

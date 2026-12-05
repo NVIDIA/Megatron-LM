@@ -3,7 +3,6 @@
 import fnmatch
 import functools
 import logging
-import math
 from contextlib import nullcontext
 from enum import Enum
 from functools import partial
@@ -26,6 +25,7 @@ from ..fp4_utils import (
     is_nvfp4tensor,
     modify_grouped_nvfp4_rowwise_storage,
     modify_nvfp4_rowwise_storage,
+    validate_grouped_nvfp4_primary_weight,
 )
 from ..fp8_utils import (
     copy_tensors_to_quantized_params,
@@ -41,11 +41,7 @@ from ..fp8_utils import (
 from ..optimizer.param_layout import pad_bucket_end, pad_param_start
 from ..utils import is_torch_min_version
 from .distributed_data_parallel_config import DistributedDataParallelConfig
-from .param_gather import (
-    _compact_param_gather_uses_grad_buffer,
-    _copy_back_layerwise_gather,
-    start_layerwise_param_gather,
-)
+from .param_gather import _copy_back_layerwise_gather, start_layerwise_param_gather
 from .reduce_scatter_with_fp32_accumulation import reduce_scatter_with_fp32_accumulation
 
 logger = logging.getLogger(__name__)
@@ -94,6 +90,40 @@ def _param_uses_quantized_storage(param: torch.nn.Parameter) -> bool:
     )
 
 
+def _resolve_param_gather_storage(
+    param_data: Optional[torch.Tensor],
+    grad_data: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+    numel: int,
+    allow_grad_reuse: bool = True,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Resolve a fixed receive view and its exact borrowed gradient region, if any.
+
+    Native model storage has priority. Otherwise use a compatible gradient byte range
+    after its consumers finish, or allocate a persistent workspace. The returned borrowed
+    view covers only receive bytes, including when gradients and parameters differ in dtype.
+    """
+    if (
+        param_data is not None
+        and param_data.dtype == dtype
+        and param_data.is_contiguous()
+        and param_data.numel() >= numel
+    ):
+        return param_data.view(-1)[:numel], None
+    element_size = torch.empty((), dtype=dtype).element_size()
+    nbytes = numel * element_size
+    if (
+        allow_grad_reuse
+        and grad_data.is_contiguous()
+        and grad_data.numel() * grad_data.element_size() >= nbytes
+        and grad_data.storage_offset() * grad_data.element_size() % element_size == 0
+    ):
+        receive = grad_data.view(torch.uint8).view(-1)[:nbytes].view(dtype)
+        return receive, receive
+    return torch.empty(numel, dtype=dtype, device=grad_data.device), None
+
+
 class _ParamAndGradBucket:
     """
     Bucket to keep track of a subset of the model's parameters and gradients.
@@ -132,6 +162,9 @@ class _ParamAndGradBucket:
         assert len(self.params_list) == len(self.params)
         self.param_data = param_data
         self.grad_data = grad_data
+        self.param_gather_data = param_data
+        self.borrowed_grad_data = None
+        self.requires_param_staging = False
         # The distributed optimizer needs to keep track of this bucket's offset
         # within the full grad_buffer.
         self.offset = offset
@@ -257,9 +290,8 @@ class _ParamAndGradBucketGroup:
         self.ddp_config = ddp_config
         self.num_optimizer_shards = num_optimizer_shards
 
-        # LayerWise parameter sync can use this collective group without the distributed
-        # optimizer: asynchronously when overlap is enabled, or synchronously when MXFP8 reuses
-        # grad_data as its BF16 all-gather transport.
+        # Distributed optimizer ownership requires parameter synchronization independently of
+        # overlap scheduling and of the receive storage selected at buffer initialization.
         if self.param_sync_via_bucket_group:
             self.intra_distributed_optimizer_instance_group = collective_group
             self.intra_distributed_optimizer_instance_size = collective_group_size
@@ -346,14 +378,17 @@ class _ParamAndGradBucketGroup:
     def param_sync_via_bucket_group(self) -> bool:
         """Whether this group gathers updated parameters through DDP.
 
-        Sharded layouts always gather here. Compact LayerWise gathers through DDP when
-        it borrows gradient storage and through its optimizer when it uses temporary tensors.
+        Sharded layouts and compact LayerWise ownership always gather here.
         Ordinary replicated DDP buffers do not require parameter synchronization.
         """
         if self.num_optimizer_shards is not None:
             return True
 
-        return _compact_param_gather_uses_grad_buffer(self.ddp_config)
+        return any(
+            getattr(param, 'is_managed_by_layer_wise_optimizer', False)
+            for bucket in self.buckets
+            for param in bucket.params_list
+        )
 
     def reset(self):
         """
@@ -369,11 +404,8 @@ class _ParamAndGradBucketGroup:
         self.grad_reduce_finished = False
 
     def _post_param_sync(self):
-        """Run post-processing after param all-gather completes."""
+        """Publish completed gathers before releasing their borrowed gradient regions."""
         if self.num_optimizer_shards is None:
-            # Compact LayerWise buffers have no param buffer: the variable-size gather landed in
-            # grad_data, which is zeroed after the copy-back so that the next backward does not
-            # accumulate into the gather payload.
             for bucket in self.buckets:
                 if bucket.layerwise_gather_list is None:
                     continue
@@ -384,66 +416,36 @@ class _ParamAndGradBucketGroup:
                     bucket.layerwise_gather_quantized,
                 )
                 bucket.layerwise_gather_list = None
-                bucket.grad_data.zero_()
+                if bucket.borrowed_grad_data is not None:
+                    bucket.borrowed_grad_data.zero_()
             return
 
-        # Inference packing may redirect plain parameters into serving buffers.
-        # Copy only after all-gather: each optimizer rank updates just a shard.
+        persistent_quantized_params = []
         for bucket in self.buckets:
-            for param in bucket.params:
-                if _param_uses_quantized_storage(param) or is_grouped_tensor(param):
-                    continue
-                start, end = bucket.param_to_index[param]
-                gathered_param = bucket.param_data[start:end].view_as(param)
-                if param.data_ptr() != gathered_param.data_ptr():
-                    param.data.copy_(gathered_param)
-
-        if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
-            persistent_quantized_params = []
-            for bucket in self.buckets:
-                if not bucket.uses_mxfp8_grad_buf_ag:
-                    # Persistent param_data (NVFP4 or high precision): the all-gather wrote in
-                    # place, so only the regular post-processing is needed.
-                    persistent_quantized_params.extend(
-                        param for param in bucket.params if _param_uses_quantized_storage(param)
-                    )
-                    continue
-                has_non_quantized_weight = False
-                quantized_params = []
-                param_slices = []
-                flat_param_data = bucket.param_data.view(-1)
-                for param in bucket.params:
-                    # Non-quantized weights are already mapped to param.data. Skip
-                    # mixed buckets because zeroing bucket.param_data would also
-                    # clear those model weights.
-                    if not _param_uses_quantized_storage(param):
-                        has_non_quantized_weight = True
-                        break
-                    param_start, param_end = bucket.param_to_index[param]
-                    quantized_params.append(param)
-                    param_slices.append(flat_param_data[param_start:param_end])
-                # Cast the bucket in one call: these casts are small, so the per-param cost of
-                # issuing them is worth avoiding.
+            if bucket.requires_param_staging:
+                quantized_params = list(bucket.params_list)
+                param_slices = [
+                    bucket.param_gather_data[start:end]
+                    for start, end in (bucket.param_to_index[param] for param in quantized_params)
+                ]
                 copy_tensors_to_quantized_params(quantized_params, param_slices)
-                if has_non_quantized_weight:
-                    continue
-                # All-gathered params are not needed after being copied to param.data.
-                # Zero out the param buffer (shared with grad buffer) for gradient accumulation.
-                # We cannot zero out the entire grad buffer because one grad buffer may
-                # correspond to multiple param buffers. If we zero out the entire grad buffer,
-                # it would clear the data of those param buffers that have not yet completed AG.
-                bucket.param_data.zero_()
-            if persistent_quantized_params:
-                post_all_gather_processing(persistent_quantized_params)
-            return
-
-        quantized_params = []
-        for bucket in self.buckets:
-            for param in bucket.params:
-                if _param_uses_quantized_storage(param):
-                    quantized_params.append(param)
-        if len(quantized_params) > 0:
-            post_all_gather_processing(quantized_params)
+            else:
+                # Native quantized storage is updated in place. Inference packing can redirect
+                # plain parameters into serving buffers, so publish those after the gather.
+                for param in bucket.params_list:
+                    if _param_uses_quantized_storage(param):
+                        persistent_quantized_params.append(param)
+                    elif not is_grouped_tensor(param):
+                        start, end = bucket.param_to_index[param]
+                        gathered_param = bucket.param_gather_data[start:end].view_as(param)
+                        if param.data_ptr() != gathered_param.data_ptr():
+                            param.data.copy_(gathered_param)
+            if bucket.borrowed_grad_data is not None:
+                # FP32 gradient offsets differ from BF16 receive offsets. Clearing grad_data
+                # here could destroy another bucket's gather, even though our gather is done.
+                bucket.borrowed_grad_data.zero_()
+        if persistent_quantized_params:
+            post_all_gather_processing(persistent_quantized_params)
 
     def check_grads(self, check_for_nan_or_inf, check_for_large):
         """
@@ -496,6 +498,10 @@ class _ParamAndGradBucketGroup:
                 other settings if true.
         """
         assert self.param_sync_via_bucket_group
+        if self.param_gather_dispatched and self.param_gather_handle is None:
+            # Publication may have released borrowed receive bytes. Only a newly staged
+            # update (which resets dispatch state) can start another gather.
+            return
 
         if force_sync:
             if self.param_gather_handle is not None:
@@ -508,6 +514,22 @@ class _ParamAndGradBucketGroup:
         else:
             assert self.param_gather_handle is None
 
+        if (
+            self.num_optimizer_shards is not None
+            and self.intra_distributed_optimizer_instance_size == 1
+        ):
+            # The sole owner's receive buffer is already complete. MXFP8 still needs
+            # local staging/publication before its borrowed bytes can be released.
+            for bucket in self.buckets:
+                if bucket.requires_param_staging:
+                    bucket._stage_layerwise_mxfp8_params(bucket.param_gather_data, 0)
+            if self.ddp_config.overlap_param_gather:
+                self._post_param_sync()
+            # The synchronous DDP dispatcher publishes when overlap is disabled.
+            self.param_gather_handle = None
+            self.param_gather_dispatched = True
+            return
+
         async_op = self.ddp_config.overlap_param_gather and not force_sync
 
         if self.num_optimizer_shards is None:
@@ -518,11 +540,6 @@ class _ParamAndGradBucketGroup:
             # backend handles uneven tensor sizes in torch.distributed.all_gather
             # (falling back to grouped send/recv internally when sizes differ),
             # so no manual padding is needed.
-            dp_size = self.intra_distributed_optimizer_instance_size
-            if dp_size == 1:
-                # Single-rank group (e.g., expt_dp_size == 1): no all-gather needed.
-                self.param_gather_dispatched = True
-                return
             group = self.intra_distributed_optimizer_instance_group
             layerwise_work_handles = []
             for bucket in self.buckets:
@@ -531,16 +548,16 @@ class _ParamAndGradBucketGroup:
                     bucket.layerwise_param_flat_sizes,
                     group,
                     bucket.layerwise_gather_quantized,
-                    grad_buffer=bucket.grad_data,
+                    out=bucket.param_gather_data,
                     async_op=async_op,
                 )
                 if async_op and work is not None:
                     layerwise_work_handles.append(work)
 
-            if async_op:
+            if layerwise_work_handles:
                 self.param_gather_handle = _LayerwiseAllGatherHandle(layerwise_work_handles)
             else:
-                # Synchronous: unflatten and copy gathered params immediately.
+                # Synchronous or single-rank: publish the complete local receive buffer.
                 self._post_param_sync()
                 self.param_gather_handle = None
         else:
@@ -553,17 +570,17 @@ class _ParamAndGradBucketGroup:
                 for idx, bucket in enumerate(self.buckets):
                     if self.cached_param_buffer_shard_list[idx] is None:
                         self.cached_param_buffer_shard_list[idx] = shard_buffer(
-                            bucket.param_data, self.intra_distributed_optimizer_instance_size
+                            bucket.param_gather_data, self.intra_distributed_optimizer_instance_size
                         )
                     local_data_view = self.cached_param_buffer_shard_list[idx][
                         self.intra_distributed_optimizer_instance_rank
                     ]
-                    if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
+                    if bucket.requires_param_staging:
                         bucket._stage_layerwise_mxfp8_params(
                             local_data_view, self.intra_distributed_optimizer_instance_rank
                         )
                     dist_all_gather_func(
-                        bucket.param_data,
+                        bucket.param_gather_data,
                         local_data_view,
                         group=self.intra_distributed_optimizer_instance_group,
                         async_op=async_op,
@@ -855,12 +872,9 @@ class _ParamAndGradBucketGroup:
         self.grad_reduce_finished = True
 
     def free_overlap_buffers(self):
-        """Free GPU buffers used by overlap param gather.
+        """Drain pending gathers and release transient views before async checkpoint saves.
 
-        Waits on any pending param all-gather handle, then releases the
-        per-bucket temporary buffers so that the CUDA memory allocator can
-        reclaim them.  Called before async checkpoint saves to avoid OOM in
-        the persistent checkpoint worker process.
+        The resolved receive storage retains its fixed address for subsequent iterations.
         """
         if self.param_gather_handle is not None:
             self.param_gather_handle.wait()
@@ -925,8 +939,8 @@ def group_params_for_buffers(
       when expert-parallelism > 1, expert-tensor-parallelism != tensor-parallelism, or expert-GTP
       != GTP.
     - is_managed_by_layer_wise_optimizer: whether LayerWiseDistributedOptimizer owns the param.
-    - is_nvfp4: whether the parameter is NVFP4, which keeps NVFP4 params apart from other uint8
-      (e.g. MXFP8) params.
+    - is_nvfp4: whether the parameter uses native packed NVFP4 communication.
+    - is_mxfp8: whether the parameter needs BF16 communication followed by MXFP8 publication.
 
     The param_indices track each parameter's position among same-dtype params (using
     the "fake" high-precision dtype for FP8/NVFP4 params), needed for loading non-native-fp8
@@ -963,6 +977,7 @@ def group_params_for_buffers(
             is_expert_parallel,
             is_managed_by_layer_wise_optimizer,
             is_nvfp4=is_nvfp4tensor(param) or is_grouped_nvfp4tensor(param),
+            is_mxfp8=is_mxfp8tensor(param) or is_grouped_mxfp8tensor(param),
         )
         param_list = key_to_params.get(key, [])
         param_list.append(param)
@@ -1103,6 +1118,8 @@ class _ParamAndGradBuffer:
         self.ddp_config = ddp_config
         self.params = [param for (param, _) in params_with_names]
         self.param_indices = param_indices
+        for param, name in params_with_names:
+            validate_grouped_nvfp4_primary_weight(param, param_name=name)
 
         # Check that params are unique.
         unique_params = set()
@@ -1180,6 +1197,7 @@ class _ParamAndGradBuffer:
 
         self.param_data = None
         self.grad_data = None
+        self.borrowed_grad_data = None
         self.extra_main_grads = []
         self.nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
         self.param_nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
@@ -1207,34 +1225,26 @@ class _ParamAndGradBuffer:
                     f"quantized params: {other_quantized[:4]}. Use fp8_quantization_recipe mxfp8 "
                     "for quant_recipe entries that set fp8_param in an FP4 model."
                 )
-        if (
-            self.ddp_config.fp4_param_gather
-            and has_mxfp8_params
-            and not self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
-        ):
-            # The FP4 optimizer path re-quantizes only the NVFP4 params from their main params,
-            # so MXFP8 params would never receive their updated values.
-            raise ValueError(
-                "MXFP8 params in an FP4 model (a quant_recipe entry with fp8_quantization_recipe "
-                "mxfp8 and fp8_param) with fp4_param_gather require "
-                "reuse_grad_buf_for_mxfp8_param_ag."
-            )
-        uses_shared_param_grad_buffer = self.num_optimizer_shards is not None and has_mxfp8_params
-        # Whether the param all-gather of this buffer reuses grad_data. In an FP4 model with MXFP8
-        # non-expert params (fp4_param_gather), only the buffers holding MXFP8 params do; NVFP4
-        # and high-precision buffers keep their persistent param_data.
-        self.uses_mxfp8_grad_buf_ag = self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag and (
-            not self.ddp_config.fp4_param_gather or has_mxfp8_params
+        is_layerwise = any(
+            getattr(param, 'is_managed_by_layer_wise_optimizer', False) for param in self.params
         )
-        if self.uses_mxfp8_grad_buf_ag and self.has_nvfp4_params:
+        self.requires_param_staging = (
+            self.num_optimizer_shards is not None and has_mxfp8_params
+        ) or (
+            self.num_optimizer_shards is None
+            and is_layerwise
+            and any(_param_uses_quantized_storage(param) for param in self.params)
+        )
+        needs_staging_buffer = self.num_optimizer_shards is not None and self.requires_param_staging
+        if needs_staging_buffer and self.has_nvfp4_params:
+            raise ValueError("Native NVFP4 and BF16 staging need separate parameter buffers.")
+        if (
+            self.ddp_config.grad_buffer_offload
+            and has_mxfp8_params
+            and (self.num_optimizer_shards is not None or is_layerwise)
+        ):
             raise ValueError(
-                "A buffer cannot hold both MXFP8 and NVFP4 params with "
-                "reuse_grad_buf_for_mxfp8_param_ag."
-            )
-        if self.ddp_config.grad_buffer_offload and uses_shared_param_grad_buffer:
-            raise ValueError(
-                "Gradient-buffer offload is incompatible with MXFP8 parameters because "
-                "parameter and gradient data share storage."
+                "Gradient-buffer offload is incompatible with MXFP8 parameter staging."
             )
 
         if self.nccl_ub:
@@ -1266,24 +1276,19 @@ class _ParamAndGradBuffer:
             # If nccl_ub is False, the allocation context is nullcontext.
             mem_alloc_context = nullcontext
 
-        if uses_shared_param_grad_buffer:
-            # MXFP8 parameter all-gather and gradient reduce-scatter share this storage.
-            # Offload-capable layouts reject this case above.
+        if needs_staging_buffer:
+            # BF16 publication cannot receive into MXFP8 model storage. Resolve its fixed
+            # receive range once, independent of overlap scheduling and legacy CLI flags.
             with mem_alloc_context():
-                self.shared_buffer = torch.zeros(
+                self.grad_data = torch.zeros(
                     self.numel,
                     dtype=self.grad_dtype,
                     device=torch.cuda.current_device(),
                     requires_grad=False,
                 )
-                # For FP32 weight grads, only half of the buffer is used to store params in bf16.
-                if self.grad_dtype == torch.float32:
-                    self.param_data = self.shared_buffer[: math.ceil(self.numel / 2)].view(
-                        torch.bfloat16
-                    )
-                else:
-                    self.param_data = self.shared_buffer
-                self.grad_data = self.shared_buffer
+                self.param_data, self.borrowed_grad_data = _resolve_param_gather_storage(
+                    None, self.grad_data, dtype=torch.bfloat16, numel=self.numel
+                )
         else:
 
             def allocate_param_buffer() -> None:
@@ -1384,27 +1389,9 @@ class _ParamAndGradBuffer:
             nvfp4_packed_param_start_index = None
             if self.has_nvfp4_params:
                 nvfp4_packed_param_start_index, _, _ = self.nvfp4_packed_param_index_map[param]
-            # This branch remaps the parameter storage into persistent DDP param_data buffer.
-            #
-            # Enter when:
-            # - `reuse_grad_buf_for_mxfp8_param_ag` is off: param AG has a persistent
-            #   param_data buffer instead of sharing storage with grad_data,
-            #   so every parameter must be backed by param_data.
-            # - param is not quantized: BF16/FP16/plain params still need persistent
-            #   param_data even when quantized params use grad_data as temporary AG storage.
-            #
-            # Skip only when both are true: AG reuses grad_data and the param is quantized.
-            # In that case AG writes into grad_data, then _post_param_sync copies the
-            # gathered values back into TE quantized storage.
-            #
-            # Remap cases below:
-            #   non-grouped TE NVFP4 tensor   -> remap packed rowwise bytes
-            #   non-grouped TE quantized      -> remap TE quantized storage
-            #   regular torch.Tensor param    -> replace param.data with param_data view
-            #   TE GroupedTensor + NVFP4      -> remap packed rowwise bytes
-            #   TE GroupedTensor + MXFP8      -> unsupported here; require grad-buffer AG reuse
-            #   TE GroupedTensor + BF16/FP16  -> remap grouped rowwise_data
-            if not self.uses_mxfp8_grad_buf_ag or not _param_uses_quantized_storage(param):
+            # Native parameter buffers back the model directly. BF16 staging leaves TE's
+            # MXFP8 payload and scales in their existing storage until gather publication.
+            if not self.requires_param_staging:
                 if self.param_data is not None:
                     if not is_grouped_tensor(param):
                         # Plain NVFP4: remap packed rowwise bytes only.
@@ -1470,13 +1457,6 @@ class _ParamAndGradBuffer:
                                     "Failed to remap grouped NVFP4 rowwise storage into DDP "
                                     "param_data."
                                 )
-                        # Grouped MXFP8: do not remap grouped quantized storage into param_data.
-                        # Use grad-buffer AG reuse and copy gathered values back after AG.
-                        elif is_grouped_mxfp8tensor(param):
-                            raise RuntimeError(
-                                "Single grouped MXFP8 params require "
-                                "reuse_grad_buf_for_mxfp8_param_ag=True."
-                            )
                         elif is_grouped_tensor_with_quantized_storage(param):
                             raise RuntimeError(
                                 "Unsupported single grouped quantized parameter recipe."
@@ -1749,10 +1729,51 @@ class _ParamAndGradBuffer:
             param_index_map=self.param_index_map,
             params_with_extra_main_grads=bucket_params_with_extra_main_grads,
         )
-        bucket.uses_mxfp8_grad_buf_ag = self.uses_mxfp8_grad_buf_ag
+        bucket.requires_param_staging = self.requires_param_staging
+        if self.num_optimizer_shards is not None:
+            bucket.param_gather_data = bucketed_param_data
+            if self.borrowed_grad_data is not None:
+                bucket.borrowed_grad_data = self.borrowed_grad_data[start_index:end_index]
+        elif any(
+            getattr(param, 'is_managed_by_layer_wise_optimizer', False) for param in bucket_params
+        ):
+            # Compact ownership is rank-major, so model parameters do not provide a matching
+            # contiguous receive layout. Borrow a local gradient byte prefix when supported.
+            dtype = torch.bfloat16 if bucket.layerwise_gather_quantized else bucket_params[0].dtype
+            bucket.param_gather_data, bucket.borrowed_grad_data = _resolve_param_gather_storage(
+                None,
+                bucketed_grad_data,
+                dtype=dtype,
+                numel=sum(param.numel() for param in bucket_params),
+                allow_grad_reuse=not self.ddp_config.grad_buffer_offload,
+            )
         for bucket_param in bucket_params:
             assert bucket_param not in self.param_to_bucket
             self.param_to_bucket[bucket_param] = bucket
+
+        receive = bucket.param_gather_data
+        if receive is not None and self.is_buffer_log_rank and logger.isEnabledFor(logging.DEBUG):
+            receive_storage = receive.untyped_storage().data_ptr()
+            if receive_storage == self.grad_data.untyped_storage().data_ptr():
+                storage_source = "grad"
+            elif (
+                not bucket.requires_param_staging
+                and bucket.param_data is not None
+                and receive_storage == bucket.param_data.untyped_storage().data_ptr()
+            ):
+                storage_source = "model"
+            else:
+                storage_source = "workspace"
+            logger.debug(
+                "Parameter gather bucket %s: param_storage_dtype=%s, comm_dtype=%s, "
+                "storage_source=%s, receive_numel=%s, receive_bytes=%s",
+                bucket_id,
+                self.param_dtype,
+                receive.dtype,
+                storage_source,
+                receive.numel(),
+                receive.numel() * receive.element_size(),
+            )
 
         return bucket
 

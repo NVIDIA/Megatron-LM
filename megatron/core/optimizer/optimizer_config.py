@@ -241,9 +241,8 @@ class OptimizerConfig:
     """If true, train with bf16 mixed precision training. Defaults to False."""
 
     reuse_grad_buf_for_mxfp8_param_ag: bool = False
-    """Enable MXFP8 grad-buffer staging. The training CLI sets this for the MXFP8 recipe
-    with ``--fp8-param-gather`` outside FSDP. Compact LayerWise also borrows gradient
-    storage when ``overlap_param_gather`` is enabled."""
+    """Deprecated and ignored. Parameter all-gather storage is selected automatically
+    from the communication format and the available buffers."""
 
     params_dtype: torch.dtype = torch.float32
     """dtype used when intializing the weights. Defaults to torch.float32."""
@@ -449,7 +448,7 @@ class OptimizerConfig:
     """If true, overlap param all-gather with forward compute. 
         This argument is intended to have the same value as the "overlap_param_gather" argument 
         in the "distributed_data_parallel_config.py" file. In the optimizer, this argument is 
-        only used when "reuse_grad_buf_for_mxfp8_param_ag=True & fp8_param_gather=True".
+        only used when MXFP8 parameter all-gather requires BF16 staging.
     """
 
     overlap_param_gather_with_optimizer_step: bool = False
@@ -546,18 +545,10 @@ class OptimizerConfig:
         if self.lr is not None and self.min_lr is not None:
             assert self.min_lr <= self.lr
 
-        if self.fp8_recipe == "mxfp8" and not self.reuse_grad_buf_for_mxfp8_param_ag:
-            import warnings
-
-            warnings.warn(
-                "mxfp8 without reuse_grad_buf_for_mxfp8_param_ag uses significantly more GPU "
-                "memory; the training CLI enables it with --fp8-param-gather."
-            )
-
-        if self.reuse_grad_buf_for_mxfp8_param_ag and self.overlap_param_gather_with_optimizer_step:
-            raise ValueError(
-                "overlap_param_gather_with_optimizer_step is not supported with the MXFP8 "
-                "parameter all-gather through the grad buffer (--fp8-param-gather with mxfp8)."
+        if self.reuse_grad_buf_for_mxfp8_param_ag:
+            logger.warning(
+                "reuse_grad_buf_for_mxfp8_param_ag is deprecated and ignored; "
+                "parameter all-gather storage is selected automatically."
             )
 
         if self.optimizer_cuda_graph:
@@ -680,20 +671,6 @@ class OptimizerConfig:
             assert not ddp_config.fp8_param_gather or self.fp8_recipe == "delayed", (
                 "When `--fp8-param-gather` is enabled, the optimizer cpu offload "
                 "must be used in conjunction with `--fp8-recipe delayed`."
-            )
-
-        if (
-            (self.reuse_grad_buf_for_mxfp8_param_ag or ddp_config.reuse_grad_buf_for_mxfp8_param_ag)
-            and self.use_distributed_optimizer
-            and self.use_precision_aware_optimizer_no_fp8_or_ds_fp8
-        ):
-            # The grad-buffer param all-gather stages FP32 main params from the distributed
-            # optimizer, but in this mode FusedAdam holds them and the distributed optimizer
-            # keeps none.
-            raise ValueError(
-                "reuse_grad_buf_for_mxfp8_param_ag is not supported with "
-                "use_precision_aware_optimizer unless the main params are FP32 and fp8_recipe "
-                "is set to a recipe other than delayed (and optimizer_cpu_offload is off)."
             )
 
         if self.overlap_param_gather:

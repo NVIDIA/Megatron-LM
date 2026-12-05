@@ -73,7 +73,11 @@ Muon updates each weight matrix as a whole. With `--optimizer muon --use-distrib
 
 Both layouts store the same optimizer state, so a `torch_dist` checkpoint saved with one layout loads with the other. Parameters managed by the sibling distributed optimizer use reduce-scatter in both cases. The layer-wise optimizer supports `--ckpt-format torch_dist` only.
 
-For Muon-managed matrices, both layouts support plain MXFP8 parameter gather. The padded layout stages BF16 values from the FP32 masters through the gradient buffer for its fixed-size all-gather. The compact layout also supports blockwise FP8. Every rank requantizes the gathered BF16 values. Both layouts reject per-tensor FP8 and NVFP4 parameter gather because the scaling metadata would otherwise be stale on non-owner ranks.
+For Muon-managed matrices, both layouts support plain MXFP8 parameter gather. The padded layout stages BF16 values from the FP32 masters for its fixed-size all-gather. The compact layout also supports blockwise FP8. Every rank requantizes the gathered BF16 values. Both layouts reject per-tensor FP8 and NVFP4 parameter gather because the scaling metadata would otherwise be stale on non-owner ranks.
+
+Receive storage is selected automatically at initialization: compatible model parameter storage first, otherwise a safe gradient-buffer view, otherwise a persistent workspace. This policy applies only to supported optimizer, precision and offload combinations; allocating a workspace does not bypass their validation. The deprecated `--reuse-grad-buf-for-mxfp8-param-ag` flag and `reuse_grad_buf_for_mxfp8_param_ag` config field are accepted for compatibility but no longer control storage selection. Remove them from new launch commands and configs.
+
+DDP bucket groups dispatch parameter gathers for both layouts. `--overlap-param-gather` controls scheduling, independently of receive storage: compact gathers may borrow gradient storage with overlap disabled as well as enabled. After publication, only the actual borrowed byte range is cleared. Initialization DEBUG logs from `megatron.core.distributed.param_and_grad_buffer` report each bucket's parameter-storage dtype, communication dtype and selected storage source (`model`, `grad` or `workspace`).
 
 ### Checkpoints of the removed legacy layout
 

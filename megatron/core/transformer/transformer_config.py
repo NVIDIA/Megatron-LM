@@ -2782,16 +2782,25 @@ class TransformerConfig(ModelParallelConfig):
                     f"transformer-engine>=2.14.0, but your version is {get_te_version()}."
                 )
         if self.moe_single_grouped_weight:
-            # Single grouped weights are supported for high-precision primary weights
-            # (BF16/FP16), MXFP8 primary weights, and NVFP4 primary weights.
-            # Other quantized primary-weight paths need grouped partial-cast support
-            # before they are safe to enable.
+            # Per-module recipes and BF16 layer overrides determine storage during
+            # module initialization. Only reject an unambiguous global recipe here.
+            if (
+                self.quant_recipe is None
+                and not self.first_last_layers_bf16
+                and self.fp4
+                and self.fp4_param
+                and self.fp4_recipe == Fp4Recipe.nvfp4
+            ):
+                raise ValueError(
+                    "moe_single_grouped_weight: NVFP4 primary weights with single grouped "
+                    "weights are not supported yet."
+                )
             if (self.fp8 and self.fp8_recipe != Fp8Recipe.mxfp8) or (
                 self.fp4 and self.fp4_recipe != Fp4Recipe.nvfp4
             ):
                 raise ValueError(
                     "moe_single_grouped_weight is currently supported with high-precision "
-                    "primary weights, fp8_recipe='mxfp8', or fp4_recipe='nvfp4'."
+                    "primary weights or fp8_recipe='mxfp8'."
                 )
             if self.fp4 and not self.fp4_param:
                 raise ValueError(

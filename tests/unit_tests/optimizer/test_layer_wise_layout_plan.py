@@ -164,16 +164,16 @@ def test_resolve_param_layout_matches_ddp_buffers():
     [
         ("bf16", False, None),
         ("mxfp8", True, None),
+        ("mxfp8", False, None),
         # The error names the compact layout for recipes it can publish ...
-        ("mxfp8", False, "compact"),
         ("blockwise", True, "compact"),
         # ... and the others, which no LayerWise gather publishes, to another recipe.
         ("tensorwise", True, "mxfp8 or blockwise recipe"),
     ],
 )
 def test_padded_layout_rejects_quantized_params_it_cannot_publish(kind, reuse_grad_buf, error):
-    # The padded gather moves raw bytes; only MXFP8 staged through the grad buffer is
-    # requantized on every rank, so other FP8 params would keep stale scales off-owner.
+    # MXFP8 gathers BF16 and requantizes on every rank regardless of the deprecated reuse
+    # flag. Other FP8 recipes still use raw padded transport, which cannot refresh scales.
     optimizer = SimpleNamespace(param_groups=[{"params": [_param((8, 8))]}])
     module = "megatron.core.optimizer.layer_wise_optimizer"
     with (

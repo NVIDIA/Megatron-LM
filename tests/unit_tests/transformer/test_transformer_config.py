@@ -7,8 +7,35 @@ import pytest
 import torch
 
 from megatron.core.activations import squared_relu
+from megatron.core.quantization.quant_config import RecipeConfig
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
+
+
+@pytest.mark.skipif(not is_te_min_version("2.14.0"), reason="TE grouped weights required")
+@pytest.mark.parametrize("defer_storage_check", [False, True])
+def test_grouped_nvfp4_primary_config_guard(defer_storage_check):
+    """A per-module recipe must be resolved before rejecting grouped primary storage."""
+    context = (
+        nullcontext()
+        if defer_storage_check
+        else pytest.raises(ValueError, match="NVFP4 primary weights with single grouped weights")
+    )
+    with context:
+        TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            num_moe_experts=2,
+            moe_grouped_gemm=True,
+            moe_single_grouped_weight=True,
+            moe_use_grouped_tensor=True,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            fp4="e2m1",
+            fp4_param=True,
+            quant_recipe=RecipeConfig([], {}) if defer_storage_check else None,
+        )
 
 
 def _make_glu_interleave_config(**overrides):

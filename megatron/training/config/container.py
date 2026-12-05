@@ -696,19 +696,6 @@ class PretrainConfigContainer(ConfigContainerBase):
 
     def _validate_ddp_config(self) -> None:
         """Check wrapper requirements without deriving or mutating other configs."""
-        # DDP's copy is derived during finalization; recipes only set optimizer policy.
-        if self.optimizer.reuse_grad_buf_for_mxfp8_param_ag and not self.ddp.use_megatron_fsdp:
-            if self.ddp.grad_buffer_offload or self.rl.requires_grad_buffer_offload:
-                raise ValueError(
-                    "Gradient-buffer offload is incompatible with "
-                    "--reuse-grad-buf-for-mxfp8-param-ag: "
-                    "parameters share the gradient-buffer storage that offload releases."
-                )
-            # With fp4_param_gather, the MXFP8 params are linears that the quant_recipe gives
-            # MXFP8 params in an FP4 model.
-            assert (
-                self.ddp.fp8_param_gather or self.ddp.fp4_param_gather
-            ), "Reuse grad buffer only when keeping params in MXFP8."
         transformer = getattr(self.model, "transformer", None)
         if isinstance(self.ddp, TorchFullyShardedDataParallelConfig):
             if self.ddp.use_megatron_fsdp:
@@ -1122,15 +1109,10 @@ class PretrainConfigContainer(ConfigContainerBase):
                 "teacher, set train.freeze_all_layers (--freeze-all-layers)."
             )
         self.ddp.overlap_param_gather = self.optimizer.overlap_param_gather
-        self.ddp.reuse_grad_buf_for_mxfp8_param_ag = (
-            self.optimizer.reuse_grad_buf_for_mxfp8_param_ag
-        )
         if self.ddp.grad_reduce_in_fp32:
             self.ddp.reduce_scatter_with_fp32_accumulation = False
             self.ddp.gtp_remat_reduce_scatter_with_fp32_accumulation = False
         if self.ddp.use_megatron_fsdp:
-            self.ddp.reuse_grad_buf_for_mxfp8_param_ag = False
-            self.optimizer.reuse_grad_buf_for_mxfp8_param_ag = False
             if self.ddp.megatron_fsdp_version == 1:
                 self.optimizer.use_distributed_optimizer = True
                 self.ddp.megatron_fsdp_use_decoupled_grad = (

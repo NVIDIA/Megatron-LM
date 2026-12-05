@@ -5,18 +5,18 @@ Chained optimizers (dense + expert, or a LayerWise/DistOpt pair) commonly own th
 DDP model chunk, so the per-chunk work has to happen exactly once and in a fixed order:
 every optimizer stages its own shards, then the chunk is gathered once.
 
-The refresh must not zero the DDP buffers. Staging writes each rank's own shard and the
-forced gather rewrites every byte that is later read back as a param, so a zero buys
-nothing -- and under ``--reuse-grad-buf-for-mxfp8-param-ag`` the param buffer aliases the
-grad buffer, where clearing a bucket that mixes quantized and non-quantized params would
-wipe the non-quantized weights that alias it. ``_post_param_sync`` skips exactly those
-buckets for that reason. None of this needs a GPU to pin.
+The refresh must not zero whole gradient buffers before staging. Publication clears only
+its resolved borrowed receive region, after the gathered source has been consumed. These
+ordering checks use small real tensors so an early stage is observable as a wrong update.
 """
 
 from types import SimpleNamespace
 
 import pytest
+import torch
 
+from megatron.core.distributed import DistributedDataParallel
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer import ChainedOptimizer, MegatronOptimizer
 
 
@@ -91,8 +91,8 @@ def test_every_optimizer_stages_before_the_gather():
 
     order = [entry[0] for entry in log]
     assert max(i for i, k in enumerate(order) if k == 'stage') < order.index('sync'), log
-    # Optimizer-owned gathers (compact LayerWise) also run after every member has staged,
-    # and before DDP's gather of the remaining bucket groups.
+    # Standalone optimizers without DDP buffers retain their own gather entry point.
+    # They also wait for staging before DDP's buffered gathers.
     first_own_gather = order.index('own_gather')
     assert max(i for i, k in enumerate(order) if k == 'stage') < first_own_gather, log
     assert max(i for i, k in enumerate(order) if k == 'own_gather') < order.index('sync'), log
@@ -109,12 +109,7 @@ def test_distinct_model_chunks_are_each_gathered():
 
 @pytest.mark.parametrize("reuse_grad_buf", [True, False])
 def test_the_refresh_never_zeroes_the_grad_buffer(reuse_grad_buf):
-    """Staging plus the forced gather rewrites every param byte, so zeroing buys nothing.
-
-    It is not merely redundant under --reuse-grad-buf-for-mxfp8-param-ag: zeroing a bucket
-    that mixes quantized and non-quantized params would clear the non-quantized weights,
-    which alias that buffer and are not restaged from the main params.
-    """
+    """Whole-buffer clearing belongs to gradient preparation, not parameter refresh."""
     optimizer, log = _build(reuse_grad_buf=reuse_grad_buf)
 
     optimizer.quantize_and_sync_model_params_from_main_params()
@@ -244,3 +239,124 @@ def test_base_optimizer_refresh_is_a_no_op():
         def sharded_state_dict(self, model_sharded_state_dict, is_loading=False, metadata=None): ...
 
     _Bare().quantize_and_sync_model_params_from_main_params()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_chained_steps_consume_gradients_before_any_shared_storage_is_staged(nested):
+    """Earlier leaves must not overwrite borrowed storage still read by a later leaf."""
+    log = []
+    shared_grad = torch.tensor([2.0, 3.0])
+    config = SimpleNamespace(overlap_param_gather_with_optimizer_step=False, timers=None)
+    chunk = _FakeModelChunk(log, "shared")
+    chunk.ddp_config = SimpleNamespace(overlap_param_gather=False, use_megatron_fsdp=False)
+
+    class _Leaf(_FakeOptimizer):
+        def __init__(self, index):
+            super().__init__(log, f"leaf_{index}", config, [chunk])
+            self.index = index
+            self.updated = torch.tensor(10.0)
+            self._defer_param_sync = False
+
+        def step_with_ready_grads(self):
+            self.updated.sub_(shared_grad[self.index])
+            log.append(("step", self._name))
+            if not self._defer_param_sync:
+                self._stage_model_params_after_step()
+                self._sync_model_params_after_step()
+            return True
+
+        def _stage_model_params_after_step(self):
+            # Both optimizers use different logical gradients in the same receive allocation.
+            # Publishing the first leaf early corrupts the second leaf's input.
+            shared_grad.fill_(100)
+            log.append(("stage", self._name))
+
+        def _sync_model_params_after_step(self):
+            chunk.start_param_sync()
+
+    leaves = [_Leaf(0), _Leaf(1)]
+    members = [ChainedOptimizer([leaves[0]]), leaves[1]] if nested else leaves
+    optimizer = ChainedOptimizer(members)
+    assert optimizer.step_with_ready_grads()
+    torch.testing.assert_close(
+        torch.stack([leaf.updated for leaf in leaves]), torch.tensor([8.0, 7.0]), rtol=0, atol=0
+    )
+    steps = [index for index, event in enumerate(log) if event[0] == "step"]
+    stages = [index for index, event in enumerate(log) if event[0] == "stage"]
+    syncs = [index for index, event in enumerate(log) if event[0] == "sync"]
+    assert len(steps) == len(stages) == 2
+    assert len(syncs) == 1
+    assert max(steps) < min(stages) < max(stages) < syncs[0]
+    assert not any(leaf._defer_param_sync for leaf in leaves)
+
+
+@pytest.mark.parametrize("owns_local_shard", [False, True])
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_staging_refresh_includes_padding_only_peer(owns_local_shard, in_flight):
+    """Repeated force-sync must include a peer with no local master in a staged bucket."""
+
+    class _Group:
+        param_sync_via_bucket_group = True
+
+        def __init__(self, handle=None):
+            self.param_gather_handle = handle
+            self.param_gather_dispatched = True
+            self.sync_count = 0
+
+        def start_param_sync(self, force_sync=False):
+            assert force_sync
+            self.sync_count += 1
+            self.param_gather_handle = None
+            self.param_gather_dispatched = True
+
+    class _Chunk:
+        ddp_config = SimpleNamespace(overlap_param_gather=True)
+        reset_param_sync_dispatch_state = DistributedDataParallel.reset_param_sync_dispatch_state
+        _start_bucket_group_param_sync = DistributedDataParallel._start_bucket_group_param_sync
+
+    param, native_param, sibling_param = (object() for _ in range(3))
+    handle = object() if in_flight else None
+    group, native_group, sibling_group = _Group(handle), _Group(), _Group()
+    chunk = _Chunk()
+    chunk.param_to_bucket_group = {
+        param: group,
+        native_param: native_group,
+        sibling_param: sibling_group,
+    }
+    chunk.bucket_groups = [group, native_group, sibling_group]
+    chunk.expert_parallel_bucket_groups = []
+    receive = torch.full((4,), -1.0)
+    master = torch.arange(4, dtype=torch.float32)
+    bucket = SimpleNamespace(requires_param_staging=True, param_data=receive)
+    optimizer = SimpleNamespace(
+        # Empty local ownership still has a real optimizer; only no logical parameters is stub.
+        is_stub_optimizer=False,
+        ddp_config=SimpleNamespace(use_megatron_fsdp=False),
+        buffers=[
+            SimpleNamespace(requires_param_staging=True, params=[param], buckets=[bucket]),
+            SimpleNamespace(requires_param_staging=False, params=[native_param]),
+        ],
+        model_chunks=[chunk],
+        gbuf_idx_to_model_idx_map={0: 0, 1: 0},
+        shard_fp32_from_float16_groups=[[master]] if owns_local_shard else [[]],
+        model_float16_groups=[[param]] if owns_local_shard else [[]],
+        shard_fp32_groups=[],
+        model_fp32_groups=[],
+        model_param_gbuf_map={param: (0, torch.bfloat16, 0)} if owns_local_shard else {},
+        _get_model_param_range_map=lambda _: {
+            "gbuf_world_in_bucket": SimpleNamespace(start=0, end=4)
+        },
+    )
+
+    for attempt in range(2):
+        active = in_flight and attempt == 0
+        DistributedOptimizer._copy_main_params_to_param_buffer(optimizer)
+        assert group.param_gather_handle is (handle if active else None)
+        assert group.param_gather_dispatched is active
+        expected = master if owns_local_shard and not active else torch.full((4,), -1.0)
+        torch.testing.assert_close(receive, expected, rtol=0, atol=0)
+        # Existing native storage and another optimizer's buffers remain untouched.
+        assert native_group.param_gather_dispatched and sibling_group.param_gather_dispatched
+        chunk._start_bucket_group_param_sync(group, force_sync=True)
+        assert group.sync_count == attempt + 1
+        assert group.param_gather_dispatched

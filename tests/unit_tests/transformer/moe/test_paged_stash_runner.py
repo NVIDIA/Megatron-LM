@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 from megatron.core.transformer.moe.paged_stash import PagedStashManager, PagedStashRunner
@@ -111,7 +112,6 @@ def _run_retry(
     monkeypatch.setattr(PagedStashManager, 'STASH_MGR', fake_stash_manager)
     runner = PagedStashRunner(
         config=training_config,
-        copy_main_params=False,
         model=[model],
         optimizer=None,
         forward_backward_func=forward_backward_func,
@@ -207,44 +207,67 @@ def test_retry_disables_and_restores_per_module_configs(monkeypatch):
     ) == (True, True, True, False)
 
 
-def test_retry_stages_only_overlapped_reused_mxfp8_buffers(monkeypatch):
-    class _DistributedOptimizer:
+@pytest.mark.parametrize(
+    ("is_training", "hooks_active", "captured"),
+    [(True, True, False), (True, False, False), (True, False, True), (False, True, True)],
+)
+def test_retry_prepares_parameter_sync_only_when_the_next_forward_consumes_it(
+    monkeypatch, is_training, hooks_active, captured
+):
+    """Retry clears gradients first; eval and a discarded graph do not stage new payloads."""
+    events = []
+    receive = torch.full((4,), 7.0)
 
-        def __init__(self, *, reuse_grad_buffer, overlap_param_gather):
-            self.ddp_config = SimpleNamespace(
-                reuse_grad_buf_for_mxfp8_param_ag=reuse_grad_buffer,
-                overlap_param_gather=overlap_param_gather,
-            )
-            self.shard_fp32_from_float16_groups = []
-            self._copy_main_params_to_param_buffer = Mock()
+    def clear_gradients():
+        receive.zero_()
+        events.append("clear")
 
-    overlapped = _DistributedOptimizer(reuse_grad_buffer=True, overlap_param_gather=True)
-    nonoverlapped = _DistributedOptimizer(reuse_grad_buffer=True, overlap_param_gather=False)
-    dedicated_buffer = _DistributedOptimizer(reuse_grad_buffer=False, overlap_param_gather=True)
+    def prepare_parameters():
+        assert torch.count_nonzero(receive) == 0
+        receive.fill_(3)
+        events.append("stage")
+
     optimizer = SimpleNamespace(
-        zero_grad=Mock(), chained_optimizers=[overlapped, nonoverlapped, dedicated_buffer]
+        zero_grad=Mock(), prepare_model_params_for_param_sync=prepare_parameters
     )
-    model_chunk = SimpleNamespace(zero_grad_buffer=Mock())
+    model_chunk = SimpleNamespace(
+        zero_grad_buffer=clear_gradients,
+        remove_forward_pre_hook_handles={object(): object()} if hooks_active else {},
+    )
     stash_manager = SimpleNamespace(overflow=None, host_spill=None, release_stash_buffers=Mock())
     runner = PagedStashRunner.__new__(PagedStashRunner)
     runner.moe_layers = []
     runner._required_recv_capacity = None
     runner.stash_manager = stash_manager
-    runner.copy_main_params = True
     runner.model = [model_chunk]
     runner.optimizer = optimizer
-    runner.forward_backward_func = object()
     runner._set_moe_paged_stash_all = Mock()
 
+    class _GraphWrapper:
+        cuda_graph = {"training": object() if captured else None}
+
+        def reset_cuda_graph(self, *, stage):
+            self.cuda_graph[stage] = None
+            events.append("reset")
+
+    runner.forward_backward_func = _GraphWrapper() if captured else object()
     monkeypatch.setattr(
-        "megatron.core.transformer.moe.paged_stash.DistributedOptimizer", _DistributedOptimizer
+        "megatron.core.transformer.moe.paged_stash.FullCudaGraphWrapper", _GraphWrapper
     )
     monkeypatch.setattr(
         "megatron.core.transformer.moe.paged_stash.nccl_ep_release_context", lambda: None
     )
 
-    runner.prepare_for_rerun()
+    runner.prepare_for_rerun(is_training=is_training)
 
-    overlapped._copy_main_params_to_param_buffer.assert_called_once_with()
-    nonoverlapped._copy_main_params_to_param_buffer.assert_not_called()
-    dedicated_buffer._copy_main_params_to_param_buffer.assert_not_called()
+    expected = ["clear"]
+    if is_training and hooks_active:
+        expected.append("stage")
+        torch.testing.assert_close(receive, torch.full_like(receive, 3), rtol=0, atol=0)
+    else:
+        assert torch.count_nonzero(receive) == 0
+    if captured:
+        expected.append("reset")
+    assert events == expected
+    optimizer.zero_grad.assert_called_once_with()
+    assert stash_manager.release_stash_buffers.call_count == int(is_training)

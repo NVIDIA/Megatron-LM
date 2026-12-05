@@ -60,6 +60,8 @@ class BufferKey:
         is_nvfp4: Whether the buffer holds NVFP4 parameters. NVFP4 and other quantized
             parameters (e.g. the MXFP8 non-expert linears of an FP4 model) share the uint8
             param_dtype but need separate buffers: NVFP4 packs two values per byte.
+        is_mxfp8: Whether the buffer holds MXFP8 parameters, whose parameter gather uses
+            BF16 sources followed by quantization instead of communicating native FP8 bytes.
     """
 
     param_dtype: torch.dtype
@@ -67,6 +69,7 @@ class BufferKey:
     is_expert_parallel: bool
     is_managed_by_layer_wise_optimizer: bool = False
     is_nvfp4: bool = False
+    is_mxfp8: bool = False
 
 
 @dataclass

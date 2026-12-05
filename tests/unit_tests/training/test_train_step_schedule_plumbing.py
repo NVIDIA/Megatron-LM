@@ -8,6 +8,8 @@ from unittest import mock
 
 import pytest
 
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer import ChainedOptimizer
 from megatron.training import training as training_mod
 from megatron.training.models import T5ModelConfig
 
@@ -150,14 +152,22 @@ def test_train_step_uses_optimizer_ddp_config_for_mxfp8_staging():
     class _DistributedOptimizer:
         def __init__(self, overlap_param_gather):
             self.ddp_config = SimpleNamespace(
-                reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=overlap_param_gather
+                use_megatron_fsdp=False, overlap_param_gather=overlap_param_gather
             )
+            self.is_stub_optimizer = False
             self._copy_main_params_to_param_buffer = mock.Mock()
+
+        prepare_model_params_for_param_sync = (
+            DistributedOptimizer.prepare_model_params_for_param_sync
+        )
 
     overlapped = _DistributedOptimizer(overlap_param_gather=True)
     nonoverlapped = _DistributedOptimizer(overlap_param_gather=False)
     optimizer = SimpleNamespace(
         zero_grad=lambda: None, chained_optimizers=[overlapped, nonoverlapped]
+    )
+    optimizer.prepare_model_params_for_param_sync = (
+        lambda: ChainedOptimizer.prepare_model_params_for_param_sync(optimizer)
     )
     model = [
         SimpleNamespace(
@@ -167,45 +177,42 @@ def test_train_step_uses_optimizer_ddp_config_for_mxfp8_staging():
         )
     ]
 
-    with mock.patch.object(training_mod, "DistributedOptimizer", _DistributedOptimizer):
-        # Global args intentionally disagree; the optimizer DDP config is authoritative.
-        _run(
-            args_overrides={
-                "reuse_grad_buf_for_mxfp8_param_ag": False,
-                "overlap_param_gather": False,
-            },
-            model=model,
-            optimizer=optimizer,
-        )
+    # Global args intentionally disagree; each optimizer prepares according to its own
+    # DDP policy through the generic chain interface.
+    _run(
+        args_overrides={"reuse_grad_buf_for_mxfp8_param_ag": False, "overlap_param_gather": False},
+        model=model,
+        optimizer=optimizer,
+    )
 
     overlapped._copy_main_params_to_param_buffer.assert_called_once_with()
     nonoverlapped._copy_main_params_to_param_buffer.assert_not_called()
 
 
-def test_train_step_supports_bare_distributed_optimizer_for_mxfp8_staging():
-    class _DistributedOptimizer:
-        def __init__(self):
-            self.ddp_config = SimpleNamespace(
-                reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True
-            )
-            self._copy_main_params_to_param_buffer = mock.Mock()
-
-        def zero_grad(self):
-            pass
-
-    optimizer = _DistributedOptimizer()
+@pytest.mark.parametrize("hooks_enabled,captured", [(False, False), (True, False), (False, True)])
+def test_train_step_prepares_param_sync_after_gradient_clearing(hooks_enabled, captured):
+    events = []
+    optimizer = SimpleNamespace(
+        zero_grad=lambda: events.append("zero_optimizer_grads"),
+        prepare_model_params_for_param_sync=lambda: events.append("prepare"),
+    )
     model = [
         SimpleNamespace(
             force_all_reduce=False,
-            zero_grad_buffer=lambda: None,
-            remove_forward_pre_hook_handles={object(): object()},
+            zero_grad_buffer=lambda: events.append("zero_model_grads"),
+            remove_forward_pre_hook_handles={object(): object()} if hooks_enabled else {},
         )
     ]
 
-    with mock.patch.object(training_mod, "DistributedOptimizer", _DistributedOptimizer):
+    with mock.patch.dict(
+        training_mod.FullCudaGraphWrapper.cuda_graph, {"training": object() if captured else None}
+    ):
         _run(model=model, optimizer=optimizer)
 
-    optimizer._copy_main_params_to_param_buffer.assert_called_once_with()
+    expected = ["zero_model_grads", "zero_optimizer_grads"]
+    if hooks_enabled or captured:
+        expected.append("prepare")
+    assert events == expected
 
 
 def test_model_process_groups_fall_back_when_attribute_is_missing_or_none():

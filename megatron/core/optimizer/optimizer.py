@@ -46,6 +46,7 @@ from ..dist_checkpointing.optimizer import (
     optim_state_to_sharding_state,
 )
 from ..dist_checkpointing.utils import add_prefix_for_sharding
+from ..fp4_utils import validate_grouped_nvfp4_primary_weight
 from ..fp8_utils import (
     is_blockwise_float8tensor,
     is_mxfp8tensor,
@@ -334,6 +335,12 @@ class MegatronOptimizer(ABC):
     ):
         """Input optimizer is the base optimizer (e.g., Adam)."""
         self.optimizer = optimizer
+        if optimizer is not None:
+            for group_index, group in enumerate(optimizer.param_groups):
+                for index, param in enumerate(group['params']):
+                    validate_grouped_nvfp4_primary_weight(
+                        param, param_name=f"optimizer group {group_index} parameter {index}"
+                    )
         if self.optimizer is None:
             warnings.warn(
                 f"WARNING: there is no optimizer on RANK {torch.distributed.get_rank()}. "
@@ -369,7 +376,19 @@ class MegatronOptimizer(ABC):
         return indexer_params, non_indexer_params
 
     def prepare_model_params_for_param_sync(self) -> None:
-        """Stage optimizer-owned model params before an explicit DDP param sync."""
+        """Refresh transient parameter-sync inputs after the caller clears gradients.
+
+        This does not clear gradients or dispatch collectives. Call it before a forward
+        that will gather parameters, including retries and explicit synchronization.
+        """
+        return
+
+    def _stage_model_params_after_step(self) -> None:
+        """Copy updated masters after every consumer of shared gradients has finished."""
+        self._stage_model_params_from_main_params()
+
+    def _sync_model_params_after_step(self) -> None:
+        """Publish staged parameters when their owner does not defer to forward hooks."""
         return
 
     def _stage_model_params_from_main_params(self) -> None:
@@ -405,8 +424,8 @@ class MegatronOptimizer(ABC):
         """Gather the model params that this optimizer publishes without DDP bucket groups.
 
         :meth:`ChainedOptimizer.quantize_and_sync_model_params_from_main_params` calls this
-        temporary hook after every member has staged its params. Compact LayerWise then
-        publishes the params DDP skips in ``_ParamAndGradBucketGroup.param_sync_via_bucket_group``.
+        hook after every member has staged its params. It supports standalone LayerWise
+        optimizers constructed without DDP; DDP-managed parameters use bucket groups.
         """
         return
 
@@ -1062,20 +1081,8 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
             timers('optimizer-copy-main-to-model-params', log_level=1).start(
                 barrier=self.config.barrier_with_L1_time
             )
-        if not self.is_stub_optimizer:
-            # The reuse_grad_buf (fp8-param-gather) path stages master params into the DDP
-            # param buffer, which only DistributedOptimizer owns. Optimizers without it
-            # (e.g. LayerWiseDistributedOptimizer's Float16 base opts) must instead copy
-            # master -> model params so the forward sees the update.
-            if self.config.reuse_grad_buf_for_mxfp8_param_ag and hasattr(
-                self, "_copy_main_params_to_param_buffer"
-            ):
-                # In the case of overlap_param_gather,
-                # copy is manually called in the training loop
-                if not self.config.overlap_param_gather:
-                    self._copy_main_params_to_param_buffer()
-            else:
-                self._copy_main_params_to_model_params()
+        if not self.is_stub_optimizer and not getattr(self, '_defer_param_sync', False):
+            self._stage_model_params_after_step()
 
         if timers is not None:
             timers('optimizer-copy-main-to-model-params').stop()
@@ -1987,10 +1994,9 @@ class ChainedOptimizer(MegatronOptimizer):
         # self.config unset in that case, so nothing here may read it.
         if self.is_stub_optimizer:
             return
-        for optimizer in self.chained_optimizers:
-            optimizer._stage_model_params_from_main_params()
-        # Optimizer-owned gathers (e.g. compact LayerWise without overlap) run after every
-        # member has staged its params; DDP below skips their bucket groups.
+        self._stage_model_params_from_main_params()
+        # Standalone LayerWise gathers run after every member has staged its params.
+        # DDP-managed parameter gathers are dispatched through their bucket groups below.
         self._sync_unbuffered_model_params()
         # self.model_chunks, not a walk over the members: __init__ collects chunks only from
         # members that expose a model_chunks attribute, which Float16OptimizerWithFloat16Params
@@ -2061,39 +2067,26 @@ class ChainedOptimizer(MegatronOptimizer):
     @override
     @torch.no_grad()
     def prepare_model_params_for_param_sync(self) -> None:
-        """Stage params once per DDP model chunk before explicit param sync."""
-        use_reused_grad_buffer = (
-            self.config.reuse_grad_buf_for_mxfp8_param_ag and self.config.overlap_param_gather
-        )
-        if not use_reused_grad_buffer:
-            for optimizer in self.chained_optimizers:
-                optimizer.prepare_model_params_for_param_sync()
-            return
-
-        from .distrib_optimizer import DistributedOptimizer
-
-        model_chunks = []
-        model_chunk_ids = set()
-        dist_optimizers = []
-
+        """Refresh each child's transient inputs without clearing shared gradients."""
         for optimizer in self.chained_optimizers:
-            if isinstance(optimizer, DistributedOptimizer):
-                dist_optimizers.append(optimizer)
-                if getattr(optimizer, 'is_stub_optimizer', False):
-                    continue
-                for model_chunk in optimizer.model_chunks:
-                    model_chunk_id = id(model_chunk)
-                    if model_chunk_id not in model_chunk_ids:
-                        model_chunk_ids.add(model_chunk_id)
-                        model_chunks.append(model_chunk)
-            else:
-                optimizer.prepare_model_params_for_param_sync()
+            optimizer.prepare_model_params_for_param_sync()
 
-        for model_chunk in model_chunks:
-            model_chunk.zero_grad_buffer()
-        for optimizer in dist_optimizers:
-            if not getattr(optimizer, 'is_stub_optimizer', False):
-                optimizer._copy_main_params_to_param_buffer()
+    @override
+    def _stage_model_params_after_step(self) -> None:
+        for optimizer in self.chained_optimizers:
+            optimizer._stage_model_params_after_step()
+
+    @override
+    def _sync_model_params_after_step(self) -> None:
+        # All children have staged before any bucket can publish and clear borrowed storage.
+        # model_chunks is deduplicated during construction, including nested LayerWise chains.
+        self._sync_unbuffered_model_params()
+        for model_chunk in self.model_chunks:
+            if not model_chunk.ddp_config.overlap_param_gather:
+                model_chunk.start_param_sync()
+            elif model_chunk.ddp_config.use_megatron_fsdp:
+                # Preserve FSDP's existing early-prefetch entry point.
+                model_chunk.start_param_sync()
 
     @torch.no_grad()
     def prepare_grads(self) -> bool:
@@ -2105,110 +2098,41 @@ class ChainedOptimizer(MegatronOptimizer):
         return found_inf_flag
 
     def _step(self) -> bool:
-        """Step all optimizers in this chain."""
-        success = True
-        for optimizer_idx, optimizer in enumerate(self.chained_optimizers):
-            success &= optimizer.step_with_ready_grads()
-            if self.config.overlap_param_gather_with_optimizer_step and optimizer_idx == 0:
-                assert success
-                assert len(optimizer.model_chunks) == 1
-                optimizer.model_chunks[0].start_param_sync(force_dispatch=True)
-        return success
+        """Finish all gradient consumers before writing shared parameter-sync storage."""
+        # The explicitly supported optimizer-step overlap path uses model-backed storage.
+        # Borrowed gradient storage is rejected during buffer setup for this schedule.
+        if self.config.overlap_param_gather_with_optimizer_step:
+            success = True
+            for optimizer_idx, optimizer in enumerate(self.chained_optimizers):
+                success &= optimizer.step_with_ready_grads()
+                if optimizer_idx == 0:
+                    assert success
+                    assert len(optimizer.model_chunks) == 1
+                    optimizer.model_chunks[0].start_param_sync(force_dispatch=True)
+            return success
 
-    def _should_defer_mxfp8_param_sync(self) -> bool:
-        """Return whether MXFP8 param sync should be deferred until chained steps finish.
-
-        The deferred-sync path is only needed when MXFP8 grad/param buffer reuse is active
-        AND the DDP-level param gather is not overlapped (i.e. the race fixed by PR #4800
-        can occur). The OptimizerConfig.overlap_param_gather field is unreliable as a proxy
-        for the DDP-level setting -- the two configs can diverge -- so probe the underlying
-        DistOpts directly.
-        """
-        if not self.config.reuse_grad_buf_for_mxfp8_param_ag:
-            return False
-
-        from .distrib_optimizer import DistributedOptimizer
-
+        previous = [getattr(opt, '_defer_param_sync', False) for opt in self.chained_optimizers]
         for optimizer in self.chained_optimizers:
-            if not isinstance(optimizer, DistributedOptimizer):
-                continue
-            if not optimizer.ddp_config.overlap_param_gather:
-                return True
-        return False
-
-    def _enable_deferred_mxfp8_param_sync(self) -> List[Tuple[Any, Any]]:
-        """Enable deferred DistOpt param sync and collect bucket groups to sync later."""
-        from .distrib_optimizer import DistributedOptimizer
-        from .layer_wise_optimizer import _bucket_is_managed_by_layer_wise_optimizer
-
-        # With MXFP8 grad-buffer reuse and non-overlap param gather, each DistOpt stages
-        # its own updated main-param shards into its param buffers during step. However,
-        # param sync is a DDP bucket-group operation that copies gathered values into model
-        # weights and zeros the shared MXFP8 param/grad buffers. For MoE, dense and expert
-        # DistOpts may share the same model chunk, so defer param sync until all chained
-        # optimizers have staged their params, then sync each DistOpt-managed bucket group once.
-        deferred_bucket_groups = []
-        deferred_bucket_group_ids = set()
-
-        for optimizer in self.chained_optimizers:
-            if not isinstance(optimizer, DistributedOptimizer):
-                continue
-
             optimizer._defer_param_sync = True
-            for model_chunk in optimizer.model_chunks:
-                for bucket_group in (
-                    model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
-                ):
-                    if not bucket_group.buckets:
-                        continue
-                    if _bucket_is_managed_by_layer_wise_optimizer(bucket_group.buckets[0]):
-                        continue
-
-                    bucket_group_id = id(bucket_group)
-                    if bucket_group_id in deferred_bucket_group_ids:
-                        continue
-
-                    deferred_bucket_group_ids.add(bucket_group_id)
-                    deferred_bucket_groups.append((model_chunk, bucket_group))
-
-        return deferred_bucket_groups
-
-    def _disable_deferred_mxfp8_param_sync(self) -> None:
-        """Disable deferred DistOpt param sync."""
-        for optimizer in self.chained_optimizers:
-            if hasattr(optimizer, '_defer_param_sync'):
-                optimizer._defer_param_sync = False
-
-    def _start_deferred_mxfp8_param_sync(
-        self, deferred_bucket_groups: List[Tuple[Any, Any]]
-    ) -> None:
-        """Start param sync for deferred bucket groups."""
-        timers = self.config.timers
-        if timers is not None:
-            timers('params-all-gather', log_level=1).start(barrier=self.config.barrier_with_L1_time)
-        for model_chunk, bucket_group in deferred_bucket_groups:
-            model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=False)
-        if timers is not None:
-            timers('params-all-gather').stop()
-
-    def _step_with_deferred_mxfp8_param_sync(self) -> bool:
-        """Step optimizers with MXFP8 param sync deferred until all steps finish."""
-        deferred_bucket_groups = self._enable_deferred_mxfp8_param_sync()
         try:
-            success = self._step()
+            success = True
+            for optimizer in self.chained_optimizers:
+                success &= optimizer.step_with_ready_grads()
         finally:
-            self._disable_deferred_mxfp8_param_sync()
+            for optimizer, deferred in zip(self.chained_optimizers, previous):
+                optimizer._defer_param_sync = deferred
 
-        if success and deferred_bucket_groups:
-            self._start_deferred_mxfp8_param_sync(deferred_bucket_groups)
-
+        # A nested chain leaves both staging and dispatch to its outermost caller.
+        if success and not getattr(self, '_defer_param_sync', False):
+            self._stage_model_params_after_step()
+            self._sync_model_params_after_step()
         return success
 
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:
-        """Step the optimizer with ready gradients, return successful."""
-        if self._should_defer_mxfp8_param_sync():
-            return self._step_with_deferred_mxfp8_param_sync()
+        """Update every child, then stage and publish once per DDP model chunk."""
+        if self.is_stub_optimizer:
+            return True
         return self._step()
 
     def grads_states_parallel_group_is_shared(self):

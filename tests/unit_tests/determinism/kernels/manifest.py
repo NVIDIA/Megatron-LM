@@ -834,6 +834,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_optimizer_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
             "tests/unit_tests/distributed/mfsdp_v2/test_mcore_muon.py",
+            "tests/unit_tests/distributed/test_param_sync_storage.py",
+            "tests/unit_tests/test_layer_wise_optimizer.py",
         ),
         kind="external-lib",
         notes="multi_tensor l2norm / scale (TE, apex or local fallback) and fused Adam; "
@@ -841,7 +843,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "logging) launch the same multi_tensor kernels through multi_tensor_applier. The opt-in "
         "per-head split-QKV Muon update (batched Newton-Schulz per head width) is replayed in "
         "test_optimizer_kernels.py. "
-        "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
+        "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies. "
+        "Parameter-sync storage tests compare three optimizer steps byte-for-byte with an "
+        "independent receive workspace, covering deferred chained master-to-model copies.",
     ),
     KernelEntry(
         name="param_norm_constraints",
@@ -868,6 +872,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             C + "test_gpt_model.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
+            "tests/unit_tests/distributed/test_param_sync_storage.py",
+            K + "test_param_sync_publication.py",
             "tests/unit_tests/distributed/test_gradient_scaling.py",
             "tests/unit_tests/rl/test_rl_utils.py",
             "tests/unit_tests/test_layer_wise_optimizer.py",
@@ -880,7 +886,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replay, including changing factors and low-precision gradient buffers. The LayerWise "
         "all-reduce grad collective (all-reduced LayerWise buckets next to reduce-scattered "
         "DistOpt buckets, uneven whole-param gathers with overlap) is replayed bit-exactly over "
-        "three training steps.",
+        "three training steps. MXFP8 publication replays three times with both padded and "
+        "compact layouts and borrowed or independent receive storage, verifying byte-exact "
+        "payloads, scales, and untouched gradient regions.",
     ),
     KernelEntry(
         name="nccl_allocator",
