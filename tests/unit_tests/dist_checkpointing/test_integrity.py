@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from megatron.core.dist_checkpointing import ShardedTensor, load, save
+from megatron.core.dist_checkpointing import validation as ckpt_validation
 from megatron.core.dist_checkpointing.core import CheckpointingException
 from megatron.core.dist_checkpointing.validation import (
     save_integrity_manifest,
@@ -106,3 +107,52 @@ class TestIntegrity:
             # CheckpointingException, hash mismatch
             with pytest.raises(CheckpointingException):
                 verify_integrity_manifest(ckpt_dir)
+
+    @pytest.mark.parametrize(
+        "manifest_content",
+        [
+            "{truncated",
+            "[]",
+            "{}",
+            '{"files": []}',
+            '{"files": {"a.bin": 123}}',
+        ],
+    )
+    def test_verify_integrity_manifest_malformed_json_no_hang(
+        self, init_model_parallel, tmp_path_dist_ckpt, manifest_content
+    ):
+        with TempNamedDir(
+            tmp_path_dist_ckpt / "test_verify_integrity_manifest_malformed", sync=True
+        ) as ckpt_dir:
+            if torch.distributed.get_rank() == 0:
+                with open(Path(ckpt_dir / "integrity.json"), "w") as f:
+                    f.write(manifest_content)
+            torch.distributed.barrier()
+
+            with pytest.raises(CheckpointingException):
+                verify_integrity_manifest(ckpt_dir)
+
+    def test_verify_integrity_manifest_unexpected_rank0_error_no_hang(
+        self, init_model_parallel, tmp_path_dist_ckpt, monkeypatch
+    ):
+        if torch.distributed.get_world_size() < 2:
+            pytest.skip("Requires world_size >= 2 to test multi-rank error broadcast")
+        with TempNamedDir(
+            tmp_path_dist_ckpt / "test_verify_integrity_manifest_unexpected_err", sync=True
+        ) as ckpt_dir:
+
+            def _raise_runtime_error(_checkpoint_dir: str) -> None:
+                raise RuntimeError("simulated storage failure")
+
+            if torch.distributed.get_rank() == 0:
+                monkeypatch.setattr(
+                    ckpt_validation, "_verify_integrity_manifest_impl", _raise_runtime_error
+                )
+            torch.distributed.barrier()
+
+            with pytest.raises(
+                CheckpointingException, match="simulated storage failure"
+            ) as exc_info:
+                verify_integrity_manifest(ckpt_dir)
+            if torch.distributed.get_rank() == 0:
+                assert isinstance(exc_info.value.__cause__, RuntimeError)

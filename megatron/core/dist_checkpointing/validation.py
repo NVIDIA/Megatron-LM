@@ -552,8 +552,19 @@ def _verify_integrity_manifest_impl(checkpoint_dir: str) -> None:
             'The checkpoint must be saved with integrity verification enabled '
             '(save_integrity=True) before it can be verified on load.'
         )
-    with maybe_msc.open(integrity_path) as f:
-        manifest_data = json.load(f)
+    try:
+        with maybe_msc.open(integrity_path) as f:
+            manifest_data = json.load(f)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise CheckpointingException(
+            f'Failed to read or parse integrity manifest at {integrity_path}: {exc}'
+        ) from exc
+
+    if not isinstance(manifest_data, dict):
+        raise CheckpointingException(
+            f'Invalid integrity manifest at {integrity_path}: '
+            f'expected a JSON object, got {type(manifest_data).__name__}.'
+        )
 
     algorithm = manifest_data.get('algorithm', _HASH_ALGORITHM)
     if algorithm != _HASH_ALGORITHM:
@@ -562,10 +573,22 @@ def _verify_integrity_manifest_impl(checkpoint_dir: str) -> None:
             f'Expected: {_HASH_ALGORITHM!r}.'
         )
 
-    manifest: Dict[str, str] = manifest_data['files']
+    manifest = manifest_data.get('files')
+    if not isinstance(manifest, dict):
+        raise CheckpointingException(
+            f'Invalid integrity manifest at {integrity_path}: '
+            'missing or malformed "files" mapping.'
+        )
+
     mismatches = []
 
     for filename, expected_hash in manifest.items():
+        if not isinstance(filename, str) or not isinstance(expected_hash, str):
+            raise CheckpointingException(
+                f'Invalid integrity manifest at {integrity_path}: '
+                f'expected string filename and hash entries, got '
+                f'({type(filename).__name__}, {type(expected_hash).__name__}).'
+            )
         full_path = os.path.join(checkpoint_dir, filename)
         try:
             actual_hash = _compute_file_hash(full_path)
@@ -598,14 +621,24 @@ def verify_integrity_manifest(checkpoint_dir: str) -> None:
     import torch
 
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
-        error_payload = [None]
+        error_payload: List[Optional[str]] = [None]
+        rank0_exc: Optional[Exception] = None
         if torch.distributed.get_rank() == 0:
             try:
                 _verify_integrity_manifest_impl(checkpoint_dir)
             except CheckpointingException as exc:
+                rank0_exc = exc
                 error_payload = [str(exc)]
+            except Exception as exc:
+                rank0_exc = exc
+                error_payload = [
+                    f'Unexpected error during checkpoint integrity verification '
+                    f'({type(exc).__name__}): {exc}'
+                ]
         torch.distributed.broadcast_object_list(error_payload, src=0)
         if error_payload[0] is not None:
-            raise CheckpointingException(error_payload[0])
+            if isinstance(rank0_exc, CheckpointingException):
+                raise rank0_exc
+            raise CheckpointingException(error_payload[0]) from rank0_exc
     else:
         _verify_integrity_manifest_impl(checkpoint_dir)
