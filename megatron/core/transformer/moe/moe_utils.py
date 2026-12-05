@@ -50,6 +50,13 @@ if HAVE_TE:
         fused_unpermute,
         te_general_gemm,
     )
+
+    try:  # Transformer Engine with the single-pass router; re-exported for the router.
+        from transformer_engine.pytorch.router import (  # pylint: disable=unused-import
+            fused_topk_with_aux_loss_scores,
+        )
+    except ImportError:
+        fused_topk_with_aux_loss_scores = None
 else:
     (
         fused_compute_score_for_moe_aux_loss,
@@ -65,6 +72,7 @@ else:
         te_general_gemm,
     ) = (None, None, None, None, None, None, None, None, False, None, None)
     fused_topk_with_score_function_supports_qb = False
+    fused_topk_with_aux_loss_scores = None
 
 
 @lru_cache(maxsize=1)
@@ -360,10 +368,12 @@ def get_capacity(
 
 
 def get_tokens_per_expert_and_token_count(
-    routing_map: torch.Tensor,
+    routing_map: Optional[torch.Tensor],
     reduce_group: Union[torch.distributed.ProcessGroup, Tuple[torch.distributed.ProcessGroup, ...]],
     topk: Optional[int] = None,
     with_padding_mask: bool = False,
+    local_tokens_per_expert: Optional[torch.Tensor] = None,
+    num_local_tokens: Optional[int] = None,
 ) -> Tuple[torch.Tensor, Union[int, torch.Tensor], Union[int, torch.Tensor]]:
     """
     Compute global_tokens_per_expert, local_num_tokens and total_num_tokens with padding mask.
@@ -371,12 +381,19 @@ def get_tokens_per_expert_and_token_count(
     ``reduce_group`` accepts one group or an ordered tuple of orthogonal groups
     (for example runtime CP followed by TP). The single-group positional API is preserved.
 
+    ``local_tokens_per_expert`` may be given instead of ``routing_map`` when the caller already
+    has ``routing_map.sum(dim=0)`` (e.g. from a fused router kernel); ``num_local_tokens`` is
+    then the number of rows of the routing map it was counted from.
+
     With ``topk`` set, total_num_tokens is a 0-d tensor derived from the reduced counts, so
     every rank in the group gets the same total even when ranks differ in row count or in
     whether they pass a padding mask. Without ``topk`` (unmasked only), it is the local row
     count times the group size, which assumes every rank has the same number of rows.
     """
-    local_tokens_per_expert = routing_map.sum(dim=0)
+    if local_tokens_per_expert is None:
+        local_tokens_per_expert = routing_map.sum(dim=0)
+    else:
+        assert routing_map is not None or num_local_tokens is not None
     reduce_groups = reduce_group if isinstance(reduce_group, tuple) else (reduce_group,)
 
     # The reduction all-reduces contiguous tensors in place; reduce a copy so
@@ -392,7 +409,7 @@ def get_tokens_per_expert_and_token_count(
     if with_padding_mask:
         local_num_tokens = local_tokens_per_expert.sum() // topk
     else:
-        local_num_tokens = routing_map.shape[0]
+        local_num_tokens = routing_map.shape[0] if routing_map is not None else num_local_tokens
     if topk is not None:
         # Each valid row routes to exactly topk experts and padded rows route to none, so the
         # reduced counts give the group-wide token total.
@@ -1799,6 +1816,13 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         grad_bias = grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
         grad_input = grad_input.view(*inp_shape)
         return grad_input, grad_weight, grad_bias, None
+
+
+COMPACT_ROUTE_PROBS_FLEX_BACKENDS = ("deepep", "ncclep")
+"""Flex dispatcher backends that take dense int64 top-k indices paired with compact
+[num_tokens, topk] route probs, aligned with the indices, instead of the full
+[num_tokens, num_experts] probs. The router returns this layout whenever it returns dense indices
+for these backends; HybridEP's int16 indices keep the full-width probs."""
 
 
 def router_gating_linear(

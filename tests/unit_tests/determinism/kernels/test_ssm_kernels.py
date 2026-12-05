@@ -336,36 +336,58 @@ def test_batch_invariant_decode_step_replays():
     )
 
 
-def test_selective_state_update_replays():
+@pytest.mark.parametrize(
+    "seq_len,state_dtype", [(1, torch.float32), (4, torch.bfloat16)], ids=["fp32-step", "bf16-spec"]
+)
+def test_selective_state_update_replays(seq_len, state_dtype):
     from megatron.core.ssm.ops.mamba2.mamba_ssm import selective_state_update
 
     seeded()
     batch, nheads, headdim, dstate, ngroups = 256, 32, 64, 128, 1
-    state = torch.randn(batch, nheads, headdim, dstate, device="cuda")
-    x = torch.randn(batch, nheads, headdim, device="cuda", dtype=torch.bfloat16)
-    dt = torch.rand(batch, nheads, device="cuda").unsqueeze(-1).expand(batch, nheads, headdim)
+    state = torch.randn(batch, nheads, headdim, dstate, device="cuda", dtype=state_dtype)
+    step_shape = (batch,) if seq_len == 1 else (batch, seq_len)
+    snapshots = (
+        torch.zeros(batch, seq_len, nheads, headdim, dstate, device="cuda", dtype=state_dtype)
+        if seq_len > 1
+        else None
+    )
+    x = torch.randn(*step_shape, nheads, headdim, device="cuda", dtype=torch.bfloat16)
+    dt = (
+        torch.rand(*step_shape, nheads, device="cuda")
+        .unsqueeze(-1)
+        .expand(*step_shape, nheads, headdim)
+    )
     A = (
         (-torch.rand(nheads, device="cuda") - 1.0)
         .view(nheads, 1, 1)
         .expand(nheads, headdim, dstate)
     )
-    Bm = torch.randn(batch, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
-    Cm = torch.randn(batch, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
+    Bm = torch.randn(*step_shape, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
+    Cm = torch.randn(*step_shape, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
     D = torch.randn(nheads, device="cuda").unsqueeze(-1).expand(nheads, headdim)
     dt_bias = (torch.rand(nheads, device="cuda") - 4.0).unsqueeze(-1).expand(nheads, headdim)
 
-    def fn(state, x, dt, A, Bm, Cm, D, dt_bias):
+    def fn(state, x, dt, A, Bm, Cm, D, dt_bias, snapshots):
         # The kernel picks its TIE_HDIM specialisation from these stride-0 broadcasts, the
         # layout the Mamba mixer dispatches; the harness must hand them over unchanged.
         assert dt.stride(-1) == 0 and A.stride(-1) == 0 and dt_bias.stride(-1) == 0
         out = selective_state_update(
-            state, x, dt, A, Bm, Cm, D=D, dt_bias=dt_bias, dt_softplus=True
+            state,
+            x,
+            dt,
+            A,
+            Bm,
+            Cm,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            intermediate_ssm_states=snapshots,
         )
-        return out, state
+        return (out, state, snapshots) if snapshots is not None else (out, state)
 
     assert_replays_bit_exact(
         fn,
-        (state, x, dt, A, Bm, Cm, D, dt_bias),
+        (state, x, dt, A, Bm, Cm, D, dt_bias, snapshots),
         replays=4,
         backward=False,
         what="selective_state_update",
@@ -866,9 +888,12 @@ def test_fused_recurrent_gated_delta_rule_update_replays(gate_in_kernel):
     )
 
 
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("M", [2, 3])
 @pytest.mark.parametrize("compact_output", [False, True])
-def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(M, compact_output):
+def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(
+    M, compact_output, state_dtype
+):
     """Speculative decode: ``S`` draft tokens of ``M`` Householder steps each.
 
     Exercises the slot-indexed state cache and ``intermediate_states``, which the
@@ -887,8 +912,8 @@ def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(M, compact_
     v = torch.randn(B, T, H, V, device="cuda", dtype=torch.bfloat16)
     g = -torch.rand(B, T, H, device="cuda") * 0.1
     beta = torch.rand(B, T, H, device="cuda", dtype=torch.bfloat16)
-    state = torch.randn(slots, H, K, V, device="cuda")
-    intermediate = torch.zeros(slots, S, H, K, V, device="cuda")
+    state = torch.randn(slots, H, K, V, device="cuda", dtype=state_dtype)
+    intermediate = torch.zeros(slots, S, H, K, V, device="cuda", dtype=state_dtype)
     # Dynamic batching hands out shuffled slots; -1 marks a padding request, whose
     # output is zeroed and whose state and snapshots are left untouched.
     state_indices = torch.randperm(slots, device="cuda")[:B].to(torch.int32)
@@ -1131,17 +1156,23 @@ def test_torch_chunk_gated_delta_rule_cuda_graph(
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
+def _gdn_rule_inputs(B, T, H, K, V=None):
+    """Seeded bf16 q/k/v and fp32 g/beta leaves for a gated-delta-rule kernel, [B, T, H, ...]."""
+    seeded()
+    V = K if V is None else V
+    q = torch.randn(B, T, H, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(B, T, H, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(B, T, H, V, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    g = (-torch.rand(B, T, H, device="cuda") * 0.1).requires_grad_(True)
+    beta = torch.rand(B, T, H, device="cuda").requires_grad_(True)
+    return q, k, v, g, beta
+
+
 def test_torch_chunk_gated_delta_rule_replays_fwd_bwd():
     """The path ``--deterministic-mode`` selects for GDN (FLA is not deterministic)."""
     from megatron.core.ssm.gated_delta_net.gdn import torch_chunk_gated_delta_rule
 
-    seeded()
-    B, T, H, K = 2, 2048, 16, 128
-    q = torch.randn(B, T, H, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    k = torch.randn(B, T, H, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    v = torch.randn(B, T, H, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    g = (-torch.rand(B, T, H, device="cuda") * 0.1).requires_grad_(True)
-    beta = torch.rand(B, T, H, device="cuda").requires_grad_(True)
+    q, k, v, g, beta = _gdn_rule_inputs(2, 2048, 16, 128)
 
     def fn(q, k, v, g, beta):
         # use_qk_l2norm_in_kernel routes through FLA's l2norm, whose signature differs across
@@ -1206,13 +1237,7 @@ def test_kda_fp8_opt_out_scope_is_replay_safe():
 )
 def test_fla_chunk_gated_delta_rule_replays_fwd_bwd():
     fla_ops = pytest.importorskip("fla.ops.gated_delta_rule")
-    seeded()
-    B, T, H, K = 2, 2048, 16, 128
-    q = torch.randn(B, T, H, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    k = torch.randn(B, T, H, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    v = torch.randn(B, T, H, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    g = (-torch.rand(B, T, H, device="cuda") * 0.1).requires_grad_(True)
-    beta = torch.rand(B, T, H, device="cuda").requires_grad_(True)
+    q, k, v, g, beta = _gdn_rule_inputs(2, 2048, 16, 128)
 
     def fn(q, k, v, g, beta):
         o, state = fla_ops.chunk_gated_delta_rule(
@@ -1221,6 +1246,64 @@ def test_fla_chunk_gated_delta_rule_replays_fwd_bwd():
         return o, state
 
     assert_replays_bit_exact(fn, (q, k, v, g, beta), replays=4, what="fla chunk_gated_delta_rule")
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["bshd", "thd"])
+def test_te_gated_delta_net_replays_fwd_bwd(packed):
+    """The fused path ``--deterministic-mode`` accepts for GDN: TE's GatedDeltaNetAttention over
+    the cuDNN frontend kernel, replayed under side-stream contention. The ``thd`` case is
+    kernel-level evidence for packed sequences, which the GDN mixer does not yet enable under
+    deterministic_mode (``GatedDeltaNet.forward_pre_attn_and_core_attn`` asserts)."""
+    pytest.importorskip("transformer_engine.pytorch")
+    from megatron.core.extensions.transformer_engine import HAVE_TE_GDN, TEGatedDeltaNetAttention
+
+    if not HAVE_TE_GDN:
+        pytest.skip("Transformer Engine GatedDeltaNetAttention is unavailable")
+    from tests.unit_tests.determinism.kernels.harness import (
+        deterministic_algorithms,
+        skip_unless_deterministic_te_gdn,
+    )
+
+    skip_unless_deterministic_te_gdn()
+
+    H, K, V = 16, 128, 128
+    if packed:
+        lengths = (2051, 3, 1024, 1018)
+        B, T = 1, sum(lengths)
+        cu_seqlens = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()]).int().cuda()
+    else:
+        B, T = 2, 2048
+        cu_seqlens = None
+    q, k, v, g, beta = _gdn_rule_inputs(B, T, H, K, V)
+    module = TEGatedDeltaNetAttention(
+        num_attention_heads=H, qk_head_dim=K, value_head_dim=V, layer_number=1
+    ).cuda()
+
+    def fn(q, k, v, g, beta):
+        # the same call ``GatedDeltaNet.forward_pre_attn_and_core_attn`` makes; q/k are normalised
+        # outside so the recurrence stays finite (bytes_equal would accept matching NaNs)
+        o, _ = module(
+            torch.nn.functional.normalize(q, dim=-1),
+            torch.nn.functional.normalize(k, dim=-1),
+            v,
+            g,
+            beta,
+            initial_state=None,
+            output_final_state=False,
+            use_qk_l2norm_in_kernel=False,
+            cu_seqlens=cu_seqlens,
+        )
+        assert torch.isfinite(o).all(), "TE GDN output is not finite"
+        return o
+
+    with deterministic_algorithms(True):
+        assert_replays_bit_exact(
+            fn,
+            (q, k, v, g, beta),
+            replays=4,
+            contention=True,
+            what=f"TE GatedDeltaNetAttention ({'thd' if packed else 'bshd'})",
+        )
 
 
 # --- Mamba mixer: the batch-invariant unfused training path (_static_prefill) ----------------
