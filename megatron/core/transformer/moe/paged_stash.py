@@ -1,8 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
+from collections import deque
 from contextlib import nullcontext
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 
@@ -184,6 +185,8 @@ class PagedTensor:
         max_num_tokens=None,
         hidden_size=None,
         page_size=64,
+        offload_tokens: int = 0,
+        pinned_offload_buffer=None,
     ):
         """
         Args:
@@ -194,6 +197,8 @@ class PagedTensor:
             max_num_tokens: Maximum number of tokens
             hidden_size: Hidden size
             page_size: Number of tokens per page
+            offload_tokens: Number of tokens offloaded to pinned buffer.
+            pinned_offload_buffer: Pinned CPU buffer used for offloaded tokens.
         """
         self._tensor = tensor
         self._original_tensor = None
@@ -210,6 +215,10 @@ class PagedTensor:
         self.max_num_tokens = max_num_tokens
         self.hidden_size = hidden_size
         self.page_size = page_size
+        self.offload_tokens = offload_tokens
+        self._pinned_offload_buffer = pinned_offload_buffer
+        self._recording_rows: int | None = None
+        self._recording_restore_event: torch.cuda.Event | None = None
 
         # Original tensor information
         self.original_shape = list(tensor.shape) if original_shape is None else original_shape
@@ -229,13 +238,71 @@ class PagedTensor:
         """Get the schedule layer."""
         return self.schedule_layer_no
 
+    def stash_for_recording(self, valid_rows: int, offload_stream: torch.cuda.Stream | None):
+        """Keep only the valid suffix on GPU while recording the eager schedule."""
+        self._recording_rows = valid_rows
+        prefix_rows = min(valid_rows, self.offload_tokens)
+        prefix_elements = prefix_rows * self.hidden_size
+        valid_elements = valid_rows * self.hidden_size
+        source = self._tensor
+        suffix = torch.empty(valid_elements - prefix_elements, dtype=self.dtype, device=self.device)
+        if prefix_rows:
+            assert self._pinned_offload_buffer is not None and offload_stream is not None
+            offload_stream.wait_stream(torch.cuda.current_stream())
+            source.record_stream(offload_stream)
+            suffix.record_stream(offload_stream)
+            # Keep both pieces ordered on the same stream, even when backward runs
+            # on another compute stream or the pinned reservation is later reused.
+            with torch.cuda.stream(offload_stream):
+                prefix = source[:prefix_elements].view(prefix_rows, self.hidden_size)
+                self._pinned_offload_buffer[:prefix_rows].copy_(prefix, non_blocking=True)
+                suffix.copy_(source[prefix_elements:valid_elements])
+        else:
+            suffix.copy_(source[:valid_elements])
+        suffix.grouped_tensor_scale_inv = self.is_columnwise_scale_inv
+        self._tensor = suffix
+
+    def restore_from_recording(self, offload_stream: torch.cuda.Stream | None):
+        """Reassemble the valid recording rows and restore zero padding once."""
+        valid_rows = self._recording_rows
+        assert valid_rows is not None
+        prefix_rows = min(valid_rows, self.offload_tokens)
+        valid_elements = valid_rows * self.hidden_size
+        total_elements = torch.Size(self.original_shape).numel()
+        suffix = self._tensor
+        # Padding kernels do not support every single-byte activation dtype.
+        if suffix.element_size() == 1:
+            suffix = suffix.view(torch.uint8)
+        if prefix_rows:
+            assert self._pinned_offload_buffer is not None and offload_stream is not None
+            restored = torch.empty(total_elements, dtype=suffix.dtype, device=self.device)
+            offload_stream.wait_stream(torch.cuda.current_stream())
+            restored.record_stream(offload_stream)
+            prefix_elements = prefix_rows * self.hidden_size
+            with torch.cuda.stream(offload_stream):
+                # Use the original dtype for the pinned-to-device prefix copy.
+                prefix = (
+                    restored[:prefix_elements].view(self.dtype).view(prefix_rows, self.hidden_size)
+                )
+                prefix.copy_(self._pinned_offload_buffer[:prefix_rows], non_blocking=True)
+                # stash_for_recording registered suffix storage on this stream.
+                restored[prefix_elements:valid_elements].copy_(suffix)
+                restored[valid_elements:].zero_()
+            self._recording_restore_event = offload_stream.record_event()
+        else:
+            restored = torch.nn.functional.pad(suffix, (0, total_elements - valid_elements))
+        self._tensor = restored.view(self.dtype)
+        self._recording_rows = None
+
     def offload_to_stash(
         self,
         paged_stash_buffer: PagedStashBuffer,
         block_size: int = GLOBAL_BLOCK_SIZE,
         max_blocks: int = GLOBAL_MAX_BLOCKS,
+        *,
+        offload_stream: torch.cuda.Stream | None = None,
     ):
-        """Offload the paged tensor to paged stash buffer (CUDA or host if CUDA full).
+        """Offload the paged tensor to paged stash buffer and optionally pinned CPU memory.
 
         ``block_size`` is the number of elements each program copies per inner-loop iteration
         (a power of two) and ``max_blocks`` the maximum number of programs per launch.
@@ -244,7 +311,14 @@ class PagedTensor:
         # stash_paged_tensors runs offload on the pack stream).
         self.page_record.zero_()
         self.spilled_to_host.zero_()
-        self._tensor = self._tensor.contiguous()
+        pack_stream = torch.cuda.current_stream()
+        # A saved tensor may have been allocated on a communication stream. Track
+        # all asynchronous reads in addition to joining the batch on the compute stream.
+        self._tensor.record_stream(pack_stream)
+        if not self._tensor.is_contiguous():
+            self._tensor = self._tensor.contiguous()
+            if self.offload_tokens > 0 and offload_stream is not None:
+                offload_stream.wait_stream(pack_stream)
         if self.num_tokens_tensor.dim() == 0:
             self.num_tokens_tensor = self.num_tokens_tensor.reshape(1)
         if self.is_columnwise_scale_inv:
@@ -254,7 +328,18 @@ class PagedTensor:
             num_tokens_tensor = self.num_tokens_tensor
             max_num_tokens = self.max_num_tokens
 
-        tensor_to_copy = self._tensor
+        if self.offload_tokens > 0:
+            assert self._pinned_offload_buffer is not None and offload_stream is not None
+            view_2d = self._tensor.view(max_num_tokens, self.hidden_size)
+            gpu_slice = view_2d[: self.offload_tokens]
+            gpu_slice.record_stream(offload_stream)
+            with torch.cuda.stream(offload_stream):
+                self._pinned_offload_buffer.copy_(gpu_slice, non_blocking=True)
+            stash_tokens_tensor = torch.clamp(num_tokens_tensor - self.offload_tokens, min=0)
+            tensor_to_copy = view_2d[self.offload_tokens :]
+        else:
+            stash_tokens_tensor = num_tokens_tensor
+            tensor_to_copy = self._tensor
         num_blocks = min(max_num_tokens, max_blocks)
         grid = (num_blocks,)
 
@@ -270,7 +355,7 @@ class PagedTensor:
             tensor_to_copy.view(paged_stash_buffer.cuda_buffer.dtype),
             paged_stash_buffer.cuda_buffer,
             host_dst,
-            num_tokens_tensor,
+            stash_tokens_tensor,
             paged_stash_buffer.free_list_cuda,
             paged_stash_buffer.free_list_host,
             paged_stash_buffer.free_list_head,
@@ -295,13 +380,15 @@ class PagedTensor:
         paged_stash_buffer: PagedStashBuffer,
         block_size: int = GLOBAL_BLOCK_SIZE,
         max_blocks: int = GLOBAL_MAX_BLOCKS,
+        *,
+        offload_stream: torch.cuda.Stream | None = None,
     ):
-        """Reload the paged tensor from paged stash buffer (CUDA or host from spilled_to_host).
+        """Reload the paged tensor from paged stash buffer and optionally pinned CPU memory.
 
         ``block_size`` / ``max_blocks``: kernel launch configuration, as in offload_to_stash.
 
         ``_tensor`` must already be allocated on the main (default) stream by the caller;
-        this method only enqueues unpack-stream kernels that fill it from the stash.
+        this method only enqueues unpack/offload-stream work that fills it from stash/pinned.
         """
         assert self._tensor is not None, "reload_from_stash expects _tensor pre-allocated on main"
         assert tuple(self._tensor.shape) == tuple(self.original_shape), (
@@ -316,6 +403,18 @@ class PagedTensor:
         else:
             num_tokens_tensor = self.num_tokens_tensor
             max_num_tokens = self.max_num_tokens
+
+        if self.offload_tokens > 0:
+            assert self._pinned_offload_buffer is not None and offload_stream is not None
+            view_2d = self._tensor.view(max_num_tokens, self.hidden_size)
+            gpu_slice = view_2d[: self.offload_tokens]
+            with torch.cuda.stream(offload_stream):
+                gpu_slice.copy_(self._pinned_offload_buffer, non_blocking=True)
+            stash_tokens_tensor = torch.clamp(num_tokens_tensor - self.offload_tokens, min=0)
+            dst_tensor = view_2d[self.offload_tokens :]
+        else:
+            stash_tokens_tensor = num_tokens_tensor
+            dst_tensor = self._tensor
         num_blocks = min(max_num_tokens, max_blocks)
         grid = (num_blocks,)
 
@@ -328,8 +427,8 @@ class PagedTensor:
         paged_stash_pop_kernel[grid](
             paged_stash_buffer.cuda_buffer,
             host_src,
-            self._tensor.view(paged_stash_buffer.cuda_buffer.dtype),
-            num_tokens_tensor,
+            dst_tensor.view(paged_stash_buffer.cuda_buffer.dtype),
+            stash_tokens_tensor,
             self.page_record,
             self.spilled_to_host,
             paged_stash_buffer.overflow,
@@ -355,23 +454,20 @@ class PipelinePreScheduleFunction(torch.autograd.Function):
     def forward(ctx, tensor, stash_manager):  # after forward
         # pylint: disable=missing-function-docstring
         ctx.stash_manager = stash_manager
-        # Wait for stash to complete before starting the next layer
+        # Apply the stash limit at the next forward group, before its expert work.
         stash_manager.wait_for_stash_to_complete()
         return tensor
 
     @staticmethod
     def backward(ctx, *grad_output):  # before backward
         # pylint: disable=missing-function-docstring
-        # Initiate reload for next layer
-        if (
-            ctx.stash_manager.status == 'captured'
-            and ctx.stash_manager.current_schedule_index < len(ctx.stash_manager._pp_schedule)
-        ):
-            next_schedule_layer = ctx.stash_manager._pp_schedule[
-                ctx.stash_manager.current_schedule_index
-            ]
-            if next_schedule_layer < 0:
-                ctx.stash_manager.reload_paged_tensors(-next_schedule_layer)
+        stash_manager = ctx.stash_manager
+        if stash_manager.status == 'captured':
+            next_index = stash_manager.current_schedule_index
+            if next_index == len(stash_manager._pp_schedule):
+                stash_manager.assert_copy_schedule_drained()
+            else:
+                stash_manager.prefetch_reloads(next_index)
 
         return grad_output + (None,)
 
@@ -390,22 +486,29 @@ class PipelinePostScheduleFunction(torch.autograd.Function):
             ctx.vp_stage = 0
         ctx.layer_no, ctx.microbatch_no = stash_manager.update_pp_schedule(ctx.vp_stage + 1)
 
-        # Initiate stash for current layer and reload for next layer
         if stash_manager.status == 'captured':
-            current_schedule_layer = stash_manager.get_schedule_layer(
+            ctx.schedule_layer = stash_manager.get_schedule_layer(
                 ctx.vp_stage + 1, ctx.layer_no, ctx.microbatch_no
             )
-            next_schedule_layer = ctx.stash_manager._pp_schedule[
-                ctx.stash_manager.current_schedule_index + 1
-            ]
-            if current_schedule_layer != -next_schedule_layer:
-                # Start stash for current layer
-                ctx.stash_manager.stash_paged_tensors(current_schedule_layer)
-                if next_schedule_layer < 0:
-                    # reload for next backward layer
-                    ctx.stash_manager.reload_paged_tensors(-next_schedule_layer, no_wait=True)
+            next_index = stash_manager.current_schedule_index + 1
+            ctx.kept_on_gpu = (
+                next_index < len(stash_manager._pp_schedule)
+                and stash_manager._pp_schedule[next_index] == -ctx.schedule_layer
+            )
+            restore_before_stash = not ctx.kept_on_gpu and not stash_manager.stash_first
+            restore_current = False
+            if restore_before_stash:
+                restore_current = stash_manager.prefetch_reloads(
+                    next_index, pending_stash=ctx.schedule_layer
+                )
+            if ctx.kept_on_gpu:
+                stash_manager.remove_paged_tensor_from_stash()
             else:
-                ctx.stash_manager.remove_paged_tensor_from_stash()
+                stash_manager.stash_paged_tensors(ctx.schedule_layer)
+            if restore_current:
+                stash_manager.reload_paged_tensors(ctx.schedule_layer)
+            elif not restore_before_stash:
+                stash_manager.prefetch_reloads(next_index)
 
         ctx.stash_manager.current_schedule_index += 1
         # return the identical tensor
@@ -419,14 +522,26 @@ class PipelinePostScheduleFunction(torch.autograd.Function):
                 -(ctx.vp_stage + 1), -ctx.layer_no, -ctx.microbatch_no
             )
         ctx.stash_manager.current_schedule_index += 1
-        current_stream = torch.cuda.current_stream()
-
-        ctx.stash_manager.wait_for_stash_to_complete()
-        if ctx.stash_manager._unpack_stream_status == 'reloading':
-            current_stream.wait_stream(ctx.stash_manager.unpack_stream)
-            ctx.stash_manager._unpack_stream_status = 'idle'
+        stash_manager = ctx.stash_manager
+        if stash_manager.status == 'captured':
+            if not ctx.kept_on_gpu:
+                if stash_manager.restore_lookahead == 0:
+                    stash_manager.reload_paged_tensors(ctx.schedule_layer)
+                stash_manager.wait_for_reload_to_complete(ctx.schedule_layer)
+            stash_manager.wait_for_stash_to_complete()
 
         return grad_output + (None,)
+
+
+class _StashBatch(NamedTuple):
+    sequence: int
+    events: tuple[torch.cuda.Event, ...]
+    tensors: list[PagedTensor]
+
+
+class _ReloadBatch(NamedTuple):
+    stash_sequence: int
+    events: tuple[torch.cuda.Event, ...]
 
 
 class PagedStashManager:
@@ -449,15 +564,17 @@ class PagedStashManager:
         """Initialize the manager with queues and dedicated CUDA streams."""
         # allocate streams and events for synchronization
         self.enabled = False
+        # Stash and restore share a stream to serialize page allocator access.
         self._pack_stream = torch.cuda.Stream()
-        # Currently paged stashing is not stream-safe, so use the same stream for packing
-        # and unpacking
-        self._unpack_stream = self._pack_stream
-        self._pack_stream_status = 'idle'  # idle, stashing
-        self._unpack_stream_status = 'idle'  # idle, reloading
+        self._offload_stream = None
         self.paged_tensors_to_stash = []
-        self.paged_tensors_stash_in_progress = []
+        self.paged_tensors_stash_in_progress: deque[_StashBatch] = deque()
         self.paged_tensors_to_reload = {}
+        self._stash_sequence = 0
+        self._pending_reloads: dict[int, _ReloadBatch | None] = {}
+        self.stash_first = True
+        self.max_inflight_stashes = 0
+        self.restore_lookahead = 1
 
         self.iteration = 0
         self._current_layer_name = None
@@ -467,6 +584,7 @@ class PagedStashManager:
         # If element is +ve, it denotes forward pass of vp stage,
         # if -ve, it denotes backward pass of vp stage
         self._pp_schedule = None
+        self._groups_with_backward: set[int] = set()
         self.current_layer = None
         self.current_microbatch = None
         self.current_schedule_index = None
@@ -482,10 +600,13 @@ class PagedStashManager:
         self.max_num_tokens = None
         # Optional hint: expected/average number of tokens (e.g., pre-padding estimate)
         self.avg_num_tokens = None
+        self.paged_stash_offload_factor = 0.0
         self.stash_buffers = None
         self.overflow = None
         self.host_spill = None
         self.device = None
+        self._pinned_offload_buffer_pool = {}
+        self._recorded_offload_avg_tokens: dict[int, int | None] = {}
 
         # Page size for paged memory (default; overwritten from config in paged_stash_reset)
         self.page_size = 64
@@ -500,9 +621,9 @@ class PagedStashManager:
         return self._pack_stream
 
     @property
-    def unpack_stream(self):
-        """Get the unpack stream."""
-        return self._unpack_stream
+    def offload_stream(self):
+        """Get the offload stream."""
+        return self._offload_stream
 
     def set_current_layer_name(self, name):
         """Set the current layer name."""
@@ -520,93 +641,156 @@ class PagedStashManager:
         else:
             pass
 
+    def _recycle_pinned_offload_buffer(self, paged_tensor: PagedTensor):
+        buffer = paged_tensor._pinned_offload_buffer
+        if buffer is not None:
+            key = (paged_tensor.offload_tokens, paged_tensor.hidden_size, paged_tensor.dtype)
+            self._pinned_offload_buffer_pool.setdefault(key, []).append(buffer)
+            paged_tensor._pinned_offload_buffer = None
+
     def remove_paged_tensor_from_stash(self):
         """Remove all paged tensors from the stash list."""
         if self.status == 'captured':
+            for paged_tensor in self.paged_tensors_to_stash:
+                self._recycle_pinned_offload_buffer(paged_tensor)
             self.paged_tensors_to_stash.clear()
-        else:
-            pass
+
+    def _copy_streams(self):
+        yield self.pack_stream
+        if self.offload_stream is not None:
+            yield self.offload_stream
+
+    def _wait_for_compute(self):
+        compute_stream = torch.cuda.current_stream()
+        for stream in self._copy_streams():
+            stream.wait_stream(compute_stream)
+
+    def _record_batch_events(self):
+        """Record completion without serializing the two copy streams."""
+        events = []
+        for stream in self._copy_streams():
+            event = torch.cuda.Event()
+            event.record(stream)
+            events.append(event)
+        return tuple(events)
+
+    def _wait_for_batch_events(self, events):
+        current_stream = torch.cuda.current_stream()
+        for event in events:
+            current_stream.wait_event(event)
 
     def stash_paged_tensors(self, pp_schedule_layer):
-        """Stash the paged tensors."""
-        current_stream = torch.cuda.current_stream()
-        self.pack_stream.wait_stream(current_stream)
+        """Submit a stash batch and retain its GPU sources until joined by compute."""
+        assert self.status == 'captured'
+        assert pp_schedule_layer not in self.paged_tensors_to_reload
+        assert pp_schedule_layer not in self._pending_reloads
+        tensors = self.paged_tensors_to_stash
+        self.paged_tensors_to_stash = []
+        if pp_schedule_layer not in self._groups_with_backward:
+            # A checkpoint's initial no-grad forward has no backward to consume a reload.
+            assert not tensors, "Saved tensors for a group with no matching backward"
+            return
+        self.paged_tensors_to_reload[pp_schedule_layer] = tensors
+        if not tensors:
+            return
+
+        self._wait_for_compute()
 
         with torch.cuda.stream(self.pack_stream):
-            if self.status == 'captured':
-                self._pack_stream_status = 'stashing'
-                if pp_schedule_layer not in self.paged_tensors_to_reload:
-                    self.paged_tensors_to_reload[pp_schedule_layer] = []
-                assert len(self.paged_tensors_to_reload[pp_schedule_layer]) == 0, (
-                    f"paged_tensors_to_reload {pp_schedule_layer} is not empty "
-                    f"{self.paged_tensors_to_reload[pp_schedule_layer]}"
+            for paged_tensor in tensors:
+                stash_buffer = self.stash_buffers[paged_tensor.dtype][paged_tensor.hidden_size]
+                paged_tensor.offload_to_stash(
+                    stash_buffer,
+                    block_size=self.copy_block_size,
+                    max_blocks=self.copy_max_blocks,
+                    offload_stream=self.offload_stream,
                 )
-                while len(self.paged_tensors_to_stash) > 0:
-                    paged_tensor = self.paged_tensors_to_stash.pop(0)
-                    stash_buffer = self.stash_buffers[paged_tensor.dtype][paged_tensor.hidden_size]
-                    paged_tensor.offload_to_stash(
-                        stash_buffer,
-                        block_size=self.copy_block_size,
-                        max_blocks=self.copy_max_blocks,
-                    )
-                    self.paged_tensors_to_reload[pp_schedule_layer].append(paged_tensor)
-                    self.paged_tensors_stash_in_progress.append(paged_tensor)
-            else:
-                pass
-        assert (
-            len(self.paged_tensors_to_stash) == 0
-        ), f"paged_tensors_to_stash is not empty {self.paged_tensors_to_stash}"
+
+        self._stash_sequence += 1
+        self.paged_tensors_stash_in_progress.append(
+            _StashBatch(self._stash_sequence, self._record_batch_events(), tensors)
+        )
+
+    def _release_oldest_stash(self, wait):
+        batch = self.paged_tensors_stash_in_progress.popleft()
+        if wait:
+            self._wait_for_batch_events(batch.events)
+        for paged_tensor in batch.tensors:
+            paged_tensor._original_tensor = None
 
     def wait_for_stash_to_complete(self):
-        """Wait for stash to complete."""
-        current_stream = torch.cuda.current_stream()
-        if self._pack_stream_status == 'stashing':
-            current_stream.wait_stream(self.pack_stream)
-            self._pack_stream_status = 'idle'
+        """At group entry, join the oldest stashes until the in-flight limit is met."""
+        while len(self.paged_tensors_stash_in_progress) > self.max_inflight_stashes:
+            self._release_oldest_stash(wait=True)
 
-            # Deallocate original tensor after stash is complete
-            while len(self.paged_tensors_stash_in_progress) > 0:
-                paged_tensor = self.paged_tensors_stash_in_progress.pop(0)
-                paged_tensor._original_tensor = None
+    def prefetch_reloads(self, next_index, *, pending_stash: int | None = None) -> bool:
+        """Restore available batches and report whether the pending stash is in range."""
+        end = min(next_index + self.restore_lookahead, len(self._pp_schedule))
+        restore_pending = False
+        for index in range(next_index, end):
+            entry = self._pp_schedule[index]
+            if entry >= 0:
+                continue
+            if -entry == pending_stash:
+                restore_pending = True
+            elif -entry in self.paged_tensors_to_reload:
+                self.reload_paged_tensors(-entry)
+        return restore_pending
 
-    def reload_paged_tensors(self, pp_schedule_layer, no_wait=False):
-        """Reload the paged tensors."""
-        current_stream = torch.cuda.current_stream()
-        # Avoid waiting for main stream if reload is immediately after stash
-        # since stash is already waiting for main stream
-        if not no_wait or self.unpack_stream != self.pack_stream:
-            self.unpack_stream.wait_stream(current_stream)
+    def reload_paged_tensors(self, pp_schedule_layer):
+        """Submit one restore batch and retain its completion events."""
+        assert self.status == 'captured'
+        assert pp_schedule_layer not in self._pending_reloads, "Duplicate paged stash restore"
+        reload_batch = self.paged_tensors_to_reload.pop(pp_schedule_layer)
+        if not reload_batch:
+            # The matching backward still consumes a record, but there is no event to join.
+            self._pending_reloads[pp_schedule_layer] = None
+            return
 
-        reload_batch = []
-        if self.status == 'captured':
-            while len(self.paged_tensors_to_reload[pp_schedule_layer]) > 0:
-                reload_batch.append(self.paged_tensors_to_reload[pp_schedule_layer].pop(0))
-
-        # Allocate reload buffers on the current (main) stream; unpack waits below before fill.
+        # Allocate destinations on the compute stream and order both copies after allocation.
         for paged_tensor in reload_batch:
             paged_tensor._tensor = torch.empty(
                 paged_tensor.original_shape, dtype=paged_tensor.dtype, device=paged_tensor.device
             )
 
-        if reload_batch:
-            self.unpack_stream.wait_stream(current_stream)
+        self._wait_for_compute()
+        with torch.cuda.stream(self.pack_stream):
+            for paged_tensor in reload_batch:
+                stash_buffer = self.stash_buffers[paged_tensor.dtype][paged_tensor.hidden_size]
+                paged_tensor.reload_from_stash(
+                    stash_buffer,
+                    block_size=self.copy_block_size,
+                    max_blocks=self.copy_max_blocks,
+                    offload_stream=self.offload_stream,
+                )
+                # Later reuse is ordered after this reload on the same offload stream.
+                self._recycle_pinned_offload_buffer(paged_tensor)
 
-        with torch.cuda.stream(self.unpack_stream):
-            if self.status == 'captured':
-                self._unpack_stream_status = 'reloading'
-                for paged_tensor in reload_batch:
-                    stash_buffer = self.stash_buffers[paged_tensor.dtype][paged_tensor.hidden_size]
-                    paged_tensor.reload_from_stash(
-                        stash_buffer,
-                        block_size=self.copy_block_size,
-                        max_blocks=self.copy_max_blocks,
-                    )
-            else:
-                pass
-            assert len(self.paged_tensors_to_reload[pp_schedule_layer]) == 0, (
-                f"paged_tensors_to_reload {pp_schedule_layer} is not empty "
-                f"{self.paged_tensors_to_reload[pp_schedule_layer]}"
-            )
+        self._pending_reloads[pp_schedule_layer] = _ReloadBatch(
+            self._stash_sequence, self._record_batch_events()
+        )
+
+    def wait_for_reload_to_complete(self, pp_schedule_layer):
+        """Join the matching reload before autograd reads the restored tensors."""
+        batch = self._pending_reloads.pop(pp_schedule_layer)
+        if batch is None:
+            return
+        self._wait_for_batch_events(batch.events)
+
+        # Both copy streams are FIFO. The reload events also cover every stash
+        # submitted before this reload, including the restored batch's stash.
+        while (
+            self.paged_tensors_stash_in_progress
+            and self.paged_tensors_stash_in_progress[0].sequence <= batch.stash_sequence
+        ):
+            self._release_oldest_stash(wait=False)
+
+    def assert_copy_schedule_drained(self):
+        """Check that the schedule consumed every submitted copy batch."""
+        assert not self.paged_tensors_to_stash, "Unsubmitted stash"
+        assert not self.paged_tensors_stash_in_progress, "Unjoined stash"
+        assert not self.paged_tensors_to_reload, "Unrestored stash"
+        assert not self._pending_reloads, "Unjoined reload"
 
     def allocate_stash_buffers(
         self,
@@ -773,15 +957,27 @@ class PagedStashManager:
             self.max_avg_tokens_across_vp_stages = {}
             self.temp_avg_tokens_across_vp_stages = {}
 
-        avg_num_tokens = None
+        avg_num_tokens = int(self.avg_num_tokens) if self.avg_num_tokens is not None else None
+        effective_max = (
+            self.max_num_tokens // SCALE_INV_BLOCK_SIZE
+            if columnwise_scale_inv
+            else self.max_num_tokens
+        )
+        offload_tokens = 0
+        if self.paged_stash_offload_factor > 0:
+            offload_avg = self._recorded_offload_avg_tokens[self.current_schedule_index]
+            if offload_avg is not None:
+                if columnwise_scale_inv:
+                    offload_avg //= SCALE_INV_BLOCK_SIZE
+                offload_tokens = min(
+                    effective_max, int(self.paged_stash_offload_factor * offload_avg)
+                )
+        recording_rows = None
         if self.status == 'capture':
-
-            self.num_tokens = self.num_tokens_tensor.item()
-            actual_num_tokens = (
-                self.num_tokens // SCALE_INV_BLOCK_SIZE if columnwise_scale_inv else self.num_tokens
+            num_tokens = self.num_tokens_tensor.item()
+            recording_rows = (
+                num_tokens // SCALE_INV_BLOCK_SIZE if columnwise_scale_inv else num_tokens
             )
-
-            avg_num_tokens = int(self.avg_num_tokens) if self.avg_num_tokens is not None else None
 
             if (dtype, hidden_size) not in self.temp_tokens_across_vp_stages:
                 self.temp_tokens_across_vp_stages[dtype, hidden_size] = 0
@@ -789,13 +985,14 @@ class PagedStashManager:
                 self.temp_avg_tokens_across_vp_stages[dtype, hidden_size] = 0
                 self.max_avg_tokens_across_vp_stages[dtype, hidden_size] = 0
 
-            self.temp_tokens_across_vp_stages[dtype, hidden_size] += actual_num_tokens
+            self.temp_tokens_across_vp_stages[dtype, hidden_size] += recording_rows
             self.max_tokens_across_vp_stages[dtype, hidden_size] = max(
                 self.max_tokens_across_vp_stages[dtype, hidden_size],
                 self.temp_tokens_across_vp_stages[dtype, hidden_size],
             )
 
             # Track avg tokens across vp stages (if provided) using the same accumulation model.
+            # Stash buffer sizing uses the full avg_num_tokens regardless of offload factor.
             if avg_num_tokens is not None:
                 self.temp_avg_tokens_across_vp_stages[dtype, hidden_size] += (
                     avg_num_tokens
@@ -807,15 +1004,25 @@ class PagedStashManager:
                     self.temp_avg_tokens_across_vp_stages[dtype, hidden_size],
                 )
 
-            # Since capture stage does not use CUDA graph, we can truncate
-            # the saved tensor to actual num_tokens
-            new_size = (actual_num_tokens * hidden_size,)
+        if recording_rows is None:
+            tensor.grouped_tensor_scale_inv = columnwise_scale_inv
+        pinned_offload_buffer = None
+        if offload_tokens > 0:
+            if self._offload_stream is None:
+                self._offload_stream = torch.cuda.Stream()
+            key = (offload_tokens, hidden_size, dtype)
+            pool = self._pinned_offload_buffer_pool.setdefault(key, [])
+            if pool:
+                pinned_offload_buffer = pool.pop()
+            else:
+                assert self.status == 'capture', (
+                    f"Pinned buffer pool empty for key {key}; "
+                    "expected pre-allocation during capture."
+                )
+                pinned_offload_buffer = torch.empty(
+                    (offload_tokens, hidden_size), dtype=dtype, device='cpu', pin_memory=True
+                )
 
-            tensor_truncated = torch.empty(new_size, dtype=dtype, device=tensor.device)
-            tensor_truncated.copy_(tensor[: actual_num_tokens * hidden_size])
-            tensor = tensor_truncated
-
-        tensor.grouped_tensor_scale_inv = columnwise_scale_inv
         paged_tensor = PagedTensor(
             tensor,
             num_tokens_tensor=self.num_tokens_tensor,
@@ -832,9 +1039,13 @@ class PagedStashManager:
             max_num_tokens=self.max_num_tokens,
             hidden_size=hidden_size,
             page_size=self.page_size,
+            offload_tokens=offload_tokens,
+            pinned_offload_buffer=pinned_offload_buffer,
         )
 
-        if self.status == 'captured':
+        if recording_rows is not None:
+            paged_tensor.stash_for_recording(recording_rows, self.offload_stream)
+        elif self.status == 'captured':
             self.add_paged_tensor_to_stash(paged_tensor)
         return paged_tensor
 
@@ -844,41 +1055,26 @@ class PagedStashManager:
         Returns the actual tensor (potentially reloading from CPU).
         """
         if isinstance(saved_state, (PagedTensor)):
-            columnwise_scale_inv = saved_state.is_columnwise_scale_inv
-            if self.status == 'capture':
-                num_tokens = saved_state.num_tokens_tensor.item()
+            recording_rows = saved_state._recording_rows
+            if recording_rows is not None:
+                saved_state.restore_from_recording(self.offload_stream)
+                # A later stash can reuse this buffer immediately. Its D2H copy
+                # will run after the H2D copy ordered on the same stream.
+                self._recycle_pinned_offload_buffer(saved_state)
                 key = (saved_state.dtype, saved_state.hidden_size)
-                if key in self.temp_tokens_across_vp_stages:
-                    self.temp_tokens_across_vp_stages[key] -= (
-                        num_tokens
-                        if not columnwise_scale_inv
-                        else num_tokens // SCALE_INV_BLOCK_SIZE
-                    )
-                if (
-                    saved_state.avg_num_tokens is not None
-                    and key in self.temp_avg_tokens_across_vp_stages
-                ):
+                self.temp_tokens_across_vp_stages[key] -= recording_rows
+                if saved_state.avg_num_tokens is not None:
                     self.temp_avg_tokens_across_vp_stages[key] -= (
-                        int(saved_state.avg_num_tokens)
-                        if not columnwise_scale_inv
-                        else int(saved_state.avg_num_tokens) // SCALE_INV_BLOCK_SIZE
+                        saved_state.avg_num_tokens // SCALE_INV_BLOCK_SIZE
+                        if saved_state.is_columnwise_scale_inv
+                        else saved_state.avg_num_tokens
                     )
 
-                # Handle 1-byte tensors (torch.uint8)
-                dtype = saved_state._tensor.dtype
-                if saved_state._tensor.element_size() == 1:
-                    saved_state._tensor = saved_state._tensor.view(torch.uint8)
-
-                # Pad the tensor to the max number of tokens
-                # check if the tensor is 1D
-                assert (
-                    saved_state._tensor.ndim == 1
-                ), f"saved_state._tensor.ndim is not 1 {saved_state._tensor.ndim}"
-                npad = (self.max_num_tokens - num_tokens) * saved_state.hidden_size
-                if columnwise_scale_inv:
-                    npad = npad // SCALE_INV_BLOCK_SIZE
-                pad = (0, npad)
-                saved_state._tensor = torch.nn.functional.pad(saved_state._tensor, pad).view(dtype)
+            if saved_state._recording_restore_event is not None:
+                # Repeated unpacks can use the restored tensor without another host copy.
+                stream = torch.cuda.current_stream()
+                stream.wait_event(saved_state._recording_restore_event)
+                saved_state._tensor.record_stream(stream)
 
             assert (
                 saved_state._tensor is not None
@@ -919,7 +1115,11 @@ def paged_stash_group_start(tensor):
 
 
 def get_paged_stash_context(
-    name=None, max_num_tokens=None, num_tokens_tensor=None, avg_num_tokens=None
+    name=None,
+    max_num_tokens=None,
+    num_tokens_tensor=None,
+    avg_num_tokens=None,
+    paged_stash_offload_factor=None,
 ):
     """Get the paged stash context"""
     stash_manager = PagedStashManager.get_instance()
@@ -927,6 +1127,14 @@ def get_paged_stash_context(
         return nullcontext()
     stash_manager.max_num_tokens = max_num_tokens
     stash_manager.avg_num_tokens = avg_num_tokens
+    stash_manager.paged_stash_offload_factor = (
+        paged_stash_offload_factor if paged_stash_offload_factor is not None else 0.0
+    )
+    if stash_manager.status == 'capture' and stash_manager.paged_stash_offload_factor > 0:
+        # Keep the original estimate for pinned prefixes if NCCL EP grows the receive shape.
+        stash_manager._recorded_offload_avg_tokens[stash_manager.current_schedule_index] = (
+            int(avg_num_tokens) if avg_num_tokens is not None else None
+        )
     assert num_tokens_tensor is not None and isinstance(num_tokens_tensor, torch.Tensor)
     # One clone per context; PagedTensor reuses this tensor (no per-instance clone).
     stash_manager.num_tokens_tensor = num_tokens_tensor.clone()
@@ -956,7 +1164,9 @@ def paged_stash_reset(enabled=True, config=None):
     """Reset the chunk handler, called at the start of a training iteration.
 
     config: optional TransformerConfig; if provided, moe_paged_stash_buffer_size_factor_cuda/cpu
-    and moe_paged_stash_page_size are read from it. Otherwise defaults to 1.10 (CUDA), 0.0 (CPU).
+    and the paged stash page size and copy scheduling options are read from it.
+    Otherwise defaults to 1.10 (CUDA), 0.0 (CPU), stash first, and no outstanding stashes
+    after each group boundary, with restore lookahead of one scheduled group.
     Copy launch sizes are fixed for the current device: 4096/8192 on Rubin (SM107),
     1024/2048 elsewhere.
     """
@@ -965,6 +1175,9 @@ def paged_stash_reset(enabled=True, config=None):
     stash_manager.iteration += 1
     if config is not None:
         stash_manager.page_size = config.moe_paged_stash_page_size
+    stash_manager.stash_first = getattr(config, 'moe_paged_stash_stash_first', True)
+    stash_manager.max_inflight_stashes = getattr(config, 'moe_paged_stash_max_inflight_stashes', 0)
+    stash_manager.restore_lookahead = getattr(config, 'moe_paged_stash_restore_lookahead', 1)
     # current layer and microbatch for each vp stage for forward pass
     stash_manager.current_schedule_index = 0
 
@@ -984,6 +1197,9 @@ def paged_stash_reset(enabled=True, config=None):
         if not torch.cuda.is_current_stream_capturing():
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
+        stash_manager._groups_with_backward = {
+            -entry for entry in (stash_manager._pp_schedule or ()) if entry < 0
+        }
         stash_manager.status = 'captured'
         cuda_factor = config.moe_paged_stash_buffer_size_factor_cuda if config is not None else 1.10
         cpu_factor = config.moe_paged_stash_buffer_size_factor_cpu if config is not None else 0.0
@@ -1017,13 +1233,8 @@ def paged_stash_reset(enabled=True, config=None):
         stash_manager.host_spill.zero_()
         stash_manager.current_layer = [1 for _ in range(stash_manager.vp_size)]
         stash_manager.current_microbatch = [0 for _ in range(stash_manager.vp_size)]
-        assert (
-            len(stash_manager.paged_tensors_to_stash) == 0
-        ), f"paged_tensors_to_stash is not empty {stash_manager.paged_tensors_to_stash}"
-        assert len(stash_manager.paged_tensors_stash_in_progress) == 0, (
-            f"paged_tensors_stash_in_progress is not empty "
-            f"{stash_manager.paged_tensors_stash_in_progress}"
-        )
+        stash_manager.assert_copy_schedule_drained()
+        stash_manager._stash_sequence = 0
 
 
 def check_paged_stash_overflow():

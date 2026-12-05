@@ -1898,6 +1898,25 @@ class TransformerConfig(ModelParallelConfig):
     Same sign convention as moe_paged_stash_buffer_size_factor_cuda: positive = avg-based,
     negative = actual-max; scale = abs(factor)."""
 
+    moe_paged_stash_offload_factor: float = 0.0
+    """Fraction of estimated tokens to offload to pinned memory when paged stash is enabled.
+
+    The remaining rows use the regular stash page pools. Zero disables prefix offload.
+    This factor must be <= moe_expert_rank_capacity_factor. The CUDA page-pool reservation
+    is sized independently by moe_paged_stash_buffer_size_factor_cuda.
+    """
+
+    moe_paged_stash_stash_first: bool = True
+    """Submit the current stash before prefetching the next restore when both are ready."""
+
+    moe_paged_stash_max_inflight_stashes: int = 0
+    """Maximum number of stash batches left unjoined at a forward or backward group entry.
+    Zero joins every outstanding stash at the next group boundary."""
+
+    moe_paged_stash_restore_lookahead: int = 1
+    """Number of upcoming scheduled pipeline groups to scan for eligible backward restores.
+    Both forward and backward groups count. Zero restores at the matching backward entry."""
+
     fine_grained_offloading_max_inflight_offloads: Optional[int] = None
     """Per fine-grained offloading group name, max number of inflight offloads for that name not
     yet joined on the main stream (wait_event on D2H). The same cap applies to every name (e.g.,
@@ -3698,6 +3717,23 @@ class TransformerConfig(ModelParallelConfig):
                 f"Allowed modules are: {_allowed_gtp_remat_opt_in_modules}"
             )
 
+        if (
+            type(self.moe_paged_stash_max_inflight_stashes) is not int
+            or self.moe_paged_stash_max_inflight_stashes < 0
+        ):
+            raise ValueError("moe_paged_stash_max_inflight_stashes must be a non-negative integer.")
+
+        if (
+            type(self.moe_paged_stash_restore_lookahead) is not int
+            or self.moe_paged_stash_restore_lookahead < 0
+        ):
+            raise ValueError("moe_paged_stash_restore_lookahead must be a non-negative integer.")
+
+        if not math.isfinite(self.moe_paged_stash_offload_factor) or (
+            self.moe_paged_stash_offload_factor < 0
+        ):
+            raise ValueError("moe_paged_stash_offload_factor must be finite and non-negative.")
+
         if self.moe_paged_stash:
             if self.cpu_offloading:
                 raise ValueError("moe_paged_stash cannot be enabled with cpu_offloading.")
@@ -3705,6 +3741,13 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "moe_paged_stash requires moe_expert_rank_capacity_factor to be set; "
                     "there is no need to use paged stashing without it."
+                )
+            if self.moe_paged_stash_offload_factor > 0 and (
+                self.moe_paged_stash_offload_factor > self.moe_expert_rank_capacity_factor
+            ):
+                raise ValueError(
+                    "When moe_paged_stash and moe_paged_stash_offload_factor > 0, "
+                    "moe_paged_stash_offload_factor must be <= moe_expert_rank_capacity_factor."
                 )
             moe_offload_conflict = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
                 self.offload_modules
