@@ -442,7 +442,7 @@ class RequestIntakeMixin:
         video_fps: Optional[List[float]] = None,
         media_tokens_preexpanded: bool = False,
         offload_params: Optional[Dict] = None,
-        media_cache_keychain: Optional[Tuple[str, ...]] = None,
+        media_hash_keychain: Optional[Tuple[str, ...]] = None,
     ) -> asyncio.Future[DynamicInferenceRequest]:
         """Add request to inference context.
 
@@ -479,7 +479,7 @@ class RequestIntakeMixin:
             media_tokens_preexpanded (bool): Whether prompt token IDs already contain
                 one model token per projected media embedding.
             offload_params (Optional[Dict]): Opaque metadata forwarded to the payload stager.
-            media_cache_keychain (Optional[Tuple[str, ...]]): Media identities computed by the submitting
+            media_hash_keychain (Optional[Tuple[str, ...]]): Media identities computed by the submitting
                 inference client. Direct callers may omit it and let the engine derive
                 an identity from the resolved media tensors.
 
@@ -492,7 +492,7 @@ class RequestIntakeMixin:
             sampling_params = SamplingParams()
 
         input_modalities = ["text"]
-        cached_vision_entry = self._get_cached_vision_entry(media_cache_keychain)
+        cached_vision_entry = self._get_cached_vision_entry(media_hash_keychain)
         if cached_vision_entry is not None:
             input_modalities.append(cached_vision_entry.modality)
         elif num_frames is not None:
@@ -537,7 +537,7 @@ class RequestIntakeMixin:
             or num_img_embeddings_per_tile != 0
             or imgs_sizes is not None
             or num_frames is not None
-            or media_cache_keychain is not None
+            or media_hash_keychain is not None
         ):
             nvtx_range = "megatron.inference.multimodal.build_vlm_request"
             nvtx_range_push(nvtx_range)
@@ -557,7 +557,7 @@ class RequestIntakeMixin:
                     video_fps=video_fps,
                     media_tokens_preexpanded=media_tokens_preexpanded,
                     offload_params=offload_params,
-                    media_cache_keychain=media_cache_keychain,
+                    media_hash_keychain=media_hash_keychain,
                 )
             finally:
                 nvtx_range_pop(nvtx_range)

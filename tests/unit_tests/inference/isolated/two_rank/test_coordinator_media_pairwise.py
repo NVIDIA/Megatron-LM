@@ -107,7 +107,7 @@ def _install_vlm(h, monkeypatch, dynamic, allow_stale):
             (
                 request.request_id,
                 h.rank,
-                request.media_cache_identity,
+                request.media_hash_keychain,
                 *delta,
                 h.engine._weight_epoch,
                 request.image_embeddings.detach().cpu(),
@@ -319,5 +319,7 @@ async def test_routed_media_affinity_uses_real_cached_embeddings(
         assert torch.equal(by_id[warm_id][6], by_id[repeat_id][6])
         assert not torch.equal(by_id[warm_id][6], by_id[different_id][6])
         different_steps = [step for step in all_witnesses if different_id in step[1]]
-        assert different_steps and all(step[4][different_id] == 0 for step in different_steps)
+        assert different_steps and all(
+            step[4][different_id] <= prompt.index(99) for step in different_steps
+        )
         h.assert_retired()

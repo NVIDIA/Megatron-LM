@@ -218,12 +218,12 @@ class _ToyInferenceService:
         try:
             self.last_wire_data = serialize_multimodal_data(multi_modal_data)
             self.last_wire_data.pop("expandable_token_ids", None)
-            media_cache_keychain = self.last_wire_data["media_cache_keychain"]
+            media_hash_keychain = self.last_wire_data["media_hash_keychain"]
             request_hashes = self.coordinator.compute_request_hashes(prompt)
             selected_rank = self.coordinator.get_best_data_parallel_rank(
-                request_hashes, media_cache_keychain=media_cache_keychain
+                request_hashes, media_hash_keychain=media_hash_keychain
             )
-            self.coordinator._update_media_affinity(media_cache_keychain, selected_rank)
+            self.coordinator._update_media_affinity(media_hash_keychain, selected_rank)
             rank_index = self.coordinator.identity_to_rank_index[selected_rank]
             self.coordinator._pending_counts[rank_index] += 1
             self.selected_ranks.append(selected_rank)

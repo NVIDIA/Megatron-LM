@@ -494,7 +494,7 @@ class TestSubmitDoesNotDecodePrompt:
             Headers.SUBMIT_REQUEST.value,
             7,
             {"temperature": 1.0},
-            {"media_cache_keychain": ["img-1"]},
+            {"media_hash_keychain": ["img-1"]},
         ]
         prompt = msgpack.packb([1, 2, 3], use_bin_type=True)
         handle_submit_request(
@@ -542,7 +542,7 @@ class TestSubmitDoesNotDecodePrompt:
             PrefixCachingCoordinatorPolicy.LONGEST_PREFIX
         )
         _identity, _metadata, _prompt, media_frame, _offload = self._submit(
-            coordinator, block_hashes=[11, 22], media_meta={"media_cache_keychain": ["img-1"]}
+            coordinator, block_hashes=[11, 22], media_meta={"media_hash_keychain": ["img-1"]}
         )
         assert media_frame is self.UNDECODABLE_MEDIA
 
@@ -565,7 +565,7 @@ class TestSubmitDoesNotDecodePrompt:
         coordinator = make_coordinator_direct(data_parallel_size=2)
         coordinator.prefix_caching_coordinator_policy = PrefixCachingCoordinatorPolicy.LOAD_BALANCED
         identity, _m, _p, _md, _o = self._submit(
-            coordinator, block_hashes=[], media_meta={"media_cache_keychain": ["img-1"]}
+            coordinator, block_hashes=[], media_meta={"media_hash_keychain": ["img-1"]}
         )
         assert set(coordinator._media_cache_affinity[("img-1",)]) == {identity}
 
@@ -679,7 +679,7 @@ class TestMultimodalAffinityRouting:
         media_rank = coordinator._identities_list[1]
         coordinator._update_media_affinity(("image-a",), media_rank)
         assert (
-            coordinator.get_best_data_parallel_rank([], media_cache_keychain=("image-a",))
+            coordinator.get_best_data_parallel_rank([], media_hash_keychain=("image-a",))
             == media_rank
         )
 
@@ -692,14 +692,14 @@ class TestMultimodalAffinityRouting:
             coordinator._identities_list,
             coordinator._pending_counts,
             [],
-            media_cache_keychain=("image-a", "image-b"),
+            media_hash_keychain=("image-a", "image-b"),
         ).tolist() == [0.0, 1.0]
         assert (
             coordinator.get_routing_affinity(
                 coordinator._identities_list,
                 coordinator._pending_counts,
                 [],
-                media_cache_keychain=("image-a", "image-c"),
+                media_hash_keychain=("image-a", "image-c"),
             )
             is None
         )
@@ -729,7 +729,7 @@ class TestMultimodalAffinityRouting:
             coordinator._identities_list,
             coordinator._pending_counts,
             [],
-            media_cache_keychain=("shared-image",),
+            media_hash_keychain=("shared-image",),
         ).tolist() == [1.0, 1.0]
 
     def test_expired_media_affinity_is_pruned_on_update(self):
@@ -799,7 +799,7 @@ class TestMultimodalAffinityRouting:
         coordinator._pending_counts[coordinator.identity_to_rank_index[busy_rank]] = 5
         coordinator._pending_counts[coordinator.identity_to_rank_index[free_rank]] = 1
         assert (
-            coordinator.get_best_data_parallel_rank([], media_cache_keychain=("unseen-image",))
+            coordinator.get_best_data_parallel_rank([], media_hash_keychain=("unseen-image",))
             == free_rank
         )
 
@@ -813,7 +813,7 @@ class TestMultimodalAffinityRouting:
         coordinator._pending_counts[coordinator.identity_to_rank_index[media_rank]] = 1
         coordinator._update_media_affinity(("image-a",), media_rank)
         assert (
-            coordinator.get_best_data_parallel_rank([], media_cache_keychain=("image-a",))
+            coordinator.get_best_data_parallel_rank([], media_hash_keychain=("image-a",))
             == load_rank
         )
 
@@ -824,7 +824,7 @@ class TestMultimodalAffinityRouting:
         coordinator._pending_counts[coordinator.identity_to_rank_index[media_rank]] = 1
         coordinator._update_media_affinity(("image-a",), media_rank)
         assert (
-            coordinator.get_best_data_parallel_rank([], media_cache_keychain=("image-a",))
+            coordinator.get_best_data_parallel_rank([], media_hash_keychain=("image-a",))
             == media_rank
         )
 
@@ -837,7 +837,7 @@ class TestMultimodalAffinityRouting:
         coordinator._pending_counts[coordinator.identity_to_rank_index[media_rank]] = 1
         coordinator._update_media_affinity(("image-a",), media_rank)
         assert (
-            coordinator.get_best_data_parallel_rank([], media_cache_keychain=("image-a",))
+            coordinator.get_best_data_parallel_rank([], media_hash_keychain=("image-a",))
             == load_rank
         )
 
@@ -851,7 +851,7 @@ class TestMultimodalAffinityRouting:
             _set_hash_rank(coordinator, block_hash, prefix_rank, 1)
 
         assert (
-            coordinator.get_best_data_parallel_rank(hashes, media_cache_keychain=("image-a",))
+            coordinator.get_best_data_parallel_rank(hashes, media_hash_keychain=("image-a",))
             == prefix_rank
         )
 
@@ -865,7 +865,7 @@ class TestMultimodalAffinityRouting:
             _set_hash_rank(coordinator, block_hash, prefix_rank, 1)
 
         assert (
-            coordinator.get_best_data_parallel_rank(hashes, media_cache_keychain=("image-a",))
+            coordinator.get_best_data_parallel_rank(hashes, media_hash_keychain=("image-a",))
             == media_rank
         )
 

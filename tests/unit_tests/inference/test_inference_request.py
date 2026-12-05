@@ -28,6 +28,7 @@ from megatron.core.inference.inference_request import (
     normalize_media_cache_keychain,
     prepare_multimodal_data,
     resolve_multimodal_data_for_engine,
+    salt_media_keychain_with_properties,
     serialize_multimodal_data,
     serialize_ndarray,
     serialize_tensor,
@@ -133,12 +134,12 @@ def test_serialization_helpers_round_trip():
 def test_prepared_multimodal_data_protects_computed_identity():
     prepared = prepare_multimodal_data({"image": [b"image"]})
     wire = serialize_multimodal_data(prepared)
-    expected_key = wire["media_cache_keychain"]
-    wire["media_cache_keychain"] = "forged"
+    expected_key = wire["media_hash_keychain"]
+    wire["media_hash_keychain"] = "forged"
     wire["image"].append(b"different-image")
 
     fresh_wire = serialize_multimodal_data(prepared)
-    assert fresh_wire["media_cache_keychain"] == expected_key
+    assert fresh_wire["media_hash_keychain"] == expected_key
     assert fresh_wire["image"] == [b"image"]
 
 
@@ -153,7 +154,7 @@ def test_preexpanded_multimodal_request_round_trip():
 
     resolved = resolve_multimodal_data_for_engine(wire)
     assert resolved["media_tokens_preexpanded"] is True
-    assert resolved["media_cache_keychain"] == wire["media_cache_keychain"]
+    assert resolved["media_hash_keychain"] == wire["media_hash_keychain"]
     assert torch.equal(resolved["imgs"], media["image"]["imgs"])
     assert torch.equal(resolved["imgs_sizes"], media["image"]["imgs_sizes"])
 
@@ -258,8 +259,8 @@ def test_multimodal_serialization_generates_stable_content_keys():
     raw_a = serialize_multimodal_data({"image": [b"same-image"]})
     raw_b = serialize_multimodal_data({"image": [b"same-image"]})
     raw_c = serialize_multimodal_data({"image": [b"different-image"]})
-    assert raw_a["media_cache_keychain"] == raw_b["media_cache_keychain"]
-    assert raw_a["media_cache_keychain"] != raw_c["media_cache_keychain"]
+    assert raw_a["media_hash_keychain"] == raw_b["media_hash_keychain"]
+    assert raw_a["media_hash_keychain"] != raw_c["media_hash_keychain"]
 
     tensor_a = serialize_multimodal_data(
         {
@@ -285,14 +286,14 @@ def test_multimodal_serialization_generates_stable_content_keys():
             }
         }
     )
-    assert tensor_a["media_cache_keychain"] == tensor_b["media_cache_keychain"]
+    assert tensor_a["media_hash_keychain"] == tensor_b["media_hash_keychain"]
     # Shape participates in identity even when the flattened bytes are equal.
-    assert tensor_a["media_cache_keychain"] != tensor_c["media_cache_keychain"]
+    assert tensor_a["media_hash_keychain"] != tensor_c["media_hash_keychain"]
 
 
 def test_two_raw_images_get_one_ordered_key_each():
-    keychain = serialize_multimodal_data({"image": [b"first", b"second"]})["media_cache_keychain"]
-    reordered = serialize_multimodal_data({"image": [b"second", b"first"]})["media_cache_keychain"]
+    keychain = serialize_multimodal_data({"image": [b"first", b"second"]})["media_hash_keychain"]
+    reordered = serialize_multimodal_data({"image": [b"second", b"first"]})["media_hash_keychain"]
 
     assert keychain == (
         compute_media_cache_key("image", b"first"),
@@ -353,14 +354,28 @@ def _packed_media_items(modality):
 def test_packed_media_gets_one_key_per_image_or_video(modality):
     wire_modality = "video" if modality == "video" else "image"
     keychain = serialize_multimodal_data({wire_modality: _packed_media(modality)})[
-        "media_cache_keychain"
+        "media_hash_keychain"
     ]
     items = _packed_media_items(modality)
 
     assert keychain == tuple(compute_media_cache_key(wire_modality, item) for item in items)
     # Each key equals the key of that item sent on its own.
     for key, item in zip(keychain, items):
-        assert serialize_multimodal_data({wire_modality: item})["media_cache_keychain"] == (key,)
+        assert serialize_multimodal_data({wire_modality: item})["media_hash_keychain"] == (key,)
+
+
+def test_media_salt_covers_only_its_own_items_preprocessed_properties():
+    packed = _packed_media("image")
+    keychain = ("first", "second")
+    base = salt_media_keychain_with_properties(keychain, packed)
+    resized = salt_media_keychain_with_properties(
+        keychain, {**packed, "imgs_sizes": torch.tensor([[4, 4], [4, 2]])}
+    )
+
+    assert len(set(base)) == 2 and set(base).isdisjoint(keychain)
+    assert resized[0] == base[0]
+    assert resized[1] != base[1]
+    assert salt_media_keychain_with_properties(keychain[:1], packed) == keychain[:1]
 
 
 def test_changing_one_packed_image_changes_only_its_key():
@@ -368,8 +383,8 @@ def test_changing_one_packed_image_changes_only_its_key():
     changed = {**packed, "imgs": packed["imgs"].clone()}
     changed["imgs"][:, 4:] += 1
 
-    keychain = serialize_multimodal_data({"image": packed})["media_cache_keychain"]
-    changed_keychain = serialize_multimodal_data({"image": changed})["media_cache_keychain"]
+    keychain = serialize_multimodal_data({"image": packed})["media_hash_keychain"]
+    changed_keychain = serialize_multimodal_data({"image": changed})["media_hash_keychain"]
 
     assert changed_keychain[0] == keychain[0]
     assert changed_keychain[1] != keychain[1]
@@ -411,7 +426,7 @@ def test_prepared_multimodal_data_reuses_computed_content_key():
 
 def test_multimodal_serialization_rejects_user_media_cache_key():
     with pytest.raises(ValueError, match="computed automatically"):
-        serialize_multimodal_data({"image": [b"image"], "media_cache_keychain": ["user-provided"]})
+        serialize_multimodal_data({"image": [b"image"], "media_hash_keychain": ["user-provided"]})
 
 
 def test_compute_block_hashes_batched():
@@ -904,7 +919,7 @@ def test_dynamic_vlm_request_serialize_omits_integer_keyed_engine_salts():
         prompt_tokens=torch.tensor([1, 2, 3, 4]),
         sampling_params=SamplingParams(),
         block_hash_salt={1: "media"},
-        media_block_salt_keychain={1: "media"},
+        media_block_hash_index={1: "media"},
         num_img_embeddings_per_tile=0,
         imgs=None,
         num_tiles=None,
@@ -914,7 +929,7 @@ def test_dynamic_vlm_request_serialize_omits_integer_keyed_engine_salts():
     serialized = request.serialize()
 
     assert "block_hash_salt" not in serialized
-    assert "media_block_salt_keychain" not in serialized
+    assert "media_block_hash_index" not in serialized
     msgpack.unpackb(msgpack.packb(serialized, use_bin_type=True), raw=False)
 
 

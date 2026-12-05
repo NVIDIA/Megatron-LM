@@ -171,8 +171,8 @@ def handle_submit_request(coordinator, sender_identity, metadata, bodies):
     offload_frame = bodies[3]
 
     try:
-        media_cache_keychain = normalize_media_cache_keychain(
-            media_meta.get("media_cache_keychain") if isinstance(media_meta, dict) else None
+        media_hash_keychain = normalize_media_cache_keychain(
+            media_meta.get("media_hash_keychain") if isinstance(media_meta, dict) else None
         )
     except ValueError as error:
         logging.warning("Coordinator: rejecting malformed media cache keychain: %s", error)
@@ -265,7 +265,7 @@ def handle_submit_request(coordinator, sender_identity, metadata, bodies):
     # Account for the fact that some engines may have died.
     for _ in range(len(coordinator.identities_of_data_parallel_ranks)):
         next_identity = coordinator.get_best_data_parallel_rank(
-            request_hashes, media_cache_keychain=media_cache_keychain
+            request_hashes, media_hash_keychain=media_hash_keychain
         )
         if coordinator._send_to_engine(
             next_identity, [engine_metadata, prompt_frame, media_frame, offload_frame]
@@ -281,12 +281,12 @@ def handle_submit_request(coordinator, sender_identity, metadata, bodies):
     coordinator.request_id_to_rank[request_id] = next_identity
     coordinator._pending_counts[coordinator.identity_to_rank_index[next_identity]] += 1
     if (
-        isinstance(media_cache_keychain, tuple)
-        and media_cache_keychain
+        isinstance(media_hash_keychain, tuple)
+        and media_hash_keychain
         and coordinator.vision_embedding_cache_enabled
         and coordinator.media_cache_coordinator_policy == MediaCacheCoordinatorPolicy.AFFINITY
     ):
-        coordinator._update_media_affinity(media_cache_keychain, next_identity)
+        coordinator._update_media_affinity(media_hash_keychain, next_identity)
     if request_hashes:
         coordinator._update_rank_hashes(next_identity, request_hashes)
     if coordinator.schedule_records is not None:
