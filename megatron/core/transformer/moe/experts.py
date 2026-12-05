@@ -485,6 +485,11 @@ class TEGroupedMLP(MegatronModule):
                 self.num_local_experts, align_size=align_size
             )
 
+    @property
+    def uses_grouped_tensor(self) -> bool:
+        """Whether these experts consume device-local token counts."""
+        return self._use_grouped_tensor
+
     def bind_virtual_experts(self, load_balancer) -> None:
         """Bind native and virtual runtime weights after main gradients are initialized."""
         if self._fused_ops is not None:
