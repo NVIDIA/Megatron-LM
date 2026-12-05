@@ -31,6 +31,7 @@
 """
 
 import enum
+import functools
 import logging
 import os
 import warnings
@@ -40,6 +41,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence
 import numpy as np
 import torch
 
+from megatron.core._rank_utils import warn_single_rank
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 
 from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout
@@ -237,13 +239,42 @@ def register_model_parallel_teardown(stage: TeardownStage, callback: Callable[[]
         callbacks.append(callback)
 
 
+@functools.lru_cache(maxsize=None)
+def _nccl_config_fields() -> frozenset:
+    """The fields of `ProcessGroupNCCL.Options().config` of the installed PyTorch."""
+    config = torch.distributed.ProcessGroupNCCL.Options().config
+    return frozenset(
+        name
+        for name in dir(config)
+        if not name.startswith("_") and not callable(getattr(config, name))
+    )
+
+
+def _set_nccl_config_field(config, pg_name: str, name: str, value) -> None:
+    """Set one field of an NCCL config, naming the key and the process group if it fails."""
+    try:
+        setattr(config, name, value)
+    except (AttributeError, TypeError) as error:
+        raise ValueError(
+            f"Cannot set {name} to {value!r} in the NCCL config of process group {pg_name}: "
+            f"{error}"
+        ) from error
+
+
 def get_nccl_options(pg_name, nccl_comm_cfgs):
     """Set the NCCL process group options.
+
+    Every key of a process group's entry other than is_high_priority_stream is a field of
+    `ProcessGroupNCCL.Options().config`, such as max_ctas, cga_cluster_size or nvls_ctas, and is
+    set by its name. net_name must be 'IB' or 'socket'; another value raises an error. A key that
+    the config of the installed PyTorch does not have is skipped with a warning on the log ranks
+    (rank 0 by default), so a file written for another PyTorch release still runs. A value whose
+    type a field does not accept raises a ValueError that names the key and the process group. When
+    an option (e.g., max_ctas) is not in the entry, NCCL uses its default setting.
 
     Args:
         pg_name (str): process group name
         nccl_comm_cfgs (dict): nccl communicator configurations
-    When an option (e.g., max_ctas) is not found in the config, use the NCCL default setting.
     """
     if pg_name in nccl_comm_cfgs:
         # When fields in nccl_options.config are not specified, NCCL applies default settings.
@@ -253,20 +284,34 @@ def get_nccl_options(pg_name, nccl_comm_cfgs):
         nccl_options = torch.distributed.ProcessGroupNCCL.Options(
             is_high_priority_stream=nccl_comm_cfgs[pg_name].get("is_high_priority_stream", False)
         )
-        if "cga_cluster_size" in nccl_comm_cfgs[pg_name]:
-            nccl_options.config.cga_cluster_size = nccl_comm_cfgs[pg_name]["cga_cluster_size"]
-        if "max_ctas" in nccl_comm_cfgs[pg_name]:
-            nccl_options.config.max_ctas = nccl_comm_cfgs[pg_name]["max_ctas"]
-        if "min_ctas" in nccl_comm_cfgs[pg_name]:
-            nccl_options.config.min_ctas = nccl_comm_cfgs[pg_name]["min_ctas"]
         if "net_name" in nccl_comm_cfgs[pg_name]:
-            nccl_options.config.net_name = nccl_comm_cfgs[pg_name]["net_name"]
+            _set_nccl_config_field(
+                nccl_options.config, pg_name, "net_name", nccl_comm_cfgs[pg_name]["net_name"]
+            )
             # verify net_name value
             if nccl_options.config.net_name.lower() not in ["ib", "socket"]:
                 raise RuntimeError(
                     f"net_name ({nccl_options.config.net_name}) is not supported."
                     f"Accepted values: 'IB' or 'socket'."
                 )
+        # Every other key is a field of the NCCL config PyTorch exposes, such as max_ctas,
+        # cga_cluster_size or nvls_ctas.
+        fields = {
+            name: value
+            for name, value in nccl_comm_cfgs[pg_name].items()
+            if name not in ("is_high_priority_stream", "net_name")
+        }
+        for name, value in fields.items():
+            if name not in _nccl_config_fields():
+                # Every rank reads the same file, so the log ranks report it. The warnings filter
+                # shows the same message once, not once for every group of that name.
+                warn_single_rank(
+                    f"Ignoring {name} in the NCCL config of process group {pg_name}: "
+                    f"PyTorch's ProcessGroupNCCL.Options().config has no such field, only "
+                    f"{sorted(_nccl_config_fields())}."
+                )
+                continue
+            _set_nccl_config_field(nccl_options.config, pg_name, name, value)
         return nccl_options
     else:
         return None
@@ -831,8 +876,12 @@ def initialize_model_parallel(
 
         nccl_communicator_config_path (str, default = None):
             Path to the yaml file of NCCL communicator configurations.
-            `min_ctas`, `max_ctas`, and `cga_cluster_size` can be set
-            for each communicator.
+            `is_high_priority_stream` and any field of PyTorch's
+            `ProcessGroupNCCL.Options().config` (such as `min_ctas`,
+            `max_ctas`, `cga_cluster_size` or `nvls_ctas`) can be set
+            for each communicator. `net_name` must be `IB` or `socket`;
+            another value raises an error. A key the installed PyTorch
+            does not have is skipped with a warning.
 
         distributed_timeout_minutes (int, default = 30): Timeout, in
             minutes,for operations executed against distributed

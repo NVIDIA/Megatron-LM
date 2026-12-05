@@ -1,11 +1,13 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
+import warnings
 from datetime import timedelta
 
 import pytest
 import torch
 
 import megatron.core.parallel_state as ps
+from megatron.core import _rank_utils
 from megatron.core.process_groups_config import ProcessGroupCollection
 from tests.unit_tests.test_utilities import Utils
 
@@ -65,6 +67,72 @@ def test_inject_gtp_remat_axis():
     assert ps._inject_gtp_remat_axis(already_injected, after='cp') == already_injected
     # Falls back to 'tp' as anchor when the requested anchor token isn't present in the order.
     assert ps._inject_gtp_remat_axis('tp-dp-pp', after='cp') == 'tp-gtp_remat-dp-pp'
+
+
+@pytest.fixture
+def nccl_options_warn_here():
+    """get_nccl_options warns on the log ranks; make this rank one of them."""
+    rank = (
+        torch.distributed.get_rank()
+        if torch.distributed.is_initialized()
+        else _rank_utils.safe_get_rank()
+    )
+    ranks = _rank_utils.get_default_log_ranks()
+    _rank_utils.set_default_log_ranks([rank])
+    yield
+    _rank_utils.set_default_log_ranks(ranks)
+
+
+@pytest.mark.single_rank
+@pytest.mark.skipif(not torch.distributed.is_nccl_available(), reason="PyTorch built without NCCL")
+def test_get_nccl_options_sets_every_nccl_config_field(nccl_options_warn_here):
+    """A key beyond the named ones is set on the NCCL config by name, a key it lacks is skipped
+    with a warning that names it, and a value it rejects raises an error that names the key."""
+    options = ps.get_nccl_options("dp", {"dp": {"max_ctas": 16, "blocking": 0}})
+    assert options.config.max_ctas == 16
+    assert options.config.blocking == 0
+    # PyTorch has nvls_ctas only when built with NCCL 2.27 or later.
+    if "nvls_ctas" in dir(torch.distributed.ProcessGroupNCCL.Options().config):
+        options = ps.get_nccl_options("dp", {"dp": {"nvls_ctas": 4}})
+        assert options.config.nvls_ctas == 4
+
+    with pytest.warns(UserWarning, match="Ignoring max_cta in the NCCL config of process group dp"):
+        options = ps.get_nccl_options("dp", {"dp": {"max_cta": 16, "max_ctas": 8}})
+    assert options.config.max_ctas == 8
+
+    # is_high_priority_stream and net_name keep their own handling.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        options = ps.get_nccl_options(
+            "dp", {"dp": {"is_high_priority_stream": True, "net_name": "IB", "max_ctas": 8}}
+        )
+    assert options.is_high_priority_stream is True
+    assert options.config.net_name == "IB"
+    assert options.config.max_ctas == 8
+    assert not [w for w in caught if str(w.message).startswith("Ignoring ")]
+    with pytest.raises(RuntimeError, match=r"net_name \(foo\) is not supported"):
+        ps.get_nccl_options("dp", {"dp": {"net_name": "foo"}})
+
+    with pytest.raises(ValueError, match="Cannot set max_ctas to '16' .* process group dp"):
+        ps.get_nccl_options("dp", {"dp": {"max_ctas": "16"}})
+    with pytest.raises(ValueError, match="Cannot set net_name to 5 .* process group dp"):
+        ps.get_nccl_options("dp", {"dp": {"net_name": 5}})
+
+
+@pytest.mark.single_rank
+@pytest.mark.skipif(not torch.distributed.is_nccl_available(), reason="PyTorch built without NCCL")
+def test_get_nccl_options_skips_nccl_config_methods(nccl_options_warn_here):
+    """A method of the NCCL config, such as unsafe_get_ptr, is skipped like an unknown key."""
+    config = torch.distributed.ProcessGroupNCCL.Options().config
+    methods = [n for n in dir(config) if not n.startswith("_") and callable(getattr(config, n))]
+    if not methods:
+        pytest.skip("the NCCL config of this PyTorch has no public method")
+    with pytest.warns(
+        UserWarning, match=f"Ignoring {methods[0]} in the NCCL config of process group dp"
+    ):
+        options = ps.get_nccl_options("dp", {"dp": {methods[0]: 16, "max_ctas": 8}})
+    assert options.config.max_ctas == 8
+    assert callable(getattr(options.config, methods[0]))
 
 
 def test_cp_more_local_than_gtp_remat_rank_layout():
