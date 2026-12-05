@@ -26,6 +26,7 @@ from megatron.bridge.models.gpt_oss.gpt_oss_bridge import GPTOSSBridge
 from megatron.bridge.models.kimi.kimi_k3_bridge import KimiK3Bridge
 from megatron.bridge.models.llama.llama_bridge import LlamaBridge
 from megatron.bridge.models.minicpmo.minicpmo_bridge import MiniCPMOBridge
+from megatron.bridge.models.minimax_m3.minimax_m3_bridge import MiniMaxM3Bridge
 from megatron.bridge.models.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge
 from megatron.bridge.models.muse_spark_open.muse_spark_open_bridge import (
     MuseSparkBridge,
