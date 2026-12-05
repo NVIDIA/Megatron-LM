@@ -25,7 +25,14 @@ from megatron.core.full_cuda_graph import FullIterationGradCopy
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_single_rank
 
-from ..fp8_utils import is_blockwise_float8tensor, is_mxfp8tensor
+from ..fp8_utils import (
+    get_high_precision_storage_view,
+    is_blockwise_float8tensor,
+    is_grouped_mxfp8tensor,
+    is_grouped_tensor,
+    is_mxfp8tensor,
+    requantize_whole_params_from_high_precision,
+)
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
 from .optimizer import (
     ChainedOptimizer,
@@ -38,6 +45,7 @@ from .optimizer import (
 from .optimizer_config import OptimizerConfig, validate_layer_wise_param_layout
 from .param_layout import (
     FullParamLayout,
+    ParamShard,
     PerBufferParamLayout,
     bucket_end_divisor,
     pad_param_start,
@@ -50,15 +58,16 @@ logger = logging.getLogger(__name__)
 def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
     """Whether a parameter is managed by :class:`LayerWiseDistributedOptimizer`.
 
-    Returns True for the 2D matrix-like weight parameters that Muon orthogonalizes
-    via Newton-Schulz, and False for parameters routed to Muon's scalar fallback:
+    Returns True for matrices and explicitly marked grouped expert matrices that Muon
+    orthogonalizes via Newton-Schulz, and False for parameters routed to its scalar fallback:
     explicit ``use_muon=False`` exclusions, embeddings, and non-matrix parameters.
 
     This DDP-buffer ownership rule must match Muon's parameter-group routing.
     """
     if not getattr(param, 'use_muon', True):
         return False
-    if not param.dim() == 2:
+    is_grouped_matrix = getattr(param, 'is_grouped_expert_weight', False) and param.dim() == 3
+    if param.dim() != 2 and not is_grouped_matrix:
         return False
     if getattr(param, 'is_embedding_or_output_parameter', False):
         return False
@@ -253,12 +262,18 @@ class GraphedGradCopyFloat16Optimizer(Float16OptimizerWithFloat16Params):
         self._cudagraphed_grad_copy = FullIterationGradCopy()
 
     def _copy_model_grads_to_main_grads(self):
+        def source_gradient(param):
+            gradient = param.main_grad
+            shard = getattr(param, "optimizer_shard", None)
+            return gradient if shard is None else shard.select(gradient)
+
         self._cudagraphed_grad_copy.copy(
             super()._copy_model_grads_to_main_grads,
             chain(
                 zip(self.float16_groups, self.fp32_from_float16_groups),
                 ((group, group) for group in self.fp32_from_fp32_groups),
             ),
+            source_fn=source_gradient,
         )
 
 
@@ -298,11 +313,11 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         ddp_config,
         param_indices: Optional[List[int]] = None,
     ) -> 'PerBufferParamLayout':
-        """Compute parameter layout with shard-aligned buckets via LPT bin-packing.
+        """Compute a layout with whole matrices or expert-aligned ownership spans.
 
-        Assigns parameters to ``dp_size`` shards within each bucket so that no
-        parameter is split across a shard boundary, while keeping each bucket
-        confined to a contiguous range in backprop order.
+        Grouped experts use the constrained contiguous-parent planner below. Ordinary
+        parameters use LPT bin-packing into ``dp_size`` shards so that no matrix is
+        split, while keeping each bucket confined to a contiguous backprop range.
 
         **Algorithm** (operates in reverse model / backprop order):
 
@@ -337,6 +352,11 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         Returns:
             :class:`PerBufferParamLayout` with shard-aligned buckets.
         """
+        if any(getattr(p, "is_grouped_expert_weight", False) and p.dim() == 3 for p in params):
+            return LayerWiseDistributedOptimizer._compute_grouped_param_layout(
+                params, bucket_size, data_parallel_world_size, ddp_config, param_indices
+            )
+
         dp_size = data_parallel_world_size
         shard_divisor = LayerWiseDistributedOptimizer._shard_divisor(dp_size, ddp_config)
 
@@ -362,6 +382,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             GTP-sharded params reconstruct the full post-AllGather shape first
             (GTP always shards along dim 0).
             """
+            if getattr(param, 'is_grouped_expert_weight', False) and param.dim() == 3:
+                experts, m, n = param.shape
+                return experts * m * n * min(m, n)
             if param.dim() != 2:
                 return param.data.nelement()
             m, n = param.data.shape
@@ -551,6 +574,135 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         )
 
     @staticmethod
+    def _compute_grouped_param_layout(
+        params: List[torch.nn.Parameter],
+        bucket_size: Optional[int],
+        data_parallel_world_size: int,
+        ddp_config,
+        param_indices: Optional[List[int]] = None,
+    ) -> "PerBufferParamLayout":
+        """Keep grouped parents contiguous while cutting ownership at expert boundaries.
+
+        Equal-size reduce-scatter shards must end between complete expert matrices. A
+        bucket therefore contains only expert sizes that divide its largest expert;
+        incompatible sizes start a new bucket instead of growing an LCM alignment.
+        Ordinary matrices stay whole. They precede grouped parents within each bucket,
+        so a parent may fill the remainder of one shard and continue into later shards.
+
+        This constrained layout does not realize every possible expert assignment:
+        five equal experts on four ranks use spans 2, 2, 1, 0. Compact ownership can
+        distribute them as 2, 1, 1, 1 because its communication is not tied to equal
+        physical shards. No padding is inserted inside a grouped parent.
+        """
+        dp_size = data_parallel_world_size
+        shard_divisor = LayerWiseDistributedOptimizer._shard_divisor(dp_size, ddp_config)
+        param_index_map = {}
+        bucket_indices = []
+        per_bucket_numel_unpadded = []
+        buffer_cursor = 0
+        chunk_params = []
+        chunk_numel = 0
+        chunk_expert_size = None
+
+        def expert_size(param):
+            if getattr(param, "is_grouped_expert_weight", False) and param.dim() == 3:
+                return param.shape[1] * param.shape[2]
+            return None
+
+        def emit_bucket():
+            nonlocal buffer_cursor, chunk_params, chunk_numel, chunk_expert_size
+            if not chunk_params:
+                return
+            if chunk_expert_size is None:
+                # Preserve the existing whole-matrix planner, including tied embeddings.
+                layout = LayerWiseDistributedOptimizer._compute_per_buffer_param_layout(
+                    list(reversed(chunk_params)), None, dp_size, ddp_config
+                )
+                bucket_offset = len(bucket_indices)
+                for param, (start, end, bucket_id) in layout.param_index_map.items():
+                    param_index_map[param] = (
+                        buffer_cursor + start,
+                        buffer_cursor + end,
+                        bucket_offset + bucket_id,
+                    )
+                bucket_indices.extend(
+                    (buffer_cursor + start, buffer_cursor + end)
+                    for start, end in layout.bucket_indices
+                )
+                per_bucket_numel_unpadded.extend(layout.per_bucket_numel_unpadded)
+                buffer_cursor += layout.bucket_indices[-1][1]
+            else:
+                ordinary = sorted(
+                    (p for p in chunk_params if expert_size(p) is None), key=lambda p: -p.numel()
+                )
+                grouped = [p for p in chunk_params if expert_size(p) is not None]
+                # This LCM only combines one expert size with the existing alignment.
+                alignment = math.lcm(chunk_expert_size, shard_divisor)
+                shard_size = pad_to_divisor(
+                    max(
+                        (chunk_numel + dp_size - 1) // dp_size,
+                        max((p.numel() for p in ordinary), default=0),
+                    ),
+                    alignment,
+                )
+                while True:
+                    positions = {}
+                    cursor = 0
+                    for param in ordinary:
+                        start = pad_param_start(cursor)
+                        if start // shard_size != (start + param.numel() - 1) // shard_size:
+                            start = pad_to_divisor(start, shard_size)
+                        cursor = start + param.numel()
+                        positions[param] = (start, cursor)
+                    for param in grouped:
+                        start = pad_to_divisor(cursor, math.lcm(expert_size(param), 64))
+                        cursor = start + param.numel()
+                        positions[param] = (start, cursor)
+                    if cursor <= dp_size * shard_size:
+                        break
+                    shard_size = pad_to_divisor(
+                        max(shard_size + alignment, (cursor + dp_size - 1) // dp_size), alignment
+                    )
+                bucket_id = len(bucket_indices)
+                for param, (start, end) in positions.items():
+                    param_index_map[param] = (buffer_cursor + start, buffer_cursor + end, bucket_id)
+                bucket_end = buffer_cursor + dp_size * shard_size
+                bucket_indices.append((buffer_cursor, bucket_end))
+                per_bucket_numel_unpadded.append(chunk_numel)
+                buffer_cursor = bucket_end
+            chunk_params = []
+            chunk_numel = 0
+            chunk_expert_size = None
+
+        for param in reversed(params):
+            size = expert_size(param)
+            if getattr(param, "shared_embedding", False):
+                emit_bucket()
+                chunk_params = [param]
+                chunk_numel = param.numel()
+                emit_bucket()
+                continue
+            incompatible_size = (
+                size is not None
+                and chunk_expert_size is not None
+                and max(size, chunk_expert_size) % min(size, chunk_expert_size) != 0
+            )
+            if incompatible_size or (bucket_size is not None and chunk_numel >= bucket_size):
+                emit_bucket()
+            chunk_params.append(param)
+            chunk_numel += param.numel()
+            if size is not None:
+                chunk_expert_size = max(size, chunk_expert_size or size)
+        emit_bucket()
+        return PerBufferParamLayout(
+            param_index_map=param_index_map,
+            bucket_indices=bucket_indices,
+            per_bucket_numel_unpadded=per_bucket_numel_unpadded,
+            param_indices=param_indices if param_indices is not None else [],
+            num_optimizer_shards=dp_size,
+        )
+
+    @staticmethod
     def _assign_ns_homes(params: list, specs: list, gtp_remat_size: int, tp_size: int) -> dict:
         """Assign each sharded param an NS home ``(g_home, t_home)`` in the domain.
 
@@ -604,11 +756,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         Buffers of parameters that LayerWise does not manage get DistributedOptimizer's
         byte-level layout. LayerWise buffers follow ``param_layout``:
 
-        - ``"padded"`` (default): a shard-aligned layout in which every parameter stays within
-          a single shard, so the local optimizer step (e.g. Newton-Schulz iteration for Muon)
-          runs on whole tensors.
+        - ``"padded"`` (default): equal-size physical shards keep ordinary matrices whole
+          and may divide grouped parents between complete experts. The local optimizer
+          step (e.g. Newton-Schulz iteration for Muon) always sees complete matrices.
         - ``"compact"``: the unpadded default layout without optimizer shards. DDP keeps these
-          buffers replicated, and LayerWise assigns whole parameters to owner ranks itself.
+          buffers replicated; LayerWise assigns ordinary parameters and contiguous expert
+          ranges to owners independently of physical buffer offsets.
 
         Args:
             params: All parameters to lay out.
@@ -678,6 +831,15 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
 
         self.pg_collection = pg_collection
         self.grad_stats_parallel_group = getattr(pg_collection, 'intra_dist_opt', None)
+        if not config.bf16 and any(
+            getattr(param, 'is_grouped_expert_weight', False)
+            for optimizer in optimizers
+            for group in optimizer.param_groups
+            for param in group['params']
+        ):
+            raise ValueError(
+                "Single grouped expert weights in LayerWise require bf16=True and FP32 masters."
+            )
 
         # DDP owns the parameter-gather schedule. Heterogeneous modules can carry different
         # overlap policies, so use the wrapped chunks' DDP config just like DistributedOptimizer.
@@ -695,9 +857,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             getattr(pg_collection, 'expt_dp', None) if pg_collection is not None else None
         )
 
-        # LayerWise assigns whole params to ranks of the full dp_cp group and all-gathers over
-        # that same group, so it has no notion of optimizer instances. With more than one
-        # instance, DDP reduce-scatters gradients over the smaller intra-instance group, so a
+        # LayerWise assigns matrix-aligned intervals to ranks of the full dp_cp group and
+        # gathers over that same group, so it has no notion of optimizer instances. With
+        # multiple instances, DDP reduce-scatters gradients over the smaller group, so a
         # rank would be asked to update params whose gradients it does not hold. Reject the
         # combination instead of silently training on partial gradients.
         intra_dp_cp = (
@@ -732,10 +894,17 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             self._check_padded_param_gather_storage(optimizers, self.ddp_config)
             self.shard_params(optimizers, full_param_layouts)
         else:
-            # Compact buffers carry no optimizer shards, so whole-parameter owners are chosen
+            # Validate all replicas before sharding, including params in DP=1 domains
+            # whose local master-to-model copy does not go through a gather.
+            self._check_whole_param_gather_storage(optimizers, config)
+            # Compact buffers carry no physical optimizer shards, so interval owners are chosen
             # here, breaking equal-numel ties by a rank-independent identity.
             self.shard_params(optimizers, param_sort_keys=self._build_param_sort_keys(model_chunks))
-            self._check_whole_param_gather_storage(optimizers, config)
+        for params_list in (self.dp_cp_params_list, self.expt_dp_params_list):
+            for param in (p for owned in params_list or [] for p in owned):
+                if _param_uses_quantized_storage(param):
+                    # All ranges gather before publishing the complete quantized parent.
+                    param.requantized_by_layer_wise_gather = True
 
         # Fall back to OptimizerConfig only for direct construction without model chunks.
         sync_config = self.ddp_config if self.ddp_config is not None else config
@@ -921,8 +1090,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         chunks.
 
         The configured layout must match DDP's buffers. Padded LayerWise buckets have
-        equal-size DDP shards. In the compact layout, LayerWise assigns whole parameters
-        to owners separately. Direct construction without DDP uses the compact layout.
+        equal-size DDP shards. In the compact layout, LayerWise assigns matrix-aligned
+        intervals to owners separately. Direct construction without DDP uses the compact layout.
         """
         if ddp_config is None:
             return 'compact'
@@ -967,48 +1136,49 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 for param in group['params']:
                     if not _param_uses_quantized_storage(param):
                         continue
-                    if is_mxfp8tensor(param) and reuse_grad_buf:
+                    if (is_mxfp8tensor(param) or is_grouped_mxfp8tensor(param)) and reuse_grad_buf:
                         continue
-                    hint = (
-                        "Use --layer-wise-param-layout compact, which gathers "
-                        "BF16 values and requantizes them on every rank."
-                        if is_mxfp8tensor(param) or is_blockwise_float8tensor(param)
-                        else "Use the mxfp8 or blockwise recipe, or disable --fp8-param-gather."
-                    )
                     raise ValueError(
                         "The padded layout all-gathers quantized params as raw "
                         "bytes and keeps their scales consistent only for MXFP8 staged through "
                         "the grad buffer (reuse_grad_buf_for_mxfp8_param_ag); got "
-                        f"{type(param.data).__name__}. {hint}"
+                        f"{type(param.data).__name__}. Use MXFP8 with "
+                        "reuse_grad_buf_for_mxfp8_param_ag, use the compact layout with "
+                        "MXFP8 or plain blockwise FP8, or disable --fp8-param-gather."
                     )
 
     def _check_whole_param_gather_storage(self, optimizers, config) -> None:
-        """Reject quantized params that the whole-parameter gather cannot publish, and mark
-        the ones it publishes.
+        """Validate compact-layout storage before assigning optimizer owners.
 
         The compact layout gathers quantized params as BF16 staged from the owners' FP32
-        masters and requantizes them on every rank, which supports plain MXFP8 and blockwise
-        FP8 storage only.
+        masters and requantizes them on every rank, supporting MXFP8 (including grouped)
+        and plain blockwise FP8 storage. DP=1 parameters use the same BF16 publication
+        locally, so validate them even though no gather will publish them.
         """
-        for params_list in (self.dp_cp_params_list, self.expt_dp_params_list):
-            for param in (p for owned in params_list or [] for p in owned):
-                if not _param_uses_quantized_storage(param):
-                    continue
-                if not (is_mxfp8tensor(param) or is_blockwise_float8tensor(param)):
-                    raise ValueError(
-                        "Whole-parameter LayerWise gathers move quantized params as BF16 and "
-                        "support only plain MXFP8 and blockwise FP8 params; got "
-                        f"{type(param.data).__name__}. Use one of those recipes or disable "
-                        "--fp8-param-gather."
-                    )
-                if not config.bf16:
-                    raise ValueError(
-                        f"Quantized params on the {self.param_layout} LayerWise layout need the "
-                        "bf16 FP32 master copies (OptimizerConfig.bf16=True)."
-                    )
-                # Temporary ownership marker: the compact gather requantizes this parameter
-                # on every rank, so the child optimizer skips its local quantization.
-                param.requantized_by_layer_wise_gather = True
+        for optimizer in optimizers:
+            for group in optimizer.param_groups:
+                for param in group["params"]:
+                    if not _param_uses_quantized_storage(param):
+                        if is_grouped_tensor(param):
+                            # Some TE builds move the wrapper with .cuda() but leave
+                            # grouped data on CPU. Check every replica before sharding.
+                            get_high_precision_storage_view(param)
+                        continue
+                    if not (
+                        is_mxfp8tensor(param)
+                        or is_grouped_mxfp8tensor(param)
+                        or is_blockwise_float8tensor(param)
+                    ):
+                        raise ValueError(
+                            "Compact LayerWise BF16 publication supports MXFP8 and plain "
+                            f"blockwise FP8 params; got {type(param.data).__name__}. "
+                            "Use one of those recipes or disable --fp8-param-gather."
+                        )
+                    if not config.bf16:
+                        raise ValueError(
+                            f"Quantized params on the {self.param_layout} LayerWise layout need "
+                            "the bf16 FP32 master copies (OptimizerConfig.bf16=True)."
+                        )
 
     def shard_params(self, optimizers, full_param_layouts=None, param_sort_keys=None):
         """Shard params across ranks according to the computed param layout.
@@ -1019,7 +1189,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         by its position in the buffer.
 
         Without a layout (the compact layout, or direct construction without DDP-wrapped
-        model chunks), whole params are assigned with the ping-pong-by-numel strategy.
+        model chunks), ordinary params use ping-pong-by-numel assignment and grouped
+        parents are divided into contiguous expert ranges according to accumulated work.
 
         Args:
             optimizers: Optimizers whose param groups will be narrowed to
@@ -1034,6 +1205,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         dp_cp_size = get_pg_size(self.dp_cp)
         expt_dp_size = get_pg_size(self.expt_dp)
         if dp_cp_size == 1 and expt_dp_size == 1:
+            for optimizer in optimizers:
+                for group in optimizer.param_groups:
+                    for param in group["params"]:
+                        if hasattr(param, "optimizer_shard"):
+                            del param.optimizer_shard
+                        param.requantized_by_layer_wise_gather = False
             self.dp_cp_params_list = None
             self.expt_dp_params_list = None
             return
@@ -1073,175 +1250,139 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         return sort_keys or None
 
     def _shard_params_from_layout(self, optimizers, full_param_layouts, dp_cp_size, expt_dp_size):
-        """Derive shard assignments from the param layout."""
-        dp_cp_rank = get_pg_rank(self.dp_cp)
-        expt_dp_rank = get_pg_rank(self.expt_dp)
-
-        self.dp_cp_params_list = [[] for _ in range(dp_cp_size)]
-        self.expt_dp_params_list = [[] for _ in range(expt_dp_size)]
-
-        # Map each param to its shard index.
-        param_to_shard: Dict[torch.nn.Parameter, int] = {}
+        """Derive matrix-aligned ownership from parent / DDP-shard intersections."""
+        self.param_to_shards = {}
         for full_layout in full_param_layouts:
             for buffer_key, layout in full_layout.layouts.items():
-                # Non-LayerWise buffers (e.g. Adam-managed embeddings, biases,
-                # layernorms with a DistOpt byte-level layout) are managed by a
-                # separate DistributedOptimizer; LayerWise does not own them.
                 if not buffer_key.is_managed_by_layer_wise_optimizer:
                     continue
-                for param, (
-                    param_start_index,
-                    param_end_index,
-                    bucket_id,
-                ) in layout.param_index_map.items():
-                    bucket_start_index, bucket_end_index = layout.bucket_indices[bucket_id]
-                    shard_size = (
-                        bucket_end_index - bucket_start_index
-                    ) // layout.num_optimizer_shards
-                    shard_id = (param_start_index - bucket_start_index) // shard_size
-                    shard_end_index = bucket_start_index + (shard_id + 1) * shard_size
-                    assert param_end_index <= shard_end_index, (
-                        f"Param (shape={tuple(param.shape)}, numel={param.numel()}) at "
-                        f"({param_start_index}, {param_end_index}) crosses shard boundary "
-                        f"in bucket ({bucket_start_index}, {bucket_end_index}) with "
-                        f"shard_size={shard_size}, shard_id={shard_id}, "
-                        f"shard_end_index={shard_end_index}. The layout must keep every "
-                        f"param fully within one shard."
-                    )
-                    param_to_shard[param] = shard_id
+                for param, (start, end, bucket_id) in layout.param_index_map.items():
+                    bucket_start, bucket_end = layout.bucket_indices[bucket_id]
+                    shard_size = (bucket_end - bucket_start) // layout.num_optimizer_shards
+                    shards = []
+                    for rank in range(layout.num_optimizer_shards):
+                        local_start = max(start, bucket_start + rank * shard_size)
+                        local_end = min(end, bucket_start + (rank + 1) * shard_size)
+                        if local_start < local_end:
+                            shards.append(
+                                ParamShard(param, local_start - start, local_end - start, rank)
+                            )
+                    self.param_to_shards[param] = shards
+        self._assign_param_shards(optimizers, dp_cp_size, expt_dp_size)
 
-        # Collect all param groups and assign params to per-rank lists.
-        param_groups = []
-        for optimizer in optimizers:
-            param_groups += optimizer.param_groups
-        param_groups_this_rank = [[] for _ in param_groups]
-
-        for group_index, group in enumerate(param_groups):
-            is_expert = group.get("is_expert_parallel", False)
-            local_rank = expt_dp_rank if is_expert else dp_cp_rank
-            params_list = self.expt_dp_params_list if is_expert else self.dp_cp_params_list
-
-            for param in group["params"]:
-                assert param in param_to_shard, (
-                    f"Optimizer param (shape={tuple(param.shape)}, numel={param.numel()}) "
-                    f"not found in any param layout. Ensure all optimizer params are "
-                    f"included in the full_param_layout passed to DDP."
-                )
-                shard_id = param_to_shard[param]
-                params_list[shard_id].append(param)
-                if shard_id == local_rank:
-                    param_groups_this_rank[group_index].append(param)
-
-        # Now we modify the group to only handle local params.
-        for group, local_params in zip(param_groups, param_groups_this_rank):
-            group["params"] = local_params
-
-    def _shard_params_ping_pong(self, optimizers, dp_cp_size, expt_dp_size, param_sort_keys=None):
-        """Ping-pong-by-numel shard assignment of whole params (no padded layout available).
-
-        Used by the compact layout, and when there is no DDP wrapper.
-
-        List of parameters are sorted by numel and assigned to ranks in ping-pong style.
-        Example of 4 ranks and 10 parameters p0-p9 after sorting, then dp_cp_params_list
-        will be [[p0, p7, p8], [p1, p6, p9], [p2, p5], [p3, p4]].
-
-        Every rank must compute the same owners. A stable sort by numel breaks ties by the
-        order of the optimizer param groups; ``param_sort_keys`` makes the order total with a
-        rank-independent identity (see :meth:`_build_param_sort_keys`). Without DDP buffers
-        there is no such identity and the numel-only order is used.
-        """
-        dp_cp_idx, expt_dp_idx = 0, 0
-        # Create ping-pong style loop so memory is more balanced.
-        dp_cp_loop = list(range(dp_cp_size)) + list(range(dp_cp_size))[::-1]
-        expt_dp_loop = list(range(expt_dp_size)) + list(range(expt_dp_size))[::-1]
+    def _assign_param_shards(self, optimizers, dp_cp_size, expt_dp_size):
+        """Keep original model parameters in local groups and attach their owned interval."""
         self.dp_cp_params_list = [[] for _ in range(dp_cp_size)]
         self.expt_dp_params_list = [[] for _ in range(expt_dp_size)]
-        # Get all param groups.
-        param_groups = []
-        for optimizer in optimizers:
-            param_groups += optimizer.param_groups
+        groups = [group for optimizer in optimizers for group in optimizer.param_groups]
+        group_index = {
+            param: index for index, group in enumerate(groups) for param in group["params"]
+        }
+        local_params = [[] for _ in groups]
+        # Preserve the planner's canonical order for both communication and optimizer
+        # groups, even if incoming parameter lists differ between replicas.
+        for param, shards in self.param_to_shards.items():
+            if param not in group_index:
+                continue
+            index = group_index[param]
+            is_expert = groups[index].get("is_expert_parallel", False)
+            local_rank = get_pg_rank(self.expt_dp if is_expert else self.dp_cp)
+            params_list = self.expt_dp_params_list if is_expert else self.dp_cp_params_list
+            # A model can be wrapped in another optimizer after reinitialization.
+            # Never leave a previous owner's local interval on a nonowner.
+            if hasattr(param, "optimizer_shard"):
+                del param.optimizer_shard
+            param.requantized_by_layer_wise_gather = False
+            for shard in shards:
+                params_list[shard.owner_rank].append(param)
+                if shard.owner_rank == local_rank:
+                    param.optimizer_shard = shard
+                    local_params[index].append(param)
+        for group, params in zip(groups, local_params):
+            group["params"] = params
 
-        # Sort param in all groups by param numel and assign to each rank evenly.
-        param_list = []
-        for group_index, group in enumerate(param_groups):
-            for p in group["params"]:
-                param_list.append((p, group_index))
+    def _shard_params_ping_pong(self, optimizers, dp_cp_size, expt_dp_size, param_sort_keys=None):
+        """Assign ordinary parameters by ping-pong and grouped experts by matrix cost.
+
+        Experts of one parent have the same shape and update rule. Allocate counts to
+        owners using accumulated NS work (then state size as a tie-break), and turn
+        those counts into one contiguous interval per owner. No model parameters or
+        TE member tensors are created for those intervals.
+        """
+        groups = [group for optimizer in optimizers for group in optimizer.param_groups]
+        params = [(p, i) for i, group in enumerate(groups) for p in group["params"]]
         if param_sort_keys is not None:
-            missing = [p for p, _ in param_list if p not in param_sort_keys]
-            assert not missing, (
-                f"{len(missing)} LayerWise param(s) are not in any DDP buffer, so their owner "
-                "cannot be chosen identically on every rank."
-            )
-            param_list.sort(key=lambda x: (x[0].numel(), param_sort_keys[x[0]]))
+            missing = [p for p, _ in params if p not in param_sort_keys]
+            assert not missing, "LayerWise parameters must have rank-independent layout identities."
+            params.sort(key=lambda item: (item[0].numel(), param_sort_keys[item[0]]))
         else:
-            param_list.sort(key=lambda x: x[0].numel())
-        param_groups_this_rank = [[] for g in param_groups]
-
-        # Assign params to rank in ping-pong style loop.
-        for p, group_index in param_list:
-            if param_groups[group_index].get("is_expert_parallel", False):
-                if expt_dp_loop[expt_dp_idx] == get_pg_rank(self.expt_dp):
-                    param_groups_this_rank[group_index].append(p)
-                self.expt_dp_params_list[expt_dp_loop[expt_dp_idx]].append(p)
-                expt_dp_idx = (expt_dp_idx + 1) % len(expt_dp_loop)
+            params.sort(key=lambda item: item[0].numel())
+        domains = {}
+        for is_expert, size in ((False, dp_cp_size), (True, expt_dp_size)):
+            domains[is_expert] = {
+                "order": list(range(size)) + list(reversed(range(size))),
+                "index": 0,
+                "work": [0] * size,
+                "elements": [0] * size,
+            }
+        self.param_to_shards = {}
+        for param, group_index in params:
+            domain = domains[bool(groups[group_index].get("is_expert_parallel", False))]
+            work, elements = domain["work"], domain["elements"]
+            if getattr(param, "is_grouped_expert_weight", False) and param.ndim == 3:
+                experts, rows, cols = param.shape
+                matrix_size = rows * cols
+                cost = matrix_size * min(rows, cols)
+                counts = [0] * len(work)
+                for _ in range(experts):
+                    rank = min(range(len(work)), key=lambda r: (work[r], elements[r], r))
+                    counts[rank] += 1
+                    work[rank] += cost
+                    elements[rank] += matrix_size
+                offset = 0
+                shards = []
+                for rank, count in enumerate(counts):
+                    if count:
+                        end = offset + count * matrix_size
+                        shards.append(ParamShard(param, offset, end, rank))
+                        offset = end
             else:
-                if dp_cp_loop[dp_cp_idx] == get_pg_rank(self.dp_cp):
-                    param_groups_this_rank[group_index].append(p)
-                self.dp_cp_params_list[dp_cp_loop[dp_cp_idx]].append(p)
-                dp_cp_idx = (dp_cp_idx + 1) % len(dp_cp_loop)
-
-        # Now we modify the group to only handle local params.
-        for groups, params in zip(param_groups, param_groups_this_rank):
-            groups["params"] = params
+                rank = domain["order"][domain["index"]]
+                domain["index"] = (domain["index"] + 1) % len(domain["order"])
+                cost = param.numel()
+                if param.ndim == 2:
+                    rows, cols = param.shape
+                    if getattr(param, "is_gtp_weight_remat", False):
+                        rows *= getattr(param, "gtp_remat_size", 1)
+                    cost = rows * cols * min(rows, cols)
+                work[rank] += cost
+                elements[rank] += param.numel()
+                shards = [ParamShard(param, 0, param.numel(), rank)]
+            self.param_to_shards[param] = shards
+        self._assign_param_shards(optimizers, dp_cp_size, expt_dp_size)
 
     def set_bucket_layerwise_params_list(self, model_chunks):
-        """Map sharded params to DDP buckets for async all-gather.
-
-        Only used by the variable-size all-gather path of the compact layout; the padded
-        layout gathers from the parameter buffer without per-bucket param lists.
-
-        For each bucket in each model chunk's bucket groups, build per-rank param lists
-        by cross-referencing the layer-wise sharded param lists with the bucket's params.
-
-        Args:
-            model_chunks: DDP-wrapped model chunks with bucket_groups.
-        """
+        """Attach the per-owner intervals consumed by each compact bucket gather."""
         for model_chunk in model_chunks:
-            for group in model_chunk.bucket_groups:
-                for bucket in group.buckets:
-                    if not _bucket_is_managed_by_layer_wise_optimizer(bucket):
-                        continue
-                    if self.dp_cp_params_list is not None:
-                        bucket_params_list = [[] for _ in range(get_pg_size(self.dp_cp))]
-                        for bucket_list, full_params_list in zip(
-                            bucket_params_list, self.dp_cp_params_list
-                        ):
-                            for param in full_params_list:
-                                if param in bucket.params:
-                                    bucket_list.append(param)
-                    else:
-                        # dp_cp_size == 1: single rank owns all params, no
-                        # all-gather needed but data structures must be initialized.
-                        bucket_params_list = [list(bucket.params_list)]
-                    bucket.set_layerwise_params_list(bucket_params_list)
-            # Do the same for expert parallel bucket groups.
-            for group in model_chunk.expert_parallel_bucket_groups:
-                for bucket in group.buckets:
-                    if not _bucket_is_managed_by_layer_wise_optimizer(bucket):
-                        continue
-                    if self.expt_dp_params_list is not None:
-                        bucket_params_list = [[] for _ in range(get_pg_size(self.expt_dp))]
-                        for bucket_list, full_params_list in zip(
-                            bucket_params_list, self.expt_dp_params_list
-                        ):
-                            for param in full_params_list:
-                                if param in bucket.params:
-                                    bucket_list.append(param)
-                    else:
-                        # expt_dp_size == 1: single rank owns all params, no
-                        # all-gather needed but data structures must be initialized.
-                        bucket_params_list = [list(bucket.params_list)]
-                    bucket.set_layerwise_params_list(bucket_params_list)
+            for groups, process_group in (
+                (model_chunk.bucket_groups, self.dp_cp),
+                (model_chunk.expert_parallel_bucket_groups, self.expt_dp),
+            ):
+                size = get_pg_size(process_group)
+                for group in groups:
+                    for bucket in group.buckets:
+                        if not _bucket_is_managed_by_layer_wise_optimizer(bucket):
+                            continue
+                        shards_by_rank = [[] for _ in range(size)]
+                        for param in bucket.params_list:
+                            shards = (
+                                [ParamShard(param, 0, param.numel(), 0)]
+                                if size == 1
+                                else self.param_to_shards[param]
+                            )
+                            for shard in shards:
+                                shards_by_rank[shard.owner_rank].append(shard)
+                        bucket.set_layerwise_param_shards(shards_by_rank)
 
     @torch.no_grad()
     def allgather_params(self) -> None:
@@ -1265,10 +1406,14 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             for rank, params in enumerate(params_list):
                 for param in params:
                     key = (_param_uses_quantized_storage(param), param.dtype)
-                    transports.setdefault(key, [[] for _ in params_list])[rank].append(param)
+                    for shard in self.param_to_shards[param]:
+                        if shard.owner_rank == rank:
+                            transports.setdefault(key, [[] for _ in params_list])[rank].append(
+                                shard
+                            )
             rank = get_pg_rank(group)
             for (quantized, _), transport_params_list in transports.items():
-                sizes = [sum(param.numel() for param in params) for params in transport_params_list]
+                sizes = [sum(shard.numel for shard in shards) for shards in transport_params_list]
                 slots, _ = start_layerwise_param_gather(
                     transport_params_list, sizes, group, quantized
                 )
@@ -1284,18 +1429,29 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
 
     @torch.no_grad()
     def broadcast_params(self):
-        """All rank broadcast updated local params."""
-        # Broadcast linear layer weights to all other ranks. Kept as reference test.
-        for i, params in enumerate(self.dp_cp_params_list or []):
-            src_global_rank = torch.distributed.get_global_rank(self.dp_cp, i)
-            for p in params:
-                torch.distributed.broadcast(p, src_global_rank, self.dp_cp)
-        if self.expt_dp_params_list is None:
-            return
-        for i, params in enumerate(self.expt_dp_params_list):
-            src_global_rank = torch.distributed.get_global_rank(self.expt_dp, i)
-            for p in params:
-                torch.distributed.broadcast(p, src_global_rank, self.expt_dp)
+        """Broadcast each owned interval; retained as an independent gather reference."""
+        for params_list, group in (
+            (self.dp_cp_params_list, self.dp_cp),
+            (self.expt_dp_params_list, self.expt_dp),
+        ):
+            for param in dict.fromkeys(chain.from_iterable(params_list or [])):
+                quantized = _param_uses_quantized_storage(param)
+                source = (
+                    torch.empty(param.shape, dtype=torch.bfloat16, device=param.device)
+                    if quantized
+                    else get_high_precision_storage_view(param)
+                )
+                for shard in self.param_to_shards[param]:
+                    interval = shard.select(source)
+                    if quantized and shard.owner_rank == get_pg_rank(group):
+                        interval.copy_(param.main_param)
+                    torch.distributed.broadcast(
+                        interval,
+                        src=torch.distributed.get_global_rank(group, shard.owner_rank),
+                        group=group,
+                    )
+                if quantized:
+                    requantize_whole_params_from_high_precision([param], [source])
 
     @torch.no_grad()
     def get_grad_norm(self):

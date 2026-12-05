@@ -16,6 +16,7 @@ from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 from megatron.core.optimizer.optimizer import Float16OptimizerWithFloat16Params
+from megatron.core.optimizer.param_layout import ParamShard
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import get_pg_rank, get_pg_size
@@ -105,22 +106,22 @@ class _FakeLayerwiseBucket:
     def __init__(self, params):
         self.params_list = params
         self.params = set(params)
-        self.layerwise_params_list = None
+        self.layerwise_param_shards = None
         self.layerwise_param_flat_sizes = None
 
-    def set_layerwise_params_list(self, layerwise_params_list):
-        self.layerwise_params_list = layerwise_params_list
+    def set_layerwise_param_shards(self, shards_by_rank):
+        self.layerwise_param_shards = shards_by_rank
         self.layerwise_param_flat_sizes = [
-            sum(param.numel() for param in param_list) for param_list in layerwise_params_list
+            sum(shard.numel for shard in shards) for shards in shards_by_rank
         ]
 
 
 def test_set_bucket_layerwise_params_list_single_dp_rank():
-    """Single-DP-rank LayerWise buckets should still receive param lists.
+    """Single-DP-rank LayerWise buckets should still receive complete parameter spans.
 
     Regression for #5203: shard_params() sets dp_cp_params_list to None when
     dp_cp_size == 1, but set_bucket_layerwise_params_list() still needs to
-    initialize bucket.layerwise_params_list for the overlap param-gather path.
+    initialize bucket.layerwise_param_shards for the overlap param-gather path.
     """
     params = [torch.nn.Parameter(torch.empty(4, 4)), torch.nn.Parameter(torch.empty(2, 2))]
     for param in params:
@@ -129,6 +130,7 @@ def test_set_bucket_layerwise_params_list_single_dp_rank():
 
     optimizer = object.__new__(LayerWiseDistributedOptimizer)
     optimizer.pg_collection = ProcessGroupCollection(dp_cp=None, expt_dp=None)
+    optimizer.dp_cp = optimizer.expt_dp = None
     optimizer.dp_cp_params_list = None
     optimizer.expt_dp_params_list = None
 
@@ -137,8 +139,42 @@ def test_set_bucket_layerwise_params_list_single_dp_rank():
     )
     optimizer.set_bucket_layerwise_params_list([model_chunk])
 
-    assert bucket.layerwise_params_list == [params]
+    assert bucket.layerwise_param_shards == [
+        [ParamShard(param, 0, param.numel(), 0) for param in params]
+    ]
     assert bucket.layerwise_param_flat_sizes == [sum(param.numel() for param in params)]
+
+
+def test_compact_grouped_experts_balance_as_unequal_contiguous_spans():
+    """Existing NS work yields a real 2+6 split without replacing the grouped parent."""
+    matrix_numel = 128 * 128
+    dense = torch.nn.Parameter(torch.zeros(128, 512))
+    grouped = torch.nn.Parameter(torch.zeros(8, 128, 128))
+    grouped.is_grouped_expert_weight = True
+    base = torch.optim.SGD([dense, grouped], lr=0.1)
+    optimizer = object.__new__(LayerWiseDistributedOptimizer)
+    optimizer.pg_collection = ProcessGroupCollection(dp_cp=None, expt_dp=None)
+    optimizer.dp_cp = optimizer.expt_dp = None
+
+    optimizer._shard_params_ping_pong([base], dp_cp_size=2, expt_dp_size=1)
+
+    shards = optimizer.param_to_shards[grouped]
+    assert [(shard.owner_rank, shard.start, shard.end) for shard in shards] == [
+        (0, 0, 2 * matrix_numel),
+        (1, 2 * matrix_numel, 8 * matrix_numel),
+    ]
+    assert all(shard.param is grouped for shard in shards)
+    assert [shard.shape for shard in shards] == [(2, 128, 128), (6, 128, 128)]
+    assert tuple(grouped.shape) == (8, 128, 128)
+    assert optimizer.dp_cp_params_list == [[dense, grouped], [grouped]]
+    assert base.param_groups[0]["params"] == [dense, grouped]
+    assert grouped.optimizer_shard is shards[0]
+
+    # Reconstructing with a single-rank domain must restore full-parent ownership.
+    grouped.requantized_by_layer_wise_gather = True
+    optimizer.shard_params([base])
+    assert not hasattr(grouped, "optimizer_shard")
+    assert not grouped.requantized_by_layer_wise_gather
 
 
 def _layer_wise(optimizer):
@@ -656,7 +692,7 @@ class TestLayerWiseOptimizer:
             assert out[-1].item() == -1
 
     def test_overlap_param_gather_bucket_lw_params(self):
-        """Every compact LayerWise bucket lists each rank's whole params and their sizes."""
+        """Every compact LayerWise bucket lists each rank's parameter spans and sizes."""
         model, _, pg_collection = _create(param_layout='compact', overlap_param_gather=True)
         dp_size = get_pg_size(pg_collection.dp_cp)
         layer_wise_buckets = [
@@ -667,10 +703,12 @@ class TestLayerWiseOptimizer:
         ]
         assert layer_wise_buckets
         for bucket in layer_wise_buckets:
-            assert len(bucket.layerwise_params_list) == dp_size
-            assert {p for params in bucket.layerwise_params_list for p in params} == bucket.params
+            assert len(bucket.layerwise_param_shards) == dp_size
+            assert {
+                shard.param for shards in bucket.layerwise_param_shards for shard in shards
+            } == bucket.params
             assert bucket.layerwise_param_flat_sizes == [
-                sum(p.numel() for p in params) for params in bucket.layerwise_params_list
+                sum(shard.numel for shard in shards) for shards in bucket.layerwise_param_shards
             ]
 
     @pytest.mark.parametrize(
