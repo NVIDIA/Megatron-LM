@@ -506,6 +506,89 @@ def test_the_run_execution_length_matches_fixed_dataset_rows(container_factory, 
     cfg.validate()
 
 
+@pytest.mark.parametrize("gtp,shards", [(1, 1), (2, 1), (4, 1), (4, 2)])
+def test_dataset_finalization_includes_gtp_sample_owners(
+    container_factory, monkeypatch, gtp, shards
+):
+    """Dataset alignment counts independent samples while model DP counts replicas."""
+    _, cfg = container_factory(["--seq-length", "64", "--mock-data"], data=True)
+    world, tp, cp = 32, 2, 2
+    expected = world // (tp * cp * shards)
+    cfg.model = _layout(
+        tensor_model_parallel_size=tp,
+        sequence_parallel=True,
+        context_parallel_size=cp * shards,
+        gtp_weight_remat_size=gtp,
+        tensor_parallel_num_sequence_shards=tp * shards,
+    )
+    monkeypatch.setattr(container_module, "safe_get_world_size", lambda: world)
+    replica_dp = world // (tp * cp * gtp)
+    assert cfg.get_data_parallel_size() == replica_dp
+    if replica_dp != expected:
+        cfg.data.dataset.data_parallel_size = replica_dp
+        with pytest.raises(ValueError, match="data.dataset.data_parallel_size=.*disagrees"):
+            cfg.finalize()
+    cfg.data.dataset.data_parallel_size = expected
+    cfg.finalize()
+    assert cfg.data.dataset.data_parallel_size == expected
+    assert cfg.data.dataset.context_parallel_size == cp * shards
+
+
+@pytest.mark.parametrize(
+    "world,tp,cp,gtp,sp,dynamic,expected_divisor",
+    [
+        (4, 1, 2, 1, False, True, 8),
+        (4, 1, 2, 2, False, True, 8),
+        (8, 1, 2, 2, False, True, 16),
+        (8, 2, 2, 2, True, True, 16),
+        (4, 1, 2, 2, False, False, 4),
+    ],
+)
+def test_dataset_entry_aligns_for_full_runtime_cp(
+    container_factory, tokenizer, monkeypatch, world, tp, cp, gtp, sp, dynamic, expected_divisor
+):
+    _, cfg = container_factory(
+        [
+            "--seq-length",
+            "128",
+            "--mock-data",
+            "--use-varlen-dataset",
+            "--no-create-attention-mask-in-dataloader",
+        ],
+        data=True,
+    )
+    cfg.model = _layout(
+        tensor_model_parallel_size=tp,
+        context_parallel_size=cp,
+        sequence_parallel=sp,
+        dynamic_context_parallel=dynamic,
+        gtp_weight_remat_size=gtp,
+        sequence_packing_scheduler="default_dynamic_cp" if dynamic else "dp_balanced",
+        max_seqlen_per_dp_cp_rank=128,
+    )
+    monkeypatch.setattr(container_module, "safe_get_world_size", lambda: world)
+    cfg.finalize()
+    cfg.data.bind_tokenizer(tokenizer)
+
+    # This physical length fits the former GTP-excluded divisor, but cannot
+    # supply both zigzag chunks on every rank of the full dynamic CP group.
+    logical_length = expected_divisor * 3 // 2
+    dataset = MockVarlenDataset.__new__(MockVarlenDataset)
+    dataset.config = cfg.data.dataset
+    dataset.indices = [0]
+    dataset.dataset = [torch.arange(1, logical_length + 1)]
+    assert dataset._calculate_padding_divisor() == expected_divisor
+    online = dataset[0]
+    physical_length = expected_divisor * 2
+    assert online['original_seq_len'].item() == logical_length
+    assert online['padded_seq_len'].item() == physical_length
+    assert online['loss_mask'].sum().item() == logical_length
+    assert not online['loss_mask'][logical_length:].any()
+
+    runtime_cp = world // tp if dynamic else cp
+    assert physical_length % (2 * runtime_cp * (tp if sp else 1)) == 0
+
+
 # Serialization and loading.
 
 
