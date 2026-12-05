@@ -69,6 +69,7 @@ from ..transformer.module import MegatronModule
 from .grad_scaler import MegatronGradScaler
 from .optimizer import (
     MixedPrecisionOptimizer,
+    _backfill_gtp_sharded_param_map,
     _missing_param_group_message,
     _zero_grad_group_helper,
     copy_optimizer_param_metadata,
@@ -2010,6 +2011,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             model_sharded_state_dict
         )
         for sh_base in nested_values(model_sharded_state_dict):
+            # GDP/GDN save named model chunks but Adam stores the padded GTP shard.
+            # PP may have remapped the factory key since the shard was created.
+            shard = getattr(sh_base.data, "_gtp_unsplit_checkpoint_shard", None)
+            if shard is not None:
+                sh_base = replace(shard, key=sh_base.key, replica_id=sh_base.replica_id)
             param_to_sharded_metadata[get_checkpoint_parameter_id(sh_base.data)] = sh_base
 
         prefix = 'optimizer.state'
@@ -2044,13 +2050,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     param_world_end,
                     bucket_id,
                 ) in buffer.param_index_map.items():
-                    try:
-                        sharded_metadata = param_to_sharded_metadata[id(model_param)]
-                    except KeyError as e:
+                    sharded_metadata = param_to_sharded_metadata.get(id(model_param))
+                    if sharded_metadata is None:
+                        # Gathered factories (e.g. Mamba in_proj) do not expose the
+                        # local parameter. Recover its shard as the Muon path does.
+                        gtp_metadata = {}
+                        _backfill_gtp_sharded_param_map(
+                            gtp_metadata, [[model_param]], model_sharded_state_dict
+                        )
+                        sharded_metadata = gtp_metadata.get(0)
+                    if sharded_metadata is None:
                         raise ValueError(
                             f"Model param {model_param} not in model_sharded_state_dict."
                             f" Hint: {KEEP_VARS_HINT}"
-                        ) from e
+                        )
                     assert (
                         sharded_metadata.flattened_range is None
                     ), f"Flattened model tensor not supported ({sharded_metadata})"
