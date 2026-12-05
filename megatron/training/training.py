@@ -3079,7 +3079,11 @@ def _reduce_microbatch_losses(losses_reduced, *, is_sft, sft_loss_log_mode, grou
             else:
                 val = torch.vstack(val).sum(dim=0)
                 torch.distributed.all_reduce(val, group=group)
-                loss_reduced[key] = val[0] / val[1]
+                loss_reduced[key] = torch.where(
+                    val[1] > 0,
+                    val[0] / val[1].clamp(min=1),
+                    torch.zeros_like(val[0]),
+                )
         elif val[0].numel() == 1:
             # legacy behavior, we average over the number of microbatches
             val = torch.cat(val).mean()
