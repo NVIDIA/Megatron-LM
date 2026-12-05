@@ -568,6 +568,7 @@ def unpermute(
     pad_offsets: Optional[torch.Tensor] = None,
     batch_invariant_inverse_map: Optional[torch.Tensor] = None,
     ep_invariant_combine: bool = False,
+    ep_size: Optional[int] = None,
 ) -> torch.Tensor:
     """
     Restore the original order of tokens after permutation. If probs are provided, it
@@ -600,6 +601,14 @@ def unpermute(
             token's expert rows over the fixed combine tree of ``ep_invariant_combine``
             so the result does not depend on the expert-parallel size
             (``moe_ep_invariant_combine``).
+        ep_size (int, optional): Expert-parallel size of the calling token dispatcher. The
+            batch-invariant path combines the experts of each EP rank in rank order. Omitting
+            it there is deprecated: the size of the global expert-parallel group is used, with
+            a ``ProcessGroupFallbackWarning``. A size set with
+            ``parallel_state.set_expert_model_parallel_world_size()`` is not used. If it is
+            omitted, the batch-invariant path raises ValueError when torch.distributed is
+            initialized without a global expert-parallel group, and assumes one EP rank when
+            torch.distributed is not initialized.
 
     Returns:
         torch.Tensor: The tokens restored to their original order.
@@ -635,6 +644,7 @@ def unpermute(
             num_experts=routing_map.size(1),
             inverse_map=batch_invariant_inverse_map,
             ep_invariant=ep_invariant_combine,
+            ep_size=ep_size,
         )
 
     _, hidden = restore_shape
