@@ -20,13 +20,25 @@ from megatron.core.models.common.embeddings.rope_utils import (
     apply_rotary_pos_emb_with_cos_sin,
 )
 from megatron.core.ops.norm.torch_norm import L2Norm, LayerNormBuilder
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat, resolve_cp_group
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
+)
+from megatron.core.shared_prefix import (
+    capturing_cuda_graph,
+    check_shared_prefix_rows,
+    get_shared_prefix_plan,
+    held_dropout,
+)
+from megatron.core.ssm.mamba_context_parallel import (
+    _all_to_all_cp2hp,
+    _all_to_all_hp2cp,
+    _redo_attention_load_balancing,
+    _undo_attention_load_balancing,
 )
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
@@ -296,6 +308,32 @@ class CrossAttentionSubmodules:
     linear_kv: LinearLayerBuilder
     core_attention: CoreAttentionBuilder
     linear_proj: LinearProjBuilder
+
+
+class _GatherRows(torch.autograd.Function):
+    """``tensor.index_select(0, index)`` for an index that repeats rows.
+
+    The backward adds one gradient per repeat into a row. The backward of ``index_select`` adds
+    them in the dtype of the tensor, and a bf16 running sum drops the small terms: 512 terms of
+    1 give 256. This backward adds them in fp32 and rounds once.
+    """
+
+    @staticmethod
+    def forward(ctx, tensor: Tensor, index: Tensor) -> Tensor:
+        """Gather the rows ``index`` of ``tensor``."""
+        ctx.save_for_backward(index)
+        ctx.num_rows = tensor.shape[0]
+        return tensor.index_select(0, index)
+
+    @staticmethod
+    def backward(ctx, grad: Tensor) -> tuple[Tensor, None]:
+        """Sum the gradients of the gathered rows into the rows they were read from."""
+        (index,) = ctx.saved_tensors
+        # bf16 and fp16 become fp32. fp32 and fp64 stay, and then no copy is made.
+        wide = torch.promote_types(grad.dtype, torch.float32)
+        total = grad.new_zeros((ctx.num_rows,) + grad.shape[1:], dtype=wide)
+        total.index_add_(0, index, grad.to(wide))
+        return total.to(grad.dtype), None
 
 
 class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
@@ -581,9 +619,15 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         attn_mask_type=None,
         attention_bias=None,
         packed_seq_params=None,
+        shared_prefix_checked=False,
         **extra_kwargs,
     ):
         """Run the configured core attention module."""
+        if packed_seq_params is not None and packed_seq_params.seq_prefix is not None:
+            if not shared_prefix_checked:
+                # A forward of its own skipped the checks and the rotary start positions.
+                require_flat(packed_seq_params, type(self).__name__)
+            return self._shared_prefix_core_attention(query, key, value, packed_seq_params)
         return apply_module(self.core_attention)(
             query,
             key,
@@ -1668,6 +1712,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         ):
             q_pos_emb, k_pos_emb = rotary_pos_emb
 
+            rope_start_positions = None
             if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
                 if packed_seq_params.cu_seqlens_q_padded is not None:
                     cu_seqlens_q = packed_seq_params.cu_seqlens_q_padded
@@ -1684,6 +1729,29 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     if rope_max_seqlen_q is not None and rope_max_seqlen_kv is not None
                     else None
                 )
+                if packed_seq_params.seq_prefix is not None:
+                    plan = get_shared_prefix_plan(packed_seq_params, device=query.device)
+                    # Before RoPE: the fused kernel takes the rows from the boundaries, unchecked.
+                    cp_size = runtime_cp_group.size() if runtime_cp_group is not None else 1
+                    check_shared_prefix_rows(plan, query.shape[0] * cp_size)
+                    rope_start_positions = plan.start_positions
+                    # The gather reads each key at the row of its query, so both rotations take
+                    # the query boundaries. The key-value boundaries of the pack are not read.
+                    # Cross attention is refused after RoPE. Its keys have rows of their own
+                    # and keep their boundaries until then.
+                    if self.attention_type == "self":
+                        cu_seqlens_kv = cu_seqlens_q
+                    table = q_pos_emb if q_pos_emb is not None else k_pos_emb
+                    # Fused RoPE reads the table for the pad rows of a slot too, unchecked;
+                    # unfused RoPE clamps them into the table.
+                    reach = (
+                        plan.num_positions if self.config.apply_rope_fusion else plan.max_seqlen_kv
+                    )
+                    if table is not None and reach > table.shape[0]:
+                        raise ValueError(
+                            f"the rotary table covers {table.shape[0]} positions but a "
+                            f"shared-prefix segment reaches position {reach - 1}"
+                        )
             else:
                 cu_seqlens_q = cu_seqlens_kv = None
                 rope_freqs_max_seqlen = None
@@ -1700,6 +1768,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                             mscale=self._yarn_concentration_factor,
                             cp_group=runtime_cp_group,
                             max_seqlen=rope_freqs_max_seqlen,
+                            start_positions=rope_start_positions,
                         )
                     else:
                         query = inference_context.apply_rotary_emb_query(
@@ -1719,6 +1788,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                         mscale=self._yarn_concentration_factor,
                         cp_group=runtime_cp_group,
                         max_seqlen=rope_freqs_max_seqlen,
+                        start_positions=rope_start_positions,
                     )
             elif self._has_qk_norm():
                 # The norm modules are not called, so their param pre-hooks don't run: publish
@@ -1787,6 +1857,20 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         core_attn_manager = off_interface(
             self.offload_core_attention and self.training, query, "core_attn"
         )
+        if packed_seq_params is not None and packed_seq_params.seq_prefix is not None:
+            self._check_shared_prefix_call(
+                inference_context,
+                attention_mask,
+                attention_bias,
+                attn_mask_type,
+                core_attention_extra_kwargs,
+                runtime_cp_group,
+                query,
+                key,
+            )
+            # No extra inputs are left. This one tells _run_core_attention that the checks
+            # passed and that the rotary start positions are applied.
+            core_attention_extra_kwargs = {"shared_prefix_checked": True}
         if self.checkpoint_core_attention and self.training:
             # Upstream _checkpointed_attention_forward now threads tensor-valued
             # core-attention kwargs (e.g. DSA's x/qr) through the checkpoint, so the
@@ -1805,7 +1889,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             if inference_context is None or inference_context.is_static_batching():
                 # Static batching attention kernel.
                 with core_attn_manager as query:
-                    core_attn_out = apply_module(self.core_attention)(
+                    core_attn_out = self._run_core_attention(
                         query,
                         key,
                         value,
@@ -1874,6 +1958,131 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             nvtx_range_pop(suffix="output_gate")
 
         return core_attn_out
+
+    def _check_shared_prefix_call(
+        self,
+        inference_context,
+        attention_mask,
+        attention_bias,
+        attn_mask_type,
+        core_attention_extra_kwargs,
+        runtime_cp_group,
+        query: Tensor,
+        key: Tensor,
+    ) -> None:
+        """Refuse a shared-prefix batch this layer cannot run exactly."""
+        if attention_mask is not None or attention_bias is not None:
+            raise ValueError("shared-prefix attention takes no attention mask or bias")
+        if attn_mask_type not in (AttnMaskType.causal, AttnMaskType.padding_causal):
+            raise ValueError(f"shared-prefix attention is causal; got {attn_mask_type}")
+        config = self.config
+        cp_size = runtime_cp_group.size() if runtime_cp_group is not None else 1
+        # The head counts of this rank's tensors. With fewer key-value heads than tensor-parallel
+        # ranks, a rank keeps a slice of its group's query heads: fewer than
+        # num_attention_heads_per_partition.
+        heads = query.shape[-2]
+        kv_heads = key.shape[-2]
+        unsupported = [
+            reason
+            for hit, reason in (
+                (
+                    not getattr(self.core_attention, "supports_shared_prefix", False),
+                    f"core attention {type(self.core_attention).__name__}",
+                ),
+                (self.attention_type != "self", "cross attention"),
+                (config.attention_dropout > 0, "attention dropout"),
+                # The core attention module draws with the dropout it holds. A layer spec can
+                # pass one that the config does not show.
+                (
+                    config.attention_dropout <= 0
+                    and held_dropout(self.core_attention, "attention_dropout") > 0,
+                    "attention dropout of the core attention module",
+                ),
+                (config.window_size is not None, "sliding-window attention"),
+                (
+                    config.fp8_dot_product_attention or config.fp8_multi_head_attention,
+                    "FP8 attention",
+                ),
+                (config.qk_clip or config.log_max_attention_logit, "qk-clip statistics"),
+                (config.attn_logit_softcapping is not None, "logit softcapping"),
+                (getattr(config, "mrope_section", None) is not None, "multimodal RoPE"),
+                (config.attention_cp_layout != "zigzag", "the contiguous context-parallel layout"),
+                # The head exchange gives each rank whole heads and one key-value group's heads.
+                (
+                    heads % cp_size != 0 or (kv_heads % cp_size != 0 and cp_size % kv_heads != 0),
+                    f"context-parallel size {cp_size} with {heads} heads over {kv_heads} "
+                    "key-value heads per tensor-parallel rank",
+                ),
+                # TE sizes the softmax offset for the head count before the exchange.
+                (
+                    cp_size > 1 and config.softmax_type != "vanilla",
+                    f"{config.softmax_type} softmax under context parallelism",
+                ),
+                (capturing_cuda_graph(), "CUDA graphs"),
+                (inference_context is not None, "inference"),
+                (bool(core_attention_extra_kwargs), "core-attention variants with extra inputs"),
+            )
+            if hit
+        ]
+        if unsupported:
+            raise NotImplementedError(
+                "shared-prefix attention does not support " + ", ".join(unsupported)
+            )
+
+    def _shared_prefix_core_attention(
+        self, query: Tensor, key: Tensor, value: Tensor, packed_seq_params: PackedSeqParams
+    ) -> Tensor:
+        """Gather each segment's keys and values behind the head of its prefix, run one
+        bottom-right causal thd call over the real rows, and scatter the output back.
+
+        Under context parallelism a rank holds part of every segment; the call runs head-parallel:
+        an all-to-all gives each rank every token for its share of the heads.
+        """
+        plan = get_shared_prefix_plan(packed_seq_params, device=query.device)
+        if plan.num_real_tokens == 0:
+            return query.new_zeros((query.shape[0], query.shape[1] * query.shape[2]))
+        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        cp_size = cp_group.size() if cp_group is not None else 1
+        # A layer without RoPE and a direct call get the check here.
+        check_shared_prefix_rows(plan, query.shape[0] * cp_size)
+        if cp_size > 1:
+            if key.shape[1] % cp_size != 0:
+                # Fewer key-value heads than ranks: repeat each so every rank gets its group's.
+                repeats = cp_size // key.shape[1]
+                key, value = key.repeat_interleave(repeats, 1), value.repeat_interleave(repeats, 1)
+
+            def to_head_parallel(tensor: Tensor) -> Tensor:
+                """[tokens / cp, heads, dim] -> [tokens, heads / cp, dim], in unsharded order."""
+                flat = _all_to_all_cp2hp(tensor.reshape(tensor.shape[0], 1, -1), cp_group)
+                flat = _undo_attention_load_balancing(flat, cp_size, packed_seq_params)
+                return flat.reshape(flat.shape[0], -1, tensor.shape[-1])
+
+            query, key, value = (
+                to_head_parallel(query),
+                to_head_parallel(key),
+                to_head_parallel(value),
+            )
+        out = apply_module(self.core_attention)(
+            query.index_select(0, plan.q_index),
+            _GatherRows.apply(key, plan.kv_index),
+            _GatherRows.apply(value, plan.kv_index),
+            None,
+            attn_mask_type=AttnMaskType.padding_causal_bottom_right,
+            attention_bias=None,
+            packed_seq_params=PackedSeqParams(
+                qkv_format="thd",
+                cu_seqlens_q=plan.cu_seqlens_q,
+                cu_seqlens_kv=plan.cu_seqlens_kv,
+                max_seqlen_q=plan.max_seqlen_q,
+                max_seqlen_kv=plan.max_seqlen_kv,
+                pad_between_seqs=False,
+            ),
+        )
+        out = out.new_zeros((query.shape[0],) + out.shape[1:]).index_copy(0, plan.q_index, out)
+        if cp_size > 1:
+            out = _redo_attention_load_balancing(out.unsqueeze(1), cp_size, packed_seq_params)
+            out = _all_to_all_hp2cp(out, cp_group).squeeze(1)
+        return out
 
     def forward_post_core_attn(self, core_attn_out: Tensor) -> tuple[Tensor, Tensor | None]:
         """Apply the attention output projection to a core-attention result."""

@@ -157,6 +157,9 @@ navigation:
       - page: "Parallel State Deprecation"
         path: ./developer/parallel-state-deprecation.md
         slug: parallel-state-deprecation
+      - page: "Shared-Prefix Packed Batches"
+        path: ./developer/shared_prefix.md
+        slug: shared-prefix
       - page: "Submitting Jobs"
         path: ./developer/submit.md
         slug: submit

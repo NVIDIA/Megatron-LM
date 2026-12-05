@@ -29,12 +29,18 @@ from megatron.core.inference_params import InferenceParams
 from megatron.core.models.backends import BackendSpecProvider, get_backend
 from megatron.core.ops.mtp_kl_loss import vocab_parallel_kl_div, vocab_parallel_log_normalizer
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
+from megatron.core.packed_seq_params import (
+    PackedSeqParams,
+    require_flat,
+    resolve_cp_group,
+    resolve_tp_cp_group,
+)
 from megatron.core.pipeline_parallel.utils import is_vp_last_stage
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
+from megatron.core.shared_prefix import capturing_cuda_graph, check_hidden_dropout
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import (
     gather_from_sequence_parallel_region,
@@ -315,6 +321,37 @@ def roll_tensor(
 
     rolled_sum = rolled_tensor.sum() if return_sum else None
     return rolled_tensor, rolled_sum
+
+
+def check_shared_prefix_mtp(packed_seq_params: Optional[PackedSeqParams], config) -> None:
+    """Refuse a shared-prefix batch this model's MTP cannot train exactly: with `d` depths every
+    dependent segment must repeat `d + 1` prefix tokens so each head row has its dense input.
+    Also refuse the model settings that are not exact on reused rows."""
+    if packed_seq_params is None or packed_seq_params.seq_prefix is None:
+        return
+    depth = config.mtp_num_layers or 0
+    if packed_seq_params.seq_prefix_halo is None or packed_seq_params.seq_prefix_halo < depth + 1:
+        raise ValueError(
+            f"MTP with {depth} depths needs seq_prefix_halo >= {depth + 1}, got "
+            f"{packed_seq_params.seq_prefix_halo}"
+        )
+    if config.attention_cp_layout == "contiguous":
+        raise NotImplementedError("shared-prefix batches need the zigzag CP layout")
+    # A stack without attention layers and without MTP converts no layout, so nothing else
+    # refuses the contiguous layout of its rows.
+    cp_size = packed_seq_params.local_cp_size or getattr(config, "context_parallel_size", 1)
+    if getattr(config, "linear_cp_layout", "zigzag") == "contiguous" and cp_size > 1:
+        raise NotImplementedError("shared-prefix batches need the zigzag CP layout")
+    if getattr(config, "mtp_hsm", False):
+        raise NotImplementedError("shared-prefix batches do not support MTP hidden-state mixing")
+    # One draw on a reused prompt row would serve every sequence that reads it.
+    if getattr(config, "hidden_dropout", 0.0) > 0:
+        raise NotImplementedError("shared-prefix batches do not support hidden dropout")
+    # A shared-prefix pack matches its flat pack to rounding, not bit for bit.
+    if getattr(config, "batch_invariant_mode", False):
+        raise NotImplementedError("shared-prefix batches do not support batch-invariant mode")
+    if capturing_cuda_graph():
+        raise NotImplementedError("shared-prefix batches do not support CUDA graphs")
 
 
 def _roll_tensor_packed_seq(tensor, dims, packed_seq_params, cp_group):
@@ -1170,7 +1207,8 @@ def process_mtp_loss(
     Args:
         hidden_states (Tensor): Hidden states tensor (concatenated with MTP outputs).
         labels (Tensor): Ground truth labels.
-        loss_mask (Optional[Tensor]): Mask for loss computation. If None, uses all ones.
+        loss_mask (Optional[Tensor]): Mask for loss computation. If None, uses all ones; a
+            shared-prefix batch needs it when gradients are enabled.
         output_layer (Callable): Output layer method to compute logits.
         output_weight (Optional[Tensor]): Optional output weight for shared embeddings.
         is_training (bool): Whether the model is in training mode.
@@ -1224,6 +1262,16 @@ def process_mtp_loss(
 
     mtp_labels = labels.clone()
     if loss_mask is None:
+        if (
+            torch.is_grad_enabled()
+            and packed_seq_params is not None
+            and packed_seq_params.seq_prefix is not None
+        ):
+            raise ValueError(
+                "the MTP loss of a shared-prefix batch needs a loss_mask that is 0 on every "
+                "target of a reused prompt row: such a row counts once, not once per sequence "
+                "that reads it"
+            )
         loss_mask = torch.ones_like(mtp_labels)
     if derived_labels_from_input_ids:
         # input_ids has no real token beyond the sequence window, so the last rolled-in
@@ -1872,6 +1920,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             mtp_input_mask (torch.Tensor, optional): Mask of conditioning tokens backed by
                 regular token embeddings. Shape: [b, s].
         """
+        check_shared_prefix_mtp(packed_seq_params, self.config)
         cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
 
         if mtp_input_mask is not None:
@@ -2959,6 +3008,14 @@ class MultiTokenPredictionBlock(MegatronModule):
         Returns:
             (Tensor): The mtp loss tensor of shape [b, s].
         """
+        if decoder_input is not None:
+            # A layer fills a zero row of these embeddings with the mean of the rows this rank
+            # stores (_get_precomputed_embeddings). A shared-prefix pack stores a head row once,
+            # so the fill would differ from the flat pack's.
+            require_flat(packed_seq_params, "MTP on precomputed embeddings (decoder_input)")
+        # The MTP layers of a GPTModel are outside its decoder stack, and the spec of one can
+        # pass a hidden dropout of its own.
+        check_hidden_dropout(packed_seq_params, self)
         cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
         # get hidden states from previous mtp stages
         offset = get_mtp_layer_offset(self.config, self.vp_stage, pp_rank=self.pp_rank)
