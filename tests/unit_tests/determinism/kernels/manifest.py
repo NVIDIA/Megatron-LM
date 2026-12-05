@@ -1005,6 +1005,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="bincount / scatter_add_ / index_add_ on integer counts: exact regardless of order.",
     ),
     KernelEntry(
+        name="mtp_rejection_sampling_point_mass",
+        sources=("megatron/core/inference/text_generation_controllers/mtp_controller_mixin.py",),
+        kind="torch-op",
+        training_path=False,
+        exempt_reason="One scatter_add_ that turns a request's stored draft distribution into a "
+        "point mass at its verified drafts: the index has one entry per (request, depth) row, so "
+        "no element receives two additions and the result does not depend on their order.",
+    ),
+    KernelEntry(
         name="inference_nvls_symmetric_memory_collectives",
         sources=(
             "megatron/core/inference/communication/torch_symm_triton/barrier.py",

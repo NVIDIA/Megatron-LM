@@ -136,6 +136,12 @@ class LanguageModule(MegatronModule):
     def _setup_mtp_cuda_graphs(self):
         """Wrap `compute_mtp_single_step` with a CudaGraphManager.
 
+        One manager serves the draft steps and the commit pass (`compute_logits=False`): every
+        graphed call passes a `cache_key` that names its graph, and the commit pass's
+        ("mtp_commit", padded_count) keys are distinct from the draft steps' ("mtp", ...) and
+        ("mtp_kv", ...) keys. Replay also checks non-tensor arguments, `compute_logits`
+        included, against the captured call.
+
         Must be called by subclasses after `self.mtp` is created.
         """
         if self.config.cuda_graph_impl == "local":

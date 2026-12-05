@@ -124,6 +124,9 @@ def _make_context(
         request_kv_length_offsets=request_kv_length_offsets,
         request_ids=ids,
         request_to_kv_block_ids=request_to_kv_block_ids,
+        # Read by the draft sampler: all-greedy (top_k == 1) rows keep the plain sampler, which
+        # these tests stub, in every MTP verification mode and draft sampling method.
+        active_request_metadata={"top_k": torch.ones(MAX_REQUESTS, dtype=torch.int32)},
         gpu_view=gpu_view,
         _nvls_dispatcher=None,
         inference_cuda_graph_scope=InferenceCudaGraphScope.none,
@@ -893,7 +896,7 @@ class TestGraphedCommitPass:
         controller._compute_serial_mtp_and_sample(base_position=base_position)
         return base_position
 
-    def test_decode_only_graphed_step_takes_fixed_shape_commit(self):
+    def test_decode_only_graphed_step_replays_commit_graph(self):
         controller, model, context = self._setup()
         base_position = self._run(controller)
 
@@ -901,6 +904,8 @@ class TestGraphedCommitPass:
         controller._mtp_dummy_prefill_forward.assert_not_called()
         assert len(model.kv_write_calls) == 1
         call = model.kv_write_calls[0]
+        assert call["cache_key"] == ("mtp_commit", self.PADDED)
+        assert call["eager"] is False
         assert call["mtp_inference_context"] is context
 
         # Request r's slot j reads main row r*(S+1)+j and the input token one row later;
