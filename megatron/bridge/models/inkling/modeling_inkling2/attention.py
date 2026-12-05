@@ -373,6 +373,42 @@ class Inkling2Attention(MegatronModule):
     its sequence-parallel slice of the output.
     """
 
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Count attention matrix products, excluding norms and short-convolution reductions.
+
+        Sliding-window work uses the token-weighted mean sequence length. This is an
+        approximation for unequal packed sequence lengths, as in the original Inkling2 estimate.
+        """
+        tokens = total_real_tokens_in_batch
+        if not tokens:
+            return 0.0
+        config = self.config
+        heads, kv_heads, dim = (
+            config.num_attention_heads,
+            config.num_query_groups,
+            config.kv_channels,
+        )
+        query_width, kv_width = heads * dim, kv_heads * dim
+        mean_length = seqlen_squared_sum_in_batch / tokens
+        context = mean_length / 2
+        if self.is_local and config.inkling2_sliding_window < mean_length:
+            window = config.inkling2_sliding_window
+            context = window - window * (window - 1) / (2 * mean_length)
+        products = config.hidden_size * (
+            3 * query_width + 2 * kv_width + heads * config.inkling2_rel_dim + heads
+        )
+        extent = config.inkling2_sliding_window if self.is_local else config.inkling2_rel_extent
+        products += heads * config.inkling2_rel_dim * extent + 2 * query_width * context
+        if not self.is_local:
+            products += 2 * config.hidden_size * kv_heads * config.inkling2_sconv_kernel_size
+        return (3 if include_backward else 1) * 2 * tokens * products
+
     def __init__(
         self,
         config,
