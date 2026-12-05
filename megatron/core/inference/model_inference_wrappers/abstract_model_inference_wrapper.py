@@ -15,6 +15,7 @@ from megatron.core.inference.communication_utils import (
 from megatron.core.inference.config import MultimodalPromptConfig
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.utils import deprecate_args, get_attr_wrapped_model, get_model_config
 
 DEPRECATED_ARGS = ["inference_wrapper_config", "pg_collection"]
@@ -57,6 +58,8 @@ class AbstractModelInferenceWrapper(abc.ABC):
             torch.float if self.config.fp32_residual_connection else self.config.params_dtype
         )
         self.sequence_parallel = self.config.sequence_parallel
+        # Pipeline receive buffers of block-scope CUDA graphs, by shape.
+        self._graph_recv_buffers: Dict[tuple, torch.Tensor] = {}
 
         self.inference_context = inference_context
         configured_prompt_contract = getattr(
@@ -262,9 +265,31 @@ class AbstractModelInferenceWrapper(abc.ABC):
             # except for the MoE layers which is handled separately.
             seq_len = seq_len // self.tp_size
         recv_size = (seq_len, batch_size, self.config.hidden_size)
+        if self._block_cuda_graph_this_step():
+            # A block-scope graph reads the received activations from the buffer it was
+            # captured with, since they reach the model as its input tensor, not as an
+            # argument. So each graph shape gets one buffer, kept for every capture and replay.
+            recv_buffer = self._graph_recv_buffers.get(recv_size)
+            if recv_buffer is None:
+                recv_buffer = torch.empty(
+                    recv_size,
+                    dtype=self.pipeline_communication_dtype,
+                    device=torch.cuda.current_device(),
+                )
+                self._graph_recv_buffers[recv_size] = recv_buffer
+            return recv_buffer
         return torch.empty(
             recv_size, dtype=self.pipeline_communication_dtype, device=torch.cuda.current_device()
         )
+
+    def _block_cuda_graph_this_step(self) -> bool:
+        """Whether this step captures or replays a block-scope CUDA graph."""
+        scope = getattr(self.config, "inference_cuda_graph_scope", None)
+        if scope != InferenceCudaGraphScope.block:
+            return False
+        if self.inference_context.is_static_batching():
+            return self.inference_context.is_decode_only()
+        return self.inference_context.using_cuda_graph_this_step()
 
     def forward_pass_without_pipeline_parallel(
         self, inference_input: Dict[str, Any]
