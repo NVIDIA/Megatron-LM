@@ -258,6 +258,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         cpu_params_total_numel = params_total_numel - gpu_params_total_numel
         offload_threshold = gpu_params_total_numel * offload_fraction
         offload_params_numel = 0
+        previous_inner_params = getattr(self, "param_to_inner_param", {})
         cpu_param_groups = []
         gpu_param_groups = []
         gpu_params_map_cpu_copy = {}
@@ -270,15 +271,35 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             cpu_group["params"] = []
             for param in group["params"]:
                 orig_param = param
-                cpu_copy = False
-                if offload_params_numel < offload_threshold and param.is_cuda:
-                    param = param.detach().clone().cpu().pin_memory()
+                cpu_copy = offload_params_numel < offload_threshold and param.is_cuda
+                if cpu_copy:
                     offload_params_numel += param.numel()
-                    cpu_copy = True
-                if self.param_update_in_fp32 and param.dtype != torch.float32:
-                    param = param.detach().clone().float()
-                    if cpu_copy and self.pin_cpu_params:
-                        param = param.pin_memory()
+                # State loading keeps the original parameters in each group. If the
+                # owner is unchanged, the restored master can be copied into its
+                # existing storage when the child optimizer's state is synchronized.
+                prior = previous_inner_params.get(orig_param)
+                reuse = (
+                    self.param_update_in_fp32
+                    and prior is not None
+                    and prior.shape == orig_param.shape
+                    and prior.dtype == torch.float32
+                    and self.state.get(param, {}).get("master_param") is not None
+                    and prior.device == (torch.device("cpu") if cpu_copy else param.device)
+                )
+                if reuse:
+                    param = prior
+                    if param is not orig_param:
+                        # Rebuilding a child discards its temporary gradient, including
+                        # full-size D2H scratch buffers from the checkpoint dummy step.
+                        param.grad = None
+                else:
+                    if cpu_copy:
+                        param = param.detach().clone().cpu().pin_memory()
+                    if self.param_update_in_fp32 and param.dtype != torch.float32:
+                        param = param.detach().clone().float()
+                        if cpu_copy and self.pin_cpu_params:
+                            param = param.pin_memory()
+                if self.param_update_in_fp32 and orig_param.dtype != torch.float32:
                     param_to_fp32_param[orig_param] = param
 
                 if cpu_copy:
@@ -360,7 +381,9 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             for group in optimizer.param_groups:
                 for param in group["params"]:
                     orig_param = self.inner_param_to_orig_param[param]
-                    new_state[param] = self.state[orig_param]
+                    # Adam state is created lazily for each parameter that receives a gradient.
+                    if orig_param in self.state:
+                        new_state[param] = self.state[orig_param]
             optimizer.state = new_state
         self._update_fp32_params_by_new_state()
         self._move_new_state_to_right_device()
@@ -413,6 +436,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             master_param = v.get("master_param")
             if master_param is not None and master_param is not inner_param:
                 inner_param.data.copy_(master_param)
+                # Checkpoints and model-only reloads must refer to the live optimizer copy.
+                v["master_param"] = inner_param
 
     @torch.no_grad()
     def update_fp32_param_by_new_param(self):

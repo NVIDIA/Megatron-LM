@@ -319,6 +319,135 @@ def setup_seed(seed):
     torch.backends.cudnn.benchmark = False  # Disable auto-tuner for reproducibility
 
 
+@pytest.mark.parametrize("offload_fraction", [0.0, 1.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_hybrid_state_dict_tracks_refreshed_master(
+    offload_fraction: float, dtype: torch.dtype
+) -> None:
+    param = nn.Parameter(torch.tensor([1.0, 2.0], device="cuda", dtype=dtype))
+    optimizer = HybridDeviceOptimizer(
+        [param],
+        offload_fraction=offload_fraction,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        param_update_in_fp32=True,
+        overlap_cpu_optimizer_d2h_h2d=False,
+        lr=0.01,
+    )
+    param.grad = torch.ones_like(param)
+    optimizer.step()
+    previous_master = optimizer.param_to_inner_param[param]
+    optimizer.load_state_dict(deepcopy(optimizer.state_dict()))
+    assert optimizer.param_to_inner_param[param] is previous_master
+    if previous_master is not param:
+        assert previous_master.grad is None
+    else:
+        assert param.grad is not None
+
+    # A model-only reload can refresh the master's value before the next optimizer step.
+    with torch.no_grad():
+        param.fill_(3.0)
+    optimizer.update_fp32_param_by_new_param()
+    saved = optimizer.state_dict()["state"][0]["master_param"]
+    assert torch.equal(saved, torch.full_like(saved, 3.0))
+    assert saved is optimizer.param_to_inner_param[param]
+
+
+@pytest.mark.parametrize("active", [None, 0, 1])
+def test_hybrid_restore_preserves_lazy_adam_state(active: int | None) -> None:
+    def construct():
+        params = [
+            nn.Parameter(torch.tensor([value], device="cuda", dtype=torch.bfloat16))
+            for value in (1.0, 2.0)
+        ]
+        optimizer = HybridDeviceOptimizer(
+            params,
+            offload_fraction=0.5,
+            cpu_optimizer_cls=AdamW,
+            gpu_optimizer_cls=AdamW,
+            param_update_in_fp32=True,
+            overlap_cpu_optimizer_d2h_h2d=False,
+            lr=0.01,
+        )
+        return params, optimizer
+
+    source, optimizer = construct()
+    if active is not None:
+        source[active].grad = torch.ones_like(source[active])
+        optimizer.step()
+    restored, resumed = construct()
+    for old, new in zip(source, restored):
+        new.data.copy_(old)
+    resumed.load_state_dict(deepcopy(optimizer.state_dict()))
+    for i, param in enumerate(restored):
+        assert (param in resumed.state) == (i == active)
+
+    # All parameters now receive a gradient. Previously inactive parameters must
+    # initialize Adam at step one, while the active parameter continues at step two.
+    for params, owner in ((source, optimizer), (restored, resumed)):
+        for i, param in enumerate(params):
+            param.grad = torch.full_like(param, 0.25 * (i + 1))
+        owner.step()
+    for i, (old, new) in enumerate(zip(source, restored)):
+        assert torch.equal(old, new)
+        assert resumed.state[new]["step"].item() == (2 if i == active else 1)
+        for key in ("exp_avg", "exp_avg_sq", "master_param"):
+            assert torch.equal(optimizer.state[old][key], resumed.state[new][key])
+
+
+def test_hybrid_restore_rebuilds_masters_when_owners_change() -> None:
+    params = [
+        nn.Parameter(torch.tensor([n], device="cuda", dtype=torch.bfloat16)) for n in (1.0, 2.0)
+    ]
+    optimizer = HybridDeviceOptimizer(
+        params,
+        offload_fraction=0.5,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        param_update_in_fp32=True,
+        overlap_cpu_optimizer_d2h_h2d=False,
+        lr=0.01,
+    )
+    for i, param in enumerate(params):
+        param.grad = torch.full_like(param, i + 1)
+    optimizer.step()
+    saved = deepcopy(optimizer.state_dict())
+
+    # Loading the same positional checkpoint into reordered parameters moves both
+    # owners. Neither master can reuse the previous device's storage.
+    optimizer.param_groups[0]["params"] = params[::-1]
+    optimizer.load_state_dict(saved)
+    for index, param in enumerate(params[::-1]):
+        master = optimizer.param_to_inner_param[param]
+        assert master.device.type == ("cpu" if index == 0 else "cuda")
+        assert torch.equal(master.cpu(), saved["state"][index]["master_param"].cpu())
+
+
+@pytest.mark.parametrize("previous_size,previous_dtype", [(4, torch.bfloat16), (8, torch.float32)])
+def test_hybrid_restore_rebuilds_incompatible_master(
+    previous_size: int, previous_dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # All weights and states in this loader-only test are on CPU.
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    param = nn.Parameter(torch.zeros(previous_size, dtype=previous_dtype))
+    optimizer = HybridDeviceOptimizer(
+        [param],
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        param_update_in_fp32=True,
+        overlap_cpu_optimizer_d2h_h2d=False,
+    )
+    # A caller can change the shape or dtype without changing Parameter identity.
+    param.data = torch.ones(8, dtype=torch.bfloat16)
+    checkpoint = optimizer.state_dict()
+    checkpoint["state"][0] = {"master_param": torch.full((8,), 2.0)}
+    optimizer.load_state_dict(checkpoint)
+
+    master = optimizer.param_to_inner_param[param]
+    assert master.dtype == torch.float32
+    assert torch.equal(master, torch.full((8,), 2.0))
+
+
 def test_load_state_dict_with_native_fp32_param():
     """Round-trip state for a BF16 toy net with a parameter marked to stay in FP32."""
     model = Fp32MarkedToyNet().cuda()
