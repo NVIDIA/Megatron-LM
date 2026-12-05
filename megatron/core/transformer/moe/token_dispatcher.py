@@ -1812,6 +1812,10 @@ class _DeepepV2Manager(_DeepepManager):
             async_finish=async_finish,
             allocate_on_comm_stream=allocate_on_comm_stream,
         )
+        # Do not keep the buffer past combine: its destructor runs a barrier over the
+        # group's NCCL communicator, so it must be released by reset_fused_a2a_buffers()
+        # while the group still exists.
+        self.buffer = None
         self.handle = None
         self.dispatched_indices = None
         self.dispatched_probs = None
