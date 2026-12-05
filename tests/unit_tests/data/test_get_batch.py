@@ -1117,6 +1117,7 @@ def test_intermediate_pipeline_batch_uses_config_layout(monkeypatch):
         mtp_num_layers=None,
         dynamic_context_parallel=False,
         linear_cp_layout="contiguous",
+        virtual_pipeline_model_parallel_size=None,
     )
     monkeypatch.setattr(pretrain_hybrid, "get_args", lambda: args)
     # The batch flags come from the data section (a loader-only one here: plain GPT flags).
@@ -1808,6 +1809,7 @@ def test_packed_sequence_dataset_built_on_rank(
         sequence_packing_scheduler=sequence_packing_scheduler,
         pipeline_model_parallel_layout=None,
         mtp_num_layers=None,
+        virtual_pipeline_model_parallel_size=vp_size,
     )
     vp_stages = [None] if vp_size is None else range(vp_size)
     # Both scripts use the shared predicate, which reads the run's model config.
