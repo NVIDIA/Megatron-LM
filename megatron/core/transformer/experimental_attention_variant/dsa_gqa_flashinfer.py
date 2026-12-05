@@ -33,7 +33,9 @@ deterministic mode (``use_deterministic_mode()`` or batch-invariant mode) every 
 takes the exact top-k of its dense indexer scores with ties broken toward smaller positions
 (FlashInfer's deterministic ragged top-k, as in ``dsa_gqa_inference``): decode rows from the
 decode score rows, prefill rows from score rows of their compacted live rows, in windows that
-bound the score buffer (``_select_prefill_topk_deterministic``).
+bound the score buffer (``_select_prefill_topk_deterministic``). In batch-invariant mode the
+decode rows' trtllm-gen attention also runs without split-KV (``_invariant_core_rows``), so a
+row's reduction order does not change with the batch.
 """
 
 from __future__ import annotations
@@ -94,7 +96,7 @@ try:
         thresholds_from_sample,
         top_k_from_candidates,
     )
-    from flashinfer.token_sparse import group_union_masks, token_sparse_kv_indices
+    from flashinfer.token_sparse import group_union_masks, token_sparse_kv_indices, union_key_limit
     from flashinfer.topk import TopKTieBreak, top_k_ragged_transform
     from flashinfer.topk_varlen.kernels.gvr2_topk_host import run_varlen, workspace_bytes
     from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
@@ -157,6 +159,19 @@ def flashinfer_dsa_supported(
     )
 
 
+def union_key_limits(device, heads: int, index_topk: int) -> dict:
+    """FlashInfer's ``union_key_limit`` on ``device`` for each union-core group size the planner
+    can pick (powers of two up to ``union_group(heads)``), for ``fitting_union_group``; empty
+    (no limit) without FlashInfer's DSA kernels."""
+    if not HAVE_FLASHINFER_DSA_KERNELS:
+        return {}
+    limits, group = {}, union_group(heads)
+    while group >= 1:
+        limits[group] = union_key_limit(group, index_topk, device)
+        group //= 2
+    return limits
+
+
 if HAVE_FLASHINFER_DSA:
 
     @cute.jit
@@ -184,7 +199,12 @@ def _arrivals(device_index: int, tiles: int) -> torch.Tensor:
 def _persistent(device_index: int, heads: int, max_tiles_hint: int):
     """Per device: trtllm-gen workspace and split-KV counters (left zeroed by every call),
     gvr_2's workspace, indexer_threshold_select's arrival counts (zeroed once, left zeroed), and
-    the fixed random sample offsets."""
+    the fixed random sample offsets.
+
+    One set serves every layer and step on the device, as in ``dsa_gqa_inference``: this
+    assumes one active inference context per device, whose steps run in order on one stream.
+    Callers take every buffer from one call (``flashinfer_sparse_attention``), so the cache holds
+    one entry per device and head count."""
     device = torch.device("cuda", device_index)
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     core = torch.zeros(CORE_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
@@ -206,10 +226,23 @@ def _persistent(device_index: int, heads: int, max_tiles_hint: int):
     return core, counters, topk, arrivals, offsets
 
 
-def _token_core(query, keys, requests, table, key_rows, value_rows, out, index_topk, scale, heads):
+def _invariant_core_rows(device: torch.device) -> int:
+    """The fewest rows for which trtllm-gen gives each row one CTA (no split-KV).
+
+    trtllm-gen splits a row's keys over up to ``SMs // CTAs`` CTAs, where CTAs is at least the
+    row count; its opt-in multi-wave split (``FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT=1``)
+    allows ``4 * SMs // CTAs``. Above ``2 * SMs`` rows neither splits, so a row's reduction
+    order no longer depends on the batch."""
+    return 2 * torch.cuda.get_device_properties(device).multi_processor_count + 1
+
+
+def _token_core(
+    query, keys, requests, table, key_rows, value_rows, out, *, index_topk, scale, core
+):
     """Each row of `query` attends to its selected key positions `keys` (-1: none) of request
-    `requests[row]` with trtllm-gen token-sparse attention (page size 1)."""
-    core_ws, counters, _, _, _ = _persistent(query.device.index, heads, 1)
+    `requests[row]` with trtllm-gen token-sparse attention (page size 1). `core` holds the
+    trtllm-gen workspace and split-KV counters (``_persistent``)."""
+    core_ws, counters = core
     rows = query.size(0)
     slot_tables = torch.empty(rows, 2, index_topk, device=query.device, dtype=torch.int32)
     lengths = torch.empty(rows, device=query.device, dtype=torch.int32)
@@ -289,7 +322,7 @@ def _sampled_thresholds(plan, caches, packed, *, rank, offsets, topk_ws):
     compact_ends = _with_empty_row(plan.compact_ends)
     sample_row_ends = (compact_ends // (PAGES * FI_PAGE) * SAMPLES).to(torch.int32)
     compact_rows = compact_ends.numel()
-    sample_scores = torch.empty(compact_rows, sample_cap, device=device)
+    sample_scores = torch.empty(compact_rows, sample_cap, dtype=torch.float32, device=device)
     indexer_scores(
         compact_query,
         sample_keys.view(-1, FI_PAGE, pages.size(-1)),
@@ -309,7 +342,7 @@ def _sampled_thresholds(plan, caches, packed, *, rank, offsets, topk_ws):
         workspace=topk_ws,
         top_k=rank,
     )
-    compact_thresholds = torch.empty(compact_rows, device=device)
+    compact_thresholds = torch.empty(compact_rows, dtype=torch.float32, device=device)
     compact_counters = torch.empty(compact_rows, 2, dtype=torch.int32, device=device)
     thresholds_from_sample(
         sample_scores, sample_top, thresholds=compact_thresholds, counters=compact_counters
@@ -386,7 +419,7 @@ def _select_prefill_topk_deterministic(plan, caches, packed, *, index_topk, widt
     # One more row of -1, which every padding tiled row reads.
     keys = torch.full((rows + 1, index_topk), -1, dtype=torch.int32, device=device)
     window = max(1, min(rows, SCORE_BUFFER_BYTES // (width * torch.float32.itemsize)))
-    scores = torch.empty(window, width, device=device)
+    scores = torch.empty(window, width, dtype=torch.float32, device=device)
     for start in range(0, rows, window):
         stop = min(start + window, rows)
         window_scores = scores[: stop - start]
@@ -405,16 +438,17 @@ def _select_prefill_topk_deterministic(plan, caches, packed, *, index_topk, widt
 def _union_core_attention(plan, caches, query, positions, out, *, index_topk, softmax_scale):
     """FA4 attention of the prefill rows into ``out``, in union-core groups.
 
-    Each group of ``union_group(heads)`` consecutive tiled rows attends to the union of its
-    rows' selected keys (``group_union_masks``), with a per-row bitmask (``_union_mask_mod``)
-    that keeps each row on its own keys; ``plan.batch_starts`` are the groups' FA4
-    ``cu_seqlens_q``.
+    Each group of ``plan.group`` consecutive tiled rows attends to the union of its rows'
+    selected keys among the step's first ``plan.union_keys`` (``group_union_masks``), with a
+    per-row bitmask (``_union_mask_mod``) that keeps each row on its own keys;
+    ``plan.batch_starts`` are the groups' FA4 ``cu_seqlens_q``. The planner picks the group so
+    that ``union_keys`` fits FlashInfer's ``union_key_limit``.
     """
-    rows, heads, _ = query.shape
+    rows, _, _ = query.shape
     device = query.device
-    group = union_group(heads)
+    group, num_keys = plan.group, plan.union_keys
     groups = plan.num_tiles * TILE_ROWS // group
-    key_tiles = ceil_div(plan.max_context, TILE_ROWS)
+    key_tiles = ceil_div(num_keys, TILE_ROWS)
     columns = ceil_div(min(group * index_topk, TILE_ROWS * key_tiles), 128) * 128
     unions = torch.zeros(groups, columns, dtype=torch.int32, device=device)
     union_sizes = torch.zeros(groups, dtype=torch.int32, device=device)
@@ -428,7 +462,7 @@ def _union_core_attention(plan, caches, query, positions, out, *, index_topk, so
         union=unions,
         union_sizes=union_sizes,
         mask=mask,
-        num_keys=plan.max_context,
+        num_keys=num_keys,
     )
     _flash_attn_fwd(
         query,
@@ -456,16 +490,23 @@ def _decode_attention(
     width,
     softmax_scale,
     deterministic,
+    batch_invariant,
     topk_ws,
+    core,
 ):
     """Attention of the decode rows: dense indexer scores of all their keys, exact top-k
     (gvr_2; ``_exact_topk`` when ``deterministic``), then trtllm-gen token-sparse attention.
     Returns the step output: ``out`` with its decode rows replaced (mixed step), or the decode
-    rows' output (decode-only step) with its padding rows zeroed."""
+    rows' output (decode-only step) with its padding rows zeroed.
+
+    trtllm-gen splits each row's keys over a number of CTAs that it picks from the row count,
+    which changes the row's reduction order. When ``batch_invariant``, the attention therefore
+    runs on at least ``_invariant_core_rows`` rows (padding rows have no keys), where every row
+    takes one CTA whatever the batch."""
     _, heads, _ = query.shape
     device = query.device
     decode_rows = plan.decode_rows
-    scores = torch.empty(decode_rows, width, device=device)
+    scores = torch.empty(decode_rows, width, dtype=torch.float32, device=device)
     indexer_scores(
         index_query[:decode_rows],
         caches.pages,
@@ -491,19 +532,27 @@ def _decode_attention(
             top_k=index_topk,
         )
     value_dim = caches.value_rows.size(-1)
-    decode_out = torch.empty(decode_rows, heads, value_dim, device=device, dtype=query.dtype)
+    core_query, requests = query[:decode_rows], plan.decode_requests
+    core_rows = max(decode_rows, _invariant_core_rows(device)) if batch_invariant else decode_rows
+    if core_rows > decode_rows:
+        pad = core_rows - decode_rows
+        core_query = torch.cat((core_query, core_query.new_zeros(pad, *core_query.shape[1:])))
+        topk = torch.cat((topk, topk.new_full((pad, index_topk), -1)))
+        requests = torch.cat((requests, requests.new_zeros(pad)))
+    decode_out = torch.empty(core_rows, heads, value_dim, device=device, dtype=query.dtype)
     _token_core(
-        query[:decode_rows],
+        core_query,
         topk,
-        plan.decode_requests,
+        requests,
         plan.page_table,
         caches.key_rows,
         caches.value_rows,
         decode_out,
-        index_topk,
-        softmax_scale,
-        heads,
+        index_topk=index_topk,
+        scale=softmax_scale,
+        core=core,
     )
+    decode_out = decode_out[:decode_rows]
     on_decode = (plan.decode_lengths > 0)[:, None, None]
     if out is not None:
         out[:decode_rows] = torch.where(on_decode, decode_out, out[:decode_rows])
@@ -525,6 +574,7 @@ def flashinfer_sparse_attention(
     index_topk: int,
     softmax_scale: float,
     deterministic: bool = False,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     """Attention output ``[rows,Hq,Dv]`` of every step row through FlashInfer's DSA kernels;
     rows with no keys (padding) are zero.
@@ -540,7 +590,10 @@ def flashinfer_sparse_attention(
         deterministic: Select every row's keys with ``_exact_topk`` (ties broken toward
             smaller positions), so that the step replays bit-exactly even when the top-k cutoff
             splits equal scores.
+        batch_invariant: Also make each decode row's attention independent of the batch
+            (``_decode_attention``); implies ``deterministic``.
     """
+    deterministic = deterministic or batch_invariant
     device = query.device
     rows, heads, dim = query.shape
     value_dim = value_cache.size(-1)
@@ -556,7 +609,8 @@ def flashinfer_sparse_attention(
     )
     index_query = index_query.contiguous()
     query = query.contiguous()
-    _, _, topk_ws, arrivals, offsets = _persistent(device.index, heads, 4096)
+    # The only lookup of the per-device buffers, so that one cache entry serves every call.
+    core_ws, counters, topk_ws, arrivals, offsets = _persistent(device.index, heads, 4096)
     out = None
 
     if plan.num_tiles:
@@ -570,7 +624,8 @@ def flashinfer_sparse_attention(
                 plan, caches, packed, index_topk=index_topk, width=width
             )
         else:
-            thresholds, counters = _sampled_thresholds(
+            # Not ``counters``: that name holds trtllm-gen's split-KV counters for the decode rows.
+            thresholds, select_counters = _sampled_thresholds(
                 plan, caches, packed, rank=rank, offsets=offsets, topk_ws=topk_ws
             )
             positions = _select_prefill_topk(
@@ -578,7 +633,7 @@ def flashinfer_sparse_attention(
                 caches,
                 packed,
                 thresholds,
-                counters,
+                select_counters,
                 index_topk=index_topk,
                 capacity=capacity,
                 arrivals=arrivals,
@@ -598,7 +653,9 @@ def flashinfer_sparse_attention(
             width=width,
             softmax_scale=softmax_scale,
             deterministic=deterministic,
+            batch_invariant=batch_invariant,
             topk_ws=topk_ws,
+            core=(core_ws, counters),
         )
     return out
 
@@ -620,7 +677,8 @@ def dynamic_sparse_attention(
     (``FlashInferDSAMetadata``). Takes the arguments of
     ``dsa_gqa_inference.dynamic_sparse_attention``. Selection is deterministic
     (``flashinfer_sparse_attention(deterministic=True)``) in deterministic mode
-    (``use_deterministic_mode()``) and in batch-invariant mode.
+    (``use_deterministic_mode()``) and in batch-invariant mode, which also fixes each decode
+    row's attention reduction whatever the batch (``batch_invariant=True``).
 
     Args:
         query: Queries ``[T,1,Hq,D]`` for the step's padded active tokens.
@@ -661,6 +719,7 @@ def dynamic_sparse_attention(
         plan=inference_context.dsa_metadata.plan(),
         index_topk=index_topk,
         softmax_scale=softmax_scale,
-        deterministic=inference_context.batch_invariant_mode or use_deterministic_mode(),
+        deterministic=use_deterministic_mode(),
+        batch_invariant=inference_context.batch_invariant_mode,
     )
     return output.view(num_tokens, 1, num_query_heads * value_cache.size(-1))
