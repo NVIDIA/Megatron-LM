@@ -540,20 +540,51 @@ def _resolve_backend(backend: str) -> str:
     return replacement
 
 
-def mm_batch_invariant(a, b):
-    """Batch-invariant replacement for `aten::mm` (the "triton" backend)."""
-    return matmul_persistent(a, b)
+def _gemm_out_takes_result(out: torch.Tensor, a: torch.Tensor, b: torch.Tensor, *others) -> bool:
+    """Whether a GEMM kernel can write `a @ b` straight into `out`."""
+    if out.shape != (a.shape[0], b.shape[1]) or out.dtype != a.dtype or out.device != a.device:
+        return False
+    storage = out.untyped_storage().data_ptr()
+    return all(t is None or t.untyped_storage().data_ptr() != storage for t in (a, b, *others))
+
+
+def _gemm_result_to_out(result: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Finish an `out=` GEMM as the native kernel does: resize `out` if needed, then copy."""
+    if out.dtype != result.dtype or out.device != result.device:
+        raise RuntimeError(
+            f"Expected out tensor to have dtype {result.dtype} on {result.device}, "
+            f"but got {out.dtype} on {out.device} instead"
+        )
+    if out.shape != result.shape:
+        out.resize_(result.shape)
+    return out.copy_(result)
+
+
+def mm_batch_invariant(a, b, out=None):
+    """Batch-invariant replacement for `aten::mm` and, with `out`, for `aten::mm.out`
+    (the "triton" backend)."""
+    target = out if out is not None and _gemm_out_takes_result(out, a, b) else None
+    result = matmul_persistent(a, b, out=target)
+    return result if out is target else _gemm_result_to_out(result, out)
 
 
 def mm_out_batch_invariant(a, b, *, out):
     """Batch-invariant replacement for `aten::mm.out`: same bits as `mm_batch_invariant`,
     written into ``out`` (so `torch.matmul(..., out=buffer)` needs no extra copy)."""
-    return matmul_persistent(a, b, out=out)
+    return mm_batch_invariant(a, b, out=out)
 
 
-def addmm_batch_invariant(bias, a, b):
-    """Batch-invariant replacement for `aten::addmm` (the "triton" backend)."""
-    return matmul_persistent(a, b, bias=bias)
+def addmm_batch_invariant(bias, a, b, out=None):
+    """Batch-invariant replacement for `aten::addmm` and, with `out`, for `aten::addmm.out`
+    (the "triton" backend)."""
+    target = out if out is not None and _gemm_out_takes_result(out, a, b, bias) else None
+    result = matmul_persistent(a, b, bias=bias, out=target)
+    return result if out is target else _gemm_result_to_out(result, out)
+
+
+def addmm_out_batch_invariant(bias, a, b, *, out):
+    """Batch-invariant replacement for `aten::addmm.out`."""
+    return addmm_batch_invariant(bias, a, b, out=out)
 
 
 def _log_softmax_batch_invariant(input, dim, _half_to_float):
@@ -1355,6 +1386,7 @@ def enable_batch_invariant_mode(backend: str = "te_native", collective: str = "o
         _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
         _batch_invariant_LIB.impl("aten::mm.out", mm_out_batch_invariant, dispatch_key)
         _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
+        _batch_invariant_LIB.impl("aten::addmm.out", addmm_out_batch_invariant, dispatch_key)
     _batch_invariant_LIB.impl("aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key)
     _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
     # Also patch Transformer Engine kernels when available. Under te_native
