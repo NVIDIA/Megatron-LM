@@ -34,6 +34,7 @@ from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLB
 from megatron.bridge.models.qwen.qwen3_bridge import Qwen3Bridge
 from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
+from megatron.bridge.models.sarvam import SarvamMLABridge, SarvamMoEBridge
 
 # isort: split
 from packaging.version import Version as _Version
