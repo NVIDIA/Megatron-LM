@@ -12,7 +12,9 @@ import torch
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.dist_checkpointing.optimizer import get_param_id_to_sharded_param_map
 from megatron.core.extensions.transformer_engine import HAVE_TE
+from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.quantization.quant_config import RecipeConfig
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
@@ -1133,6 +1135,153 @@ class TestDSv4HybridGroupedOutput:
         expected = torch.full(weight.shape, 0.25, device=weight.device, dtype=torch.bfloat16)
         tolerances = {"rtol": 0.125, "atol": 0.0675} if quantized_weight else {}
         torch.testing.assert_close(weight, expected, **tolerances)
+
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.parametrize("per_module_recipe", [False, True])
+    def test_o_group_proj_follows_per_module_quant_recipe(self, per_module_recipe):
+        """The attention hands its config and module path to TE BatchedLinear, so a per-module
+        MXFP8 training recipe applies to it as to TE linears: BF16 storage even though the
+        layer's model-init context (fp8_param) would otherwise allocate MXFP8."""
+        if _get_te_batched_linear() is None:
+            pytest.skip("Transformer Engine BatchedLinear is not available")
+        available, reason = te_pytorch.is_mxfp8_available(return_reason=True)
+        if not available:
+            pytest.skip(reason)
+
+        quant_recipe = None
+        if per_module_recipe:
+            quant_recipe = RecipeConfig.from_config_dict(
+                {
+                    "configs": {
+                        "mxfp8_evaluate_bf16": {
+                            "transformer_engine_config_type": "TEQuantizationParams",
+                            "training_recipe": {"fp8_quantization_recipe": "mxfp8"},
+                            "evaluation_recipe": {},
+                        }
+                    },
+                    "matchers": {
+                        "all_te_linears": {
+                            "config": "mxfp8_evaluate_bf16",
+                            "type": "glob",
+                            "pattern": "*",
+                            "enabled": True,
+                        }
+                    },
+                }
+            )
+        config = _make_config(
+            output_projection_groups=8,
+            output_projection_lora_rank=64,
+            fp8="e4m3",
+            fp8_recipe="mxfp8",
+            fp8_param=True,
+            quant_recipe=quant_recipe,
+        )
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        with get_fp8_context(config, 0, is_init=True):
+            attn = _build_attention(
+                config, layer_number=1, pg_collection=pg, name="decoder.layers.0.self_attention"
+            )
+
+        projection = attn.linear_o_group_proj
+        assert (projection.te_quant_params is not None) == per_module_recipe
+        assert isinstance(projection.weight, TEQuantizedTensor) != per_module_recipe
+
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.parametrize("target", ["registered", "unwrapped"])
+    def test_o_group_proj_recipe_by_name_through_mhc_wrapper(self, target):
+        """A rule naming only the grouped projection in a Hybrid mHC stack must give the same
+        answer for weight storage (construction) and execution (HybridModel.finish_init()).
+
+        mHC registers the layer under ``inner_layer``. A rule for that path selects BF16 storage
+        and the per-module recipe; a rule for the unwrapped path matches neither lookup.
+        """
+        if _get_te_batched_linear() is None:
+            pytest.skip("Transformer Engine BatchedLinear is not available")
+        available, reason = te_pytorch.is_mxfp8_available(return_reason=True)
+        if not available:
+            pytest.skip(reason)
+        from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+        from megatron.core.quantization.utils import get_quant_config_or_none
+        from megatron.core.transformer.module import MegatronModule
+
+        class AttentionOnlyLayer(MegatronModule):
+            """Custom hybrid layer that builds DSv4 attention under the name it receives."""
+
+            def __init__(
+                self,
+                config,
+                *,
+                pg_collection,
+                layer_number,
+                pp_layer_offset=0,
+                is_mtp_layer=False,
+                mtp_layer_number=None,
+                name=None,
+            ) -> None:
+                super().__init__(config)
+                self.layer_number = layer_number
+                self.tp_group = pg_collection.tp
+                self.self_attention = _build_attention(
+                    config,
+                    layer_number=layer_number,
+                    pg_collection=pg_collection,
+                    name=name + ".self_attention",
+                )
+
+        class AttentionOnlyConfig(MLATransformerConfig):
+            layer_type = AttentionOnlyLayer
+
+        registered = "decoder.layers.0.inner_layer.self_attention.linear_o_group_proj"
+        pattern = registered if target == "registered" else registered.replace(".inner_layer", "")
+        quant_recipe = RecipeConfig.from_config_dict(
+            {
+                "configs": {
+                    "mxfp8_evaluate_bf16": {
+                        "transformer_engine_config_type": "TEQuantizationParams",
+                        "training_recipe": {"fp8_quantization_recipe": "mxfp8"},
+                        "evaluation_recipe": {},
+                    }
+                },
+                "matchers": {
+                    "grouped_projection": {
+                        "config": "mxfp8_evaluate_bf16",
+                        "type": "glob",
+                        "pattern": pattern,
+                        "enabled": True,
+                    }
+                },
+            }
+        )
+        config = _make_config(
+            num_layers=1,
+            csa_compress_ratios=[0],
+            output_projection_groups=8,
+            output_projection_lora_rank=64,
+            fp8="e4m3",
+            fp8_recipe="mxfp8",
+            fp8_param=True,
+            quant_recipe=quant_recipe,
+            enable_mhc_connections=True,
+            mhc_num_residual_streams=2,
+        )
+        stack = HybridStack(
+            config=config,
+            submodules=HybridStackSubmodules(),
+            layer_config_list=[AttentionOnlyConfig.from_config(config)],
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            post_layer_norm=False,
+            name="decoder",
+        )
+        # The lookup HybridModel.__init__ runs once the stack is attached as ``decoder``.
+        for module_name, module in stack.named_modules(prefix="decoder"):
+            if hasattr(module, "finish_init"):
+                module.finish_init(get_quant_config_or_none(module_name, config.quant_recipe))
+
+        projection = dict(stack.named_modules(prefix="decoder"))[registered]
+        matched = target == "registered"
+        assert (projection.te_quant_params is not None) == matched
+        assert isinstance(projection.weight, TEQuantizedTensor) != matched
 
     @pytest.mark.parametrize("use_quantized_model_init", [False, True], ids=["bf16", "qmi"])
     def test_o_group_proj_falls_back_to_einsum(self, monkeypatch, use_quantized_model_init):
