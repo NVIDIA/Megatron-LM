@@ -67,6 +67,17 @@ Use a pinned HF revision for remote inputs. `--trust-remote-code` explicitly
 permits executing the checkpoint's custom Python code; use it only for trusted
 sources. The supported Transformers range includes native Super VL configurations.
 
+## Inspect or repair damaged input embedding rows
+
+The published Nemotron 3 Nano 4B BF16 checkpoint has 79 near-zero input embedding rows. If those token IDs reach continued pretraining, the first backward pass can overflow before the optimizer steps. The following command reports affected rows on CPU. [Model revision](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16/tree/dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f)
+
+```bash
+python examples/bridge/conversion/repair_hf_embedding_rows.py \
+  --input-hf-path /models/nano-4b --min-norm 1e-4 --max-rows 79 --dry-run
+```
+
+To create a repaired copy, replace `--dry-run` with `--output-hf-path /models/nano-4b-repaired`. The utility uses the direction of each corresponding output embedding and the root mean square norm of healthy input rows. It refuses to proceed if the count exceeds the requested limit or a corresponding output row is unusable. The output includes `embedding_row_repair_manifest.json` with the changed row IDs and target norm. Pass this new directory to the usual HF import command. [Original Bridge contribution](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/5005)
+
 ## GPU import/export
 
 From the repository root, inside an existing GPU allocation:
