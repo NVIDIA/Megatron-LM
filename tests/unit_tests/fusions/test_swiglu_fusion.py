@@ -9,6 +9,7 @@ from megatron.core.fusions import fused_bias_swiglu
 from megatron.core.fusions.fused_bias_swiglu import (
     SwiGLUFunction,
     WeightedSwiGLUFunction,
+    _mark_feature_dim_static,
     bias_swiglu_impl,
     weighted_bias_swiglu_impl,
 )
@@ -362,3 +363,52 @@ def test_triton_swiglu_routing():
     assert not fused_bias_swiglu._use_triton_swiglu(x, 2.0, None)
     assert not fused_bias_swiglu._use_triton_swiglu(x, 2.0, 3.0)
     assert not fused_bias_swiglu._use_triton_swiglu(torch.empty(4, 8), None, None)
+
+
+def _compiled_glu_input_shapes():
+    """Run a clamped-GLU kernel under Dynamo over two widths and two token counts and return
+    the shapes of the tensor inputs of every graph it compiled."""
+    from torch._dynamo.testing import EagerAndRecordGraphs
+
+    torch._dynamo.reset()
+    backend = EagerAndRecordGraphs()
+
+    @torch.compile(backend=backend)
+    def clamped_glu(y):
+        y_1, y_2 = torch.chunk(y, 2, -1)
+        return F.silu(y_1.clamp(max=10.0)) * y_2.clamp(min=-10.0, max=10.0)
+
+    try:
+        for tokens, width in ((8, 32), (8, 64), (12, 64), (5, 32), (7, 64)):
+            y = torch.randn(tokens, width)
+            _mark_feature_dim_static(y)
+            clamped_glu(y)
+        shapes = []
+        for graph in backend.graphs:
+            for node in graph.graph.nodes:
+                value = node.meta.get("example_value")
+                if node.op == "placeholder" and isinstance(value, torch.Tensor):
+                    shapes.append(tuple(value.shape))
+        return shapes
+    finally:
+        torch._dynamo.reset()
+
+
+def test_glu_width_stays_static_across_widths_and_token_counts():
+    """With the width marked static, a second GLU width compiles its own static-width graph
+    instead of a dynamic-width one (the 4x slower clamped SwiGLU backward), while varying
+    token counts can still share a graph."""
+    shapes = _compiled_glu_input_shapes()
+    assert shapes
+    assert all(isinstance(shape[-1], int) for shape in shapes), shapes
+    assert {shape[-1] for shape in shapes} == {32, 64}
+    # Bounded: at most one static and one token-dynamic graph per width.
+    assert len(shapes) <= 4
+
+
+def test_mark_feature_dim_static_marks_last_dim_only():
+    y = torch.randn(4, 6)
+    bias = torch.randn(6)
+    _mark_feature_dim_static(y, bias, None)
+    assert getattr(y, "_dynamo_static_indices", set()) == {1}
+    assert getattr(bias, "_dynamo_static_indices", set()) == {0}
