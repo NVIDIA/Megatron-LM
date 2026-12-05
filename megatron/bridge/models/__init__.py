@@ -15,15 +15,19 @@ from megatron.bridge.models.conversion.param_mapping import (
     ReplicatedMapping,
     RowParallelMapping,
 )
+from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
 from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
+from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
 from megatron.bridge.models.diffusion_gemma.diffusion_gemma_bridge import DiffusionGemmaBridge
 from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge
 from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge
+from megatron.bridge.models.glm_moe_dsa.glm5_bridge import GLM5Bridge
 from megatron.bridge.models.gpt_oss.gpt_oss_bridge import GPTOSSBridge
 from megatron.bridge.models.kimi.kimi_k3_bridge import KimiK3Bridge
 from megatron.bridge.models.llama.llama_bridge import LlamaBridge
 from megatron.bridge.models.minicpmo.minicpmo_bridge import MiniCPMOBridge
+from megatron.bridge.models.minimax_m3.minimax_m3_bridge import MiniMaxM3Bridge
 from megatron.bridge.models.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge
 from megatron.bridge.models.muse_spark_open.muse_spark_open_bridge import (
     MuseSparkBridge,
@@ -34,6 +38,7 @@ from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLB
 from megatron.bridge.models.qwen.qwen3_bridge import Qwen3Bridge
 from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
+from megatron.bridge.models.sarvam import SarvamMLABridge, SarvamMoEBridge
 
 # isort: split
 from packaging.version import Version as _Version
