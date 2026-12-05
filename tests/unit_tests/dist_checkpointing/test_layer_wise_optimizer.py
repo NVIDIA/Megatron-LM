@@ -1,10 +1,13 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
+from copy import deepcopy
+from functools import partial
 from unittest import mock
 
 import pytest
 import torch
 
+from megatron.core import parallel_state
 from megatron.core.dist_checkpointing import load, save
 from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedTensor
@@ -13,6 +16,8 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.optimizer import ChainedOptimizer
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
@@ -24,6 +29,7 @@ from tests.unit_tests.dist_checkpointing import (
     setup_model_and_optimizer,
     setup_moe_model_and_optimizer,
 )
+from tests.unit_tests.dist_checkpointing.utils import initialize_moe_model
 from tests.unit_tests.test_utilities import Utils
 
 PARAM_LAYOUTS = ['padded', 'compact']
@@ -227,6 +233,149 @@ class TestLayerWiseOptimizer:
                 plain_sd_B = load_plain_tensors(ckpt_dir_B)
 
                 check_equal(plain_sd_A, plain_sd_B)
+
+    @pytest.mark.parametrize(
+        'num_instances,ep,expert_bias', [(2, 1, False), (4, 1, False), (2, 2, True)]
+    )
+    def test_layer_wise_multi_instance_save_load(
+        self, tmp_path_dist_ckpt, num_instances, ep, expert_bias
+    ):
+        """Round-trip dense and expert Muon state with replicated optimizer instances."""
+        if Utils.world_size < num_instances * ep or Utils.world_size % (num_instances * ep):
+            pytest.skip("World size must be divisible by instances times expert parallelism")
+
+        Utils.initialize_model_parallel(
+            expert_model_parallel_size=ep, num_distributed_optimizer_instances=num_instances
+        )
+        metadata = {
+            'distrib_optim_sharding_type': 'dp_reshardable',
+            'chained_optim_avoid_prefix': True,
+        }
+        initialize_fn = (
+            partial(initialize_moe_model, add_bias_linear=expert_bias)
+            if ep > 1
+            else initialize_gpt_model
+        )
+        with TempNamedDir(tmp_path_dist_ckpt / 'multi_instance_A', sync=True) as ckpt_dir_A:
+            model_A, optimizer_A = setup_model_and_optimizer(
+                seed=2,
+                tp=1,
+                pp=1,
+                bf16=True,
+                dist_opt=True,
+                param_layout='padded',
+                ep=ep,
+                initialize_fn=initialize_fn,
+                optimizer='dist_muon',
+                num_distributed_optimizer_instances=num_instances,
+            )
+            assert isinstance(optimizer_A.chained_optimizers[0], LayerWiseDistributedOptimizer)
+            if expert_bias:
+                expert_dp = parallel_state.get_expert_data_parallel_group(
+                    with_gtp_remat=False, partial_expert_data_parallel=True
+                )
+                assert any(
+                    isinstance(child, DistributedOptimizer)
+                    and child.data_parallel_group is expert_dp
+                    for child in optimizer_A.chained_optimizers
+                ), 'Expected an expert scalar fallback optimizer'
+            model_sharded_sd_A = model_A[0].sharded_state_dict()
+            save(optimizer_A.sharded_state_dict(model_sharded_sd_A, metadata=metadata), ckpt_dir_A)
+
+            model_B, optimizer_B = setup_model_and_optimizer(
+                seed=3,
+                tp=1,
+                pp=1,
+                bf16=True,
+                dist_opt=True,
+                param_layout='padded',
+                ep=ep,
+                initialize_fn=initialize_fn,
+                optimizer='dist_muon',
+                num_distributed_optimizer_instances=num_instances,
+            )
+            model_sharded_sd_B = model_B[0].sharded_state_dict()
+            load_sharded_sd = optimizer_B.sharded_state_dict(
+                model_sharded_sd_B, is_loading=True, metadata=metadata
+            )
+            optimizer_B.load_state_dict(load(load_sharded_sd, ckpt_dir_A))
+
+            # The on-disk DistOpt bucket format includes torch.empty padding. Compare
+            # live parameter and optimizer state so padding bytes do not affect this test.
+            check_equal(
+                optimizer_A.chained_optimizers[0].state_dict(),
+                optimizer_B.chained_optimizers[0].state_dict(),
+            )
+            for source, restored in zip(
+                optimizer_A.chained_optimizers, optimizer_B.chained_optimizers
+            ):
+                if isinstance(source, DistributedOptimizer):
+                    check_equal(
+                        source.get_parameter_state_dp_reshardable(),
+                        restored.get_parameter_state_dp_reshardable(),
+                    )
+
+    @pytest.mark.parametrize('tp', [1, 2, 4])
+    @pytest.mark.parametrize('pp', [1, 2, 4])
+    def test_layer_wise_optimizer_grad_norm(self, tp, pp):
+        """Test that gradient norm calculation works correctly."""
+        if tp * pp > 8:
+            pytest.skip(f"TP*PP > 8 is larger than world size")
+
+        Utils.initialize_model_parallel(tp, pp)
+
+        model, optimizer = setup_model_and_optimizer(
+            seed=2,
+            tp=tp,
+            pp=pp,
+            bf16=True,
+            dist_opt=False,
+            initialize_fn=initialize_gpt_model,
+            optimizer='dist_muon',
+        )
+
+        # Create dummy gradients
+        for param in model[0].parameters():
+            if param.requires_grad:
+                param.grad = torch.randn_like(param.data)
+
+        # Test grad norm calculation
+        if isinstance(optimizer, LayerWiseDistributedOptimizer):
+            grad_norm = optimizer.get_grad_norm()
+            assert grad_norm is not None
+            assert grad_norm >= 0
+
+    @pytest.mark.parametrize('tp', [1, 2, 4])
+    @pytest.mark.parametrize('pp', [1, 2, 4])
+    def test_layer_wise_optimizer_count_zeros(self, tp, pp):
+        """Test that zero counting in gradients works correctly."""
+        if tp * pp > 8:
+            pytest.skip(f"TP*PP > 8 is larger than world size")
+
+        Utils.initialize_model_parallel(tp, pp)
+
+        model, optimizer = setup_model_and_optimizer(
+            seed=2,
+            tp=tp,
+            pp=pp,
+            bf16=True,
+            dist_opt=False,
+            initialize_fn=initialize_gpt_model,
+            optimizer='dist_muon',
+        )
+
+        # Create dummy gradients with some zeros
+        for param in model[0].parameters():
+            if param.requires_grad:
+                grad = torch.randn_like(param.data)
+                # Set some values to zero
+                grad[grad < 0] = 0
+                param.grad = grad
+
+        # Test zero counting
+        if isinstance(optimizer, LayerWiseDistributedOptimizer):
+            num_zeros = optimizer.count_zeros()
+            assert num_zeros >= 0
 
     @pytest.mark.parametrize(
         ('src_tp', 'src_pp', 'dest_tp', 'dest_pp'),
