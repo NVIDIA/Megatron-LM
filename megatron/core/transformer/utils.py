@@ -91,14 +91,22 @@ def get_linear_layer(rows, columns, init_method, perform_initialization=True):
     return layer
 
 
-def get_default_causal_mask(sq: int) -> torch.Tensor:
+def get_default_causal_mask(
+    sq: int, device: Optional[Union[str, torch.device]] = None
+) -> torch.Tensor:
     """Return the causal upper triangular mask for softmax input."""
-    return torch.triu(torch.ones(sq, sq, device="cuda"), diagonal=1).bool()
+    if device is None:
+        device = "cuda"
+    return torch.triu(torch.ones(sq, sq, device=device), diagonal=1).bool()
 
 
-def get_sliding_window_causal_mask(sq, skv, window_size):
+def get_sliding_window_causal_mask(
+    sq, skv, window_size, device: Optional[Union[str, torch.device]] = None
+):
     """Create the equivalent attention mask for SWA in [sq, skv] shape"""
-    m = torch.ones(sq, skv, dtype=torch.bool, device="cuda")
+    if device is None:
+        device = "cuda"
+    m = torch.ones(sq, skv, dtype=torch.bool, device=device)
     mu = torch.triu(m, diagonal=skv - sq - window_size[0])
     ml = torch.tril(mu, diagonal=skv - sq + window_size[1])
     ml = ~ml
