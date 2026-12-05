@@ -1893,6 +1893,46 @@ class TestFusedAuxScoresRouter:
             )
         assert torch.equal(values[0], values[1])
 
+    def test_deferred_global_aux_loss(self):
+        """moe_router_defer_global_aux_loss on the fused path, which passes the kernel's token
+        counts instead of a routing map: the deferred loss matches the synchronous one bit for
+        bit."""
+        router = self._router(
+            moe_router_load_balancing_type="global_aux_loss",
+            moe_router_defer_global_aux_loss=True,
+            moe_router_fused_aux_scores=True,
+        )
+        hidden = torch.randn(self.num_tokens, 1, 64, device="cuda", dtype=torch.bfloat16)
+        grad_probs = torch.randn(self.num_tokens, 8, device="cuda")
+        results = []
+        for defer in (False, True):
+            self._reset(router)
+            get_moe_metrics_tracker().clear()
+            x = hidden.detach().clone().requires_grad_(True)
+            if defer:
+                # MoELayer.forward does this around a training forward.
+                with router.defer_global_aux_loss():
+                    probs, _ = router(x)
+                    assert router._pending_global_aux_loss is not None
+                    probs = router.finish_deferred_global_aux_loss(probs)
+            else:
+                probs, _ = router(x)
+            assert router.fused_calls == [True]
+            (probs.float() * grad_probs).sum().backward()
+            results.append(
+                (
+                    x.grad,
+                    router.weight.grad.clone(),
+                    router.global_tokens_per_expert.clone(),
+                    get_moe_metrics_tracker().metrics["global_load_balancing_loss"].values.clone(),
+                )
+            )
+        ref, out = results
+        assert torch.equal(_float_bits(out[0]), _float_bits(ref[0]))
+        assert torch.equal(_float_bits(out[1]), _float_bits(ref[1]))
+        assert torch.equal(out[2], ref[2])
+        assert torch.equal(out[3], ref[3])
+
     @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
     @pytest.mark.parametrize("router_dtype", [None, "fp32"])
     @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
