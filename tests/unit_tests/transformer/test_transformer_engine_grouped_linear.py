@@ -1,14 +1,144 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+import inspect
+from contextlib import nullcontext
+
 import pytest
 import torch
 
 from megatron.core.extensions import transformer_engine as te_ext
+from megatron.core.fp4_utils import validate_grouped_nvfp4_primary_weight
+from megatron.core.fp8_utils import is_grouped_tensor
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.quantization.quant_config import GlobMatcher, RecipeConfig
+from megatron.core.transformer.transformer_config import TransformerConfig
 
 pytestmark = pytest.mark.skipif(
     not te_ext.HAVE_TE or not te_ext.is_te_min_version("1.9.0.dev0"),
     reason="TE GroupedLinear is only supported in TE 1.9.0.dev0 and later.",
 )
+
+
+@pytest.mark.skipif(not te_ext.is_te_min_version("2.14.0"), reason="TE grouped weights required")
+@pytest.mark.parametrize(
+    "global_recipe,primary,override,reject",
+    [
+        ("nvfp4", True, None, True),
+        ("nvfp4", True, {}, False),
+        ("nvfp4", True, {"fp8_quantization_recipe": "mxfp8", "fp8_param": True}, False),
+        ("mxfp8", True, {"fp4_quantization_recipe": "nvfp4", "fp4_param": True}, True),
+        ("nvfp4", True, {"inherit_model_init_context": True}, True),
+        ("nvfp4", False, {"inherit_model_init_context": True}, False),
+        (
+            "nvfp4",
+            False,
+            {
+                "fp4_quantization_recipe": "nvfp4",
+                "fp4_param": True,
+                "param_storage_follows_model_init": True,
+            },
+            False,
+        ),
+        ("nvfp4", True, {"fp4_quantization_recipe": "nvfp4", "fp4_param": False}, False),
+    ],
+)
+def test_grouped_nvfp4_guard_uses_effective_primary_storage(
+    monkeypatch, global_recipe, primary, override, reject
+):
+    """Resolve real TE init contexts and reject before allocating unsupported storage."""
+    from transformer_engine.common.recipe import MXFP8BlockScaling, NVFP4BlockScaling
+
+    class AllocationReached(Exception):
+        pass
+
+    def stop_before_allocation(self, *args, **kwargs):
+        raise AllocationReached
+
+    # The sentinel ensures this tests the MCore guard, not a later TE allocation failure.
+    monkeypatch.setattr(
+        te_ext,
+        "_TE_GROUPED_LINEAR_INIT_PARAMS",
+        set(inspect.signature(te_ext.te.pytorch.GroupedLinear.__init__).parameters),
+        raising=False,
+    )
+    monkeypatch.setattr(te_ext.te.pytorch.GroupedLinear, "__init__", stop_before_allocation)
+    recipe = RecipeConfig(
+        [] if override is None else [GlobMatcher("*experts*", "experts")],
+        {
+            "experts": {
+                "transformer_engine_config_type": "TEQuantizationParams",
+                "training_recipe": override,
+            }
+        },
+    )
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        num_moe_experts=2,
+        moe_grouped_gemm=True,
+        moe_single_grouped_weight=True,
+        moe_use_grouped_tensor=True,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        quant_recipe=recipe,
+    )
+    init_recipe = NVFP4BlockScaling() if global_recipe == "nvfp4" else MXFP8BlockScaling()
+    expected = (
+        pytest.raises(ValueError, match=r"experts.fc1.weight: NVFP4 primary weights")
+        if reject
+        else pytest.raises(AllocationReached)
+    )
+    with te_ext.fp8_model_init(enabled=primary, recipe=init_recipe), expected:
+        te_ext.TEGroupedLinear(
+            2,
+            128,
+            128,
+            parallel_mode=None,
+            config=config,
+            init_method=torch.nn.init.zeros_,
+            bias=False,
+            skip_bias_add=False,
+            is_expert=True,
+            pg_collection=ProcessGroupCollection(expt_tp=None, expt_gtp_remat=None),
+            name="experts.fc1",
+        )
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not te_ext.is_te_min_version("2.14.0"), reason="TE grouped weights required")
+@pytest.mark.parametrize(
+    "recipe_name,grouped", [("nvfp4", True), ("nvfp4", False), ("mxfp8", True), ("bf16", True)]
+)
+def test_grouped_nvfp4_guard_checks_actual_primary_tensor(monkeypatch, recipe_name, grouped):
+    """External TE parameters are checked without relying on MCore config flags."""
+    from transformer_engine.common.recipe import MXFP8BlockScaling, NVFP4BlockScaling
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("Quantized grouped storage requires Blackwell")
+    monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
+    recipe = MXFP8BlockScaling() if recipe_name == "mxfp8" else NVFP4BlockScaling()
+    with te_ext.fp8_model_init(enabled=recipe_name != "bf16", recipe=recipe):
+        module = te_ext.te.pytorch.GroupedLinear(
+            2,
+            128,
+            128,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            device="cuda",
+            single_grouped_weight=grouped,
+            use_grouped_tensor=True,
+        )
+    assert module.single_grouped_weight == grouped
+    assert all(is_grouped_tensor(param) == grouped for param in module.parameters())
+    expected = (
+        pytest.raises(ValueError, match=r"external.experts.weight: NVFP4 primary weights")
+        if grouped and recipe_name == "nvfp4"
+        else nullcontext()
+    )
+    with expected:
+        for param in module.parameters():
+            validate_grouped_nvfp4_primary_weight(param, param_name="external.experts.weight")
 
 
 class _FakeGroupedCheckpointTensor:

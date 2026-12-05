@@ -17,7 +17,6 @@ from megatron.core.fp8_utils import is_float8tensor, is_mxfp8tensor
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
-from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.utils import is_te_min_version
@@ -206,21 +205,13 @@ class TestFP8Param:
         loss_mask = torch.ones(seq_length).repeat((micro_batch_size, 1)).cuda()
         return input_ids, labels, position_ids, attention_mask, loss_mask
 
-    def copy_main_params_to_param_buffer(self, model_chunks, optimizer):
-        # Mirrors MBridge's pre-eval fix: disable_forward_pre_hook(param_sync=True)
-        # force-syncs params before eval callbacks run, so MXFP8 must repopulate
-        # the shared param/grad buffer before disabling forward hooks.
-        for model_chunk in model_chunks:
-            model_chunk.zero_grad_buffer()
-        for optim_instance in optimizer.chained_optimizers:
-            if isinstance(optim_instance, DistributedOptimizer):
-                optim_instance._copy_main_params_to_param_buffer()
-
     def run_eval_transition(self, args, model_chunks, optimizer, batch):
         input_ids, labels, position_ids, attention_mask, loss_mask = batch
 
-        if args.reuse_grad_buf_for_mxfp8_param_ag and args.overlap_param_gather:
-            self.copy_main_params_to_param_buffer(model_chunks, optimizer)
+        if any(getattr(chunk, 'remove_forward_pre_hook_handles', ()) for chunk in model_chunks):
+            for chunk in model_chunks:
+                chunk.zero_grad_buffer()
+            optimizer.prepare_model_params_for_param_sync()
 
         if should_disable_forward_pre_hook(args, optimizer):
             disable_forward_pre_hook(model_chunks, param_sync=True)
@@ -363,9 +354,9 @@ class TestFP8Param:
                 if not inference:
                     assert len(optimizer.chained_optimizers) >= 2
 
-        # Verify that bf16 params (embedding, LN, etc.) in the MXFP8 model are mapped
-        # to the param buffer (shared with grad buffer) rather than allocated separately.
-        if args.reuse_grad_buf_for_mxfp8_param_ag:
+        # BF16 parameters retain their model-buffer views while staged MXFP8 weights
+        # retain TE's quantized storage independently of the deprecated reuse flag.
+        if any(buffer.requires_param_staging for buffer in gpt_model[0].buffers):
             for buffer in gpt_model[0].buffers:
                 if buffer.param_data is None:
                     continue
@@ -433,18 +424,13 @@ class TestFP8Param:
                     enable_forward_pre_hook(gpt_model)
                     self.cuda_graph_helper.cuda_graph_set_manual_hooks()
 
-            # For the mxfp8_param with reuse_grad_buf_for_mxfp8_param_ag and dp_ag_overlap,
-            # we need to call the _copy_main_params_to_param_buffer() after the grad buffer
-            # is zeroed by zero_grad_buffer() because param and grad buffer are shared.
+            # Match the training loop: prepare receives after gradients have been cleared,
+            # using the optimizer's resolved storage rather than the deprecated reuse flag.
             forward_pre_hook_enabled = bool(
                 getattr(gpt_model[0], 'remove_forward_pre_hook_handles', {})
             )
-            if (
-                args.reuse_grad_buf_for_mxfp8_param_ag
-                and args.overlap_param_gather
-                and forward_pre_hook_enabled
-            ):
-                self.copy_main_params_to_param_buffer(gpt_model, optimizer)
+            if not inference and forward_pre_hook_enabled:
+                optimizer.prepare_model_params_for_param_sync()
 
             gpt_model[0].set_is_first_microbatch()
             output = gpt_model[0].forward(
@@ -811,8 +797,8 @@ class TestFP8Param:
         for _ in range(num_steps):
             model[0].zero_grad_buffer()
             optimizer.zero_grad()
-            if args.reuse_grad_buf_for_mxfp8_param_ag and args.overlap_param_gather:
-                self.copy_main_params_to_param_buffer(model, optimizer)
+            if any(getattr(chunk, 'remove_forward_pre_hook_handles', ()) for chunk in model):
+                optimizer.prepare_model_params_for_param_sync()
             model[0].set_is_first_microbatch()
             output = model[0].forward(
                 input_ids=input_ids,

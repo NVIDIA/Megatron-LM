@@ -28,26 +28,23 @@ class TestModel(torch.nn.Module):
 
 
 @pytest.mark.parametrize("fp8_param_gather", [False, True])
-def test_invalid_buffer_reuse_is_rejected_before_ddp_setup(fp8_param_gather):
+def test_deprecated_reuse_flag_defers_to_resolved_storage(fp8_param_gather):
+    """The compatibility flag cannot establish aliasing before buffers exist."""
     kwargs = dict(
         reuse_grad_buf_for_mxfp8_param_ag=True,
         fp8_param_gather=fp8_param_gather,
         grad_buffer_offload=fp8_param_gather,
     )
-    error = ValueError if fp8_param_gather else AssertionError
-    match = "Gradient-buffer offload" if fp8_param_gather else "Reuse grad buffer"
     ddp_config = DistributedDataParallelConfig(**kwargs)
     ddp_config.finalize()
     model_config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1)
-    with pytest.raises(error, match=match):
-        DistributedDataParallel(model_config, ddp_config, TestModel(8, 8))
+    DistributedDataParallel._validate_config(model_config, ddp_config)
 
     # Standalone callers can also edit the config after construction.
     ddp_config = DistributedDataParallelConfig()
     for name, value in kwargs.items():
         setattr(ddp_config, name, value)
-    with pytest.raises(error, match=match):
-        DistributedDataParallel(model_config, ddp_config, TestModel(8, 8))
+    DistributedDataParallel._validate_config(model_config, ddp_config)
 
 
 @pytest.mark.parametrize("overlap_grad_reduce", [False, True])

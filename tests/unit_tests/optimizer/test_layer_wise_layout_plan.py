@@ -44,6 +44,13 @@ def _model():
     return model
 
 
+def test_single_grouped_weight_requires_master_weight_wrapper():
+    param = _param((3, 16, 8), is_grouped_expert_weight=True)
+    base = torch.optim.SGD([param], lr=0.01)
+    with pytest.raises(ValueError, match="bf16=True and FP32 masters"):
+        LayerWiseDistributedOptimizer([base], OptimizerConfig(optimizer="muon"))
+
+
 # ---------------------------------------------------------------------------
 # Layout and optimizer-intent resolution.
 # ---------------------------------------------------------------------------
@@ -164,27 +171,178 @@ def test_resolve_param_layout_matches_ddp_buffers():
     [
         ("bf16", False, None),
         ("mxfp8", True, None),
-        # The error names the compact layout for recipes it can publish ...
-        ("mxfp8", False, "compact"),
+        ("mxfp8", False, None),
+        ("grouped_mxfp8", True, None),
+        ("grouped_mxfp8", False, None),
+        # Every rejected recipe reports the supported layout and storage combinations.
         ("blockwise", True, "compact"),
-        # ... and the others, which no LayerWise gather publishes, to another recipe.
-        ("tensorwise", True, "mxfp8 or blockwise recipe"),
+        ("tensorwise", True, "plain blockwise FP8"),
+        ("grouped_nvfp4", True, "plain blockwise FP8"),
     ],
 )
 def test_padded_layout_rejects_quantized_params_it_cannot_publish(kind, reuse_grad_buf, error):
-    # The padded gather moves raw bytes; only MXFP8 staged through the grad buffer is
-    # requantized on every rank, so other FP8 params would keep stale scales off-owner.
+    # MXFP8 gathers BF16 and requantizes on every rank regardless of the deprecated reuse
+    # flag. Other FP8 recipes still use raw padded transport, which cannot refresh scales.
     optimizer = SimpleNamespace(param_groups=[{"params": [_param((8, 8))]}])
     module = "megatron.core.optimizer.layer_wise_optimizer"
     with (
         mock.patch(f"{module}._param_uses_quantized_storage", return_value=kind != "bf16"),
         mock.patch(f"{module}.is_mxfp8tensor", return_value=kind == "mxfp8"),
-        mock.patch(f"{module}.is_blockwise_float8tensor", return_value=kind == "blockwise"),
+        mock.patch(f"{module}.is_grouped_mxfp8tensor", return_value=kind == "grouped_mxfp8"),
         nullcontext() if error is None else pytest.raises(ValueError, match=error),
     ):
         LayerWiseDistributedOptimizer._check_padded_param_gather_storage(
             [optimizer], SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=reuse_grad_buf)
         )
+
+
+@pytest.mark.parametrize("gathered_domain", [None, "dense", "expert"])
+def test_compact_layout_rejects_unsupported_storage_outside_gather_lists(gathered_domain):
+    # With DP=1 neither domain gathers. Mixed DP sizes can leave only the dense or
+    # expert domain ungathered; those parameters still need the same recipe validation.
+    supported = _param((8, 8))
+    unsupported = _param((8, 8))
+    unsupported_is_expert = gathered_domain == "dense"
+    optimizer = SimpleNamespace(
+        param_groups=[
+            {"params": [supported], "is_expert_parallel": not unsupported_is_expert},
+            {"params": [unsupported], "is_expert_parallel": unsupported_is_expert},
+        ]
+    )
+    lwo = SimpleNamespace(
+        param_layout="compact",
+        dp_cp_params_list=[[supported]] if gathered_domain == "dense" else None,
+        expt_dp_params_list=[[supported]] if gathered_domain == "expert" else None,
+    )
+    module = "megatron.core.optimizer.layer_wise_optimizer"
+    with (
+        mock.patch(f"{module}._param_uses_quantized_storage", return_value=True),
+        mock.patch(f"{module}.is_mxfp8tensor", side_effect=lambda param: param is supported),
+        mock.patch(f"{module}.is_grouped_mxfp8tensor", return_value=False),
+        mock.patch(f"{module}.is_blockwise_float8tensor", return_value=False),
+        pytest.raises(ValueError, match="supports MXFP8 and plain blockwise FP8"),
+    ):
+        LayerWiseDistributedOptimizer._check_whole_param_gather_storage(
+            lwo, [optimizer], SimpleNamespace(bf16=True)
+        )
+
+
+@pytest.mark.parametrize(
+    ("kind", "bf16", "error"),
+    [
+        ("mxfp8", True, None),
+        ("grouped_mxfp8", True, None),
+        ("blockwise", True, None),
+        ("mxfp8", False, "bf16 FP32 master copies"),
+    ],
+)
+def test_compact_layout_supported_quantized_storage_requires_bf16(kind, bf16, error):
+    # No gather is needed for DP=1, but local publication still stages BF16 from the master.
+    optimizer = SimpleNamespace(param_groups=[{"params": [_param((8, 8))]}])
+    lwo = SimpleNamespace(param_layout="compact", dp_cp_params_list=None, expt_dp_params_list=None)
+    module = "megatron.core.optimizer.layer_wise_optimizer"
+    with (
+        mock.patch(f"{module}._param_uses_quantized_storage", return_value=True),
+        mock.patch(f"{module}.is_mxfp8tensor", return_value=kind == "mxfp8"),
+        mock.patch(f"{module}.is_grouped_mxfp8tensor", return_value=kind == "grouped_mxfp8"),
+        mock.patch(f"{module}.is_blockwise_float8tensor", return_value=kind == "blockwise"),
+        nullcontext() if error is None else pytest.raises(ValueError, match=error),
+    ):
+        LayerWiseDistributedOptimizer._check_whole_param_gather_storage(
+            lwo, [optimizer], SimpleNamespace(bf16=bf16)
+        )
+
+
+# ---------------------------------------------------------------------------
+# Padded ownership can cross a grouped parent only between complete experts.
+# ---------------------------------------------------------------------------
+
+
+def _grouped_padded_layout(params, dp_size, bucket_size=None):
+    config = DistributedDataParallelConfig(pad_buckets_for_high_nccl_busbw=False)
+    return LayerWiseDistributedOptimizer._compute_per_buffer_param_layout(
+        params, bucket_size, dp_size, config
+    )
+
+
+def _expert_counts(layout, param):
+    start, end, bucket_id = layout.param_index_map[param]
+    bucket_start, bucket_end = layout.bucket_indices[bucket_id]
+    shard_size = (bucket_end - bucket_start) // layout.num_optimizer_shards
+    matrix_size = param.shape[1] * param.shape[2]
+    counts = []
+    for rank in range(layout.num_optimizer_shards):
+        local_start = max(start, bucket_start + rank * shard_size)
+        local_end = min(end, bucket_start + (rank + 1) * shard_size)
+        if local_end <= local_start:
+            counts.append(0)
+            continue
+        assert (local_start - start) % matrix_size == 0
+        assert (local_end - start) % matrix_size == 0
+        counts.append((local_end - local_start) // matrix_size)
+    assert sum(counts) == param.shape[0]
+    return counts
+
+
+@pytest.mark.parametrize(
+    ("experts", "counts", "buffer_matrices"),
+    [(8, [2, 2, 2, 2], 8), (5, [2, 2, 1, 0], 8), (1, [1, 0, 0, 0], 4)],
+)
+def test_grouped_padded_layout_splits_complete_experts(experts, counts, buffer_matrices):
+    param = _param((experts, 128, 128), is_grouped_expert_weight=True)
+    layout = _grouped_padded_layout([param], dp_size=4)
+    assert _expert_counts(layout, param) == counts
+    assert layout.param_index_map[param] == (0, param.numel(), 0)
+    assert layout.bucket_indices == [(0, buffer_matrices * 128 * 128)]
+    assert layout.per_bucket_numel_unpadded == [param.numel()]
+
+
+def test_grouped_padded_layout_unequal_span_fills_remaining_shard():
+    matrix_size = 128 * 128
+    other = _param((128, 512))
+    parent = _param((8, 128, 128), is_grouped_expert_weight=True)
+    layout = _grouped_padded_layout([parent, other], dp_size=2)
+    assert layout.param_index_map[other] == (0, 4 * matrix_size, 0)
+    assert layout.param_index_map[parent] == (4 * matrix_size, 12 * matrix_size, 0)
+    assert _expert_counts(layout, parent) == [2, 6]
+    assert layout.bucket_indices == [(0, 12 * matrix_size)]
+    assert layout.per_bucket_numel_unpadded == [12 * matrix_size]
+
+
+@pytest.mark.parametrize("second_shape", [(8, 256, 128), (8, 192, 128)])
+def test_grouped_padded_layout_separates_incompatible_expert_sizes(second_shape):
+    parent = _param((8, 128, 128), is_grouped_expert_weight=True)
+    other = _param(second_shape, is_grouped_expert_weight=True)
+    layout = _grouped_padded_layout([other, parent], dp_size=4)
+    compatible = second_shape[1] == 256
+    assert len(layout.bucket_indices) == (1 if compatible else 2)
+    assert layout.param_index_map[parent][2] == 0
+    assert layout.param_index_map[other][2] == (0 if compatible else 1)
+    for param in (parent, other):
+        start, end, _ = layout.param_index_map[param]
+        assert start % 64 == 0
+        assert end - start == param.numel()
+        _expert_counts(layout, param)
+    # Neither layout pays an LCM-driven padding penalty for these complete groups.
+    assert layout.bucket_indices[-1][1] == parent.numel() + other.numel()
+
+
+def test_grouped_padded_layout_keeps_bucket_order_and_whole_matrices():
+    first = _param((5, 16, 8), is_grouped_expert_weight=True)
+    ordinary = _param((9, 8))
+    second = _param((8, 16, 8), is_grouped_expert_weight=True)
+    tied = _param((16, 8), shared_embedding=True)
+    params = [tied, second, ordinary, first]
+    layout = _grouped_padded_layout(params, dp_size=4, bucket_size=640)
+    assert [layout.param_index_map[p][2] for p in reversed(params)] == [0, 1, 1, 2]
+    for param in (first, second):
+        _expert_counts(layout, param)
+    for param in (ordinary, tied):
+        start, end, bucket_id = layout.param_index_map[param]
+        bucket_start, bucket_end = layout.bucket_indices[bucket_id]
+        shard_size = (bucket_end - bucket_start) // 4
+        assert start % 64 == 0
+        assert (start - bucket_start) // shard_size == (end - 1 - bucket_start) // shard_size
 
 
 # ---------------------------------------------------------------------------

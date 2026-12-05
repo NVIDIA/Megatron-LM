@@ -17,7 +17,6 @@ from megatron.core.fp8_utils import is_mxfp8tensor
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
-from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.utils import is_te_min_version
@@ -337,17 +336,12 @@ class TestFP4Param:
                     enable_forward_pre_hook(gpt_model)
                     cuda_graph_helper.cuda_graph_set_manual_hooks()
 
-            # With reuse_grad_buf_for_mxfp8_param_ag and overlapped param gather, the MXFP8 params
-            # all-gather through the zeroed grad buffer, so stage the main params into it, as
-            # the training loop does.
-            if (
-                not inference
-                and args.reuse_grad_buf_for_mxfp8_param_ag
-                and args.overlap_param_gather
+            # Prepare any borrowed receive storage after clearing gradients, just as the
+            # training loop does before overlapped parameter gathering.
+            if not inference and any(
+                getattr(chunk, 'remove_forward_pre_hook_handles', ()) for chunk in gpt_model
             ):
-                for optim_instance in getattr(optimizer, "chained_optimizers", [optimizer]):
-                    if isinstance(optim_instance, DistributedOptimizer):
-                        optim_instance._copy_main_params_to_param_buffer()
+                optimizer.prepare_model_params_for_param_sync()
 
             gpt_model[0].set_is_first_microbatch()
             output = gpt_model[0].forward(

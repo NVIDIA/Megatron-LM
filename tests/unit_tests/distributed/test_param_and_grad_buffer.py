@@ -476,7 +476,7 @@ def test_start_param_sync_dp_size_1():
 
     ddp_config = DistributedDataParallelConfig(
         grad_reduce_in_fp32=True,
-        use_distributed_optimizer=False,
+        use_distributed_optimizer=True,
         overlap_grad_reduce=True,
         overlap_param_gather=True,
         bucket_size=None,
@@ -492,15 +492,20 @@ def test_start_param_sync_dp_size_1():
     for bg in model.bucket_groups:
         assert bg.intra_distributed_optimizer_instance_size == 1
 
-    with mock.patch('torch.distributed.all_gather') as mock_all_gather:
+    with (
+        mock.patch('torch.distributed.all_gather') as mock_all_gather,
+        mock.patch.object(param_and_grad_buffer, 'dist_all_gather_func') as mock_all_gather_into,
+    ):
         for bg in model.bucket_groups:
             assert not bg.param_gather_dispatched
             bg.start_param_sync()
             assert (
                 bg.param_gather_dispatched
             ), "param_gather_dispatched should be True after start_param_sync with dp_size=1"
+            assert bg.param_gather_handle is None
         # No all-gather should have been called.
         assert not mock_all_gather.called, "all_gather should not be called when dp_size == 1"
+        assert not mock_all_gather_into.called
 
     Utils.destroy_model_parallel()
 
@@ -1232,16 +1237,11 @@ def test_bucket_group_grad_collective_follows_layout(
 
 
 @pytest.mark.parametrize(
-    ("num_optimizer_shards", "overlap", "reuse", "dispatch"),
-    [
-        (None, False, False, False),
-        (None, True, False, True),
-        (None, False, True, True),
-        (1, False, False, True),
-    ],
+    ("num_optimizer_shards", "overlap", "reuse"),
+    [(None, False, False), (None, True, False), (None, False, True), (1, False, False)],
 )
-def test_bucket_group_param_sync_follows_layout(num_optimizer_shards, overlap, reuse, dispatch):
-    """Compact temporary gather stays optimizer-owned; overlap/reuse and sharded layouts dispatch."""
+def test_bucket_group_param_sync_follows_layout(num_optimizer_shards, overlap, reuse):
+    """All DDP distributed layouts dispatch, independently of overlap and the deprecated flag."""
     ddp_config = DistributedDataParallelConfig(
         use_distributed_optimizer=True,
         overlap_grad_reduce=overlap,
@@ -1259,11 +1259,8 @@ def test_bucket_group_param_sync_follows_layout(num_optimizer_shards, overlap, r
         DistributedDataParallel._start_bucket_group_param_sync(
             SimpleNamespace(ddp_config=ddp_config), bucket_group, force_sync=True
         )
-    if dispatch:
-        start_sync.assert_called_once_with(force_sync=True)
-    else:
-        start_sync.assert_not_called()
-    assert post_sync.call_count == int(dispatch and not overlap)
+    start_sync.assert_called_once_with(force_sync=True)
+    assert post_sync.call_count == int(not overlap)
 
 
 class TestRegisterUbPoolHook:
@@ -1325,6 +1322,10 @@ class TestRegisterUbPoolHook:
                 f"{pgb}._param_uses_quantized_storage",
                 side_effect=lambda p: any(p is params[i] for i in quantized),
             ),
+            mock.patch(
+                f"{pgb}.is_mxfp8tensor",
+                side_effect=lambda p: any(p is params[i] for i in quantized),
+            ),
         ):
             buffer = _ParamAndGradBuffer(
                 ddp_config=ddp_config,
@@ -1370,10 +1371,10 @@ class TestRegisterUbPoolHook:
         self._assert_hook_calls(params, buffer.param_nccl_mem_pool)
 
     def test_no_hook_for_params_left_in_their_own_storage(self):
-        # With grad-buffer reuse, DDP does not remap quantized params, so it has no pool to hand.
-        buffer, params = self._make_buffer(reuse_grad_buf=True, quantized=(0,))
-        params[0].register_ub_pool.assert_not_called()
-        params[1].register_ub_pool.assert_called_once_with(buffer.param_nccl_mem_pool)
+        # MXFP8 staging leaves model payloads in their TE storage, outside DDP's pool.
+        _, params = self._make_buffer(quantized=(0, 1, 2))
+        for param in params:
+            param.register_ub_pool.assert_not_called()
 
 
 def _in_pool(tensor, pool):
@@ -1463,7 +1464,7 @@ def test_fp4_model_mxfp8_and_nvfp4_params_get_separate_buffers(
 ):
     """An FP4 model with MXFP8 non-expert params (quant_recipe fp8_param) and experts on the dense
     data-parallel group (EP=1): NVFP4 and MXFP8 params are both stored as uint8, but need separate
-    buffers. The MXFP8 params also require reuse_grad_buf_for_mxfp8_param_ag."""
+    buffers. MXFP8 staging is selected automatically for either legacy flag value."""
     import transformer_engine.pytorch as te
     from transformer_engine.common.recipe import MXFP8BlockScaling, NVFP4BlockScaling
     from transformer_engine.pytorch.fp8 import fp8_model_init
@@ -1515,13 +1516,6 @@ def test_fp4_model_mxfp8_and_nvfp4_params_get_separate_buffers(
             full_param_layout=full_param_layout,
         )
 
-    if not reuse_grad_buf_for_mxfp8_param_ag:
-        # Without it the optimizer would re-quantize only the NVFP4 params.
-        with pytest.raises(ValueError, match="require reuse_grad_buf_for_mxfp8_param_ag"):
-            make_ddp()
-        Utils.destroy_model_parallel()
-        return
-
     ddp_model = make_ddp()
 
     buffer_groups = group_params_for_buffers(all_params, grad_reduce_in_fp32=True)
@@ -1542,9 +1536,9 @@ def test_fp4_model_mxfp8_and_nvfp4_params_get_separate_buffers(
     mxfp8_buffer = buffers_by_params[frozenset(mxfp8_params)]
     bf16_buffer = buffers_by_params[frozenset(bf16_params)]
     assert nvfp4_buffer.param_dtype == mxfp8_buffer.param_dtype == torch.uint8
-    assert nvfp4_buffer.has_nvfp4_params and not nvfp4_buffer.uses_mxfp8_grad_buf_ag
-    assert not mxfp8_buffer.has_nvfp4_params and mxfp8_buffer.uses_mxfp8_grad_buf_ag
-    assert not bf16_buffer.uses_mxfp8_grad_buf_ag
+    assert nvfp4_buffer.has_nvfp4_params and not nvfp4_buffer.requires_param_staging
+    assert not mxfp8_buffer.has_nvfp4_params and mxfp8_buffer.requires_param_staging
+    assert not bf16_buffer.requires_param_staging
 
     # Every bucket lands in exactly one bucket group, and the param all-gather chain covers all.
     grouped_buckets = [bucket for group in ddp_model.bucket_groups for bucket in group.buckets]

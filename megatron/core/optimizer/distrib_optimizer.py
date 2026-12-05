@@ -120,25 +120,6 @@ def get_legacy_grad_dtypes(sharded_keys) -> Dict[str, str]:
     }
 
 
-def _check_reuse_grad_buf_config(ddp_config, config) -> None:
-    """Reject a DDP config that reuses the grad buffer for the MXFP8 param all-gather while the
-    optimizer config does not.
-
-    With that mismatch the optimizer never stages its main params into the grad buffer, and the
-    param all-gather quantizes whatever the grad buffer holds.
-    """
-    if ddp_config.use_megatron_fsdp:
-        return
-    if (
-        ddp_config.reuse_grad_buf_for_mxfp8_param_ag
-        and not config.reuse_grad_buf_for_mxfp8_param_ag
-    ):
-        raise ValueError(
-            "DistributedDataParallelConfig.reuse_grad_buf_for_mxfp8_param_ag is set but "
-            "OptimizerConfig.reuse_grad_buf_for_mxfp8_param_ag is not; set both."
-        )
-
-
 def _is_trailing_padding_only_shard(
     data_parallel_rank: int, gbuf_local_numel: int, gbuf_world_numel_unpadded: int
 ) -> bool:
@@ -835,7 +816,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.ddp_config = self.model_chunks[0].ddp_config
         for model_chunk in self.model_chunks:
             assert self.ddp_config == model_chunk.ddp_config
-        _check_reuse_grad_buf_config(self.ddp_config, config)
         self.distributed_optimizer_instance_id = distributed_optimizer_instance_id
         self._param_norm_plan = None
         # Retained only between loading-template creation and load_state_dict().
@@ -876,6 +856,17 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # Model grad buffer ranges.
         assert per_model_buffers is not None, "per_model_buffers must be provided"
         self.buffers = list(itertools.chain(*per_model_buffers.values()))
+        if any(buffer.requires_param_staging for buffer in self.buffers):
+            if config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                raise ValueError(
+                    "BF16 parameter staging requires accessible FP32 master weights; this "
+                    "precision-aware optimizer mode keeps its masters inside the optimizer."
+                )
+            if config.overlap_param_gather_with_optimizer_step:
+                raise ValueError(
+                    "BF16 parameter staging does not support "
+                    "overlap_param_gather_with_optimizer_step."
+                )
         self.per_model_buffers = per_model_buffers
         self.data_parallel_group = data_parallel_group
         self.data_parallel_group_gloo = data_parallel_group_gloo
@@ -3166,183 +3157,137 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             copy_group_grads(self.model_float16_groups, self.shard_fp32_from_float16_groups)
             copy_group_grads(self.model_fp32_groups, self.shard_fp32_groups)
 
-    def _copy_main_params_to_model_params(self):
-        """
-        Copy main params to model params.
-
-        Since this step is followed by an all-gather through the DDP's grad
-        buffer, this method is responsible for copying the updated params
-        from the main shards into the correct position in the grad buffer.
-        """
+    def _copy_main_params_to_model_params(
+        self, *, stage_bf16: bool = True, reset_dispatch: bool = True
+    ):
+        """Update native parameter storage and stage buffers that publish from BF16."""
         if self.is_stub_optimizer:
             return
-
         if self.ddp_config.use_megatron_fsdp:
-            # Update Megatron-FSDP's compute weights with optimized main weights.
-            # If using quantized parameters, this will also perform quantization.
             for model_chunk in self.model_chunks:
                 model_chunk.param_and_grad_buffer.copy_main_weights_to_model_weights()
             return
-
-        # When using precision-aware optimizer, main params are held by self.optimizer. It will also
-        # do the work of copying data from main params to model params.
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            # This mode owns both masters and their model copies. Staging formats needing
+            # externally accessible masters were rejected during construction.
             return
 
-        if self.ddp_config.fp8_param_gather:
-            # Grouped quantized tensors expose one logical parameter backed by multiple TE
-            # quantized members. Expand them so quantize_param_shard receives member-aligned
-            # master shards instead of a shard over the grouped wrapper.
-            fp8_params, shard_fp32_from_fp8, shard_offsets_in_fp8 = (
-                self._get_fp8_params_and_shard_fp32_from_fp8()
-            )
-            expanded_fp8_params = []
-            expanded_shard_fp32_from_fp8 = []
-            expanded_shard_offsets_in_fp8 = []
-            for model_param, shard_main_param, start_offset in zip(
-                fp8_params, shard_fp32_from_fp8, shard_offsets_in_fp8
-            ):
-                sub_model_params, sub_shard_main_params, sub_start_offsets = (
-                    self._expand_quantized_param_shard_for_cast(
-                        model_param, shard_main_param, start_offset
-                    )
-                )
-                expanded_fp8_params.extend(sub_model_params)
-                expanded_shard_fp32_from_fp8.extend(sub_shard_main_params)
-                expanded_shard_offsets_in_fp8.extend(sub_start_offsets)
+        if reset_dispatch:
+            # Reject outstanding communication before writing model-backed receive storage.
+            for model_chunk in self.model_chunks:
+                model_chunk.reset_param_sync_dispatch_state()
 
+        fp8_params, masters, offsets = self._get_fp8_params_and_shard_fp32_from_fp8()
+        native_params, native_masters, native_offsets = [], [], []
+        staged_params = {
+            param
+            for buffer in self.buffers
+            if buffer.requires_param_staging
+            for param in buffer.params
+        }
+        for param, master, offset in zip(fp8_params, masters, offsets):
+            if param in staged_params:
+                continue
+            # Native recipes retain their existing partial-shard quantization format.
+            params, main_params, starts = self._expand_quantized_param_shard_for_cast(
+                param, master, offset
+            )
+            native_params.extend(params)
+            native_masters.extend(main_params)
+            native_offsets.extend(starts)
+        if native_params:
             quantize_param_shard(
-                expanded_fp8_params,
-                expanded_shard_fp32_from_fp8,
-                expanded_shard_offsets_in_fp8,
-                self.data_parallel_group,
+                native_params, native_masters, native_offsets, self.data_parallel_group
             )
-        elif self.ddp_config.fp4_param_gather:
-            # Quantize FP32 master shards back to NVFP4 model params (rowwise only)
+        nvfp4_params, nvfp4_masters, nvfp4_offsets = (
+            self._get_nvfp4_params_and_shard_fp32_from_nvfp4()
+        )
+        if nvfp4_params:
             quantize_nvfp4_param_shard(
-                *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(), self.data_parallel_group
+                nvfp4_params, nvfp4_masters, nvfp4_offsets, self.data_parallel_group
             )
-        else:
-            pass
 
-        # Utility method for copying group params.
-        def copy_group_params(shard_main_groups, model_groups):
-            for shard_main_group, model_group in zip(shard_main_groups, model_groups):
-                for shard_main_param, model_param in zip(shard_main_group, model_group):
-
-                    param_range_map = self._get_model_param_range_map(model_param)
-                    world_range = param_range_map["gbuf_world_in_bucket"]
-
-                    assert world_range.size == shard_main_param.nelement()
-
-                    gbuf_index, _, bucket_id = self.model_param_gbuf_map[model_param]
-                    model_param_buffer = self.buffers[gbuf_index].buckets[bucket_id].param_data
-
-                    shard_model_param = model_param_buffer.view(-1)[
-                        world_range.start : world_range.end
-                    ]
-
-                    if self._is_distopt_quantized_param(model_param):
-                        # FP8 params are quantized in the above "quantize_param_shard" function.
+        def copy_group_params(main_groups, model_groups):
+            for main_group, model_group in zip(main_groups, model_groups):
+                for master, param in zip(main_group, model_group):
+                    buffer_index, _, bucket_id = self.model_param_gbuf_map[param]
+                    bucket = self.buffers[buffer_index].buckets[bucket_id]
+                    if bucket.requires_param_staging:
+                        if not stage_bf16:
+                            continue
+                    elif self._is_distopt_quantized_param(param) or is_nvfp4tensor(param):
                         continue
-                    elif is_nvfp4tensor(model_param):
-                        # NVFP4 params are quantized in the above "quantize_nvfp4_param_shard"
-                        # function.
-                        continue
-                    else:
-                        shard_model_param.data.copy_(shard_main_param)
+                    world_range = self._get_model_param_range_map(param)["gbuf_world_in_bucket"]
+                    assert world_range.size == master.nelement()
+                    bucket.param_data.view(-1)[world_range.start : world_range.end].copy_(master)
 
-        # Copy shard groups to model groups.
         copy_group_params(self.shard_fp32_from_float16_groups, self.model_float16_groups)
         copy_group_params(self.shard_fp32_groups, self.model_fp32_groups)
 
+    def _stage_model_params_after_step(self) -> None:
+        # Overlapped BF16 inputs are refreshed after the training loop clears gradients.
+        self._copy_main_params_to_model_params(
+            stage_bf16=not self.ddp_config.overlap_param_gather,
+            reset_dispatch=not self.config.overlap_param_gather_with_optimizer_step,
+        )
+
     @torch.no_grad()
     def prepare_model_params_for_param_sync(self) -> None:
-        """Stage FP32 master shards into DDP param buffers before explicit param sync."""
-        if self.is_stub_optimizer:
+        """Refresh overlapped BF16 inputs after gradient clearing, without clearing again."""
+        if self.is_stub_optimizer or self.ddp_config.use_megatron_fsdp:
             return
-        if not (self.config.reuse_grad_buf_for_mxfp8_param_ag and self.config.overlap_param_gather):
-            return
-
-        for model_chunk in self.model_chunks:
-            model_chunk.zero_grad_buffer()
-        self._copy_main_params_to_param_buffer()
+        if self.ddp_config.overlap_param_gather:
+            self._copy_main_params_to_param_buffer()
 
     @torch.no_grad()
     def _stage_model_params_from_main_params(self) -> None:
-        if self.is_stub_optimizer:
-            return
-        if self.config.reuse_grad_buf_for_mxfp8_param_ag:
-            # MXFP8 reuses the grad buffer for the param all-gather; the quantization
-            # happens after the all-gather, in _post_param_sync.
-            self._copy_main_params_to_param_buffer()
-        else:
-            self._copy_main_params_to_model_params()
+        self._copy_main_params_to_model_params()
 
     @torch.no_grad()
     def quantize_and_sync_model_params_from_main_params(self) -> None:
-        """Re-derive and all-gather the model params (see MegatronOptimizer)."""
+        """Re-derive all model parameters from authoritative masters, then synchronize."""
         if self.is_stub_optimizer:
             return
         self._stage_model_params_from_main_params()
-        # Each rank only owns a shard of the main params, so the full params have to be
-        # gathered. The caller is outside the training loop, so gather synchronously
-        # instead of relying on the next step's overlapped gather.
         for model_chunk in self.model_chunks:
             model_chunk.start_param_sync(force_sync=True)
 
     def _copy_main_params_to_param_buffer(self):
-        """
-        This function is only used for MXFP8 params.
-        Copy FP32 main params directly to param buffer for param all-gather since
-        param buffer is not mapped to model params for MXFP8 case.
+        """Refresh only buffers whose resolved communication format is BF16 staging."""
+        if self.is_stub_optimizer or self.ddp_config.use_megatron_fsdp:
+            return
+        staged_groups = {}
+        # Participation is rank-independent, even when this rank owns only padding in
+        # a bucket. Derive resets from this optimizer's complete buffers, not its masters.
+        for buffer_index, buffer in enumerate(self.buffers):
+            if not buffer.requires_param_staging:
+                continue
+            chunk = self.model_chunks[self.gbuf_idx_to_model_idx_map[buffer_index]]
+            for param in buffer.params:
+                group = chunk.param_to_bucket_group[param]
+                if group.param_gather_handle is None:
+                    staged_groups.setdefault(chunk, set()).add(group)
+        for chunk, groups in staged_groups.items():
+            chunk.reset_param_sync_dispatch_state(bucket_groups=groups)
 
-        In an FP4 model with MXFP8 non-expert params (fp4_param_gather), the NVFP4 params keep
-        their packed param buffer and are quantized from their main params instead.
-        """
-        if self.ddp_config.use_megatron_fsdp:
-            raise NotImplementedError(
-                "_copy_main_params_to_param_buffer not supported for Megatron-FSDP."
-            )
-        if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-            # FusedAdam holds the master weights, so shard_fp32_from_float16_groups is all None.
-            raise NotImplementedError(
-                "reuse_grad_buf_for_mxfp8_param_ag is not supported with the precision-aware "
-                "optimizer in this precision mode (use_precision_aware_optimizer without an "
-                "FP8 recipe other than delayed, non-FP32 main params, or optimizer CPU offload)."
-            )
-        for shard_main_group, model_group in zip(
-            self.shard_fp32_from_float16_groups, self.model_float16_groups
+        for main_groups, model_groups in (
+            (self.shard_fp32_from_float16_groups, self.model_float16_groups),
+            (self.shard_fp32_groups, self.model_fp32_groups),
         ):
-            for shard_main_param, model_param in zip(shard_main_group, model_group):
-                if is_nvfp4tensor(model_param) or self._is_grouped_nvfp4_param(model_param):
-                    # Quantized below.
-                    continue
-                # Get position in param buffer
-                param_range_map = self._get_model_param_range_map(model_param)
-                world_range = param_range_map["gbuf_world_in_bucket"]
-
-                # Get param buffer
-                gbuf_index, _, bucket_id = self.model_param_gbuf_map[model_param]
-                param_buffer = self.buffers[gbuf_index].buckets[bucket_id].param_data
-
-                # Get the correct slice of param buffer
-                shard_param_buffer = param_buffer.view(-1)[world_range.start : world_range.end]
-
-                shard_param_buffer.copy_(shard_main_param)
-
-        if self.ddp_config.fp4_param_gather:
-            # Quantize FP32 master shards back to the NVFP4 model params (rowwise only), whose
-            # packed storage is the param buffer, as _copy_main_params_to_model_params does.
-            quantize_nvfp4_param_shard(
-                *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(), self.data_parallel_group
-            )
-
-        # Staging params into the DDP param buffer invalidates any prior "already
-        # dispatched" state. The next forward pre-hook must run post-sync cleanup,
-        # especially when MXFP8 reuses grad_data as the param AG buffer.
-        for model_chunk in self.model_chunks:
-            model_chunk.reset_param_sync_dispatch_state()
+            for main_group, model_group in zip(main_groups, model_groups):
+                for master, param in zip(main_group, model_group):
+                    buffer_index, _, bucket_id = self.model_param_gbuf_map[param]
+                    bucket = self.buffers[buffer_index].buckets[bucket_id]
+                    if not bucket.requires_param_staging:
+                        continue
+                    chunk = self.model_chunks[self.gbuf_idx_to_model_idx_map[buffer_index]]
+                    group = chunk.param_to_bucket_group[param]
+                    if group.param_gather_handle is not None:
+                        # An explicit force-sync will drain and publish this already-staged
+                        # update. Do not overwrite a collective's live input or output.
+                        continue
+                    world_range = self._get_model_param_range_map(param)["gbuf_world_in_bucket"]
+                    bucket.param_data.view(-1)[world_range.start : world_range.end].copy_(master)
 
     @staticmethod
     def _normalize_state_dict_for_grouped_params(state_dict_flat, model_chunk):
@@ -3609,36 +3554,17 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     continue
                 model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=False)
 
-    @torch.no_grad()
-    def step_with_ready_grads(self) -> bool:
-        """Step the optimizer with ready gradients, return successful.
-        Under the hood, either launch synchronous param all-gathers or get ready to launch
-        asynchorous all-gathers that get overlapped with the next forward pass.
-        """
-        update_successful = super().step_with_ready_grads()
-
-        should_sync_params = not self.ddp_config.overlap_param_gather and not getattr(
-            self, '_defer_param_sync', False
-        )
-        timers = self.config.timers
-        if timers is not None and (self.ddp_config.use_megatron_fsdp or should_sync_params):
-            timers('params-all-gather', log_level=1).start(barrier=self.config.barrier_with_L1_time)
+    def _sync_model_params_after_step(self) -> None:
         if self.ddp_config.use_megatron_fsdp:
-            # Optionally all-gather Megatron-FSDP sharded main weights
-            # early in preparation for the subsequent forward pass.
             for model_chunk in self.model_chunks:
                 model_chunk.start_param_sync()
-        else:
-            # If not overlapping all-gather for parameters, launch synchronous all-gather
-            # communication calls here. If overlapping all-gather for parameters, the following
-            # the first all-gather is launched asynchronously in the next optimizer.zero_grad()
-            # call and subsequent all-gathers are launched in the forward pre-hook.
-            if should_sync_params:
-                # Only sync DistOpt-managed bucket groups so a sibling
-                # LayerWiseDistributedOptimizer's own ``start_param_sync`` call
-                # is not duplicated for the same buckets.
-                self.start_param_sync_for_bucket_group_subset()
-        if timers is not None and (self.ddp_config.use_megatron_fsdp or should_sync_params):
-            timers('params-all-gather').stop()
+        elif not self.ddp_config.overlap_param_gather:
+            self.start_param_sync_for_bucket_group_subset()
 
-        return update_successful
+    @torch.no_grad()
+    def step_with_ready_grads(self) -> bool:
+        """Update masters, then publish unless the enclosing chain owns that phase."""
+        successful = super().step_with_ready_grads()
+        if successful and not getattr(self, '_defer_param_sync', False):
+            self._sync_model_params_after_step()
+        return successful

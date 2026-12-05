@@ -67,6 +67,17 @@ def is_grouped_nvfp4tensor(tensor: torch.Tensor) -> bool:
     return recipe is not None and hasattr(recipe, "nvfp4") and recipe.nvfp4()
 
 
+def validate_grouped_nvfp4_primary_weight(
+    param: torch.Tensor, *, param_name: str = "weight"
+) -> None:
+    """Reject unsupported grouped NVFP4 primary storage at parameter entry points."""
+    if is_grouped_nvfp4tensor(param):
+        raise ValueError(
+            f"{param_name}: NVFP4 primary weights with single grouped weights "
+            "are not supported yet."
+        )
+
+
 def get_nvfp4_rowwise_packed_shape(shape: torch.Size) -> torch.Size:
     """Return packed byte shape for NVFP4 rowwise storage (last dim // 2)."""
     if len(shape) == 0:

@@ -1,9 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""GTP + MXFP8 --fp8-param-gather / --reuse-grad-buf-for-mxfp8-param-ag correctness.
+"""GTP + MXFP8 parameter-gather correctness with automatic receive storage.
 
-Asserts the two MXFP8 param-gather knobs don't change training: a GTP (weight-remat=2) loss
-trajectory with the knobs on must match the same run with them off. Reuses the full DDP +
+Asserts MXFP8 parameter gather does not change training: a GTP (weight-remat=2) loss
+trajectory with parameter gather on must track the reference run. Reuses the full DDP +
 DistributedOptimizer harness from ``test_fp8_param.py::TestFP8Param`` by composition (imported
 under a non-``Test*`` alias so pytest doesn't re-collect it), flipping GTP on via
 ``tensor_parallel_num_weight_shards`` (= tp x gtp_weight_remat_size).
@@ -145,10 +145,6 @@ class _GDPAdamWMuonHarness(_FP8ParamHarness):
         assert args.fp8 is not None
         if gtp_enabled:
             assert native_mxfp8, "GTP with the MXFP8 recipe requires FP8 parameter gather"
-        if native_mxfp8:
-            assert args.reuse_grad_buf_for_mxfp8_param_ag
-        else:
-            assert not args.reuse_grad_buf_for_mxfp8_param_ag
         assert args.muon_scalar_optimizer == "adam"
         assert optimizer.config.decoupled_weight_decay, "Scalar Adam must use AdamW semantics"
 
@@ -237,6 +233,12 @@ class _GDPAdamWMuonHarness(_FP8ParamHarness):
         assert in_proj_buffer.param_dtype == expected_buffer_dtype
         assert out_proj_buffer.param_dtype == expected_buffer_dtype
         assert expert_buffer.param_dtype == expected_buffer_dtype
+        for buffer in (in_proj_buffer, out_proj_buffer, expert_buffer):
+            assert buffer.requires_param_staging == native_mxfp8
+            for bucket in buffer.buckets:
+                assert bucket.param_gather_data.dtype == torch.bfloat16
+                if native_mxfp8:
+                    assert bucket.borrowed_grad_data is not None
         assert (
             in_proj_buffer is not out_proj_buffer
         ), "AdamW GDP in_proj and Muon GDP out_proj require distinct DDP buffers"
@@ -348,7 +350,7 @@ class TestGTPFp8ParamGather:
         A frozen fp8 forward weight (optimizer updates not reaching the native fp8 shard) instead
         leaves fp8 flat while BF16 descends (~1+ gap). dp_overlap=(overlap_param_gather,
         overlap_grad_reduce); the overlap leg exercises the ``_copy_main_params_to_param_buffer``
-        path GTP hooks for --reuse-grad-buf-for-mxfp8-param-ag.
+        BF16 staging path used by GTP parameter-gather hooks.
         """
         tp_size, num_shards, min_gpus = tp_case
         if torch.cuda.device_count() < min_gpus:

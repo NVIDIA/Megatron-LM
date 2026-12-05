@@ -347,8 +347,8 @@ def test_validate_run_at_every_call_site():
     assert not offload_container.ddp.grad_buffer_offload
     offload_container.rl.rl_offload_optimizer_during_inference = True
     offload_container.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
-    with pytest.raises(ValueError, match="parameters share the gradient-buffer storage"):
-        offload_container.validate()
+    # A deprecated flag does not prove aliasing: actual receive storage is resolved by DDP.
+    offload_container.validate()
 
     cuda_graph_container = container(
         rl_offload_optimizer_during_inference=True, rl_training_cuda_graphs=True
@@ -360,10 +360,8 @@ def test_validate_run_at_every_call_site():
     explicit_layout_container.ddp.grad_buffer_offload = True
     explicit_layout_container.validate()
     assert explicit_layout_container.ddp.grad_buffer_offload
-    explicit_layout_container.ddp.fp8_param_gather = True
     explicit_layout_container.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
-    with pytest.raises(ValueError, match="parameters share the gradient-buffer storage"):
-        explicit_layout_container.validate()
+    explicit_layout_container.validate()
     with pytest.raises(ValueError, match="Training requires model.transformer"):
         container(model=TopologyOnlyModelConfig(), rl_training_cuda_graphs=True).validate()
     with pytest.raises(ValueError, match="Training requires model.transformer"):
@@ -506,21 +504,20 @@ def test_ddp_layout_validation_and_finalization(
     assert serialize_value(ddp)["grad_buffer_offload"] == (ddp.grad_buffer_offload)
 
 
-def test_ddp_finalization_rejects_aliasing_before_mutation(run_config):
+def test_ddp_finalization_does_not_infer_aliasing_from_deprecated_flag(run_config):
     from megatron.core.distributed import DistributedDataParallelConfig
 
     run_config.rl = RLConfig(perform_rl_step=True, rl_offload_optimizer_during_inference=True)
-    ddp = DistributedDataParallelConfig(
-        fp8_param_gather=True, reuse_grad_buf_for_mxfp8_param_ag=True
-    )
+    ddp = DistributedDataParallelConfig(reuse_grad_buf_for_mxfp8_param_ag=True)
     run_config.ddp = ddp
     run_config.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
     run_config.train.micro_batch_size = 1
     run_config.train.global_batch_size = 8
     before = dataclasses.asdict(ddp)
-    with pytest.raises(ValueError, match="parameters share the gradient-buffer storage"):
-        run_config.finalize()
+    run_config.validate()
     assert dataclasses.asdict(ddp) == before
+    run_config.finalize()
+    assert ddp.grad_buffer_offload
 
 
 @pytest.mark.parametrize("gather_precision", [None, "fp8", "fp4"])
