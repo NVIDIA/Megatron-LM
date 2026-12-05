@@ -104,6 +104,13 @@ def _rank_string(groups):
     return '_'.join('0' if group is None else str(group.rank()) for group in groups)
 
 
+def _global_rank():
+    """This process's rank in the default group, or 0 without torch.distributed."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_rank()
+    return 0
+
+
 def log_config_to_disk(config, dict_data, prefix='', rank_str='', *, pg_collection=None):
     """
     Encodes the input dict (dict_data) using the JSONEncoderWithMcoreTypes
@@ -111,9 +118,10 @@ def log_config_to_disk(config, dict_data, prefix='', rank_str='', *, pg_collecti
 
     The file name ends in ``rank_str``. By default it is this rank's
     tp_gtp_dp_cp_pp_ep ranks in the groups of ``pg_collection``, the process
-    groups of the model that logs. When ``pg_collection`` is omitted, or does
-    not set all of these groups, the ranks come from the global parallel state;
-    this fallback is deprecated and emits a ``ProcessGroupFallbackWarning``.
+    groups of the model that logs, followed by ``_g`` and the global rank.
+    When ``pg_collection`` is omitted, or does not set all of these groups, the
+    ranks come from the global parallel state; this fallback is deprecated and
+    emits a ``ProcessGroupFallbackWarning``.
     """
     path = get_config_logger_path(config)
     assert path is not None, 'Expected config_logger_dir to be non-empty in config.'
@@ -127,12 +135,16 @@ def log_config_to_disk(config, dict_data, prefix='', rank_str='', *, pg_collecti
         del dict_data['self']
 
     # the caller of the funcion can decide the most informative string
-    # rank_str defaults to '0_0_0_0_0_0' format (tp_gtp_dp_cp_pp_ep ranks)
+    # rank_str defaults to '0_0_0_0_0_0_g0' (tp_gtp_dp_cp_pp_ep ranks, global rank) for a
+    # complete collection, and to '0_0_0_0_0_0' (global tp_gtp_dp_cp_pp_ep ranks) on the fallback
     if rank_str == '':
         groups = {} if pg_collection is None else vars(pg_collection)
         missing = [name for name in _RANK_STRING_GROUPS if name not in groups]
         if not missing:
             rank_str = _rank_string(groups[name] for name in _RANK_STRING_GROUPS)
+            # Group-local ranks repeat across disjoint grids, so the global rank keeps the
+            # dumps of two models in one job apart.
+            rank_str += f'_g{_global_rank()}'
         else:
             # A partial collection could give two processes the same file name, so it falls back
             # to the global ranks too; the warning then names the fields it does not set.
