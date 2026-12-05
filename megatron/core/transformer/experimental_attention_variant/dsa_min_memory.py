@@ -671,9 +671,12 @@ _apply_simplified_input_norm_tile = _apply_indexer_input_norm_tile
 _INDEXER_K_BUILD_CHUNK = 8192
 
 
-def _active_cp_group(pg_collection: Optional[ProcessGroupCollection], query_len: int, key_len: int):
+def _active_cp_group(
+    pg_collection: Optional[ProcessGroupCollection], query_len: int, key_len: int, cp_group=None
+):
     """Return the CP process group when all-gather CP is active, validating the gathered K."""
-    cp_group = getattr(pg_collection, "cp", None)
+    if cp_group is None:
+        cp_group = getattr(pg_collection, "cp", None)
     cp_size = get_pg_size(cp_group)
     if cp_size <= 1:
         return None
@@ -683,6 +686,11 @@ def _active_cp_group(pg_collection: Optional[ProcessGroupCollection], query_len:
             f"local query length ({query_len}) * cp_size ({cp_size})."
         )
     return cp_group
+
+
+def _valid_rows_in_tile(global_q_start: int, tile_len: int, valid_query_len: int) -> int:
+    """Number of leading non-padding query rows in a contiguous global-position tile."""
+    return max(0, min(global_q_start + tile_len, valid_query_len) - global_q_start)
 
 
 def _query_segments(sq_local: int, cp_group) -> Tuple[Tuple[int, int, int], ...]:
@@ -1011,6 +1019,40 @@ def _accumulate_simplified_learned_k_wgrad(
         )
 
 
+def _accumulate_valid_learned_k_wgrad(
+    local_grad_k_linear: torch.Tensor,
+    hidden_states: torch.Tensor,
+    grad_linear_k_weight: torch.Tensor,
+    simplified_input_norm,
+    norm_stats: Optional[torch.Tensor],
+    valid_limit: int,
+    key_len: int,
+    cp_group,
+) -> None:
+    """Accumulate learned-K WGRAD over non-padding positions only."""
+    if valid_limit >= key_len:
+        _accumulate_simplified_learned_k_wgrad(
+            local_grad_k_linear,
+            hidden_states,
+            grad_linear_k_weight,
+            simplified_input_norm,
+            norm_stats,
+        )
+        return
+    for seg_start, seg_end, seg_global in _query_segments(hidden_states.size(0), cp_group):
+        valid_in_seg = _valid_rows_in_tile(seg_global, seg_end - seg_start, valid_limit)
+        if valid_in_seg <= 0:
+            continue
+        seg_slice = slice(seg_start, seg_start + valid_in_seg)
+        _accumulate_simplified_learned_k_wgrad(
+            local_grad_k_linear[seg_slice],
+            hidden_states[seg_slice],
+            grad_linear_k_weight,
+            simplified_input_norm,
+            None if norm_stats is None else norm_stats[seg_slice],
+        )
+
+
 def _simplified_topk_index_tile(
     hidden_states: torch.Tensor,
     key: torch.Tensor,
@@ -1123,11 +1165,14 @@ def _simplified_sparse_forward_impl(
     linear_k_weight: Optional[torch.Tensor] = None,
     full_k_index: Optional[torch.Tensor] = None,
     cp_group=None,
+    valid_query_len: Optional[int] = None,
+    loss_denominator: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     sq, batch_size, num_query_heads, _ = query.shape
     output = value.new_empty((sq, batch_size, num_query_heads, value.size(-1)))
     indexer_loss = query.new_zeros((), dtype=torch.float32)
-    total_positions = batch_size * sq
+    total_positions = batch_size * sq if loss_denominator is None else loss_denominator
+    valid_limit = key.size(0) if valid_query_len is None else valid_query_len
     for q_start, q_end, global_q_start in _iter_query_tiles(sq, query_chunk_size, cp_group):
         global_q_end = global_q_start + (q_end - q_start)
         routing_scores, topk_indices, q_index = _simplified_topk_index_tile(
@@ -1173,17 +1218,19 @@ def _simplified_sparse_forward_impl(
             selected_scores = routing_scores.float()
             if selected_scores_cache is not None:
                 selected_scores_cache.append(selected_scores)
-            indexer_loss = indexer_loss + _indexer_loss_tile(
-                selected_scores,
-                query_tile,
-                key,
-                topk_indices,
-                attention_softmax_scale,
-                loss_coeff,
-                total_positions,
-                global_q_start,
-                pg_collection,
-            )
+            valid_in_tile = _valid_rows_in_tile(global_q_start, q_end - q_start, valid_limit)
+            if valid_in_tile > 0:
+                indexer_loss = indexer_loss + _indexer_loss_tile(
+                    selected_scores[:, :valid_in_tile],
+                    query_tile[:valid_in_tile],
+                    key,
+                    topk_indices[:, :valid_in_tile],
+                    attention_softmax_scale,
+                    loss_coeff,
+                    total_positions,
+                    global_q_start,
+                    pg_collection,
+                )
     return output.reshape(sq, batch_size, num_query_heads * value.size(-1)), indexer_loss
 
 
@@ -1216,12 +1263,17 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
         cache_selected_scores: bool = False,
         cache_indexer_k: bool = False,
         use_triton: bool = True,
+        cp_group=None,
+        valid_query_len: Optional[int] = None,
+        loss_denominator: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run the sparse forward, streaming index scores so the full score matrix is never held."""
         key_chunk_size = _plan_execution(
             query.size(1), query.size(0), key.size(0), use_triton, key_chunk_override=key_chunk_size
         ).routing_key_chunk
-        cp_group = _active_cp_group(pg_collection, query.size(0), key.size(0))
+        active_cp_group = _active_cp_group(
+            pg_collection, query.size(0), key.size(0), cp_group=cp_group
+        )
         routing_topk_cache = [] if cache_routing else None
         selected_scores_cache = [] if cache_selected_scores else None
         with _triton_dispatch_enabled(use_triton):
@@ -1241,7 +1293,7 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                     rotary_interleaved,
                     use_indexer_rope,
                     simplified_input_norm,
-                    cp_group=cp_group,
+                    cp_group=active_cp_group,
                 )
                 output, indexer_loss = _simplified_sparse_forward_impl(
                     query,
@@ -1266,7 +1318,9 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                     selected_scores_cache=selected_scores_cache,
                     linear_k_weight=linear_k_weight,
                     full_k_index=full_k_index,
-                    cp_group=cp_group,
+                    cp_group=active_cp_group,
+                    valid_query_len=valid_query_len,
+                    loss_denominator=loss_denominator,
                 )
 
         # Retaining it costs seq * batch * index_head_dim for the whole span between this
@@ -1286,6 +1340,9 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
         ctx.query_chunk_size = query_chunk_size
         ctx.key_chunk_size = key_chunk_size
         ctx.pg_collection = pg_collection
+        ctx.cp_group = cp_group
+        ctx.valid_query_len = valid_query_len
+        ctx.loss_denominator = loss_denominator
         ctx.rotary_interleaved = rotary_interleaved
         ctx.simplified_input_norm = simplified_input_norm
         ctx.routing_topk_cache = (
@@ -1305,7 +1362,9 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
         )
         full_k_index = cached_k if cached_k.numel() > 0 else None
         sq, batch_size, num_query_heads, _ = query.shape
-        cp_group = _active_cp_group(ctx.pg_collection, sq, key.size(0))
+        cp_group = _active_cp_group(ctx.pg_collection, sq, key.size(0), cp_group=ctx.cp_group)
+        valid_limit = key.size(0) if ctx.valid_query_len is None else ctx.valid_query_len
+        loss_denom = batch_size * sq if ctx.loss_denominator is None else ctx.loss_denominator
         if full_k_index is None:
             # Not retained from the forward, so project it once here for the same reason the
             # forward does: the tile loop below would otherwise reproject the causal prefix per
@@ -1478,13 +1537,17 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                             if grad is not None:
                                 grad_value.add_(grad)
 
-                if compute_loss_grad:
+                valid_in_tile = _valid_rows_in_tile(global_q_start, q_end - q_start, valid_limit)
+                if compute_loss_grad and valid_in_tile > 0:
+                    loss_q_end = q_start + valid_in_tile
+                    loss_global_q_end = global_q_start + valid_in_tile
+                    topk_loss = topk_indices[:, :valid_in_tile]
                     with torch.no_grad():
                         if q_index is None:
-                            q_index = _project_simplified_q_index_tile(
+                            q_index_loss = _project_simplified_q_index_tile(
                                 hidden_states,
                                 q_start,
-                                q_end,
+                                loss_q_end,
                                 linear_q_weight,
                                 ctx.index_head_dim,
                                 ctx.index_rotary_dim,
@@ -1494,45 +1557,45 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                                 ctx.simplified_input_norm,
                                 pos_offset=global_q_start,
                             )
+                        else:
+                            q_index_loss = q_index[:valid_in_tile]
                         # Projected once above, whether it came from ctx or was rebuilt here.
                         selected_score_k_index = full_k_index
                         if ctx.selected_scores_cache is not None:
-                            selected_scores = ctx.selected_scores_cache[chunk_idx]
+                            selected_scores = ctx.selected_scores_cache[chunk_idx][
+                                :, :valid_in_tile
+                            ]
                         elif routing_scores is not None:
                             # Routing just scored these keys; reuse rather than score them again.
-                            selected_scores = routing_scores.float()
+                            selected_scores = routing_scores[:, :valid_in_tile].float()
                         else:
-                            selected_scores = query.new_empty(
-                                topk_indices.shape, dtype=torch.float32
-                            )
+                            selected_scores = query.new_empty(topk_loss.shape, dtype=torch.float32)
                             support_chunk_size = min(
-                                _SIMPLIFIED_LEARNED_K_SUPPORT_CHUNK_SIZE, topk_indices.size(-1)
+                                _SIMPLIFIED_LEARNED_K_SUPPORT_CHUNK_SIZE, topk_loss.size(-1)
                             )
-                            for support_start in range(
-                                0, topk_indices.size(-1), support_chunk_size
-                            ):
+                            for support_start in range(0, topk_loss.size(-1), support_chunk_size):
                                 support_end = min(
-                                    support_start + support_chunk_size, topk_indices.size(-1)
+                                    support_start + support_chunk_size, topk_loss.size(-1)
                                 )
                                 support_slice = slice(support_start, support_end)
                                 selected_scores[:, :, support_slice] = (
                                     _simplified_selected_index_scores(
-                                        q_index,
+                                        q_index_loss,
                                         selected_score_k_index,
-                                        topk_indices[:, :, support_slice].contiguous(),
+                                        topk_loss[:, :, support_slice].contiguous(),
                                         ctx.indexer_score_scale,
                                         global_q_start,
                                     )
                                 )
                         teacher = _teacher_scores_tile(
-                            query[q_start:q_end].detach(),
+                            query[q_start:loss_q_end].detach(),
                             key.detach(),
-                            topk_indices,
+                            topk_loss,
                             ctx.attention_softmax_scale,
                             global_q_start,
                             ctx.pg_collection,
                         )
-                        scale = grad_indexer_loss * (ctx.loss_coeff / (batch_size * sq))
+                        scale = grad_indexer_loss * (ctx.loss_coeff / loss_denom)
                         grad_scores = triton_indexer_loss_grad(selected_scores, teacher, scale)
                         if grad_scores is None:
                             student = torch.nn.functional.softmax(
@@ -1542,24 +1605,24 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                             grad_scores = (
                                 student * alpha.sum(dim=-1, keepdim=True) - alpha
                             ) * scale
-                    grad_q_index = torch.zeros_like(q_index, dtype=torch.float32)
+                    grad_q_index = torch.zeros_like(q_index_loss, dtype=torch.float32)
                     # Bound the FP32 selected-K gradient scratch independently of
                     # top-k. This also keeps learned-K WGRAD memory stable as top-k
                     # is swept during adaptation experiments.
                     support_chunk_size = min(
-                        _SIMPLIFIED_LEARNED_K_SUPPORT_CHUNK_SIZE, topk_indices.size(-1)
+                        _SIMPLIFIED_LEARNED_K_SUPPORT_CHUNK_SIZE, topk_loss.size(-1)
                     )
-                    for support_start in range(0, topk_indices.size(-1), support_chunk_size):
-                        support_end = min(support_start + support_chunk_size, topk_indices.size(-1))
+                    for support_start in range(0, topk_loss.size(-1), support_chunk_size):
+                        support_end = min(support_start + support_chunk_size, topk_loss.size(-1))
                         support_slice = slice(support_start, support_end)
                         selected_k_chunk = _gather_selected_indexer_k(
-                            selected_score_k_index[:, :, 0, :], topk_indices[:, :, support_slice]
+                            selected_score_k_index[:, :, 0, :], topk_loss[:, :, support_slice]
                         )
                         grad_q_chunk, grad_selected_k_chunk = (
                             _simplified_selected_index_scores_backward_qk(
-                                q_index,
+                                q_index_loss,
                                 selected_k_chunk,
-                                topk_indices[:, :, support_slice],
+                                topk_loss[:, :, support_slice],
                                 grad_scores[:, :, support_slice],
                                 ctx.indexer_score_scale,
                                 global_q_start,
@@ -1569,7 +1632,7 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                         if grad_k_linear_sequence is not None:
                             _accumulate_simplified_learned_k_sequence_grad(
                                 grad_selected_k_chunk,
-                                topk_indices[:, :, support_slice],
+                                topk_loss[:, :, support_slice],
                                 grad_k_linear_sequence,
                                 ctx.index_head_dim,
                                 ctx.index_rotary_dim,
@@ -1578,7 +1641,7 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                                 ctx.use_indexer_rope,
                             )
                     positions = torch.arange(
-                        global_q_start, global_q_end, device=query.device, dtype=torch.long
+                        global_q_start, loss_global_q_end, device=query.device, dtype=torch.long
                     )
                     grad_q_linear = _backward_indexer_transform(
                         grad_q_index,
@@ -1589,12 +1652,12 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                         ctx.rotary_interleaved,
                         ctx.use_indexer_rope,
                         False,
-                    ).reshape(q_end - q_start, batch_size, ctx.index_head_dim)
+                    ).reshape(valid_in_tile, batch_size, ctx.index_head_dim)
                     # Match BF16/FP16 linear backward: round the activation-gradient operand,
                     # then accumulate the WGRAD reduction in FP32.
                     grad_q_linear = grad_q_linear.to(dtype=hidden_states.dtype)
                     q_input_tile = _apply_simplified_input_norm_tile(
-                        hidden_states[q_start:q_end], ctx.simplified_input_norm
+                        hidden_states[q_start:loss_q_end], ctx.simplified_input_norm
                     )
                     _accumulate_linear_weight_grad(
                         grad_linear_q_weight, grad_q_linear, q_input_tile
@@ -1604,12 +1667,15 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                 local_grad_k_linear = _reduce_scatter_cp_grad_k(
                     grad_k_linear_sequence, sq, cp_group
                 )
-                _accumulate_simplified_learned_k_wgrad(
+                _accumulate_valid_learned_k_wgrad(
                     local_grad_k_linear,
                     hidden_states,
                     grad_linear_k_weight,
                     ctx.simplified_input_norm,
                     learned_k_norm_stats,
+                    valid_limit,
+                    key.size(0),
+                    cp_group,
                 )
 
             if grad_key_accum is not None:
@@ -1727,9 +1793,14 @@ def _simplified_dense_indexer_kl_loss_impl(
     rotary_interleaved: bool,
     simplified_input_norm,
     cp_group=None,
+    valid_query_len: Optional[int] = None,
+    loss_denominator: Optional[int] = None,
 ) -> torch.Tensor:
     total_kl = query.new_zeros((), dtype=torch.float32)
-    total_positions = query.size(0) * query.size(1)
+    total_positions = (
+        query.size(0) * query.size(1) if loss_denominator is None else loss_denominator
+    )
+    valid_limit = key.size(0) if valid_query_len is None else valid_query_len
     full_k_index = (
         None
         if linear_k_weight is None
@@ -1748,6 +1819,10 @@ def _simplified_dense_indexer_kl_loss_impl(
     for q_start, q_end, global_q_start in _iter_query_tiles(
         query.size(0), query_chunk_size, cp_group
     ):
+        valid_in_tile = _valid_rows_in_tile(global_q_start, q_end - q_start, valid_limit)
+        if valid_in_tile <= 0:
+            continue
+        q_end = q_start + valid_in_tile
         query_tile = query[q_start:q_end]
         k_limit = min(global_q_start + query_tile.size(0), key.size(0))
         q_index = _project_simplified_q_index_tile(
@@ -1844,9 +1919,14 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
         rotary_interleaved: bool,
         simplified_input_norm=None,
         use_triton: bool = True,
+        cp_group=None,
+        valid_query_len: Optional[int] = None,
+        loss_denominator: Optional[int] = None,
     ) -> torch.Tensor:
         """Compute the dense indexer KL loss without materializing the full score matrix."""
-        cp_group = _active_cp_group(pg_collection, query.size(0), key.size(0))
+        active_cp_group = _active_cp_group(
+            pg_collection, query.size(0), key.size(0), cp_group=cp_group
+        )
         with torch.no_grad(), _triton_dispatch_enabled(use_triton):
             loss = _simplified_dense_indexer_kl_loss_impl(
                 query,
@@ -1866,7 +1946,9 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
                 pg_collection,
                 rotary_interleaved,
                 simplified_input_norm,
-                cp_group=cp_group,
+                cp_group=active_cp_group,
+                valid_query_len=valid_query_len,
+                loss_denominator=loss_denominator,
             )
         ctx.save_for_backward(query, key, hidden_states, linear_q_weight, linear_k_weight)
         ctx.index_head_dim = index_head_dim
@@ -1879,6 +1961,9 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
         ctx.query_chunk_size = query_chunk_size
         ctx.key_chunk_size = key_chunk_size
         ctx.pg_collection = pg_collection
+        ctx.cp_group = cp_group
+        ctx.valid_query_len = valid_query_len
+        ctx.loss_denominator = loss_denominator
         ctx.rotary_interleaved = rotary_interleaved
         ctx.simplified_input_norm = simplified_input_norm
         ctx.use_triton = use_triton
@@ -1900,7 +1985,10 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
             or (grad_linear_q_weight is None and grad_linear_k_weight is None)
         ):
             return (None, None, None, grad_linear_q_weight, grad_linear_k_weight) + (None,) * 16
-        cp_group = _active_cp_group(ctx.pg_collection, query.size(0), key.size(0))
+        cp_group = _active_cp_group(
+            ctx.pg_collection, query.size(0), key.size(0), cp_group=ctx.cp_group
+        )
+        valid_limit = key.size(0) if ctx.valid_query_len is None else ctx.valid_query_len
         grad_k_linear_sequence = (
             torch.zeros(
                 (key.size(0), query.size(1), ctx.index_head_dim),
@@ -1910,7 +1998,9 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
             if grad_linear_k_weight is not None
             else None
         )
-        total_positions = query.size(0) * query.size(1)
+        total_positions = (
+            query.size(0) * query.size(1) if ctx.loss_denominator is None else ctx.loss_denominator
+        )
         loss_scale = grad_loss * (ctx.loss_coeff / total_positions)
         with _triton_dispatch_enabled(ctx.use_triton):
             with torch.no_grad():
@@ -1939,7 +2029,11 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
             for q_start, q_end, global_q_start in _iter_query_tiles(
                 query.size(0), ctx.query_chunk_size, cp_group
             ):
-                global_q_end = global_q_start + (q_end - q_start)
+                valid_in_tile = _valid_rows_in_tile(global_q_start, q_end - q_start, valid_limit)
+                if valid_in_tile <= 0:
+                    continue
+                q_end = q_start + valid_in_tile
+                global_q_end = global_q_start + valid_in_tile
                 k_limit = min(global_q_end, key.size(0))
                 query_tile = query[q_start:q_end]
                 with torch.no_grad():
@@ -2098,12 +2192,15 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
                 local_grad_k_linear = _reduce_scatter_cp_grad_k(
                     grad_k_linear_sequence, query.size(0), cp_group
                 )
-                _accumulate_simplified_learned_k_wgrad(
+                _accumulate_valid_learned_k_wgrad(
                     local_grad_k_linear,
                     hidden_states,
                     grad_linear_k_weight,
                     ctx.simplified_input_norm,
                     learned_k_norm_stats,
+                    valid_limit,
+                    key.size(0),
+                    cp_group,
                 )
         return (None, None, None, grad_linear_q_weight, grad_linear_k_weight) + (None,) * 16
 
@@ -2123,6 +2220,7 @@ def dsa_min_memory_gqa_forward_only(
     cache_indexer_k: bool = False,
     use_triton: bool = True,
     simplified_input_norm=None,
+    cp_group=None,
 ) -> torch.Tensor:
     """Run min-memory DSA-GQA for no-grad validation/eval forward passes."""
     if getattr(indexer.config, "dsa_indexer_mode", "standard") == "simplified":
@@ -2137,7 +2235,9 @@ def dsa_min_memory_gqa_forward_only(
         query_chunk_size = plan.query_chunk
         key_chunk_size = plan.routing_key_chunk
         linear_k_weight = _module_weight(indexer.linear_k)
-        cp_group = _active_cp_group(indexer.pg_collection, query.size(0), key.size(0))
+        active_cp_group = _active_cp_group(
+            indexer.pg_collection, query.size(0), key.size(0), cp_group=cp_group
+        )
         with torch.no_grad(), _triton_dispatch_enabled(use_triton):
             # Project once, as the training forward does. Nothing is retained on this path --
             # there is no backward to feed -- so cache_indexer_k has nothing left to decide.
@@ -2150,7 +2250,7 @@ def dsa_min_memory_gqa_forward_only(
                 getattr(indexer.config, "rotary_interleaved", False),
                 use_indexer_rope,
                 simplified_input_norm,
-                cp_group=cp_group,
+                cp_group=active_cp_group,
             )
             output, _ = _simplified_sparse_forward_impl(
                 query,
@@ -2173,7 +2273,7 @@ def dsa_min_memory_gqa_forward_only(
                 simplified_input_norm,
                 linear_k_weight=linear_k_weight,
                 full_k_index=full_k_index,
-                cp_group=cp_group,
+                cp_group=active_cp_group,
             )
         return output
 
@@ -2196,6 +2296,9 @@ def dsa_dense_indexer_loss(
     key_chunk_size: Optional[int] = None,
     use_triton: bool = True,
     simplified_input_norm=None,
+    cp_group=None,
+    valid_query_len: Optional[int] = None,
+    loss_denominator: Optional[int] = None,
 ) -> torch.Tensor:
     """Run tiled dense DSA indexer KL for dense-attention warmup."""
     _plan = _plan_dense_warmup(
@@ -2226,6 +2329,9 @@ def dsa_dense_indexer_loss(
             getattr(indexer.config, "rotary_interleaved", False),
             simplified_input_norm,
             use_triton,
+            cp_group,
+            valid_query_len,
+            loss_denominator,
         )
 
 
@@ -2247,6 +2353,9 @@ def dsa_min_memory_gqa(
     cache_selected_scores: bool = False,
     use_triton: bool = True,
     simplified_input_norm=None,
+    cp_group=None,
+    valid_query_len: Optional[int] = None,
+    loss_denominator: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Run the minimum-activation DSA-GQA training backend."""
     _plan = _plan_execution(
@@ -2282,4 +2391,7 @@ def dsa_min_memory_gqa(
             cache_selected_scores,
             cache_indexer_k,
             use_triton,
+            cp_group,
+            valid_query_len,
+            loss_denominator,
         )
