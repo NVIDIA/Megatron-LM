@@ -1003,6 +1003,28 @@ class TEGroupedMLP(MegatronModule):
                 and not is_grouped_tensor(permuted_local_hidden_states)
                 else []
             )
+            post_probs = None
+            if self.config.deterministic_mode:
+                if output_buffer is not None:
+                    raise RuntimeError(
+                        "deterministic operation-fuser grouped MLP does not support NCCL-EP "
+                        "zero-copy output buffers: probability scaling changes the output storage."
+                    )
+                # moe_combine_bwd_dtype is the wire dtype of the gradient that the NCCL-EP combine
+                # all-to-all sends back in backward. With 'mxfp8' that gradient reaches FC2
+                # already quantized, so no autograd op may sit between FC2 and the combine.
+                if self.config.moe_combine_bwd_dtype != "bf16":
+                    raise RuntimeError(
+                        "deterministic operation-fuser grouped MLP requires "
+                        "moe_combine_bwd_dtype='bf16': FC2 consumes the quantized combine "
+                        "gradient as-is, so probability scaling cannot run after FC2."
+                    )
+                # TE's fused scaled-activation dprob uses atomics. Applying the probabilities
+                # after FC2 gives an ordinary torch reduction. FC2 scales its bias by the same
+                # probabilities, so with unit scales the output is still p * (FC2(act) + bias).
+                # Whether the FC2 bias gradient is deterministic is left to TE to enforce.
+                post_probs = permuted_probs
+                permuted_probs = torch.ones_like(permuted_probs)
             with stash_context, quant_context:
                 # NCCL-EP zero-copy: route the fc2 output (fwd combine reads it one-sided) and the
                 # fc1 dgrad (bwd dispatch scatters it one-sided) into caller-provided symm buffers.
@@ -1025,6 +1047,8 @@ class TEGroupedMLP(MegatronModule):
                     *fc2_extra_inputs,  # FC2 splits and, for bias, its per-token scale
                     **({"op_kwargs": op_kwargs} if op_kwargs else {}),
                 )
+                if post_probs is not None:
+                    output = (output * post_probs.unsqueeze(-1).float()).to(output.dtype)
         output = fused_group_mlp_manager.group_offload(
             output, forced_released_tensors=forced_released_tensors
         )
@@ -1767,6 +1791,38 @@ class InferenceGroupedMLP(TEGroupedMLP):
         self.register_buffer('_fc2_weight', _fc2_weight, persistent=False)
         self._uses_mxfp8_weights = False
 
+    def build_inference_weights(self) -> None:
+        """Build expert stacks once, preserving source storage until copies finish."""
+        if not InferenceMode.is_active():
+            raise RuntimeError("Expert weight preparation requires InferenceMode")
+        if self._concatenated_weights_built:
+            return
+        # Packing happens on the first expert forward, normally during warmup before
+        # CUDA graph capture; later forwards reuse the packed weights. With shortcut
+        # overlap, this first forward runs on the side stream, while the original
+        # weights may have been allocated on the main stream. Rebinding parameters
+        # releases their old storage before the asynchronous packing copies finish.
+        # Without record_stream, a main-stream allocation could reuse and overwrite
+        # that storage while the side stream is still reading it. Protect the source
+        # allocations (both data and scales for MXFP8) until those reads finish;
+        # this delays allocator reuse without synchronizing the two streams.
+        for linear_name, _ in self._EXPERT_WEIGHT_GROUPS:
+            for i in range(self.num_local_experts):
+                weight = getattr(getattr(self, linear_name), f"weight{i}")
+                mxfp8 = self._unwrap_mxfp8_weight(weight)
+                tensors = (mxfp8.data, mxfp8.scale) if mxfp8 is not None else (weight,)
+                for tensor in tensors:
+                    if tensor.is_cuda:
+                        tensor.record_stream(torch.cuda.current_stream(tensor.device))
+        self._build_flashinfer_clamp_limit(self.linear_fc1.weight0.device)
+        if InferenceGroupedMLP._expert_weights_use_mxfp8(self):
+            self._build_concatenated_mxfp8_weights()
+        else:
+            self._build_concatenated_weights()
+            if self._nvfp4_recipe is not None:
+                self._build_flashinfer_nvfp4_weights()
+        self._concatenated_weights_built = True
+
     def _flashinfer_forward(self, hidden_states, routing_map, probs):
         """FlashInfer fused MoE kernel for CUDA-graphed inference iterations."""
         assert HAVE_FLASHINFER, "flashinfer-python is required for FlashInfer forward path."
@@ -1933,15 +1989,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
             return super().forward(permuted_local_hidden_states, tokens_per_expert, permuted_probs)
 
         # Lazily build concatenated weights on first forward (after checkpoint load)
-        if not self._concatenated_weights_built:
-            self._build_flashinfer_clamp_limit(permuted_local_hidden_states.device)
-            if InferenceGroupedMLP._expert_weights_use_mxfp8(self):
-                self._build_concatenated_mxfp8_weights()
-            else:
-                self._build_concatenated_weights()
-                if self._nvfp4_recipe is not None:
-                    self._build_flashinfer_nvfp4_weights()
-            self._concatenated_weights_built = True
+        self.build_inference_weights()
 
         if self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER:
             assert routing_map is not None, "routing_map is required for FlashInfer forward pass."

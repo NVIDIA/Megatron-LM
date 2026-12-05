@@ -27,7 +27,7 @@ For EAGLE, set `--export-algorithm eagle` and provide `--export-eagle-algorithm`
 the resulting model stored in `${MLM_MODEL_SAVE}` will have randomly initialized draft model weights.
 
 ```
-python examples/post_training/modelopt/convert_model.py \
+python examples/post_training/modelopt/convert_speculative.py \
     --export-algorithm eagle \
     --export-eagle-algorithm eagle3 \
     --load ${MLM_MODEL_CKPT} --save ${MLM_MODEL_SAVE} ${MLM_EXTRA_ARGS}
@@ -67,11 +67,12 @@ python examples/post_training/modelopt/finetune.py \
 ### Export Checkpoint
 
 Last, we export the Medusa heads or EAGLE module so that it can be deployed on runtime framework (i.e., TensorRT-LLM).
+They are exported with ModelOpt's deprecated `export_mcore_gpt_to_hf` at TP=1.
 
 ```sh
 python examples/post_training/modelopt/export.py \
     --export-dir ${CKPT_DIR} \
-    -export-extra-modules \
+    --export-extra-modules \
     --load ${MLM_QUANT_SAVE} ${MLM_EXTRA_ARGS}
 ```
 

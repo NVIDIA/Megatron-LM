@@ -248,6 +248,9 @@ async def test_frontend_process_exposes_sampling_config_and_stops_client(monkeyp
         def listen(self, backlog):
             pass
 
+        def detach(self):
+            return 23
+
         def close(self):
             captured["listener_closed"] = True
 
@@ -292,7 +295,7 @@ async def test_frontend_process_exposes_sampling_config_and_stops_client(monkeyp
     assert app_config["default_top_k"] == 5
     assert app_config["eval_mode"] is True
     assert captured["hypercorn_config"].bind == ["fd://23"]
-    assert captured["listener_closed"] is True
+    assert "listener_closed" not in captured
 
 
 @pytest.mark.asyncio
