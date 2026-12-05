@@ -30,19 +30,16 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_model
 
 
-def _placements(placement=Shard(0)) -> Placements:
-    return Placements(
-        dp_axes=[0], parameter=[placement], gradient=[placement], optimizer=[placement]
-    )
-
-
-def _hsdp_placements() -> Placements:
-    return Placements(
-        dp_axes=[0, 1],
-        parameter=[Replicate(), Shard(0)],
-        gradient=[Partial("avg"), Shard(0)],
-        optimizer=[Replicate(), Shard(0)],
-    )
+_SHARDED = Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
+_REPLICATED = Placements(
+    dp_axes=[0], parameter=[Replicate()], gradient=[Replicate()], optimizer=[Replicate()]
+)
+_HSDP = Placements(
+    dp_axes=[0, 1],
+    parameter=[Replicate(), Shard(0)],
+    gradient=[Partial("avg"), Shard(0)],
+    optimizer=[Replicate(), Shard(0)],
+)
 
 
 def test_mixed_group_enables_wgrad_fusion(distributed_setup):
@@ -53,7 +50,7 @@ def test_mixed_group_enables_wgrad_fusion(distributed_setup):
         te.Linear(32, 16, device=device, fuse_wgrad_accumulation=False),
     )
     with fully_shard_context(FsdpContext(device=device)):
-        fully_shard(model, mesh=mesh, placements=_placements())
+        fully_shard(model, mesh=mesh, placements=_SHARDED)
 
     (group,) = model.parameter_groups
     assert group.fuse_wgrad_accumulation
@@ -65,7 +62,7 @@ def test_frozen_fused_linear_computes_input_grad(distributed_setup):
     frozen = te.Linear(16, 16, device=device, fuse_wgrad_accumulation=True)
     frozen.requires_grad_(False)
     with fully_shard_context(FsdpContext(device=device)):
-        fully_shard(frozen, mesh=mesh, placements=_placements())
+        fully_shard(frozen, mesh=mesh, placements=_SHARDED)
 
     (group,) = frozen.parameter_groups
     assert group.fuse_wgrad_accumulation
@@ -101,7 +98,7 @@ def test_fused_wgrad_losses_match_unfused(distributed_setup, num_microbatches, s
         )
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
-                fully_shard(layer, mesh=mesh, placements=_placements(), grad_scale=0.5)
+                fully_shard(layer, mesh=mesh, placements=_SHARDED, grad_scale=0.5)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
         fully_shard_optimizer(optimizer)
         return train_model(
@@ -131,7 +128,7 @@ def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
             te.Linear(32, 16, device=device, fuse_wgrad_accumulation=False),
         )
         with fully_shard_context(FsdpContext(device=device)) as context:
-            fully_shard(model, mesh=mesh, placements=_placements(), grad_scale=0.5)
+            fully_shard(model, mesh=mesh, placements=_SHARDED, grad_scale=0.5)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
         fully_shard_optimizer(optimizer)
         return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
@@ -142,32 +139,21 @@ def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
 
 
 @pytest.mark.parametrize("use_reentrant", [False, True])
-def test_checkpointed_fused_wgrad_matches_unfused(distributed_setup, use_reentrant):
-    class CheckpointFirstLayer(nn.Sequential):
-        def forward(self, x):
-            return self[1](checkpoint(self[0], x, use_reentrant=use_reentrant))
-
+def test_checkpointed_fused_wgrad(distributed_setup, use_reentrant):
     device = distributed_setup.device
-    world_size = distributed_setup.world_size
-    mesh = init_device_mesh(device.type, (world_size,))
-    microbatches = _make_microbatches(distributed_setup, 3)
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    layer = te.LayerNormLinear(16, 32, eps=0, bias=False, device=device, fuse_wgrad_accumulation=True)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(layer, mesh=mesh, placements=_SHARDED, grad_scale=0.5)
 
-    def run_training(*, fuse):
-        torch.manual_seed(1234)
-        model = CheckpointFirstLayer(
-            te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
-            te.Linear(32, 16, device=device, fuse_wgrad_accumulation=fuse),
-        )
-        with fully_shard_context(FsdpContext(device=device)) as context:
-            for layer in model:
-                fully_shard(layer, mesh=mesh, placements=_placements(), grad_scale=0.5)
-        optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
-        fully_shard_optimizer(optimizer)
-        return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
+    # Mean zero and unit variance make LayerNorm preserve this input exactly with eps=0.
+    x = torch.tensor([[-1.0, 1.0] * 8], device=device, requires_grad=True)
+    checkpoint(layer, x, use_reentrant=use_reentrant).sum().backward()
 
-    unfused_losses = run_training(fuse=False)
-    fused_losses = run_training(fuse=True)
-    torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
+    # Summing the outputs gives every weight row the normalized input, scaled by MFSDP.
+    grad = layer.weight.grad.to_local().reshape(-1, 16)
+    expected = (0.5 * x.detach()).expand_as(grad)
+    torch.testing.assert_close(grad, expected, rtol=0, atol=0)
 
 
 def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
@@ -186,7 +172,7 @@ def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
         )
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
-                fully_shard(layer, mesh=mesh, placements=_hsdp_placements(), grad_scale=0.5)
+                fully_shard(layer, mesh=mesh, placements=_HSDP, grad_scale=0.5)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
         fully_shard_optimizer(optimizer)
         return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
@@ -211,7 +197,7 @@ def test_fused_wgrad_without_inner_reduction_matches_unfused(distributed_setup, 
         )
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
-                fully_shard(layer, mesh=mesh, placements=_hsdp_placements(), grad_scale=0.5)
+                fully_shard(layer, mesh=mesh, placements=_HSDP, grad_scale=0.5)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
         fully_shard_optimizer(optimizer)
         return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
@@ -221,8 +207,8 @@ def test_fused_wgrad_without_inner_reduction_matches_unfused(distributed_setup, 
     torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("placement", [Shard(0), Replicate()], ids=["sharded", "replicated"])
-def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placement):
+@pytest.mark.parametrize("placements", [_SHARDED, _REPLICATED], ids=["sharded", "replicated"])
+def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placements):
     """TE writes a delayed fused wgrad in backward_dw() into the buffer prepared before backward."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
@@ -239,7 +225,7 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placement):
         fuse_wgrad_accumulation=True,
     )
     with fully_shard_context(FsdpContext(device=device)) as context:
-        fully_shard(layer, mesh=mesh, placements=_placements(placement), grad_scale=0.5)
+        fully_shard(layer, mesh=mesh, placements=placements, grad_scale=0.5)
     # backward_dw() runs after autograd's end-of-backward callback, so the caller finishes
     # gradient sync. A reduction that ran before backward_dw() would change the gradient.
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
@@ -261,7 +247,7 @@ def test_fused_wgrad_accumulates_across_shared_layer_uses(distributed_setup):
     nn.init.eye_(layer.weight)
     runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
     with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
-        fully_shard(layer, mesh=mesh, placements=_placements(Replicate()))
+        fully_shard(layer, mesh=mesh, placements=_REPLICATED)
 
     x = torch.ones(1, 16, device=device)
     layer(layer(x)).sum().backward()
@@ -275,7 +261,7 @@ def test_fused_wgrad_accumulates_across_backward_calls(distributed_setup):
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     layer = te.Linear(16, 16, bias=False, device=device, fuse_wgrad_accumulation=True)
     with fully_shard_context(FsdpContext(device=device)):
-        fully_shard(layer, mesh=mesh, placements=_placements(Replicate()), grad_scale=0.5)
+        fully_shard(layer, mesh=mesh, placements=_REPLICATED, grad_scale=0.5)
 
     # With summed outputs, each weight receives the input value times grad_scale.
     layer(torch.full((1, 16), 2.0, device=device)).sum().backward()
@@ -305,25 +291,27 @@ def test_fused_wgrad_buffer_is_allocated_one_module_ahead(
     policy = SchedulePolicy(backward_prefetch_size=backward_prefetch_size)
     with fully_shard_context(FsdpContext(device=device)):
         for unit in (*model, model):
-            fully_shard(unit, mesh=mesh, placements=_placements(), schedule_policy=policy)
+            fully_shard(unit, mesh=mesh, placements=_SHARDED, schedule_policy=policy)
 
-    def allocated() -> list[int]:
-        return [
-            index
-            for index, layer in enumerate(model)
-            if any(group.partial_grad is not None for group in layer.parameter_groups)
-        ]
+    groups = []
+    for layer in model:
+        (group,) = layer.parameter_groups
+        groups.append(group)
 
-    # Registered after fully_shard(), so these run after MFSDP's own backward pre-hooks.
-    seen = {}
-    for index, layer in enumerate(model):
-        layer.register_full_backward_pre_hook(
-            lambda _module, _grad_output, index=index: seen.update({index: allocated()})
-        )
-    model(torch.randn(4, 16, device=distributed_setup.device)).square().mean().backward()
+    def check_buffers(*live_layers):
+        def pre_hook(_module, _grad_output):
+            for index, group in enumerate(groups):
+                assert (group.partial_grad is not None) == (index in live_layers)
 
-    assert seen == {2: [1, 2], 1: [0, 1], 0: [0]}
-    assert allocated() == []
+        return pre_hook
+
+    # Backward runs 2 -> 1 -> 0. Each layer prepares the next layer's buffer.
+    model[2].register_full_backward_pre_hook(check_buffers(2, 1))
+    model[1].register_full_backward_pre_hook(check_buffers(1, 0))
+    model[0].register_full_backward_pre_hook(check_buffers(0))
+    model(torch.randn(4, 16, device=device)).sum().backward()
+
+    assert all(group.partial_grad is None for group in groups)
 
 
 @pytest.mark.parametrize(
@@ -351,7 +339,7 @@ def test_fused_wgrad_waits_for_its_buffer_to_be_zeroed(
     policy = RuntimePolicy(overlap_allgather_reduction=overlap_allgather_reduction)
     with fully_shard_context(FsdpContext(device=device, runtime_policy=policy)) as context:
         for unit in (layer, model):
-            fully_shard(unit, mesh=mesh, placements=_placements())
+            fully_shard(unit, mesh=mesh, placements=_SHARDED)
 
     def delay_zeroing(_module, _grad_output):
         with torch.cuda.stream(context.inner_reduction_stream):
