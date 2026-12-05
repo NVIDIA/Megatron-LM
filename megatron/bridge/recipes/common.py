@@ -77,6 +77,7 @@ def _pretrain_common() -> PretrainConfigContainer:
             grad_reduce_in_fp32=True,
             overlap_grad_reduce=True,
             average_in_collective=True,
+            data_parallel_sharding_strategy="optim_grads_params",
         ),
         data=DataConfig(
             dataset=GPTDatasetConfig(
