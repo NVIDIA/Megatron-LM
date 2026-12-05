@@ -660,6 +660,7 @@ def test_shared_rank_predicate_reads_the_registered_model_config(monkeypatch):
                     sequence_packing_scheduler="dp_balanced",
                     pipeline_model_parallel_layout="layout",
                     mtp_num_layers=2,
+                    virtual_pipeline_model_parallel_size=None,
                 )
             )
         ),
@@ -677,6 +678,8 @@ def test_shared_rank_predicate_reads_the_registered_model_config(monkeypatch):
                 "sequence_packing_scheduler": "dp_balanced",
                 "pipeline_model_parallel_layout": "layout",
                 "mtp_num_layers": 2,
+                # Without a virtual pipeline the predicate passes a size of 1, not None.
+                "vp_size": 1,
             },
         )
     ]

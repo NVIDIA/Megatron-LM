@@ -1470,6 +1470,18 @@ def pretrain(
     train_state = get_train_state()
     timers = get_timers()
 
+    # initialize_megatron built the global parallel grid; from here on the model takes its
+    # process groups from this one collection. The training and
+    # evaluation schedules keep the caller's pg_collection/p2p_communicator pair, so a default
+    # run leaves the schedules on their own defaults.
+    schedule_pg_collection = pg_collection
+    if pg_collection is None:
+        pg_collection = (
+            initialized_pg_collection
+            if isinstance(initialized_pg_collection, ProcessGroupCollection)
+            else ProcessGroupCollection.use_mpu_process_groups()
+        )
+
     if tensor_metric_observer is None and cfg_container.logger.tensor_metrics:
         from .tensor_metrics.observer import build_tensor_metric_observer
 
@@ -1507,10 +1519,8 @@ def pretrain(
             else next(iter(pg_collection))
         )
         warmup_tp_group = warmup_pg_collection.tp
-    elif pg_collection is not None:
-        warmup_tp_group = pg_collection.tp
     else:
-        warmup_tp_group = mpu.get_tensor_model_parallel_group()
+        warmup_tp_group = pg_collection.tp
     warmup_training_kernels(
         cfg_container.model,
         warmup_tp_group,
@@ -1750,11 +1760,7 @@ def pretrain(
             model_provider_func=model_provider,
             checkpointing_context=checkpointing_context,
             cfg_container=cfg_container,
-            pg_collection=(
-                model_pg_collection
-                if model_pg_collection is not None
-                else ProcessGroupCollection.use_mpu_process_groups()
-            ),
+            pg_collection=model_pg_collection,
         )
     timers('model-and-optimizer-setup').stop()
     print_datetime('after model, optimizer, and learning rate ' 'scheduler are built')
@@ -1840,7 +1846,7 @@ def pretrain(
             process_non_loss_data_func=process_non_loss_data_func,
             config=model_cfg,
             non_loss_data_func=non_loss_data_func,
-            pg_collection=pg_collection,
+            pg_collection=schedule_pg_collection,
             p2p_communicator=p2p_communicator,
             callback_manager=callback_manager,
             is_test=False,
@@ -1903,7 +1909,7 @@ def pretrain(
                     next_train_iterator=next_train_iterator,
                     run_eval=run_eval,
                     p2p_communicator=p2p_communicator,
-                    pg_collection=pg_collection,
+                    pg_collection=schedule_pg_collection,
                     callback_manager=callback_manager,
                     tensor_metric_observer=tensor_metric_observer,
                     run_train_loop_without_updates=run_train_loop_without_updates,
@@ -1977,7 +1983,7 @@ def pretrain(
             verbose=True,
             write_to_tensorboard=not cfg_container.validation.skip_train,
             non_loss_data_func=non_loss_data_func,
-            pg_collection=pg_collection,
+            pg_collection=schedule_pg_collection,
             p2p_communicator=p2p_communicator,
             callback_manager=callback_manager,
             is_test=True,
@@ -2053,8 +2059,9 @@ def wrap_model_chunks_with_ddp(
         DP: The DDP class to construct (``DistributedDataParallel`` or an FSDP
             variant).
         pg_collection: Optional :class:`ProcessGroupCollection`. When provided,
-            forwarded to both standard DDP and FSDP variants, and used to source
-            DP world sizes for layout computation.
+            forwarded to standard DDP and Megatron-FSDP, used to pick the DP x CP group
+            Torch FSDP2 shards over, and used to source DP world sizes for layout
+            computation.
         bucket_sizes: Optional per-chunk bucket size override; defaults to
             ``[ddp_config.bucket_size] * len(model_chunks)``.
         disable_bucketing_per_chunk: Optional per-chunk disable_bucketing flag;
@@ -2148,9 +2155,15 @@ def wrap_model_chunks_with_ddp(
             model_chunks, per_chunk_layouts, disable_bucketing_per_chunk
         ):
             chunk_kwargs = {}
-            # TorchFSDP takes process_group, not pg_collection.
-            if pg_collection is not None and not (HAVE_FSDP2 and DP is torch_FSDP):
-                chunk_kwargs["pg_collection"] = pg_collection
+            if pg_collection is not None:
+                if HAVE_FSDP2 and DP is torch_FSDP:
+                    # TorchFSDP takes the one group it shards over: DP x CP, including the
+                    # GTP-remat axis when the collection has one.
+                    chunk_kwargs["process_group"] = (
+                        pg_collection.dp_cp_gtp_remat or pg_collection.dp_cp
+                    )
+                else:
+                    chunk_kwargs["pg_collection"] = pg_collection
             if layout is not None:
                 chunk_kwargs["full_param_layout"] = layout
             wrapped.append(
@@ -2413,7 +2426,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
                 layer_wise_param_layout=cfg.optimizer.layer_wise_param_layout,
                 DP=DP,
-                pg_collection=pg_collection if ddp_config.use_megatron_fsdp else None,
+                pg_collection=pg_collection,
                 bucket_sizes=per_chunk_bucket_sizes,
                 disable_bucketing_per_chunk=per_chunk_disable_bucketing,
             )
@@ -2663,6 +2676,9 @@ def setup_model_and_optimizer(
             model,
             config_overrides=optim_cfg_overrides,
             use_gloo_process_groups=cfg.dist.use_gloo_process_groups,
+            # Without Gloo groups the optimizer takes its groups from the collection. With them
+            # it still builds every group, the Gloo ones included, from parallel_state.
+            pg_collection=None if cfg.dist.use_gloo_process_groups else pg_collection,
             dump_param_to_param_group_map=cfg.logger.dump_param_to_param_group_map,
         )
         opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
@@ -3106,10 +3122,11 @@ def train_step(
 ):
     """Single training step.
 
-    pg_collection: optional carrier forwarded to the schedule for the cross-grid case; None
-        preserves the default behavior. Reductions source per-rank groups from the model.
-    p2p_communicator: optional communicator forwarded to the schedule for cross-grid P2P; None
-        preserves the default behavior.
+    pg_collection: process groups forwarded to the schedule: the model's collection, or a
+        multi-module collection for the cross-grid case. None makes the schedule use the global
+        parallel state. Reductions source per-rank groups from the model.
+    p2p_communicator: pipeline communicator forwarded to the schedule; the pipelined schedules
+        take it together with pg_collection.
     tensor_metric_observer: optional callback invoked after backward and immediately before the
         optimizer step. The callback sees finalized but not necessarily unscaled gradients.
         Observers exposing `observe_forward_backward` also receive a context around the
@@ -4478,6 +4495,20 @@ def checkpoint_and_decide_exit(
     return False
 
 
+def _get_forward_backward_func(pg_collection, config):
+    """Select the schedule for the process groups the training loop runs on.
+
+    A single-model collection selects by its pipeline group and the model's virtual-pipeline
+    size, and a multi-module collection selects the cross-grid schedule. Without a collection,
+    the schedule follows the global parallel state.
+    """
+    if isinstance(pg_collection, ProcessGroupCollection):
+        return get_forward_backward_func(
+            pp_size=pg_collection.pp.size(), vp_size=config.virtual_pipeline_model_parallel_size
+        )
+    return get_forward_backward_func(schedule_pg_collection=pg_collection)
+
+
 def is_batch_size_transition(
     num_microbatches: int, global_batch_size: int, has_step_batch_size_schedule: bool
 ) -> bool:
@@ -4519,10 +4550,11 @@ def train(
         current_iterator, a rollout source rebuilds it on its own schedule.
     run_eval(prefix=, iteration=, verbose=, write_to_tensorboard=): callback that runs
         validation at the eval points.
-    p2p_communicator: optional communicator forwarded to the schedule for cross-grid P2P; None
-        preserves the default behavior.
-    pg_collection: optional carrier forwarded to the schedule for the cross-grid case; None
-        preserves the default behavior.
+    p2p_communicator: pipeline communicator forwarded to the schedule; the pipelined schedules
+        take it together with pg_collection.
+    pg_collection: process groups that select the schedule and are forwarded to it: the model's
+        collection, or a multi-module collection for the cross-grid case. None selects and runs
+        the schedule on the global parallel state.
     tensor_metric_observer: optional callback forwarded to each training step.
     run_train_loop_without_updates: take no optimizer steps.
     suppress_microbatch_rampup_handling: skip the automatic checkpoint on mid-loop microbatch
@@ -4600,6 +4632,12 @@ def train(
         model_module.train()
 
     model_pg_collection = get_attr_wrapped_model(model[0], "pg_collection")
+    # The parameter norm of a multi-module model sums over every module's grid.
+    params_norm_pg_collection = (
+        pg_collection
+        if isinstance(pg_collection, MultiModuleProcessGroupCollection)
+        else model_pg_collection
+    )
 
     # Tracking loss.
     total_loss_dict = {}
@@ -4720,9 +4758,7 @@ def train(
     eval_duration = 0.0
     eval_iterations = 0
     # Wrap forward_backward_func for Full iteration CUDA graph
-    forward_backward_func = get_forward_backward_func(
-        schedule_pg_collection=pg_collection
-    )
+    forward_backward_func = _get_forward_backward_func(pg_collection, config)
     if cfg.model.transformer.cuda_graph_impl == "full_iteration":
         forward_backward_func = FullCudaGraphWrapper(
             forward_backward_func,
@@ -4831,6 +4867,7 @@ def train(
             seq_length=sequence_length,
             micro_batch_size=cfg.train.micro_batch_size,
             optimizers=[optimizer],
+            pg_collection=model_pg_collection,
         )
 
     # OTel: everything above in train() (the preamble: weight-hash check, sniff
@@ -5228,7 +5265,9 @@ def train(
                 # (~1.5s cold on the first iteration, ~10ms steady). Kept as a real
                 # cost span (it stalls the critical path), unlike passive monitors.
                 with _otel_managed_span('step', 'megatron.train.params_norm', is_goodput_span=True):
-                    params_norm = calc_params_l2_norm(model, pg_collection=pg_collection)
+                    params_norm = calc_params_l2_norm(
+                        model, pg_collection=params_norm_pg_collection
+                    )
             if optimizer is not None:
                 learning_rate = get_canonical_lr_for_logging(optimizer.param_groups)
             else:
@@ -5478,7 +5517,7 @@ def evaluate(
     eval_num_microbatches = eval_batch_size // (
         eval_micro_batch_size * cfg.get_batch_parallel_size()
     )
-    forward_backward_func = get_forward_backward_func(schedule_pg_collection=pg_collection)
+    forward_backward_func = _get_forward_backward_func(pg_collection, config)
     # Reductions source per-rank groups from the model (encoder rank -> encoder groups).
     eval_pgc = get_attr_wrapped_model(model[0], "pg_collection")
     if eval_pgc is None:

@@ -171,6 +171,10 @@ def build_inference_pg_collection(
         # *training* GTP layout and build a GTP-sharded inference model.
         gtp_remat=gtp_remat_group,
         expt_gtp_remat=expt_gtp_remat_group,
+        # With GTP_remat off, the data-parallel groups that include GTP_remat peers are the
+        # replicate groups. SelfAttention's test-mode consistency check reads dp_gtp_remat.
+        dp_gtp_remat=dp_group,
+        dp_cp_gtp_remat=dp_cp_group,
     )
 
 
