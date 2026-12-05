@@ -1445,6 +1445,107 @@ def test_optimizer_reload_model_params():
             )
 
 
+def test_distributed_optimizer_can_defer_main_param_initialization():
+    Utils.initialize_model_parallel()
+    try:
+        ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
+        transformer_config = TransformerConfig(num_attention_heads=1, num_layers=1)
+        torch.manual_seed(0)
+        x = torch.randn(2, 3, 32, 32, device="cuda", dtype=torch.bfloat16)
+        for defer_initialization in (False, True):
+            torch.manual_seed(0)
+            model = DistributedDataParallel(transformer_config, ddp_config, Net().bfloat16().cuda())
+            for param in model.parameters():
+                param.tensor_model_parallel = True
+                param.partition_dim = 0
+                param.partition_stride = 2
+                param.gtp_replica_group = torch.distributed.group.WORLD
+                param.shared = True
+
+            optimizer_config = OptimizerConfig(
+                optimizer='adam',
+                lr=0.01,
+                bf16=True,
+                use_distributed_optimizer=True,
+                defer_main_param_initialization=defer_initialization,
+            )
+            optim = get_megatron_optimizer(optimizer_config, [model])
+            optimizer_params = [param for group in optim.param_groups for param in group['params']]
+            model_main_params = {}
+            for name, param in model.named_parameters():
+                main_param = param.main_param
+                if main_param is None:
+                    continue
+                assert main_param.numel() > 0
+                assert main_param.dtype == torch.float32
+                assert main_param.is_cuda
+                assert main_param.device == param.device
+                assert main_param.tensor_model_parallel is True
+                assert main_param.partition_dim == 0
+                assert main_param.partition_stride == 2
+                assert main_param.gtp_replica_group is torch.distributed.group.WORLD
+                assert main_param.shared is True
+                model_main_params[name] = main_param
+
+            assert sorted(map(id, optimizer_params)) == sorted(map(id, model_main_params.values()))
+            if not defer_initialization:
+                assert any(param.untyped_storage().nbytes() > 0 for param in optimizer_params)
+                initial_main_params = {
+                    name: param.detach().clone() for name, param in model_main_params.items()
+                }
+            else:
+                assert all(param.untyped_storage().nbytes() == 0 for param in optimizer_params)
+                assert {name: param.shape for name, param in model_main_params.items()} == {
+                    name: param.shape for name, param in initial_main_params.items()
+                }
+                with torch.no_grad():
+                    for name, main_param in model_main_params.items():
+                        src = initial_main_params[name]
+                        main_param.untyped_storage().resize_(src.untyped_storage().nbytes())
+                        main_param.copy_(src)
+
+            with torch.backends.cudnn.flags(enabled=True, deterministic=True):
+                model(x).float().sum().backward()
+            model.finish_grad_sync()
+            update_successful, _, _ = optim.step()
+            assert update_successful
+
+            if not defer_initialization:
+                eager_model_params = {
+                    name: param.detach().clone() for name, param in model.named_parameters()
+                }
+                eager_main_params = {
+                    name: param.detach().clone() for name, param in model_main_params.items()
+                }
+            else:
+                torch.testing.assert_close(
+                    dict(model.named_parameters()), eager_model_params, rtol=0, atol=0
+                )
+                torch.testing.assert_close(model_main_params, eager_main_params, rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    ('invalid_option', 'invalid_value'),
+    [
+        ('use_distributed_optimizer', False),
+        ('use_layer_wise_distributed_optimizer', True),
+        ('use_precision_aware_optimizer', True),
+        ('optimizer_cpu_offload', True),
+    ],
+)
+def test_defer_main_param_initialization_config_validation(invalid_option, invalid_value):
+    config = OptimizerConfig(
+        bf16=True, use_distributed_optimizer=True, defer_main_param_initialization=True
+    )
+    config.validate()
+
+    setattr(config, invalid_option, invalid_value)
+    with pytest.raises(ValueError, match=f'defer_main_param_initialization.*{invalid_option}'):
+        config.validate()
+
+
 def test_distributed_optimizer_synthesizes_fused_qkv_down_weight_for_state_dict_matching():
     if not is_te_min_version("1.10.0"):
         pytest.skip("Requires TE >= 1.10.0")
