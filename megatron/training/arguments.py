@@ -1096,6 +1096,10 @@ def validate_args(args, defaults={}):
             "all-gather reuses the gradient buffer."
         )
 
+    if args.nccl_ub and args.use_megatron_fsdp and args.expert_model_parallel_size > 1 \
+        and not args.disable_symmetric_registration:
+        raise NotImplementedError('NCCL userbuffer registration is currently not supported with expert parallelism')
+
     # Parameters dtype.
     args.params_dtype = torch.float
     if args.fp16:
