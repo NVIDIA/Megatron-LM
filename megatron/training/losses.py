@@ -96,6 +96,7 @@ def build_loss_func(cfg: "PretrainConfigContainer") -> LossFunction:
             kd_loss_alpha=load_cfg.loss_alpha,
             ignore_errors=load_cfg.ignore_errors,
             ignore_hash=load_cfg.ignore_hash,
+            cp_layout=cfg.model.transformer.global_cp_layout,
         )
     elif cfg.distillation is not None:
         from megatron.post_training.loss_func import loss_func as modelopt_loss

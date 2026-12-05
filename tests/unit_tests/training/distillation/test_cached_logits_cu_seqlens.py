@@ -117,24 +117,42 @@ def _load_args(monkeypatch, *, sft: bool, num_samples: int):
 # ---------------------------------------------------------------------------
 
 
-def test_teacher_tar_dataset_document_aware_cp_reslicing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cp_layout", ["zigzag", "contiguous"])
+@pytest.mark.parametrize("idm", [False, True])
+def test_teacher_tar_dataset_document_aware_cp_reslicing(tmp_path, monkeypatch, cp_layout, idm):
     seq_len = 16
     cp_size = 2
-    cu_seqlens_padded = torch.tensor([[0, seq_len]])  # one sample, single document
+    cu_seqlens_padded = torch.tensor([[0, 7 if idm else 8, seq_len]])
     _write_v2_shard(tmp_path, num_samples=1, seq_len=seq_len, cu_seqlens_padded=cu_seqlens_padded)
-    _load_args(monkeypatch, sft=True, num_samples=1)
+    _load_args(monkeypatch, sft=not idm, num_samples=1)
+    cached_logits_loss.get_run_config().data.dataset.inter_document_masking = idm
 
     full = torch.arange(seq_len).float().view(seq_len, 1, 1)
     for cp_rank in range(cp_size):
         dataset = make_teacher_tar_dataset(
-            str(tmp_path), cp_rank=cp_rank, cp_size=cp_size, dp_rank=0, dp_size=1, ignore_hash=True
+            str(tmp_path),
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            dp_rank=0,
+            dp_size=1,
+            ignore_hash=True,
+            cp_layout=cp_layout,
         )
         loaded = list(dataset)
         assert len(loaded) == 1
         _, values_list, _ = loaded[0]
         assert len(values_list) == 1
 
-        expected = slice_tensor_for_cp_rank(full, cp_rank, cp_size, cu_seqlens=cu_seqlens_padded[0])
+        expected_ids = (
+            list(range(cp_rank * 8, (cp_rank + 1) * 8))
+            if cp_layout == "contiguous"
+            else (
+                ([0, 1, 2, 3, 12, 13, 14, 15] if cp_rank == 0 else list(range(4, 12)))
+                if idm
+                else ([0, 1, 6, 7, 8, 9, 14, 15] if cp_rank == 0 else [2, 3, 4, 5, 10, 11, 12, 13])
+            )
+        )
+        expected = full[expected_ids]
         assert torch.equal(values_list[0], expected)
 
 

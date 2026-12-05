@@ -45,6 +45,7 @@ def _bare_saver(cp_size=1, tp_rank=0, tp_size=1, dp_rank=0, dp_size=1):
     saver.tp_size = tp_size
     saver.cp_rank = 0
     saver.cp_size = cp_size
+    saver.cp_layout = "zigzag"
     saver.dp_rank = dp_rank
     saver.dp_size = dp_size
     saver._micro_batch_size = 1
@@ -104,6 +105,26 @@ def test_gather_full_cp_microbatch_cp_size_one_passes_through_ignoring_cu_seqlen
     out_values, out_indices = saver._gather_full_cp_microbatch(values, indices, cu_seqlens)
     assert out_values is values
     assert out_indices is indices
+
+
+def test_idm_saver_reassembles_fixed_row_despite_document_metadata(monkeypatch):
+    saver = _bare_saver(cp_size=2)
+    saver.cp_sequence_balancing = True
+    saver.cp_group = object()
+    saver._cp_dst_rank_global = 0
+    full = torch.arange(8).reshape(8, 1, 1)
+    shards = [full[[0, 1, 6, 7]], full[[2, 3, 4, 5]]]
+
+    def gather(tensor, output, **kwargs):
+        for destination, value in zip(output, shards):
+            destination.copy_(value)
+
+    monkeypatch.setattr(logits_saver.dist, "gather", gather)
+    values, indices = saver._gather_full_cp_microbatch(
+        shards[0], shards[0], torch.tensor([[0, 3, 8]])
+    )
+    assert torch.equal(values, full)
+    assert torch.equal(indices, full)
 
 
 # ---------------------------------------------------------------------------

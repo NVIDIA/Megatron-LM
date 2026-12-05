@@ -19,6 +19,7 @@ def _config(offline=None):
     return SimpleNamespace(
         offline_distillation=offline,
         distillation=None,
+        model=SimpleNamespace(transformer=SimpleNamespace(global_cp_layout='zigzag')),
         rerun_state_machine=SimpleNamespace(
             check_for_nan_in_loss=False, check_for_spiky_loss=False, spiky_loss_factor=10
         ),
@@ -56,7 +57,8 @@ def test_plain_and_teacher_save_work_without_modelopt(monkeypatch):
         assert loss.item() == 5 and tokens.item() == 2
 
 
-def test_caller_owns_and_reuses_offline_reader(monkeypatch):
+@pytest.mark.parametrize('cp_layout', ['zigzag', 'contiguous'])
+def test_caller_owns_and_reuses_offline_reader(monkeypatch, cp_layout):
     from megatron.training import distillation
 
     readers = []
@@ -74,6 +76,7 @@ def test_caller_owns_and_reuses_offline_reader(monkeypatch):
     monkeypatch.setattr(distillation, 'LossFuncCallable', Reader)
     load = LogitsLoadConfig(directory='/cache', loss_alpha=0.7, decode_threads=2)
     cfg = _config(OfflineDistillationConfig(student_load=load))
+    cfg.model.transformer.global_cp_layout = cp_layout
     model = torch.nn.Linear(1, 1)
     original_attributes = set(vars(model))
     original_config = set(vars(cfg))
@@ -88,6 +91,7 @@ def test_caller_owns_and_reuses_offline_reader(monkeypatch):
         kd_loss_alpha=0.7,
         ignore_errors=False,
         ignore_hash=False,
+        cp_layout=cp_layout,
     )
     assert set(vars(model)) == original_attributes
     assert set(vars(cfg)) == original_config

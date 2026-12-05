@@ -1125,7 +1125,14 @@ class TestTEWrappers:
 
         cp_group = parallel_state.get_context_parallel_group()
         assert cp_group.size() == 1
-        runtime_cp1 = PackedSeqParams(qkv_format="sbhd", cp_group=cp_group, local_cp_size=1)
+        runtime_cp1 = PackedSeqParams(
+            qkv_format="sbhd",
+            cp_group=cp_group,
+            local_cp_size=1,
+            cp_partition_mode="contiguous",
+            cp_layout_views=None,
+            cp_sequence_balancing=True,  # MCore-only metadata must never reach TE's API.
+        )
         assert module.cp_group is None
         reference = None
 

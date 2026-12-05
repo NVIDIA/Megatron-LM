@@ -181,7 +181,10 @@ def test_dynamic_context_parallelism_fails_before_allocation(hf_config):
         config.finalize()
 
 
-@pytest.mark.parametrize("field", ["attention_cp_layout", "linear_cp_layout"])
+@pytest.mark.parametrize(
+    "field",
+    ["attention_cp_layout", "linear_cp_layout", "linear_attention_cp_layout", "global_cp_layout"],
+)
 def test_contiguous_context_parallel_layouts_fail_before_allocation(hf_config, field):
     """The wrapper selects each CP rank's tokens in the zigzag split."""
     config = MuseSparkBridge().hf_config_to_model_config(hf_config)
@@ -191,6 +194,17 @@ def test_contiguous_context_parallel_layouts_fail_before_allocation(hf_config, f
         setattr(config.transformer, name, value)
     with pytest.raises(ValueError, match="zigzag"):
         config.finalize()
+
+
+def test_default_zigzag_context_parallelism_reaches_hybrid_finalize(hf_config):
+    config = MuseSparkBridge().hf_config_to_model_config(hf_config)
+    config.transformer.context_parallel_size = 2
+    with patch(
+        "megatron.bridge.models.hybrid.model_config.BridgeHybridModelConfig.finalize"
+    ) as finalize:
+        config.finalize()
+    finalize.assert_called_once()
+    assert config.transformer.global_cp_layout == "zigzag"
 
 
 def test_top1_routing_fails_before_allocation(hf_config):

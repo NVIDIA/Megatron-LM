@@ -71,6 +71,7 @@ def _make_gdn_variant_stub(backend: str, *, deterministic_mode: bool = False) ->
             deterministic_mode=deterministic_mode,
             gdn_kernel_backend=backend,
             gdn_pre_gated_delta_rule_fusion=False,
+            linear_cp_mode="headwise",
             linear_key_head_dim=64,
             linear_value_head_dim=64,
         ),
