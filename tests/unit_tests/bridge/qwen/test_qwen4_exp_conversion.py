@@ -19,6 +19,8 @@
 """Toy Qwen4-Exp checkpoints through the Megatron builders: HF logits, gradients and export."""
 
 import glob
+import importlib
+import inspect
 import os
 import re
 
@@ -91,6 +93,21 @@ HF_QWEN4_EXP_TOY_MODEL_CONFIG = {
 }
 TOLERANCE = 2e-2
 IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, VISION_START_TOKEN_ID, VISION_END_TOKEN_ID = 250, 251, 252, 253
+
+
+@pytest.fixture(autouse=True)
+def _reference_gated_delta_rule_in_pytorch(monkeypatch):
+    """Run the Transformers reference's Gated DeltaNet with its PyTorch implementation.
+
+    Transformers binds FLA's kernels when FLA is installed, and recent FLA refuses the gated
+    backward on Hopper with Triton >= 3.4 unless tilelang is installed. The PyTorch path keeps
+    the FP32 reference independent of the FLA installation.
+    """
+    modeling = importlib.import_module(transformers.Qwen4ExpForCausalLM.__module__)
+    for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule"):
+        reference = inspect.unwrap(getattr(modeling, name))
+        assert reference.__module__ == modeling.__name__, reference
+        monkeypatch.setattr(modeling, name, reference)
 
 
 def _give_signal(model: torch.nn.Module) -> None:
