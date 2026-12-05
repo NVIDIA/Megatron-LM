@@ -48,6 +48,25 @@ def _mixed_magnitudes(shape, seed):
     return (x * torch.logspace(-4, 4, shape[-1], device="cuda")).bfloat16()
 
 
+@pytest.mark.parametrize("tp", [3, 4, 8])
+def test_ordered_fold_adds_in_rank_order_and_replays(tp):
+    """The fold adds rank 0 first. In fp32, 1 + 2**24 rounds to 2**24, so the rank-order sum of
+    (1, 2**24, -2**24, 0, ...) is 0, where any order that adds the large terms first gives 1.
+    add_rn_f32 keeps the compiler from reordering the chain."""
+    parts = torch.zeros(tp, 8192, dtype=torch.float32, device="cuda")
+    parts[0] = 1.0
+    parts[1] = 2.0**24
+    parts[2] = -(2.0**24)
+    out, _ = assert_replays_bit_exact(
+        lambda p: orr.ordered_fold(p),
+        (parts,),
+        backward=False,
+        contention=True,
+        what=f"ordered_fold rank order [{tp} partials]",
+    )
+    assert torch.equal(out["out"], torch.zeros(8192, device="cuda"))
+
+
 class TestOrderedReduceKernels:
     def setup_method(self, method):
         self._tp = None
