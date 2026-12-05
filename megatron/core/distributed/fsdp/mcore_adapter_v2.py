@@ -255,6 +255,11 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 gradient=[axis.gradient],
                 optimizer=[axis.optimizer],
             )
+        # Tiny dense units (e.g. a lone norm weight) keep replicated compute weights: an
+        # all-gather of a few KiB still synchronizes the whole data-parallel group.
+        replicated_dense_placements = replace(
+            dense_placements, parameter=[Replicate()] * len(dense_placements.parameter)
+        )
         expert_dp_mesh, expert_placements = _build_expert_mesh_and_placements(
             config, ddp_config, pg_collection, device_type
         )
@@ -300,10 +305,16 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 is_expert = isinstance(submodule, (TEGroupedMLP, SequentialMLP))
                 if config.init_model_with_meta_device:
                     _materialize_owned_meta_modules(submodule, device)
+                placements = expert_placements if is_expert else dense_placements
+                if not is_expert and (
+                    collector.owned_parameter_numel(submodule)
+                    < ddp_config.megatron_fsdp_min_sharded_unit_size
+                ):
+                    placements = replicated_dense_placements
                 fully_shard(
                     submodule,
                     mesh=expert_dp_mesh if is_expert else dp_mesh,
-                    placements=expert_placements if is_expert else dense_placements,
+                    placements=placements,
                     grad_scale=expert_grad_scale if is_expert else dense_grad_scale,
                     schedule_policy=replace(
                         schedule_policy,
