@@ -19,6 +19,7 @@ from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridg
 from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
 from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
+from megatron.bridge.models.exaone.exaone_moe.exaone_moe_bridge import ExaoneMoeBridge
 from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge
 from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge
