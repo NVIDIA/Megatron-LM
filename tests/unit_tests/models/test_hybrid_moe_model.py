@@ -171,6 +171,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "gdp_backend": "cudnn",
     "gdp_checkpoint_every_n_tokens": 192,
     "gdp_g_clamp_value": None,
+    "gdp_batch_invariant_block_size": 16,
     "gdp_num_householder": 3,
     "gtp_remat_opt_in_modules": [],
     "gtp_weight_remat_size": 1,
