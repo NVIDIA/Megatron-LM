@@ -1373,7 +1373,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "among scores tied at the top-k cutoff, so steps are bit-exact only in deterministic or "
         "batch-invariant mode, where every row takes FlashInfer's deterministic ragged top-k "
         "(ties toward smaller positions) over dense scores; the replay covers tied scores, "
-        "windowed prefill score buffers, eager and CUDA-graph replay.",
+        "windowed prefill score buffers, eager and CUDA-graph replay. In batch-invariant mode "
+        "the trtllm-gen decode attention runs on enough rows that no row's keys are split "
+        "across CTAs, so a decode row gives the same bits at any batch size (tested).",
     ),
     # ---------------------------------------------------------------- DeepSeek sparse attention (TileLang)
     KernelEntry(
