@@ -1173,6 +1173,50 @@ class TestMoEModules:
             what=f"TopKRouter[{balancing}, hash={hash_routing}]",
         )
 
+    def test_topk_router_shared_prefix_replays(self):
+        """A shared-prefix pack weighs the z-loss, the load-balancing loss and the expert-bias
+        counts of a row by the segments that read it: 49 for a reused row of the head here."""
+        self._init()
+        seeded()
+        config = _moe_config(
+            num_moe_experts=64,
+            moe_router_topk=8,
+            moe_router_score_function="sigmoid",
+            moe_router_enable_expert_bias=True,
+            moe_z_loss_coeff=1e-3,
+        )
+        router = TopKRouter(
+            config, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
+        ).cuda()
+        router.set_layer_number(0)
+        head, reused, dependents, dependent = 2048, 1536, 48, 128
+        tokens = head + dependents * dependent
+        bounds = torch.tensor([0, *range(head, tokens + 1, dependent)], device="cuda").int()
+        packed = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=bounds,
+            cu_seqlens_kv=bounds,
+            seq_prefix=torch.tensor([-1] + [0] * dependents, device="cuda", dtype=torch.int32),
+            seq_prefix_len=torch.tensor(
+                [0] + [reused] * dependents, device="cuda", dtype=torch.int32
+            ),
+            seq_prefix_halo=1,
+        )
+        hidden = torch.randn(tokens, 1, 1024, device="cuda", dtype=torch.bfloat16)
+        replays = 3
+        assert_module_replays_bit_exact(
+            router,
+            {"input": hidden.requires_grad_(), "packed_seq_params": packed},
+            replays=replays,
+            contention=True,
+            what="TopKRouter[shared prefix]",
+        )
+        # Every forward counts each token of the flat pack once for each of its experts.
+        flat_tokens = head + dependents * (reused + dependent)
+        counted = replays * config.moe_router_topk * flat_tokens
+        assert int(router.local_tokens_per_expert.sum()) == counted
+        moe_utils.get_moe_metrics_tracker().clear()
+
     def test_topk_router_per_token_loss_replays_and_captures(self):
         """seq_aux_loss with per-token-loss scaling replays bit-exactly and its scale tensor can
         be created inside CUDA graph capture (a pageable H2D copy there fails the capture)."""
