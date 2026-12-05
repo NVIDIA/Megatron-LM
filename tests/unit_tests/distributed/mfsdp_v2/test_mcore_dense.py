@@ -2,6 +2,7 @@
 
 """Dense MCore adapter and optimizer integration tests for MFSDP v2."""
 
+from collections.abc import Callable
 from dataclasses import replace
 
 import pytest
@@ -661,18 +662,24 @@ def test_delayed_wgrad_matches_immediate(
         for _ in range(5)
     ]
 
-    def train(layer, delayed_wgrad_compute=None):
-        model = FullyShardedDataParallel(
+    ddp_config = DistributedDataParallelConfig(
+        use_megatron_fsdp=True,
+        megatron_fsdp_version=2,
+        use_distributed_optimizer=False,
+        data_parallel_sharding_strategy="optim_grads_params",
+    )
+    immediate_model, delayed_model = (
+        FullyShardedDataParallel(
             config=config,
-            ddp_config=DistributedDataParallelConfig(
-                use_megatron_fsdp=True,
-                megatron_fsdp_version=2,
-                use_distributed_optimizer=False,
-                data_parallel_sharding_strategy="optim_grads_params",
-            ),
+            ddp_config=ddp_config,
             module=layer,
             pg_collection=process_group_collection,
         )
+        for layer in (immediate_layer, delayed_layer)
+    )
+    sharded_weight = delayed_layer.weight
+
+    def train(model, delayed_wgrad_compute: Callable[[], None] | None = None):
         optimizer = get_megatron_optimizer(
             OptimizerConfig(
                 optimizer="adam",
@@ -686,7 +693,7 @@ def test_delayed_wgrad_matches_immediate(
             ),
             [model],
         )
-        optimizer.reload_model_params()
+
         losses = []
         for microbatches in batches:
             microbatch_iterator = iter(microbatches)
@@ -714,9 +721,11 @@ def test_delayed_wgrad_matches_immediate(
         # Delayed wgrad needs the full parameter binding, but not its weight storage.
         assert delayed_layer.weight.untyped_storage().nbytes() == 0
         delayed_layer.backward_dw()
+        # Check the binding before finish_grad_sync() can restore it.
+        assert delayed_layer.weight is sharded_weight
 
-    immediate_losses = train(immediate_layer)
-    delayed_losses = train(delayed_layer, backward_dw)
+    immediate_losses = train(immediate_model)
+    delayed_losses = train(delayed_model, backward_dw)
     torch.testing.assert_close(delayed_losses, immediate_losses, rtol=0, atol=0)
 
 
