@@ -489,6 +489,7 @@ _ENGINE_OWNED_FIELDS = {
     "num_tokens_total",
     "streaming",
     "do_kv_handoff",
+    "is_greedy",
 }
 _EVERY_FIELD_REQUEST = {
     "seed": 42,
