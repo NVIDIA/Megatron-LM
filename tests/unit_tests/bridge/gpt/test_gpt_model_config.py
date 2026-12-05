@@ -17,6 +17,7 @@
 
 """Unit tests for the builder-backed GPT model configs."""
 
+import copy
 import re
 from dataclasses import fields
 
@@ -90,10 +91,26 @@ def test_flat_assignment_routes_to_declared_field_owner() -> None:
     assert config.transformer.hidden_size == 256
     assert "hidden_size" not in config.__dict__
     assert config.rotary_base == 500_000
-    assert "rotary_base" in config.__dict__
+    assert config.as_dict()["rotary_base"] == 500_000
 
     with pytest.raises(AttributeError, match="declares a field"):
         config.phantom_override = True
+
+
+def test_deepcopy_keeps_nested_rotary_edits_of_an_mla_transformer() -> None:
+    config = BridgeGPTModelConfig(
+        transformer=_mla_transformer(rotary_base=50_000.0, rotary_percent=0.5),
+        vocab_size=256,
+        seq_length=128,
+        position_embedding_type="rope",
+    )
+    config.transformer.rotary_base = 60_000.0
+    config.transformer.rotary_percent = 0.25
+
+    copied = copy.deepcopy(config)
+
+    assert (copied.rotary_base, copied.rotary_percent) == (60_000.0, 0.25)
+    assert (copied.transformer.rotary_base, copied.transformer.rotary_percent) == (60_000.0, 0.25)
 
 
 def test_model_config_round_trip_restores_runtime_activation() -> None:

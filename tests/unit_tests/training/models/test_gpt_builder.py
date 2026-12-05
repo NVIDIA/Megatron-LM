@@ -1,5 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+import copy
+import dataclasses
 import inspect
 import sys
 from unittest.mock import Mock, call, patch
@@ -39,6 +41,22 @@ def _make_gpt_config(**kwargs):
     defaults = dict(transformer=_make_transformer(), vocab_size=32000)
     defaults.update(kwargs)
     return GPTModelConfig(**defaults)
+
+
+def _make_mla_transformer(**kwargs):
+    defaults = dict(
+        num_layers=2,
+        hidden_size=12,
+        num_attention_heads=4,
+        use_cpu_initialization=True,
+        q_lora_rank=32,
+        kv_lora_rank=32,
+        qk_head_dim=128,
+        v_head_dim=128,
+        qk_pos_emb_head_dim=64,
+    )
+    defaults.update(kwargs)
+    return MLATransformerConfig(**defaults)
 
 
 def _make_dispatch_config(**transformer_kwargs):
@@ -413,6 +431,72 @@ class TestGPTModelConfigSetAttr:
         GPTModelConfig(transformer=mla, vocab_size=32000, rotary_base=500000, rotary_percent=0.5)
         assert mla.rotary_base == 500000
         assert mla.rotary_percent == 0.5
+
+    def test_default_rotary_fields_keep_the_mla_values(self):
+        """Wrapping an MLA config must not reset its rotary settings to the outer defaults."""
+        mla = _make_mla_transformer(rotary_base=50000.0, rotary_percent=0.5)
+        config = GPTModelConfig(transformer=mla, vocab_size=32000)
+        assert (mla.rotary_base, mla.rotary_percent) == (50000.0, 0.5)
+        assert (config.rotary_base, config.rotary_percent) == (50000.0, 0.5)
+
+    def test_rotary_fields_view_the_mla_values(self):
+        mla = _make_mla_transformer(rotary_base=50000.0)
+        config = GPTModelConfig(transformer=mla, vocab_size=32000)
+        mla.rotary_base = 60000.0
+        assert config.rotary_base == 60000.0
+        config.rotary_base = 10000  # An explicit assignment of the default still reaches MLA.
+        assert mla.rotary_base == 10000
+
+    def test_round_trip_keeps_the_mla_rotary_values(self):
+        mla = _make_mla_transformer(rotary_base=50000.0, rotary_percent=0.5)
+        data = GPTModelConfig(transformer=mla, vocab_size=32000).as_dict()
+        # Only the MLA entry records the values, so a saved config has one place to edit them.
+        assert "rotary_base" not in data and "rotary_percent" not in data
+        assert (data["transformer"]["rotary_base"], data["transformer"]["rotary_percent"]) == (
+            50000.0,
+            0.5,
+        )
+        restored = GPTModelConfig.from_dict(data).transformer
+        assert (restored.rotary_base, restored.rotary_percent) == (50000.0, 0.5)
+
+    def test_replace_applies_explicit_rotary_values(self):
+        """Explicit values reach MLA even when they equal the outer defaults."""
+        config = GPTModelConfig(
+            transformer=_make_mla_transformer(rotary_base=50000.0, rotary_percent=0.5),
+            vocab_size=32000,
+        )
+        replaced = dataclasses.replace(config, rotary_base=10000, rotary_percent=1.0)
+        assert (replaced.rotary_base, replaced.rotary_percent) == (10000, 1.0)
+        assert (replaced.transformer.rotary_base, replaced.transformer.rotary_percent) == (
+            10000,
+            1.0,
+        )
+
+    def test_copies_keep_nested_rotary_edits(self):
+        config = GPTModelConfig(
+            transformer=_make_mla_transformer(rotary_base=50000.0), vocab_size=32000
+        )
+        config.transformer.rotary_base, config.transformer.rotary_percent = 60000.0, 0.25
+        # Copiers that reassign every instance attribute must not restore an outdated outer value.
+        reassigned = object.__new__(GPTModelConfig)
+        for name, value in vars(config).items():
+            object.__setattr__(reassigned, name, copy.deepcopy(value))
+        for copied in (copy.deepcopy(config), reassigned):
+            assert (copied.rotary_base, copied.rotary_percent) == (60000.0, 0.25)
+            assert (copied.transformer.rotary_base, copied.transformer.rotary_percent) == (
+                60000.0,
+                0.25,
+            )
+
+    def test_rotary_fields_without_mla_are_outer_fields(self):
+        config = _make_gpt_config()
+        assert (config.rotary_base, config.rotary_percent) == (10000, 1.0)
+        config.rotary_base = 500000
+        assert not hasattr(config.transformer, "rotary_base")
+        assert config.as_dict()["rotary_base"] == 500000
+        assert copy.deepcopy(config).rotary_base == 500000
+        config.rotary_base = None  # None selects the default.
+        assert config.rotary_base == 10000
 
 
 class TestGPTModelConfigFinalize:
