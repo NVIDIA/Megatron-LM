@@ -31,6 +31,7 @@ from megatron.core.ops.loss.cross_entropy import vocab_parallel_cross_entropy
 from megatron.core.ops.loss.fused_cross_entropy import fused_vocab_parallel_cross_entropy
 from megatron.core.ops.norm.torch_norm import L2Norm, WrappedTorchNorm
 from megatron.core.transformer.attention import Attention
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import set_batch_invariant_mode
 from megatron.core.transformer.utils import erf_gelu, gelu_impl
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
@@ -107,6 +108,11 @@ GATED_CASES = {
     "weighted_clamped_quick_geglu": lambda: (
         lambda x, b, w: weighted_bias_quick_geglu_impl(x, b, w, clamp_value=10.0),
         (_act((TOKENS, 2 * FFN)), None, _weights(TOKENS)),
+    ),
+    # Bias is added before the clamps, so this exercises the add + clamp + kernel backward chain.
+    "weighted_clamped_quick_geglu_bias": lambda: (
+        lambda x, b, w: weighted_bias_quick_geglu_impl(x, b, w, clamp_value=10.0),
+        (_act((TOKENS, 2 * FFN)), _act((2 * FFN,)), _weights(TOKENS)),
     ),
     "bias_gelu": lambda: (bias_gelu_impl, (_act((TOKENS, FFN)), _act((FFN,)))),
     "weighted_squared_relu": lambda: (
@@ -368,6 +374,20 @@ class TestFusedCrossEntropy:
         )
         assert grads["in[0]"].dtype == dtype
 
+    def test_fused_vocab_parallel_cross_entropy_batch_invariant_replays(self):
+        """Batch-invariant mode: fixed-order vocab-shard sum and the ordered TP fold."""
+        seeded()
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        logits = _act((TOKENS, 32768), dtype=torch.float32)
+        target = torch.randint(0, 32768 * tp_group.size(), (TOKENS,), device="cuda")
+        with set_batch_invariant_mode(True):
+            assert_replays_bit_exact(
+                lambda l, t: fused_vocab_parallel_cross_entropy(l, t, tp_group),
+                (logits, target),
+                replays=3,
+                what="fused_vocab_parallel_cross_entropy (batch-invariant)",
+            )
+
     @staticmethod
     def _peak_bytes(fn, logits, target):
         """Peak allocation of one forward + backward beyond what is live before it."""
@@ -431,3 +451,63 @@ def test_dsv4_q_rms_norm_replays(dtype, layout):
     assert_replays_bit_exact(
         lambda q: _q_rms_norm(q, 1e-6), (q,), replays=3, contention=True, what="_q_rms_norm"
     )
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("layout", ["contiguous", "transposed"])
+@pytest.mark.parametrize("dim", [128, 576])
+def test_dsv4_q_rms_norm_grad_mode_parity(dtype, layout, dim):
+    """Deterministic query norm preserves forward bytes when AOTAutograd saves intermediates."""
+    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
+        _q_rms_norm_deterministic,
+    )
+
+    seeded()
+    torch.compiler.reset()
+    try:
+        q = (
+            _act((16, 2, 4, dim), dtype=dtype)
+            if layout == "contiguous"
+            else _act((2, 16, 4, dim), dtype=dtype).transpose(0, 1)
+        )
+        grad = torch.randn_like(q)
+        outputs, gradients = [], []
+        for grad_enabled in (False, True, False, True):
+            with torch.set_grad_enabled(grad_enabled):
+                output = _q_rms_norm_deterministic(q, 1e-5)
+            outputs.append(output.detach().clone())
+            if grad_enabled:
+                (dq,) = torch.autograd.grad(output, q, grad)
+                gradients.append(dq)
+        assert all(torch.isfinite(output).all() for output in outputs)
+        assert all(torch.isfinite(dq).all() for dq in gradients)
+        for output in outputs[1:]:
+            assert torch.equal(
+                outputs[0].contiguous().view(torch.uint8), output.contiguous().view(torch.uint8)
+            ), "grad mode changed deterministic query norm bytes"
+        assert torch.equal(
+            gradients[0].contiguous().view(torch.uint8), gradients[1].contiguous().view(torch.uint8)
+        ), "deterministic query norm gradients changed across replays"
+    finally:
+        torch.compiler.reset()
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("grad_enabled", [False, True])
+def test_dsv4_q_rms_norm_fp32_uses_eager_operators(monkeypatch, grad_enabled):
+    """FP32 must not re-enter the compiler path that differs across grad modes on H100."""
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as dsv4,
+    )
+
+    def unexpected_compilation(*args, **kwargs):
+        raise AssertionError("Deterministic FP32 query norm must not use the compiled path")
+
+    monkeypatch.setattr(dsv4, "_q_rms_norm_deterministic_compiled", unexpected_compilation)
+    q = _act((2, 3, 128), dtype=torch.float32)
+    with torch.set_grad_enabled(grad_enabled):
+        actual = dsv4._q_rms_norm_deterministic(q, 1e-5)
+        expected = dsv4._q_rms_norm_impl(q, 1e-5)
+    assert torch.equal(actual, expected)
+    assert actual.requires_grad == grad_enabled

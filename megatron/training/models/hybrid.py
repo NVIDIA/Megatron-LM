@@ -15,6 +15,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     wide_residual_hybrid_inference_stack_spec,
     wide_residual_hybrid_stack_spec,
+    with_norm_backend,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
@@ -143,9 +144,16 @@ def _check_modelopt_spec_supported(use_wide_residual: bool) -> None:
 
 
 def resolve_hybrid_stack_spec(model_config: HybridModelConfig) -> ModuleSpec:
-    """Return the configured stack spec, or the default one for the transformer config."""
+    """Return the configured stack spec, or the default one for the transformer config.
+
+    ``rmsnorm_impl`` chooses the norm backend of the returned spec (``with_norm_backend``).
+    """
+    norm_backend = model_config.transformer.rmsnorm_impl
     if model_config.hybrid_stack_spec is not None:
-        return model_config.hybrid_stack_spec
+        return with_norm_backend(model_config.hybrid_stack_spec, norm_backend)
+    modelopt = model_config.transformations is not None or model_config.restore_modelopt_state
+    if norm_backend != "te" and modelopt:
+        raise ValueError("rmsnorm_impl='liger' is not supported by ModelOpt Hybrid specs.")
     use_wide_residual = model_config.transformer.wide_residual is not None
     if model_config.transformations is not None:
         _check_modelopt_spec_supported(use_wide_residual)
@@ -166,7 +174,10 @@ def resolve_hybrid_stack_spec(model_config: HybridModelConfig) -> ModuleSpec:
         # Keeps the unfused norm keys: Bridge loads without Megatron-LM's checkpoint key aliases.
         _check_modelopt_spec_supported(use_wide_residual)
         return get_hybrid_stack_modelopt_spec(local_core_attention=False, remap_te_layernorm=False)
-    return wide_residual_hybrid_stack_spec if use_wide_residual else default_hybrid_stack_spec
+    return with_norm_backend(
+        wide_residual_hybrid_stack_spec if use_wide_residual else default_hybrid_stack_spec,
+        norm_backend,
+    )
 
 
 class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
@@ -261,7 +272,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
         ) = Float16Module,
         model_type: ModelType = ModelType.encoder_or_decoder,
         use_layer_wise_distributed_optimizer: bool = False,
-        use_layer_wise_param_layout: bool = True,
+        layer_wise_param_layout: str = "padded",
         device: torch.device | str | None = None,
     ) -> list[HybridModel]:
         """Build model stages and wrap for distributed training.
@@ -279,8 +290,8 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             mixed_precision_wrapper: Mixed precision wrapper, e.g. ``Float16Module``
             model_type: Deprecated flag, only used for backwards compatibility.
             use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
-            use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
-                controls whether to compute and supply a shard-aligned param layout to DDP.
+            layer_wise_param_layout: See
+                ``OptimizerConfig.layer_wise_param_layout``.
 
         Returns:
             List of model stages.
@@ -301,7 +312,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             composed_pre_wrap_hook,
             model_type,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-            use_layer_wise_param_layout=use_layer_wise_param_layout,
+            layer_wise_param_layout=layer_wise_param_layout,
             device=device,
         )
 
