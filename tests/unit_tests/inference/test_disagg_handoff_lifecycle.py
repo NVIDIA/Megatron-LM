@@ -2100,7 +2100,7 @@ def test_hybrid_handoff_uses_mirrored_slots_without_request_collectives():
 class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
     """Prefill engine shell that drives the real coordinator loop on scripted work."""
 
-    def __init__(self, *, ep_world_size, peer_work, iterations, dummy_forward) -> None:
+    def __init__(self, *, ep_world_size, peer_work, iterations) -> None:
         self._initialize_disaggregation_state()
         self._kv_transfer_role = "prefill"
         self.state = EngineState.RUNNING
@@ -2114,9 +2114,6 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
         self.context = SimpleNamespace(
             step_count=0, prefix_cache_lru_clock=0, get_active_request_count=lambda: 0
         )
-        self.controller = SimpleNamespace(dummy_forward=dummy_forward)
-        self.step_start_event = mock.Mock()
-        self.step_end_event = mock.Mock()
         self.step_calls = 0
         self.all_reduce_inputs = []
         self._peer_work = peer_work
@@ -2156,35 +2153,25 @@ def test_idle_prefill_without_expert_parallelism_skips_dummy_forward(handoff_loo
     """A drained EP=1 engine must not act on a cached EP consensus.
 
     Pending handoffs may hold every request-owned recurrent-state slot, and EP=1 reserves no
-    dummy slot, so a dummy forward here fails to allocate a slot and kills the engine.
+    dummy slot, so stepping here would run a dummy forward that fails to allocate a slot and
+    kills the engine.
     """
-    dummy_forward = mock.Mock(
-        side_effect=AssertionError(
-            "No free recurrent-state slots for 1 expert-parallel dummy request(s)"
-        )
-    )
-    engine = _CoordinatorLoopPrefillEngine(
-        ep_world_size=1, peer_work=0, iterations=4, dummy_forward=dummy_forward
-    )
+    engine = _CoordinatorLoopPrefillEngine(ep_world_size=1, peer_work=0, iterations=4)
 
     _run_coordinator_loop(engine, handoff_loop)
 
     assert engine.step_calls == 1
-    dummy_forward.assert_not_called()
-    assert engine.context.step_count == 0
     assert engine._last_ep_consensus == (0, False)
 
 
 def test_idle_expert_parallel_rank_keeps_amortized_consensus_dummy_forward(handoff_loop):
-    """EP>1 ranks still reuse consensus within the interval and join busy peers."""
-    dummy_forward = mock.Mock()
-    engine = _CoordinatorLoopPrefillEngine(
-        ep_world_size=2, peer_work=1, iterations=4, dummy_forward=dummy_forward
-    )
+    """EP>1 ranks still reuse consensus within the interval and step to join busy peers.
+
+    Once its request leaves, each step admits nothing, so the controller runs a dummy forward.
+    """
+    engine = _CoordinatorLoopPrefillEngine(ep_world_size=2, peer_work=1, iterations=4)
 
     _run_coordinator_loop(engine, handoff_loop)
 
     assert engine.all_reduce_inputs == [1]
-    assert engine.step_calls == 1
-    assert dummy_forward.call_count == 3
-    assert engine.context.step_count == 3
+    assert engine.step_calls == 4
