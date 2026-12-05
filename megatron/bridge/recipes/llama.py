@@ -14,20 +14,9 @@ import torch
 import torch.nn.functional as F
 
 from megatron.bridge.models.transformer_config import TransformerConfig
-from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
-from megatron.core.distributed import DistributedDataParallelConfig
-from megatron.core.optimizer import OptimizerConfig
-from megatron.training.config import (
-    CheckpointConfig,
-    DataConfig,
-    DataloaderConfig,
-    LoggerConfig,
-    PretrainConfigContainer,
-    SchedulerConfig,
-    TokenizerConfig,
-    TrainingConfig,
-    ValidationConfig,
-)
+from megatron.bridge.recipes.common import _pretrain_common
+from megatron.core.datasets.gpt_dataset import MockGPTDataset
+from megatron.training.config import PretrainConfigContainer
 from megatron.training.models.gpt import GPTModelConfig
 
 
@@ -54,59 +43,36 @@ def llama3_8b_pretrain_config() -> PretrainConfigContainer:
         cross_entropy_loss_fusion=True,
         cross_entropy_fusion_impl="te",
     )
-    return PretrainConfigContainer(
-        model=GPTModelConfig(
-            transformer=transformer,
-            vocab_size=128256,
-            seq_length=8192,
-            position_embedding_type="rope",
-            rotary_base=500000,
-            share_embeddings_and_output_weights=False,
-        ),
-        train=TrainingConfig(
-            train_iters=1168251,
-            global_batch_size=512,
-            micro_batch_size=1,
-            manual_gc=True,
-            manual_gc_interval=100,
-        ),
-        validation=ValidationConfig(eval_interval=2000, eval_iters=32),
-        optimizer=OptimizerConfig(
-            optimizer="adam",
-            lr=3e-4,
-            min_lr=3e-5,
-            adam_beta1=0.9,
-            adam_beta2=0.95,
-            weight_decay=0.033,
-            clip_grad=1.0,
-            bf16=True,
-            params_dtype=torch.bfloat16,
-            use_distributed_optimizer=True,
-            overlap_param_gather=True,
-        ),
-        scheduler=SchedulerConfig(lr_decay_style="cosine", lr_warmup_iters=2000),
-        ddp=DistributedDataParallelConfig(
-            use_distributed_optimizer=True,
-            overlap_grad_reduce=True,
-            overlap_param_gather=True,
-            grad_reduce_in_fp32=True,
-            average_in_collective=True,
-            check_for_nan_in_grad=True,
-        ),
-        data=DataConfig(
-            dataset=GPTDatasetConfig(
-                random_seed=1234,
-                sequence_length=8192,
-                split="9999,8,2",
-                reset_position_ids=False,
-                reset_attention_mask=False,
-                eod_mask_loss=False,
-                create_attention_mask=False,
-            ),
-            dataset_type=MockGPTDataset,
-            dataloader=DataloaderConfig(num_workers=8),
-        ),
-        tokenizer=TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=128256),
-        logger=LoggerConfig(log_interval=10, log_throughput=True),
-        checkpoint=CheckpointConfig(save_interval=500, ckpt_format="torch_dist"),
+    cfg = _pretrain_common()
+    cfg.model = GPTModelConfig(
+        transformer=transformer,
+        vocab_size=128256,
+        seq_length=8192,
+        position_embedding_type="rope",
+        rotary_base=500000,
+        share_embeddings_and_output_weights=False,
     )
+    cfg.train.train_iters = 1168251
+    cfg.train.global_batch_size = 512
+    cfg.train.micro_batch_size = 1
+    cfg.validation.eval_interval = 2000
+    cfg.optimizer.weight_decay = 0.033
+    cfg.optimizer.params_dtype = torch.bfloat16
+    cfg.scheduler.lr_warmup_iters = 2000
+    cfg.scheduler.lr_wsd_decay_style = "exponential"
+    cfg.scheduler.override_opt_param_scheduler = False
+    cfg.ddp.use_distributed_optimizer = True
+    cfg.ddp.overlap_param_gather = True
+    cfg.data.dataset.sequence_length = 8192
+    cfg.data.dataset_type = MockGPTDataset
+    cfg.data.dataloader.num_workers = 8
+    cfg.data.dataloader.dataloader_type = None
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 128256
+    cfg.logger.log_throughput = True
+    # Keep this recipe's existing opt-in logging/checkpoint paths, not the common defaults.
+    cfg.logger.tensorboard_dir = None
+    cfg.logger.log_timers_to_tensorboard = False
+    cfg.checkpoint.save = None
+    cfg.checkpoint.load = None
+    return cfg
