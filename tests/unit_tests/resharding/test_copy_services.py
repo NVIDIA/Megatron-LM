@@ -319,7 +319,7 @@ def _windowing_fixture(monkeypatch, *, rank=0, world=2):
     import torch.distributed as dist
 
     monkeypatch.setattr(dist, "batch_isend_irecv", fake_batch_isend_irecv)
-    monkeypatch.setattr(dist, "P2POp", lambda op, tensor, peer, group=None: (op, peer))
+    monkeypatch.setattr(dist, "P2POp", lambda op, tensor, *, group, group_peer: (op, group_peer))
     service = NCCLCopyService(group=Group())
     service._nccl_connected = True
     return service, calls
