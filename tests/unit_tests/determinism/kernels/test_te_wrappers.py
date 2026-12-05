@@ -19,13 +19,20 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from packaging.version import Version
 
 import megatron.core.extensions.transformer_engine as te_ext
 import megatron.core.transformer.custom_layers.batch_invariant_kernels as bik
 from megatron.core import parallel_state
 from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import HAVE_TE, TEFusedMLP, mark_grouped_tensor
-from megatron.core.fp8_utils import get_fp8_context, is_mxfp8tensor, prepare_model_for_fp8_inference
+from megatron.core.fp8_utils import (
+    copy_tensor_to_quantized_param,
+    get_fp8_context,
+    is_mxfp8tensor,
+    prepare_grouped_mxfp8_weight_,
+    prepare_model_for_fp8_inference,
+)
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.quant_config import RecipeConfig
@@ -346,6 +353,68 @@ class TestTEWrappers:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.parametrize(
+        "version,supported",
+        [
+            (None, False),
+            ("2.18.0", False),
+            ("2.19.0.dev0", False),
+            ("2.19.0", True),
+            ("2.20.2+44f31bbe", True),
+        ],
+    )
+    def test_group_quantize_version_gate_and_replay(self, monkeypatch, version, supported):
+        """Reject old APIs before preparation; replay supported in-place publication."""
+        if not _IS_BLACKWELL:
+            pytest.skip("MXFP8 primary weights require Blackwell")
+        te_ext.check_te_group_quantize_support()
+        from transformer_engine.pytorch.constants import DType
+        from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+        seeded()
+        source = torch.randn(2, 128, 128, device="cuda", dtype=torch.bfloat16)
+        weight = GroupedTensor.make_grouped_tensor_with_shapes(
+            num_tensors=2,
+            shapes=[(128, 128)] * 2,
+            quantizer=MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=True),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        monkeypatch.setattr(te_ext, "HAVE_TE", version is not None)
+        monkeypatch.setattr(te_ext, "get_te_version", lambda: Version(version))
+        if not supported:
+            expected = "not installed" if version is None else version
+            with pytest.raises(RuntimeError, match="requires Transformer Engine >= 2.19.0") as exc:
+                prepare_grouped_mxfp8_weight_(weight)
+            assert f"found {expected}" in str(exc.value)
+            assert not getattr(weight, "_mcore_grouped_mxfp8_weight_prepared", False)
+            with pytest.raises(RuntimeError, match="requires Transformer Engine >= 2.19.0"):
+                te_ext.te_group_quantize_(source.flatten(0, 1), weight)
+            return
+
+        prepare_grouped_mxfp8_weight_(weight)
+        assert not weight._with_gemm_swizzled_scales
+        assert not weight.quantizer.optimize_for_gemm
+        fields = ("rowwise_data", "columnwise_data", "scale_inv", "columnwise_scale_inv")
+        pointers = tuple(getattr(weight, field).data_ptr() for field in fields)
+
+        def publish(source):
+            outputs = []
+            for multiplier in (0.5, -3.0):
+                copy_tensor_to_quantized_param(weight, source * multiplier)
+                assert not weight._with_gemm_swizzled_scales
+                assert not weight.quantizer.optimize_for_gemm
+                assert tuple(getattr(weight, field).data_ptr() for field in fields) == pointers
+                outputs.extend(getattr(weight, field).clone() for field in fields)
+            return tuple(outputs)
+
+        assert_replays_bit_exact(
+            publish, (source,), backward=False, contention=True, what="TE in-place group_quantize"
+        )
 
     def test_mark_grouped_tensor_is_numerically_transparent(self):
         """The paged-stash marker must not change activation values or gradients."""

@@ -10,6 +10,7 @@ import torch
 
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..fp4_utils import validate_grouped_nvfp4_primary_weight
+from ..fp8_utils import is_grouped_mxfp8tensor, prepare_grouped_mxfp8_weight_
 from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
 from ..transformer.cuda_graphs import is_graph_capturing
@@ -207,6 +208,8 @@ class DistributedDataParallel(_BaseDataParallel):
         all_params = []
         for name, param in self.module.named_parameters():
             validate_grouped_nvfp4_primary_weight(param, param_name=name)
+            if is_grouped_mxfp8tensor(param):
+                prepare_grouped_mxfp8_weight_(param, param_name=name)
             if not param.requires_grad:
                 continue
 
