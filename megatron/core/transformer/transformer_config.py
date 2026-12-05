@@ -5270,14 +5270,19 @@ class TransformerConfig(ModelParallelConfig):
                     f"'min-memory-torch', 'reference'); got {self.dsa_kernel_backend!r}. "
                     "'tilelang' and 'cudnn' select fused kernels and are MLA-only."
                 )
-                # DSA over MLA supports CP/SP (upstream gates CP on cp_comm_type=allgather
-                # below). The GQA path has no CP support yet. Sequence parallelism is supported
-                # by dynamic-batching inference only: its indexer gathers the sequence shards.
-                # Training and static inference (DSGQACoreAttention.forward) reject it at run
-                # time, since the min-memory kernels have no sequence-parallel gather.
-                assert (
-                    self.context_parallel_size == 1
-                ), "Context parallelism is not supported by DSA over GQA."
+                assert not self.batch_invariant_mode or min_memory_dsa_backend, (
+                    "Batch-invariant DSA over GQA shares its routing and attention kernels "
+                    "with inference through a min-memory dsa_kernel_backend; got "
+                    f"{self.dsa_kernel_backend!r}."
+                )
+                # DSA over GQA supports all-gather CP through the min-memory backends
+                # (the cp_comm_type='allgather' check runs below). Sequence parallelism is
+                # supported by dynamic-batching inference only: its indexer gathers the
+                # sequence shards, while training and static inference reject it at run time.
+                assert self.context_parallel_size == 1 or min_memory_dsa_backend, (
+                    "Context parallelism for DSA over GQA requires a min-memory "
+                    f"dsa_kernel_backend; got {self.dsa_kernel_backend!r}."
+                )
             assert not self.apply_rope_fusion, "RoPE fusion is not supported for DSAttention"
             if min_memory_dsa_backend:
                 if dense_dsa_warmup:
