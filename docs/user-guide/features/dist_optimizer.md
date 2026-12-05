@@ -71,6 +71,8 @@ Muon updates each weight matrix as a whole. With `--optimizer muon --use-distrib
 | `padded` (default) | Equal-size shards with padding so each matrix fits in one shard | Reduce-scatter | Fixed-size all-gather |
 | `compact` | Whole matrices assigned to owners without shard padding | All-reduce (twice the gradient traffic) | Variable-size all-gather of the owners' matrices |
 
+With single grouped expert weights, the model keeps one parameter `[E, N, K]`, while Muon ownership can split its expert dimension into contiguous ranges. Each `[N, K]` expert matrix remains whole and receives an independent Newton–Schulz update. Local FP32 masters and momentum contain only the owned range. Parameter gathering assembles all owner ranges into the complete parent before one in-place grouped MXFP8 quantization; persistent scales remain unswizzled. This support uses traditional MCore DDP, without GTP or FSDP single weights.
+
 Both layouts store the same optimizer state, so a `torch_dist` checkpoint saved with one layout loads with the other. Parameters managed by the sibling distributed optimizer use reduce-scatter in both cases. The layer-wise optimizer supports `--ckpt-format torch_dist` only.
 
 For Muon-managed matrices, both layouts support plain MXFP8 parameter gather. The padded layout stages BF16 values from the FP32 masters for its fixed-size all-gather. The compact layout also supports blockwise FP8. Every rank requantizes the gathered BF16 values. Both layouts reject per-tensor FP8 and NVFP4 parameter gather because the scaling metadata would otherwise be stale on non-owner ranks.
