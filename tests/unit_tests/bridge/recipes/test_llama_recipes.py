@@ -1,0 +1,272 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Llama H100 recipes build, serialize and finalize as native MLM configs."""
+
+from copy import deepcopy
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from megatron.bridge.recipes import llama
+from megatron.core.datasets.gpt_dataset import MockGPTDataset
+from megatron.training.config import PretrainConfigContainer, container
+from megatron.training.models.gpt import GPTModelConfig
+
+# Recipe name, launch size, sequence length, (TP, PP, VPP, CP), data-parallel size.
+RECIPES = {
+    "llama32_1b_pretrain_1gpu_h100_bf16_config": (1, 8192, (1, 1, None, 1), 1),
+    "llama32_3b_pretrain_1gpu_h100_bf16_config": (1, 8192, (1, 1, None, 1), 1),
+    "llama3_8b_pretrain_2gpu_h100_bf16_config": (2, 8192, (1, 1, None, 2), 1),
+    "llama3_8b_pretrain_16gpu_h100_bf16_16k_config": (16, 16384, (4, 2, None, 2), 1),
+    "llama3_8b_pretrain_32gpu_h100_bf16_64k_config": (32, 65536, (4, 2, None, 4), 1),
+    "llama3_8b_pretrain_64gpu_h100_bf16_128k_config": (64, 131072, (4, 2, None, 8), 1),
+    "llama3_8b_pretrain_2gpu_h100_fp8cs_config": (2, 8192, (1, 1, None, 2), 1),
+    "llama3_70b_pretrain_32gpu_h100_bf16_config": (32, 8192, (4, 4, 5, 2), 1),
+    "llama3_70b_pretrain_32gpu_h100_bf16_deterministic_config": (32, 8192, (4, 4, 5, 2), 1),
+    "llama3_70b_pretrain_32gpu_h100_bf16_16k_config": (32, 16384, (8, 2, None, 2), 1),
+    "llama3_70b_pretrain_256gpu_h100_bf16_64k_config": (256, 65536, (8, 4, None, 8), 1),
+    "llama31_8b_pretrain_2gpu_h100_bf16_config": (2, 8192, (1, 1, None, 2), 1),
+    "llama31_70b_pretrain_32gpu_h100_bf16_config": (32, 131072, (4, 4, 5, 2), 1),
+    "llama31_405b_pretrain_256gpu_h100_bf16_config": (256, 131072, (8, 8, 2, 4), 1),
+    "llama31_405b_pretrain_256gpu_h100_bf16_deterministic_config": (256, 131072, (8, 8, 2, 4), 1),
+}
+# Architecture prefix -> (layers, hidden, FFN, heads, RoPE scaling factor or None, tied embeddings).
+ARCHITECTURES = {
+    "llama32_1b": (16, 2048, 8192, 32, 32.0, True),
+    "llama32_3b": (28, 3072, 8192, 24, 32.0, True),
+    "llama3_8b": (32, 4096, 14336, 32, None, False),
+    "llama31_8b": (32, 4096, 14336, 32, 8.0, False),
+    "llama3_70b": (80, 8192, 28672, 64, None, False),
+    "llama31_70b": (80, 8192, 28672, 64, 8.0, False),
+    "llama31_405b": (126, 16384, 53248, 128, 8.0, False),
+}
+# Recipes with Bridge's tensor-parallel communication overlap -> userbuffers preset size.
+TP_OVERLAP = {
+    "llama3_70b_pretrain_32gpu_h100_bf16_config": "h8192",
+    "llama3_70b_pretrain_32gpu_h100_bf16_16k_config": "h8192",
+    "llama3_70b_pretrain_256gpu_h100_bf16_64k_config": "h8192",
+    "llama31_70b_pretrain_32gpu_h100_bf16_config": "h8192",
+    "llama31_405b_pretrain_256gpu_h100_bf16_config": "h16384",
+}
+DETERMINISTIC = {
+    "llama3_70b_pretrain_32gpu_h100_bf16_deterministic_config": "llama3_70b_pretrain_32gpu_h100_bf16_config",
+    "llama31_405b_pretrain_256gpu_h100_bf16_deterministic_config": (
+        "llama31_405b_pretrain_256gpu_h100_bf16_config"
+    ),
+}
+
+
+@pytest.fixture
+def launch_size(monkeypatch):
+    """Finalize against the launch size a recipe is written for, not this test's ranks."""
+
+    def set_size(world_size):
+        monkeypatch.setattr(container, "safe_get_world_size", lambda: world_size)
+
+    return set_size
+
+
+def build(name, launch_size, finalize=True):
+    launch_size(RECIPES[name][0])
+    cfg = getattr(llama, name)()
+    if finalize:
+        cfg.finalize()
+    return cfg
+
+
+@pytest.mark.parametrize("name", RECIPES)
+def test_recipe_validates_serializes_and_finalizes(name, launch_size, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = build(name, launch_size, finalize=False)
+    # scripts/run_recipe.py selects the text forward step only for this exact model type.
+    assert type(cfg.model) is GPTModelConfig
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    assert getattr(llama, name)().to_dict() == before  # Every call builds fresh config sections.
+
+    restored = PretrainConfigContainer.from_dict(before)
+    restored.finalize()
+    assert restored.model.transformer.activation_func is F.silu
+    assert restored.data.dataset_type is MockGPTDataset
+    assert restored.model.transformer.max_seq_length_per_sample == RECIPES[name][1]
+    assert restored.ddp.use_distributed_optimizer
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+@pytest.mark.parametrize("name", RECIPES)
+def test_recipe_keeps_bridge_architecture_and_layout(name, launch_size):
+    """Architecture and parallel layout match Bridge's recipe and the converted Llama model."""
+    cfg = build(name, launch_size)
+    model = cfg.model.transformer
+    prefix = next(p for p in sorted(ARCHITECTURES, key=len, reverse=True) if name.startswith(p))
+    layers, hidden, ffn, heads, rope_factor, tied = ARCHITECTURES[prefix]
+    assert (model.num_layers, model.hidden_size, model.ffn_hidden_size) == (layers, hidden, ffn)
+    assert (model.num_attention_heads, model.num_query_groups) == (heads, 8)
+    assert model.kv_channels == hidden // heads
+    assert model.normalization == "RMSNorm" and model.layernorm_epsilon == 1e-5
+    assert model.gated_linear_unit and model.activation_func is F.silu
+    assert not model.add_bias_linear and (model.hidden_dropout, model.attention_dropout) == (0, 0)
+    assert cfg.model.position_embedding_type == "rope" and cfg.model.rotary_base == 500000
+    assert cfg.model.rope_scaling is (rope_factor is not None)
+    if rope_factor is not None:
+        assert cfg.model.rope_scaling_factor == rope_factor
+    assert cfg.model.share_embeddings_and_output_weights is tied
+    assert cfg.model.vocab_size == cfg.tokenizer.vocab_size == 128256
+
+    _, seq_length, (tp, pp, vpp, cp), data_parallel = RECIPES[name]
+    assert (
+        model.tensor_model_parallel_size,
+        model.pipeline_model_parallel_size,
+        model.virtual_pipeline_model_parallel_size,
+        model.context_parallel_size,
+    ) == (tp, pp, vpp, cp)
+    assert model.sequence_parallel is (tp > 1)
+    assert cfg.get_data_parallel_size() == data_parallel
+    assert cfg.data.dataset.sequence_length == cfg.model.seq_length == seq_length
+    if pp > 1:
+        assert model.deallocate_pipeline_outputs
+    is_405b = name.startswith("llama31_405b")
+    assert model.account_for_embedding_in_pipeline_split is is_405b
+    assert model.account_for_loss_in_pipeline_split is is_405b
+
+
+@pytest.mark.parametrize("name", RECIPES)
+def test_recipe_keeps_bridge_convergence_settings(name, launch_size):
+    """Data, batch, optimizer, schedule, precision and fusions match Bridge's recipe."""
+    cfg = build(name, launch_size)
+    model = cfg.model.transformer
+    fp8cs = name.endswith("fp8cs_config")
+    assert (cfg.train.global_batch_size, cfg.train.micro_batch_size) == (768 if fp8cs else 512, 1)
+    assert cfg.train.train_iters == 1168251
+    assert (cfg.data.dataset.random_seed, cfg.rng.seed, cfg.data.dataset.split) == (
+        1234,
+        1234,
+        "9999,8,2",
+    )
+
+    optimizer, scheduler = cfg.optimizer, cfg.scheduler
+    assert (optimizer.optimizer, optimizer.lr, optimizer.min_lr) == (
+        ("adam", 6e-4, 6e-6) if fp8cs else ("adam", 3e-4, 3e-5)
+    )
+    assert (optimizer.adam_beta1, optimizer.adam_beta2, optimizer.adam_eps) == (0.9, 0.95, 1e-8)
+    assert optimizer.clip_grad == 1.0
+    # Bridge's scheduler holds weight decay at 0.033 although its optimizer field says 0.1.
+    assert scheduler.start_weight_decay == scheduler.end_weight_decay == 0.033
+    assert scheduler.weight_decay_incr_style == "constant"
+    assert (scheduler.lr_decay_style, scheduler.lr_warmup_iters, scheduler.lr_decay_iters) == (
+        "cosine",
+        2000,
+        1168251,
+    )
+
+    assert model.bf16 and model.params_dtype is torch.bfloat16 and optimizer.bf16
+    assert model.pipeline_dtype is torch.bfloat16
+    assert optimizer.main_params_dtype is optimizer.main_grads_dtype is torch.float32
+    assert optimizer.exp_avg_dtype is optimizer.exp_avg_sq_dtype is torch.float32
+    assert cfg.ddp.grad_reduce_in_fp32 and cfg.ddp.average_in_collective
+
+    assert model.gradient_accumulation_fusion and model.bias_activation_fusion
+    assert model.bias_dropout_fusion and model.masked_softmax_fusion
+    assert model.persist_layer_norm and model.apply_rope_fusion
+    assert not model.attention_softmax_in_fp32
+    assert model.cross_entropy_fusion_impl == "te"
+    assert model.cross_entropy_loss_fusion is (name not in DETERMINISTIC)
+
+
+@pytest.mark.parametrize("name", RECIPES)
+def test_communication_overlap_matches_bridge_setup(name, launch_size):
+    """TP overlap with Bridge's userbuffers presets; P2P and DP overlap as Bridge derives them."""
+    cfg = build(name, launch_size)
+    model = cfg.model.transformer
+    preset = TP_OVERLAP.get(DETERMINISTIC.get(name, name))
+    _, _, (_, pp, vpp, _), _ = RECIPES[name]
+    if preset is None:
+        assert not model.tp_comm_overlap and cfg.model.tp_comm_overlap_cfg is None
+        assert cfg.ddp.overlap_grad_reduce and cfg.ddp.overlap_param_gather
+        return
+    # The deterministic variants keep the preset but turn tensor-parallel overlap off.
+    assert model.tp_comm_overlap is (name not in DETERMINISTIC)
+    ub = cfg.model.tp_comm_overlap_cfg
+    assert set(ub) == {
+        "qkv_dgrad",
+        "qkv_wgrad",
+        "fc1_dgrad",
+        "fc1_wgrad",
+        "qkv_fprop",
+        "proj_dgrad",
+        "fc1_fprop",
+        "fc2_dgrad",
+        "proj_fprop",
+        "fc2_fprop",
+    }
+    assert ub["proj_fprop"] == {
+        "method": "pipeline",
+        "num_sm": 24,
+        "cga_size": 2,
+        "num_splits": 4,
+        "set_sm_margin": True,
+        "atomic_gemm": False,
+        "fp8_buf": False,
+    }
+    assert ub["fc2_fprop"]["num_sm"] == (16 if preset == "h8192" else 8)
+    assert ub["qkv_dgrad"]["num_sm"] == (4 if preset == "h8192" else 2)
+    assert (model.overlap_p2p_comm, model.batch_p2p_comm) == (
+        (True, False) if vpp else (False, pp > 1)
+    )
+    # Bridge's comm-overlap setup leaves data-parallel overlap off at data-parallel size 1.
+    assert not cfg.ddp.overlap_grad_reduce and not cfg.ddp.overlap_param_gather
+
+
+def test_userbuffers_presets_are_copied_per_recipe():
+    cfg = llama.llama3_70b_pretrain_32gpu_h100_bf16_config()
+    cfg.model.tp_comm_overlap_cfg["qkv_dgrad"]["num_sm"] = 99
+    fresh = llama.llama3_70b_pretrain_32gpu_h100_bf16_config()
+    assert fresh.model.tp_comm_overlap_cfg["qkv_dgrad"]["num_sm"] == 4
+
+
+@pytest.mark.parametrize("name,base", DETERMINISTIC.items())
+def test_deterministic_recipe_changes_only_determinism_settings(name, base):
+    cfg = getattr(llama, name)()
+    expected = getattr(llama, base)().to_dict()
+    expected["model"]["transformer"].update(
+        deterministic_mode=True, cross_entropy_loss_fusion=False, tp_comm_overlap=False
+    )
+    assert cfg.to_dict() == expected
+
+
+def test_fp8cs_recipe_changes_only_precision_batch_and_learning_rate():
+    """Bridge's FP8 current-scaling 8B recipe: GBS 768, LR 6e-4 -> 6e-6, BF16 first/last layer."""
+    base = llama.llama3_8b_pretrain_2gpu_h100_bf16_config()
+    cfg = llama.llama3_8b_pretrain_2gpu_h100_fp8cs_config()
+    expected = base.to_dict()
+    expected["model"]["transformer"].update(
+        fp8="hybrid",
+        fp8_recipe="tensorwise",
+        first_last_layers_bf16=True,
+        num_layers_at_start_in_bf16=1,
+        num_layers_at_end_in_bf16=1,
+    )
+    expected["ddp"]["fp8_param_gather"] = True
+    expected["train"]["global_batch_size"] = 768
+    expected["optimizer"].update(lr=6e-4, min_lr=6e-6)
+    assert cfg.to_dict() == expected
+
+
+@pytest.mark.parametrize("name", RECIPES)
+def test_runner_dry_run_selects_text_step(name, monkeypatch, capsys):
+    from scripts import run_recipe
+
+    loaded = []
+    load_callable = run_recipe._load_callable
+
+    def record(path):
+        loaded.append(path)
+        return load_callable(path)
+
+    monkeypatch.setattr(run_recipe, "_load_callable", record)
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
+    run_recipe.main(["--recipe", f"megatron.bridge.recipes.llama:{name}", "--dry-run"])
+    assert loaded[-1] == "megatron.training.forward_steps.llm_step:forward_step"
+    assert "Recipe config (not finalized)" in capsys.readouterr().out
