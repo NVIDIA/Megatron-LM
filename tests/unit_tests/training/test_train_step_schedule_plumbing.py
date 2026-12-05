@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import torch
 
+from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 from megatron.training import training as training_mod
 from megatron.training.models import T5ModelConfig
 
@@ -38,7 +40,15 @@ class _RerunThroughOptimizer(_Rerun):
 
 
 def _run(
-    *, args_overrides=None, model=None, optimizer=None, config=None, distillation=None, **kwargs
+    *,
+    args_overrides=None,
+    model=None,
+    optimizer=None,
+    config=None,
+    distillation=None,
+    rerun=None,
+    schedule=None,
+    **kwargs,
 ):
     args = SimpleNamespace(
         save_params_interval=None,
@@ -61,7 +71,7 @@ def _run(
     with (
         mock.patch.object(training_mod, "get_args", return_value=args),
         mock.patch.object(training_mod, "get_timers", return_value=mock.MagicMock()),
-        mock.patch.object(training_mod, "get_rerun_state_machine", return_value=_Rerun()),
+        mock.patch.object(training_mod, "get_rerun_state_machine", return_value=rerun or _Rerun()),
         mock.patch.object(training_mod, "get_num_microbatches", return_value=1),
         mock.patch.object(training_mod, "has_nvidia_modelopt", distillation is not None),
         mock.patch.object(
@@ -81,7 +91,7 @@ def _run(
             optimizer=optimizer,
             opt_param_scheduler=None,
             config=config or SimpleNamespace(),
-            forward_backward_func=lambda **kw: captured.update(kw) or [],
+            forward_backward_func=schedule or (lambda **kw: captured.update(kw) or []),
             iteration=0,
             **kwargs,
         )
@@ -90,6 +100,36 @@ def _run(
     assert result[-2] is None  # early exit before optimizer/sample accounting
     captured['returned_num_microbatches'] = result[-1]
     return captured
+
+
+def test_train_step_only_logs_mtp_metrics_from_final_attempt(monkeypatch, run_config):
+    run_config.model.transformer.mtp_num_layers = 1
+    run_config.model.transformer.calculate_per_token_loss = True
+    monkeypatch.setattr(MTPLossLoggingHelper, 'tracker', {})
+    rerun = _Rerun()
+    should_run = mock.Mock(side_effect=[True, True, False])
+    monkeypatch.setattr(rerun, 'should_run_forward_backward', should_run)
+    attempts = iter([(20.0, 1, 6, 10), (16.0, 3, 4, 8)])
+
+    def schedule(**kwargs):
+        loss, correct, targets, main_tokens = next(attempts)
+        MTPLossLoggingHelper.save_metrics_to_tracker(
+            torch.tensor(loss),
+            torch.tensor(correct),
+            torch.tensor(targets),
+            0,
+            1,
+            num_tokens=torch.tensor(targets),
+        )
+        MTPLossLoggingHelper.scale_per_token_losses(torch.tensor(1.0 / main_tokens))
+        return []
+
+    _run(rerun=rerun, schedule=schedule)
+    logged = {}
+    MTPLossLoggingHelper.track_mtp_metrics(1.0, 1, None, total_loss_dict=logged)
+    assert logged['mtp_1 loss'].item() == 2.0
+    assert MTPLossLoggingHelper.tracker['cumulative_correct_values'].item() == 3
+    assert MTPLossLoggingHelper.tracker['cumulative_total_values'].item() == 4
 
 
 def test_train_step_returns_scheduled_microbatch_count():
