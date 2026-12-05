@@ -188,6 +188,7 @@ class CheckpointFunction(torch.autograd.Function):
         ctx: Any,
         run_function: Callable[[Unpack[_Ts]], _R],
         distribute_saved_activations: bool,
+        tp_group: Optional[torch.distributed.ProcessGroup],
         *args: Unpack[_Ts],
     ) -> _R:
         """Forward pass."""
@@ -195,6 +196,7 @@ class CheckpointFunction(torch.autograd.Function):
 
         ctx.run_function = run_function
         ctx.distribute_saved_activations = distribute_saved_activations
+        ctx.tp_group = tp_group
         # Activation recomputation must use the same autocast policy as the original forward.
         # Otherwise it replays under the ambient autocast state.
         ctx.autocast_enabled = torch.is_autocast_enabled("cuda")
@@ -213,7 +215,9 @@ class CheckpointFunction(torch.autograd.Function):
             ctx.input_0_shape = args[0].data.shape
             safely_set_viewless_tensor_data(
                 args[0],
-                _tp_utils().split_tensor_into_1d_equal_chunks(args[0].data, new_buffer=True),
+                _tp_utils().split_tensor_into_1d_equal_chunks(
+                    args[0].data, new_buffer=True, tp_group=tp_group
+                ),
             )
 
         # Store everything.
@@ -239,7 +243,9 @@ class CheckpointFunction(torch.autograd.Function):
         if ctx.distribute_saved_activations:
             safely_set_viewless_tensor_data(
                 inputs[0],
-                _tp_utils().gather_split_1d_tensor(inputs[0].data).view(ctx.input_0_shape),
+                _tp_utils()
+                .gather_split_1d_tensor(inputs[0].data, tp_group=ctx.tp_group)
+                .view(ctx.input_0_shape),
             )
 
         with _tp_random()._fork_rng():
@@ -273,14 +279,21 @@ class CheckpointFunction(torch.autograd.Function):
         grads = tuple(inp.grad if isinstance(inp, torch.Tensor) else inp for inp in detached_inputs)
 
         _unset_checkpointing()
-        return (None, None) + grads
+        return (None, None, None) + grads
 
 
 def checkpoint(
-    function: Callable[[Unpack[_Ts]], _R], distribute_saved_activations: bool, *args: Unpack[_Ts]
+    function: Callable[[Unpack[_Ts]], _R],
+    distribute_saved_activations: bool,
+    *args: Unpack[_Ts],
+    tp_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> _R:
     """Checkpoint a model or part of the model.
-    This has been directly copied from torch.utils.checkpoint."""
+    This has been directly copied from torch.utils.checkpoint.
+
+    With ``distribute_saved_activations``, the first input is saved split across ``tp_group``,
+    the tensor-parallel group of the checkpointed module.
+    """
     from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
 
     # Skip checkpointing during CUDA graph warmup and capture, matching the behavior of
@@ -288,7 +301,7 @@ def checkpoint(
     # run inside a captured graph.
     if is_graph_warmup() or is_graph_capturing():
         return function(*args)
-    return CheckpointFunction.apply(function, distribute_saved_activations, *args)
+    return CheckpointFunction.apply(function, distribute_saved_activations, tp_group, *args)
 
 
 class _RegionState(enum.Enum):
@@ -748,7 +761,8 @@ def precision_aware_checkpoint(
     Args:
         function: Callable to checkpoint.
         config: Transformer config whose ``fp8`` and ``fp4`` fields select the implementation.
-        tp_group: Tensor-parallel group for Transformer Engine's checkpoint.
+        tp_group: Tensor-parallel group of the checkpointed module. With
+            ``distribute_saved_activations``, the first input is saved split across it.
         *args: Positional arguments for ``function``.
         distribute_saved_activations: Passed through to the checkpoint implementation.
         **kwargs: Keyword arguments for ``function``.
@@ -772,4 +786,6 @@ def precision_aware_checkpoint(
         )
     if kwargs:
         function = functools.partial(function, **kwargs)
-    return tensor_parallel.checkpoint(function, distribute_saved_activations, *args)
+    return tensor_parallel.checkpoint(
+        function, distribute_saved_activations, *args, tp_group=tp_group
+    )
