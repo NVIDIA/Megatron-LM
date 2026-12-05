@@ -131,7 +131,7 @@ def _expected_mhc_backend_calls(fused):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_mhc_compile_cache(monkeypatch):
+def _fresh_mhc_compile_cache():
     """Compile the native mHC kernels afresh for every test in this file.
 
     mHC's native aggregate and post-BDA helpers use torch.compile and recompile per input
@@ -141,10 +141,12 @@ def _fresh_mhc_compile_cache(monkeypatch):
     test_pp_mhc_compatibility.py, start each test from an empty cache, and allow it enough
     recompiles to stay compiled.
     """
-    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 64)
-    torch.compiler.reset()
-    yield
-    torch.compiler.reset()
+    with torch._dynamo.config.patch(recompile_limit=64):
+        torch.compiler.reset()
+        try:
+            yield
+        finally:
+            torch.compiler.reset()
 
 
 _ATTENTION_GRAPH_SPLIT = dict(
@@ -687,6 +689,59 @@ def test_mhc_attention_graph_split_config_admits_selective_mhc_recompute():
 def test_mhc_attention_graph_split_config_requirements(overrides, error):
     with pytest.raises(ValueError, match=error):
         _split_config(**overrides)
+
+
+@pytest.mark.launch_on_gb200
+def test_mhc_attention_graph_split_admits_attention_activation_offloading():
+    config = _split_config(
+        fine_grained_activation_offloading=True, offload_modules=["core_attn", "attn_proj"]
+    )
+    assert config.offload_modules == ["core_attn", "attn_proj"]
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        # mlp_norm offloads around the eager mHC MLP, outside the attention graph.
+        ({"offload_modules": ["core_attn", "mlp_norm"]}, "offload_modules within"),
+        ({"cpu_offloading": True, "fine_grained_activation_offloading": False}, "CPU offloading"),
+        ({"fine_grained_offloading_max_inflight_offloads": 1}, "max_inflight_offloads"),
+    ],
+)
+def test_mhc_attention_graph_split_offloading_requirements(overrides, error):
+    kwargs = dict(fine_grained_activation_offloading=True, offload_modules=["core_attn"])
+    kwargs.update(overrides)
+    with pytest.raises((NotImplementedError, AssertionError, ValueError), match=error):
+        _split_config(**kwargs)
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("kind", ["hybrid", "hybrid_moe_mtp"])
+def test_hybrid_wrapper_reports_attention_offload_in_graph(kind):
+    """TE capture reads the offload flag from the wrapper, so it must forward the inner one."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123, te_rng_tracker=True, force_reset_rng=True)
+        config = _config(
+            kind,
+            [CudaGraphModule.attn],
+            fine_grained_activation_offloading=True,
+            offload_modules=["core_attn", "attn_proj"],
+            **_ATTENTION_GRAPH_SPLIT,
+        )
+        model = _model(kind, config, ProcessGroupCollection.use_mpu_process_groups())
+        wrappers = [
+            layer for layer in model.decoder.layers if isinstance(layer, HyperConnectionHybridLayer)
+        ]
+        attention = [layer for layer in wrappers if layer._is_attention_graph_split()]
+        assert attention
+        assert all(layer.offload_module_in_cuda_graph for layer in attention)
+        assert not any(
+            layer.offload_module_in_cuda_graph for layer in wrappers if layer not in attention
+        )
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.launch_on_gb200
