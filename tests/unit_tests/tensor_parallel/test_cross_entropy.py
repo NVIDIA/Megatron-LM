@@ -120,7 +120,10 @@ def test_language_module_loss_on_gathered_logits_matches_full_vocab_cross_entrop
     tp_size, tp_rank = tp_group.size(), tp_group.rank()
     language_module = language_module_module.LanguageModule
     module = SimpleNamespace(
-        tp_group=tp_group, vocab_parallel_cross_entropy=cross_entropy_module.unfused_cross_entropy
+        # unfused_cross_entropy takes batch_invariant_tp_shards, so the loss reads it from config.
+        config=SimpleNamespace(batch_invariant_tp_shards=None),
+        tp_group=tp_group,
+        vocab_parallel_cross_entropy=cross_entropy_module.unfused_cross_entropy,
     )
     seq_length, batch_size, vocab_size = 5, 3, 16
     generator = torch.Generator().manual_seed(1234)
