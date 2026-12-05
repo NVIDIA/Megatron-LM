@@ -174,7 +174,9 @@ def test_gpt_builder_passes_its_pipeline_position(args_overrides, spec_builder, 
     )
 
     # The mocked block spec has no layers, so the MTP block takes the plain layer spec.
+    # A live run reads the rank of its pipeline group; the Mock group stands in for one.
     with (
+        patch("gpt_builders.get_pg_rank", side_effect=lambda group: group.rank()),
         patch("gpt_builders.GPTModel"),
         patch(f"gpt_builders.{spec_builder}") as block_spec,
         patch("gpt_builders._get_transformer_layer_spec"),
@@ -186,3 +188,58 @@ def test_gpt_builder_passes_its_pipeline_position(args_overrides, spec_builder, 
     assert block_spec.call_args.kwargs["vp_stage"] == 0
     assert block_spec.call_args.kwargs["pp_rank"] == expected_pp_rank
     assert mtp_block_spec.call_args.kwargs["pp_rank"] == expected_pp_rank
+
+
+@pytest.mark.parametrize(
+    "args_overrides, spec_builder",
+    [
+        pytest.param(
+            {"experimental_attention_variant": "gated_delta_net"},
+            "get_transformer_block_with_experimental_attention_variant_spec",
+            id="experimental_attention_variant",
+        ),
+        pytest.param({"num_experts": 4}, "get_gpt_decoder_block_spec", id="moe"),
+        pytest.param({}, "get_gpt_heterogeneous_layer_spec", id="heterogeneous"),
+        pytest.param(
+            {"heterogeneous_layers_config_path": None}, "_get_transformer_layer_spec", id="dense"
+        ),
+    ],
+)
+@pytest.mark.parametrize("mtp_num_layers", [None, 1])
+def test_gpt_builder_offline_with_none_pp_group(args_overrides, spec_builder, mtp_num_layers):
+    """Offline, gpt_builder chooses its specs with pp_rank=0 when the pipeline group is None."""
+    from gpt_builders import gpt_builder
+
+    pg_collection = ProcessGroupCollection(tp=None, cp=None, pp=None, embd=None)
+    args = _model_args(
+        normalization="RMSNorm", qk_l2_norm=False, mtp_num_layers=mtp_num_layers, **args_overrides
+    )
+
+    # The dense path builds its layer spec with _get_transformer_layer_spec, which the other
+    # paths use only for the MTP block.
+    with (
+        patch("torch.distributed.is_initialized", return_value=False),
+        patch("gpt_builders.GPTModel") as gpt_model,
+        patch("gpt_builders._get_transformer_layer_spec") as plain_layer_spec,
+        patch("gpt_builders.get_gpt_mtp_block_spec") as mtp_block_spec,
+    ):
+        if spec_builder == "_get_transformer_layer_spec":
+            layer_spec = plain_layer_spec
+            gpt_builder(
+                args, True, True, vp_stage=0, config=MagicMock(), pg_collection=pg_collection
+            )
+        else:
+            with patch(f"gpt_builders.{spec_builder}") as layer_spec:
+                gpt_builder(
+                    args, True, True, vp_stage=0, config=MagicMock(), pg_collection=pg_collection
+                )
+
+    # A single offline process is the first and only pipeline stage.
+    assert gpt_model.call_args.kwargs["pg_collection"] is pg_collection
+    layer_spec.assert_called()
+    if "pp_rank" in layer_spec.call_args_list[0].kwargs:
+        assert layer_spec.call_args_list[0].kwargs["pp_rank"] == 0
+    if mtp_num_layers:
+        assert mtp_block_spec.call_args.kwargs["pp_rank"] == 0
+    else:
+        mtp_block_spec.assert_not_called()
