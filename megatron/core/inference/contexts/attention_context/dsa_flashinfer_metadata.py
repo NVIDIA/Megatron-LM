@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -23,6 +23,11 @@ class FlashInferDSAMetadata(MetadataBase):
     With speculative decoding a decode request adds up to ``decode_tokens = 1 + k`` rows. The MTP
     draft head's forwards, whose lengths exist only on the GPU, stage an all-decode-path plan
     directly on the GPU instead (``stage_decode_rows``).
+
+    The union core's group size is picked per step to fit FlashInfer's ``union_key_limit``
+    (``union_key_limits``: the limit of each group size) for the keys the step's rows can see:
+    the configured ``max_sequence_length`` under CUDA graphs, the step's longest request when
+    eager. A configuration that no group can serve is rejected here.
     """
 
     def __init__(
@@ -36,6 +41,7 @@ class FlashInferDSAMetadata(MetadataBase):
         query_heads: int,
         index_topk: int,
         decode_tokens: int = 1,
+        union_key_limits: Optional[Mapping[int, int]] = None,
     ) -> None:
         super().__init__()
         plan_lib.check_plan_rows(max_tokens)
@@ -44,6 +50,9 @@ class FlashInferDSAMetadata(MetadataBase):
         self.query_heads = query_heads
         # Most rows a decode-path request adds: 1 + the speculative tokens it verifies.
         self.decode_tokens = decode_tokens
+        self.union_key_limits = dict(union_key_limits or {})
+        # Raises now, rather than at the first long prefill, if no group covers the context.
+        plan_lib.fitting_union_group(query_heads, max_sequence_length, self.union_key_limits)
         device = torch.cuda.current_device()
         tiles = plan_lib.plan_sizes(max_tokens, max_requests, False)["tiles"]
         tiled = tiles * plan_lib.TILE_ROWS
@@ -59,7 +68,8 @@ class FlashInferDSAMetadata(MetadataBase):
             "query_rows": tiled,
             "request_rows": max_requests,
             "sample_ends": max_requests,
-            "batch_starts": tiled // plan_lib.union_group(query_heads) + 1,
+            # Groups can be as small as one row (fitting_union_group).
+            "batch_starts": tiled + 1,
             "compact_rows": max_tokens,
             "compact_ends": max_tokens,
             "compact_ordinals": max_tokens,
@@ -92,10 +102,17 @@ class FlashInferDSAMetadata(MetadataBase):
         padded_requests: int,
         decode_only: bool,
         padded_prefill_requests: Optional[int] = None,
+        union_keys: Optional[int] = None,
     ) -> None:
         """Build the step's plan on the CPU for requests that add ``query_lengths[i]`` tokens,
         the last at key ``kv_lengths[i] - 1``. ``padded_prefill_requests`` bounds the requests
-        that take the prefill tiles (all ``padded_requests`` when not given)."""
+        that take the prefill tiles (all ``padded_requests`` when not given). ``union_keys``
+        bounds the keys any row sees, for the union core's group (``max_sequence_length`` when
+        not given, as a CUDA graph needs)."""
+        self._union_keys = min(self.max_sequence_length, union_keys or self.max_sequence_length)
+        self._group = plan_lib.fitting_union_group(
+            self.query_heads, self._union_keys, self.union_key_limits
+        )
         arrays = plan_lib.build_step_plan(
             query_lengths,
             kv_lengths,
@@ -105,6 +122,7 @@ class FlashInferDSAMetadata(MetadataBase):
             heads=self.query_heads,
             padded_prefill_requests=padded_prefill_requests,
             decode_tokens=self.decode_tokens,
+            group=self._group,
         )
         for name, values in arrays.items():
             assert values.size <= self._capacity[name], name
@@ -165,6 +183,9 @@ class FlashInferDSAMetadata(MetadataBase):
         self._lengths["decode_lengths"] = padded_rows
         self._sizes = plan_lib.plan_sizes(padded_rows, padded_requests, decode_only=True)
         self._page_rows = padded_requests
+        # No prefill tiles, so the union core does not run; keep the defaults of ``reset``.
+        self._group = plan_lib.union_group(self.query_heads)
+        self._union_keys = self.max_sequence_length
 
     def snapshot(self) -> Tuple[Any, ...]:
         """Opaque copy of the staged plan, for MTP forwards that run before the step's main
@@ -175,14 +196,17 @@ class FlashInferDSAMetadata(MetadataBase):
             dict(self._lengths),
             dict(self._sizes),
             self._page_rows,
+            self._group,
+            self._union_keys,
         )
 
     def restore(self, state: Tuple[Any, ...]) -> None:
         """Put back a plan saved by ``snapshot``."""
-        gpu_buf, page_table, lengths, sizes, page_rows = state
+        gpu_buf, page_table, lengths, sizes, page_rows, group, union_keys = state
         self._gpu_buf.copy_(gpu_buf)
         self.page_table[:page_rows].copy_(page_table)
         self._lengths, self._sizes, self._page_rows = lengths, sizes, page_rows
+        self._group, self._union_keys = group, union_keys
 
     def plan(self):
         """The step's ``dsa_flashinfer_plan.StepPlan``; kernel shapes use the configured bound."""
@@ -191,6 +215,8 @@ class FlashInferDSAMetadata(MetadataBase):
             num_tiles=self._sizes["tiles"],
             max_context=self.max_sequence_length,
             page_table=self.page_table[: self._page_rows],
+            group=self._group,
+            union_keys=self._union_keys,
             **{name: view[: self._lengths[name]] for name, view in self._gpu_views.items()},
         )
 
@@ -199,3 +225,5 @@ class FlashInferDSAMetadata(MetadataBase):
         self._lengths = {name: 0 for name in self._capacity}
         self._sizes = {"decode_rows": 0, "tiles": 0}
         self._page_rows = 0
+        self._group = plan_lib.union_group(self.query_heads)
+        self._union_keys = self.max_sequence_length

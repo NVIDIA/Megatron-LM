@@ -1951,6 +1951,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     index_topk=self.dsa_index_topk,
                     # A speculative-decoding verify step adds 1 + k rows per decode request.
                     decode_tokens=1 + self.num_speculative_tokens,
+                    union_key_limits=dsa_gqa_flashinfer.union_key_limits(
+                        torch.cuda.current_device(), self.dsa_query_heads, self.dsa_index_topk
+                    ),
                 )
             else:
                 self.dsa_metadata = DSAMetadata(
@@ -3304,11 +3307,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             else:
                 # Only prefill requests can take the FlashInfer plan's prefill tiles, so size them
                 # by the graph's padded prefill count (the step's own when eager), not every request.
+                # A graph's union core also serves any context length; an eager step's, its own.
+                graphed = self.using_cuda_graph_this_step()
                 extra["padded_prefill_requests"] = (
                     self.padded_batch_dimensions.prefill_req_count
-                    if self.using_cuda_graph_this_step()
+                    if graphed
                     else attn_dimensions.prefill_req_count
                 )
+                if not graphed and real_bs:
+                    extra["union_keys"] = int(self._cpu_mha_kv_seq_lengths[:real_bs].max())
             self.dsa_metadata.update(
                 self._cpu_mha_query_lengths[:real_bs].tolist(),
                 self._cpu_mha_kv_seq_lengths[:real_bs].tolist(),
