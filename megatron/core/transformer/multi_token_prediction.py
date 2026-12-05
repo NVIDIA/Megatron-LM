@@ -857,6 +857,14 @@ class MultiTokenPredictionLayerSubmodules:
             linear projection to be applied.
         mtp_model_layer (Union[ModuleSpec, type]): Specification
             or instance of the transformer or mamba block to be applied.
+        hc_head_contraction: Optional model-specific mHC output contraction from
+            [s, b, n*C] to [s, b, C] before layer_norm. The module is built with config
+            and called as module(hidden_states). It must not mutate hidden_states in place.
+            It owns its parameter metadata, including marking replicated parameters with
+            sequence_parallel=True when config.sequence_parallel is enabled and providing
+            sharded_state_dict for TP-sharded parameters. None inherits hc_head_contraction
+            from mtp_stack_submodules if set, otherwise from the decoder HybridStackSubmodules.
+            If the selected stack provides no contraction, MTP uses the built-in contraction.
     """
 
     enorm: LayerNormBuilder
@@ -869,6 +877,7 @@ class MultiTokenPredictionLayerSubmodules:
     e_proj: Union[ModuleSpec, type] = None
     h_proj: Union[ModuleSpec, type] = None
     mtp_model_layer: Union[ModuleSpec, type] = None
+    hc_head_contraction: ModuleSpec | type | None = None
 
 
 def get_mtp_layer_spec(
@@ -1796,10 +1805,18 @@ class MultiTokenPredictionLayer(MegatronModule):
             hidden_size=self.config.hidden_size,
             eps=self.config.layernorm_epsilon,
         )
+        self.hc_head_contraction = None
         if self.mhc_enabled:
-            hc_mult = self.config.mhc_num_residual_streams
-            hc_dim = self.config.hidden_size * hc_mult
-            if self.config.mhc_learned_output_contract:
+            hc_head_contraction_spec = self.submodules.hc_head_contraction
+            if hc_head_contraction_spec is None and hybrid_submodules is not None:
+                hc_head_contraction_spec = hybrid_submodules.hc_head_contraction
+            if hc_head_contraction_spec is not None:
+                self.hc_head_contraction = build_module(
+                    hc_head_contraction_spec, config=self.config
+                )
+            elif self.config.mhc_learned_output_contract:
+                hc_mult = self.config.mhc_num_residual_streams
+                hc_dim = self.config.hidden_size * hc_mult
                 self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
                 self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
                 self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
@@ -2140,7 +2157,9 @@ class MultiTokenPredictionLayer(MegatronModule):
         """
 
         if self.mhc_enabled:
-            if self.config.mhc_learned_output_contract:
+            if self.hc_head_contraction is not None:
+                hidden_states = self.hc_head_contraction(hidden_states)
+            elif self.config.mhc_learned_output_contract:
                 hidden_states = learned_output_contract(
                     hidden_states,
                     self.hc_head_fn,

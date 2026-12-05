@@ -72,6 +72,16 @@ from megatron.core.utils import WrappedTensor, deprecate_inference_params, make_
 class HybridStackSubmodules:
     """
     A class for the module specs for the HybridStack.
+
+    Args:
+        hc_head_contraction: Optional model-specific mHC output contraction from
+            [s, b, n*C] to [s, b, C] before final_norm. The module is built with config
+            and called as module(hidden_states). It must not mutate hidden_states in place
+            because MTP reuses the pre-contraction streams. It owns its parameter metadata,
+            including marking replicated parameters with sequence_parallel=True when
+            config.sequence_parallel is enabled and providing sharded_state_dict for
+            TP-sharded parameters. None preserves the built-in learned or stream-mean
+            contraction and the existing hc_head_* checkpoint keys.
     """
 
     mamba_layer: ModuleSpec | type | None = None
@@ -89,6 +99,7 @@ class HybridStackSubmodules:
     mtp_block_spec: ModuleSpec | None = None
     mtp_stack_submodules: "HybridStackSubmodules | None" = None
     final_norm: ModuleSpec | type = TENorm
+    hc_head_contraction: ModuleSpec | type | None = None
 
 
 class HybridStack(MegatronModule):
@@ -426,10 +437,15 @@ class HybridStack(MegatronModule):
                 eps=self.config.layernorm_epsilon,
             )
 
+        self.hc_head_contraction = None
         if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
-            hc_mult = self.config.mhc_num_residual_streams
-            hc_dim = self.config.hidden_size * hc_mult
-            if self.config.mhc_learned_output_contract:
+            if submodules.hc_head_contraction is not None:
+                self.hc_head_contraction = build_module(
+                    submodules.hc_head_contraction, config=self.config
+                )
+            elif self.config.mhc_learned_output_contract:
+                hc_mult = self.config.mhc_num_residual_streams
+                hc_dim = self.config.hidden_size * hc_mult
                 self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
                 self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
                 self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
@@ -946,7 +962,9 @@ class HybridStack(MegatronModule):
         if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
             if (self.config.mtp_num_layers or 0) > 0:
                 mhc_multistream = hidden_states
-            if self.config.mhc_learned_output_contract:
+            if self.hc_head_contraction is not None:
+                hidden_states = self.hc_head_contraction(hidden_states)
+            elif self.config.mhc_learned_output_contract:
                 hidden_states = learned_output_contract(
                     hidden_states,
                     self.hc_head_fn,
