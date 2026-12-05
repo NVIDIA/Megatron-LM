@@ -239,7 +239,14 @@ def _expand_pre_split_param_groups(
                 "state back up. These parameters were not tagged with one, so the checkpoint "
                 "cannot be matched; start from fresh optimizer state."
             )
-        final_groups.append({**source, 'params': indices})
+        # The old group has no indexer identity; the new split belongs to the live model.
+        final_groups.append(
+            {
+                **source,
+                'params': indices,
+                'is_dsa_indexer': get_param_group_identifier_value(group, 'is_dsa_indexer'),
+            }
+        )
 
     assigned = [index for group in final_groups for index in group['params']]
     if sorted(assigned) != list(range(len(assigned))):
