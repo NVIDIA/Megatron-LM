@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from tests.unit_tests.test_utilities import (
     snapshot_process_state,
     te_reads_legacy_grouped_env,
 )
+from tests.unit_tests.testmon_selector import _SelectionOutput
 
 
 def pytest_configure(config):
@@ -36,6 +38,11 @@ def pytest_configure(config):
     """
     os.environ.setdefault("NCCL_MAX_NCHANNELS", "1")
     os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+    # run_ci_test.sh's unit-tests-large scope collects with UNIT_TEST_LARGE_PLAN set, and reads
+    # each case's ranks from the Testmon selector's output there.
+    plan = os.environ.get("UNIT_TEST_LARGE_PLAN")
+    if plan:
+        config.pluginmanager.register(_SelectionOutput(Path(plan)))
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -89,6 +96,14 @@ def pytest_runtest_logreport(report):
             file=sys.stderr,
             flush=True,
         )
+
+
+def pytest_runtest_setup(item):
+    """Run ``large`` tests only when the -m expression names the marker."""
+    if item.get_closest_marker("large") and not re.search(
+        r"\blarge\b", item.config.getoption("markexpr") or ""
+    ):
+        pytest.skip("large test: opt in with -m large")
 
 
 @pytest.fixture(autouse=True)
