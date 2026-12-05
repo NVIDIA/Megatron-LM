@@ -110,6 +110,9 @@ class DistributedInitConfig:
     external_gpu_device_mapping: bool = False
     """Use device zero when an external launcher exposes exactly one GPU per process."""
 
+    bind_to_gpu_numa_node: bool = True
+    """Bind each rank to the CPUs of its GPU's NUMA node, so that its host memory lands there."""
+
     distributed_backend: Literal["nccl", "gloo"] = "nccl"
     """Which backend to use for distributed training."""
 

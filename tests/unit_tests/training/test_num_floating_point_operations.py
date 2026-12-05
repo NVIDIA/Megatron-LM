@@ -8,10 +8,11 @@ import torch
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet2
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.moe.moe_layer import MoELayer
-from megatron.core.transformer.multi_latent_attention import MLASelfAttention
+from megatron.core.transformer.multi_latent_attention import mla_attention_flops
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.training.models import GPTModelConfig, HybridModelConfig
 from megatron.training.training import num_floating_point_operations
+from tests.unit_tests.test_utilities import make_flops_test_layer
 
 
 def _make_config(transformer_cls=TransformerConfig, **overrides):
@@ -52,8 +53,8 @@ def _expected_flops(tokens, squared_lengths, layer_counts, mtp_depth):
     # Full: Q/K/V/gate widths 8/4/4/8, output 8 -> hidden 8.
     full_projections = 1536  # 6 * (8 * (8 + 4 + 4 + 8) + 8 * 8)
     full_core = 48  # 6 * query width 8, including causal masking.
-    # GDN: input width 20, convolution 40, recurrence 72, output projection 48.
-    gdn_attention = 1920  # 6 * (8 * 20 + 40 + 72 + 48)
+    # GDN: input width 20, convolution 40, recurrence 48, output projection 48.
+    gdn_attention = 1776  # 6 * (8 * 20 + 40 + 48 + 48)
     dense_mlp = 2304  # SwiGLU: 6 * hidden 8 * intermediate 16 * 3.
     moe_mlp = 3456  # Routed and shared: 6 * 8 * 3 * (10 * topk 2 + 4).
     mtp_norms_and_projection = 912  # 6 * (3 * 8 + 2 * 8 * 8).
@@ -196,9 +197,7 @@ def test_mla_forward_flops_with_optional_query_projection(q_lora_rank, expected)
     # Projection MACs per token are 204 without Q LoRA, or 191 with it.
     # Causal attention contributes 14 FLOPs per squared sequence length.
     assert (
-        MLASelfAttention.estimate_flops(
-            config, total_real_tokens_in_batch=5, seqlen_squared_sum_in_batch=13
-        )
+        mla_attention_flops(config, total_real_tokens_in_batch=5, seqlen_squared_sum_in_batch=13)
         == expected
     )
 
@@ -206,18 +205,17 @@ def test_mla_forward_flops_with_optional_query_projection(q_lora_rank, expected)
 @pytest.mark.parametrize(
     "layer_type,overrides,expected",
     [
-        # GDN2: 368 MACs per token across projections, convolution and recurrence.
-        (GatedDeltaNet2, {"experimental_attention_variant": "gdn2"}, 3680),
+        # GDN2: 344 MACs per token across projections, convolution and recurrence.
+        (GatedDeltaNet2, {"experimental_attention_variant": "gdn2"}, 3440),
         # MoE: 480 routed + 128 latent projections + 192 shared FLOPs per token.
         (MoELayer, {"moe_latent_size": 4}, 4000),
     ],
 )
 def test_layer_forward_flops_include_variant_projections(layer_type, overrides, expected):
     config = _make_config(**overrides).transformer
+    layer = make_flops_test_layer(layer_type, config)
     assert (
-        layer_type.estimate_flops(
-            config, total_real_tokens_in_batch=5, seqlen_squared_sum_in_batch=13
-        )
+        layer.estimate_flops(total_real_tokens_in_batch=5, seqlen_squared_sum_in_batch=13)
         == expected
     )
 

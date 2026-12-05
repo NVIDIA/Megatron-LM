@@ -636,7 +636,11 @@ def test_check_checkpoint_args_rejects_wide_residual_mismatch(run_config):
 
 
 @pytest.mark.parametrize("model_cls", [GPTModelConfig, BertModelConfig, MimoBuildConfig])
-def test_checkpoint_model_checks_use_config_not_stale_args(run_config, model_cls):
+@pytest.mark.parametrize("flat_model", [False, True], ids=["native", "bridge"])
+@pytest.mark.parametrize("has_checkpoint_args", [False, True])
+def test_checkpoint_model_checks_use_config_not_stale_args(
+    run_config, model_cls, flat_model, has_checkpoint_args
+):
     kwargs = {"position_embedding_type": "rope"} if model_cls is GPTModelConfig else {}
     run_config.model = model_cls(
         transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
@@ -651,15 +655,33 @@ def test_checkpoint_model_checks_use_config_not_stale_args(run_config, model_cls
         add_position_embedding=True,
     )
     saved = run_config.to_dict()
-    stale = SimpleNamespace(num_layers=99, hidden_size=99, num_attention_heads=99)
+    if flat_model:
+        saved['model'].update(saved['model'].pop('transformer'))
+    saved_transformer = saved['model'] if flat_model else saved['model']['transformer']
+    stale = (
+        SimpleNamespace(num_layers=99, hidden_size=99, num_attention_heads=99)
+        if has_checkpoint_args
+        else None
+    )
     with (
         mock.patch('megatron.training.checkpointing.get_args', return_value=args),
         mock.patch('megatron.training.checkpointing.get_checkpoint_version', return_value=3.0),
     ):
         check_checkpoint_args(stale, checkpoint_config=saved)
-        saved['model']['transformer']['hidden_size'] = 64
+        saved_transformer['hidden_size'] = 64
         with pytest.raises(AssertionError, match='hidden_size value from checkpoint'):
             check_checkpoint_args(stale, checkpoint_config=saved)
+        saved_transformer['hidden_size'] = 32
+        del saved_transformer['num_layers']
+        if has_checkpoint_args:
+            with pytest.raises(AssertionError, match='num_layers value from checkpoint'):
+                check_checkpoint_args(stale, checkpoint_config=saved)
+        elif flat_model:
+            # Old args-less conversion checkpoints may only describe part of the model.
+            check_checkpoint_args(None, checkpoint_config=saved)
+        else:
+            with pytest.raises(ValueError, match='model.transformer.num_layers'):
+                check_checkpoint_args(None, checkpoint_config=saved)
 
 
 @pytest.mark.parametrize("saved_config", [False, True])
@@ -701,9 +723,13 @@ def test_checkpoint_position_capacity(run_config, saved_config, position_embeddi
             )
         else:
             check_checkpoint_args(checkpoint_args, checkpoint_config=saved)
+        run_config.model.seq_length = checkpoint_args.max_position_embeddings
         checkpoint_args.add_position_embedding = False
         with pytest.raises(AssertionError, match="add_position_embedding"):
             check_checkpoint_args(checkpoint_args, checkpoint_config=saved)
+        # The deprecated False spelling remains valid for an identical CLI run.
+        args.add_position_embedding = False
+        check_checkpoint_args(checkpoint_args, checkpoint_config=saved)
 
 
 @pytest.mark.parametrize("saved_config", [False, True])
@@ -831,6 +857,8 @@ def test_check_checkpoint_args_uses_config_owner(
         **{name: other},
     )
     owner = getattr(run_config, section)
+    if section == "train":
+        run_config.train.phase_transition_iterations = [100]
     if section == "tokenizer":
         run_config.tokenizer.vocab_file = "vocab.json"
         args.max_position_embeddings = run_config.model.seq_length
@@ -851,7 +879,7 @@ def test_check_checkpoint_args_uses_config_owner(
     else:
         saved_owner = vars(checkpoint_args)
         saved_owner[name] = current
-    monkeypatch.setattr("megatron.training.checkpointing.get_args", lambda: args)
+    monkeypatch.setattr("megatron.training.global_vars._GLOBAL_ARGS", args)
     monkeypatch.setattr("megatron.training.checkpointing.get_checkpoint_version", lambda: 3.0)
 
     check_checkpoint_args(checkpoint_args, checkpoint_config=checkpoint_config)
@@ -916,6 +944,7 @@ def create_args(run_config):
         position_embedding_type='rope',
     )
 
+    set_args(args)
     yield args
 
 
@@ -1412,8 +1441,14 @@ def test_load_checkpoint_override_opt_param_scheduler(
 
 
 @pytest.mark.parametrize("load_rerun_mode", [RerunMode.DISABLED, RerunMode.VALIDATE_RESULTS])
+@pytest.mark.parametrize("native_config", [False, True])
 def test_strict_load_idle_rerun_checkpoint(
-    init_model_parallel, tmp_path_dist_ckpt, create_ckpt_load_args, load_rerun_mode
+    init_model_parallel,
+    tmp_path_dist_ckpt,
+    create_ckpt_load_args,
+    load_rerun_mode,
+    native_config,
+    monkeypatch,
 ):
     """Load an idle rerun shard without treating it as a pending rerun."""
     args = create_ckpt_load_args
@@ -1424,8 +1459,8 @@ def test_strict_load_idle_rerun_checkpoint(
     args.use_dist_ckpt = True
     args.use_distributed_optimizer = False
     args.dist_ckpt_strictness = "raise_all"
-    args.no_save_rng = True
-    args.no_load_rng = True
+    args.no_save_rng = False
+    args.no_load_rng = False
     args.no_save_optim = True
     args.no_load_optim = True
     args.fp16 = False
@@ -1440,6 +1475,12 @@ def test_strict_load_idle_rerun_checkpoint(
         args.save = ckpt_dir
         args.load = ckpt_dir
         set_args(args)
+        sync_checkpoint_config(args)
+        if native_config:
+            monkeypatch.setattr('megatron.training.global_vars._GLOBAL_ARGS', None)
+            assert get_args() is None
+        expected_cpu_rng = torch.get_rng_state().clone()
+        expected_cuda_rng = torch.cuda.get_rng_state().clone()
         with mock.patch(
             "megatron.training.checkpointing.get_rerun_state_machine", return_value=saved_machine
         ):
@@ -1447,6 +1488,8 @@ def test_strict_load_idle_rerun_checkpoint(
             save_checkpoint(123, [model], None, None, 456)
 
         loaded_model = MockModel(config)
+        torch.rand(17)
+        torch.rand(17, device='cuda')
         with torch.no_grad():
             loaded_model.l.weight.zero_()
         loaded_machine = RerunStateMachine(mode=load_rerun_mode)
@@ -1460,6 +1503,8 @@ def test_strict_load_idle_rerun_checkpoint(
 
         assert iteration == 123
         assert flops == 456
+        torch.testing.assert_close(torch.get_rng_state(), expected_cpu_rng, rtol=0, atol=0)
+        torch.testing.assert_close(torch.cuda.get_rng_state(), expected_cuda_rng, rtol=0, atol=0)
         torch.testing.assert_close(loaded_model.l.weight, model.l.weight, rtol=0, atol=0)
         assert loaded_machine.state == RerunState.NOT_RUNNING_YET
         assert loaded_machine.mode == load_rerun_mode
@@ -1650,6 +1695,8 @@ def test_checkpoint_load_without_microbatch_calculator(
                     args, model_cfg=run_config.model, build_model_config=False
                 ),
             )
+            # Runtime topology, not CLI metadata, supplies inference/conversion DP size.
+            del args.data_parallel_size
         if is_inference:
             with mock.patch(
                 "megatron.training.checkpointing.get_rerun_state_machine",
@@ -1773,20 +1820,29 @@ class TestBuildShardedStateDictMetadata:
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
         assert metadata['distrib_optim_sharding_type'] == 'fsdp_dtensor'
 
-    def test_layer_wise_only_still_sets_sharding_type(self, run_config):
-        # Arg parser flips ``use_distributed_optimizer`` off when Muon is in
-        # use, but the LayerWise + DistOpt split path still has a DistOpt
-        # sub-optimizer for non-Muon params, so the metadata is required.
-        _describe_metadata_run(run_config, use_layer_wise_distributed_optimizer=True)
+    @pytest.mark.parametrize("use_distributed_optimizer", [False, True])
+    def test_layer_wise_sets_sharding_type(self, run_config, use_distributed_optimizer):
+        # Both explicit LayerWise selection and distributed Muon own a DistOpt sibling.
+        _describe_metadata_run(
+            run_config,
+            use_distributed_optimizer=use_distributed_optimizer,
+            use_layer_wise_distributed_optimizer=True,
+        )
+        run_config.optimizer.optimizer = "muon"
+        run_config.optimizer.finalize_optimizer_config()
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
         assert metadata['distrib_optim_sharding_type'] == 'dp_reshardable'
 
-    def test_layer_wise_with_fully_reshardable(self, run_config):
+    @pytest.mark.parametrize("use_distributed_optimizer", [False, True])
+    def test_layer_wise_with_fully_reshardable(self, run_config, use_distributed_optimizer):
         _describe_metadata_run(
             run_config,
+            use_distributed_optimizer=use_distributed_optimizer,
             use_layer_wise_distributed_optimizer=True,
             dist_ckpt_optim_fully_reshardable=True,
         )
+        run_config.optimizer.optimizer = "muon"
+        run_config.optimizer.finalize_optimizer_config()
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
         assert metadata['distrib_optim_sharding_type'] == 'fully_reshardable'
 
@@ -1939,7 +1995,7 @@ def test_the_glu_optimizer_guard_follows_the_saved_checkpoint_section(
     class StopAtTheGuard(Exception):
         pass
 
-    def guard(state_dict, run_args, *, loading_optimizer):
+    def guard(state_dict, run_args, *, loading_optimizer, checkpoint_config=None):
         decisions.append(loading_optimizer)
         raise StopAtTheGuard  # Before any tensor storage is read.
 
@@ -2118,7 +2174,7 @@ def _stub_loader_to_the_policy(monkeypatch, args, existing, loads):
             loads.append((load_dir, finetune))
         return None, "", False, None
 
-    monkeypatch.setattr(checkpointing, "get_args", lambda: args)
+    monkeypatch.setattr("megatron.training.global_vars._GLOBAL_ARGS", args)
     monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: path in existing)
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
     monkeypatch.setattr(
