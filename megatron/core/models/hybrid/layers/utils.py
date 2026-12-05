@@ -189,9 +189,7 @@ def get_attention_variant_loss_scale_func(
     if any(
         type(layer_config) in (DSALayerConfig, CSALayerConfig) for layer_config in layer_configs
     ):
-        from megatron.core.transformer.experimental_attention_variant.dsa import (
-            DSAIndexerLossAutoScaler,
-        )
+        from megatron.core.ops.attention.dsa.modules import DSAIndexerLossAutoScaler
 
         return DSAIndexerLossAutoScaler.set_loss_scale
     return None

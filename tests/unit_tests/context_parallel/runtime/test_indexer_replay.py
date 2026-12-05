@@ -38,7 +38,7 @@ class _FakeCPGroup:
 def test_dsa_indexer_runtime_cp_rope_replays(fused_rope, last_rank):
     """Replay packed indexer RoPE and its gradients across runtime CP1/2/4/1."""
     from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-    from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer
+    from megatron.core.ops.attention.dsa.modules import DSAIndexer
     from tests.unit_tests.context_parallel.runtime.replay_test_utils import _zigzag_shard
 
     seeded()

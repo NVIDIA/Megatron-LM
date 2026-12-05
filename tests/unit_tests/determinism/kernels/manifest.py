@@ -36,10 +36,20 @@ EXEMPT_LABEL = "determinism-exempt"
 
 # Directories whose every ``.py`` file must be registered, except ``__init__.py`` and a deprecated
 # import path left by a move, which only forwards to the module that now holds the kernel.
-# ``megatron/core/ops`` is not one: its families keep operation modules (such as the norm
-# modules) beside their kernels. Its kernel files are registered below by path, and new ones are
-# found by ``KERNEL_CONTENT_PATTERNS``.
-KERNEL_DIRECTORIES: Tuple[str, ...] = ("megatron/core/fusions", "megatron/core/ssm/ops")
+# ``megatron/core/ops`` as a whole is not one: its families keep operation modules (mixers, norm
+# modules, context-parallel transforms) beside their kernels. A family's ``kernels/`` package
+# holds only kernels, so it is one. Kernel files elsewhere in ``ops`` are registered below by
+# path, and new ones are found by ``KERNEL_CONTENT_PATTERNS``. ``megatron/core/ssm/ops`` holds
+# only deprecated forwarders now; it stays listed so that code added there is registered.
+KERNEL_DIRECTORIES: Tuple[str, ...] = (
+    "megatron/core/fusions",
+    "megatron/core/ssm/ops",
+    "megatron/core/ops/ssm/common/kernels",
+    "megatron/core/ops/ssm/mamba2/kernels",
+    "megatron/core/ops/ssm/gdp/kernels",
+    "megatron/core/ops/attention/dsa/kernels",
+    "megatron/core/ops/attention/csa/kernels",
+)
 
 # Regular expressions (``re.MULTILINE``) that mark a source file as kernel-bearing wherever
 # it lives. Matched against the file's current contents by both consumers.
@@ -234,7 +244,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="te_batched_linear_matrix_parameter",
         sources=(
             "megatron/core/extensions/te_batched_linear.py",
-            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+            "megatron/core/ops/attention/dsv4.py",
         ),
         tests=(
             K + "test_te_batched_linear.py",
@@ -255,9 +265,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="dsv4_q_rms_norm",
-        sources=(
-            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
-        ),
+        sources=("megatron/core/ops/attention/dsv4.py",),
         tests=(
             K + "test_fused_activations.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
@@ -685,7 +693,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     # ---------------------------------------------------------------- SSM
     KernelEntry(
         name="ssm_causal_conv1d",
-        sources=("megatron/core/ssm/causal_conv1d.py",),
+        sources=("megatron/core/ops/ssm/common/causal_conv1d_cp.py",),
         tests=(C + "test_ssm_conv1d.py",),
         kind="external-lib",
         notes="Dao-AILab causal_conv1d; channel-last backward reduces dweight/dbias with "
@@ -694,12 +702,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_mamba2_varlen_kernels",
         sources=(
-            "megatron/core/ssm/ops/mamba2/ssd_combined.py",
-            "megatron/core/ssm/ops/mamba2/ssd_bmm.py",
-            "megatron/core/ssm/ops/mamba2/ssd_chunk_scan.py",
-            "megatron/core/ssm/ops/mamba2/ssd_chunk_state.py",
-            "megatron/core/ssm/ops/mamba2/ssd_state_passing.py",
-            "megatron/core/ssm/ops/mamba2/mamba_ssm.py",
+            "megatron/core/ops/ssm/mamba2/kernels/ssd_combined.py",
+            "megatron/core/ops/ssm/mamba2/kernels/ssd_bmm.py",
+            "megatron/core/ops/ssm/mamba2/kernels/ssd_chunk_scan.py",
+            "megatron/core/ops/ssm/mamba2/kernels/ssd_chunk_state.py",
+            "megatron/core/ops/ssm/mamba2/kernels/ssd_state_passing.py",
+            "megatron/core/ops/ssm/mamba2/kernels/mamba_ssm.py",
         ),
         tests=(K + "test_ssm_kernels.py",),
         kind="triton",
@@ -708,8 +716,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_mamba2_batch_invariant_decode",
         sources=(
-            "megatron/core/ssm/ops/mamba2/batch_invariant_decode.py",
-            "megatron/core/ssm/ops/mamba2/batch_invariant_decode_rows.py",
+            "megatron/core/ops/ssm/mamba2/kernels/batch_invariant_decode.py",
+            "megatron/core/ops/ssm/mamba2/kernels/batch_invariant_decode_rows.py",
         ),
         tests=("tests/unit_tests/ssm/ops/mamba2/test_batch_invariant_decode.py",),
         kind="triton",
@@ -717,7 +725,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="ssm_mamba2_replayssm_spec",
-        sources=("megatron/core/ssm/ops/mamba2/mamba_ssm_replay.py",),
+        sources=("megatron/core/ops/ssm/mamba2/kernels/mamba_ssm_replay.py",),
         tests=(K + "test_ssm_kernels.py",),
         kind="triton",
         training_path=False,
@@ -728,7 +736,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="ssm_mamba2_cudnn",
-        sources=("megatron/core/ssm/ops/mamba2/cudnn_ssd.py",),
+        sources=("megatron/core/ops/ssm/mamba2/kernels/cudnn_ssd.py",),
         tests=(K + "test_ssm_kernels.py", C + "test_ssm_conv1d.py"),
         kind="external-lib",
         notes="mamba_kernel_backend='cudnn': the cuDNN frontend's CuTe DSL Mamba-2 forward "
@@ -741,10 +749,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_common_kernels",
         sources=(
-            "megatron/core/ssm/ops/common/causal_conv1d_triton.py",
-            "megatron/core/ssm/ops/common/causal_conv1d_varlen.py",
-            "megatron/core/ssm/ops/common/intermediate_extraction.py",
-            "megatron/core/ssm/ops/common/determinism.py",
+            "megatron/core/ops/ssm/common/kernels/causal_conv1d_triton.py",
+            "megatron/core/ops/ssm/common/kernels/causal_conv1d_varlen.py",
+            "megatron/core/ops/ssm/common/kernels/intermediate_extraction.py",
+            "megatron/core/ops/ssm/common/kernels/determinism.py",
         ),
         tests=(K + "test_ssm_kernels.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
@@ -755,18 +763,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_gdp_kernels",
         sources=(
-            "megatron/core/ssm/ops/gdp/chunk.py",
-            "megatron/core/ssm/ops/gdp/chunk_h.py",
-            "megatron/core/ssm/ops/gdp/chunk_o.py",
-            "megatron/core/ssm/ops/gdp/common.py",
-            "megatron/core/ssm/ops/gdp/cumsum.py",
-            "megatron/core/ssm/ops/gdp/fused_recurrent.py",
-            "megatron/core/ssm/ops/gdp/metadata.py",
-            "megatron/core/ssm/ops/gdp/prepare.py",
-            "megatron/core/ssm/ops/gdp/scaled_dot_kkt.py",
-            "megatron/core/ssm/ops/gdp/solve_tril.py",
-            "megatron/core/ssm/ops/gdp/wy_fast.py",
-            "megatron/core/ssm/context_parallel/gdp.py",
+            "megatron/core/ops/ssm/gdp/kernels/chunk.py",
+            "megatron/core/ops/ssm/gdp/kernels/chunk_h.py",
+            "megatron/core/ops/ssm/gdp/kernels/chunk_o.py",
+            "megatron/core/ops/ssm/gdp/kernels/common.py",
+            "megatron/core/ops/ssm/gdp/kernels/cumsum.py",
+            "megatron/core/ops/ssm/gdp/kernels/fused_recurrent.py",
+            "megatron/core/ops/ssm/gdp/kernels/metadata.py",
+            "megatron/core/ops/ssm/gdp/kernels/prepare.py",
+            "megatron/core/ops/ssm/gdp/kernels/scaled_dot_kkt.py",
+            "megatron/core/ops/ssm/gdp/kernels/solve_tril.py",
+            "megatron/core/ops/ssm/gdp/kernels/wy_fast.py",
+            "megatron/core/ops/ssm/context_parallel/gdp.py",
         ),
         tests=(K + "test_ssm_kernels.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
@@ -779,10 +787,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="gated_delta_net",
         sources=(
-            "megatron/core/ssm/gated_delta_net/common.py",
-            "megatron/core/ssm/gated_delta_net/gdn.py",
-            "megatron/core/ssm/gated_delta_net/gdn2.py",
-            "megatron/core/ssm/gated_delta_net/kda.py",
+            "megatron/core/ops/ssm/gated_delta/common.py",
+            "megatron/core/ops/ssm/gated_delta/gdn.py",
+            "megatron/core/ops/ssm/gated_delta/gdn2.py",
+            "megatron/core/ops/ssm/gated_delta/kda.py",
         ),
         tests=(
             K + "test_ssm_kernels.py",
@@ -1053,7 +1061,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     # the kernels they call (and by module-level tests where they exist); ``notes`` say which.
     KernelEntry(
         name="ssm_mamba_mixer",
-        sources=("megatron/core/ssm/mamba_mixer.py",),
+        sources=("megatron/core/ops/ssm/mamba2/mixer.py",),
         tests=(
             C + "test_ssm_conv1d.py",
             K + "test_ssm_kernels.py",
@@ -1063,9 +1071,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="dispatch",
         notes="Selects the pip causal_conv1d / mamba_ssm kernels (causal_conv1d_fn, "
         "mamba_chunk_scan_combined, mamba_split_conv1d_scan_combined, causal_conv1d_update_cuda) or "
-        "the Megatron forks (ops/common, ops/mamba2: varlen scan, causal_conv1d_update, "
-        "selective_state_update, ReplaySSM spec decode), or the cuDNN Mamba-2 training op "
-        "(ops/mamba2/cudnn_ssd.py). Module-level replay, on both training backends: "
+        "the Megatron forks (ops/ssm/common/kernels, ops/ssm/mamba2/kernels: varlen scan, "
+        "causal_conv1d_update, selective_state_update, ReplaySSM spec decode), or the cuDNN "
+        "Mamba-2 training op (ops/ssm/mamba2/kernels/cudnn_ssd.py). Module-level replay, on "
+        "both training backends: "
         "test_ssm_conv1d.py::TestMambaMixerDeterminism; "
         "kernels replayed piecewise in test_ssm_kernels.py. Runtime helper projections, "
         "convolution and CP collectives are replayed in runtime/test_ssm_replay.py.",
@@ -1073,8 +1082,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_runtime_cp_collectives",
         sources=(
-            "megatron/core/ssm/mamba_context_parallel.py",
-            "megatron/core/ssm/gdp_context_parallel.py",
+            "megatron/core/ops/ssm/mamba2/context_parallel.py",
+            "megatron/core/ops/ssm/gdp/context_parallel.py",
         ),
         tests=(R + "test_ssm_replay.py",),
         kind="dispatch",
@@ -1084,8 +1093,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_gated_delta_product",
         sources=(
-            "megatron/core/ssm/gated_delta_product.py",
-            "megatron/core/ssm/context_parallel/gdp_cudnn.py",
+            "megatron/core/ops/ssm/gdp/mixer.py",
+            "megatron/core/ops/ssm/context_parallel/gdp_cudnn.py",
         ),
         tests=(K + "test_ssm_kernels.py", R + 'test_ssm_replay.py'),
         kind="dispatch",
@@ -1111,7 +1120,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="mla_rope_dispatch",
         sources=(
             "megatron/core/transformer/multi_latent_attention.py",
-            "megatron/core/transformer/experimental_attention_variant/absorbed_mla.py",
+            "megatron/core/ops/attention/mla.py",
         ),
         tests=(
             K + "test_fused_triton_kernels.py",
@@ -1132,7 +1141,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="dsa_indexer_weights_projection",
-        sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
+        sources=("megatron/core/ops/attention/dsa/modules.py",),
         tests=(K + "test_te_wrappers.py",),
         kind="dispatch",
         notes="Dispatches the non-quantized FP32 indexer projection to TE general_gemm when "
@@ -1244,7 +1253,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="te_thd_partitioned_indices",
         sources=(
             "megatron/core/datasets/data_schedule.py",
-            "megatron/core/ssm/mamba_context_parallel.py",
+            "megatron/core/ops/ssm/mamba2/context_parallel.py",
             "megatron/core/utils.py",
             "megatron/core/models/mimo/partition/utils.py",
             "megatron/core/models/multimodal/llava_model.py",
@@ -1292,8 +1301,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="csa_deterministic_attention_and_indexer",
         sources=(
-            "megatron/core/transformer/experimental_attention_variant/csa.py",
-            "megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py",
+            "megatron/core/ops/attention/csa/modules.py",
+            "megatron/core/ops/attention/csa/kernels/fused_sparse_attention.py",
         ),
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa_deterministic_indexer.py",
@@ -1320,9 +1329,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     # ---------------------------------------------------------------- Compressed sparse attention teacher LSE
     KernelEntry(
         name="csa_teacher_lse",
-        sources=(
-            "megatron/core/transformer/experimental_attention_variant/csa_utils/csa_teacher_lse.py",
-        ),
+        sources=("megatron/core/ops/attention/csa/kernels/csa_teacher_lse.py",),
         tests=(K + "test_fused_triton_kernels.py",),
         kind="triton",
         notes="Fixed-order window/sink and compressed-key LSE reductions; teacher-only forward kernels.",
@@ -1330,9 +1337,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="csa_deterministic_packed_attention_and_indexer",
         sources=(
-            "megatron/core/transformer/experimental_attention_variant/csa.py",
-            "megatron/core/transformer/experimental_attention_variant/csa_utils/cp_utils.py",
-            "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_sparse_attention.py",
+            "megatron/core/ops/attention/csa/modules.py",
+            "megatron/core/ops/attention/csa/kernels/cp_utils.py",
+            "megatron/core/ops/attention/csa/kernels/packed_sparse_attention.py",
         ),
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
@@ -1347,10 +1354,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="csa_packed_layout_and_loss",
         sources=(
-            "megatron/core/transformer/experimental_attention_variant/csa_utils/cp_utils.py",
-            "megatron/core/transformer/experimental_attention_variant/csa_utils/csa_indexer_loss_kernels.py",
-            "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_sparse_attention.py",
-            "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_layout.py",
+            "megatron/core/ops/attention/csa/kernels/cp_utils.py",
+            "megatron/core/ops/attention/csa/kernels/csa_indexer_loss_kernels.py",
+            "megatron/core/ops/attention/csa/kernels/packed_sparse_attention.py",
+            "megatron/core/ops/attention/csa/kernels/packed_layout.py",
         ),
         tests=(
             K + "test_csa_packed_kernels.py",
@@ -1363,7 +1370,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="dsa_dispatch",
-        sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
+        sources=("megatron/core/ops/attention/dsa/modules.py",),
         tests=(K + "test_fused_triton_kernels.py", R + 'test_indexer_replay.py'),
         kind="dispatch",
         notes="DSA weights projection dispatches Transformer Engine general_gemm when available; "
@@ -1372,9 +1379,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="dsa_triton_inference",
         sources=(
-            "megatron/core/transformer/experimental_attention_variant/dsa_gqa.py",
-            "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference.py",
-            "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference_kernels.py",
+            "megatron/core/ops/attention/dsa/dsa_gqa.py",
+            "megatron/core/ops/attention/dsa/dsa_gqa_inference.py",
+            "megatron/core/ops/attention/dsa/kernels/dsa_gqa_inference_kernels.py",
         ),
         tests=(K + "test_inference_kernels.py",),
         kind="triton",
@@ -1400,7 +1407,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     # ---------------------------------------------------------------- DeepSeek sparse attention (TileLang)
     KernelEntry(
         name="dsa_tilelang_absorbed_shape_dispatch",
-        sources=("megatron/core/transformer/experimental_attention_variant/ops/tilelang_dsa.py",),
+        sources=("megatron/core/ops/attention/dsa/kernels/tilelang_dsa.py",),
         tests=(K + "test_dsa_tilelang_shapes.py",),
         kind="dispatch",
         notes="SparseMLA forward replay with NoPE channel padding and invalid top-k slot padding. "
@@ -1410,17 +1417,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="dsa_tilelang_kernels",
         sources=(
-            "megatron/core/transformer/experimental_attention_variant/ops/indexer.py",
-            "megatron/core/transformer/experimental_attention_variant/ops/sparse_mla.py",
-            "megatron/core/transformer/experimental_attention_variant/ops/tilelang_dsa.py",
-            "megatron/core/transformer/experimental_attention_variant/ops/tilelang_indexer_bwd.py",
-            "megatron/core/transformer/experimental_attention_variant/ops/tilelang_indexer_fwd.py",
-            "megatron/core/transformer/experimental_attention_variant/ops/tilelang_indexer_loss.py",
-            "megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_bwd.py",
-            "megatron/core/transformer/experimental_attention_variant/ops/tilelang_sparse_mla_fwd.py",
-            "megatron/core/transformer/experimental_attention_variant/ops/tilelang_utils.py",
-            "megatron/core/transformer/experimental_attention_variant/dsa_kernels.py",
-            "megatron/core/transformer/experimental_attention_variant/dsa_tilelang_kernels.py",
+            "megatron/core/ops/attention/dsa/kernels/indexer.py",
+            "megatron/core/ops/attention/dsa/kernels/sparse_mla.py",
+            "megatron/core/ops/attention/dsa/kernels/tilelang_dsa.py",
+            "megatron/core/ops/attention/dsa/kernels/tilelang_indexer_bwd.py",
+            "megatron/core/ops/attention/dsa/kernels/tilelang_indexer_fwd.py",
+            "megatron/core/ops/attention/dsa/kernels/tilelang_indexer_loss.py",
+            "megatron/core/ops/attention/dsa/kernels/tilelang_sparse_mla_bwd.py",
+            "megatron/core/ops/attention/dsa/kernels/tilelang_sparse_mla_fwd.py",
+            "megatron/core/ops/attention/dsa/kernels/tilelang_utils.py",
+            "megatron/core/ops/attention/dsa/dsa_kernels.py",
+            "megatron/core/ops/attention/dsa/dsa_tilelang_kernels.py",
         ),
         kind="tilelang",
         exempt_reason="Experimental DeepSeek sparse attention kernels (indexer / sparse MLA backward accumulate with "
@@ -1430,9 +1437,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     # ---------------------------------------------------------------- DSA min-memory backends
     KernelEntry(
         name="dsa_min_memory_triton",
-        sources=(
-            "megatron/core/transformer/experimental_attention_variant/dsa_min_memory_triton.py",
-        ),
+        sources=("megatron/core/ops/attention/dsa/kernels/dsa_min_memory_triton.py",),
         tests=("tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",),
         kind="triton",
         notes="Streaming top-k routing, selected-score forward/backward, scatter of the selected "
@@ -1441,7 +1446,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="dsa_min_memory_torch",
-        sources=("megatron/core/transformer/experimental_attention_variant/dsa_min_memory.py",),
+        sources=("megatron/core/ops/attention/dsa/dsa_min_memory.py",),
         tests=("tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",),
         kind="torch-op",
         notes="index_add_ accumulates the key, value and indexer-K gradients where top-k selects "

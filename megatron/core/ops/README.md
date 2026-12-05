@@ -33,14 +33,14 @@ megatron/core/ops/
 ├── _backends.py           require(): construction-time optional-dependency checks
 ├── _compat.py             deprecated_module(): forwarders for moved import paths
 ├── ssm/
-│   ├── common/            causal_conv1d_cp, packing, checkpointing, inference mixin
-│   ├── mamba2/            mixer.py, context_parallel.py, SSD kernels
-│   ├── gated_delta/       common.py, gdn.py, gdn2.py
-│   ├── gdp/               mixer.py, context_parallel.py, kernels
-│   └── context_parallel/  chunkwise CP protocol and the FLA / CuTeDSL GDP adapters
+│   ├── common/            causal_conv1d_cp, packed_seq, sharding, inference mixin, kernels/
+│   ├── mamba2/            mixer.py, context_parallel.py, kernels/ (SSD, decode, cuDNN SSD)
+│   ├── gated_delta/       common.py, gdn.py, gdn2.py, kda.py
+│   ├── gdp/               mixer.py, context_parallel.py, kernels/ (inference fork of FLA)
+│   └── context_parallel/  chunkwise CP protocol and the FLA / cuDNN GDP backends
 ├── attention/
-│   ├── dsa/               modules.py, layout/masking, kernels/, TileLang & cuDNN adapters
-│   ├── csa/               modules.py
+│   ├── dsa/               modules.py (MLA), dsa_gqa.py (GQA), kernels/, TileLang & cuDNN adapters
+│   ├── csa/               modules.py, output_rope.py, kernels/ (SBHD and packed THD)
 │   ├── mla.py             absorbed MLA
 │   └── dsv4.py            DeepSeek-v4 hybrid attention
 ├── collectives/           ordered rank/shard folds and symmetric-memory pulls
@@ -54,14 +54,18 @@ below; until then its module carries the availability checks it had before the m
 
 | Location | Contents |
 | --- | --- |
-| `ssm/common` | Convolution, packing, checkpoint helpers and per-operation inference execution |
-| `ssm/mamba2` | `mixer.py`, context-parallel transforms, SSD training and inference kernels |
-| `ssm/gated_delta` | GDN/GDN2 modules, reference recurrences and FLA adapters |
-| `ssm/gdp` | `mixer.py`, context-parallel transforms, training adapters and inference kernels |
-| `ssm/context_parallel` | Chunkwise SSM communication and GDP backend implementations |
-| `attention/dsa` | `modules.py`, layout/masking, indexer loss, reference and fused adapters |
-| `attention/dsa/kernels` | TileLang/Triton kernel implementations |
-| `attention/csa` | `modules.py` with compressor/indexer/attention modules and reference kernels |
+| `ssm/common` | Causal convolution over CP shards, packed-sequence and sharding helpers, the dynamic-inference mixin |
+| `ssm/common/kernels` | Convolution, prefix-cache state and autotune-determinism kernels every recurrence shares |
+| `ssm/mamba2` | `mixer.py` and its head-partitioned context-parallel transforms |
+| `ssm/mamba2/kernels` | SSD training and inference kernels, decode and batch-invariant decode, the cuDNN SSD adapter |
+| `ssm/gated_delta` | GDN, GDN2 and KDA modules, and the GDN and GDN2 Torch reference recurrences |
+| `ssm/gdp` | `mixer.py` and its head-partitioned context-parallel transforms |
+| `ssm/gdp/kernels` | Inference-only fork of FLA's GDP kernels and their chunk descriptors |
+| `ssm/context_parallel` | Chunkwise SSM communication and the FLA and cuDNN GDP backends |
+| `attention/dsa` | `modules.py` (DSA over MLA), `dsa_gqa.py` (DSA over GQA) with its min-memory training and paged inference paths, layout/masking, indexer loss, the backend hooks and the TileLang and cuDNN adapters |
+| `attention/dsa/kernels` | TileLang kernels, and the Triton kernels of the DSA-over-GQA min-memory and inference paths |
+| `attention/csa` | `modules.py` with the compressor, indexer and attention modules; `output_rope.py`, the output rotation and its backward reconstruction |
+| `attention/csa/kernels` | SBHD and packed THD sparse attention, teacher LSE, packed layout, indexer loss and CP helpers |
 | `attention/mla.py` | Absorbed MLA operation and its projection/layout helpers |
 | `attention/dsv4.py` | DeepSeek-v4 hybrid attention operation |
 | `loss` | `backends.py` (`select_cross_entropy` and the `CrossEntropyTarget` contract), eager and `jit_fuser` vocab-parallel cross entropy |
@@ -364,9 +368,10 @@ A forwarder provides the following compatibility behavior:
   tools undo nested patches by assignment and the outermost one by deletion, which
   restores what the implementation held before. A forwarder with several targets
   has no single home for a name, so writing through it raises `AttributeError`.
-- The forwarders are scheduled for removal in the version recorded by
-  `_compat.REMOVAL_VERSION`. In-tree code must use canonical paths, in imports
-  and in strings such as patch targets; a unit test enforces this.
+- The deprecation warning names the release that removes the path:
+  `_compat.REMOVAL_VERSION`, or the `removal_version` the forwarder passes. In-tree
+  code must use canonical paths, in imports and in strings such as patch targets; a
+  unit test enforces this.
 
 A historical package that re-exported names from its modules passes them as
 `exports={name: defining_module}`. Those names resolve from their defining modules

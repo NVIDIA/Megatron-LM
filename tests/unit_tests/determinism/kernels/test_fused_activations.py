@@ -436,9 +436,7 @@ def test_dsv4_q_rms_norm_replays(dtype, layout):
     strided-input specialisation the compiler guards on separately.
     """
     try:
-        from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-            _q_rms_norm,
-        )
+        from megatron.core.ops.attention.dsv4 import _q_rms_norm
     except ImportError as e:  # pragma: no cover - depends on optional dependencies
         pytest.skip(f"DeepSeek-V4 hybrid attention unavailable: {e}")
 
@@ -459,9 +457,7 @@ def test_dsv4_q_rms_norm_replays(dtype, layout):
 @pytest.mark.parametrize("dim", [128, 576])
 def test_dsv4_q_rms_norm_grad_mode_parity(dtype, layout, dim):
     """Deterministic query norm preserves forward bytes when AOTAutograd saves intermediates."""
-    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        _q_rms_norm_deterministic,
-    )
+    from megatron.core.ops.attention.dsv4 import _q_rms_norm_deterministic
 
     seeded()
     torch.compiler.reset()
@@ -497,9 +493,7 @@ def test_dsv4_q_rms_norm_grad_mode_parity(dtype, layout, dim):
 @pytest.mark.parametrize("grad_enabled", [False, True])
 def test_dsv4_q_rms_norm_fp32_uses_eager_operators(monkeypatch, grad_enabled):
     """FP32 must not re-enter the compiler path that differs across grad modes on H100."""
-    from megatron.core.transformer.experimental_attention_variant import (
-        deepseek_v4_hybrid_attention as dsv4,
-    )
+    from megatron.core.ops.attention import dsv4
 
     def unexpected_compilation(*args, **kwargs):
         raise AssertionError("Deterministic FP32 query norm must not use the compiled path")

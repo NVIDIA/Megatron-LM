@@ -25,8 +25,8 @@ from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping, QKVMapping
 from megatron.bridge.models.glm_moe_dsa.glm5_config import GLM5ModelConfig, glm_hybrid_pattern
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.ops.attention.dsa.modules import is_dsa_skip_topk_layer
 from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.experimental_attention_variant.dsa import is_dsa_skip_topk_layer
 
 logger = logging.getLogger(__name__)
 

@@ -12,7 +12,7 @@ import torch.distributed as dist
 from flashinfer.rope import apply_rope_with_cos_sin_cache
 
 from megatron.core.inference.config import AsyncScheduleMode, PrefixCachingEvictionPolicy
-from megatron.core.ssm.mamba_mixer import MambaMixer
+from megatron.core.ops.ssm.mamba2.mixer import MambaMixer
 from tests.unit_tests.inference.engines.disagg_test_utils import (
     ForwardWitness,
     admit_import,

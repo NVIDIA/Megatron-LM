@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from megatron.core.ssm.gated_delta_net import GatedDeltaNet2
+from megatron.core.ops.ssm.gated_delta.gdn2 import GatedDeltaNet2
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.multi_latent_attention import mla_attention_flops

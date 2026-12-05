@@ -9,9 +9,7 @@ import pytest
 import torch
 
 from megatron.core.extensions.te_batched_linear import TEBatchedLinear
-from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-    DSv4HybridAttention,
-)
+from megatron.core.ops.attention.dsv4 import DSv4HybridAttention
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact
 
 

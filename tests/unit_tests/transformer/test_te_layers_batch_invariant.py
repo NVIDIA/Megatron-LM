@@ -90,6 +90,35 @@ def test_full_mean_under_batch_invariant_mode():
     torch.testing.assert_close(x.grad, torch.full_like(x, 1.0 / x.numel()))
 
 
+def test_batch_invariant_mode_pins_mamba_scan_kernels():
+    """Rollout must pin the five in-tree forward kernels to the training tile sizes."""
+    from megatron.core.ops.ssm.mamba2.kernels import (
+        ssd_bmm,
+        ssd_chunk_scan,
+        ssd_chunk_state,
+        ssd_state_passing,
+    )
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        _PINNED_MAMBA_CONFIGS,
+    )
+
+    autotuners = {
+        "_bmm_chunk_fwd_kernel": ssd_bmm._bmm_chunk_fwd_kernel,
+        "_chunk_scan_fwd_kernel": ssd_chunk_scan._chunk_scan_fwd_kernel,
+        "_chunk_cumsum_fwd_kernel": ssd_chunk_state._chunk_cumsum_fwd_kernel,
+        "_chunk_state_fwd_kernel": ssd_chunk_state._chunk_state_fwd_kernel,
+        "_state_passing_fwd_kernel": ssd_state_passing._state_passing_fwd_kernel,
+    }
+    original = {name: kernel.configs for name, kernel in autotuners.items()}
+    with set_batch_invariant_mode(True):
+        for name, kernel in autotuners.items():
+            assert len(kernel.configs) == 1
+            for key, value in _PINNED_MAMBA_CONFIGS[name].items():
+                assert kernel.configs[0].kwargs[key] == value
+    for name, kernel in autotuners.items():
+        assert kernel.configs is original[name]
+
+
 # ============================================================================
 # Batch-Invariant test helpers
 # ============================================================================

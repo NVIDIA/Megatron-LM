@@ -6,7 +6,7 @@ from unittest import mock
 import torch
 import torch.distributed as dist
 
-from megatron.core.ssm.mamba_mixer import MambaMixer
+from megatron.core.ops.ssm.mamba2.mixer import MambaMixer
 from tests.unit_tests.inference.engines import disagg_test_utils as du
 from tests.unit_tests.inference.engines import test_dynamic_engine as dynamic_tests
 from tests.unit_tests.inference.isolated.two_rank.test_disagg_pairwise import (  # noqa: F401

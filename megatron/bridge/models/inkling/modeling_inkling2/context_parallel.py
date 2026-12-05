@@ -33,11 +33,11 @@ from dataclasses import dataclass, field
 import torch
 
 from megatron.bridge.models.inkling.modeling_inkling2.ops import document_ids, document_positions
-from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
-from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+from megatron.core.ops.attention.dsa.dsa_layout import (
     build_packed_allgather_cp_local_positions,
     build_zigzag_cp_local_positions,
 )
+from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 
 
 def context_parallel_token_indices(

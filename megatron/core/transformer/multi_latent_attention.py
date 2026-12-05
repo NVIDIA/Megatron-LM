@@ -900,7 +900,7 @@ def mla_attention_flops(
         (absorbed_mla or not isinstance(config, MLALayerConfig))
         and config.experimental_attention_variant == "dsa"
     ):
-        from megatron.core.transformer.experimental_attention_variant.dsa import dsa_attention_flops
+        from megatron.core.ops.attention.dsa.modules import dsa_attention_flops
 
         return dsa_attention_flops(
             config,

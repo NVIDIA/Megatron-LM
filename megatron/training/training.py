@@ -78,6 +78,7 @@ from megatron.core.num_microbatches_calculator import (
     get_num_microbatches,
     update_num_microbatches,
 )
+from megatron.core.ops.attention.dsa.modules import DSAIndexerLossLoggingHelper
 from megatron.core.optimizer import (
     OptimizerConfig,
     ParamKey,
@@ -121,7 +122,6 @@ from megatron.core.rerun_state_machine import (
     get_rerun_state_machine,
 )
 from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossLoggingHelper
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
@@ -823,9 +823,7 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
 def _dsv4_attention_flops(transformer_cfg, layer_counts, total_tokens, seqlen_squared_sum):
     """Aggregate the layer-owned DSv4 estimates with the training multiplier."""
     from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        dsv4_attention_flops,
-    )
+    from megatron.core.ops.attention.dsv4 import dsv4_attention_flops
 
     forward = 0
     for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items():
@@ -910,7 +908,7 @@ def num_floating_point_operations(
     )
 
     def linear_attention_flops():
-        from megatron.core.ssm.gated_delta_net.common import gdn_flops
+        from megatron.core.ops.ssm.gated_delta.common import gdn_flops
 
         return gdn_flops(
             legacy_config,
@@ -921,7 +919,7 @@ def num_floating_point_operations(
     def indexer_flops(
         num_layers, *, hybrid_layer_pattern=None, mtp_num_layers=0, mtp_use_repeated_layer=False
     ):
-        from megatron.core.transformer.experimental_attention_variant.dsa import (
+        from megatron.core.ops.attention.dsa.modules import (
             dsa_indexer_flops,
             is_dsa_skip_topk_layer,
         )
@@ -995,11 +993,11 @@ def num_floating_point_operations(
         if counts[Symbols.MOE]:
             forward += counts[Symbols.MOE] * moe_flops(legacy_config, total_real_tokens_in_batch)
         if counts[Symbols.MAMBA]:
-            from megatron.core.ssm.gated_delta_product import (
+            from megatron.core.ops.ssm.gdp.mixer import (
                 GatedDeltaProductMixer,
                 gated_delta_product_flops,
             )
-            from megatron.core.ssm.mamba_mixer import mamba_mixer_flops
+            from megatron.core.ops.ssm.mamba2.mixer import mamba_mixer_flops
 
             spec = getattr(model_config, "hybrid_stack_spec", None)
             layer = getattr(getattr(spec, "submodules", None), "mamba_layer", None)
@@ -1016,9 +1014,7 @@ def num_floating_point_operations(
             forward += counts[Symbols.GDN] * linear_attention_flops()
         expanded = 0
         if counts[Symbols.DS_ATTENTION]:
-            from megatron.core.transformer.experimental_attention_variant.dsa import (
-                dsa_attention_flops,
-            )
+            from megatron.core.ops.attention.dsa.modules import dsa_attention_flops
 
             forward += counts[Symbols.DS_ATTENTION] * dsa_attention_flops(
                 legacy_config, **batch_stats
@@ -1131,9 +1127,7 @@ def num_floating_point_operations(
             assert not group_query_attention
         expanded = 0
         if transformer_cfg.experimental_attention_variant == "dsa":
-            from megatron.core.transformer.experimental_attention_variant.dsa import (
-                dsa_attention_flops,
-            )
+            from megatron.core.ops.attention.dsa.modules import dsa_attention_flops
 
             attention_flops = dsa_attention_flops
             expanded = indexer_flops(
