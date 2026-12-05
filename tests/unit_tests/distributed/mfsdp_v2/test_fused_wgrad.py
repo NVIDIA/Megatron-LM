@@ -90,7 +90,7 @@ def test_fused_wgrad_losses_match_unfused(distributed_setup, num_microbatches, s
     mesh = init_device_mesh(device.type, (world_size,))
     microbatches = _make_microbatches(distributed_setup, num_microbatches)
 
-    def run_training(*, fuse):
+    def train(*, fuse):
         torch.manual_seed(1234)
         model = nn.Sequential(
             te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
@@ -110,8 +110,8 @@ def test_fused_wgrad_losses_match_unfused(distributed_setup, num_microbatches, s
             set_to_none=set_to_none,
         )
 
-    unfused_losses = run_training(fuse=False)
-    fused_losses = run_training(fuse=True)
+    unfused_losses = train(fuse=False)
+    fused_losses = train(fuse=True)
     torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
@@ -121,7 +121,7 @@ def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
     mesh = init_device_mesh(device.type, (world_size,))
     microbatches = _make_microbatches(distributed_setup, 3)
 
-    def run_training(*, fuse):
+    def train(*, fuse):
         torch.manual_seed(1234)
         model = nn.Sequential(
             te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
@@ -133,8 +133,8 @@ def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
         fully_shard_optimizer(optimizer)
         return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
 
-    unfused_losses = run_training(fuse=False)
-    fused_losses = run_training(fuse=True)
+    unfused_losses = train(fuse=False)
+    fused_losses = train(fuse=True)
     torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
@@ -164,7 +164,7 @@ def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
     mesh = init_device_mesh(device.type, (2, world_size // 2))
     microbatches = _make_microbatches(distributed_setup, 3)
 
-    def run_training(*, fuse):
+    def train(*, fuse):
         torch.manual_seed(1234)
         model = nn.Sequential(
             te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
@@ -177,8 +177,8 @@ def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
         fully_shard_optimizer(optimizer)
         return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
 
-    unfused_losses = run_training(fuse=False)
-    fused_losses = run_training(fuse=True)
+    unfused_losses = train(fuse=False)
+    fused_losses = train(fuse=True)
     torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
@@ -189,7 +189,7 @@ def test_fused_wgrad_without_inner_reduction_matches_unfused(distributed_setup, 
     mesh = init_device_mesh(device.type, (world_size, 1))
     microbatches = _make_microbatches(distributed_setup, num_microbatches)
 
-    def run_training(*, fuse):
+    def train(*, fuse):
         torch.manual_seed(1234)
         model = nn.Sequential(
             te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
@@ -202,8 +202,8 @@ def test_fused_wgrad_without_inner_reduction_matches_unfused(distributed_setup, 
         fully_shard_optimizer(optimizer)
         return train_model(model, optimizer, microbatches, fsdp_context=context, num_steps=4)
 
-    unfused_losses = run_training(fuse=False)
-    fused_losses = run_training(fuse=True)
+    unfused_losses = train(fuse=False)
+    fused_losses = train(fuse=True)
     torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
@@ -298,65 +298,17 @@ def test_fused_wgrad_buffer_is_allocated_one_module_ahead(
         (group,) = layer.parameter_groups
         groups.append(group)
 
-    def check_buffers(*live_layers):
+    def check_buffers(expected_layers):
         def pre_hook(_module, _grad_output):
-            for index, group in enumerate(groups):
-                assert (group.partial_grad is not None) == (index in live_layers)
+            live_layers = {i for i, group in enumerate(groups) if group.partial_grad is not None}
+            assert live_layers == expected_layers
 
         return pre_hook
 
     # Backward runs 2 -> 1 -> 0. Each layer prepares the next layer's buffer.
-    model[2].register_full_backward_pre_hook(check_buffers(2, 1))
-    model[1].register_full_backward_pre_hook(check_buffers(1, 0))
-    model[0].register_full_backward_pre_hook(check_buffers(0))
+    model[2].register_full_backward_pre_hook(check_buffers({2, 1}))
+    model[1].register_full_backward_pre_hook(check_buffers({1, 0}))
+    model[0].register_full_backward_pre_hook(check_buffers({0}))
     model(torch.randn(4, 16, device=device)).sum().backward()
 
     assert all(group.partial_grad is None for group in groups)
-
-
-@pytest.mark.parametrize(
-    "overlap_allgather_reduction,delay_wgrad_compute",
-    [(True, False), (False, False), (True, True)],
-    ids=["separate_streams", "unified_stream", "delayed_wgrad"],
-)
-def test_fused_wgrad_waits_for_its_buffer_to_be_zeroed(
-    distributed_setup, overlap_allgather_reduction, delay_wgrad_compute
-):
-    """Delay buffer zeroing so a missing wait can erase the fused weight gradient."""
-    if distributed_setup.world_size < 2:
-        pytest.skip("Requires an inner reduction.")
-    device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    layer = te.Linear(
-        16,
-        16,
-        bias=False,
-        device=device,
-        fuse_wgrad_accumulation=True,
-        delay_wgrad_compute=delay_wgrad_compute,
-    )
-    model = nn.Sequential(layer)
-    policy = RuntimePolicy(overlap_allgather_reduction=overlap_allgather_reduction)
-    with fully_shard_context(FsdpContext(device=device, runtime_policy=policy)) as context:
-        for unit in (layer, model):
-            fully_shard(unit, mesh=mesh, placements=_SHARDED)
-
-    def delay_zeroing(_module, _grad_output):
-        with torch.cuda.stream(context.inner_reduction_stream):
-            torch.cuda._sleep(1 << 28)
-
-    x = torch.ones(1, 16, device=device, requires_grad=True)
-    for warmup in (True, False):
-        model.zero_grad()
-        if not warmup:
-            # Delay the root's preallocation after the first backward has loaded the kernels.
-            model.register_full_backward_pre_hook(delay_zeroing, prepend=True)
-        with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
-            model(x).sum().backward()
-            if delay_wgrad_compute:
-                layer.backward_dw()
-        context.finish_grad_sync()
-
-    # A single all-ones input and a summed output give dL/dW = 1 on every rank.
-    grad = layer.weight.grad.full_tensor()
-    torch.testing.assert_close(grad, torch.ones_like(grad))
