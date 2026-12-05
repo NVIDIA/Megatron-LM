@@ -4,8 +4,9 @@
 
 The FlashInfer DSA backend (``dsa_gqa_flashinfer``) splits a dynamic-batching step into two paths:
 
-- **decode rows**: the leading single-token requests. Each such request has one row, which
-  scores all of its keys, selects its top-k and attends to them;
+- **decode rows**: the leading requests of at most ``decode_tokens`` rows (1, or ``1 + k`` when
+  speculative decoding verifies ``k`` draft tokens per request). Each of their rows scores all of
+  its causal keys, selects its top-k and attends to them;
 - **prefill tiles**: every other request's rows, cut into ``TILE_ROWS``-row tiles of one request
   each. A tile's rows select their keys through a sampled threshold, and attend in groups of
   ``union_group(heads)`` consecutive rows (the "union core").
@@ -43,7 +44,7 @@ all take the decode path, which computes the same thing for a one-row request.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Sequence, TypedDict
+from typing import Mapping, Optional, Sequence, TypedDict
 
 import numpy as np
 import torch
@@ -71,6 +72,27 @@ def union_group(heads: int) -> int:
     It always divides ``TILE_ROWS``, so a group never spans two tiles.
     """
     return 1 << ((TILE_ROWS // heads).bit_length() - 1)
+
+
+def fitting_union_group(heads: int, num_keys: int, key_limits: Mapping[int, int]) -> int:
+    """The union-core group for a step whose rows see at most ``num_keys`` keys: the largest
+    power of two up to ``union_group(heads)`` whose ``key_limits[group]`` (FlashInfer's
+    ``union_key_limit`` for that group and the top-k) is at least ``num_keys``.
+
+    A union's key bitmap and its rows' masks share the union kernel's shared memory, so a larger
+    group covers fewer keys: with one query head and top-k 2048 on SM100, 128-row groups cover
+    524,288 keys and 8-row groups 1,310,720. Groups missing from ``key_limits`` have no limit.
+    """
+    group = union_group(heads)
+    while group > 1 and key_limits.get(group, num_keys) < num_keys:
+        group //= 2
+    if key_limits.get(group, num_keys) < num_keys:
+        raise ValueError(
+            f"No union-core group covers {num_keys} keys (FlashInfer's union_key_limit is "
+            f"{key_limits[group]} for groups of {group}). Lower max_sequence_length, or use "
+            f"dsa_backend='triton'."
+        )
+    return group
 
 
 class PlanSizes(TypedDict):
@@ -125,6 +147,8 @@ class StepPlan:
     tiled_compact: torch.Tensor  # [tiles * 128] compact index of each tiled row (pad: padded rows)
     max_context: int  # bound on every row length (the graph's bound under CUDA graphs)
     page_table: torch.Tensor  # [requests, pages] FlashInfer's 64-key pages (fill_page_table)
+    group: int  # rows per union-core group, as batch_starts was built for
+    union_keys: int  # bound on the keys the union core sees (at most max_context)
 
 
 def plan_sizes(
@@ -132,12 +156,15 @@ def plan_sizes(
     padded_requests: int,
     decode_only: bool,
     padded_prefill_requests: Optional[int] = None,
+    decode_tokens: int = 1,
 ) -> PlanSizes:
     """Static plan sizes for a padded batch: decode-path rows, prefill tiles and requests.
 
     Only requests that take the tile path can leave a partial tile, so the tiles beyond the
     rows' own are bounded by ``padded_prefill_requests`` (the batch's padded prefill request
-    count; ``padded_requests`` when not given). Leading decode requests take the decode path.
+    count; ``padded_requests`` when not given). Leading decode requests take the decode path,
+    each with up to ``decode_tokens`` rows (``1 + k`` when speculative decoding verifies ``k``
+    draft tokens per request).
 
     Example: 400 rows and 8 requests, not decode-only, give 8 decode rows, ``ceil(400 / 128) +
     8 = 12`` tiles, 8 prefill requests and 400 compact rows.
@@ -146,7 +173,7 @@ def plan_sizes(
         return {"decode_rows": padded_rows, "tiles": 0, "prefill_requests": 0, "compact_rows": 0}
     prefill = padded_requests if padded_prefill_requests is None else padded_prefill_requests
     return {
-        "decode_rows": min(padded_rows, padded_requests),
+        "decode_rows": min(padded_rows, padded_requests * decode_tokens),
         "tiles": ceil_div(padded_rows, TILE_ROWS) + prefill,
         "prefill_requests": prefill,
         # The per-row sample kernels run on the live prefill rows, at most the padded rows,
@@ -204,30 +231,39 @@ class _StepRequests:
         return cls(q_len=q_len, kv_len=kv_len, first_row=_segment_starts(q_len))
 
 
-def _plan_decode_rows(requests: _StepRequests, decode_rows: int, decode_only: bool):
+def _plan_decode_rows(
+    requests: _StepRequests, decode_rows: int, decode_only: bool, decode_tokens: int = 1
+):
     """Which requests take the decode path, and the decode rows' arrays.
 
-    The decode path takes the *leading* single-token requests (the dynamic context orders
-    decode requests first) whose row is among the first ``decode_rows`` rows. A single-token
-    request after the first multi-token one is tiled instead, so the prefill rows stay
-    consecutive for the union core. Example: query lengths ``[1, 1, 300, 5]`` put requests 0
-    and 1 on decode rows 0 and 1, with their KV lengths as the rows' key counts.
+    The decode path takes the *leading* requests of at most ``decode_tokens`` rows (the dynamic
+    context orders decode requests first) whose rows are all among the first ``decode_rows``
+    rows. A short request after the first longer one is tiled instead, so the prefill rows stay
+    consecutive for the union core. Each row of a decode-path request is one decode-path entry:
+    row ``j`` of a request adding ``q`` rows sees its first ``kv_len - q + j + 1`` keys. Example:
+    query lengths ``[1, 1, 300, 5]`` put requests 0 and 1 on decode rows 0 and 1, with their KV
+    lengths as the rows' key counts; with ``decode_tokens = 3``, query lengths ``[3, 300]`` and
+    KV lengths ``[50, 1300]`` put request 0 on decode rows 0 .. 2 with 48, 49 and 50 keys.
 
     Returns:
         (on_decode bool [requests], decode_requests int32 [decode_rows],
         decode_lengths int32 [decode_rows]); unused decode rows have length 0.
     """
     q_len, first_row = requests.q_len, requests.first_row
-    multi_token = np.flatnonzero(q_len > 1)
-    num_leading = multi_token[0] if len(multi_token) else len(q_len)
-    on_decode = (np.arange(len(q_len)) < num_leading) & (first_row < decode_rows)
+    longer = np.flatnonzero(q_len > decode_tokens)
+    num_leading = longer[0] if len(longer) else len(q_len)
+    on_decode = (np.arange(len(q_len)) < num_leading) & (first_row + q_len <= decode_rows)
     decode_requests = np.zeros(decode_rows, np.int32)
     decode_lengths = np.zeros(decode_rows, np.int32)
     decode_ids = np.flatnonzero(on_decode)
-    decode_requests[first_row[decode_ids]] = decode_ids
-    decode_lengths[first_row[decode_ids]] = requests.kv_len[decode_ids]
+    rows_per_request = q_len[decode_ids]
+    row_request = np.repeat(decode_ids, rows_per_request)
+    row_in_request = _index_within_segment(rows_per_request)
+    rows = first_row[row_request] + row_in_request
+    decode_requests[rows] = row_request
+    decode_lengths[rows] = requests.kv_len[row_request] - q_len[row_request] + row_in_request + 1
     if decode_only and on_decode.sum() != len(q_len):
-        raise ValueError("A decode-only step holds single-token requests only.")
+        raise ValueError(f"A decode-only step holds requests of at most {decode_tokens} rows only.")
     return on_decode, decode_requests, decode_lengths
 
 
@@ -376,18 +412,24 @@ def build_step_plan(
     decode_only: bool,
     heads: int,
     padded_prefill_requests: Optional[int] = None,
+    decode_tokens: int = 1,
+    group: Optional[int] = None,
 ) -> StepPlanArrays:
     """The plan arrays (int32, CPU) of a step whose request ``i`` adds ``query_lengths[i]`` rows,
     in order, the last at key ``kv_lengths[i] - 1``; sizes depend only on the padded batch.
 
-    The leading single-token requests whose rows are among the first ``decode_rows`` rows take
-    the decode path; every other request's rows go into prefill tiles. See the module docstring
-    for a worked example.
+    The leading requests of at most ``decode_tokens`` rows whose rows are among the first
+    ``decode_rows`` rows take the decode path, one entry per row (a speculative-decoding verify
+    step adds ``1 + k`` rows per decode request); every other request's rows go into prefill
+    tiles, whose union-core groups have ``group`` rows (``union_group(heads)`` by default; see
+    ``fitting_union_group``). See the module docstring for a worked example.
     """
-    sizes = plan_sizes(padded_rows, padded_requests, decode_only, padded_prefill_requests)
+    sizes = plan_sizes(
+        padded_rows, padded_requests, decode_only, padded_prefill_requests, decode_tokens
+    )
     requests = _StepRequests.from_lengths(query_lengths, kv_lengths)
     on_decode, decode_requests, decode_lengths = _plan_decode_rows(
-        requests, sizes["decode_rows"], decode_only
+        requests, sizes["decode_rows"], decode_only, decode_tokens
     )
     tiles = _tile_prefill_requests(requests, on_decode, sizes)
     row_ends, query_rows = _tiled_row_layout(requests, tiles, sizes["tiles"])
@@ -407,7 +449,9 @@ def build_step_plan(
         "sample_ends": _padded(
             _threshold_sample_ends(requests.kv_len[tiles.requests]), sizes["prefill_requests"]
         ),
-        "batch_starts": _union_core_batch_starts(query_rows, union_group(heads)),
+        "batch_starts": _union_core_batch_starts(
+            query_rows, union_group(heads) if group is None else group
+        ),
         "compact_rows": compact_rows,
         "compact_ends": compact_ends,
         "compact_ordinals": compact_ordinals,
