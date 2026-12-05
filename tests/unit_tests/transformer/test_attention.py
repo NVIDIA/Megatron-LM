@@ -117,6 +117,45 @@ class TestParallelAttention:
                 pg_collection=pg_collection,
             )
 
+    @pytest.mark.parametrize(
+        "quantization,min_te_version",
+        [
+            (dict(fp8="e4m3", fp8_recipe="tensorwise"), "2.6.0dev0"),
+            (dict(fp8="e4m3", fp8_recipe="mxfp8"), "2.6.0dev0"),
+            (dict(fp8="e4m3", fp8_recipe="delayed"), "2.6.0dev0"),
+            (dict(fp4="e2m1", fp4_recipe="nvfp4"), "2.7.0.dev0"),
+        ],
+    )
+    def test_linear_proj_save_original_input(self, quantization, min_te_version):
+        """Under FP8 other than delayed scaling, and under FP4, linear_proj keeps its bf16 input
+        only when it is the core attention output, which core attention saves anyway. The gated
+        output is a new tensor, so with attention_output_gate linear_proj keeps its quantized
+        copy."""
+        if not is_te_min_version(min_te_version):
+            pytest.skip(f"Requires TE >= {min_te_version}")
+        output_gate = self.transformer_config.attention_output_gate
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            attention_output_gate=output_gate,
+            **quantization,
+        )
+        attention = SelfAttention(
+            config,
+            get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+            layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=["tp", "cp", "dp"]
+            ),
+        )
+
+        delayed = quantization.get("fp8_recipe") == "delayed"
+        assert attention.linear_proj.save_original_input is (not delayed and not output_gate)
+
     def test_cpu_forward(self):
         # we can't currently do this because the global memory buffer is on GPU
         pass
