@@ -15,6 +15,10 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/src/megatron/bridge/models/inkling/inkling2_bridge.py
 # Source license: Apache-2.0.
 
+# Mini support adapted from:
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/9881ba7165616907b072dc0147fb81b9e4e9772d/src/megatron/bridge/models/inkling/inkling2_bridge.py
+# Source license: Apache-2.0.
+
 """Hugging Face <-> Megatron conversion for Inkling2."""
 
 import json
@@ -180,6 +184,7 @@ class Inkling2Bridge(MegatronModelBridge):
         >>> model_config = bridge.get_model_config()
     """
 
+    FLOAT32_PARAM_SUFFIXES = _FLOAT32_PARAM_SUFFIXES
     MODEL_CONFIG_CLASS = Inkling2ModelConfig
     ADDITIONAL_FILE_PATTERNS = [
         "hf_quant_config.json",
@@ -197,11 +202,12 @@ class Inkling2Bridge(MegatronModelBridge):
         """Map the nested Inkling2 text configuration onto ``Inkling2ModelConfig`` kwargs."""
         text = hf_config.text_config
         unsupported = {
-            "n_shared_experts": text.n_shared_experts != 0,
-            "pre_norm_pre_affine": text.pre_norm_pre_affine,
-            "final_norm_pre_affine": text.final_norm_pre_affine,
-            "q_bias": text.q_bias,
-            "o_bias": text.o_bias,
+            "n_shared_experts": getattr(text, "n_shared_experts", 0) != 0,
+            # Native Mini omits the pre-affine flags, which are always off.
+            "pre_norm_pre_affine": getattr(text, "pre_norm_pre_affine", False),
+            "final_norm_pre_affine": getattr(text, "final_norm_pre_affine", False),
+            "q_bias": getattr(text, "q_bias", False),
+            "o_bias": getattr(text, "o_bias", False),
             "distinct local attention shapes": (
                 text.swa_head_dim != text.head_dim
                 or text.swa_num_attention_heads != text.num_attention_heads
@@ -228,7 +234,7 @@ class Inkling2Bridge(MegatronModelBridge):
             ffn_hidden_size=text.intermediate_size,
             moe_ffn_hidden_size=text.intermediate_size,
             moe_router_score_function="sigmoid",
-            moe_router_enable_expert_bias=text.use_gate_bias,
+            moe_router_enable_expert_bias=getattr(text, "use_gate_bias", True),
             moe_router_bias_update_rate=0.0,
             moe_router_topk_scaling_factor=text.route_scale,
             moe_router_dtype="fp32",
@@ -254,18 +260,18 @@ class Inkling2Bridge(MegatronModelBridge):
             # Layer outputs pack the AttnRes bank with the partial block; keep stage outputs allocated, as Kimi K3 does.
             deallocate_pipeline_outputs=False,
             logit_dtype=torch.float32,
-            inkling2_local_layers=tuple(text.local_layer_ids),
+            inkling2_local_layers=tuple(_local_layer_ids(text)),
             inkling2_sliding_window=text.sliding_window_size,
             inkling2_rel_dim=text.d_rel,
             inkling2_rel_extent=text.rel_extent,
             inkling2_qk_clip_threshold=text.qk_l2_clip_threshold,
             inkling2_rel_clip_threshold=text.rel_l2_clip_threshold,
-            inkling2_value_norm=text.use_value_norm_no_gamma,
+            inkling2_value_norm=getattr(text, "use_value_norm_no_gamma", True),
             inkling2_log_scaling_n_floor=float(text.log_scaling_n_floor),
             inkling2_log_scaling_alpha=text.log_scaling_alpha,
             inkling2_sconv_kernel_size=text.sconv_kernel_size,
             inkling2_attn_res_block_size=text.n_layers_per_attn_res_block,
-            inkling2_attn_res_normalize_values=text.attn_res_normalize_values,
+            inkling2_attn_res_normalize_values=getattr(text, "attn_res_normalize_values", True),
             inkling2_final_logit_softcap=text.final_logit_softcapping,
             inkling2_unpadded_vocab_size=text.unpadded_vocab_size,
             vision_config=vision_config,
@@ -376,7 +382,7 @@ class Inkling2Bridge(MegatronModelBridge):
         if self.hf_config is None:
             raise ValueError("Inkling2 mapping construction requires the Hugging Face config")
         text = self.hf_config.text_config
-        local_layers = set(text.local_layer_ids)
+        local_layers = set(_local_layer_ids(text))
         mappings: list = [
             AutoMapping("embedding.word_embeddings.weight", f"{_LLM}.embed.weight"),
             AutoMapping("output_layer.weight", f"{_LLM}.unembed.weight"),
@@ -528,7 +534,7 @@ class Inkling2Bridge(MegatronModelBridge):
         return [
             (
                 replace(task, weight_dtype=torch.float32)
-                if task.global_param_name.endswith(_FLOAT32_PARAM_SUFFIXES)
+                if task.global_param_name.endswith(self.FLOAT32_PARAM_SUFFIXES)
                 else task
             )
             for task in tasks
@@ -658,3 +664,111 @@ class Inkling2Bridge(MegatronModelBridge):
                 _replace_text(
                     hf_config_path, json.dumps(hf_config, indent=2, sort_keys=True) + "\n"
                 )
+
+
+def _local_layer_ids(text):
+    """Accept both release local-layer IDs and native Transformers layer types."""
+    if hasattr(text, "local_layer_ids"):
+        return text.local_layer_ids
+    return [index for index, kind in enumerate(text.layer_types) if kind == "hybrid_sliding"]
+
+
+LOOP_ARCHITECTURE = "Inkling2LoopForConditionalGeneration"
+LOOP_MODEL_TYPE = "inkling2_loop"
+# Native text config keeps both these loop fields and the release's ``loop_config``.
+_LOOP_FIELDS = (
+    ("loop_layer_index_start", "inkling2_loop_core_start", "core_start"),
+    ("loop_layer_index_end", "inkling2_loop_core_end", "core_end"),
+    ("loop_num_passes", "inkling2_loop_num_passes", "num_passes"),
+    ("loop_gate_rank", "inkling2_loop_gate_rank", "gate_rank"),
+)
+
+
+@MegatronModelBridge.register_bridge(
+    source=LOOP_ARCHITECTURE, target=Inkling2Model, model_type=LOOP_MODEL_TYPE
+)
+class Inkling2LoopBridge(Inkling2Bridge):
+    """Bridge for Inkling 2 Mini (``model_type: inkling2_loop``).
+
+    Core blocks share weights across fixed passes (``modeling_inkling2/loop.py``).
+    Each has four low-rank controllers: attn/k/v on its attention layer and mlp
+    on its MoE layer. The decoder holds FP32 cross-pass message queries.
+
+    Example:
+        >>> from megatron.bridge import AutoBridge
+        >>> bridge = AutoBridge.from_hf_pretrained("thinkingmachines/Inkling-2-Mini")
+        >>> model_config = bridge.get_model_config()
+    """
+
+    FLOAT32_PARAM_SUFFIXES = _FLOAT32_PARAM_SUFFIXES + (
+        ".middle_cycle_cross_pass_queries",
+        ".middle_cycle_cross_pass_kv_queries",
+        ".gain_weight",
+        ".forget_weight",
+    )
+
+    def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
+        """Add the loop fields to the Inkling2 ``Inkling2ModelConfig`` kwargs."""
+        text = hf_config.text_config
+        if (
+            getattr(text, "scoring_func", "sigmoid") != "sigmoid"
+            or getattr(text, "attention_dropout", 0.0) != 0.0
+            or not getattr(text, "use_value_norm_no_gamma", True)
+            or not getattr(text, "attn_res_normalize_values", True)
+        ):
+            raise ValueError(
+                "Mini requires sigmoid routing, zero attention dropout "
+                "and normalized V/AttnRes values"
+            )
+        if hasattr(text, "local_layer_ids") and set(text.local_layer_ids) != {
+            index for index, kind in enumerate(text.layer_types) if kind == "hybrid_sliding"
+        }:
+            raise ValueError(
+                "Mini local_layer_ids and native layer_types must describe the same layers"
+            )
+        config_kwargs = super().hf_config_to_model_config_kwargs(hf_config)
+        if getattr(text, "loop_config", None) and text.loop_config.get("is_varloop", False):
+            raise ValueError(
+                "Variable-pass looped Inkling2 checkpoints (is_varloop) are not supported."
+            )
+        for hf_name, megatron_name, _ in _LOOP_FIELDS:
+            config_kwargs[megatron_name] = getattr(text, hf_name)
+        return config_kwargs
+
+    @classmethod
+    def megatron_to_hf_config(cls, model_config: Inkling2ModelConfig) -> dict[str, Any]:
+        """Write the looped architecture and its ``loop_config`` (in both of its layouts)."""
+        hf_config = super().megatron_to_hf_config(model_config)
+        transformer = model_config.transformer
+        hf_config["architectures"] = [LOOP_ARCHITECTURE]
+        hf_config["model_type"] = LOOP_MODEL_TYPE
+        text_config = hf_config["text_config"]
+        loop_config = {"is_varloop": False}
+        for hf_name, megatron_name, release_name in _LOOP_FIELDS:
+            text_config[hf_name] = getattr(transformer, megatron_name)
+            loop_config[release_name] = getattr(transformer, megatron_name)
+        text_config["loop_config"] = loop_config
+        return hf_config
+
+    def mapping_registry(self) -> MegatronMappingRegistry:
+        """Map core controllers and cross-pass queries in addition to Inkling2 tensors."""
+        registry = super().mapping_registry()
+        text = self.hf_config.text_config
+        mappings = list(registry.mappings)
+        for block in range(text.loop_layer_index_start, text.loop_layer_index_end):
+            for module, layer in (
+                ("attn", 2 * block),
+                ("k", 2 * block),
+                ("v", 2 * block),
+                ("mlp", 2 * block + 1),
+            ):
+                for weight in ("down_weight", "gain_weight", "forget_weight"):
+                    mappings.append(
+                        ReplicatedMapping(
+                            f"decoder.layers.{layer}.controllers.{module}.{weight}",
+                            f"{_LLM}.layers.{block}.controllers.{module}.{weight}",
+                        )
+                    )
+        for name in ("middle_cycle_cross_pass_queries", "middle_cycle_cross_pass_kv_queries"):
+            mappings.append(ReplicatedMapping(f"decoder.loop_queries.{name}", f"{_LLM}.{name}"))
+        return MegatronMappingRegistry(*mappings)
