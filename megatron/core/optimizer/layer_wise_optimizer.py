@@ -34,6 +34,7 @@ from .optimizer import (
     MegatronOptimizer,
     _get_param_grad_norm_group,
     _validate_grad_norm_group,
+    set_duplicate_filter_groups,
 )
 from .optimizer_config import OptimizerConfig, validate_layer_wise_param_layout
 from .param_layout import (
@@ -789,19 +790,19 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 # allgather_params); the step's master-to-model copy matches that.
                 optimizers[i].quantize_from_bf16_master = self.param_layout != 'padded'
 
-        self.tp_group = getattr(self.pg_collection, 'tp', None)
-        self.expert_tp_group = getattr(self.pg_collection, 'expt_tp', self.tp_group)
-        # The module's own GTP axes: a MIMO module's grid carries these, and MPU has no
+        # The module's own TP and GTP axes: a MIMO module's grid carries these, and MPU has no
         # globals to fall back on there (see param_is_not_gtp_duplicate).
-        self.gtp_group = getattr(self.pg_collection, 'gtp_remat', None)
-        self.expert_gtp_group = getattr(self.pg_collection, 'expt_gtp_remat', None)
+        for optimizer in (self, *optimizers):
+            if self.pg_collection is None:
+                # Without a collection the filters read the global grid, as they did before.
+                optimizer.tp_group = optimizer.expert_tp_group = None
+                optimizer.gtp_group = optimizer.expert_gtp_group = None
+                optimizer.duplicate_filter_groups_from_collection = False
+            else:
+                set_duplicate_filter_groups(optimizer, self.pg_collection)
         for optimizer in optimizers:
             # Child optimizers perform duplicate filtering and gradient-stat reductions.
             optimizer.grad_stats_parallel_group = self.grad_stats_parallel_group
-            optimizer.tp_group = self.tp_group
-            optimizer.expert_tp_group = self.expert_tp_group
-            optimizer.gtp_group = self.gtp_group
-            optimizer.expert_gtp_group = self.expert_gtp_group
 
         super().__init__(optimizers)
 
@@ -1358,6 +1359,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             expert_tp_group=self.expert_tp_group,
             gtp_group=self.gtp_group,
             expert_gtp_group=self.expert_gtp_group,
+            use_global_fallback=not self.duplicate_filter_groups_from_collection,
         )
 
     def _sync_unbuffered_model_params(self) -> None:
