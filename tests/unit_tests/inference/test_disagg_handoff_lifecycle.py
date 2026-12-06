@@ -122,6 +122,7 @@ class _KvAllocator:
     def register_kv_block_hashes(self, block_ids, block_hashes, parent_hashes=None):
         self.registry.kv_hash_to_block_id.update(zip(block_hashes, block_ids))
         self.registered_parent_hashes.extend(parent_hashes or [])
+        return list(block_ids)
 
     def update_timestamps(self, block_ids):
         return None
@@ -2028,7 +2029,9 @@ def test_decode_role_rejects_prompt_scheduling(handoff_loop):
             "requires kv_cache_management_mode='persist'",
         ),
         (KVCacheManagementMode.PERSIST, True, False, "does not support MoE routing replay"),
-        (KVCacheManagementMode.PERSIST, False, True, "does not support DSA models with MTP"),
+        # DSA (with or without MTP) is supported, but not with an unsupported cache state.
+        (KVCacheManagementMode.OFFLOAD, False, True, "requires kv_cache_management_mode='persist'"),
+        (KVCacheManagementMode.PERSIST, True, True, "does not support MoE routing replay"),
     ],
 )
 @pytest.mark.parametrize("role", ["prefill", "decode"])
@@ -2041,12 +2044,182 @@ def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, dsa, err
         kv_cache_management_mode=mode,
         moe_enable_routing_replay=routing_replay,
         cache_dsa_indexer_keys=dsa,
-        num_speculative_tokens=1 if dsa else 0,  # DSA itself is supported; DSA + MTP is not.
+        num_speculative_tokens=2 if dsa else 0,
+        enable_mtp_kv_cache=dsa,
     )
     with pytest.raises(ValueError, match=error):
         engine.setup_kv_transfer(role)
     assert engine._kv_transfer_agent is None
     assert engine._kv_transfer_role is None
+
+
+@pytest.mark.parametrize("mtp", [False, True], ids=["dsa", "dsa-mtp"])
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_transfer_accepts_dsa_with_and_without_mtp(mtp, role):
+    """DSA models (with MTP speculative decoding too) pass validation and register an index-key
+    transfer buffer next to the KV buffer; with the MTP KV cache both include its draft plane."""
+    engine = object.__new__(InferenceStateHandoffMixin)
+    engine._initialize_disaggregation_state()
+    layers, blocks, tokens = 3, 6, 4  # The last layer plane is the MTP draft plane with MTP.
+    allocator = SimpleNamespace(enable_prefix_caching=True, pool_size=blocks)
+    engine.context = SimpleNamespace(
+        config=SimpleNamespace(cuda_graph_all_prefills=False, kv_transport_backend="nccl"),
+        is_hybrid_model=False,
+        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
+        moe_enable_routing_replay=False,
+        cache_dsa_indexer_keys=True,
+        num_speculative_tokens=2 if mtp else 0,
+        enable_mtp_kv_cache=mtp,
+        mtp_kv_layer_slot=layers - 1 if mtp else None,
+        kv_block_allocator=allocator,
+        num_attention_layers=layers,
+        num_mamba_layers=0,
+        num_attention_heads_per_partition=1,
+        hidden_size_per_attention_head=8,
+        block_size_tokens=tokens,
+        memory_buffer=torch.zeros(2, layers, blocks, tokens, 1, 8),
+        dsa_memory_buffer=torch.zeros(layers, blocks, tokens, 16),
+    )
+    engine.controller = SimpleNamespace(
+        inference_wrapped_model=SimpleNamespace(
+            model=SimpleNamespace(config=SimpleNamespace(num_query_groups=1))
+        )
+    )
+    engine.pg_collection = SimpleNamespace(tp=None, pp=None)
+    agents = []
+
+    class _Backend:
+        is_push = True
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            agents.append(self)
+
+        def new_registered_buffer(self, **kwargs):
+            return _Backend(**kwargs)
+
+        def export_meta(self):
+            return {"agent": self.kwargs["agent_name"], "element_size": 2}
+
+    with (
+        mock.patch(
+            "megatron.core.inference.disaggregation.inference_state_handoff."
+            "construct_kv_transfer_backend_class",
+            return_value=_Backend,
+        ),
+        mock.patch(
+            "megatron.core.inference.disaggregation.inference_state_handoff.get_pg_size",
+            return_value=1,
+        ),
+        mock.patch(
+            "megatron.core.inference.disaggregation.inference_state_handoff.get_pg_rank",
+            return_value=0,
+        ),
+    ):
+        engine.setup_kv_transfer(role)
+    kv_agent, dsa_agent = agents
+    assert engine._dsa_transfer_agent is dsa_agent
+    # Both buffers span every layer plane, including the MTP draft plane, over the same blocks.
+    assert kv_agent.kwargs["memory_buffer"].shape[1] == layers
+    assert dsa_agent.kwargs["memory_buffer"].shape[:4] == (1, layers, blocks, tokens)
+    for key in ("num_layers_global", "layer_start", "layer_end", "expected_num_blocks"):
+        assert dsa_agent.kwargs[key] == kv_agent.kwargs[key]
+    assert dsa_agent.kwargs["layer_end"] == layers
+
+
+def _mtp_import_harness(handoff_loop):
+    engine = _HandoffHarness(handoff_loop)
+    context = engine.context
+    context.enable_prefix_caching = True
+    context.batch_invariant_mode = False
+    context.prefix_cache_lru_clock = 0
+    context.enable_mtp_kv_cache = True
+    context.kv_block_allocator = KVBlockAllocator(
+        context,
+        pool_size=32,
+        paused_limit=0,
+        pc_state=PrefixCacheBlockState(32, PrefixCachingEvictionPolicy.LRU),
+        prefix_cache_registry=context.prefix_cache_registry,
+    )
+    return engine
+
+
+def _import_and_finalize(engine, handoff_loop, request_id, prompt, src_blocks):
+    engine.add_request_with_kv_handoff(
+        request_id,
+        prompt,
+        SamplingParams(num_tokens_to_generate=2),
+        {"request_id": request_id, "resume_tokens": [99]},
+        src_blocks,
+    )
+    _drain_loop(handoff_loop)
+    pending = engine._pending_kv_imports.pop()
+    assert pending.local_error is None
+    # Finalizing hands the blocks to the admitted request; keep the import's view of them.
+    imported = SimpleNamespace(
+        cached_prefix_block_count=pending.cached_prefix_block_count,
+        shared_block_count=pending.shared_block_count,
+        local_blocks=list(pending.local_blocks),
+        hashes=list(pending.hashes),
+    )
+    with mock.patch(
+        "megatron.core.inference.disaggregation.inference_state_handoff.admit_prefilled_decode"
+    ):
+        engine._finalize_kv_handoff_import(pending)
+    return imported
+
+
+def test_mtp_handoff_reuses_cached_blocks_only_with_matching_draft_slot(handoff_loop):
+    """With the MTP KV cache a block's final draft slot pairs its last token with the token after
+    the block. The decode reuses a cached block for an import only while that token matches, as
+    local prefix matching does; a declined block's imported copy and its suffix stay private."""
+    engine = _mtp_import_harness(handoff_loop)
+    allocator = engine.context.kv_block_allocator
+    next_token = allocator.pc_state.block_mtp_next_token
+    registry = engine.context.prefix_cache_registry.kv_hash_to_block_id
+    # Block size 4: two full blocks and a partial one.
+    first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    assert first.cached_prefix_block_count == 0
+    blocks = first.local_blocks
+    # Imported blocks record their draft slot's token, as a local prefill does.
+    assert next_token[blocks[0]] == 5 and next_token[blocks[1]] == 9
+    assert [registry[h] for h in first.hashes] == blocks[:2]
+
+    # Same two full blocks, then another token: block 1's draft slot does not match.
+    calls = len(engine._kv_transfer_agent.calls)
+    second = _import_and_finalize(engine, handoff_loop, 8, [*range(1, 9), 42], [200, 201, 202])
+    assert second.cached_prefix_block_count == 1 and second.local_blocks[0] == blocks[0]
+    assert second.shared_block_count == 1
+    ((_, src, dst),) = engine._kv_transfer_agent.calls[calls:]
+    assert src == [201, 202] and dst == second.local_blocks[1:]
+    # The private copy does not replace the producer's block, and later chunks stay private.
+    assert registry[second.hashes[1]] == blocks[1]
+    assert next_token[second.local_blocks[1]] == -1
+    assert engine.get_request(8).mtp_private_suffix_start == 1
+    assert not engine._pending_handoff_hash_owners
+
+    # A prompt that continues like the producer's reuses both blocks.
+    calls = len(engine._kv_transfer_agent.calls)
+    third = _import_and_finalize(engine, handoff_loop, 9, list(range(1, 11)), [300, 301, 302])
+    assert third.cached_prefix_block_count == 2 and third.local_blocks[:2] == blocks[:2]
+    ((_, src, _),) = engine._kv_transfer_agent.calls[calls:]
+    assert src == [302]
+    assert engine.get_request(9).mtp_private_suffix_start is None
+
+    # A prompt ending on block 1's boundary has no token after it: block 1 is declined.
+    fourth = _import_and_finalize(engine, handoff_loop, 10, list(range(1, 9)), [400, 401])
+    assert fourth.cached_prefix_block_count == 1 and fourth.shared_block_count == 1
+
+
+def test_handoff_without_mtp_kv_cache_reuses_every_cached_block(handoff_loop):
+    """Without the MTP KV cache blocks carry no draft slot: every cached block is reused."""
+    engine = _mtp_import_harness(handoff_loop)
+    engine.context.enable_mtp_kv_cache = False
+    first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    second = _import_and_finalize(engine, handoff_loop, 8, [*range(1, 9), 42], [200, 201, 202])
+    assert second.cached_prefix_block_count == 2
+    assert second.local_blocks[:2] == first.local_blocks[:2]
+    assert engine.get_request(8).mtp_private_suffix_start is None
 
 
 def test_push_handoff_uses_final_pinned_blocks_ssm_slot():

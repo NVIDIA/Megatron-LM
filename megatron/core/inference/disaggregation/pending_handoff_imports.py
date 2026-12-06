@@ -95,6 +95,9 @@ class PendingKvImport:
     handle: Any
     future: asyncio.Future
     dsa_handle: Any = None  # DSA index-key import over the same blocks.
+    # Leading prompt blocks this import may publish in the prefix cache; with the MTP KV cache,
+    # blocks from a declined cached match on stay private (see `_find_cached_handoff_prefix`).
+    shared_block_count: int = 1 << 62
     ssm: PendingSSMImport | None = None
     block_hash_salt: str | None = None
     request_metadata: HandoffRequestMetadata | None = None
