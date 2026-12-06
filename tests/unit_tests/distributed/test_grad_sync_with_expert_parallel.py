@@ -401,19 +401,15 @@ def test_grad_sync(
         map_bucket_to_last_param_idx[bucket_group] = param_idx
 
         finish_grad_sync_context = contextlib.nullcontext()
-        if (
-            param_idx < (len(bucket_group.params) - 1)
-            and overlap_grad_reduce
-            and num_distributed_optimizer_instances == 1
-        ):
+        if param_idx < (len(bucket_group.params) - 1) and overlap_grad_reduce:
             # Can't finish grad sync until all params have been registered ready.
-            finish_grad_sync_context = pytest.raises(AssertionError)
+            finish_grad_sync_context = pytest.raises(RuntimeError, match="has not been issued")
 
         with register_grad_sync_context:
             bucket_group.register_grad_ready(param)
 
         with finish_grad_sync_context:
-            # When overlap_grad_reduce is True, this should throw an assertion error until all
+            # When overlap_grad_reduce is True, this should raise an error until all
             # params in the model have registered their grad above.
             # When overlap_grad_reduce is False, the collective is forced through.
             bucket_group.finish_grad_sync()
