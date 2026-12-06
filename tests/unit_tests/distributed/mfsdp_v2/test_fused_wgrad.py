@@ -29,7 +29,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 )
 from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_model
 
-
 _SHARDED = Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
 _REPLICATED = Placements(
     dp_axes=[0], parameter=[Replicate()], gradient=[Replicate()], optimizer=[Replicate()]
@@ -142,7 +141,9 @@ def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
 def test_checkpointed_fused_wgrad(distributed_setup, use_reentrant):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    layer = te.LayerNormLinear(16, 32, eps=0, bias=False, device=device, fuse_wgrad_accumulation=True)
+    layer = te.LayerNormLinear(
+        16, 32, eps=0, bias=False, device=device, fuse_wgrad_accumulation=True
+    )
     with fully_shard_context(FsdpContext(device=device)):
         fully_shard(layer, mesh=mesh, placements=_SHARDED, grad_scale=0.5)
 

@@ -678,7 +678,7 @@ class FsdpParameterGroup:
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
 
     def copy_partial_gradients(self) -> None:
-        """Copy autograd gradients into the reduce-scatter input. TE writes fused weights directly."""
+        """Collect autograd gradients into the reduce-scatter input alongside fused wgrads."""
         partial_grad = self.partial_grad
         assert partial_grad is not None
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
