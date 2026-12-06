@@ -168,6 +168,8 @@ class FsdpParameterGroup:
         )
         self._owning_module = ref(owning_module)
         self._unshard_events = {}
+        self._retain_unsharded_storage = False
+        self._private_cuda_graph_weight: tuple[DBuffer, tuple[torch.Tensor, ...]] | None = None
         self.mesh = mesh
         self.grad_scale = grad_scale
         self.shard_layout = shard_layout
@@ -515,6 +517,39 @@ class FsdpParameterGroup:
         for event in dict.fromkeys(self._unshard_events[p] for p in requested_phases):
             torch.cuda.current_stream().wait_event(event)
 
+    def gathered_weight_planes(self) -> tuple[DBuffer, ...]:
+        """Gathered compute-weight buffers, or empty when weights alias shards."""
+        weight = self._unsharded_model_weight
+        if weight.is_alias_of(self.model_weight):
+            return ()
+        return (weight,) if isinstance(weight, DBuffer) else weight.planes
+
+    def bind_cuda_graph_weight_slot(self, local_buffer: torch.Tensor) -> None:
+        """Use a fixed slot slice without changing the unsharded Parameter identities."""
+        original = self._unsharded_model_weight
+        assert isinstance(original, DBuffer)
+        shared = DBuffer.from_local(
+            local_buffer, original.mesh, original.placements, original.layout
+        )
+        # The private Storage is empty at rest. Save its existing Parameter views:
+        # recreating those views from an empty Storage after graph reset would fail.
+        self._private_cuda_graph_weight = (
+            original,
+            tuple(parameter.unsharded.data for parameter in self.fsdp_parameters),
+        )
+        self._unsharded_model_weight = shared
+        self._retain_unsharded_storage = True
+        self._install_unsharded_parameters()
+
+    def restore_cuda_graph_weight_buffer(self) -> None:
+        """Detach every Parameter view from its shared slot after graph reset."""
+        if self._private_cuda_graph_weight is None:
+            return
+        self._unsharded_model_weight, views = self._private_cuda_graph_weight
+        for parameter, view in zip(self.fsdp_parameters, views, strict=True):
+            parameter.unsharded.data = view
+        self._private_cuda_graph_weight = None
+
     def _install_unsharded_parameters(
         self, *, rowwise: bool = True, columnwise: bool = True
     ) -> None:
@@ -551,7 +586,11 @@ class FsdpParameterGroup:
             buffers = unsharded_model_weight.planes_for(rowwise=rowwise, columnwise=columnwise)
         with self._symmetric_memory_context():
             for buffer in buffers:
-                buffer.reallocate_storage()
+                # CUDA Storage.resize_ can move an allocation at the same size.
+                # Skip the resize only for retained graph buffers. Their contents
+                # still refresh below, and eager follows its usual allocation path.
+                if not self._retain_unsharded_storage or not buffer.is_allocated:
+                    buffer.reallocate_storage()
 
         # This buffer backs unsharded Parameters whose views may be saved by autograd.
         # Autograd records a tensor's version counter when saving it for backward, and
@@ -590,7 +629,7 @@ class FsdpParameterGroup:
 
         # Clear readiness so the next unshard refreshes Parameter data/scales,
         # but never free persistent compute weights or their padded scale copies.
-        if unsharded_model_weight.is_alias_of(self.model_weight):
+        if unsharded_model_weight.is_alias_of(self.model_weight) or self._retain_unsharded_storage:
             return
         if isinstance(unsharded_model_weight, DBuffer):
             assert not rowwise_only

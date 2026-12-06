@@ -177,6 +177,38 @@ follows it as one graph, which halves the graph launches per block:
   configuration validation rejects that combination, with or without pairing.
 - The flag has no effect with other `--cuda-graph-impl` values.
 
+### Megatron FSDP v2 partial capture
+
+Use explicit partial capture scopes with Megatron FSDP v2:
+
+```bash
+--use-megatron-fsdp \
+--megatron-fsdp-version 2 \
+--ckpt-format fsdp_dtensor \
+--no-gradient-accumulation-fusion \
+--bf16 \
+--cuda-graph-impl transformer_engine \
+--cuda-graph-modules attn moe_router moe_preprocess
+```
+
+This path requires fixed-shape BF16, TP=PP=CP=1, and TE >= 2.10 for graph reset.
+It supports explicit capture of attention, dense MLP, the MoE router, and its
+preprocessing when the router is captured. Dispatch, routed experts, and combine stay eager. FP8/FP4,
+recomputation, activation offloading, mHC, MTP, sequence packing, delayed weight
+gradients, symmetric memory, EP-overlap scheduling, and Hybrid layer pairing are
+not supported.
+
+Replay runs the normal FSDP hooks outside the graph. Captured BF16 ZeRO-3 units
+must be non-nested and share one FSDP context. In execution order, they alternate
+between up to two fixed-address slots, each sized for the largest gathered weight
+buffers assigned to it. Prefetch stops at a busy slot, and the unit gathers its
+weights on demand if they were not prefetched. Units whose compute weights alias
+their model weights do not use slots.
+
+Use `TECudaGraphHelper.delete_cuda_graphs()` before recapturing with a new helper.
+The helper resets each graph before releasing its retained weights. Restart training
+after capture fails rather than retrying in the same process.
+
 ---
 
 ## Full-Iteration Training CUDA Graph (`--cuda-graph-impl full_iteration`)
