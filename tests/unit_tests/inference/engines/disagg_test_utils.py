@@ -318,6 +318,14 @@ def _enqueue_decode_handoff(engine, metadata, tokens, params, request_id=101):
     return future
 
 
+def same_bytes(actual, expected):
+    """Bitwise equality. Unlike `torch.equal`, NaN equals NaN: planes no layer writes (e.g. a
+    hybrid model's MLP layers' KV planes) transfer whatever memory the allocator recycled."""
+    return actual.shape == expected.shape and torch.equal(
+        actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
+    )
+
+
 def assert_import_equal(engine, pending, source, prompt_length):
     # The last physical block can include uninitialized padding: compare only
     # tokens belonging to the transferred prompt, never the allocator tail.
@@ -325,16 +333,16 @@ def assert_import_equal(engine, pending, source, prompt_length):
     for index, block in enumerate(pending.local_blocks):
         count = min(block_size, prompt_length - index * block_size)
         actual = engine.context.memory_buffer[:, :, block, :count].cpu()
-        assert torch.equal(actual, source["kv"][:, :, index, :count])
+        assert same_bytes(actual, source["kv"][:, :, index, :count])
         if "dsa" in source:
             # NVFP4 index keys are packed in 64-key pages; compare only complete pages.
             dsa = engine.context.dsa_memory_buffer
             rows = count if dsa.shape[2] == block_size else count // (block_size // dsa.shape[2])
-            assert torch.equal(dsa[:, block, :rows].cpu(), source["dsa"][:, index, :rows])
+            assert same_bytes(dsa[:, block, :rows].cpu(), source["dsa"][:, index, :rows])
     if pending.ssm is not None:
         slot = pending.ssm.live_slot
-        assert torch.equal(engine.context.mamba_conv_states[:, slot].cpu(), source["conv"])
-        assert torch.equal(engine.context.mamba_ssm_states[:, slot].cpu(), source["recurrent"])
+        assert same_bytes(engine.context.mamba_conv_states[:, slot].cpu(), source["conv"])
+        assert same_bytes(engine.context.mamba_ssm_states[:, slot].cpu(), source["recurrent"])
 
 
 def complete_transfer(engine, metadata, tokens, params, control, request_id=101):

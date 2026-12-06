@@ -133,9 +133,18 @@ class FlashInferDSAMetadata(MetadataBase):
         )
         self._page_rows = padded_requests
 
-    def transfer(self, block_table: torch.Tensor, non_blocking: bool) -> None:
-        """Copy the plan to the GPU and fill the page table from the step's GPU block table."""
+    def transfer(
+        self, block_table: torch.Tensor, non_blocking: bool, dummy_block: Optional[int] = None
+    ) -> None:
+        """Copy the plan to the GPU and fill the page table from the step's GPU block table.
+
+        The step's own block table already maps padding to the dummy block. Other block tables
+        (the eager MTP commit pass's) mark unused blocks and padding requests with -1: pass
+        ``dummy_block`` to map those to the dummy block's pages, as ``stage_decode_rows`` does.
+        """
         self._gpu_buf.copy_(self._cpu_buf, non_blocking=non_blocking)
+        if dummy_block is not None:
+            block_table = torch.where(block_table >= 0, block_table, dummy_block)
         plan_lib.fill_page_table(block_table, self.block_size_tokens, self.page_table)
 
     def stage_decode_rows(

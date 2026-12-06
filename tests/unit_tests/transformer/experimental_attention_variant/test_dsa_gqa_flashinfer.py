@@ -725,6 +725,43 @@ def test_flashinfer_gpu_staged_decode_rows(real_requests):
 
 
 @requires_flashinfer_dsa
+def test_page_table_maps_unused_blocks_to_the_dummy_block():
+    """A block table with -1 for unused blocks and padding requests (the eager MTP commit pass's)
+    fills a page table without negative pages when given the dummy block: live blocks keep their
+    pages, -1 blocks take the dummy block's. The step's own block table needs no mapping."""
+    page_size, max_pages, max_requests = 256, 4, 4
+    dummy = max_requests * max_pages
+    metadata = FlashInferDSAMetadata(
+        max_requests=max_requests,
+        max_tokens=64,
+        max_kv_blocks=max_pages,
+        block_size_tokens=page_size,
+        max_sequence_length=max_pages * page_size,
+        query_heads=NUM_HEADS,
+        index_topk=TOPK,
+        decode_tokens=3,
+    )
+    table = torch.arange(dummy, device="cuda", dtype=torch.int32).view(max_requests, max_pages)
+    table[0, 2:] = -1  # Unused blocks of a live request.
+    table[2:] = -1  # Padding requests.
+    metadata.update([3, 2], [600, 300], padded_tokens=8, padded_requests=4, decode_only=False)
+    per = page_size // dsa_gqa_flashinfer.FI_PAGE
+    expected = torch.where(table >= 0, table, dummy).long()[:, :, None] * per
+    expected = (expected + torch.arange(per, device="cuda")).flatten(1)
+
+    metadata.transfer(table, non_blocking=False, dummy_block=dummy)
+    pages = metadata.plan().page_table[:max_requests, : expected.size(1)]
+    assert int(pages.min()) >= 0
+    assert torch.equal(pages.long(), expected)
+
+    # Without the dummy block the table's own entries are used as they are.
+    full = torch.arange(dummy, device="cuda", dtype=torch.int32).view(max_requests, max_pages)
+    metadata.transfer(full, non_blocking=False)
+    pages = metadata.plan().page_table[:max_requests, : expected.size(1)]
+    assert torch.equal(pages.long() // per, full.long().repeat_interleave(per, dim=1))
+
+
+@requires_flashinfer_dsa
 def test_context_builds_the_step_plan_of_its_backend():
     """The flashinfer backend pages indexer keys like the triton one, with its own step plan."""
     Utils.initialize_model_parallel(1, 1)

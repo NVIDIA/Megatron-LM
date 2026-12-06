@@ -642,7 +642,12 @@ class MTPContextMixin:
                 padded_requests=padded_p,
                 decode_only=False,
             )
-            self.dsa_metadata.transfer(mha.state_data["block_table"], non_blocking=False)
+            # Padding requests' and unused blocks are -1 here; point them at the dummy block.
+            self.dsa_metadata.transfer(
+                mha.state_data["block_table"],
+                non_blocking=False,
+                dummy_block=self.kv_block_allocator.dummy_block_idx,
+            )
         # COMMIT rather than DRAFT: per-request query lengths differ here, so the attention must
         # take the varlen path. On a pure-decode step `num_prefill_requests == 0` would otherwise
         # make `is_decode_only()` True and route to the decode kernel, whose uniform
