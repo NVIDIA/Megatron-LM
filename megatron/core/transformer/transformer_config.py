@@ -3629,6 +3629,12 @@ class TransformerConfig(ModelParallelConfig):
                     "'full_iteration': its Python checkpoint manager spans layers, so it cannot "
                     "sit outside a per-layer CUDA graph, but a whole-step graph captures it."
                 )
+            if self.cuda_graph_impl == "full_iteration" and self.hidden_dropout > 0:
+                raise ValueError(
+                    "'residual_stream' recomputation with cuda_graph_impl='full_iteration' "
+                    "requires hidden_dropout=0: the recomputation does not restore the RNG state "
+                    "during graph capture, so backward would draw a different dropout mask."
+                )
         elif self.residual_stream_recompute_num_layers is not None:
             raise ValueError(
                 "residual_stream_recompute_num_layers requires selective recomputation with "
