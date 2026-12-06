@@ -312,10 +312,12 @@ class PagedTensor:
         self.page_record.zero_()
         self.spilled_to_host.zero_()
         pack_stream = torch.cuda.current_stream()
-        # A saved tensor may have been allocated on a communication stream. Track
-        # all asynchronous reads in addition to joining the batch on the compute stream.
-        self._tensor.record_stream(pack_stream)
+        # The source stays referenced until the compute stream joins this batch's copies
+        # (see PagedStashManager._release_oldest_stash). Recording it on the copy streams
+        # would instead hold its memory until they drain everything queued when it is freed.
         if not self._tensor.is_contiguous():
+            # The non-contiguous original is dropped here while the pack stream still reads it.
+            self._tensor.record_stream(pack_stream)
             self._tensor = self._tensor.contiguous()
             if self.offload_tokens > 0 and offload_stream is not None:
                 offload_stream.wait_stream(pack_stream)
@@ -332,7 +334,6 @@ class PagedTensor:
             assert self._pinned_offload_buffer is not None and offload_stream is not None
             view_2d = self._tensor.view(max_num_tokens, self.hidden_size)
             gpu_slice = view_2d[: self.offload_tokens]
-            gpu_slice.record_stream(offload_stream)
             with torch.cuda.stream(offload_stream):
                 self._pinned_offload_buffer.copy_(gpu_slice, non_blocking=True)
             stash_tokens_tensor = torch.clamp(num_tokens_tensor - self.offload_tokens, min=0)
@@ -715,7 +716,12 @@ class PagedStashManager:
         batch = self.paged_tensors_stash_in_progress.popleft()
         if wait:
             self._wait_for_batch_events(batch.events)
+        compute_stream = torch.cuda.current_stream()
         for paged_tensor in batch.tensors:
+            # The compute stream has joined this batch's copies. A source allocated on
+            # another stream, such as a communication stream, must not be reused there
+            # before this point; for a source allocated on this stream this is a no-op.
+            paged_tensor._original_tensor.record_stream(compute_stream)
             paged_tensor._original_tensor = None
 
     def wait_for_stash_to_complete(self):

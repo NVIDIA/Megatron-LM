@@ -373,3 +373,66 @@ def test_paged_stash_round_trip_across_graph_replays(
         check_bytes(counts)
         assert not paged_stash.check_paged_stash_overflow().item()
         assert not paged_stash.check_paged_stash_host_spill().item()
+
+
+@pytest.mark.parametrize("offload_tokens", [0, 256], ids=["gpu", "host-prefix"])
+def test_joined_stash_source_is_reused_while_copy_streams_are_busy(offload_tokens):
+    """Joining a stash batch on the compute stream lets it reuse the source immediately.
+
+    The copy streams keep running later work, which must not delay that reuse, and the
+    reused memory must not change what the restore returns.
+    """
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    device = torch.device("cuda", torch.cuda.current_device())
+    # Above 10 MiB, so the source has a segment of its own that only it can satisfy.
+    page_size, tokens, width, dtype = 64, 4096, 2048, torch.bfloat16
+    manager = paged_stash.PagedStashManager()
+    manager.status = 'captured'
+    manager._groups_with_backward = {1}
+    manager.max_inflight_stashes = 0
+    if offload_tokens:
+        manager._offload_stream = torch.cuda.Stream()
+    overflow = torch.zeros(1, dtype=torch.int64, device=device)
+    stash = paged_stash.PagedStashBuffer(
+        tokens, width, page_size, device, overflow, torch.zeros_like(overflow), dtype
+    )
+    manager.stash_buffers = {dtype: {width: stash}}
+    source = torch.randn(tokens, width, device=device, dtype=dtype)
+    reference = source.clone()
+    paged = paged_stash.PagedTensor(
+        source,
+        num_tokens_tensor=torch.tensor([tokens], dtype=torch.int64, device=device),
+        max_num_tokens=tokens,
+        hidden_size=width,
+        page_size=page_size,
+        offload_tokens=offload_tokens,
+        pinned_offload_buffer=(
+            torch.empty((offload_tokens, width), dtype=dtype, pin_memory=True)
+            if offload_tokens
+            else None
+        ),
+    )
+    del source
+    # Leave the source as the only block the allocation below could reuse.
+    torch.cuda.empty_cache()
+
+    manager.paged_tensors_to_stash = [paged]
+    manager.stash_paged_tensors(1)
+    # Stand-in for later stash batches queued behind this one.
+    for stream in manager._copy_streams():
+        with torch.cuda.stream(stream):
+            torch.cuda._sleep(200_000_000)
+    manager.wait_for_stash_to_complete()
+
+    reserved = torch.cuda.memory_reserved(device)
+    # Overwrite the freed memory before the restore reads the stash.
+    torch.empty(tokens, width, device=device, dtype=dtype).fill_(0)
+    assert torch.cuda.memory_reserved(device) == reserved, "the released source was not reused"
+
+    paged._tensor = torch.empty_like(reference)
+    manager._wait_for_compute()
+    with torch.cuda.stream(manager.pack_stream):
+        paged.reload_from_stash(stash, offload_stream=manager.offload_stream)
+    torch.cuda.synchronize()
+    assert overflow.item() == 0
+    assert torch.equal(paged._tensor, reference)
