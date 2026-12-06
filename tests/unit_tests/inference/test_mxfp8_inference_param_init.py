@@ -31,6 +31,7 @@ except ImportError:
 _TP = 2
 
 requires_mxfp8_tp2 = [
+    pytest.mark.launch_on_gb200,
     pytest.mark.skipif(not HAVE_TE, reason="Transformer Engine is required"),
     pytest.mark.skipif(
         not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
