@@ -2584,7 +2584,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
     @property
     def mamba_cache_slot_bytes(self) -> int:
         """Bytes of one Mamba prefix-cache slot on this pipeline stage; 0 without recurrent layers."""
-        if not self.num_mamba_layers:
+        # The layer count can come from `InferenceConfig.layer_type_list` alone; the state shapes
+        # exist only with a Mamba state config.
+        if not self.is_hybrid_model or not self.num_mamba_layers:
             return 0
         conv_size = math.prod(self.mamba_conv_states_shape) * self.mamba_conv_states_dtype.itemsize
         ssm_size = math.prod(self.mamba_ssm_states_shape) * self.mamba_ssm_states_dtype.itemsize
