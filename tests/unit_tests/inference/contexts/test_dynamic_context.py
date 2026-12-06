@@ -4714,7 +4714,7 @@ class TestDynamicContext:
         alloc = ctx.kv_block_allocator
         blocks = alloc.allocate_memory_blocks(8)
         assert alloc.pool_avail == 0
-        ctx.request_ids[:2] = torch.tensor([10, 11], dtype=torch.int64, device='cpu')
+        ctx.request_ids[:2] = torch.tensor([10, 11], dtype=torch.int64, device="cpu")
         ctx.request_kv_block_counts[:2] = 2
         ctx.request_to_kv_block_ids[:2, :2] = blocks[:4].reshape(2, 2)
         ctx.request_last_kv_block_id[:2] = blocks[:4].reshape(2, 2)[:, -1]
@@ -4740,7 +4740,7 @@ class TestDynamicContext:
         ctx = self._context_with_full_pool_and_paused_requests(chunked_prefill_block_count=0)
 
         evicted_request_ids = ctx.evict_overflow_paused_requests(
-            active_request_count=0, next_tokens=torch.arange(2, dtype=torch.int64, device='cpu')
+            active_request_count=0, next_tokens=torch.arange(2, dtype=torch.int64, device="cpu")
         )
         # The fewest evictions that let a request resume: the right-most one (retaining both
         # would evict nothing and resume nothing).
@@ -4758,7 +4758,7 @@ class TestDynamicContext:
         ctx = self._context_with_full_pool_and_paused_requests(chunked_prefill_block_count=4)
 
         evicted_request_ids = ctx.evict_overflow_paused_requests(
-            active_request_count=1, next_tokens=torch.arange(3, dtype=torch.int64, device='cpu')
+            active_request_count=1, next_tokens=torch.arange(3, dtype=torch.int64, device="cpu")
         )
         assert evicted_request_ids.tolist() == [11]
         # The chunked prefill request stays active, right of the remaining paused request.
