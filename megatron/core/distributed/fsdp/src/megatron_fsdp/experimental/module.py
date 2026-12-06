@@ -71,12 +71,15 @@ class FsdpModule:
         schedule_policy: SchedulePolicy = SchedulePolicy(),
         use_symmetric_memory: bool = False,
         shard_layout: ShardLayout = ShardLayout.PADDED,
+        *,
+        pad_group_dtypes: tuple[torch.dtype, ...] = (),
     ) -> None:
         """Initialize FSDP runtime state on an already-constructed module.
 
         Args:
             shard_layout: Padded or unpadded rank segments for every parameter group.
                 See ``fully_shard``.
+            pad_group_dtypes: Effective parameter dtypes that use padded rank segments.
         """
         self._context = context
         self._phase = Phase.RESTING
@@ -104,7 +107,9 @@ class FsdpModule:
                     grad_scale=grad_scale,
                     use_symmetric_memory=use_symmetric_memory,
                     parameter_to_owner=context.parameter_to_owner,
-                    shard_layout=shard_layout,
+                    shard_layout=(
+                        ShardLayout.PADDED if group_dtype in pad_group_dtypes else shard_layout
+                    ),
                 )
             )
         self._parameter_groups = tuple(parameter_groups)
