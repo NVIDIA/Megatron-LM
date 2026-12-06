@@ -483,10 +483,13 @@ def test_fused_mla_rope_q_replays_fwd_bwd(layout, variant, heads, remove_interle
             remove_interleaving=remove_interleaving,
         )
 
+    # Every replay receives this same tensor, so a backward that writes to it fails the replay.
+    grad = torch.randn_like(t)
     outputs, _ = assert_replays_bit_exact(
         run,
         (t,),
         replays=3,
+        grad_outputs={"out": grad},
         what=f"fused_mla_rope_{variant}[{layout}, remove_interleaving={remove_interleaving}]",
     )
     assert torch.isfinite(outputs["out"]).all()
