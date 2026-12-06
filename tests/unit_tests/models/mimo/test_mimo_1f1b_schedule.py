@@ -678,6 +678,7 @@ def get_mimo_model(
                 module_pgs={MIMO_LANGUAGE_MODULE_KEY: language_pg, encoder_name: vision_pg}
             ),
             ddp_config,
+            optimizer_name="muon",
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
         )
     else:

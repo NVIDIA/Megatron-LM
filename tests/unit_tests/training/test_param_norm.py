@@ -430,6 +430,7 @@ def test_layer_wise_muon_grad_norm_uses_expert_tp_group_for_row_parallel_bias():
             [model],
             model.config,
             DistributedDataParallelConfig(),
+            optimizer_name="muon",
             use_layer_wise_distributed_optimizer=True,
         )[0]
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -503,6 +504,7 @@ def test_layer_wise_param_norm_counts_owners_before_param_sync(run_config, exper
             [model],
             model.config,
             DistributedDataParallelConfig(overlap_param_gather=True),
+            optimizer_name="muon",
             use_layer_wise_distributed_optimizer=True,
         )[0]
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
