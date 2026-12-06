@@ -20,6 +20,7 @@ from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
+    megakernel_fuses_shared_expert,
     megakernel_shared_expert_init_context,
     prepare_megakernel_shared_expert_config,
 )
@@ -400,11 +401,15 @@ class MoELayer(BaseMoELayer):
             comm_manager.bind_experts(self.experts)
 
         # Initialize shared experts
+        self.megakernel_fuses_shared_expert = (
+            self.config.moe_megakernel_backend is not None
+            and megakernel_fuses_shared_expert(self.config)
+        )
         if self.use_shared_expert:
             assert (
                 self.submodules.shared_experts is not None
             ), "Shared experts builder is not provided in the module spec."
-            if self.config.moe_megakernel_backend is None:
+            if not self.megakernel_fuses_shared_expert:
                 self.shared_experts = self.submodules.shared_experts(
                     config=self.config,
                     pg_collection=pg_collection,
@@ -432,7 +437,7 @@ class MoELayer(BaseMoELayer):
                 config=self.config,
                 ep_group=self.ep_group,
                 routed_experts=self.experts,
-                shared_experts=self.shared_experts,
+                shared_experts=self.shared_experts if self.megakernel_fuses_shared_expert else None,
                 num_local_experts=self.num_local_experts,
             )
 
@@ -565,7 +570,7 @@ class MoELayer(BaseMoELayer):
         """
         if padding_mask is not None:
             padding_mask = padding_mask.transpose(0, 1).bool()
-        if self.token_dispatcher is not None:
+        if self.config.moe_megakernel_backend is None and self.token_dispatcher is not None:
             hidden_states = self.token_dispatcher.wrap_layer_input(hidden_states)
         probs, routing_map = apply_module(self.router)(
             hidden_states, padding_mask, input_ids=input_ids, packed_seq_params=packed_seq_params
@@ -615,15 +620,16 @@ class MoELayer(BaseMoELayer):
         # Project the hidden_states from hidden dimension down to latent dimension.
         if self.config.moe_latent_size:
             hidden_states, _ = self.fc1_latent_proj(hidden_states)
-        if isinstance(self.token_dispatcher, MoEFlexTokenDispatcher):
-            # Only the flex dispatcher takes the mask (dropless HybridEP excludes padded rows).
-            hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
-                hidden_states, routing_map, probs, padding_mask=padding_mask
-            )
-        else:
-            hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
-                hidden_states, routing_map, probs
-            )
+        if self.config.moe_megakernel_backend is None:
+            if isinstance(self.token_dispatcher, MoEFlexTokenDispatcher):
+                # Only the flex dispatcher takes the mask (dropless HybridEP excludes padded rows).
+                hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
+                    hidden_states, routing_map, probs, padding_mask=padding_mask
+                )
+            else:
+                hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
+                    hidden_states, routing_map, probs
+                )
         return hidden_states, probs
 
     def dispatch(self, hidden_states: torch.Tensor, probs: torch.Tensor):
@@ -711,7 +717,8 @@ class MoELayer(BaseMoELayer):
         shared-expert overlap). It is populated in preprocess and joined here, after
         fc2_latent_proj, so the dimensions match the full hidden dim."""
 
-        output = self.token_dispatcher.combine_postprocess(output)
+        if self.config.moe_megakernel_backend is None:
+            output = self.token_dispatcher.combine_postprocess(output)
         if self.config.moe_latent_size:
             if self.config.moe_use_norm_before_up_proj:
                 output = apply_module(self.fc2_norm)(output)
@@ -728,7 +735,9 @@ class MoELayer(BaseMoELayer):
             torch.cuda.current_stream().wait_stream(SharedExpertMLP.stream)
             output = output + self._latent_shared_expert_output
             self._latent_shared_expert_output = None
-        return self.token_dispatcher.finalize_layer_output(output)
+        if self.config.moe_megakernel_backend is None:
+            output = self.token_dispatcher.finalize_layer_output(output)
+        return output
 
     def router_and_preprocess(self, hidden_states: torch.Tensor):
         """This method is a combined method of route and preprocess. Deprecated."""
@@ -787,13 +796,26 @@ class MoELayer(BaseMoELayer):
                 )
 
             def megakernel_forward(hidden_states, padding_mask, route_probs, route_map):
+                shared_output = None
+                if not self.megakernel_fuses_shared_expert:
+                    shared_output = self.shared_experts_compute(hidden_states)
                 if route_probs is None:
                     probs, routing_map = self.route(
                         hidden_states, padding_mask, input_ids, packed_seq_params=packed_seq_params
                     )
                 else:
                     probs, routing_map = route_probs, route_map
-                return apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
+                if self.megakernel_fuses_shared_expert:
+                    return apply_module(self.megakernel_experts)(
+                        hidden_states, probs, routing_map, padding_mask
+                    )
+                hidden_states, probs = self.preprocess(
+                    hidden_states, probs, routing_map, padding_mask=padding_mask
+                )
+                output = apply_module(self.megakernel_experts)(
+                    hidden_states, probs, routing_map, padding_mask
+                )
+                return self.postprocess(output, shared_output)
 
             routing_args = (None, None) if router_output is None else router_output
             if self.moe_layer_recompute and self.training:
