@@ -3199,6 +3199,12 @@ def _add_data_args(parser):
                        'generation of mock data when an implementation is available.')
     group.add_argument('--seq-length', type=int, default=None,
                        help='Maximum sequence length to process.')
+    group.add_argument('--windowed-validation', action='store_true',
+                       help='Evaluate GPT validation data in document-local sliding windows '
+                            'and mask targets already scored in earlier windows.')
+    group.add_argument('--validation-window-overlap', type=int, default=None,
+                       help='Number of context tokens to carry between GPT validation windows. '
+                            'Requires --windowed-validation and defaults to seq_length // 2.')
     group.add_argument('--encoder-seq-length', type=int, default=None,
                        help='Maximum encoder sequence length to process.'
                        'This should be exclusive of --seq-length')

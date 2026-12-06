@@ -210,11 +210,7 @@ class BlendedMegatronDatasetBuilder(object):
                             ]
                         except TypeError:
                             weights_i = [0 for _ in prefixes]
-                        if self.sizes[i] is not None:
-                            size_i = min(self.sizes[i], sum(weights_i))
-                        else:
-                            # Build exhaustive indices
-                            size_i = None
+                        size_i = self._natural_blend_size(i, weights_i)
                     else:
                         raise ValueError(
                             "Using client-specified weights requires client-specified size"
@@ -310,11 +306,7 @@ class BlendedMegatronDatasetBuilder(object):
                             ]
                         except TypeError:
                             weights = [0 for _ in prefixes]
-                        if self.sizes[i] is not None:
-                            size = min(self.sizes[i], sum(weights))
-                        else:
-                            # Build exhaustive indices
-                            size = None
+                        size = self._natural_blend_size(i, weights)
                     else:
                         raise RuntimeError
                     blended_datasets[i] = self.build_generic_dataset(
@@ -335,6 +327,15 @@ class BlendedMegatronDatasetBuilder(object):
                     )
 
             return blended_datasets
+
+    def _natural_blend_size(self, split: int, counts: List[int]) -> Optional[int]:
+        """Windowed validation can cycle over the exhaustive blend to meet a fixed budget."""
+        size = self.sizes[split]
+        if size is None or (
+            split == Split.valid.value and getattr(self.config, "windowed_validation", False)
+        ):
+            return size
+        return min(size, sum(counts))
 
     def _build_megatron_datasets_parallel(
         self, prefixes: List[str], split: List[float], sizes_per_dataset: List[List[int]]
@@ -481,9 +482,14 @@ class BlendedMegatronDatasetBuilder(object):
                 mid_level_datasets.append(None)
             else:
                 indexed_indices = None
-                if not (
-                    isinstance(self.config, GPTDatasetConfig) and self.config.fast_cache_load
-                ):  # NOTE(asolergi-nv): Skip indexed_indices building if we are using --dataloader-fast-cache-load # pylint: disable=C0301
+                # Packed GPT can load its cached indices directly. Windowed validation
+                # uses the sequences in this split to count each document's windows.
+                skip_indices = (
+                    isinstance(self.config, GPTDatasetConfig)
+                    and self.config.fast_cache_load
+                    and not (_split == Split.valid and self.config.windowed_validation)
+                )
+                if not skip_indices:
                     beg = int(round(split[i][0] * float(num_elements)))
                     end = int(round(split[i][1] * float(num_elements)))
                     indexed_indices = numpy.arange(start=beg, stop=end, step=1, dtype=numpy.int32)
