@@ -44,6 +44,77 @@ _HYBRID_LAYOUT = False
 # One-slot handoff of the current forward's targets from get_batch to forward_step.
 _PENDING_TARGETS = None
 _STAGED_TARGETS = None
+_IN_ATTEMPT = False
+_ITERATORS: list["_ContextParallelReplay"] = []
+
+
+def _offline_distillation(cfg: Any) -> Any:
+    if cfg is not None:
+        return getattr(cfg, "offline_distillation", None)
+    try:
+        from megatron.training.global_vars import get_run_config, is_run_config_initialized
+    except ImportError:
+        return None
+    if is_run_config_initialized():
+        return getattr(get_run_config(), "offline_distillation", None)
+    return None
+
+
+def is_v3_saving(args: Any = None, cfg: Any = None) -> bool:
+    """Return True when V3 paired teacher dumping is enabled (config or legacy args)."""
+    offline_kd = _offline_distillation(cfg)
+    if offline_kd is not None:
+        teacher_save = getattr(offline_kd, "teacher_save", None)
+        return bool(
+            teacher_save is not None
+            and (
+                getattr(teacher_save, "inputs", False)
+                or getattr(teacher_save, "corpus_source", None)
+            )
+        )
+    return bool(
+        getattr(args, "logits_save_inputs", False)
+        or getattr(args, "logits_save_corpus_source", None)
+    )
+
+
+def is_v3_loading(args: Any = None, cfg: Any = None) -> bool:
+    """Return True when V3 replay or corpus-blend loading is enabled (config or legacy args)."""
+    offline_kd = _offline_distillation(cfg)
+    if offline_kd is not None:
+        student_load = getattr(offline_kd, "student_load", None)
+        return bool(
+            student_load is not None
+            and (
+                getattr(student_load, "inputs", False)
+                or getattr(student_load, "corpus_blend", None)
+            )
+        )
+    return bool(
+        getattr(args, "logits_load_inputs", False)
+        or getattr(args, "logits_load_corpus_blend", None)
+    )
+
+
+def is_v3_corpus_dump(args: Any = None, cfg: Any = None) -> bool:
+    """Return True when V3 corpus-source dumping is enabled (config or legacy args)."""
+    offline_kd = _offline_distillation(cfg)
+    if offline_kd is not None:
+        teacher_save = getattr(offline_kd, "teacher_save", None)
+        return bool(teacher_save is not None and getattr(teacher_save, "corpus_source", None))
+    return bool(getattr(args, "logits_save_corpus_source", None))
+
+
+def _is_pipeline_first_stage(mpu: Any, vp_stage: int | None) -> bool:
+    if vp_stage is None:
+        return bool(mpu.is_pipeline_first_stage())
+    return bool(mpu.is_pipeline_first_stage(ignore_virtual=False, vp_stage=vp_stage))
+
+
+def _is_pipeline_last_stage(mpu: Any, vp_stage: int | None) -> bool:
+    if vp_stage is None:
+        return bool(mpu.is_pipeline_last_stage())
+    return bool(mpu.is_pipeline_last_stage(ignore_virtual=False, vp_stage=vp_stage))
 
 
 def validate_options(args: Any) -> None:
@@ -293,7 +364,7 @@ def _dump_settings(saver: Any) -> dict[str, Any]:
             "save_interval": args.save_interval,
         },
     }
-    if getattr(args, "logits_save_corpus_source", None):
+    if is_v3_corpus_dump(args):
         # A corpus source's extent is part of its contract: it defines completeness.
         settings["recorded"].pop("train_samples")
         # A chunk index records the producer's batch size; corpus parts have no origin.
@@ -330,7 +401,7 @@ def initialize_dump_metadata(saver: Any) -> dict:
 
     args = get_args()
     expected = _dump_settings(saver)
-    if getattr(args, "logits_save_corpus_source", None):
+    if is_v3_corpus_dump(args):
         from .corpus_runtime import initialize_corpus_metadata
 
         return initialize_corpus_metadata(saver, expected)
@@ -429,7 +500,7 @@ def initialize_replay(args: Any) -> None:
     """Establish a common replay plan on all ranks before building datasets."""
     args = runtime_options(args)
     global _PLAN
-    if not getattr(args, "logits_load_inputs", False) or _PLAN is not None:
+    if not is_v3_loading(args) or _PLAN is not None:
         return
     if getattr(args, "logits_load_corpus_blend", None):
         _PLAN = _initialize_corpus(args)
@@ -697,7 +768,9 @@ class _ContextParallelReplay:
             self._source.close()
 
 
-def build_replay_loader(args: Any, consumed: int) -> torch.utils.data.DataLoader | None:
+def build_replay_loader(
+    args: Any, consumed: int, vp_stage: int | None = None
+) -> torch.utils.data.DataLoader | None:
     """Build already-batched replay without applying the ordinary sampler."""
     args = runtime_options(args)
     from megatron.core import parallel_state as mpu
@@ -705,9 +778,11 @@ def build_replay_loader(args: Any, consumed: int) -> torch.utils.data.DataLoader
 
     if mpu.get_tensor_model_parallel_rank() != 0:
         return None
+    is_first_stage = _is_pipeline_first_stage(mpu, vp_stage)
+    is_last_stage = _is_pipeline_last_stage(mpu, vp_stage)
     if not (
-        mpu.is_pipeline_first_stage()
-        or mpu.is_pipeline_last_stage()
+        is_first_stage
+        or is_last_stage
         or args.sft
         or args.dataloader_inter_document_masking
     ):
@@ -719,7 +794,7 @@ def build_replay_loader(args: Any, consumed: int) -> torch.utils.data.DataLoader
 
     def source_factory() -> ReplayIterator:
         options = dict(
-            targets=mpu.is_pipeline_last_stage(),
+            targets=is_last_stage,
             decode_threads=args.logits_load_decode_threads,
             prefetch_depth=args.logits_load_msc_prefetch_depth,
             vocab_size=vocab_size,
@@ -754,6 +829,7 @@ def build_replay_loader(args: Any, consumed: int) -> torch.utils.data.DataLoader
         )
 
     iterator = _ContextParallelReplay(source_factory if cp_rank == 0 else None, cp_rank, cp_size)
+    _ITERATORS.append(iterator)
 
     class Dataset(torch.utils.data.IterableDataset):
         def __iter__(self):
@@ -767,20 +843,6 @@ def build_replay_loader(args: Any, consumed: int) -> torch.utils.data.DataLoader
     )
 
 
-def validation_only_config(config: Any, sample_counts: list) -> list:
-    """Disable training splits without changing validation's original split ranges."""
-    from .v3_options import get_args
-
-    args = get_args()
-    if not (args.mock_data or args.data_path or args.valid_data_path or args.test_data_path):
-        raise ValueError("V3 validation requires an explicit validation dataset or --mock-data")
-    if config.split_matrix is not None:
-        config.split_matrix = [None, *config.split_matrix[1:]]
-    if config.blend_per_split is not None:
-        config.blend_per_split = [None, *config.blend_per_split[1:]]
-    return [0, *sample_counts[1:]]
-
-
 def on_tp0_batch(batch: dict, *, hybrid: bool = False, vp_stage: int | None = None) -> dict:
     """Entrypoint hook on TP rank 0, right after ``next(data_iterator)``.
 
@@ -788,13 +850,20 @@ def on_tp0_batch(batch: dict, *, hybrid: bool = False, vp_stage: int | None = No
     model batch and holds them until :func:`stage_targets`.
     """
     global _PENDING_TARGETS
+    from megatron.core import parallel_state as mpu
+
     from .v3_options import get_args
 
     args = get_args()
-    if getattr(args, "logits_save_inputs", False):
+    if _IN_ATTEMPT and is_v3_saving(args):
         capture_dump_batch(batch, hybrid=hybrid, vp_stage=vp_stage)
-    if getattr(args, "logits_load_inputs", False) and "_kd_sample_ids" in batch:
-        batch, _PENDING_TARGETS = prepare_replay_batch(batch)
+    if is_v3_loading(args):
+        if "_kd_sample_ids" in batch:
+            batch, sidecar = prepare_replay_batch(batch)
+            if _is_pipeline_last_stage(mpu, vp_stage):
+                _PENDING_TARGETS = sidecar
+        elif _is_pipeline_last_stage(mpu, vp_stage):
+            _PENDING_TARGETS = None
     return batch
 
 
@@ -805,8 +874,12 @@ def stage_targets(*, vp_stage: int | None = None) -> None:
     for :func:`take_targets` in the same forward step.
     """
     global _PENDING_TARGETS, _STAGED_TARGETS
-    _STAGED_TARGETS = broadcast_targets(_PENDING_TARGETS, vp_stage=vp_stage)
-    _PENDING_TARGETS = None
+    from megatron.core import parallel_state as mpu
+
+    if not _is_pipeline_last_stage(mpu, vp_stage):
+        return
+    pending, _PENDING_TARGETS = _PENDING_TARGETS, None
+    _STAGED_TARGETS = broadcast_targets(pending, vp_stage=vp_stage)
 
 
 def take_targets() -> dict | None:
@@ -830,7 +903,7 @@ def capture_dump_batch(batch: dict, *, hybrid: bool = False, vp_stage: int | Non
     if (
         saver is not None
         and hasattr(saver, "capture")
-        and mpu.is_pipeline_last_stage(ignore_virtual=False, vp_stage=vp_stage)
+        and _is_pipeline_last_stage(mpu, vp_stage)
     ):
         saver.capture(batch, hybrid=hybrid)
 
@@ -866,7 +939,7 @@ def broadcast_targets(sidecar: dict | None, *, vp_stage: int | None = None) -> d
     """Broadcast targets only among the final pipeline stage's TP ranks."""
     from megatron.core import parallel_state as mpu
 
-    if not mpu.is_pipeline_last_stage(ignore_virtual=False, vp_stage=vp_stage):
+    if not _is_pipeline_last_stage(mpu, vp_stage):
         return None
     source = mpu.get_tensor_model_parallel_src_rank()
     group = mpu.get_tensor_model_parallel_group()
@@ -919,9 +992,9 @@ def bind_student_logits(sidecar: dict | None) -> dict | None:
     return {**sidecar, "logits": get_student_logits_capture().pop()}
 
 
-def v3_saver_class(args: Any) -> type:
+def v3_saver_class(args: Any, cfg: Any = None) -> type:
     """The teacher saver for a v3 dump: a corpus source, or a replay cache."""
-    if getattr(args, "logits_save_corpus_source", None):
+    if is_v3_corpus_dump(args, cfg):
         from .corpus_saver import CorpusLogitsSaver
 
         return CorpusLogitsSaver
@@ -932,17 +1005,21 @@ def v3_saver_class(args: Any) -> type:
 
 def begin_attempt() -> None:
     """Discard provisional saver data before a train-step attempt (rerun-safe dumps)."""
+    global _IN_ATTEMPT
     from .logits_saver import get_logits_saver
 
     saver = get_logits_saver()  # None off the last pipeline stage.
     if saver is not None:
         saver.begin_attempt()
+    _IN_ATTEMPT = True
 
 
 def commit_attempt() -> None:
     """Commit the accepted train-step attempt's saver data."""
+    global _IN_ATTEMPT
     from .logits_saver import get_logits_saver
 
+    _IN_ATTEMPT = False
     saver = get_logits_saver()
     if saver is not None:
         saver.commit_attempt()
@@ -950,8 +1027,10 @@ def commit_attempt() -> None:
 
 def finish_dump() -> None:
     """Flush the final teacher tail synchronously after draining async writes."""
+    global _IN_ATTEMPT
     from .logits_saver import get_logits_saver
 
+    _IN_ATTEMPT = False
     saver = get_logits_saver()  # None off the last pipeline stage.
     if saver is not None:
         saver.initialize()
@@ -960,17 +1039,39 @@ def finish_dump() -> None:
 
 def reset_runtime() -> None:
     """Clear replay state when Megatron is torn down or restarted in-process."""
-    global _PLAN, _HYBRID_LAYOUT, _PENDING_TARGETS, _STAGED_TARGETS
+    global _PLAN, _HYBRID_LAYOUT, _PENDING_TARGETS, _STAGED_TARGETS, _IN_ATTEMPT
     from .corpus_runtime import reset_corpus_runtime
 
     reset_corpus_runtime()
     _PENDING_TARGETS = _STAGED_TARGETS = None
+    _IN_ATTEMPT = False
+    for iterator in _ITERATORS:
+        try:
+            iterator.close()
+        except Exception:
+            pass
+    _ITERATORS.clear()
     if _PLAN is not None:
         for reader in _PLAN.get("readers", []):
-            reader.close()
+            try:
+                reader.close()
+            except Exception:
+                pass
     _PLAN = None
     _HYBRID_LAYOUT = False
     from . import cached_logits_loss, logits_saver
 
+    saver = getattr(logits_saver, "_ACTIVE_LOGITS_SAVER", None)
+    if saver is not None:
+        if hasattr(saver, "close"):
+            try:
+                saver.close()
+            except Exception:
+                pass
+        elif getattr(saver, "_result_manager", None) is not None:
+            try:
+                saver._result_manager.shutdown()
+            except Exception:
+                pass
     logits_saver._ACTIVE_LOGITS_SAVER = None
     cached_logits_loss._ACTIVE_STUDENT_LOGITS_CAPTURE = None

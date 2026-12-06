@@ -24,8 +24,8 @@ from typing import Any, Callable
 import torch
 import torch.distributed as dist
 
-from .format.contract import blend_contract, mismatched_corpus_order, mismatched_settings
-from .format.corpus import CorpusInventory, check_chunk
+from .format.contract import blend_contract
+from .format.corpus import CorpusInventory, check_chunk, check_chunk_metadata
 from .v3_options import runtime_options
 from .v3_storage import CHUNK, Storage, discard_range, flush_dir, object_spans
 
@@ -111,11 +111,14 @@ def initialize_corpus_metadata(saver: Any, expected: dict) -> dict:
                 rows = sum(block["rows"] for part in chunk["parts"] for block in part["blocks"])
                 if rows != min(total, b * gbs) - min(total, a * gbs):
                     raise ValueError("Corpus chunk has the wrong number of real source rows")
-                differing, recorded = mismatched_settings(chunk["settings"], expected)
-                recorded_differences.update(recorded)
-                differing += mismatched_corpus_order(chunk["settings"], expected)
-                if differing:
-                    raise ValueError(f"Corpus source settings changed: {', '.join(differing)}")
+                recorded_differences.update(
+                    check_chunk_metadata(
+                        chunk["settings"],
+                        expected,
+                        label="Corpus source",
+                        reason="settings changed",
+                    )
+                )
             # Preserve the existing cross-source tokenizer check. This listing is
             # performed once on initialization, never during flush or student reads.
             root = Storage(args.logits_save_corpus_root)
@@ -250,7 +253,7 @@ def build_corpus_dump_datasets(args: Any, provider: Callable) -> tuple:
     # full epoch of the whole source.
     dataset = provider([None, None, None])[0]
     if dataset is None:
-        raise ValueError("Corpus dump source has no samples")
+        return None, None, None
     epoch = CorpusEpoch(dataset, global_batch_size=args.global_batch_size)
     args.logits_save_corpus_samples = epoch.num_samples
     return epoch, None, None
@@ -258,19 +261,25 @@ def build_corpus_dump_datasets(args: Any, provider: Callable) -> tuple:
 
 def agree_corpus_epoch(args: Any) -> None:
     """Share the epoch length with every rank and size the run to it (collective)."""
-    args = runtime_options(args)
+    options = runtime_options(args)
     length = torch.tensor(
-        [getattr(args, "logits_save_corpus_samples", 0)],
+        [getattr(options, "logits_save_corpus_samples", 0)],
         dtype=torch.long,
         device="cuda" if torch.cuda.is_available() else "cpu",
     )
     if dist.is_initialized():
         dist.all_reduce(length, op=dist.ReduceOp.MAX)
-    args.logits_save_corpus_samples = int(length.item())
-    args.train_iters = -(-args.logits_save_corpus_samples // args.global_batch_size)
+    samples = int(length.item())
+    if samples <= 0:
+        raise ValueError("Corpus dump source has no samples")
+    iterations = -(-samples // options.global_batch_size)
+    options.logits_save_corpus_samples = samples
+    options.train_iters = iterations
+    if args is not options and hasattr(args, "train_iters"):
+        args.train_iters = iterations
     if not dist.is_initialized() or dist.get_rank() == 0:
         print(
-            f"Offline KD corpus dump: {args.logits_save_corpus_samples} samples of "
-            f"{args.logits_save_corpus_source} in {args.train_iters} iterations",
+            f"Offline KD corpus dump: {options.logits_save_corpus_samples} samples of "
+            f"{options.logits_save_corpus_source} in {options.train_iters} iterations",
             flush=True,
         )
