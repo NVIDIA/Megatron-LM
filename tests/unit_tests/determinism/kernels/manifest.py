@@ -767,6 +767,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ssm/ops/gdp/chunk_o.py",
             "megatron/core/ssm/ops/gdp/common.py",
             "megatron/core/ssm/ops/gdp/cumsum.py",
+            "megatron/core/ssm/ops/gdp/decode_fused.py",
             "megatron/core/ssm/ops/gdp/fused_recurrent.py",
             "megatron/core/ssm/ops/gdp/metadata.py",
             "megatron/core/ssm/ops/gdp/prepare.py",
@@ -781,7 +782,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "fused recurrent decode, and the decode- and prefill-prepare kernels. The decode kernels are "
         "replayed both for one token per request and for a speculative step of several draft "
         "tokens, where the recurrence also writes per-draft-token state snapshots for rollback; "
-        "prefill-prepare is replayed for a single token and for a full 4096-token step.",
+        "prefill-prepare is replayed for a single token and for a full 4096-token step. "
+        "decode_fused.py runs a decode step of one token per request as one launch."
     ),
     KernelEntry(
         name="gated_delta_net",

@@ -1793,6 +1793,9 @@ class TransformerConfig(ModelParallelConfig):
     an explicit CLI value takes precedence.
     """
 
+    inference_gdp_disable_fused_decode: bool = False
+    """When False (default), a GDP decode step of one token per request runs as one fused kernel."""
+
     mamba_training_ssm_states_dtype: Optional[torch.dtype] = None
     """dtype of the materialized inter-chunk SSM states in Mamba training forwards and backwards.
     None causes the states to follow the activation dtype."""
