@@ -104,4 +104,6 @@ class PendingKvImport:
     local_error: Exception | None = None  # Exact local error, if this rank failed.
     destinations_safe: bool = True  # Whether allocated blocks may return to the pool.
     terminal_state_reported: bool = False  # Avoid repeat reports and premature block reuse.
+    # Handles whose quarantine poll error was logged; a terminal error re-raises on every poll.
+    logged_poll_error_handles: set[int] = field(default_factory=set)
     cancel_requested: bool = False
