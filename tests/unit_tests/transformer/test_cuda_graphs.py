@@ -4037,12 +4037,19 @@ class TestInlineCaptureManager:
         model_parallel_cuda_manual_seed(
             seed=123, inference_rng_tracker=True, use_cudagraphable_rng=False, force_reset_rng=True
         )
+        # Tests with num_warmup_steps=0 capture their first matmul. cuBLAS cannot create its
+        # handle during a capture, so create it here for a test run in a fresh process.
+        torch.cuda.current_blas_handle()
 
     def teardown_method(self, method):
         _CudagraphGlobalRecord.cudagraph_created = False
         _CudagraphGlobalRecord.cudagraph_record = []
         _CudagraphGlobalRecord.cudagraph_inference_record = []
         CudaGraphManager.global_mempool = None
+        # CudaGraphManager makes the capture stream current and only create_cudagraphs(), which
+        # these tests never reach, returns to the default stream.
+        torch.cuda.default_stream().wait_stream(torch.cuda.current_stream())
+        torch.cuda.set_stream(torch.cuda.default_stream())
         Utils.destroy_model_parallel()
 
     @pytest.mark.parametrize(
