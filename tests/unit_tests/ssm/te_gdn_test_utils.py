@@ -7,7 +7,7 @@ import importlib
 import pytest
 import torch
 
-from megatron.core.ssm.gated_delta_net.gdn import torch_chunk_gated_delta_rule
+from megatron.core.ops.ssm.gated_delta.gdn import torch_chunk_gated_delta_rule
 
 
 def torch_te_gdn_op(q, k, v, g, beta, cu_seqlens, **kwargs):

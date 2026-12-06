@@ -25,7 +25,7 @@ from typing import Any, ClassVar
 # Megatron Bridge checkpoints record this module's GLM5ModelBuilder as their ``_builder_``.
 from megatron.bridge.models.glm_moe_dsa.glm5_builder import GLM5ModelBuilder
 from megatron.bridge.models.hybrid.model_config import BridgeHybridMLAModelConfig
-from megatron.core.transformer.experimental_attention_variant.dsa import is_dsa_skip_topk_layer
+from megatron.core.ops.attention.dsa.modules import is_dsa_skip_topk_layer
 
 
 def glm_hybrid_pattern(*, num_layers: int, first_k_dense_replace: int) -> str:

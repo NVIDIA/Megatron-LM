@@ -32,7 +32,7 @@ def test_mla_runtime_cp_projection_rope_replays(absorbed, fused_rope):
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
     )
-    from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
+    from megatron.core.ops.attention.mla import (
         AbsorbedMLASelfAttention,
         AbsorbedMLASelfAttentionSubmodules,
     )

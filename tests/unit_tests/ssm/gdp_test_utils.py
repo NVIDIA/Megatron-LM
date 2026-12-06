@@ -7,10 +7,8 @@ import torch
 
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
-from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
-from megatron.core.ssm.gated_delta_product import (
+from megatron.core.ops.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
+from megatron.core.ops.ssm.gdp.mixer import (
     HAVE_CUDNN_GDP_CP,
     HAVE_EINOPS,
     HAVE_FLA,
@@ -19,6 +17,8 @@ from megatron.core.ssm.gated_delta_product import (
     GatedDeltaProductMixer,
     causal_conv1d_fn,
 )
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import is_causal_conv1d_min_version

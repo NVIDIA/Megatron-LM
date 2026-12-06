@@ -21,10 +21,7 @@
 from typing import Any
 
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-from megatron.core.transformer.experimental_attention_variant.dsa import (
-    is_dsa_skip_topk_layer,
-    source_dsa_compute_layer,
-)
+from megatron.core.ops.attention.dsa.modules import is_dsa_skip_topk_layer, source_dsa_compute_layer
 
 
 def _validate_dsa_pipeline_segments(
