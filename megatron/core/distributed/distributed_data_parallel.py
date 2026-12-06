@@ -22,7 +22,12 @@ except ImportError:
 
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
-from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
+from .param_and_grad_buffer import (
+    _ParamAndGradBuffer,
+    group_params_for_buffers,
+    link_grad_sync_order,
+    partition_buckets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -458,6 +463,24 @@ class DistributedDataParallel(_BaseDataParallel):
             for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:
                 for i in range(1, len(bucket_groups)):
                     bucket_groups[i].previous_grad_reduce_bucket_group = bucket_groups[i - 1]
+
+        # Under reduce_unready_buckets_after_backward, every rank starts the reductions of the
+        # bucket groups of every buffer, dense and expert, in one order, which holds whichever
+        # communicators they share. The chunks of a virtual pipeline are other instances on the
+        # same communicators, which that order can't cover.
+        if (
+            self.ddp_config.overlap_grad_reduce
+            and self.ddp_config.reduce_unready_buckets_after_backward
+        ):
+            if (self.config.virtual_pipeline_model_parallel_size or 1) > 1:
+                raise ValueError(
+                    "reduce_unready_buckets_after_backward orders the reductions of one "
+                    "DistributedDataParallel instance, and the chunks of a virtual pipeline are "
+                    "several on the same data-parallel groups. Set it to False."
+                )
+            link_grad_sync_order(
+                self.bucket_groups + self.expert_parallel_bucket_groups, all_params
+            )
 
         # Create map from param to bucket group, used in pre_hook.
         for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:

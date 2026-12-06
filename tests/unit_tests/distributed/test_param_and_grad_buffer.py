@@ -408,6 +408,53 @@ def test_grad_ready_count_above_first_step_raises(reduction_started: bool):
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("virtual_pipeline_model_parallel_size", [None, 2])
+def test_reduce_unready_buckets_after_backward_links_one_order(
+    virtual_pipeline_model_parallel_size: Optional[int],
+):
+    """With reduce_unready_buckets_after_backward, DDP links the dense and expert bucket groups in
+    one order, the reverse order of registration of their parameters, and rejects a virtual
+    pipeline."""
+    Utils.initialize_model_parallel()
+    model = TestModel(input_dim=16, output_dim=16, num_layers=4, bias=False).bfloat16()
+    for layer in model.layers[1::2]:
+        layer.weight.allreduce = False
+    ddp_config = DistributedDataParallelConfig(
+        grad_reduce_in_fp32=True,
+        overlap_grad_reduce=True,
+        reduce_unready_buckets_after_backward=True,
+        bucket_size=100,  # One parameter per bucket.
+    )
+    config = TransformerConfig(num_attention_heads=1, num_layers=1)
+    config.virtual_pipeline_model_parallel_size = virtual_pipeline_model_parallel_size
+
+    if virtual_pipeline_model_parallel_size is not None:
+        with pytest.raises(ValueError, match="virtual pipeline"):
+            DistributedDataParallel(config, ddp_config=ddp_config, module=model)
+        Utils.destroy_model_parallel()
+        return
+
+    ddp_model = DistributedDataParallel(config, ddp_config=ddp_config, module=model)
+    bucket_groups = ddp_model.bucket_groups + ddp_model.expert_parallel_bucket_groups
+    assert ddp_model.bucket_groups and ddp_model.expert_parallel_bucket_groups
+    (bucket_group,) = [
+        bucket_group
+        for bucket_group in bucket_groups
+        if bucket_group.previous_grad_sync_bucket_group is None
+    ]
+    order = []
+    while bucket_group is not None:
+        if order:
+            assert bucket_group.previous_grad_sync_bucket_group is order[-1]
+        order.append(bucket_group)
+        bucket_group = bucket_group.next_grad_sync_bucket_group
+    assert len(order) == len(bucket_groups)
+    assert [param for bucket_group in order for param in bucket_group.params] == list(
+        reversed(list(model.parameters()))
+    )
+    Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("force_all_reduce", [False, True])
 def test_force_all_reduce_uses_correct_collective(force_all_reduce: bool):
     """Test that force_all_reduce=True causes all-reduce to be used instead of reduce-scatter."""
