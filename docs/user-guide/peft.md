@@ -1,8 +1,8 @@
 # Native LoRA training (draft)
 
 This is the initial PEFT 1 implementation for the consolidation tracked in #9363.
-It is not ready to merge. The native recipe entrypoint requires #9625, and
-adapter-only save/resume requires #9426. Neither prerequisite is copied into this PR.
+It is not ready to merge. It uses the native recipe entrypoint and adapter-only
+checkpoint support now available on main.
 
 ## Configuration
 
@@ -56,8 +56,8 @@ FP8 APIs or the optional grouped-GEMM optimization.
 
 ## Before marking ready
 
-- Integrate #9625 and #9426, then demonstrate native model construction, a short
-  training run, adapter-only checkpointing and resumed/uninterrupted equivalence.
+- Demonstrate native model construction, a short training run, adapter-only
+  checkpointing and resumed/uninterrupted equivalence across supported layouts.
 - Validate TP/SP/PP/EP, distributed optimizer, shared and per-expert adapters,
   BF16 and recompute behavior against Bridge. Focused tests are not a claim
   that this full distributed matrix has passed.
