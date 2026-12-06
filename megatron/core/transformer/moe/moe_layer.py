@@ -710,6 +710,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         dispatched_input, tokens_per_expert, permuted_probs = (
             self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
         )
+        _release_dispatched_tokens(hidden_states, dispatched_input)
         if hasattr(self, "_inference_token_dispatcher") and InferenceMode.is_active():
             routing_map = self.token_dispatcher.routing_map
             expert_output, mlp_bias = apply_module(self.experts)(
@@ -956,6 +957,39 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             from megatron.core.extensions.transformer_engine import set_save_original_input
 
             set_save_original_input(self.shared_experts.linear_fc1)
+
+
+def _release_dispatched_tokens(dispatched_tokens: torch.Tensor, expert_input: torch.Tensor):
+    """Free the tokens a dispatcher received once dispatch_postprocess has made the experts' input.
+
+    dispatch_postprocess builds the experts' input by a copy (the TP all-gather, the sort by local
+    expert, the permutation), and nothing reads the received tokens after it: the backward pass of
+    these ops does not read their input. The callers of routed_experts_compute still hold the
+    received tokens until it returns, so without this they stay allocated through the experts and
+    the unpermutation, also when the layer is recomputed. As in deallocate_output_tensor, the
+    tensor keeps its autograd history and its data becomes a one-element placeholder.
+
+    Skipped for tensor subclasses and inference tensors, when the experts' input shares the storage
+    of the received tokens (dispatch_postprocess returned them as they are), when they are a view
+    or part of a larger buffer, which this cannot free, and when they are a leaf that requires
+    grad, whose gradient is accumulated into the tensor itself.
+    """
+    if type(dispatched_tokens) is not torch.Tensor or type(expert_input) is not torch.Tensor:
+        return
+    if dispatched_tokens.is_inference() or dispatched_tokens._base is not None:
+        return
+    if dispatched_tokens.is_leaf and dispatched_tokens.requires_grad:
+        return
+    storage = dispatched_tokens.untyped_storage()
+    if (
+        dispatched_tokens.storage_offset() != 0
+        or storage.nbytes() != dispatched_tokens.numel() * dispatched_tokens.element_size()
+        or storage.data_ptr() == expert_input.untyped_storage().data_ptr()
+    ):
+        return
+    dispatched_tokens.data = torch.empty(
+        (1,), device=dispatched_tokens.device, dtype=dispatched_tokens.dtype
+    )
 
 
 class _RecordExpertDgradCompletion(torch.autograd.Function):
