@@ -217,13 +217,28 @@ class DBuffer:
         Peers are the ranks of this rank's ``mesh_axis`` process group, in group-rank order.
         """
         placements = tuple(placements)
-        chunks = []
-        for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis)):
-            peer_range = self.layout.get_rank_range(self.mesh, placements, peer)
-            chunks.append(
-                buffer.local_buffer.narrow(0, peer_range.start - buffer.offset, peer_range.numel)
-            )
-        return chunks
+        ranges = [
+            self.layout.get_rank_range(self.mesh, placements, peer)
+            for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis))
+        ]
+        local_buffer = buffer.local_buffer
+        start = buffer.offset
+        end = start + local_buffer.numel()
+
+        def _is_ranges_contiguous(parts: list[Range]) -> bool:
+            """Whether ``parts``, in order, cover ``[start, end)`` back to back."""
+            offset = start
+            for part in parts:
+                if part.start != offset:
+                    return False
+                offset += part.numel
+            return offset == end
+
+        # Peer ranges tile the buffer in process-group order, so one split replaces per-peer
+        # narrow calls. Behavior-preserving; see https://github.com/NVIDIA/Megatron-LM/pull/10146.
+        if _is_ranges_contiguous(ranges):
+            return list(local_buffer.split([part.numel for part in ranges]))
+        return [local_buffer.narrow(0, part.start - start, part.numel) for part in ranges]
 
     def _get_owned_range(self, tensor_index: int) -> _OwnedRange | None:
         """Return this buffer's owned range for logical tensor ``tensor_index``."""

@@ -26,6 +26,7 @@ from torch.utils._pytree import tree_map as tree_map_pyt
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CudaRNGStatesTracker,
@@ -953,6 +954,24 @@ def delete_cuda_graphs():
     CudaGraphManager.global_mempool = None
 
 
+def release_all_cuda_graphs() -> None:
+    """Release local CUDA graphs before destroying their communicators.
+
+    Forward capture registers its runner before recording any CUDA work, so
+    ``captured_runners`` also covers interrupted captures.
+    """
+    if (
+        _CudagraphGlobalRecord.captured_runners
+        or _CudagraphGlobalRecord.cudagraph_record
+        or _CudagraphGlobalRecord.cudagraph_inference_record
+        or CudaGraphManager.global_mempool is not None
+    ):
+        delete_cuda_graphs()
+
+
+register_model_parallel_teardown(TeardownStage.RELEASE_CUDA_GRAPHS, release_all_cuda_graphs)
+
+
 class _GraphStatus(Enum):
     """An Enum to track if a cudagraph is ready to perform a forward or backward pass."""
 
@@ -1027,11 +1046,13 @@ class _CudagraphReplayNode(torch.autograd.Function):
 
         ctx.runner = runner
         if runner.fp8_enabled or runner.fp4_enabled:
-            if isinstance(FP8GlobalStateManager.get_fp8_recipe(), te.common.recipe.DelayedScaling):
+            if runner.fp8_enabled and isinstance(
+                runner.fp8_recipe, te.common.recipe.DelayedScaling
+            ):
                 for m in runner.base_module.modules():
                     if isinstance(m, TransformerEngineBaseModule):
                         m.fp8_meta["fp8_group"] = FP8GlobalStateManager.get_fp8_group()
-                        m.fp8_meta["recipe"] = FP8GlobalStateManager.get_fp8_recipe()
+                        m.fp8_meta["recipe"] = runner.fp8_recipe
 
                         if is_te_min_version("1.13.0"):
                             FP8GlobalStateManager.add_fp8_tensors_to_global_buffer(m.fp8_meta)
@@ -1099,9 +1120,7 @@ class _CudagraphReplayNode(torch.autograd.Function):
         runner.status = _GraphStatus.FWD_READY
 
         # Update FP8 scale factors if needed
-        if runner.fp8_enabled and isinstance(
-            FP8GlobalStateManager.get_fp8_recipe(), te.common.recipe.DelayedScaling
-        ):
+        if runner.fp8_enabled and isinstance(runner.fp8_recipe, te.common.recipe.DelayedScaling):
             FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
 
         # DDP grad-ready hook is silenced at capture/replay, so fire it here (on each param's
@@ -1217,7 +1236,9 @@ class _CudaGraphRunner(torch.nn.Module):
                 _GTP_RUNNER_STREAMS.append(self.stream)
 
             if self.fp8_enabled:
-                self.fp8_recipe = FP8GlobalStateManager.get_fp8_recipe()
+                from megatron.core.fp8_utils import get_fp8_recipe  # to avoid circular import
+
+                self.fp8_recipe = get_fp8_recipe(self.base_module.config)
                 _set_skip_fp8_weight_update_tensor(False)
 
             if self.fp4_enabled:
@@ -2617,7 +2638,7 @@ def _pair_hybrid_layers_enabled(config: TransformerConfig) -> bool:
 
 
 def _hybrid_mtp_graphs_supported(config: TransformerConfig) -> bool:
-    """Whether cuda_graph_pair_hybrid_layers can also graph the layers of Hybrid MTP blocks.
+    """Whether Hybrid MTP layers can be captured with the model's TE graph settings.
 
     A graph keeps the activations of one call per microbatch, so a block that runs once per MTP
     depth (mtp_use_repeated_layer) stays eager. TE graphs capture MTP layers with the model's
@@ -2848,6 +2869,10 @@ class TECudaGraphHelper:
 
     def _discover_layers(self):
         """Discover captureable layers from the model and populate internal data structures."""
+        from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
+            HyperConnectionHybridLayer,
+        )
+
         self.chunks_with_decoder = []
         self.num_layers_per_chunk = []
         self.callables_per_chunk = []
@@ -2855,10 +2880,11 @@ class TECudaGraphHelper:
         self.flattened_callables = []
         self.flattened_callables_is_mtp = []
         pair_hybrid_layers = _pair_hybrid_layers_enabled(self.config)
-        # Per-layer graphs leave Hybrid MTP blocks eager: such a block is a HybridStack, which is
-        # not graphable as a whole. With pairing, its layers are graphed like decoder layers.
+        # mHC captures each eligible MTP wrapper independently. Other Hybrid MTP blocks
+        # opt into capture through layer pairing.
         graph_hybrid_mtp = (
-            pair_hybrid_layers
+            self.config.cuda_graph_impl == "transformer_engine"
+            and (pair_hybrid_layers or self.config.enable_mhc_connections)
             and bool(self.config.mtp_num_layers)
             and _hybrid_mtp_graphs_supported(self.config)
         )
@@ -2922,9 +2948,15 @@ class TECudaGraphHelper:
                         # hybrid_layer_config_list can set apart from the model config.
                         eager_moe_layers = []
                         for layer in mtp_block_layers:
+                            # An mHC wrapper owns the graph; its inner layer owns the MoE.
+                            inner = (
+                                layer.inner_layer
+                                if isinstance(layer, HyperConnectionHybridLayer)
+                                else layer
+                            )
                             blocking_features = (
-                                _hybrid_mtp_moe_blocking_features(layer.config)
-                                if getattr(layer, "is_moe_layer", False)
+                                _hybrid_mtp_moe_blocking_features(inner.config)
+                                if getattr(inner, "is_moe_layer", False)
                                 else []
                             )
                             if blocking_features:
@@ -3144,12 +3176,18 @@ class TECudaGraphHelper:
                 self.seq_length, self.micro_batch_size
             )
 
+            from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
+                HyperConnectionHybridLayer,
+            )
             from megatron.core.transformer.identity_op import IdentityOp
             from megatron.core.transformer.transformer_layer import TransformerLayer
 
+            attention_layer = (
+                layer.inner_layer if isinstance(layer, HyperConnectionHybridLayer) else layer
+            )
             contains_self_attn = (
-                isinstance(layer, TransformerLayer)
-                and not isinstance(layer.self_attention, IdentityOp)
+                isinstance(attention_layer, TransformerLayer)
+                and not isinstance(attention_layer.self_attention, IdentityOp)
                 and (
                     not self.config.cuda_graph_modules
                     or CudaGraphModule.attn in self.config.cuda_graph_modules

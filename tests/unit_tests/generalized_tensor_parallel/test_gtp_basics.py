@@ -466,12 +466,12 @@ def _worker_ops_grouped_linear(rank, world_size, port, num_gemms):
         w = getattr(op, f"weight{i}")
         w.main_grad = torch.zeros(w.shape, dtype=dtype, device="cuda")
         # DDP initializes this on every param; the backward wgrad-fusion path sets it True and
-        # returns a throwaway dummy .grad (real grad is reduce-scattered into main_grad).
+        # returns None to autograd (real grad is reduce-scattered into main_grad).
         w.grad_added_to_main_grad = False
     out.sum().backward()
     assert inp.grad is not None and inp.grad.shape == inp.shape
     # The wgrad reduce-scatter wrote each per-expert shard's gradient into main_grad (the gradient
-    # of record for GTP), and flagged it so DDP won't double-add the dummy .grad.
+    # of record for GTP), and flagged it as accumulated for DDP readiness.
     for i in range(num_gemms):
         w = getattr(op, f"weight{i}")
         assert w.grad_added_to_main_grad is True
@@ -2057,21 +2057,27 @@ class TestGTPGraphWgradRing:
 
 
 class TestActivationRecomputePhaseFlag:
-    """GTP's forward-only readiness gate rests on TE's recompute flag being dtype-agnostic."""
+    """Both MCore and TE checkpoint paths must report replay under BF16."""
 
-    def test_recompute_phase_flag_is_set_under_bf16(self):
-        """``in_activation_recompute_phase`` must be True for BF16 recompute, not just FP8.
-
-        GTP aliases TE's ``in_fp8_activation_recompute_phase`` under a name without ``fp8``
-        because TE assigns the underlying global unconditionally. ``_all_gather_weight`` uses it
-        to skip publishing during recompute (see
-        ``test_gtp_ddp_param_sync_race.py::test_recompute_forward_does_not_request_publication``).
-        If TE ever made it FP8-only, BF16 recompute would start asking DDP to publish inside
-        backward -- silently, since the failure is a wrong-buffer gather rather than an error.
-        """
+    @pytest.mark.parametrize(
+        "checkpoint_kind,nested",
+        [
+            ("native", False),
+            ("cwo", False),
+            ("cwo_no_te", False),
+            ("te", False),
+            ("te_raw", False),
+            ("te", True),
+        ],
+    )
+    def test_recompute_phase_flag_is_set_under_bf16(self, checkpoint_kind, nested):
+        """Replay must skip forward-only DDP publication and ordinary forward prefetch."""
         _requires_multi_gpu(1)
         import transformer_engine.pytorch as te
         from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
+        from megatron.core.extensions.transformer_engine import te_checkpoint
+        from megatron.core.tensor_parallel.random import CheckpointWithoutOutput, checkpoint
 
         assert not FP8GlobalStateManager.is_fp8_enabled(), "must run outside fp8_autocast"
 
@@ -2085,22 +2091,41 @@ class TestActivationRecomputePhaseFlag:
 
             def forward(self, x):
                 observed.append(gtp_module.in_activation_recompute_phase())
-                return self.lin(x)
+                if nested:
+                    # The inner checkpoint exits TE's forward context during outer replay.
+                    inner = CheckpointWithoutOutput()
+                    out = torch.nn.functional.gelu(inner.checkpoint(self.lin, x))
+                    inner.discard_output_and_register_recompute(out)
+                else:
+                    out = self.lin(x)
+                observed.append(gtp_module.in_activation_recompute_phase())
+                return out
 
         x = torch.randn(8, hidden, dtype=dtype, device="cuda", requires_grad=True)
-        out = te.checkpoint(
-            _Probe(),
-            x,
-            distribute_saved_activations=False,
-            get_rng_state_tracker=None,
-            tp_group=None,
-        )
-        out.sum().backward()  # replays the forward -> second observation
+        probe = _Probe()
+        if checkpoint_kind == "native":
+            out = checkpoint(probe, False, x)
+        elif checkpoint_kind in ("cwo", "cwo_no_te"):
+            ckpt = CheckpointWithoutOutput(fp8=None if checkpoint_kind == "cwo_no_te" else False)
+            out = torch.nn.functional.gelu(ckpt.checkpoint(probe, x))
+            ckpt.discard_output_and_register_recompute(out)
+        elif checkpoint_kind == "te":
+            out = te_checkpoint(probe, False, None, None, x)
+        else:
+            out = te.checkpoint(
+                probe,
+                x,
+                distribute_saved_activations=False,
+                get_rng_state_tracker=None,
+                tp_group=None,
+            )
+        out.sum().backward()  # Replays the forward for the second pair of observations.
 
-        assert observed == [False, True], (
-            f"expected [original fwd=False, recompute fwd=True], got {observed}: "
+        assert observed == [False, False, True, True], (
+            f"expected False throughout original forward and True throughout replay, got {observed}: "
             "in_activation_recompute_phase no longer tracks BF16 activation recompute"
         )
+        assert not gtp_module.in_activation_recompute_phase()
 
 
 class TestGTPCaptureParamReadiness:
@@ -2121,16 +2146,14 @@ class TestGTPCaptureParamReadiness:
                 self.rs_states.append(state)
 
         param = Param()
-        dummy_wgrad = object()
-        monkeypatch.setattr(gtp_module, "get_dummy_wgrad", lambda *args, **kwargs: dummy_wgrad)
 
         with gtp_cuda_graphs.track_gtp_capture_comms() as capture:
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
             param.chain_id = GTPChain.UNGRAPHED.value
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
             param._grad_accum_hook = None
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
 
         assert capture.finalized_params == [param, param]
         assert hook_calls == [param, param, param]
