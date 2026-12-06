@@ -1017,6 +1017,8 @@ def project_checkpoint_policy(
 _DATASET_FIELD_SOURCES = {
     "random_seed": "seed",
     "sequence_length": "seq_length",
+    "windowed_validation": "windowed_validation",
+    "validation_window_overlap": "validation_window_overlap",
     "split": "split",
     "num_dataset_builder_threads": "num_dataset_builder_threads",
     "path_to_cache": "data_cache_path",

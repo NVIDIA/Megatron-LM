@@ -208,6 +208,8 @@ def resolve_dataset_class(
             f"{type(dataset).__name__} requires the {config_family} dataset family, "
             f"got {dataset_type.__name__}."
         )
+    if dataset.windowed_validation and family != "gpt":
+        raise ValueError(f"Windowed validation requires the GPT dataset family, got {family}.")
     if family == "varlen" and dataset.varlen_sbhd_validation and mock:
         raise ValueError("varlen_sbhd_validation requires real data (VarlenDataset, not its mock).")
     return dataset_type
@@ -276,6 +278,8 @@ class DataConfig:
         self.dataloader.validate()
         if self.dataset is not None:
             self.dataset.validate_without_tokenizer()
+            if self.dataset.windowed_validation and self.dataloader.dataloader_type == "external":
+                raise ValueError("Windowed validation requires the built-in GPT dataloader.")
             if (
                 isinstance(self.dataset, GPTDatasetConfig)
                 and self.dataset.inter_document_masking

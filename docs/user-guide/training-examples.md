@@ -174,6 +174,31 @@ torchrun --nproc_per_node=8 pretrain_gpt.py \
     --load /path/to/checkpoints
 ```
 
+### Windowed GPT validation
+
+GPT pretraining uses packed samples for in-loop validation by default. Add
+`--windowed-validation` to evaluate each indexed validation sequence in
+overlapping windows. The overlap defaults to `sequence_length // 2`, or
+4,096 tokens with `--seq-length 8192`. Use `--validation-window-overlap N`
+to choose a value from zero through `sequence_length - 1`. Zero retains the
+one preceding token needed to predict the next token. Training and test
+samples continue to use the usual packing.
+
+For example, with sequence length 8 and overlap 4, a twelve-token sequence
+produces two windows:
+
+| Window | Tokens from the sequence | Targets contributing to loss |
+|--------|--------------------------|------------------------------|
+| First  | A B C D E F G H          | B C D E F G H                |
+| Second | E F G H I J K L          | I J K L                      |
+
+When the model predicts I, it can attend to E F G H. The loss mask skips the
+targets F G H because the first window already scored them. The final window
+is padded as needed. The usual evaluation batch and iteration settings still
+count samples, so increasing the overlap can reduce the number of new targets
+scored within a fixed validation budget. With `--full-validation`, the loss
+covers all eligible targets in each validation set.
+
 ## Key Training Arguments
 
 The following tables group common training arguments by category.

@@ -107,6 +107,15 @@ class GPTDatasetConfig(BlendedMegatronDatasetConfig):
     TODO: drop this field once a functional test covers THD-vs-SBHD numerical
     parity in CI."""
 
+    windowed_validation: bool = False
+    """Evaluate each indexed validation sequence in overlapping causal windows."""
+
+    validation_window_overlap: Optional[int] = None
+    """Number of preceding tokens for the first new target in a continuation window.
+    Defaults to half the sequence length when windowed validation is enabled. A value
+    of zero retains the single predecessor required for next-token prediction.
+    """
+
     def validate(self) -> None:
         """Check a complete config: ``validate_without_tokenizer()``, then the tokenizer and what
         follows from it. Assertions only, idempotent.
@@ -139,6 +148,16 @@ class GPTDatasetConfig(BlendedMegatronDatasetConfig):
         assert self.reset_attention_mask is not None, "reset_attention_mask must be defined."
         assert self.eod_mask_loss is not None, "eod_mask_loss must be defined."
 
+        if self.windowed_validation:
+            assert self.sequence_length >= 2, "Windowed validation requires sequence_length >= 2."
+        if self.validation_window_overlap is not None:
+            assert (
+                self.windowed_validation
+            ), "validation_window_overlap requires windowed_validation."
+            assert (
+                0 <= self.validation_window_overlap < self.sequence_length
+            ), "validation_window_overlap must be in [0, sequence_length)."
+
         if self.varlen_sbhd_validation:
             assert not self.dynamic_context_parallel, (
                 "--varlen-sbhd-validation is incompatible with "
@@ -153,6 +172,40 @@ class GPTDatasetConfig(BlendedMegatronDatasetConfig):
         if vocab_size is None:
             return None
         return 4 if vocab_size > numpy.iinfo(numpy.uint16).max + 1 else 8
+
+
+class _ValidationWindows:
+    """Map a validation sample to a slice of a single indexed sequence."""
+
+    def __init__(
+        self, sequence_lengths: numpy.ndarray, indices: numpy.ndarray, config: GPTDatasetConfig
+    ) -> None:
+        self.documents = numpy.random.RandomState(config.random_seed).permutation(indices)
+        self.window_size = config.sequence_length
+        overlap = config.validation_window_overlap
+        if overlap is None:
+            overlap = self.window_size // 2
+        self.stride = self.window_size - max(1, overlap)
+
+        # Store one cumulative count per document, independent of how many windows it yields.
+        lengths = sequence_lengths[self.documents].astype(numpy.int64)
+        remaining = numpy.maximum(lengths - self.window_size, 0)
+        counts = (lengths >= 2) + (remaining + self.stride - 1) // self.stride
+        self.ends: numpy.ndarray = numpy.cumsum(counts)
+
+    def __len__(self) -> int:
+        return int(self.ends[-1]) if self.ends.size else 0
+
+    def locate(self, idx: int) -> Tuple[int, int, int]:
+        """Return the document ID, token offset and number of already-scored targets."""
+        idx %= len(self)
+        doc = self.ends.searchsorted(idx, side="right")
+        within_doc = idx - (self.ends[doc - 1] if doc else 0)
+        offset = int(within_doc) * self.stride
+        # The first token is an input only. The remaining overlap consists of targets
+        # already scored in the previous window.
+        masked_targets = self.window_size - self.stride - 1 if offset else 0
+        return int(self.documents[doc]), offset, masked_targets
 
 
 class GPTDataset(MegatronDataset):
@@ -173,6 +226,8 @@ class GPTDataset(MegatronDataset):
         config (GPTDatasetConfig): The config
     """
 
+    dataset: IndexedDataset
+
     def __init__(
         self,
         indexed_dataset: IndexedDataset,
@@ -182,8 +237,17 @@ class GPTDataset(MegatronDataset):
         index_split: Split,
         config: GPTDatasetConfig,
     ) -> None:
+        use_windows = index_split == Split.valid and config.windowed_validation
         super().__init__(
-            indexed_dataset, dataset_path, indexed_indices, num_samples, index_split, config
+            indexed_dataset,
+            dataset_path,
+            indexed_indices,
+            num_samples,
+            index_split,
+            config,
+            extra_config_attributes=(
+                ("windowed_validation", "validation_window_overlap") if use_windows else ()
+            ),
         )
         self.masks_and_position_ids_are_cacheable = not any(
             [
@@ -197,9 +261,19 @@ class GPTDataset(MegatronDataset):
         self.cached_loss_mask = None
         self.cached_position_ids = None
 
-        self.document_index, self.sample_index, self.shuffle_index = (
-            self._build_document_sample_shuffle_indices()
-        )
+        self._validation_windows = None
+        if use_windows:
+            self._validation_windows = _ValidationWindows(
+                indexed_dataset.sequence_lengths, indexed_indices, config
+            )
+            if num_samples and not len(self._validation_windows):
+                raise ValueError(
+                    "Windowed validation requires a sequence with at least two tokens."
+                )
+        else:
+            self.document_index, self.sample_index, self.shuffle_index = (
+                self._build_document_sample_shuffle_indices()
+            )
 
     @staticmethod
     def numel_low_level_dataset(low_level_dataset: IndexedDataset) -> int:
@@ -256,6 +330,8 @@ class GPTDataset(MegatronDataset):
         Returns:
             int: The length of the dataset
         """
+        if self._validation_windows is not None:
+            return len(self._validation_windows) if self.num_samples is None else self.num_samples
         if self.config.defer_npy_index_mmap:
             # NOTE(asolergi-nv): We need the number of samples of every GPTDataset to build/hit the BlendedDataset cache # pylint: disable=C0301
             # NOTE(asolergi-nv): Uses logic from megatron/core/datasets/helpers.cpp::build_sample_idx to compute the number of samples # pylint: disable=C0301
@@ -288,11 +364,26 @@ class GPTDataset(MegatronDataset):
         Returns:
             Dict[str, torch.Tensor]: The sample information wrapped in a dictionary
         """
-        if idx is None:
-            # Batch padding sequence so the index does not matter
-            text, _, document_lengths = self._query_document_sample_shuffle_indices(0)
+        sample_idx = 0 if idx is None else idx
+        masked_targets = 0
+        if self._validation_windows is not None:
+            if sample_idx < 0:
+                sample_idx += len(self)
+            if not 0 <= sample_idx < len(self):
+                raise IndexError(idx)
+            doc, offset, masked_targets = self._validation_windows.locate(sample_idx)
+            length = min(
+                self.config.sequence_length, int(self.dataset.sequence_lengths[doc]) - offset
+            )
+            text = numpy.full(
+                self.config.sequence_length + self.config.add_extra_token_to_sequence,
+                self._pad_token_id,
+                dtype=numpy.int64,
+            )
+            text[:length] = self.dataset.get(doc, offset=offset, length=length)
+            document_lengths = [length]
         else:
-            text, _, document_lengths = self._query_document_sample_shuffle_indices(idx)
+            text, _, document_lengths = self._query_document_sample_shuffle_indices(sample_idx)
 
         text = torch.from_numpy(text).long()
         if self.config.add_extra_token_to_sequence:
@@ -327,6 +418,9 @@ class GPTDataset(MegatronDataset):
             attention_mask = self.cached_attention_mask
             loss_mask = self.cached_loss_mask.clone()
             position_ids = self.cached_position_ids
+
+        if masked_targets:
+            loss_mask[:masked_targets] = 0.0
 
         # For padded sequences, mask the loss
         loss_mask[labels == self._pad_token_id] = 0.0

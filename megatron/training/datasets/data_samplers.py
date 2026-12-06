@@ -49,6 +49,12 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     # Empty split (e.g. valid/test when --eval-iters 0): return null loader
     try:
         if len(dataset) == 0:
+            if (
+                getattr(dataset, 'index_split', None) == Split.valid
+                and getattr(getattr(dataset, 'config', None), 'windowed_validation', False)
+                and getattr(dataset, 'num_samples', None) is None
+            ):
+                raise ValueError("Windowed validation requires a sequence with at least two tokens.")
             return None
     except TypeError:
         pass
@@ -75,10 +81,14 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     micro_batch_size = cfg.validation.eval_micro_batch_size if is_eval else cfg.train.micro_batch_size
 
     if split == Split.valid and cfg.validation.full_validation:
+        windowed = getattr(getattr(dataset, 'config', None), 'windowed_validation', False)
         batch_sampler = MegatronFullValidationSampler(
             total_samples=len(dataset),
             data_parallel_rank=mpu.get_data_parallel_rank(),
-            data_parallel_size=mpu.get_data_parallel_world_size())
+            data_parallel_size=mpu.get_data_parallel_world_size(),
+            micro_batch_size=micro_batch_size if windowed else 1,
+            global_batch_size=cfg.validation.eval_global_batch_size if windowed else None,
+        )
     elif dataloader_type == 'single':
         # Packing schedulers consume one microbatch at a time and form
         # global/DCP batches themselves.
@@ -207,46 +217,43 @@ class MegatronPretrainingSampler:
             yield batch[start_idx:end_idx]
 
 class MegatronFullValidationSampler:
-    """Sampler for full validation that handles small datasets gracefully.
+    """Shard a validation pass, optionally padding its last global batch with masked rows."""
 
-    This sampler is designed for validation datasets that may be smaller than
-    data_parallel_size * micro_batch_size. It uses micro_batch_size=1 to minimize
-    the samples needed per batch and properly handles partial batches where some
-    ranks may not have data.
-    """
-
-    def __init__(self, total_samples, data_parallel_rank, data_parallel_size):
+    def __init__(
+        self,
+        total_samples: int,
+        data_parallel_rank: int,
+        data_parallel_size: int,
+        *,
+        micro_batch_size: int = 1,
+        global_batch_size: int | None = None,
+    ):
         self.total_samples = total_samples
         self.data_parallel_rank = data_parallel_rank
         self.data_parallel_size = data_parallel_size
-        self.micro_batch_size = 1  # Always use 1 for small dataset support
-
-        # Sanity checks
-        assert self.total_samples > 0, f'no sample to consume: {self.total_samples}'
-        assert data_parallel_size > 0
-        assert self.data_parallel_rank < data_parallel_size, \
-            f'data_parallel_rank should be smaller than data size: {self.data_parallel_rank}, {data_parallel_size}'
+        assert total_samples > 0 and 0 <= data_parallel_rank < data_parallel_size
+        assert micro_batch_size > 0
+        self.micro_batch_size = micro_batch_size
+        stride = micro_batch_size * data_parallel_size
+        stop = total_samples
+        self.num_global_batches = None
+        if global_batch_size is not None:
+            assert global_batch_size > 0 and global_batch_size % stride == 0
+            self.num_global_batches = (total_samples + global_batch_size - 1) // global_batch_size
+            stop = self.num_global_batches * global_batch_size
+        self.batch_starts = range(data_parallel_rank * micro_batch_size, stop, stride)
 
     def __len__(self):
         """Returns the number of batches this rank will yield."""
-        # Each batch takes data_parallel_size samples (1 per rank)
-        # This rank gets samples at indices: data_parallel_rank, data_parallel_rank + data_parallel_size, ...
-        num_batches = 0
-        for batch_idx in range(0, self.total_samples, self.data_parallel_size):
-            # Check if this rank has data in this batch
-            sample_idx = batch_idx + self.data_parallel_rank
-            if sample_idx < self.total_samples:
-                num_batches += 1
-        return num_batches
+        return len(self.batch_starts)
 
     def __iter__(self):
         """Yield batches for this data parallel rank."""
-        for batch_idx in range(0, self.total_samples, self.data_parallel_size):
-            # Check if this rank has data in this batch
-            sample_idx = batch_idx + self.data_parallel_rank
-            if sample_idx < self.total_samples:
-                # Yield a batch with a single sample index for this rank
-                yield [sample_idx]
+        for start in self.batch_starts:
+            yield [
+                idx if idx < self.total_samples else None
+                for idx in range(start, start + self.micro_batch_size)
+            ]
 
 
 class RandomSeedDataset(Dataset):

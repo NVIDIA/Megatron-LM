@@ -12,8 +12,9 @@ import numpy
 import torch
 
 from megatron.core.datasets.blended_megatron_dataset_config import BlendedMegatronDatasetConfig
+from megatron.core.datasets.gpt_dataset import GPTDataset
 from megatron.core.datasets.megatron_dataset import MegatronDataset
-from megatron.core.datasets.utils import normalize
+from megatron.core.datasets.utils import Split, normalize
 from megatron.core.safe_globals import safe_numpy_load
 from megatron.core.utils import log_single_rank
 
@@ -50,6 +51,21 @@ class BlendedDataset(torch.utils.data.Dataset):
         assert len(datasets) < 32767
         assert all(map(lambda _: type(_) == type(datasets[0]), datasets))
         assert all(map(lambda _: _.index_split == datasets[0].index_split, datasets))
+        natural_window_weights = (
+            datasets[0].index_split == Split.valid
+            and getattr(config, "windowed_validation", False)
+            and isinstance(weights[0], int)
+        )
+        if natural_window_weights and 0 in weights:
+            # An unweighted blend uses sample counts as weights. An entire source can be
+            # empty after skipping sequences with no next-token target.
+            included = [i for i, weight in enumerate(weights) if weight != 0]
+            if not included:
+                raise ValueError(
+                    "Windowed validation requires a sequence with at least two tokens."
+                )
+            datasets = [datasets[i] for i in included]
+            weights = [weights[i] for i in included]
         assert all(map(lambda _: _ > 0, weights))
         assert all(map(lambda _: type(_) == type(weights[0]), weights))
         if size is None and isinstance(weights[0], float):
@@ -61,7 +77,9 @@ class BlendedDataset(torch.utils.data.Dataset):
                 logger, logging.WARNING, f"Building a BlendedDataset for a single MegatronDataset"
             )
 
-        if size is not None:
+        # For repeated natural blends, cache a single exhaustive pass and cycle through it.
+        self._repeat_windows = natural_window_weights and size is not None and size > sum(weights)
+        if size is not None and not self._repeat_windows:
             weights = normalize(weights)
 
         self.datasets = datasets
@@ -87,6 +105,8 @@ class BlendedDataset(torch.utils.data.Dataset):
         self.dataset_index, self.dataset_sample_index = self._build_indices()
 
     def __len__(self) -> int:
+        if self._repeat_windows and self.size is not None:
+            return self.size
         if self.config.defer_npy_index_mmap:
             size = sum(self.weights)
             if self.size is not None:
@@ -95,7 +115,13 @@ class BlendedDataset(torch.utils.data.Dataset):
 
         return self.dataset_index.shape[0]
 
-    def __getitem__(self, idx: int) -> Dict[str, Union[int, numpy.ndarray]]:
+    def __getitem__(self, idx: Optional[int]) -> Dict[str, Union[int, numpy.ndarray]]:
+        if idx is None:
+            # Delegate batch padding to a constituent GPT dataset for a zero-loss sample.
+            dataset = self.datasets[0]
+            if not isinstance(dataset, GPTDataset):
+                raise TypeError("Only GPT datasets support masked padding rows.")
+            return {"dataset_id": 0, **dataset[None]}
         if self.dataset_index is None:
             self.dataset_index = safe_numpy_load(
                 self.path_to_dataset_index, allow_pickle=True, mmap_mode="r"
@@ -104,6 +130,12 @@ class BlendedDataset(torch.utils.data.Dataset):
                 self.path_to_dataset_sample_index, allow_pickle=True, mmap_mode="r"
             )
 
+        if self._repeat_windows:
+            if idx < 0:
+                idx += len(self)
+            if not 0 <= idx < len(self):
+                raise IndexError(idx)
+            idx %= len(self.dataset_index)
         dataset_id = self.dataset_index[idx]
         dataset_sample_id = self.dataset_sample_index[idx]
         return {"dataset_id": dataset_id, **self.datasets[dataset_id][dataset_sample_id]}
@@ -166,7 +198,7 @@ class BlendedDataset(torch.utils.data.Dataset):
             t_beg = time.time()
             from megatron.core.datasets import helpers
 
-            if self.size is not None:
+            if self.size is not None and not self._repeat_windows:
                 dataset_index = numpy.zeros(self.size, dtype=numpy.int16)
                 dataset_sample_index = numpy.zeros(self.size, dtype=numpy.int64)
                 helpers.build_blending_indices(
