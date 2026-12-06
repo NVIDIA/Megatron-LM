@@ -36,10 +36,12 @@ from megatron.training.checkpointing import (
     check_checkpoint_args,
     get_checkpoint_tracker_filename,
     get_checkpoint_version,
+    get_load_checkpoint_path,
     load_args_from_checkpoint,
     load_checkpoint,
     maybe_save_dataloader_state,
     read_metadata,
+    resolve_checkpoint_load_dir,
     save_checkpoint,
     set_checkpoint_version,
 )
@@ -2430,3 +2432,95 @@ def test_the_fsdp_dtensor_reader_follows_the_train_state_tracker(
     with pytest.raises(StopAtTheReader):
         load_checkpoint([object()], None, None, restore_training_state=True)
     assert readers == [wanted]
+
+
+@pytest.mark.parametrize(
+    "tracker_kind, tracker_value, ckpt_step, directory",
+    [
+        ("text", "123", 0, "iter_0000000"),
+        ("text", "corrupted-tracker", 7, "iter_0000007"),
+        ("train_state", (123, True), 7, "iter_0000007"),
+    ],
+)
+def test_explicit_ckpt_step_skips_trackers(
+    tmp_path, monkeypatch, tracker_kind, tracker_value, ckpt_step, directory
+):
+    """Explicit --ckpt-step selects the requested iteration, clears release, and bypasses tracker
+    reads (including corrupted trackers and TrainState broadcasts)."""
+    if tracker_kind == "text":
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text(tracker_value)
+    else:
+        iteration, release = tracker_value
+        torch.save(
+            TrainState(iteration=iteration, release=release).state_dict(),
+            get_checkpoint_train_state_filename(str(tmp_path), prefix="latest"),
+        )
+    monkeypatch.setattr(
+        checkpointing,
+        "read_train_state",
+        mock.Mock(side_effect=AssertionError("read_train_state should not be called")),
+    )
+    monkeypatch.setattr(
+        checkpointing,
+        "read_metadata",
+        mock.Mock(side_effect=AssertionError("read_metadata should not be called")),
+    )
+
+    checkpoint = CheckpointConfig(load=str(tmp_path), ckpt_step=ckpt_step)
+    assert get_load_checkpoint_path(str(tmp_path), checkpoint) == str(tmp_path / directory)
+
+
+def test_explicit_ckpt_step_base_checkpoint_selection(
+    tmp_path, create_args, run_config, monkeypatch
+):
+    """Explicit --ckpt-step skips non-persistent discovery and handles load_dir=None, while
+    ckpt_step=None keeps newer non-persistent checkpoints."""
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("release")
+    checkpoint_file = tmp_path / "iter_0000000" / "mp_rank_00" / "model_optim_rng.pt"
+    checkpoint_file.parent.mkdir(parents=True)
+    torch.save({"iteration": 0}, checkpoint_file)
+
+    find_non_persistent = mock.Mock(return_value=200)
+    load_non_persistent = mock.Mock()
+    monkeypatch.setattr(checkpointing, "_get_non_persistent_iteration", find_non_persistent)
+    monkeypatch.setattr(checkpointing, "_load_non_persistent_base_checkpoint", load_non_persistent)
+
+    run_config.checkpoint.ckpt_step = 0
+    state, path, release, ckpt_type = _load_base_checkpoint(
+        tmp_path, create_args, rank0=True, checkpoint=run_config.checkpoint
+    )
+    assert (state["iteration"], path, release, ckpt_type) == (
+        0,
+        str(checkpoint_file),
+        False,
+        CheckpointType.LEGACY,
+    )
+    find_non_persistent.assert_not_called()
+
+    assert _load_base_checkpoint(
+        None, create_args, rank0=True, checkpoint=run_config.checkpoint
+    ) == (None, "", False, None)
+
+    run_config.checkpoint.ckpt_step = None
+    assert (
+        _load_base_checkpoint(tmp_path, create_args, rank0=True, checkpoint=run_config.checkpoint)
+        is load_non_persistent.return_value
+    )
+    assert load_non_persistent.call_args.args[4] == 200
+
+
+@pytest.mark.parametrize("ckpt_step", [None, 0, 7])
+def test_resolve_checkpoint_load_dir_respects_explicit_ckpt_step(tmp_path, ckpt_step):
+    """A missing tracker under --load must not redirect an explicit --ckpt-step to
+    --pretrained-checkpoint, while load_dir=None still falls back."""
+    run_dir = tmp_path / "run"
+    pretrained_dir = tmp_path / "pretrained"
+    pretrained_dir.mkdir()
+    (pretrained_dir / "latest_checkpointed_iteration.txt").write_text("123")
+
+    checkpoint = CheckpointConfig(
+        load=str(run_dir), pretrained_checkpoint=str(pretrained_dir), ckpt_step=ckpt_step
+    )
+    expected = str(pretrained_dir) if ckpt_step is None else str(run_dir)
+    assert resolve_checkpoint_load_dir(checkpoint) == (expected, ckpt_step is None)
+    assert resolve_checkpoint_load_dir(checkpoint, load_dir=None) == (str(pretrained_dir), True)
