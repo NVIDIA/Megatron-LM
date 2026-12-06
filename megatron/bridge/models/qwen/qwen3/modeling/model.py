@@ -53,12 +53,14 @@ from megatron.core.extensions.transformer_engine import (
     TENorm,
     TERowParallelLinear,
 )
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.vision.vit_layer_specs import get_vit_layer_with_transformer_engine_spec
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import is_pp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.vocab_utils import calculate_padded_vocab_size
 
 
@@ -155,10 +157,45 @@ def _split_if_full_sequence(
     return split_data_cp_rank(val, cp_size, seq_dim, cp_rank), True
 
 
+def _get_language_model_cp_layout(
+    language_model: torch.nn.Module | None, config: TransformerConfig, *, cp_size: int
+) -> str:
+    """Return the CP layout in which the language model takes its input sequence.
+
+    A ``HybridModel`` takes its input in ``linear_cp_layout``, its boundary layout, and moves
+    the hidden states of each attention layer into ``attention_cp_layout``. The per-token MRoPE
+    angles this model passes to it are not moved, so under CP the two layouts must be the same.
+    A GPT language model reads MCore's zigzag shards.
+
+    Raises:
+        ValueError: If a Hybrid language model under CP has different linear and attention CP
+            layouts.
+    """
+    if cp_size <= 1 or not isinstance(language_model, HybridModel):
+        return "zigzag"
+    if config.attention_cp_layout != config.linear_cp_layout:
+        raise ValueError(
+            "A Hybrid Qwen3-VL language model under context parallelism needs "
+            "attention_cp_layout equal to linear_cp_layout, got "
+            f"{config.attention_cp_layout!r} and {config.linear_cp_layout!r}: the MRoPE angles "
+            "stay in the linear layout."
+        )
+    return config.linear_cp_layout
+
+
 def _is_packed_input_pre_sharded(
-    input_ids: torch.Tensor | None, packed_seq_params: PackedSeqParams | None, *, cp_size: int
+    input_ids: torch.Tensor | None,
+    packed_seq_params: PackedSeqParams | None,
+    *,
+    cp_size: int,
+    cp_layout: str = "zigzag",
 ) -> bool:
-    """Return whether a THD input already uses MCore's zigzag CP layout."""
+    """Return whether a THD input is already this rank's shard in ``cp_layout``.
+
+    A zigzag shard holds two chunks of every packed sequence (MCore's zigzag CP layout). A
+    contiguous shard is one slice of ``total_tokens / cp_size`` tokens of the packed row, as
+    ``get_batch_on_this_cp_rank(..., use_contiguous_cp=True)`` makes it.
+    """
     if (
         input_ids is None
         or packed_seq_params is None
@@ -182,6 +219,8 @@ def _is_packed_input_pre_sharded(
         return False
     if int(physical_cu_seqlens[0].item()) != 0:
         raise ValueError("Pre-sharded packed CP metadata must start at token offset 0.")
+    if cp_layout == "contiguous":
+        return True
 
     chunk_count = 2 * cp_size
     segment_lengths = physical_cu_seqlens[1:] - physical_cu_seqlens[:-1]
@@ -199,13 +238,16 @@ def _get_cp_local_vision_embed_indices(
     vision_embed_count: int,
     cp_group: torch.distributed.ProcessGroup,
     embed_device: torch.device,
+    cp_layout: str = "zigzag",
 ) -> torch.Tensor:
     """Map full-sequence vision embeddings to one pre-sharded CP rank.
 
-    The local THD row contains two chunks from each packed segment: chunk
-    ``cp_rank`` and chunk ``2 * cp_size - 1 - cp_rank``. Gathering only the
-    per-chunk vision-token counts reconstructs offsets into the full, natural
-    vision-embedding order without communicating token IDs.
+    In the zigzag layout, the local THD row contains two chunks from each packed
+    segment: chunk ``cp_rank`` and chunk ``2 * cp_size - 1 - cp_rank``. Gathering
+    only the per-chunk vision-token counts reconstructs offsets into the full,
+    natural vision-embedding order without communicating token IDs. In the
+    contiguous layout, the rank holds the vision tokens that follow those of the
+    ranks before it, so one gathered count per rank gives its range.
     """
     _, physical_cu_seqlens = get_packed_seq_q_cu_seqlens(packed_seq_params)
     if not isinstance(physical_cu_seqlens, torch.Tensor):
@@ -222,6 +264,21 @@ def _get_cp_local_vision_embed_indices(
     if local_vision_mask.numel() != expected_local_tokens:
         raise ValueError(
             "Pre-sharded packed CP vision mask length does not match the global packed-sequence metadata."
+        )
+
+    if cp_layout == "contiguous":
+        local_count = local_vision_mask.sum().reshape(1)
+        gathered_rank_counts = [torch.empty_like(local_count) for _ in range(cp_size)]
+        torch.distributed.all_gather(gathered_rank_counts, local_count, group=cp_group)
+        rank_counts = torch.cat(gathered_rank_counts).tolist()
+        if sum(rank_counts) != vision_embed_count:
+            raise ValueError(
+                f"Packed CP ranks contain {sum(rank_counts)} vision tokens, but the vision encoder "
+                f"produced {vision_embed_count} embeddings."
+            )
+        start = sum(rank_counts[:cp_rank])
+        return torch.arange(
+            start, start + rank_counts[cp_rank], dtype=torch.long, device=embed_device
         )
 
     segment_count = len(cu_seqlens) - 1
@@ -667,9 +724,18 @@ class Qwen3VLModel(MegatronModule):
             and input_ids.dim() == 2
             and (input_ids.size(0) > 1 or (attention_mask is not None and position_ids is None))
         )
+        cp_layout = _get_language_model_cp_layout(self.language_model, self.config, cp_size=cp_size)
         packed_input_pre_sharded = _is_packed_input_pre_sharded(
-            input_ids, packed_seq_params, cp_size=cp_size
+            input_ids, packed_seq_params, cp_size=cp_size, cp_layout=cp_layout
         )
+        if cp_layout == "contiguous" and input_ids is not None and not packed_input_pre_sharded:
+            # The model's own CP split below is MCore's zigzag one, which the language model
+            # would misread.
+            raise ValueError(
+                "A language model with contiguous CP layout takes a packed THD input already "
+                "split into this rank's contiguous shard, such as "
+                "get_batch_on_this_cp_rank(..., use_contiguous_cp=True) makes."
+            )
         if packed_input_pre_sharded and position_ids is None:
             raise ValueError(
                 "Pre-sharded packed CP inputs require explicit rank-local 3D MRoPE position_ids."
@@ -710,6 +776,11 @@ class Qwen3VLModel(MegatronModule):
             if padding_mask is not None:
                 if packed_cp_index is not None:
                     padding_mask = _select_sequence(padding_mask, packed_cp_index, seq_dim=1)
+                elif packed_input_pre_sharded and cp_layout == "contiguous":
+                    local_tokens = packed_total_tokens // cp_size
+                    padding_mask = padding_mask[
+                        :, cp_rank * local_tokens : (cp_rank + 1) * local_tokens
+                    ]
                 elif packed_input_pre_sharded:
                     padding_mask = _select_sequence(
                         padding_mask,
@@ -836,6 +907,7 @@ class Qwen3VLModel(MegatronModule):
                         vision_embed_count=vision_embeds.size(0),
                         cp_group=self.pg_collection.cp,
                         embed_device=vision_embeds.device,
+                        cp_layout=cp_layout,
                     )
                     vision_embeds = vision_embeds.index_select(0, vision_embed_indices)
                     if deepstack_feature_lists is not None:
