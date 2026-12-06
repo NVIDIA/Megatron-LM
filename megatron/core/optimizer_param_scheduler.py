@@ -421,6 +421,9 @@ class OptimizerParamScheduler:
         if self.step_lr_rescale_schedule:
             state_dict["step_lr_rescale_schedule"] = self.step_lr_rescale_schedule
             state_dict["step_lr_rescale_warmup_samples"] = self.step_lr_rescale_warmup_samples
+        if self.lr_decay_style == "WSD":
+            state_dict["wsd_decay_steps"] = self.wsd_decay_steps
+            state_dict["lr_wsd_decay_style"] = self.lr_wsd_decay_style
         return state_dict
 
     def _check_and_set(self, cls_value: Any, sd_value: Any, name: str) -> Any:
@@ -490,6 +493,15 @@ class OptimizerParamScheduler:
         self.lr_decay_style = self._check_and_set(
             self.lr_decay_style, lr_decay_style_, 'learning rate decay style'
         )
+
+        if "wsd_decay_steps" in state_dict:
+            self.wsd_decay_steps = self._check_and_set(
+                self.wsd_decay_steps, state_dict["wsd_decay_steps"], "WSD decay steps"
+            )
+        if "lr_wsd_decay_style" in state_dict:
+            self.lr_wsd_decay_style = self._check_and_set(
+                self.lr_wsd_decay_style, state_dict["lr_wsd_decay_style"], "WSD decay style"
+            )
 
         if "step_lr_rescale_schedule" in state_dict:
             checkpoint_schedule = tuple(
