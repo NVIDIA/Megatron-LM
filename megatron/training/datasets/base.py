@@ -1,0 +1,57 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# DatasetBuildContext adapted from NVIDIA-NeMo/Megatron-Bridge, Apache-2.0.
+# Source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c0d0e9aed1c15cbcf44d53eca6ba6c5d0dec2a0c/src/megatron/bridge/data/base.py
+
+"""Dataset-only contracts for pipelines outside the indexed GPT dataset builder."""
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class DatasetBuildContext:
+    """Runtime inputs; none of these are serialized as dataset settings."""
+
+    train_samples: int
+    valid_samples: int
+    test_samples: int
+    tokenizer: Any = None
+    pg_collection: Any = None
+    dataloader: Any = None
+    micro_batch_size: int | None = None
+
+
+class DatasetConfig(ABC):
+    """Dataset settings and capabilities, separate from the native DataloaderConfig.
+
+    Implementations own source preparation and collation. The data container owns
+    loader compatibility checks; the run container owns model/data consistency.
+    """
+
+    allowed_dataloader_types = ("single", "cyclic", "batch", "external")
+    requires_drop_last = False
+    is_sft = False
+    has_cu_seqlens = False
+    creates_attention_mask = False
+    yields_unpacked_samples = False
+
+    @property
+    @abstractmethod
+    def sequence_length(self) -> int:
+        """Maximum output width used for model buffers and token accounting."""
+
+    @abstractmethod
+    def validate(self) -> None:
+        """Check dataset settings without changing them or creating runtime assets."""
+
+    def finalize(self) -> None:
+        """Resolve dataset-local defaults after recipe overrides."""
+
+    def collate_batch(self, dataset: Any, samples: list) -> Any:
+        """Collate using the dataset's runtime collator."""
+        return dataset.collate_fn(samples)
+
+    @abstractmethod
+    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
+        """Build train, validation and test datasets (or external loaders)."""
