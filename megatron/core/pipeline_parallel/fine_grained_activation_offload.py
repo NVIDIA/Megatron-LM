@@ -1258,10 +1258,25 @@ class ChunkOffloadHandler:
             return tensor_tag
         debug_rank(f"--------tensor_pop {tensor_tag}")
         group_id, idx = tensor_tag
-        tensor = self.offload_groups[group_id - 1].pop_tensor(tensor_tag)
+        group = self.offload_groups[group_id - 1]
+        tensor = group.pop_tensor(tensor_tag)
+        # Resolve intra-group deduplicated alias if bulk_reload_group did not run first.
+        if isinstance(tensor, tuple) and len(tensor) == 2 and tensor[0] == "alias":
+            first_tag = tensor[1]
+            shared = getattr(group, "_shared_reloaded", None)
+            if shared is not None and first_tag in shared:
+                tensor = shared[first_tag]
+            else:
+                target = group._tensors.get(first_tag)
+                if isinstance(target, tuple):
+                    target = self.reload(target)
+                    group.push_tensor(first_tag, target)
+                tensor = target
         # If tensor is offloaded (stored as tuple), reload it
-        if isinstance(tensor, tuple):
+        elif isinstance(tensor, tuple):
             tensor = self.reload(tensor)
+            if tensor_tag in getattr(group, "_alias_targets", ()):
+                group._shared_reloaded[tensor_tag] = tensor
         debug_rank(f"--------tensor_pop {tensor.shape}")
         return tensor
 
@@ -1295,8 +1310,26 @@ class ChunkOffloadHandler:
         with torch.cuda.stream(self.d2h_stream):
             if self.is_warmup:
                 self._collect_offload_info(group_to_offload)
-            for tensor_tag, tensor_on_device in group_to_offload._tensors.items():
+            dedup_first_tag = {}
+            group_to_offload._alias_targets = set()
+            group_to_offload._shared_reloaded = {}
+            for tensor_tag, tensor_on_device in list(group_to_offload._tensors.items()):
                 if self.tensor_need_offloading_checker(tensor_on_device):
+                    storage = tensor_on_device.untyped_storage()
+                    dedup_key = (
+                        tensor_on_device.device,
+                        storage.data_ptr(),
+                        storage.nbytes(),
+                        tensor_on_device.dtype,
+                        tuple(tensor_on_device.shape),
+                        tuple(tensor_on_device.stride()),
+                        tensor_on_device.storage_offset(),
+                    )
+                    first_tag = dedup_first_tag.get(dedup_key)
+                    if first_tag is not None:
+                        group_to_offload._alias_targets.add(first_tag)
+                        group_to_offload.push_tensor(tensor_tag, ("alias", first_tag))
+                        continue
                     state = self.offload(
                         tensor_on_device,
                         use_cpu_pool=group_to_offload.use_cpu_pool,
@@ -1310,6 +1343,7 @@ class ChunkOffloadHandler:
                         # producer's stream may reuse the memory before this copy reads it.
                         group_to_offload.hold_offload_source(tensor_on_device)
                     group_to_offload.push_tensor(tensor_tag, state)
+                    dedup_first_tag[dedup_key] = tensor_tag
             group_to_offload.record_offload_event(self.d2h_stream)
         if group_to_offload._unrecorded_sources and not (
             is_graph_capturing() or torch.cuda.is_current_stream_capturing()
@@ -1407,16 +1441,20 @@ class ChunkOffloadHandler:
         nvtx_msg = "activation reloading " + group_to_reload._name
         nvtx_range_push(nvtx_msg)
         consumer_stream = torch.cuda.current_stream()
-        staged = [
-            (tensor_tag, state, self._allocate_reload_buffer(state))
-            for tensor_tag, state in group_to_reload._tensors.items()
-            if isinstance(state, tuple)  # only tensors that were offloaded
-        ]
+        aliases = []
+        staged = []
+        for tensor_tag, state in list(group_to_reload._tensors.items()):
+            if isinstance(state, tuple):
+                if len(state) == 2 and state[0] == "alias":
+                    aliases.append((tensor_tag, state[1]))
+                else:
+                    staged.append((tensor_tag, state, self._allocate_reload_buffer(state)))
         self.h2d_stream.wait_stream(consumer_stream)
         if not is_graph_capturing():
             # The offload event is recorded outside the graph; under capture the H2D stream is
             # already ordered behind the capturing stream (on_group_start_backward).
             group_to_reload.wait_offload_event(self.h2d_stream)
+        reloaded = {}
         with torch.cuda.stream(self.h2d_stream):
             for tensor_tag, state, gpu_tensor in staged:
                 recovered_tensor = self.reload(
@@ -1424,6 +1462,9 @@ class ChunkOffloadHandler:
                 )
                 debug_rank(f"----recovered_tensor {recovered_tensor.shape}")
                 group_to_reload.push_tensor(tensor_tag, recovered_tensor)
+                reloaded[tensor_tag] = recovered_tensor
+            for alias_tag, first_tag in aliases:
+                group_to_reload.push_tensor(alias_tag, reloaded[first_tag])
             group_to_reload.record_reload_event(self.h2d_stream)
         # The copies are complete before the consumer can see the reloaded tensors. Outside
         # capture, the consumer stream waits for them before the held sources are dropped;
