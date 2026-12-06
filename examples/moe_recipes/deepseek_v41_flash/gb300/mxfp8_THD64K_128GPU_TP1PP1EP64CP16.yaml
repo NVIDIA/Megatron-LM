@@ -5,32 +5,33 @@
 # (logical blocks 1 and 14, 128 symmetric row shards independent of MoE EP64).
 # Run from the repository root so relative companion paths resolve.
 #
-# Measured Performance (unprofiled 50-iter mock-data run, forced balanced routing):
+# Measured Performance (unprofiled mock-data run, forced balanced routing):
 #   Cluster / Scale : 128x GB300 (32 nodes x 4 GPUs, 2x NVL72, --segment=16)
 #   Parallelism     : TP1 / PP1 / EP64 / CP16 / ETP1 (DP8, Engram 128-way row-sharded)
 #   Batch / Context : MBS=1, GBS=256 (32 microbatches/DP), SL=65536 (THD packed, 4096 tok/rank)
-#   Source Commit   : d8d5cd83e5de44fb4b929226c75680b022418305 (branch dsv41)
-#   Validity        : 50/50 iters completed, 0 skipped, 0 NaN; iter 1 init/compile = 281.58 s,
-#                     iter 2 full-CG capture = 58.94 s.
+#   Source Commit   : 6e0f0f18b110c63b19aa756f95f20ec425a3e4bb (branch dsv41)
+#   Optimizations   : moe_megakernel_backend=cutemok (zero_unrouted_router_grads=False),
+#                     muon_use_syrk=true, mhc selective recompute disabled
+#                     (log_memory_interval=1 and manual_gc_interval=10 kept unchanged).
+#   Validity        : 40/50 iters completed, 0 skipped, 0 NaN; iter 1 init/CuTe-DSL JIT
+#                     compile = 1192.33 s, iter 2 full-CG capture = 61.16 s (iter 41 hit
+#                     transient cross-rack DP+CP all_to_all NCCL timeout; lm loss matches
+#                     prior mok baseline 12.79 -> 4.16e-5).
 #   Throughput      :
-#     - Iters  7-50 (n=44, all steady-state)   : median 826.9 TFLOP/s/GPU (17.055 s/step)
-#                                                mean   808.4 TFLOP/s/GPU (17.444 s/step)
-#                                                peak   833.4 TFLOP/s/GPU (16.922 s/step)
-#     - Iters 21-50 (n=30, post-warmup)        : median 828.0 TFLOP/s/GPU (17.033 s/step)
-#                                                mean   823.4 TFLOP/s/GPU (17.127 s/step)
-#     - Iters  7-50 clean (n=36, excl. GC/14-16): median 827.3 TFLOP/s/GPU (17.047 s/step)
-#   Peak Memory (max across ranks over 50 iters):
-#     - PyTorch allocated   : 209.04 GiB (214,061.9 MiB)
-#     - PyTorch reserved    : 214.84 GiB (219,994.0 MiB)
-#     - Total device memory : 247.81 GiB (253,757.2 MiB)
-#   Step Breakdown (companion nsys trace on same cluster/image/commit, ~17.35 s profiled
-#   with ~0.30-0.43 s profiling overhead):
-#     - Full-CG replay   : 93.2% (16.16 s wall; MoE/MoK/Router 37.1%, CSA2/Indexer/SWA 22.0%,
-#                          Attn proj 11.9%, mHC+recompute 10.8%, DDP AG/AR 8.4%,
-#                          LM-Head/Loss/Norm/Emb 3.9%, Pad/Misc 4.0%, Engram ~1.2% E2E incl.
-#                          direct critical path ~0.9% + SM contention + wkv DDP share)
-#     - Post-CG Optimizer:  4.5% (0.78 s; Muon NS 0.54 s, elem/cast 0.13 s, Engram Sinkhorn 0.02 s)
-#     - Host / Data prep :  2.2% (0.38 s; post-step logging/memory sync + pre-step prep)
+#     - Iters  7-40 (n=34, all steady-state)   : median 871.3 TFLOP/s/GPU (16.186 s/step)
+#                                                mean   862.1 TFLOP/s/GPU (16.395 s/step)
+#                                                peak   874.6 TFLOP/s/GPU (16.125 s/step)
+#     - Iters 21-40 (n=20, post-warmup)        : median 871.2 TFLOP/s/GPU (16.189 s/step)
+#                                                mean   868.4 TFLOP/s/GPU (16.242 s/step)
+#     - Iters  7-40 clean (n=31, excl. GC)     : median 871.5 TFLOP/s/GPU (16.183 s/step)
+#                                                mean   870.1 TFLOP/s/GPU (16.209 s/step)
+#     - Delta vs prior mok baseline (d8d5cd83e, 826.9 TFLOP/s median / 808.4 mean):
+#                                                +44.4 TFLOP/s (+5.4%) median,
+#                                                +53.7 TFLOP/s (+6.6%) mean.
+#   Peak Memory (max across ranks over 40 iters):
+#     - PyTorch allocated   : 221.15 GiB (226,453.3 MiB)
+#     - PyTorch reserved    : 226.99 GiB (232,436.0 MiB)
+#     - Total device memory : 259.82 GiB (266,051.2 MiB)
 
 DEPENDENCIES:
   pytorch_base_image: nvcr.io/nvidia/pytorch:26.09-py3
@@ -48,8 +49,9 @@ DEPENDENCIES:
     #   - fast-hadamard-xform  : e7706faf8d1c3b9f241e36860640ad1dac644ede
     #   - Emerging-Optimizers  : 6ea4840300b7a0baea01ae45e04c7cba71f8e665
     #   - FlashMLA (nv_dev)    : b7643bd54521f563b839b98289b5cd048c062ba2
-    #   - cudnn-frontend       : 98ff541b2aac13d94d17ec851c336381cd0060f7 (1.33.0)
-    #   - mixture-of-kittens   : b1a40ec182b93980bf3d5af2028d011db6706af4
+    #   - cudnn-frontend       : 433a7b6cbf153efb3683992254fa14a800e479c1 (1.35.0, develop w/ cudnn.moe_ep.cutemok;
+    #                            validated as Python overlay atop 98ff541b2aac13d94d17ec851c336381cd0060f7)
+    #   - mixture-of-kittens   : b1a40ec182b93980bf3d5af2028d011db6706af4 (optional; kept for mok fallback)
     #   - ntrace               : c2aee480b77bf048c93734995b86c9d25bfe6602 (0.2.0)
 
     FROM nvcr.io/nvidia/pytorch:26.09-py3 AS base
@@ -152,6 +154,7 @@ DEPENDENCIES:
     RUN pip install apache-tvm-ffi 'pybind11[global]' nanobind && \
         git clone --branch develop https://github.com/NVIDIA/cudnn-frontend.git && \
         cd cudnn-frontend && \
+        git checkout 433a7b6cbf153efb3683992254fa14a800e479c1 && \
         CXXFLAGS=-Wno-error=unused-parameter pip install --force-reinstall --no-deps --no-build-isolation .
 
     WORKDIR /opt/
@@ -340,10 +343,6 @@ ARGS:
   moe_grouped_gemm: true
   moe_permute_fusion: true
   moe_router_fusion: true
-  recompute_granularity: selective
-  recompute_modules:
-  - mhc
-  mhc_recompute_layer_num: 2
   cuda_graph_impl: full_iteration
   te_rng_tracker: true
   cuda_graph_warmup_steps: 1
@@ -387,6 +386,7 @@ ARGS:
   muon_momentum: 0.95
   muon_coefficient_type: deepseekv4
   muon_num_ns_steps: 10
+  muon_use_syrk: true
   muon_scale_mode: rms
   muon_extra_scale_factor: 0.18
   muon_scalar_optimizer: adam
@@ -408,7 +408,7 @@ ARGS:
   moe_router_padding_for_quantization: true
   dsa_kernel_backend: cudnn
   dsa_indexer_precision: mxfp8
-  moe_megakernel_backend: mok
+  moe_megakernel_backend: cutemok
   moe_megakernel_backend_config: '{"fwd_num_comm_sms":34,"bwd_num_comm_sms":34,"minibatch_size":8192,"macrobatch_size":32768,"schedule_capacity_multiplier":0.0625,"all_gather_top_experts_chunk_bytes":2048}'
   moe_hybridep_routing_map_mode: bool
   init_method_std: 0.02
