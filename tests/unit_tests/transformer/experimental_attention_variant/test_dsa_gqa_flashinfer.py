@@ -135,6 +135,19 @@ def initialize_distributed():
     Utils.initialize_distributed()
 
 
+@pytest.fixture(autouse=True)
+def default_deterministic_mode(monkeypatch):
+    """Run every test in the process default (non-deterministic) mode.
+
+    Importing ``tests.unit_tests.determinism.kernels`` turns deterministic mode on for the whole
+    process, and deterministic mode rejects NVFP4 index keys, so these tests must not inherit it
+    when both test packages run in one pytest process.
+    """
+    from megatron.core.tuning import policy as tuning_policy
+
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", None)
+
+
 def _rows_of(query_lengths, kv_lengths):
     """Each step row's request and causal key count."""
     requests, lengths = [], []
