@@ -1060,7 +1060,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         state_dict = {}
 
         # Extract 'step', for non-Apex/TE support.
-        if not HAVE_APEX_OR_TE:
+        if self.has_external_parameter_state:
+            step = self._common_group_step(inner_state_dict["param_groups"])
+        elif not HAVE_APEX_OR_TE:
             steps = list(set([s["step"].item() for s in inner_state_dict["state"].values()]))
             assert len(steps) == 1
             step = steps[0]
@@ -1087,7 +1089,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         state_dict['optimizer'] = {k: v for k, v in inner_state_dict.items() if k != "state"}
         for param_group in state_dict["optimizer"]["param_groups"]:
             del param_group["params"]
-            if not HAVE_APEX_OR_TE:
+            if not HAVE_APEX_OR_TE and step is not None:
                 # Native PyTorch param group requires step (i.e., iteration).
                 param_group["step"] = step
             elif (
@@ -1145,7 +1147,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.optimizer.load_state_dict(state_dict)
             return
 
-        if len(self.optimizer.state) == 0:
+        if self.has_external_parameter_state and not state_dict:
+            return
+
+        if len(self.optimizer.state) == 0 and not self.has_external_parameter_state:
             if isinstance(self.optimizer, HybridDeviceOptimizer):
                 self.optimizer.dummy_step()
 
@@ -1186,57 +1191,64 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         # Allocate or retrieve optimizer state (i.e., tensors).
         if len(self.optimizer.state) == 0:
-            # Allocate empty optimizer state if not previously initialized.
-            # - If len(self.optimizer.state) == 0, this means that the optimizer
-            #   state has not been previously initialized. Once it has been
-            #   initialized, we skip this code block to avoid reallocating
-            #   empty tensors (i.e., torch.empty), which in turn reduces memory
-            #   fragmentation.
-            # - Real data is overwritten during load_parameter_state().
-            state_dict_state = []
-            for gbuf_range_maps in self.gbuf_ranges:
-                for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
-                    for gbuf_range_map in gbuf_range_map_for_all_buckets:
-                        for model_param, param_range_map in gbuf_range_map["param_map"].items():
+            if self.has_external_parameter_state:
+                # External/file-backed optimizers stream parameter state directly from
+                # storage and must not pre-allocate full GPU shard tensors here.
+                state_dict_state = {}
+            else:
+                # Allocate empty optimizer state if not previously initialized.
+                # - If len(self.optimizer.state) == 0, this means that the optimizer
+                #   state has not been previously initialized. Once it has been
+                #   initialized, we skip this code block to avoid reallocating
+                #   empty tensors (i.e., torch.empty), which in turn reduces memory
+                #   fragmentation.
+                # - Real data is overwritten during load_parameter_state().
+                state_dict_state = []
+                for gbuf_range_maps in self.gbuf_ranges:
+                    for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
+                        for gbuf_range_map in gbuf_range_map_for_all_buckets:
+                            for model_param, param_range_map in gbuf_range_map["param_map"].items():
 
-                            # Get parameter ordering information (see method docstring
-                            # for details).
-                            group_index, group_order = self.model_param_group_index_map[model_param]
-                            state_order = inner_state_dict["param_groups"][group_index]["params"][
-                                group_order
-                            ]
+                                # Get parameter ordering information (see method docstring
+                                # for details).
+                                group_index, group_order = self.model_param_group_index_map[
+                                    model_param
+                                ]
+                                state_order = inner_state_dict["param_groups"][group_index][
+                                    "params"
+                                ][group_order]
 
-                            # Allocate dummy tensors.
-                            numel = len(param_range_map["gbuf_world"])
-                            init_shard = lambda dtype=torch.float32: torch.empty(
-                                (numel,), dtype=dtype, device=torch.cuda.current_device()
-                            )
+                                # Allocate dummy tensors.
+                                numel = len(param_range_map["gbuf_world"])
+                                init_shard = lambda dtype=torch.float32: torch.empty(
+                                    (numel,), dtype=dtype, device=torch.cuda.current_device()
+                                )
 
-                            # For precision_aware_optimizer, the empty tensors should also be
-                            #  initialized with the correct dtype.
-                            tensors = {
-                                key: init_shard(self._get_state_key_dtype(key))
-                                for key in self.optimizer_state_keys
-                            }
-                            if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-                                if self.config.store_param_remainders and self.config.bf16:
-                                    tensors["master_param"] = init_shard(torch.int16)
-                                else:
-                                    tensors["master_param"] = init_shard(
-                                        self.config.main_params_dtype
-                                    )
-                            state_dict_state.append((state_order, tensors))
+                                # For precision_aware_optimizer, the empty tensors should also be
+                                #  initialized with the correct dtype.
+                                tensors = {
+                                    key: init_shard(self._get_state_key_dtype(key))
+                                    for key in self.optimizer_state_keys
+                                }
+                                if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                                    if self.config.store_param_remainders and self.config.bf16:
+                                        tensors["master_param"] = init_shard(torch.int16)
+                                    else:
+                                        tensors["master_param"] = init_shard(
+                                            self.config.main_params_dtype
+                                        )
+                                state_dict_state.append((state_order, tensors))
 
-            # Sort by state order (see method docstring for details).
-            state_dict_state.sort(key=lambda s: s[0])
-            state_dict_state = {s[0]: s[1] for s in state_dict_state}
+                # Sort by state order (see method docstring for details).
+                state_dict_state.sort(key=lambda s: s[0])
+                state_dict_state = {s[0]: s[1] for s in state_dict_state}
 
         else:
             # Retrieve existing optimizer state.
             state_dict_state = inner_state_dict["state"]
 
         # Extract 'step', for non-Apex/TE support.
-        if not HAVE_APEX_OR_TE:
+        if not HAVE_APEX_OR_TE and not self.has_external_parameter_state:
             steps = list(set([g["step"] for g in state_dict["optimizer"]["param_groups"]]))
             assert len(steps) == 1
             step = torch.tensor(steps[0], dtype=torch.float)
@@ -1282,7 +1294,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     'Skipping loading grad scaler ...',
                 )
 
-        if 'param_state' in state_dict:
+        if 'param_state' in state_dict and not self.has_external_parameter_state:
             assert 'param_state_sharding_type' in state_dict, state_dict.keys()
             param_state = state_dict['param_state']
             sharding_type = state_dict['param_state_sharding_type']
@@ -1665,6 +1677,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             filename (str): path to save parameter state to.
         """
+        if self.is_stub_optimizer or self.has_external_parameter_state:
+            return
 
         state_dict = self.get_parameter_state_dp_zero()
         if self.data_parallel_group.rank() == 0:
@@ -1797,6 +1811,24 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             )
 
         state_dict = self.state_dict()
+        if self.has_external_parameter_state:
+            # Parameter tensors live in external storage (saved/loaded via
+            # save_external_parameter_state / load_external_parameter_state).
+            # Keep only lightweight metadata wrapped as per-DP-group ShardedObjects.
+            return {
+                k: ShardedObject(
+                    f"optimizer.distributed.dp_group_idx_{self.data_parallel_group_idx}.{k}",
+                    v,
+                    (1,),
+                    (0,),
+                    replica_id=(
+                        self.distributed_optimizer_instance_id,
+                        0,
+                        self.data_parallel_group.rank(),
+                    ),
+                )
+                for k, v in state_dict.items()
+            }
         if sharding_type not in self.checkpoint_fully_reshardable_formats:
             # State dict differs between different model parallel groups
             state_dict = {
@@ -2902,7 +2934,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             filename (str): path to load parameter state from.
         """
-        if self.is_stub_optimizer:
+        if self.is_stub_optimizer or self.has_external_parameter_state:
             return
         state_dict = None
         if self.data_parallel_group.rank() == 0:
