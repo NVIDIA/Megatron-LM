@@ -520,13 +520,13 @@ class LogitsSaverHooks:
         """
         local_vocab_size = logits.shape[-1]
         global_vocab_size = local_vocab_size * self.tp_size
+        real_vocab_size = self._real_vocab_size or global_vocab_size
 
         max_vocab_size = self._max_vocab_size
-        assert global_vocab_size <= max_vocab_size, (
-            f"Global vocab size {global_vocab_size} exceeds maximum supported {max_vocab_size}"
+        assert real_vocab_size <= max_vocab_size, (
+            f"Vocab size {real_vocab_size} exceeds maximum supported {max_vocab_size}"
         )
 
-        real_vocab_size = self._real_vocab_size or global_vocab_size
         effective_k = min(self.k, real_vocab_size)
         local_k = min(effective_k, local_vocab_size)
 

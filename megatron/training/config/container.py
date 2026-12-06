@@ -7,9 +7,13 @@ from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 from typing import Any, Mapping, Type, TypeVar
 
-from megatron.training.config.comm_overlap import CommOverlapConfig
-from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
 import torch
+
+from megatron.training.config.comm_overlap import CommOverlapConfig
+from megatron.training.config.mixed_precision import (
+    MixedPrecisionConfig,
+    get_mixed_precision_config,
+)
 
 try:
     import yaml
@@ -660,7 +664,10 @@ class PretrainConfigContainer(ConfigContainerBase):
         offline_kd_cfg = self.offline_distillation
         if offline_kd_cfg is None:
             return
-        if (
+        is_v3_student = (
+            offline_kd_cfg.student_load is not None and offline_kd_cfg.student_load.inputs
+        )
+        if not is_v3_student and (
             self.train.rampup_batch_size is not None
             or self.train.step_batch_size_schedule is not None
             or self.train.decrease_batch_size_if_needed
@@ -679,7 +686,7 @@ class PretrainConfigContainer(ConfigContainerBase):
                 )
         elif self.distillation is not None:
             raise ValueError("student_load cannot be combined with online ModelOpt distillation.")
-        if self.data.dataset is None:
+        if not is_v3_student and self.data.dataset is None:
             raise ValueError("Offline distillation requires cfg.data.dataset for cache identity.")
 
     def _validate_checkpoint(self) -> None:

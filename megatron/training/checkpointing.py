@@ -316,8 +316,10 @@ def check_checkpoint_args(
     skip_args = skip_args or set()
     checkpoint_model = (checkpoint_config or {}).get('model') or {}
 
+    _UNSET = object()
+
     def _compare(
-        arg_name, old_arg_name=None, default=None, *, config_section=None, config_name=None
+        arg_name, old_arg_name=None, default=_UNSET, *, config_section=None, config_name=None
     ):
         """Prefer saved config values, falling back to args for older checkpoints."""
         if arg_name in skip_args:
@@ -345,7 +347,7 @@ def check_checkpoint_args(
                 # Legacy args-less conversion checkpoints were loaded without these checks.
                 # Compare available metadata, but do not invent values for missing fields.
                 return
-            if default is not None:
+            if default is not _UNSET:
                 checkpoint_value = getattr(checkpoint_args, ckpt_arg_name, default)
             elif checkpoint_args is None:
                 raise ValueError(f'Checkpoint is missing {config_section}.{config_name}')
@@ -405,7 +407,9 @@ def check_checkpoint_args(
         and cfg.train.phase_transition_iterations
     ):
         _compare('global_batch_size', config_section='train')
-    if getattr(args, 'logits_load_inputs', False):
+    if getattr(args, 'logits_load_inputs', False) or (
+        checkpoint_args is not None and getattr(checkpoint_args, 'logits_load_inputs', False)
+    ):
         for name, default in (
             ('logits_load_inputs', False),
             ('logits_load_shuffle_shards', None),
@@ -1489,8 +1493,17 @@ def save_checkpoint(
             )
         elif getattr(args, 'logits_save_inputs', False):
             # Only the last PP stage owns a saver, but async queue completion is
-            # collective across WORLD. Match its request on every other stage.
-            async_logits_request = AsyncRequest(async_fn=None, async_fn_args=(), finalize_fns=[])
+            # collective across WORLD. Match its request on every other stage, and
+            # move finalize_fns here so rank 0 does not record checkpoint completion
+            # before the logits request finishes on the last PP stage.
+            if async_save_request is not None:
+                logits_finalize_fns = async_save_request.finalize_fns.copy()
+                async_save_request.finalize_fns.clear()
+            else:
+                logits_finalize_fns = []
+            async_logits_request = AsyncRequest(
+                async_fn=None, async_fn_args=(), finalize_fns=logits_finalize_fns
+            )
 
         if on_saved is not None and async_save_request is not None:
             async_save_request.add_finalize_fn(on_saved)

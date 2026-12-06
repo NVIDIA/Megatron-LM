@@ -95,7 +95,7 @@ def test_capture_preserves_logits_and_joint_lm_kd_gradients(
         assert not torch.equal(logits.detach(), expected)
 
     kd = topk_kl_div(
-        student_logits, teacher_values, teacher_indices, 1, 0, model.tp_group, add_ghost_token=True
+        student_logits, teacher_values, teacher_indices, 1, 0, model.tp_group
     ).sum()
     (lm + kd).backward()
 

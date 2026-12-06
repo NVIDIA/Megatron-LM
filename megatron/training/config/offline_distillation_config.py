@@ -26,7 +26,7 @@ class LogitsSaveConfig:
     )
     """Minimum entries retained per token when top-p truncation is enabled."""
 
-    dtype: Literal["fp16", "bf16", "fp32"] = "fp16"
+    dtype: Literal["fp16", "fp32"] = "fp16"
     """On-disk dtype of the retained log-probabilities."""
 
     inputs: bool = False
@@ -49,10 +49,8 @@ class LogitsSaveConfig:
             raise ValueError("teacher_save.top_p must be in (0, 1].")
         if not 1 <= self.min_k <= self.top_k:
             raise ValueError("teacher_save.min_k must be between 1 and top_k.")
-        if self.dtype not in ("fp16", "bf16", "fp32"):
-            raise ValueError("teacher_save.dtype must be fp16, bf16 or fp32.")
-        if self.inputs and self.dtype == "bf16":
-            raise ValueError("teacher_save.inputs (V3) stores fp16 or fp32 targets, not bf16.")
+        if self.dtype not in ("fp16", "fp32"):
+            raise ValueError("teacher_save.dtype must be fp16 or fp32.")
 
 
 @dataclass(kw_only=True)

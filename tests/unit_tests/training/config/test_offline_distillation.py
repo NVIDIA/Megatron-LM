@@ -98,6 +98,26 @@ def test_offline_run_requires_a_dataset_for_cache_identity(offline_run_config):
         cfg.validate()
 
 
+def test_v3_student_allows_rampup_batch_size_and_no_dataset(offline_run_config):
+    cfg = offline_run_config
+    cfg.offline_distillation = OfflineDistillationConfig(
+        student_load=LogitsLoadConfig(directory="/cache", inputs=True)
+    )
+    cfg.train.rampup_batch_size = [8, 8, 1000]
+    cfg.data.dataset = None
+    cfg.validate()
+
+
+def test_v3_teacher_rejects_rampup_batch_size(offline_run_config):
+    cfg = offline_run_config
+    cfg.offline_distillation = OfflineDistillationConfig(
+        teacher_save=LogitsSaveConfig(directory="/cache", inputs=True)
+    )
+    cfg.train.rampup_batch_size = [8, 8, 1000]
+    with pytest.raises(ValueError, match="fixed global batch"):
+        cfg.validate()
+
+
 def test_saving_requires_a_checkpoint_save_directory(offline_run_config):
     cfg = offline_run_config
     cfg.offline_distillation = _phase_config("teacher_save")
@@ -216,7 +236,8 @@ def test_cli_rejects_both_phases_and_disables_kd_without_either():
         (LogitsSaveConfig(directory="/cache", top_p=0), "top_p"),
         (LogitsSaveConfig(directory="/cache", top_k=2, min_k=3), "min_k"),
         (LogitsSaveConfig(directory="/cache", dtype="int8"), "dtype"),
-        (LogitsSaveConfig(directory="/cache", dtype="bf16", inputs=True), "bf16"),
+        (LogitsSaveConfig(directory="/cache", dtype="bf16", inputs=False), "dtype"),
+        (LogitsSaveConfig(directory="/cache", dtype="bf16", inputs=True), "dtype"),
         (LogitsLoadConfig(directory="/cache", loss_alpha=1.1), "loss_alpha"),
         (LogitsLoadConfig(directory="/cache", decode_threads=0), "decode_threads"),
         (LogitsLoadConfig(directory="/cache", msc_prefetch_depth=-1), "prefetch"),

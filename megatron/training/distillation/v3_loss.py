@@ -4,8 +4,6 @@
 
 from typing import Any
 
-import torch
-
 from megatron.core import parallel_state as mpu
 
 from .cached_logits_loss import add_kd_loss, lm_loss_and_report, topk_kl_div
@@ -35,11 +33,8 @@ def paired_loss(
     values, indices = kd_batch["values"], kd_batch["indices"]
     if tuple(logits.shape[:2]) != tuple(values.shape[:2]):
         raise ValueError("Student logits do not match their v3 batch's token mapping")
-    # The sparse KL stabilizes FP32 logits in place. Keep the model output
-    # intact when its LM loss backward also needs that tensor.
-    kl_logits = logits.clone() if logits.dtype == torch.float32 else logits
     per_token = topk_kl_div(
-        kl_logits,
+        logits,
         values,
         indices,
         mpu.get_tensor_model_parallel_world_size(),

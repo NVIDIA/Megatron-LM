@@ -1097,7 +1097,7 @@ def topk_kl_div(
     logits_max, _ = student_logits.max(dim=-1, keepdim=True)
     if tp_size > 1:
         dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=tp_group)
-    student_logits -= logits_max.detach()  # purely for numerical stability
+    student_logits = student_logits - logits_max.detach()  # purely for numerical stability
 
     sum_exp = student_logits.exp().sum(dim=-1, keepdim=True)
     if tp_size > 1:
