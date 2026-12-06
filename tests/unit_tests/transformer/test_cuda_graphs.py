@@ -4517,6 +4517,10 @@ class TestInlineCaptureManager:
         _CudagraphGlobalRecord.cudagraph_record = []
         _CudagraphGlobalRecord.cudagraph_inference_record = []
         CudaGraphManager.global_mempool = None
+        # CudaGraphManager makes the capture stream current and only create_cudagraphs(), which
+        # these tests never reach, returns to the default stream.
+        torch.cuda.default_stream().wait_stream(torch.cuda.current_stream())
+        torch.cuda.set_stream(torch.cuda.default_stream())
         Utils.destroy_model_parallel()
 
     @pytest.mark.parametrize(
