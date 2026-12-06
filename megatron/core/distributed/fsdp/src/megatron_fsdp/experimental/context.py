@@ -15,7 +15,7 @@
 """Shared runtime state for Megatron-FSDP modules."""
 
 import enum
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from weakref import WeakKeyDictionary
 
@@ -156,6 +156,14 @@ class FsdpContext:
     def is_recording_execution_order(self) -> bool:
         """Whether module calls are being recorded for subsequent prefetching."""
         return self._recording_execution_order
+
+    def exclude_from_execution_order(self, modules: Iterable[nn.Module]) -> None:
+        """Stop expecting the hooks of ``modules``, which now run inside CUDA graphs."""
+        self.execution_order.exclude(modules)
+
+    def include_in_execution_order(self, modules: Iterable[nn.Module]) -> None:
+        """Expect the hooks of ``modules`` again after their CUDA graphs are deleted."""
+        self.execution_order.include(modules)
 
     def register_module(self, module: nn.Module) -> None:
         """Register a module after its FSDP initialization completes in this context."""
