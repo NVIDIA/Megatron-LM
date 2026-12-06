@@ -18,9 +18,7 @@ from megatron.core.utils import (
     _get_batch_on_this_cp_rank_per_sequence_balancing,
     flatten_batch_for_packed_sequences,
 )
-from megatron.training.distillation import (
-    cached_logits_loss,
-)
+from megatron.training.distillation import cached_logits_loss
 from megatron.training.distillation import v3_format as codec
 from megatron.training.distillation import v3_loss
 from megatron.training.distillation import v3_replay as replay

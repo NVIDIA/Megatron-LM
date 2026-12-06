@@ -330,7 +330,10 @@ def test_index_encoding_rejects_invalid_vocab_size(vocab_size):
 @pytest.mark.parametrize(
     "kind,spec,match",
     [
-        *[("missing", key, f"missing required settings: {key}") for key in (*codec.REQUIRED_KEYS, *codec.REPLAY_KEYS)],
+        *[
+            ("missing", key, f"missing required settings: {key}")
+            for key in (*codec.REQUIRED_KEYS, *codec.REPLAY_KEYS)
+        ],
         ("invalid", {"attention_mode": "unknown"}, None),
         ("invalid", {"prefix_stable": "yes"}, None),
         ("invalid", {"features": "images"}, None),

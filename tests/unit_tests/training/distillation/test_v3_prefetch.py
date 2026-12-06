@@ -131,58 +131,53 @@ def test_part_reads_its_cached_copy_once_downloaded(tmp_path):
         files.close()
 
 
-def test_single_block_part_post_read_prefetches_upcoming(tmp_path):
-    """A 1-block part whose download finishes before its sole read still prefetches ``upcoming``."""
-    dump = tmp_path / "dump"
-    dump.mkdir()
-    (dump / "part0").write_bytes(bytes(range(32)))
-    (dump / "part1").write_bytes(bytes(range(32, 64)))
-    storage, _ = _remote(Storage(str(dump)), tmp_path / "cache_unit")
-    files = prefetch.PartFiles.create(storage)
+def test_single_block_part_prefetches_the_next_part_after_its_read(tmp_path, monkeypatch):
+    """A part whose download finishes during its only block's read still prefetches the next."""
+    storage, metadata = write_cache(
+        tmp_path / "dump", dp=1, mbs=2, gbs=4, iterations=4, bundle=2, block_bytes=1 << 20
+    )
+    source, _ = _remote(Storage(storage.root), tmp_path / "cache")
+    events, streams = [], []
+    enter, start = prefetch.StreamParts.enter, prefetch.CachedPart.start
+
+    def logged_enter(self, part):
+        streams.append(self)
+        events.append(("enter", part["path"]))
+        return enter(self, part)
+
+    def logged_start(self):
+        if self.future is None:
+            events.append(("start", self.name))
+        start(self)
+
+    monkeypatch.setattr(prefetch.StreamParts, "enter", logged_enter)
+    monkeypatch.setattr(prefetch.CachedPart, "start", logged_start)
+    live = replay.ReplayReader(source, metadata, groups(storage, metadata))
+    first, second = (part["path"] for span in live.groups for part in live._group(span)["parts"])
+    assert len(live._group(live.groups[0])["parts"][0]["blocks"]) == 1
+    # The first part's download completes while its only block is being read (ranged).
     release = threading.Event()
-    download = files.download
-    files.download = lambda name, size: (
-        (release.wait(5) and download(name, size)) if name == "part0" else download(name, size)
+    download = live.files.download
+    live.files.download = lambda name, size: (name != first or release.wait(5)) and download(
+        name, size
     )
-    following_calls = []
+    ranged_read = source.read_range
 
-    def following():
-        following_calls.append("part1")
-        return {"path": "part1", "size": 32}
+    def read_range(name, offset, size):
+        data = ranged_read(name, offset, size)
+        if name == first:
+            release.set()
+            streams[-1].current.future.result(5)
+        return data
 
-    stream = files.stream()
+    source.read_range = read_range
     try:
-        part = stream.enter({"path": "part0", "size": 32}, following=following)
-        assert stream.upcoming is None and following_calls == []
-        release.set()
-        assert part.future.result(5) is not None
-        # Without any explicit stream.prefetch() call, the part's sole read triggers upcoming.
-        assert part.read_range("part0", 0, 8) == bytes(range(8))
-        assert following_calls == ["part1"]
-        assert stream.upcoming is not None and stream.upcoming.name == "part1"
-        assert stream.upcoming.future.result(5) is not None
-        # Repeated reads on the same part do not re-invoke following().
-        assert part.read_range("part0", 8, 8) == bytes(range(8, 16))
-        assert following_calls == ["part1"]
-    finally:
-        release.set()
-        stream.close()
-        files.close()
-
-    # End-to-end with 1-block-per-part flushes: reading flush 0 prefetches flush 1's part.
-    cache_dir = tmp_path / "cache_e2e"
-    e2e_storage, metadata = write_cache(
-        tmp_path / "e2e", dp=1, mbs=2, gbs=4, iterations=4, bundle=2, block_bytes=1 << 20
-    )
-    source, _ = _remote(Storage(e2e_storage.root), cache_dir)
-    live = replay.ReplayReader(source, metadata, groups(e2e_storage, metadata))
-    try:
-        assert len(live._group((0, 8))["parts"][0]["blocks"]) == 1
         assert len(live.samples(list(range(8)), 8)) == 8
         deadline = time.monotonic() + 5
-        expected = "replay-000000000002-000000000004_part-000000.arrow"
-        while not (cache_dir / expected).exists():
-            assert time.monotonic() < deadline, "1-block part did not prefetch upcoming flush"
+        while ("enter", second) not in events:
+            assert time.monotonic() < deadline, "the lane never reached the next part"
             time.sleep(0.01)
+        assert events.index(("start", second)) < events.index(("enter", second))
     finally:
+        release.set()
         live.close()

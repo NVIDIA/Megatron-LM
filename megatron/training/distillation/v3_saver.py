@@ -389,11 +389,7 @@ class PairedLogitsSaver(LogitsSaverHooks):
             if write_error is not None:
                 raise write_error
             frozen = getattr(args, "freeze_all_layers", False)
-            if (
-                frozen
-                and task is not None
-                and self.tp_rank == self.cp_rank == self.dp_rank == 0
-            ):
+            if frozen and task is not None and self.tp_rank == self.cp_rank == self.dp_rank == 0:
                 Storage(args.save).write(TRACKER, str(iteration).encode())
         finally:
             self.close()

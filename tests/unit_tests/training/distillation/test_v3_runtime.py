@@ -10,9 +10,7 @@ import torch.distributed as dist
 
 import megatron.core.parallel_state as mpu
 import megatron.training.checkpointing as checkpointing
-from megatron.training.distillation import (
-    logits_saver,
-)
+from megatron.training.distillation import logits_saver
 from megatron.training.distillation import v3_format as codec
 from megatron.training.distillation import v3_runtime, v3_storage
 from tests.unit_tests.training.distillation.v3_test_helpers import (
@@ -176,15 +174,11 @@ def test_discard_range_only_touches_its_own_range(tmp_path):
     removed.clear()
     objects = v3_storage.flush_objects(storage, kind)
     assert v3_storage.discard_range(storage, kind, objects, 0, 6) == [(0, 2), (4, 6)]
-    assert [path.endswith("/" + v3_storage.INDEX) for path in removed] == [True] * 2 + [
-        False
-    ] * 4
+    assert [path.endswith("/" + v3_storage.INDEX) for path in removed] == [True] * 2 + [False] * 4
     assert not list(tmp_path.iterdir())
 
 
-def test_teacher_rewrites_its_range_like_a_checkpoint_resume(
-    tmp_path, runtime_environment, capsys
-):
+def test_teacher_rewrites_its_range_like_a_checkpoint_resume(tmp_path, runtime_environment, capsys):
     args = runtime_environment
     dump_args(args)
     args.logits_save_directory = str(tmp_path)

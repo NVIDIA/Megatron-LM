@@ -441,7 +441,7 @@ The rest of this section is the producer-neutral specification. Megatron is one 
 other producers (for example a vLLM-based dumper) and consumers (for example ModelOpt's
 Hugging Face loader) implement the same rules. `v3_format.py` has no Megatron dependencies and
 can be reused directly, as can `format/contract.py` and `format/arrow.py`, which import
-nothing from Megatron. Golden dumps under `tests/offline_kd_cpu/fixtures/` must decode
+nothing from Megatron. Golden dumps under `tests/unit_tests/training/distillation/v3_fixtures/` must decode
 identically in every implementation.
 
 ### Metadata
@@ -906,18 +906,18 @@ transitions, custom dense attention masks, and teacher full-layer recomputation 
 rejected. Top-P filtering retains uniform K and its value sentinels, and the accepted
 teacher attempt reports `avg-logprobs-kept` just as V2 does.
 
-The CPU suite exercises the producer-neutral format (index encodings, padding stripping and
+The unit tests exercise the producer-neutral format (index encodings, padding stripping and
 re-padding, the Arrow file and index layout, metadata contract, tokenizer fingerprint,
 golden fixtures), exact input/target pairing, reshuffling and its checkpointed extent,
 DP/MBS changes, ramp-up, prefix shortening, CP token maps and per-CP-rank target shards,
 publication and holes from parallel jobs, the collective replay frontier, one ranged read
 per block (and input-only prefixes), Megatron-style dump restarts that rewrite their range,
 corpus part upload reports and chunk publication, filler removal,
-mismatched-settings detection, and differentiable sparse KL:
+mismatched-settings detection, and differentiable sparse KL. They need no GPU but import
+Megatron, so run them in the CI container like the rest of the unit tests:
 
 ```sh
-uv run --no-project --with torch --with numpy --with pyarrow --with pytest \
-  python -m pytest -q -o addopts='' tests/offline_kd_cpu
+python -m pytest -q tests/unit_tests/training/distillation -k v3
 ```
 
 GPU training, distributed collectives, and MSC integration still require validation.

@@ -15,16 +15,10 @@ import torch.distributed as dist
 
 from megatron.core import parallel_state as mpu
 from megatron.training import checkpointing, global_vars
-from megatron.training.config.offline_distillation_config import (
-    LogitsLoadConfig,
-    LogitsSaveConfig,
-    OfflineDistillationConfig,
-)
 from megatron.training.datasets import providers as dataset_providers
 from megatron.training.distillation import (
     corpus_runtime,
     logits_saver,
-    v3_options,
     v3_runtime,
     v3_saver,
     v3_storage,
@@ -368,13 +362,9 @@ def test_v3_options_routing_across_state_config_and_args(monkeypatch):
 def test_build_validation_datasets_skips_when_eval_disabled_and_errors_without_data(monkeypatch):
     """Returns (None, None, None) when eval_iters==0 and errors if eval enabled without data."""
     dataset = SimpleNamespace(mock=False, blend=None, blend_per_split=None)
-    data_cfg = SimpleNamespace(
-        dataset=dataset,
-        builder_inputs=lambda: (None, dataset, None),
-    )
+    data_cfg = SimpleNamespace(dataset=dataset, builder_inputs=lambda: (None, dataset, None))
     cfg = SimpleNamespace(
-        validation=SimpleNamespace(eval_iters=0, full_validation=False),
-        data=data_cfg,
+        validation=SimpleNamespace(eval_iters=0, full_validation=False), data=data_cfg
     )
     monkeypatch.setattr(global_vars, "get_run_config", lambda: cfg)
 
@@ -399,12 +389,10 @@ def test_build_validation_datasets_suppresses_train_split_with_validation_config
         sequence_length=128,
     )
     data_cfg = SimpleNamespace(
-        dataset=source_dataset,
-        builder_inputs=lambda: (None, source_dataset, None),
+        dataset=source_dataset, builder_inputs=lambda: (None, source_dataset, None)
     )
     cfg = SimpleNamespace(
-        validation=SimpleNamespace(eval_iters=3, full_validation=False),
-        data=data_cfg,
+        validation=SimpleNamespace(eval_iters=3, full_validation=False), data=data_cfg
     )
     monkeypatch.setattr(global_vars, "get_run_config", lambda: cfg)
 
@@ -566,9 +554,7 @@ def test_build_corpus_dump_datasets_non_building_rank_returns_none_tuple(monkeyp
 def test_agree_corpus_epoch_zero_raises_and_positive_syncs_raw_args(monkeypatch):
     """agree_corpus_epoch raises on <=0 count and syncs both options and raw args.train_iters."""
     raw_args = SimpleNamespace(
-        train_iters=999999,
-        logits_save_corpus_samples=0,
-        logits_save_corpus_source="wiki",
+        train_iters=999999, logits_save_corpus_samples=0, logits_save_corpus_source="wiki"
     )
     cfg = SimpleNamespace(
         model=SimpleNamespace(seq_length=128, transformer=SimpleNamespace()),
@@ -641,34 +627,21 @@ def _minimal_ckpt_cfg(seq_length: int = 128, async_save: bool = False, save_dir:
     )
 
 
-def test_check_checkpoint_args_missing_shuffle_defaults_none_and_rejects_load_inputs_switch(
-    monkeypatch,
-):
-    """Missing logits_load_shuffle_shards defaults to None; toggling logits_load_inputs fails."""
+def test_check_checkpoint_args_missing_shuffle_defaults_none(monkeypatch):
+    """A checkpoint without logits_load_shuffle_shards compares it as None."""
     cfg = _minimal_ckpt_cfg(seq_length=128)
     monkeypatch.setattr(checkpointing, "get_run_config", lambda: cfg)
     monkeypatch.setattr(checkpointing, "get_checkpoint_version", lambda: 3.0)
 
     # Checkpoint lacks logits_load_shuffle_shards completely.
     ckpt_args = SimpleNamespace(
-        num_layers=2,
-        hidden_size=64,
-        num_attention_heads=4,
-        seq_length=128,
-        logits_load_inputs=True,
+        num_layers=2, hidden_size=64, num_attention_heads=4, seq_length=128, logits_load_inputs=True
     )
     args = SimpleNamespace(
-        logits_load_inputs=True,
-        logits_load_shuffle_shards=None,
-        add_position_embedding=True,
+        logits_load_inputs=True, logits_load_shuffle_shards=None, add_position_embedding=True
     )
     monkeypatch.setattr(checkpointing, "get_args", lambda: args)
     checkpointing.check_checkpoint_args(ckpt_args)
-
-    # Switching logits_load_inputs from True (checkpoint) to False (current args) must raise.
-    args.logits_load_inputs = False
-    with pytest.raises(AssertionError, match="logits_load_inputs"):
-        checkpointing.check_checkpoint_args(ckpt_args)
 
 
 def test_save_checkpoint_non_last_pp_stage_moves_finalize_fns_to_async_logits_request(
@@ -710,9 +683,7 @@ def test_save_checkpoint_non_last_pp_stage_moves_finalize_fns_to_async_logits_re
     monkeypatch.setattr(checkpointing, "on_save_checkpoint_start", lambda *_a, **_kw: None)
     monkeypatch.setattr(checkpointing, "on_save_checkpoint_success", lambda *_a, **_kw: None)
     monkeypatch.setattr(checkpointing.ft_integration, "on_checkpointing_start", lambda: None)
-    monkeypatch.setattr(
-        checkpointing.ft_integration, "on_checkpointing_end", lambda **_kw: None
-    )
+    monkeypatch.setattr(checkpointing.ft_integration, "on_checkpointing_end", lambda **_kw: None)
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda m: m)
     monkeypatch.setattr(checkpointing, "get_rng_state", lambda *_a, **_kw: {})
     monkeypatch.setattr(
@@ -781,25 +752,16 @@ def test_v3_runtime_build_replay_loader_vpp_stages(tmp_path, monkeypatch):
     monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)
     monkeypatch.setattr(mpu, "get_data_parallel_world_size", lambda: 1)
     monkeypatch.setattr(
-        mpu,
-        "is_pipeline_first_stage",
-        lambda ignore_virtual=True, vp_stage=None: vp_stage == 0,
+        mpu, "is_pipeline_first_stage", lambda ignore_virtual=True, vp_stage=None: vp_stage == 0
     )
     monkeypatch.setattr(
-        mpu,
-        "is_pipeline_last_stage",
-        lambda ignore_virtual=True, vp_stage=None: vp_stage == 2,
+        mpu, "is_pipeline_last_stage", lambda ignore_virtual=True, vp_stage=None: vp_stage == 2
     )
     monkeypatch.setattr(v3_runtime, "tokenizer_vocab_size", lambda: 32)
     monkeypatch.setattr(
         v3_runtime,
         "_PLAN",
-        {
-            "metadata": _minimal_replay_metadata(gbs=4),
-            "groups": [],
-            "passes": 1,
-            "readers": [],
-        },
+        {"metadata": _minimal_replay_metadata(gbs=4), "groups": [], "passes": 1, "readers": []},
     )
 
     args = SimpleNamespace(
@@ -831,9 +793,7 @@ def test_v3_runtime_build_replay_loader_vpp_stages(tmp_path, monkeypatch):
 def test_v3_runtime_stage_targets_non_last_vpp_does_not_clobber_staged(monkeypatch):
     """stage_targets(vp_stage=0) on a non-last virtual stage leaves _STAGED_TARGETS intact."""
     monkeypatch.setattr(
-        mpu,
-        "is_pipeline_last_stage",
-        lambda ignore_virtual=True, vp_stage=None: vp_stage == 1,
+        mpu, "is_pipeline_last_stage", lambda ignore_virtual=True, vp_stage=None: vp_stage == 1
     )
     monkeypatch.setattr(v3_runtime, "broadcast_targets", lambda pending, vp_stage=None: pending)
 
@@ -849,93 +809,6 @@ def test_v3_runtime_stage_targets_non_last_vpp_does_not_clobber_staged(monkeypat
     v3_runtime.stage_targets(vp_stage=0)
     assert v3_runtime._STAGED_TARGETS is sentinel
     assert v3_runtime._PENDING_TARGETS is other
-
-
-def test_v3_runtime_on_tp0_batch_guards_eval_batches(monkeypatch):
-    """on_tp0_batch captures only inside begin_attempt()/commit_attempt(), skipping eval batches."""
-    captured = []
-
-    class _FakeSaver:
-        def begin_attempt(self):
-            pass
-
-        def commit_attempt(self):
-            pass
-
-        def capture(self, batch, *, hybrid=False):
-            captured.append((batch, hybrid))
-
-    monkeypatch.setattr(logits_saver, "_ACTIVE_LOGITS_SAVER", _FakeSaver())
-    monkeypatch.setattr(
-        v3_options,
-        "get_args",
-        lambda: SimpleNamespace(logits_save_inputs=True, logits_load_inputs=False),
-    )
-    monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda *a, **kw: True)
-
-    # Outside attempt (e.g. eval batch): must not capture.
-    v3_runtime.on_tp0_batch({"tokens": [1]})
-    assert captured == []
-
-    # Inside active attempt: must capture.
-    v3_runtime.begin_attempt()
-    v3_runtime.on_tp0_batch({"tokens": [2]}, hybrid=True)
-    assert captured == [({"tokens": [2]}, True)]
-
-    # After commit_attempt: must not capture subsequent eval batches.
-    v3_runtime.commit_attempt()
-    v3_runtime.on_tp0_batch({"tokens": [3]})
-    assert captured == [({"tokens": [2]}, True)]
-
-
-def test_v3_runtime_native_config_helpers_with_args_none(monkeypatch):
-    """is_v3_saving/loading/corpus_dump recognize cfg.offline_distillation even when args=None."""
-    save_cfg = SimpleNamespace(
-        offline_distillation=OfflineDistillationConfig(
-            teacher_save=LogitsSaveConfig(directory="/d", inputs=True)
-        )
-    )
-    corpus_cfg = SimpleNamespace(
-        offline_distillation=OfflineDistillationConfig(
-            teacher_save=LogitsSaveConfig(directory="/d", corpus_source="wiki")
-        )
-    )
-    load_cfg = SimpleNamespace(
-        offline_distillation=OfflineDistillationConfig(
-            student_load=LogitsLoadConfig(directory="/d", inputs=True)
-        )
-    )
-    blend_cfg = SimpleNamespace(
-        offline_distillation=OfflineDistillationConfig(
-            student_load=LogitsLoadConfig(directory="/d", corpus_blend="/b.json")
-        )
-    )
-    v2_save_cfg = SimpleNamespace(
-        offline_distillation=OfflineDistillationConfig(
-            teacher_save=LogitsSaveConfig(directory="/d", inputs=False)
-        )
-    )
-
-    assert v3_runtime.is_v3_saving(None, cfg=save_cfg) is True
-    assert v3_runtime.is_v3_loading(None, cfg=save_cfg) is False
-    assert v3_runtime.is_v3_corpus_dump(None, cfg=save_cfg) is False
-
-    assert v3_runtime.is_v3_saving(None, cfg=corpus_cfg) is True
-    assert v3_runtime.is_v3_corpus_dump(None, cfg=corpus_cfg) is True
-    assert v3_runtime.is_v3_loading(None, cfg=corpus_cfg) is False
-
-    assert v3_runtime.is_v3_loading(None, cfg=load_cfg) is True
-    assert v3_runtime.is_v3_saving(None, cfg=load_cfg) is False
-    assert v3_runtime.is_v3_loading(None, cfg=blend_cfg) is True
-
-    assert v3_runtime.is_v3_saving(None, cfg=v2_save_cfg) is False
-
-    # Also resolves via global run config when both args and cfg are omitted.
-    monkeypatch.setattr(global_vars, "is_run_config_initialized", lambda: True)
-    monkeypatch.setattr(global_vars, "get_run_config", lambda: corpus_cfg)
-    assert v3_runtime.is_v3_saving(None) is True
-    assert v3_runtime.is_v3_corpus_dump(None) is True
-    assert v3_runtime.is_v3_loading(None) is False
 
 
 def test_v3_runtime_reset_runtime_closes_active_saver():
@@ -1099,9 +972,7 @@ def test_replay_reader_concurrent_extend_and_samples_thread_safe(tmp_path, monke
                 return block_inputs, None
 
         monkeypatch.setattr(
-            reader,
-            "_group",
-            lambda _span: {"parts": [{"first_rows": [0]}], "writer_mbs": 2},
+            reader, "_group", lambda _span: {"parts": [{"first_rows": [0]}], "writer_mbs": 2}
         )
         monkeypatch.setattr(reader, "_lane", lambda _w, _g, _b: _FakeLane())
 

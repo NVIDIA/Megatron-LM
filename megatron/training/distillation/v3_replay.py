@@ -105,9 +105,7 @@ def map_targets(
     local_indices = indices.index_select(0, selected).reshape(shape)
     local_tail = tail.index_select(0, selected).reshape(mapping.shape)
     if not valid.all():
-        local_values = local_values.masked_fill(
-            ~valid.reshape(*mapping.shape, 1), LOGPROB_SENTINEL
-        )
+        local_values = local_values.masked_fill(~valid.reshape(*mapping.shape, 1), LOGPROB_SENTINEL)
         local_indices = local_indices.masked_fill(~valid.reshape(*mapping.shape, 1), 0)
         local_tail = local_tail.masked_fill(~valid.reshape(mapping.shape), 0.0)
     return local_values, local_indices, local_tail
@@ -471,17 +469,11 @@ class ReplayReader(_BlockReader):
                         if writer >= len(info["parts"]):
                             return  # The teacher's DP shrank; a later need restarts the stream.
                         part = info["parts"][writer]
-                        upcoming = functools.partial(self._following_part, group, writer)
-                        source = (
-                            self.storage
-                            if parts is None
-                            else parts.enter(part, following=upcoming)
-                        )
+                        source = self.storage if parts is None else parts.enter(part)
+                        following = functools.partial(self._following_part, group, writer)
                         for block in range(start_block, len(part["blocks"])):
                             if stopped.is_set():
                                 return
-                            if parts is not None:
-                                parts.prefetch(upcoming)
                             label = f"{part['path']} block {block} (teacher DP rank {writer})"
                             yield (group, block), (
                                 source,
@@ -490,8 +482,10 @@ class ReplayReader(_BlockReader):
                                 part["blocks"][block],
                                 label,
                             )
-                            if parts is not None and not stopped.is_set():
-                                parts.prefetch(upcoming)
+                            # After each block is read (the lane may then wait on its queue),
+                            # including a part's last one: the next part downloads meanwhile.
+                            if parts is not None:
+                                parts.prefetch(following)
                         group, start_block = group + 1, 0
                 finally:
                     if parts is not None:

@@ -407,9 +407,7 @@ def check_checkpoint_args(
         and cfg.train.phase_transition_iterations
     ):
         _compare('global_batch_size', config_section='train')
-    if getattr(args, 'logits_load_inputs', False) or (
-        checkpoint_args is not None and getattr(checkpoint_args, 'logits_load_inputs', False)
-    ):
+    if getattr(args, 'logits_load_inputs', False):
         for name, default in (
             ('logits_load_inputs', False),
             ('logits_load_shuffle_shards', None),

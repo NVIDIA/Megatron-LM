@@ -85,7 +85,6 @@ class CachedPart:
         self.size = size
         self.future: Future | None = None
         self.evicted = False
-        self._on_read: Callable[[], None] | None = None
 
     def start(self) -> None:
         """Begin the background download, once."""
@@ -101,7 +100,6 @@ class CachedPart:
         local = None
         if not self.evicted and self.done() and not self.future.cancelled():
             local = self.future.result()
-        data = None
         if local is not None:
             try:
                 fd = os.open(local, os.O_RDONLY)
@@ -119,15 +117,11 @@ class CachedPart:
                     os.close(fd)
                 if len(data) != size:
                     raise IOError(f"Short read from the cached copy of offline KD object {name}")
-        if data is None:
-            data = self.files.storage.read_range(name, offset, size)
-        if self._on_read is not None and self.done():
-            self._on_read()
-        return data
+                return data
+        return self.files.storage.read_range(name, offset, size)
 
     def close(self) -> None:
         """Drop a queued download; a running one still lands in MSC's cache."""
-        self._on_read = None
         if self.future is not None:
             self.future.cancel()
 
@@ -140,9 +134,7 @@ class StreamParts:
         self.current: CachedPart | None = None
         self.upcoming: CachedPart | None = None
 
-    def enter(
-        self, part: dict, following: Callable[[], dict | None] | None = None
-    ) -> CachedPart:
+    def enter(self, part: dict) -> CachedPart:
         """Move to ``part``, keeping its download if it was the upcoming part."""
         previous, upcoming = self.current, self.upcoming
         if upcoming is not None and upcoming.name == part["path"]:
@@ -154,12 +146,7 @@ class StreamParts:
         self.upcoming = None
         if previous is not None:
             previous.close()
-        self.current._on_read = (
-            (lambda: self.prefetch(following)) if following is not None else None
-        )
         self.current.start()
-        if following is not None:
-            self.prefetch(following)
         return self.current
 
     def prefetch(self, following: Callable[[], dict | None]) -> None:
@@ -169,7 +156,6 @@ class StreamParts:
             if part is not None:
                 self.upcoming = CachedPart(self.files, part["path"], part["size"])
                 self.upcoming.start()
-                self.current._on_read = None
 
     def close(self) -> None:
         """Drop queued downloads."""

@@ -89,32 +89,6 @@ BATCH_KEYS = [
 ]
 
 
-def _is_v3_saving(cfg) -> bool:
-    offline_kd = cfg.offline_distillation
-    if offline_kd is not None:
-        teacher_save = offline_kd.teacher_save
-        return bool(
-            teacher_save is not None and (teacher_save.inputs or teacher_save.corpus_source)
-        )
-    args = get_args()
-    return bool(
-        getattr(args, "logits_save_inputs", False)
-        or getattr(args, "logits_save_corpus_source", None)
-    )
-
-
-def _is_v3_loading(cfg) -> bool:
-    offline_kd = cfg.offline_distillation
-    if offline_kd is not None:
-        student_load = offline_kd.student_load
-        return bool(student_load is not None and (student_load.inputs or student_load.corpus_blend))
-    args = get_args()
-    return bool(
-        getattr(args, "logits_load_inputs", False)
-        or getattr(args, "logits_load_corpus_blend", None)
-    )
-
-
 def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroupCollection] = None):
     """Generate a batch."""
 
@@ -180,7 +154,7 @@ def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroup
     batch = {}
     if tp_rank == 0:
         batch = next(data_iterator)
-        if _is_v3_saving(cfg) or _is_v3_loading(cfg):
+        if get_args().logits_save_inputs or get_args().logits_load_inputs:
             from megatron.training.distillation.v3_runtime import on_tp0_batch
 
             batch = on_tp0_batch(batch, hybrid=True, vp_stage=vp_stage)
@@ -247,9 +221,7 @@ def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroup
         ),
         tokens_per_sample=seq_length,
     )
-    if _is_v3_loading(cfg) and mpu.is_pipeline_last_stage(
-        ignore_virtual=(vp_stage is None), vp_stage=vp_stage
-    ):
+    if get_args().logits_load_inputs:
         from megatron.training.distillation.v3_runtime import stage_targets
 
         stage_targets(vp_stage=vp_stage)
@@ -324,7 +296,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     ``pretrain_gpt.py`` and ``pretrain_hybrid_flex.py``, called with the shared rank
     predicate.
     """
-    if _is_v3_loading(get_run_config()):
+    if get_args().logits_load_inputs:
         from megatron.training.distillation.v3_datasets import build_validation_datasets
 
         return build_validation_datasets(

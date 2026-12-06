@@ -12,9 +12,7 @@ import torch
 import torch.distributed as dist
 
 from megatron.core import msc_utils
-from megatron.training.distillation import (
-    logits_saver,
-)
+from megatron.training.distillation import logits_saver
 from megatron.training.distillation import v3_format as codec
 from megatron.training.distillation import v3_replay as replay
 from megatron.training.distillation import v3_saver, v3_storage
@@ -205,10 +203,7 @@ def test_only_v3_extracts_vocabularies_above_17_bits():
     values, indices, tail = paired._process_single_microbatch(logits)
     assert indices.tolist() == [[[1 << 17, (1 << 17) - 1]]]
     restored, ids, _ = target_roundtrip(
-        values.reshape(1, 2),
-        indices.reshape(1, 2),
-        tail.reshape(1),
-        vocab_size=logits.shape[-1],
+        values.reshape(1, 2), indices.reshape(1, 2), tail.reshape(1), vocab_size=logits.shape[-1]
     )
     assert torch.equal(ids, indices.reshape(1, 2))
     assert torch.equal(restored, values.reshape(1, 2))
@@ -306,9 +301,7 @@ def test_inherited_tp_top_p_survives_v3_codec(dtype, monkeypatch):
 
     def reduce(tensor, op, group):
         calls.append(op)
-        tensor.copy_(
-            maximum if op == dist.ReduceOp.MAX else (lses - maximum).exp().sum(0)
-        )
+        tensor.copy_(maximum if op == dist.ReduceOp.MAX else (lses - maximum).exp().sum(0))
 
     def gather(tensor, outputs, dst, group):
         for rank, chunk in enumerate(chunks):

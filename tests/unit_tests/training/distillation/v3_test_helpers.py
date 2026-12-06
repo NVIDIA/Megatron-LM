@@ -14,9 +14,7 @@ import megatron.core.num_microbatches_calculator as num_microbatches_calculator
 import megatron.core.parallel_state as mpu
 import megatron.training
 import megatron.training.global_vars as global_vars
-from megatron.training.distillation import (
-    corpus_saver,
-)
+from megatron.training.distillation import corpus_saver
 from megatron.training.distillation import utils as distillation_utils
 from megatron.training.distillation import v3_format as codec
 from megatron.training.distillation import v3_replay as replay
@@ -425,9 +423,7 @@ def runtime_environment_context(monkeypatch):
 
     monkeypatch.setattr(num_microbatches_calculator, "get_num_microbatches", lambda: 2)
     monkeypatch.setattr(
-        num_microbatches_calculator,
-        "get_current_global_batch_size",
-        lambda: args.global_batch_size,
+        num_microbatches_calculator, "get_current_global_batch_size", lambda: args.global_batch_size
     )
 
     monkeypatch.setattr(distillation_utils, "_broadcast_without_pp", lambda factory: factory())
@@ -493,7 +489,9 @@ def teacher_cache(tmp_path, args: types.SimpleNamespace, **kwargs) -> tuple[Stor
     return write_cache(tmp_path, metadata=shared, **kwargs)
 
 
-def replay_cache(tmp_path, args: types.SimpleNamespace, *, iterations: int = 4) -> tuple[Storage, dict]:
+def replay_cache(
+    tmp_path, args: types.SimpleNamespace, *, iterations: int = 4
+) -> tuple[Storage, dict]:
     """Create a runtime-compatible cache."""
     contract = {"tokenizer": v3_runtime.tokenizer_identity()}
     storage, metadata = write_cache(tmp_path, iterations=iterations, contract=contract)
