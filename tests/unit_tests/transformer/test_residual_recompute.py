@@ -550,9 +550,15 @@ class TestResidualStreamRecomputeConfig:
     @pytest.mark.parametrize("cuda_graph_impl", ["none", "full_iteration"])
     def test_accepts_eager_and_full_iteration_cuda_graphs(self, cuda_graph_impl):
         """The checkpoint manager spans layers, which only a whole-step graph can capture."""
-        config = self._config_with_cuda_graphs(cuda_graph_impl=cuda_graph_impl)
+        config = self._config_with_cuda_graphs(cuda_graph_impl=cuda_graph_impl, hidden_dropout=0.0)
         assert config.cuda_graph_impl == cuda_graph_impl
         assert "residual_stream" in config.recompute_modules
+
+    def test_rejects_hidden_dropout_under_full_iteration_cuda_graphs(self):
+        """Capture skips the RNG snapshot, so the recomputed dropout mask would differ."""
+        self._config_with_cuda_graphs(cuda_graph_impl="none", hidden_dropout=0.1)
+        with pytest.raises(ValueError, match="requires hidden_dropout=0"):
+            self._config_with_cuda_graphs(cuda_graph_impl="full_iteration", hidden_dropout=0.1)
 
     def test_rejects_per_layer_cuda_graphs(self):
         """wide_residual allows local block-scope graphs, but the recompute cannot sit in one."""
