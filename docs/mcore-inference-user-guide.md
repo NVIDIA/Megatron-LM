@@ -27,6 +27,7 @@ The legacy static engine is deprecated. New work should target the dynamic path 
 - [OpenAI-Compatible HTTP Server](#openai-compatible-http-server)
 - [Weight Refit and Resharding for RL](#weight-refit-and-resharding-for-rl)
 - [Multimodal (Vision-Language) Inference](#multimodal-vision-language-inference)
+- [DSA K/V Cache Offload to Host Memory](#dsa-kv-cache-offload-to-host-memory)
 - [Disaggregated Prefill and Decode](#disaggregated-prefill-and-decode)
 - [Customizing the Pipeline](#customizing-the-pipeline)
    - [Pipeline anatomy](#pipeline-anatomy)
@@ -501,6 +502,7 @@ used fields:
 | `logprobs_mode` | `'raw_logprobs'` (default) or `'processed_logprobs'` |
 | `materialize_only_last_token_logits` | Set `False` when returning *prompt* log-probs |
 | `mamba_inference_state_config`, `mamba_memory_ratio` | Hybrid, Mamba, GDN, or GDP model state. The state config also carries the conv and SSM state dtypes |
+| `dsa_kv_offload` and `dsa_kv_offload_*` | Keep a DSA-over-GQA model's K/V cache in host memory with GPU hot buffers. Refer to [DSA K/V Cache Offload to Host Memory](#dsa-kv-cache-offload-to-host-memory) |
 | `kv_cache_management_mode`, `unified_memory_level`, `static_kv_memory_pointers` | Suspend or resume memory handling (`persist` / `offload` / `recompute`). `static_kv_memory_pointers` keeps captured CUDA graphs valid across a suspend/resume cycle so they do not need recapture |
 | `start_suspended` | Construct the engine `SUSPENDED` instead of `RUNNING`, so it can be built before its weights are in place; CUDA-graph capture waits for the first `resume()`, while the inference-state buffers are allocated at construction and follow `kv_cache_management_mode`. Coordinator mode only. Refer to [Lifecycle Controls](#lifecycle-controls) |
 | `offset_sampling_seed_by_dp_rank` | Give each DP rank a distinct sampling seed (default `True`), so the same prompt routed to different replicas produces different samples |
@@ -867,6 +869,64 @@ implement `forward_lm_only`. As an alternative to wiring this up yourself,
 `tools/run_dynamic_text_generation_server.py` auto-detects VLM versus GPT from
 the checkpoint. Refer to [Known Limitations](#known-limitations) for what is not
 yet covered — notably video, audio, and pipeline parallelism.
+
+---
+
+## DSA K/V Cache Offload to Host Memory
+
+DeepSeek-sparse-attention (DSA) layers over GQA read only their top-k selected keys
+per query, so most of a long request's K/V is cold. On Grace Blackwell systems,
+`dsa_kv_offload` (`--inference-dsa-kv-offload`) keeps the K/V cache in the host
+memory of the GPU's own Grace CPU and leaves on the GPU only what is read densely:
+the indexer keys, the recurrent (Mamba/GDN/GDP) state, and a small working set.
+At the same HBM, the engine then holds several times more long-context requests,
+and paused or tool-waiting requests park their K/V in host memory instead of
+being evicted and re-prefilled. Outputs are bit-identical to the engine without the
+offload in deterministic mode.
+
+How it works:
+
+- **Placement.** The K/V pool is allocated with `cuMemCreate` on the GPU's host
+  NUMA node (2 MiB pages, read over NVLink-C2C at ~210 GB/s) and mapped into one
+  virtual range with the GPU-side hot buffers and a prefill staging area, so the
+  existing K/V writers and readers address it unchanged. It needs `cuda-python`.
+- **Decode.** After the indexer's top-k, a plan kernel deduplicates a request's
+  draft and verify rows, looks the selected rows up in the request's hot buffer
+  (`dsa_kv_offload_hot_multiplier` x top-k rows per layer; 8x for the first two
+  layers), picks least-recently-used victims, and gathers the misses from host
+  memory. trtllm-gen token-sparse attention then reads the hot rows. All of it
+  runs inside the decode CUDA graphs.
+- **Prefill.** The FA4 union core reads up to 16K keys per row group, so the rows
+  its groups select are copied into the HBM staging area first (only those rows,
+  not the whole history).
+- **Admission.** A request is admitted only while every resident request can
+  reach its final length (prompt plus `num_tokens_to_generate`) in the block pool,
+  so the GPU side (index keys, recurrent state, hot buffers) is not
+  over-committed (requests may still pause briefly at a block boundary).
+
+| Field (CLI flag `--inference-dsa-kv-offload-*`) | Purpose |
+|---|---|
+| `dsa_kv_offload` | Turn the offload on. Needs `dsa_backend='flashinfer'` and `max_requests` |
+| `dsa_kv_offload_host_gb` | Host pool per GPU. Default: 85% of the GPU's share of its NUMA node's available memory at startup. A size the node cannot provide fails at startup with guidance |
+| `dsa_kv_offload_hot_slots` | Requests that can hold hot buffers at once (default `max_requests`). Paused requests give theirs back; requests without one read host memory directly |
+| `dsa_kv_offload_hot_multiplier`, `dsa_kv_offload_hot_multiplier_first`, `dsa_kv_offload_first_layers` | Hot-buffer rows per request and layer, as multiples of the top-k (at least `(1 + num_speculative_tokens) x top-k`) |
+| `dsa_kv_offload_stage_tokens` | Rows of the prefill staging area (default: `max_sequence_length + max_tokens` plus a block per request) |
+| `dsa_kv_offload_gather_sms`, `dsa_kv_offload_side_stream_sms`, `dsa_kv_offload_max_misses` | Copy parallelism, an optional side stream or green context for the plan and gather, and a per-request cap on filled misses |
+| `dsa_kv_offload_keep_host_pool_on_suspend` | With `kv_cache_management_mode='recompute'`, keep the host pool mapped across a suspend |
+
+`buffer_size_gb` budgets the GPU side, including the offload's hot buffers and
+staging area. On `suspend()`, `offload` mode gives the hot-buffer and staging HBM
+back and keeps the host pool (it holds the suspended requests' K/V); `recompute`
+mode also releases the host pool; `persist` keeps everything. The address range
+stays reserved, so captured CUDA graphs remain valid. The engine reports
+`inference/kv_offload_*` metrics (hot-buffer hit rate, gathered and staged bytes,
+paused requests resumed from the host pool, admission waits) and appends the same
+counters to its step log.
+
+Limitations: disaggregated prefill/decode serving is rejected (the K/V receive path
+writes into GPU pools); MLA latent caches and `unified_memory_level > 0` are not
+supported; host memory allocated this way is pinned by the driver and is not
+charged to the job's memory cgroup.
 
 ---
 

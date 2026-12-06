@@ -155,6 +155,84 @@ def test_flashinfer_sparse_attention_replays(decode_tokens):
     )
 
 
+@pytest.mark.parametrize("decode_tokens", [1, 3], ids=["decode", "speculative-decode"])
+def test_flashinfer_sparse_attention_with_kv_offload_replays(decode_tokens):
+    """The same mixed step with the K/V pool in host memory (``offload``: prefill rows read
+    their union-core rows from the HBM staging area, decode rows from the hot buffers) replays
+    bit-exactly from the same hot-buffer state and equals the step without the offload."""
+    from megatron.core.inference.kv_offload.dsa_kv_offload import DSAKVOffload
+
+    device = _require_flashinfer_dsa()
+    seeded()
+    padded_rows, padded_requests, bound = 384, 4, 6144
+    d = decode_tokens
+    plan = _plan(
+        device, [d, d, 300, 37], [700, 6000, 3000, 37], 384, 4, False, bound, decode_tokens=d
+    )
+    pages = bound // PAGE
+    num_pages = padded_requests * pages
+    off = DSAKVOffload(
+        num_layers=1,
+        num_blocks=num_pages,
+        block_size=PAGE,
+        head_dim=HEAD_DIM,
+        dtype=torch.bfloat16,
+        hot_slots=padded_requests,
+        hot_rows=[4 * TOPK],
+        index_topk=TOPK,
+        decode_tokens=d,
+        max_context=bound,
+        stage_blocks=2 * pages,
+        max_requests=padded_requests,
+        max_decode_rows=padded_requests * d,
+        page_table_columns=plan.page_table.size(1),
+        max_kv_blocks=pages,
+    )
+    try:
+        keys, values = off.memory_buffer[0, 0], off.memory_buffer[1, 0]
+        keys.copy_(torch.randn_like(keys))
+        values.copy_(torch.randn_like(values))
+        index_keys = torch.randn(num_pages, PAGE, INDEX_DIM, device=device, dtype=torch.bfloat16)
+        query = torch.randn(padded_rows, HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        index_query = torch.randn(padded_rows, INDEX_DIM, device=device, dtype=torch.bfloat16)
+        # The block table behind the plan's 64-key page table (four pages per block).
+        table = (
+            plan.page_table[:, : pages * (PAGE // 64) : PAGE // 64] // (PAGE // 64)
+        ).contiguous()
+        off.update_stage([700, 6000, 3000, 37], [2, 3], padded_requests)
+        off.transfer_stage(table, non_blocking=False)
+
+        def attend(query, index_query, index_keys, offload):
+            if offload is not None:
+                off.reset()
+                off.update_hot_slots(range(padded_requests), padded_requests)
+                off.transfer_hot_slots(non_blocking=False)
+                off.steps.zero_()
+            return dsa_gqa_flashinfer.flashinfer_sparse_attention(
+                query=query,
+                key_cache=keys,
+                value_cache=values,
+                index_query=index_query,
+                index_key_cache=index_keys,
+                plan=plan,
+                index_topk=TOPK,
+                softmax_scale=HEAD_DIM**-0.5,
+                deterministic=True,
+                offload=offload,
+            )
+
+        inputs = dict(query=query, index_query=index_query, index_keys=index_keys)
+        assert torch.equal(attend(offload=off, **inputs), attend(offload=None, **inputs))
+        assert_replays_bit_exact(
+            lambda **kw: attend(offload=off, **kw),
+            inputs,
+            backward=False,
+            what="FlashInfer DSA sparse attention with the K/V offload",
+        )
+    finally:
+        off.close()
+
+
 @pytest.mark.parametrize(
     "query_lengths,kv_lengths,padded_rows,padded_requests,decode_only,decode_tokens",
     [

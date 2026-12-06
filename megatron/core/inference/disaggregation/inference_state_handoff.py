@@ -294,6 +294,13 @@ class InferenceStateHandoffMixin:
         """
         if role not in ("prefill", "decode"):
             raise ValueError(f"KV transfer role must be 'prefill' or 'decode', got {role!r}")
+        if getattr(self.context, "kv_offload", None) is not None:
+            # The receive path writes K/V and index keys into GPU pools; a host-resident K/V pool
+            # (and its per-request hot buffers) needs a two-tier receive path first.
+            raise NotImplementedError(
+                "Disaggregated KV transfer does not support the DSA K/V offload "
+                "(--inference-dsa-kv-offload) yet."
+            )
         if self.context.is_hybrid_model:
             if role == "decode" and self.context.mamba_slot_allocator is not None:
                 raise RuntimeError(

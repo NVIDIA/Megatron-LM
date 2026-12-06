@@ -539,6 +539,9 @@ class EngineLoopMixin:
                         msa.max_slots,
                     )
             output_str += self._staging_log_suffix()
+            kv_offload = getattr(self.context, "kv_offload", None)
+            if kv_offload is not None:
+                output_str += kv_offload.log_suffix()
             # Collections per generation since the previous logged step;
             # with `gc_mode="defer_full"` the last item (full collections) stays 0 while serving.
             collections = tuple(stats["collections"] for stats in gc.get_stats())

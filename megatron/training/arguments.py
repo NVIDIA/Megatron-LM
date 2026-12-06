@@ -2205,6 +2205,38 @@ def _add_inference_args(parser):
                             'dynamic batching: "bf16", or "nvfp4" (keys and queries quantized to '
                             'NVFP4 at cache-write time and scored in NVFP4; needs '
                             '--inference-dynamic-batching-dsa-backend flashinfer).')
+    group.add_argument('--inference-dsa-kv-offload', action='store_true', default=False,
+                       help='Keep the DSA-over-GQA K/V cache in host memory (Grace Blackwell) with '
+                            'per-request GPU hot buffers for decode and HBM staging for prefill; '
+                            'index keys and recurrent state stay on the GPU. Needs '
+                            '--inference-dynamic-batching-dsa-backend flashinfer.')
+    group.add_argument('--inference-dsa-kv-offload-host-gb', type=float, default=None,
+                       help='Host K/V pool per GPU (GB). Default: 85%% of the GPU\'s share of its '
+                            'NUMA node\'s available memory at startup.')
+    group.add_argument('--inference-dsa-kv-offload-hot-slots', type=int, default=None,
+                       help='Requests that can hold GPU hot buffers at once (default: max '
+                            'requests); others read host memory directly.')
+    group.add_argument('--inference-dsa-kv-offload-hot-multiplier', type=int, default=4,
+                       help='Hot-buffer rows per (request, layer) as a multiple of the DSA top-k.')
+    group.add_argument('--inference-dsa-kv-offload-hot-multiplier-first', type=int, default=8,
+                       help='Hot-buffer multiple of the first attention layers.')
+    group.add_argument('--inference-dsa-kv-offload-first-layers', type=int, default=2,
+                       help='Attention layers that take the first-layer hot-buffer multiple.')
+    group.add_argument('--inference-dsa-kv-offload-stage-tokens', type=int, default=None,
+                       help='Rows of the HBM prefill staging area (default: max sequence length + '
+                            'max tokens + one block per request).')
+    group.add_argument('--inference-dsa-kv-offload-gather-sms', type=int, default=16,
+                       help='Programs (one per SM) of the offload gather and staging copies.')
+    group.add_argument('--inference-dsa-kv-offload-max-misses', type=int, default=None,
+                       help='Most misses filled per (request, layer) and forward; the rest are '
+                            'read from host by attention.')
+    group.add_argument('--inference-dsa-kv-offload-side-stream-sms', type=int, default=0,
+                       help='0: offload kernels on the forward stream; >0: side stream in a green '
+                            'context of that many SMs; -1: high-priority side stream.')
+    group.add_argument('--inference-dsa-kv-offload-keep-host-pool-on-suspend', action='store_true',
+                       default=False,
+                       help='With --inference-kv-cache-management-mode recompute, keep the host '
+                            'pool mapped across a suspend instead of releasing it.')
     group.add_argument('--use-same-sampling-seed-across-dp-ranks',
                        action='store_false', dest='offset_sampling_seed_by_dp_rank',
                        default=True,

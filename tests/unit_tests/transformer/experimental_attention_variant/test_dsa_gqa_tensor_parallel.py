@@ -232,30 +232,31 @@ def _owned(layout: Layout, request_id: int) -> bool:
 
 
 @torch.inference_mode()
-def _serve(model, config, prompts, dsa_backend, cuda_graphs, layout=Layout()):
+def _serve(model, config, prompts, dsa_backend, cuda_graphs, layout=Layout(), **config_overrides):
     """Serve this rank's prompts greedily; returns {request_id: request}.
 
     The first two prompts start together and the third arrives two steps later, during their
     decode. EP ranks step together: a rank without work joins with a dummy forward, as the
     engine loop does.
     """
+    inference_config = dict(
+        max_sequence_length=2048,
+        max_requests=8,
+        max_tokens=2048,
+        block_size_tokens=256,
+        buffer_size_gb=0.2,
+        unified_memory_level=0,
+        num_cuda_graphs=4 if cuda_graphs else None,
+        cuda_graph_max_tokens=CUDA_GRAPH_MAX_TOKENS,
+        materialize_only_last_token_logits=False,
+        use_flashinfer_fused_rope=False,
+        dsa_backend=dsa_backend,
+        dsa_indexer_key_dtype=layout.index_key_dtype,
+        num_speculative_tokens=2 if layout.mtp else 0,
+    )
+    inference_config.update(config_overrides)
     context = DynamicInferenceContext(
-        model_config=config,
-        inference_config=InferenceConfig(
-            max_sequence_length=2048,
-            max_requests=8,
-            max_tokens=2048,
-            block_size_tokens=256,
-            buffer_size_gb=0.2,
-            unified_memory_level=0,
-            num_cuda_graphs=4 if cuda_graphs else None,
-            cuda_graph_max_tokens=CUDA_GRAPH_MAX_TOKENS,
-            materialize_only_last_token_logits=False,
-            use_flashinfer_fused_rope=False,
-            dsa_backend=dsa_backend,
-            dsa_indexer_key_dtype=layout.index_key_dtype,
-            num_speculative_tokens=2 if layout.mtp else 0,
-        ),
+        model_config=config, inference_config=InferenceConfig(**inference_config)
     )
     assert context.enable_mtp_kv_cache == layout.mtp
     controller = TextGenerationController(

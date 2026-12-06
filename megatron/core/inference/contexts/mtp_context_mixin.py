@@ -470,6 +470,8 @@ class MTPContextMixin:
             token_count=n,
             padded_token_count=padded,
         )
+        if getattr(self, "dsa_kv_offload", None) is not None:
+            self.dsa_kv_offload.use_hot_slots(True)
         if getattr(self, "cache_dsa_indexer_keys", False):
             # One query row per request, reading its first `position + 1` keys.
             self.dsa_metadata.stage_decode_rows(
@@ -527,6 +529,8 @@ class MTPContextMixin:
             token_count=active_request_count * num_slots,
             padded_token_count=padded_count * num_slots,
         )
+        if getattr(self, "dsa_kv_offload", None) is not None:
+            self.dsa_kv_offload.use_hot_slots(True)
         if getattr(self, "cache_dsa_indexer_keys", False):
             # `num_slots` causal rows per real request: row j of a request with `kv` keys reads
             # its first `kv - num_slots + j + 1`, as the MHA kernel's bottom-right causal mask
@@ -648,6 +652,10 @@ class MTPContextMixin:
                 non_blocking=False,
                 dummy_block=self.kv_block_allocator.dummy_block_idx,
             )
+            if getattr(self, "dsa_kv_offload", None) is not None:
+                # This pass's block-table rows are its prefill requests, not the step's active
+                # rows the hot slots are staged for: read the pool directly.
+                self.dsa_kv_offload.use_hot_slots(False)
         # COMMIT rather than DRAFT: per-request query lengths differ here, so the attention must
         # take the varlen path. On a pure-decode step `num_prefill_requests == 0` would otherwise
         # make `is_decode_only()` True and route to the decode kernel, whose uniform

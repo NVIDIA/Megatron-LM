@@ -20,6 +20,7 @@ from megatron.core.inference.batch_dimensions_utils import (
 )
 from megatron.core.inference.config import AsyncScheduleMode, InferenceConfig, KVCacheManagementMode
 from megatron.core.inference.inference_request import DynamicInferenceRequest
+from megatron.core.inference.kv_offload.context import DSAKVOffloadManager
 from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.inference.moe.vllm_fused_moe import VllmFusedMoeBuffers
 from megatron.core.inference.sampling.base import Sampling
@@ -491,6 +492,17 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     "NVFP4 DSA index keys need dsa_backend='flashinfer' and an indexer head dim "
                     "of 128."
                 )
+        # DSA K/V offload (megatron.core.inference.kv_offload): K/V pool in host memory, GPU hot
+        # buffers for decode, HBM staging for prefill. All of it sits behind `kv_offload`.
+        self.kv_offload: Optional[DSAKVOffloadManager] = None
+        self.dsa_kv_offload = None  # the runtime DSAKVOffload attention reads (set at allocation)
+        if inference_config.dsa_kv_offload:
+            DSAKVOffloadManager.validate(
+                inference_config,
+                dsa_backend=self.dsa_backend,
+                cache_dsa_indexer_keys=self.cache_dsa_indexer_keys,
+                cache_mla_latent=self.cache_mla_latent,
+            )
         if self.cache_mla_latent:
             assert (
                 inference_config.block_size_tokens == 64
@@ -741,6 +753,31 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 * self._dsa_index_key_bytes(kv_dtype_size_bytes)
             )
         assert self.block_size_bytes > 0
+        if inference_config.dsa_kv_offload:
+            self.kv_offload = DSAKVOffloadManager(
+                inference_config,
+                num_layers=self.num_attention_layers,
+                block_size=self.block_size_tokens,
+                head_dim=self.hidden_size_per_attention_head,
+                dtype_bytes=kv_dtype_size_bytes,
+                index_topk=self.dsa_index_topk,
+                num_speculative_tokens=self.num_speculative_tokens,
+                lookahead=self._decode_kv_lookahead_tokens if self.num_speculative_tokens else 0,
+                max_requests=inference_config.max_requests,
+                max_tokens=self.max_tokens,
+                # As max_kv_block_count below.
+                max_kv_blocks=math.ceil(
+                    inference_config.max_sequence_length / self.block_size_tokens
+                )
+                + (
+                    math.ceil(self._decode_kv_lookahead_tokens / self.block_size_tokens)
+                    if self.num_speculative_tokens
+                    else 0
+                ),
+            )
+            # A block's K/V lives in the host pool: the GPU budget pays for its index keys only.
+            self.block_size_bytes = self.kv_offload.gpu_block_bytes(self.block_size_bytes)
+            assert self.block_size_bytes > 0
 
         mamba_states_memory_per_request = 0
         if self.is_hybrid_model:
@@ -810,6 +847,16 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # Initialize block allocator.
         buffer_size_bytes = int(inference_config.buffer_size_gb * 1024**3)
+        if self.kv_offload is not None:
+            # The offload's HBM (hot buffers, position maps, prefill staging) is paid from the GPU
+            # budget, so an offload engine uses the same HBM as one without it.
+            buffer_size_bytes -= self.kv_offload.hbm_bytes
+            if buffer_size_bytes <= 0:
+                raise ValueError(
+                    f"dsa_kv_offload: hot buffers, maps and staging need "
+                    f"{self.kv_offload.hbm_bytes / 1024**3:.2f} GB, more than buffer_size_gb; "
+                    "lower the hot-buffer multiples, hot slots or stage tokens."
+                )
         paused_buffer_size_bytes = (
             0
             if inference_config.paused_buffer_size_gb is None
@@ -822,9 +869,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # collectives, so disaggregated callers can reserve one slot outside request capacity.
         # The engine's work consensus runs over the tp_ep group (ETP x EP), so a dummy forward
         # can happen whenever that group has more than one rank, including TP > 1 with EP = 1.
+        # With the DSA K/V offload, paused requests keep their recurrent-state slots (their K/V is
+        # retained in the host pool), so a rank can hold max_requests requests while running none
+        # and still need a slot for an EP dummy forward: reserve one, as handoff does.
         self.reserve_recurrent_state_dummy_slot = bool(
             self.is_hybrid_model
-            and inference_config.reserve_recurrent_state_dummy_slot
+            and (
+                inference_config.reserve_recurrent_state_dummy_slot
+                or inference_config.dsa_kv_offload
+            )
             and model_config.expert_tensor_parallel_size * model_config.expert_model_parallel_size
             > 1
         )
@@ -939,6 +992,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     "differs. Place a recurrent layer on every pipeline stage, or leave "
                     "prefix_caching_mamba_gb unset for memory-only prefix caching."
                 )
+
+        if self.kv_offload is not None:
+            block_count, paused_block_count = self.kv_offload.size_pool(
+                block_count, paused_block_count, torch.cuda.current_device()
+            )
 
         # Prefix-cache state lives beside the allocator:
         # the host hash registry is shared with the Mamba cache,
@@ -1325,6 +1383,23 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 dtype=self.params_dtype,
                 device=torch.cuda.current_device(),
             )
+        elif self.kv_offload is not None:
+            from megatron.core.inference.contexts.attention_context.dsa_flashinfer_plan import (
+                page_table_columns,
+            )
+
+            assert self.num_attention_heads_per_partition == 1
+            self.dsa_kv_offload = self.kv_offload.allocate(
+                self.kv_block_allocator.pool_size,
+                page_table_columns(
+                    self.max_kv_block_count,
+                    self.block_size_tokens,
+                    self.max_sequence_length,
+                    self.dsa_index_topk,
+                ),
+                self.params_dtype,
+            )
+            self.memory_buffer = self.dsa_kv_offload.memory_buffer
         else:
             self.memory_buffer = torch.empty(
                 (
@@ -1369,10 +1444,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             and not self._uses_torch_memory_saver
         ):
             assert self.unified_memory_level == 0
-            self._offloadable_tensor_names.add("memory_buffer")
-            self._offloadable_cpu_backups["memory_buffer"] = torch.empty_like(
-                self.memory_buffer, device="cpu"
-            ).pin_memory()
+            # An offloaded K/V pool already lives in host memory and stays mapped.
+            if self.kv_offload is None:
+                self._offloadable_tensor_names.add("memory_buffer")
+                self._offloadable_cpu_backups["memory_buffer"] = torch.empty_like(
+                    self.memory_buffer, device="cpu"
+                ).pin_memory()
             if self.cache_dsa_indexer_keys:
                 self._offloadable_tensor_names.add("dsa_memory_buffer")
                 self._offloadable_cpu_backups["dsa_memory_buffer"] = torch.empty_like(
@@ -1995,6 +2072,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         with ctx_manager:
             self._allocate_memory_buffer()
             self._allocate_mamba_states()
+        if self.dsa_kv_offload is not None:
+            # Planned forwards with prefill tiles stage their K/V through the offload.
+            self.dsa_metadata.offload = self.dsa_kv_offload
 
         # Allocate Mamba prefix cache if configured
         self.mamba_slot_allocator: Optional[MambaSlotAllocator] = None
@@ -2045,6 +2125,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if self.kv_cache_management_mode == KVCacheManagementMode.PERSIST:
             return
 
+        if self.kv_offload is not None:
+            # Map back the hot buffers / staging (and the host pool if released); hot rows were
+            # dropped at suspend.
+            self.kv_offload.resume()
+
         if self.unified_memory_level != 0 or self._uses_torch_memory_saver:
             # Need to bring back the memory block before we reset it.
             if self._uses_torch_memory_saver:
@@ -2083,6 +2168,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         if self.kv_cache_management_mode == KVCacheManagementMode.PERSIST:
             return
+
+        if self.kv_offload is not None:
+            self.kv_offload.suspend(self.kv_cache_management_mode.value)
 
         if self.unified_memory_level != 0:
             return
@@ -3324,6 +3412,13 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 padded_requests=padded_bs,
                 decode_only=self.is_decode_only(),
             )
+            if self.kv_offload is not None:
+                active = slice(self.paused_request_count, self.paused_request_count + real_bs)
+                self.kv_offload.update(
+                    self.request_ids[active].tolist(),
+                    padded_bs,
+                    dummy=self.is_creating_cuda_graphs or is_expert_parallel_dummy_cuda_graph_step,
+                )
 
         if self.is_hybrid_model:
             # Mamba metadata update is deferred to transfer_bookkeeping_to_gpu()
@@ -3514,6 +3609,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 self.active_attn_metadata["mha_metadata"].state_data["block_table"],
                 non_blocking=record_done_event,
             )
+            if self.kv_offload is not None:
+                self.kv_offload.transfer(non_blocking=record_done_event)
 
         # Mamba metadata: copy pre-computed CPU tensors to GPU buffers.
         if hasattr(self, '_pending_mamba_transfer') and self._pending_mamba_transfer is not None:
@@ -3699,6 +3796,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.mamba_slot_allocator.reset()
         if not preserve_prefix_cache:
             self.dynamo_helper.notify_kv_cache_cleared()
+        if self.kv_offload is not None:
+            self.kv_offload.reset()
 
     def current_input_and_position_ids(
         self, *, num_warmup_tokens: Optional[int] = None
@@ -4011,6 +4110,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         kv_cache_available = self.kv_block_allocator.is_memory_available(
             num_blocks_from_pool, potential_matched_count=potential_matched_count
         )
+        if self.kv_offload is not None and kv_cache_available:
+            # Admit only while every resident request can reach its final length in the pool.
+            kv_cache_available = self.kv_offload.admits(req)
         return request_can_be_added, request_tokens_can_be_added, kv_cache_available
 
     def _find_kv_match_count(
@@ -4161,6 +4263,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             raise TokenOverflowError(req.request_id)
 
         self.request_ids[current_id] = req.request_id
+        if self.kv_offload is not None:
+            self.kv_offload.on_add(req)
 
         # Handle request metadata.
         assert (
@@ -4557,6 +4661,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if self.is_hybrid_model:
             self.mamba_metadata.free_slots(request_indexes)
 
+        if self.kv_offload is not None:
+            self.kv_offload.on_release(self.request_ids[request_indexes].reshape(-1).tolist())
+
         # Clear intermediate offset entries for released requests (CPU writes).
         if isinstance(self.mamba_metadata, PrefixCachedMambaMetadata):
             self.mamba_metadata.clear_request_entries(request_indexes)
@@ -4675,6 +4782,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         self.paused_request_count -= resume_request_count
         active_request_count += resume_request_count
+        if self.kv_offload is not None and resume_request_count:
+            self.kv_offload.on_resumed(resume_request_count)
 
         # Resume requests by assigning blocks and updating bookkeeping tensors.
         resumed_request_ids = None
@@ -5944,6 +6053,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             'active_token_count': int(self.active_token_count),
             'total_request_count': int(total_request_count),
             'max_requests': int(self.max_requests),
+            # DSA K/V offload: hot-buffer hit rate, gathered / staged GB, paused requests resumed
+            # from the host pool (evictions avoided), admission waits.
+            **(self.kv_offload.metrics() if self.kv_offload is not None else {}),
         }
 
     # ----- VLM per-request data management -----

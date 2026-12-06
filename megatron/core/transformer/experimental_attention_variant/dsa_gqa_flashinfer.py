@@ -47,7 +47,7 @@ and prefill selection both score NVFP4 queries against NVFP4 keys.
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import torch
@@ -329,19 +329,13 @@ def _invariant_core_rows(device: torch.device) -> int:
     return 2 * torch.cuda.get_device_properties(device).multi_processor_count + 1
 
 
-def _token_core(
-    query, keys, requests, table, key_rows, value_rows, out, *, index_topk, scale, core
+def _sparse_decode(
+    query, slot_tables, lengths, key_rows, value_rows, out, *, index_topk, scale, core
 ):
-    """Each row of `query` attends to its selected key positions `keys` (-1: none) of request
-    `requests[row]` with trtllm-gen token-sparse attention (page size 1). `core` holds the
-    trtllm-gen workspace and split-KV counters (``_persistent``)."""
+    """trtllm-gen token-sparse attention (page size 1) of each row of `query` over the slots
+    `slot_tables` ``[rows,2,K]`` (-1: none) of the row views `key_rows` / `value_rows`. `core` holds
+    the trtllm-gen workspace and split-KV counters (``_persistent``)."""
     core_ws, counters = core
-    rows = query.size(0)
-    slot_tables = torch.empty(rows, 2, index_topk, device=query.device, dtype=torch.int32)
-    lengths = torch.empty(rows, device=query.device, dtype=torch.int32)
-    token_sparse_kv_indices(
-        keys, requests, table, block_tables=slot_tables, seq_lens=lengths, requests_per_token=1
-    )
     trtllm_batch_decode_with_kv_cache(
         query,
         (key_rows, value_rows),
@@ -356,6 +350,31 @@ def _token_core(
         uses_shared_paged_kv_idx=False,
         multi_ctas_kv_counter_buffer=counters,
         sparse_top_k=index_topk,
+    )
+
+
+def _token_core(
+    query, keys, requests, table, key_rows, value_rows, out, *, index_topk, scale, core
+):
+    """Each row of `query` attends to its selected key positions `keys` (-1: none) of request
+    `requests[row]` with trtllm-gen token-sparse attention (page size 1). `core` holds the
+    trtllm-gen workspace and split-KV counters (``_persistent``)."""
+    rows = query.size(0)
+    slot_tables = torch.empty(rows, 2, index_topk, device=query.device, dtype=torch.int32)
+    lengths = torch.empty(rows, device=query.device, dtype=torch.int32)
+    token_sparse_kv_indices(
+        keys, requests, table, block_tables=slot_tables, seq_lens=lengths, requests_per_token=1
+    )
+    _sparse_decode(
+        query,
+        slot_tables,
+        lengths,
+        key_rows,
+        value_rows,
+        out,
+        index_topk=index_topk,
+        scale=scale,
+        core=core,
     )
     return lengths
 
@@ -548,14 +567,18 @@ def _select_prefill_topk_deterministic(plan, caches, packed, *, index_topk, widt
     return keys[plan.tiled_compact.long()]
 
 
-def _union_core_attention(plan, caches, query, positions, out, *, index_topk, softmax_scale):
+def _union_core_attention(
+    plan, caches, query, positions, out, *, index_topk, softmax_scale, stage=None
+):
     """FA4 attention of the prefill rows into ``out``, in union-core groups.
 
     Each group of ``plan.group`` consecutive tiled rows attends to the union of its rows'
     selected keys among the step's first ``plan.union_keys`` (``group_union_masks``), with a
     per-row bitmask (``_union_mask_mod``) that keeps each row on its own keys;
     ``plan.batch_starts`` are the groups' FA4 ``cu_seqlens_q``. The planner picks the group so
-    that ``union_keys`` fits FlashInfer's ``union_key_limit``.
+    that ``union_keys`` fits FlashInfer's ``union_key_limit``. ``stage``, when given, is called
+    with the groups' unions (slots) and sizes before attention reads them (the K/V offload copies
+    those rows into HBM).
     """
     rows, _, _ = query.shape
     device = query.device
@@ -577,6 +600,8 @@ def _union_core_attention(plan, caches, query, positions, out, *, index_topk, so
         mask=mask,
         num_keys=num_keys,
     )
+    if stage is not None:
+        stage(unions, union_sizes)
     _flash_attn_fwd(
         query,
         caches.key_rows,
@@ -607,9 +632,13 @@ def _decode_attention(
     batch_invariant,
     topk_ws,
     core,
+    offload=None,
+    layer=None,
 ):
     """Attention of the decode rows: dense indexer scores of all their keys, exact top-k
     (gvr_2; ``_exact_topk`` when ``deterministic``), then trtllm-gen token-sparse attention.
+    With K/V offload (``offload``, a ``DSAKVOffload``), the selected rows are first brought into
+    the layer's GPU hot buffers and attention reads them there.
     Returns the step output: ``out`` with its decode rows replaced (mixed step), or the decode
     rows' output (decode-only step) with its padding rows zeroed.
 
@@ -650,24 +679,45 @@ def _decode_attention(
     value_dim = caches.value_rows.size(-1)
     core_query, requests = query[:decode_rows], plan.decode_requests
     core_rows = max(decode_rows, _invariant_core_rows(device)) if batch_invariant else decode_rows
-    if core_rows > decode_rows:
-        pad = core_rows - decode_rows
-        core_query = torch.cat((core_query, core_query.new_zeros(pad, *core_query.shape[1:])))
-        topk = torch.cat((topk, topk.new_full((pad, index_topk), -1)))
-        requests = torch.cat((requests, requests.new_zeros(pad)))
     decode_out = torch.empty(core_rows, heads, value_dim, device=device, dtype=query.dtype)
-    _token_core(
-        core_query,
-        topk,
-        requests,
-        plan.page_table,
-        caches.key_rows,
-        caches.value_rows,
-        decode_out,
-        index_topk=index_topk,
-        scale=softmax_scale,
-        core=core,
-    )
+    if offload is not None:
+        # Bring the selected rows into the layer's GPU hot buffers; attention reads them there.
+        slot_tables, lengths = offload.plan_and_gather(layer, topk, plan)
+        key_rows, value_rows = offload.key_value_rows(layer)
+        if core_rows > decode_rows:
+            pad = core_rows - decode_rows
+            core_query = torch.cat((core_query, core_query.new_zeros(pad, *core_query.shape[1:])))
+            slot_tables = torch.cat((slot_tables, slot_tables.new_full((pad, 2, index_topk), -1)))
+            lengths = torch.cat((lengths, lengths.new_zeros(pad)))
+        _sparse_decode(
+            core_query,
+            slot_tables,
+            lengths,
+            key_rows,
+            value_rows,
+            decode_out,
+            index_topk=index_topk,
+            scale=softmax_scale,
+            core=core,
+        )
+    else:
+        if core_rows > decode_rows:
+            pad = core_rows - decode_rows
+            core_query = torch.cat((core_query, core_query.new_zeros(pad, *core_query.shape[1:])))
+            topk = torch.cat((topk, topk.new_full((pad, index_topk), -1)))
+            requests = torch.cat((requests, requests.new_zeros(pad)))
+        _token_core(
+            core_query,
+            topk,
+            requests,
+            plan.page_table,
+            caches.key_rows,
+            caches.value_rows,
+            decode_out,
+            index_topk=index_topk,
+            scale=softmax_scale,
+            core=core,
+        )
     decode_out = decode_out[:decode_rows]
     on_decode = (plan.decode_lengths > 0)[:, None, None]
     if out is not None:
@@ -692,6 +742,7 @@ def flashinfer_sparse_attention(
     deterministic: bool = False,
     index_query_scales: torch.Tensor | None = None,
     batch_invariant: bool = False,
+    offload=None,
 ) -> torch.Tensor:
     """Attention output ``[rows,Hq,Dv]`` of every step row through FlashInfer's DSA kernels;
     rows with no keys (padding) are zero.
@@ -713,6 +764,9 @@ def flashinfer_sparse_attention(
             BF16 queries and keys.
         batch_invariant: Also make each decode row's attention independent of the batch
             (``_decode_attention``); implies ``deterministic``.
+        offload: The context's ``DSAKVOffload`` when the K/V pool lives in host memory: prefill
+            tiles read their requests' K/V from its HBM staging area, decode rows from its hot
+            buffers.
     """
     deterministic = deterministic or batch_invariant
     if deterministic and index_query_scales is not None:
@@ -741,6 +795,7 @@ def flashinfer_sparse_attention(
     # The only lookup of the per-device buffers, so that one cache entry serves every call.
     core_ws, counters, topk_ws, arrivals, offsets = _persistent(device.index, heads, 4096)
     out = None
+    layer = offload.layer_of(key_cache) if offload is not None else None
 
     if plan.num_tiles:
         out = torch.zeros(rows, heads, value_dim, device=device, dtype=query.dtype)
@@ -768,8 +823,24 @@ def flashinfer_sparse_attention(
                 capacity=capacity,
                 arrivals=arrivals,
             )
+        core_plan, core_caches, stage = plan, caches, None
+        if offload is not None:
+            # The union core reads up to 16K keys per row group from the host pool's slot space:
+            # point staged requests at the HBM staging area and copy there the rows the groups'
+            # unions select (``DSAKVOffload.stage_union``) before attention reads them.
+            key_rows, value_rows = offload.key_value_rows(layer)
+            core_plan = replace(plan, page_table=offload.staged_page_table(layer, plan.page_table))
+            core_caches = replace(caches, key_rows=key_rows, value_rows=value_rows)
+            stage = functools.partial(offload.stage_union, layer)
         _union_core_attention(
-            plan, caches, query, positions, out, index_topk=index_topk, softmax_scale=softmax_scale
+            core_plan,
+            core_caches,
+            query,
+            positions,
+            out,
+            index_topk=index_topk,
+            softmax_scale=softmax_scale,
+            stage=stage,
         )
 
     if plan.decode_rows:
@@ -787,6 +858,8 @@ def flashinfer_sparse_attention(
             batch_invariant=batch_invariant,
             topk_ws=topk_ws,
             core=(core_ws, counters),
+            offload=offload,
+            layer=layer,
         )
     return out
 
@@ -853,5 +926,6 @@ def dynamic_sparse_attention(
         deterministic=use_deterministic_mode(),
         batch_invariant=inference_context.batch_invariant_mode,
         index_query_scales=index_query_scales,
+        offload=getattr(inference_context, "dsa_kv_offload", None),
     )
     return output.view(num_tokens, 1, num_query_heads * value_cache.size(-1))

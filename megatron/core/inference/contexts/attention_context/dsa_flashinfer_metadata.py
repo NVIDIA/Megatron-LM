@@ -2,6 +2,7 @@
 
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 
 from . import dsa_flashinfer_plan as plan_lib
@@ -83,6 +84,9 @@ class FlashInferDSAMetadata(MetadataBase):
             self._cpu_views[name] = self._cpu_buf[offset : offset + size]
             self._gpu_views[name] = self._gpu_buf[offset : offset + size]
             offset += size
+        # The context's DSAKVOffload (megatron.core.inference.kv_offload), if any: every planned
+        # forward with prefill tiles also stages its prefill requests' K/V blocks into HBM.
+        self.offload = None
         self.page_table = torch.zeros(
             max_requests,
             plan_lib.page_table_columns(
@@ -132,6 +136,15 @@ class FlashInferDSAMetadata(MetadataBase):
             padded_tokens, padded_requests, decode_only, padded_prefill_requests, self.decode_tokens
         )
         self._page_rows = padded_requests
+        if self.offload is not None:
+            prefill = []
+            if self._sizes["tiles"]:
+                requests = plan_lib._StepRequests.from_lengths(query_lengths, kv_lengths)
+                on_decode, _, _ = plan_lib._plan_decode_rows(
+                    requests, self._sizes["decode_rows"], decode_only, self.decode_tokens
+                )
+                prefill = np.flatnonzero(~on_decode)
+            self.offload.update_stage(kv_lengths, prefill, padded_requests)
 
     def transfer(
         self, block_table: torch.Tensor, non_blocking: bool, dummy_block: Optional[int] = None
@@ -146,6 +159,8 @@ class FlashInferDSAMetadata(MetadataBase):
         if dummy_block is not None:
             block_table = torch.where(block_table >= 0, block_table, dummy_block)
         plan_lib.fill_page_table(block_table, self.block_size_tokens, self.page_table)
+        if self.offload is not None:
+            self.offload.transfer_stage(block_table, non_blocking)
 
     def stage_decode_rows(
         self,
@@ -207,11 +222,14 @@ class FlashInferDSAMetadata(MetadataBase):
             self._page_rows,
             self._group,
             self._union_keys,
+            self.offload.snapshot_stage() if self.offload is not None else None,
         )
 
     def restore(self, state: Tuple[Any, ...]) -> None:
         """Put back a plan saved by ``snapshot``."""
-        gpu_buf, page_table, lengths, sizes, page_rows, group, union_keys = state
+        gpu_buf, page_table, lengths, sizes, page_rows, group, union_keys, offload_stage = state
+        if offload_stage is not None:
+            self.offload.restore_stage(offload_stage)
         self._gpu_buf.copy_(gpu_buf)
         self.page_table[:page_rows].copy_(page_table)
         self._lengths, self._sizes, self._page_rows = lengths, sizes, page_rows

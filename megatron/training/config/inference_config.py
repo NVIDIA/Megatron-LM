@@ -25,7 +25,7 @@ from this declarative config plus the runtime artifacts. This mirrors the
 """
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 if TYPE_CHECKING:
     from megatron.core.inference.config import InferenceConfig
@@ -152,6 +152,39 @@ class InferenceSetupConfig:
     """Format of the DSA-over-GQA index-key cache in dynamic batching: "bf16", or "nvfp4" (keys
     and queries quantized to NVFP4 at cache-write time and scored in NVFP4; needs the
     "flashinfer" DSA backend)."""
+
+    inference_dsa_kv_offload: bool = False
+    """DSA K/V cache in host memory with GPU hot buffers (see InferenceConfig.dsa_kv_offload)."""
+
+    inference_dsa_kv_offload_host_gb: Optional[float] = None
+    """Host K/V pool (GB per GPU); None: auto-sized from the NUMA node's available memory."""
+
+    inference_dsa_kv_offload_hot_slots: Optional[int] = None
+    """Requests that can hold hot buffers at once (None: max requests)."""
+
+    inference_dsa_kv_offload_hot_multiplier: int = 4
+    """Hot-buffer rows per (request, layer) as a multiple of top-k."""
+
+    inference_dsa_kv_offload_hot_multiplier_first: int = 8
+    """Hot-buffer multiple of the first inference_dsa_kv_offload_first_layers layers."""
+
+    inference_dsa_kv_offload_first_layers: int = 2
+    """Attention layers that take the first-layer multiple."""
+
+    inference_dsa_kv_offload_stage_tokens: Optional[int] = None
+    """Rows of the HBM prefill staging area (None: derived)."""
+
+    inference_dsa_kv_offload_gather_sms: int = 16
+    """Programs of the offload gather and staging copies."""
+
+    inference_dsa_kv_offload_max_misses: Optional[int] = None
+    """Most misses filled per (request, layer) and forward (None: all)."""
+
+    inference_dsa_kv_offload_side_stream_sms: int = 0
+    """0: same stream; >0: green-context side stream of that many SMs; -1: priority side stream."""
+
+    inference_dsa_kv_offload_keep_host_pool_on_suspend: bool = False
+    """Keep the host pool across a recompute-mode suspend."""
 
     inference_dynamic_batching_sampling_backend: Literal["torch", "flashinfer"] = "flashinfer"
     """Which sampling kernels to use during inference. Defaults to "flashinfer" and falls back to
@@ -511,6 +544,19 @@ class InferenceSetupConfig:
             dsa_backend=self.inference_dynamic_batching_dsa_backend,
             dsa_indexer_key_dtype=self.inference_dynamic_batching_dsa_indexer_key_dtype,
             sampling_backend=self.inference_dynamic_batching_sampling_backend,
+            dsa_kv_offload=self.inference_dsa_kv_offload,
+            dsa_kv_offload_host_gb=self.inference_dsa_kv_offload_host_gb,
+            dsa_kv_offload_hot_slots=self.inference_dsa_kv_offload_hot_slots,
+            dsa_kv_offload_hot_multiplier=self.inference_dsa_kv_offload_hot_multiplier,
+            dsa_kv_offload_hot_multiplier_first=self.inference_dsa_kv_offload_hot_multiplier_first,
+            dsa_kv_offload_first_layers=self.inference_dsa_kv_offload_first_layers,
+            dsa_kv_offload_stage_tokens=self.inference_dsa_kv_offload_stage_tokens,
+            dsa_kv_offload_gather_sms=self.inference_dsa_kv_offload_gather_sms,
+            dsa_kv_offload_max_misses=self.inference_dsa_kv_offload_max_misses,
+            dsa_kv_offload_side_stream_sms=self.inference_dsa_kv_offload_side_stream_sms,
+            dsa_kv_offload_keep_host_pool_on_suspend=(
+                self.inference_dsa_kv_offload_keep_host_pool_on_suspend
+            ),
             offset_sampling_seed_by_dp_rank=self.offset_sampling_seed_by_dp_rank,
             async_sched_mode=AsyncScheduleMode(self.inference_dynamic_batching_async_sched_mode),
             logprobs_mode=self.inference_dynamic_batching_logprobs_mode,

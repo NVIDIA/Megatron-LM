@@ -853,6 +853,58 @@ class InferenceConfig:
     a FlashInfer build with NVFP4 indexer kernels, and is rejected in batch-invariant mode (tied
     NVFP4 scores make the top-k selection run-dependent)."""
 
+    dsa_kv_offload: bool = False
+    """Keep the DSA-over-GQA K/V cache in host memory (``cuMemCreate`` on the GPU's own NUMA
+    node, mapped for device access) and give decode attention per-request GPU hot buffers of
+    recently selected rows (``megatron.core.inference.kv_offload``). Index keys and recurrent
+    state stay on the GPU; prefill stages the rows its union core reads in HBM. Needs
+    dsa_backend="flashinfer" and a coherent CPU-GPU system (Grace Blackwell). ``buffer_size_gb``
+    budgets the GPU side (index keys, recurrent state, hot buffers, staging) and
+    ``dsa_kv_offload_host_gb`` the host K/V pool. Requests are admitted only while every
+    resident request can reach its final length in the pool."""
+
+    dsa_kv_offload_host_gb: Optional[float] = None
+    """Host K/V pool size (GB) per GPU for ``dsa_kv_offload``. None: 85% of the GPU's share of
+    its NUMA node's available memory (free + reclaimable page cache) at startup. A size the node
+    cannot provide is rejected at startup."""
+
+    dsa_kv_offload_hot_slots: Optional[int] = None
+    """Requests that can hold hot buffers at once (None: max_requests). Hot slots belong to
+    active requests (paused ones give theirs back); active requests beyond this read the pool
+    directly, which is exact but slower."""
+
+    dsa_kv_offload_hot_multiplier: int = 4
+    """Hot-buffer rows per (request, layer), as a multiple of the DSA top-k."""
+
+    dsa_kv_offload_hot_multiplier_first: int = 8
+    """Hot-buffer multiple for the first ``dsa_kv_offload_first_layers`` attention layers (they
+    select less repetitively)."""
+
+    dsa_kv_offload_first_layers: int = 2
+    """Attention layers that take ``dsa_kv_offload_hot_multiplier_first``."""
+
+    dsa_kv_offload_stage_tokens: Optional[int] = None
+    """K/V rows of the HBM prefill staging area (one layer at a time); None: max_sequence_length +
+    max_tokens + one block per request. Prefill requests that do not fit are read from host."""
+
+    dsa_kv_offload_gather_sms: int = 16
+    """Programs (one per SM) of the host-to-HBM gather and staging copies."""
+
+    dsa_kv_offload_max_misses: Optional[int] = None
+    """Most misses a (request, layer) fills per forward (None: all). The rest are read from host
+    directly by attention."""
+
+    dsa_kv_offload_side_stream_sms: int = 0
+    """Where the offload plan and gather run: 0 on the forward's stream; > 0 on a side stream in a
+    green context of that many SMs (falls back to a high-priority side stream when green contexts
+    are unavailable); -1 on a high-priority side stream."""
+
+    dsa_kv_offload_keep_host_pool_on_suspend: bool = False
+    """With ``kv_cache_management_mode="recompute"``, keep the host pool mapped across a suspend
+    (skips re-allocating it on resume) instead of releasing it. The hot buffers and staging area
+    always give their HBM back unless the mode is "persist"; with "offload" the host pool is kept
+    (it holds the suspended requests' K/V)."""
+
     sampling_backend: Literal['torch', 'flashinfer'] = 'torch'
     """Which sampling kernels to use during inference. Falls back to "torch" with a warning if
     "flashinfer" is requested but the package is not installed."""
@@ -1051,6 +1103,24 @@ class InferenceConfig:
                 "dsa_indexer_key_dtype='nvfp4' needs dsa_backend='flashinfer'; the "
                 f"{self.dsa_backend!r} DSA backend scores BF16 index keys only."
             )
+
+        if self.dsa_kv_offload:
+            if self.dsa_backend != 'flashinfer':
+                raise ValueError("dsa_kv_offload needs dsa_backend='flashinfer'.")
+            if self.dsa_kv_offload_host_gb is not None and self.dsa_kv_offload_host_gb <= 0:
+                raise ValueError("dsa_kv_offload_host_gb must be positive (or None: auto-size).")
+            if self.unified_memory_level != 0:
+                raise ValueError("dsa_kv_offload is incompatible with unified_memory_level > 0.")
+            if self.disaggregation_role is not None:
+                raise ValueError(
+                    "dsa_kv_offload does not support disaggregated prefill/decode serving yet "
+                    "(the KV receive path writes into GPU pools)."
+                )
+            if self.dsa_kv_offload_hot_slots is not None and self.dsa_kv_offload_hot_slots < 1:
+                raise ValueError("dsa_kv_offload_hot_slots must be at least 1.")
+            for name in ("hot_multiplier", "hot_multiplier_first", "gather_sms"):
+                if getattr(self, f"dsa_kv_offload_{name}") < 1:
+                    raise ValueError(f"dsa_kv_offload_{name} must be at least 1.")
 
         if self.sampling_backend == 'flashinfer':
             try:
