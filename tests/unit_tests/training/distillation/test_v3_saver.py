@@ -1,0 +1,466 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""Unit tests for offline KD v3 paired logits saving, top-K/top-P extraction, CP, and MSC."""
+
+import collections
+import json
+import types
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
+
+from megatron.core import msc_utils
+from megatron.training.distillation import (
+    logits_saver,
+)
+from megatron.training.distillation import v3_format as codec
+from megatron.training.distillation import v3_replay as replay
+from megatron.training.distillation import v3_saver, v3_storage
+from megatron.training.distillation.format import arrow
+from tests.unit_tests.training.distillation.v3_test_helpers import (
+    Storage,
+    batch_targets,
+    finalizing_saver,
+    flush_path,
+    ids_of,
+    inputs,
+    make_record,
+    part_path,
+    read_meta,
+    reader,
+    replay_order,
+    runtime_environment_context,
+    settings,
+    target_roundtrip,
+)
+
+
+@pytest.fixture
+def runtime_environment(monkeypatch):
+    with runtime_environment_context(monkeypatch) as args:
+        yield args
+
+
+def _bare_saver(
+    cls,
+    *,
+    tp_size: int = 1,
+    tp_rank: int = 0,
+    tp_group=None,
+    tp_dst: int = 0,
+    k: int = 2,
+    p: float | None = None,
+    min_k: int = 1,
+    save_dtype: torch.dtype = torch.float32,
+    real_vocab_size: int | None = None,
+):
+    """Build a minimal saver instance without registering hooks or starting mp.Manager."""
+    saver = cls.__new__(cls)
+    saver.tp_size = tp_size
+    saver.tp_rank = tp_rank
+    saver.tp_group = tp_group
+    saver._tp_dst_rank_global = tp_dst
+    saver.k = k
+    saver.p = p
+    saver.min_k = min_k
+    saver._save_dtype = save_dtype
+    saver._real_vocab_size = real_vocab_size
+    saver._topp_kept_counts = []
+    return saver
+
+
+def test_flush_finalizer_confirms_every_writer_upload(runtime_environment):
+    saver = finalizing_saver(v3_saver.PairedLogitsSaver)
+    saver._publish_flush = lambda *args: None  # Exercise writer agreement independently of storage.
+    saver._last_flush = {"key": "k", "start": 0, "end": 2}
+    saver._results["k"] = {"start": 0, "end": 2}
+    saver.flush_finalize_fn(2)()
+    assert not saver._results  # Each report confirms exactly one flush.
+    with pytest.raises(RuntimeError, match="exited without a report"):
+        saver.flush_finalize_fn(2)()
+    saver._results["k"] = {"start": 0, "end": 2}
+    with pytest.raises(RuntimeError, match="disagree on the flush"):
+        saver.flush_finalize_fn(4)()
+    saver.dp_size = 2  # The other data-parallel writer never reported.
+    saver._results["k"] = {"start": 0, "end": 2}
+    with pytest.raises(RuntimeError, match="Missing offline KD v3 writer reports"):
+        saver.flush_finalize_fn(2)()
+    saver._failure_event.set()
+    with pytest.raises(RuntimeError, match="upload failed"):
+        saver.flush_finalize_fn(2)()
+
+
+def test_teacher_attempt_commit_discards_rerun_data(runtime_environment, monkeypatch):
+    args = runtime_environment
+    monkeypatch.setattr(v3_saver, "get_num_microbatches", lambda: 2)
+    args.global_batch_size = 4
+    saver = v3_saver.PairedLogitsSaver.__new__(v3_saver.PairedLogitsSaver)
+    saver.tp_rank = saver.cp_rank = saver.dp_rank = 0
+    saver.cp_size = saver.dp_size = 1
+    saver._initialized = True
+    saver.metadata_dict = {"contract": {"attention_mode": "causal"}}
+    saver._real_vocab_size = 1 << 17
+    saver._captured = []
+    saver._pending_writes = collections.OrderedDict()
+    saver._process_single_microbatch = lambda logits: (
+        logits.half(),
+        logits.long(),
+        torch.zeros(logits.shape[:2]),
+    )
+
+    def forward(ids):
+        source = inputs(ids)
+        saver.capture(source)
+        saver._forward_hook(
+            types.SimpleNamespace(training=True), (), source["tokens"].T.unsqueeze(-1)
+        )
+
+    saver.begin_attempt()
+    forward([0, 1])
+    forward([2, 3])
+    assert not saver._pending_writes
+    saver.begin_attempt()
+    forward([4, 5])
+    forward([6, 7])
+    saver.commit_attempt()
+    record = saver._pending_writes[(0, 4)]
+    batch = record["batch"]
+    assert "sample_ids" not in record and "sample_id" not in batch.schema.names
+    restored, _ = arrow.decode_block(batch.select(list(arrow.INPUT_COLUMNS)))
+    assert restored["tokens"][0] == 400
+    # Identity targets are not log probabilities, so inspect the columns directly.
+    values, indices, tail = batch_targets(batch)
+    weights = restored["loss_mask"]
+    assert torch.equal(restored["tokens"].long()[weights != 0], indices.squeeze(-1))
+    assert torch.equal(values.long(), indices)
+    assert tail.dtype == np.float32 and tail.shape == values.shape[:1]
+
+
+def test_saver_writes_files_readable_by_replay(tmp_path, runtime_environment):
+    metadata = settings()
+    writes = {}
+    for iteration in (0, 1):
+        start, end = iteration * 8, (iteration + 1) * 8
+        for rank in (0, 1):
+            ids = [start + (mb * 2 + rank) * 2 + j for mb in range(2) for j in range(2)]
+            record = make_record(codec.capture_batch(inputs(ids)), metadata["contract"])
+            writes.setdefault(rank, {})[(start, end)] = {
+                "start": start,
+                "end": end,
+                "batch": arrow.samples_batch(*record, vocab_size=1 << 17),
+            }
+    results = {}
+    for rank in (0, 1):
+        task = {
+            "key": rank,
+            "start": 0,
+            "end": 2,
+            "directory": v3_storage.flush_dir(v3_storage.REPLAY, 0, 2),
+            "writer": rank,
+            "writers": 2,
+            "writer_mbs": 2,
+        }
+        v3_saver.PairedLogitsSaver._write_batched_tar(
+            str(tmp_path), writes[rank], json.dumps(metadata), task, results, None
+        )
+    assert [(report["start"], report["end"]) for report in results.values()] == [(0, 2), (0, 2)]
+    assert [report["part"]["path"] for report in results.values()] == [
+        v3_storage.part_name(rank) for rank in (0, 1)
+    ]
+    saver = finalizing_saver(v3_saver.PairedLogitsSaver, dp_size=2)
+    saver.save_dir, saver.metadata_dict = str(tmp_path), metadata
+    saver._publish_flush(0, 2, list(results.values()))
+    storage = Storage(str(tmp_path))
+    assert v3_storage.flush_objects(storage, v3_storage.REPLAY) == [
+        flush_path(0, 2),
+        part_path(0, 0, 2),
+        part_path(1, 0, 2),
+    ]
+    index = json.loads(storage.read(flush_path(0, 2)))
+    assert {key: index[key] for key in index if key not in ("schemas", "parts")} == {
+        "group_version": 1,
+        "start_iteration": 0,
+        "end_iteration": 2,
+        "writer_mbs": 2,
+        "settings": metadata,
+    }
+    assert len(index["schemas"]) == 1  # Both writers' files share their columns.
+    assert [(part["path"], part["schema"]) for part in index["parts"]] == [
+        (v3_storage.part_name(rank), 0) for rank in (0, 1)
+    ]
+    assert read_meta(storage, (0, 2)) == metadata
+    live = reader(storage, metadata)
+    assert ids_of(live.samples(list(range(16)), 16)) == replay_order(0, 16)
+    live.close()
+
+
+def test_only_v3_extracts_vocabularies_above_17_bits():
+    logits = torch.arange((1 << 17) + 1, dtype=torch.float32).reshape(1, 1, -1)
+    legacy = _bare_saver(logits_saver.LogitsSaverHooks, k=2)
+    with pytest.raises(AssertionError, match="maximum supported"):
+        legacy._process_single_microbatch(logits)
+    paired = _bare_saver(v3_saver.PairedLogitsSaver, k=2)
+    values, indices, tail = paired._process_single_microbatch(logits)
+    assert indices.tolist() == [[[1 << 17, (1 << 17) - 1]]]
+    restored, ids, _ = target_roundtrip(
+        values.reshape(1, 2),
+        indices.reshape(1, 2),
+        tail.reshape(1),
+        vocab_size=logits.shape[-1],
+    )
+    assert torch.equal(ids, indices.reshape(1, 2))
+    assert torch.equal(restored, values.reshape(1, 2))
+
+
+@pytest.mark.parametrize("local_vocab_size", [4, 1 << 23])
+def test_tp_transport_preserves_wide_indices(local_vocab_size, monkeypatch):
+    remote_id = 2 * local_vocab_size - 1
+
+    def gather(tensor, outputs, dst, group):
+        assert tensor.dtype == torch.float32
+        outputs[0].copy_(tensor)
+        outputs[1].copy_(torch.tensor([[[[6.0, -0.5, remote_id]]]], dtype=torch.float32))
+
+    monkeypatch.setattr(dist, "gather", gather)
+    saver = _bare_saver(logits_saver.LogitsSaverHooks, tp_size=2, tp_rank=0)
+    values, ids = saver._compute_global_topk(
+        torch.tensor([[[5.0]]]),
+        torch.tensor([[[-1.0]]]),
+        torch.tensor([[[1]]]),
+        1,
+        local_vocab_size,
+    )
+    assert ids.item() == remote_id
+    assert values.item() == -0.5
+    assert values.dtype == torch.float32
+
+
+@pytest.mark.parametrize("tp,real", [(1, 5), (2, 5), (2, 4)])
+def test_saver_excludes_vocabulary_padding(tp, real, monkeypatch):
+    """Padded IDs are never selected and carry no probability mass, under TP too.
+
+    With TP=2 the second shard holds one real entry (``real=5``) or none (``real=4``).
+    """
+    full = torch.tensor([[[2.0, 5.0, 1.0, 4.0, 3.0, 9.0, 9.0, 9.0]]])  # IDs 5..7: padding.
+    shards = full.chunk(tp, dim=-1)
+    current, local_lses, candidates = [0], [], {}
+
+    def run(rank):
+        current[0] = rank
+        saver = _bare_saver(
+            logits_saver.LogitsSaverHooks,
+            tp_size=tp,
+            tp_rank=rank,
+            tp_group=object(),
+            k=3,
+            real_vocab_size=real,
+        )
+        return saver._topk_logprobs(shards[rank])
+
+    def record(tensor, op, group):
+        if op == dist.ReduceOp.MAX:
+            local_lses.append(tensor.clone())
+
+    def no_gather(tensor, outputs, dst, group):
+        for output in outputs or []:
+            output.zero_()
+
+    if tp > 1:
+        # First learn each shard's local log-sum-exp, then run the real collectives.
+        monkeypatch.setattr(dist, "all_reduce", record)
+        monkeypatch.setattr(dist, "gather", no_gather)
+        for rank in range(tp):
+            run(rank)
+        lses = torch.stack(local_lses)
+        maximum = lses.max(0).values
+
+        def reduce(tensor, op, group):
+            maximum_op = op == dist.ReduceOp.MAX
+            tensor.copy_(maximum if maximum_op else (lses - maximum).exp().sum(0))
+
+        def gather(tensor, outputs, dst, group):
+            candidates[current[0]] = tensor.clone()
+            for rank, output in enumerate(outputs or []):
+                output.copy_(candidates[rank])
+
+        monkeypatch.setattr(dist, "all_reduce", reduce)
+        monkeypatch.setattr(dist, "gather", gather)
+        for rank in reversed(range(1, tp)):
+            assert run(rank) is None
+    values, indices = run(0)
+    expected = full[..., :real].log_softmax(-1).topk(3, dim=-1)
+    assert indices.tolist() == expected.indices.tolist()
+    assert torch.allclose(values, expected.values)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_inherited_tp_top_p_survives_v3_codec(dtype, monkeypatch):
+    full = torch.tensor([[[5.0, 3.0, 1.0, 6.0, 4.0, 2.0]], [[2.0, 4.0, 6.0, 1.0, 3.0, 5.0]]])
+    chunks = full.chunk(2, dim=-1)
+    lses = torch.stack([torch.logsumexp(c, -1, keepdim=True) for c in chunks])
+    maximum = lses.max(0).values
+    global_lse = torch.logsumexp(full, -1, keepdim=True)
+    calls = []
+
+    def reduce(tensor, op, group):
+        calls.append(op)
+        tensor.copy_(
+            maximum if op == dist.ReduceOp.MAX else (lses - maximum).exp().sum(0)
+        )
+
+    def gather(tensor, outputs, dst, group):
+        for rank, chunk in enumerate(chunks):
+            values, indices = chunk.topk(3, dim=-1)
+            outputs[rank].copy_(
+                torch.stack((values, values - global_lse, (indices + rank * 3).float()), -1)
+            )
+
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    monkeypatch.setattr(dist, "gather", gather)
+    saver = _bare_saver(
+        v3_saver.PairedLogitsSaver,
+        tp_size=2,
+        tp_rank=0,
+        tp_group=object(),
+        tp_dst=7,
+        k=4,
+        p=0.7,
+        min_k=2,
+        save_dtype=dtype,
+    )
+    # Tail is computed from fp32 values before downcasting to save_dtype.
+    values, indices, tail = saver._process_single_microbatch(chunks[0])
+    assert calls == [dist.ReduceOp.MAX, dist.ReduceOp.SUM]
+    expected, expected_ids = full.log_softmax(-1).topk(4, dim=-1)
+    probs = expected.exp()
+    keep = (probs.cumsum(-1) - probs < 0.7) | (torch.arange(4) < 2)
+    assert torch.equal(indices, torch.where(keep, expected_ids, -1))
+    assert torch.allclose(values, torch.where(keep, expected, -1e3).to(dtype), atol=1e-6)
+    kept_mass = (full.softmax(-1).topk(4, dim=-1).values * keep).sum(-1)
+    assert torch.allclose(tail, (1 - kept_mass).log(), atol=1e-6)
+    restored, restored_ids, restored_tail = target_roundtrip(
+        values.reshape(-1, 4), indices.reshape(-1, 4), tail.reshape(-1), vocab_size=6
+    )
+    assert torch.equal(restored_tail, tail.reshape(-1))
+    assert torch.equal(restored, values.reshape(-1, 4))
+    assert torch.equal(
+        restored_ids[keep.reshape(-1, 4)], expected_ids.reshape(-1, 4)[keep.reshape(-1, 4)]
+    )
+    assert (restored[~keep.reshape(-1, 4)] == -1e3).all()
+    assert values.shape[-1] == 4  # Different nucleus sizes never change collective shapes.
+
+
+def test_top_p_metric_is_committed_only_for_accepted_attempt(runtime_environment, monkeypatch):
+    args = runtime_environment
+    args.curr_iteration = 12
+    events = []
+    monkeypatch.setattr(
+        v3_saver,
+        "get_tensorboard_writer",
+        lambda: types.SimpleNamespace(add_scalar=lambda *a: events.append(a)),
+    )
+    saver = v3_saver.PairedLogitsSaver.__new__(v3_saver.PairedLogitsSaver)
+    saver.tp_rank = saver.cp_rank = saver.dp_rank = 0
+    saver._initialized = True
+    saver.metadata_dict = {}
+    saver._captured = []
+    saver._pending_writes = {}
+    saver._topp_kept_counts = [99.0]
+    saver.begin_attempt()
+    saver._topp_kept_counts = [2.0, 4.0]
+    saver._iteration_records = {"start": 0, "end": 4}
+    saver.commit_attempt()
+    assert events == [("avg-logprobs-kept", 3.0, 12)]
+    assert not saver._topp_kept_counts
+
+
+def test_msc_opt_in_and_worker_enable_are_preserved(runtime_environment, monkeypatch):
+    calls = []
+    backend = types.SimpleNamespace(
+        glob=lambda pattern: calls.append(pattern) or ["msc://test/dump/" + flush_path(0, 1)]
+    )
+    monkeypatch.setattr(msc_utils, "msc", backend)
+    monkeypatch.setattr(msc_utils.MultiStorageClientFeature, "_enabled", False)
+    with pytest.raises(RuntimeError, match="enable-msc"):
+        Storage("msc://test/dump")
+    monkeypatch.setattr(v3_saver, "write_file", lambda *a: (b"", {}))
+    monkeypatch.setattr(
+        v3_saver, "Storage", lambda root: types.SimpleNamespace(write=lambda *a: None)
+    )
+    task = {"key": "k", "start": 0, "end": 1, "directory": "d", "writer": 0}
+    v3_saver.PairedLogitsSaver._write_batched_tar(
+        "msc://test/dump",
+        {0: {"start": 0, "end": 8, "batch": types.SimpleNamespace(num_rows=8)}},
+        "{}",
+        task,
+        {},
+        None,
+    )
+    assert msc_utils.MultiStorageClientFeature.is_enabled()
+    storage = Storage("msc://test/dump")
+    for _ in range(2):
+        objects = v3_storage.flush_objects(storage, v3_storage.REPLAY)
+        assert v3_storage.published_spans(objects, v3_storage.REPLAY) == [(0, 1)]
+    assert len(calls) == 2  # Refreshes never reuse a stale application-level listing.
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_cp_saver_reassembles_canonical_token_targets(runtime_environment, monkeypatch, packed):
+    monkeypatch.setattr(v3_saver, "get_num_microbatches", lambda: 1)
+    captured = codec.capture_batch(inputs([0, 1], packed=packed))
+    maps = [replay.token_map(captured, rank, 2) for rank in range(2)]
+    full_ids = captured["tokens"].long().reshape(-1, 1)
+    full_values = -(full_ids.float() + 1) / 1000  # Distinct log probabilities per token.
+    full_tail = codec.tail_logprob(full_values)
+    mapped = [replay.map_targets(full_values, full_ids, full_tail, m) for m in maps]
+    parts = [maps, *([part[field] for part in mapped] for field in range(3))]
+    calls = []
+
+    def gather(tensor, buffers, dst, group):
+        for output, expected in zip(buffers, parts[len(calls)]):
+            output.copy_(expected)
+        calls.append(tensor)
+
+    monkeypatch.setattr(dist, "gather", gather)
+    saver = v3_saver.PairedLogitsSaver.__new__(v3_saver.PairedLogitsSaver)
+    saver.cp_rank = saver.dp_rank = 0
+    saver.cp_size = 2
+    saver.dp_size = 1
+    saver.cp_group = object()
+    saver._cp_dst_rank_global = 9
+    saver.metadata_dict = {
+        "contract": {"attention_mode": "isolated_segments" if packed else "causal"}
+    }
+    saver._real_vocab_size = 1 << 17
+    saver._captured = [(captured, maps[0], *mapped[0])]
+    saver._serialize_attempt()
+    values, indices, tail = batch_targets(saver._iteration_records["batch"])
+    tail = arrow._tensor(tail)
+    assert len(calls) == 4
+    rows = captured["loss_mask"] != 0  # No trailing padding here, so only weights drop rows.
+    assert torch.equal(values, full_values[rows])
+    assert torch.equal(indices, full_ids[rows])
+    assert torch.equal(tail, full_tail[rows])
+
+
+def test_v3_async_write_failure_sets_shared_event(runtime_environment, monkeypatch, tmp_path):
+    failures = []
+
+    def broken(*args):
+        raise OSError("failed publication")
+
+    monkeypatch.setattr(v3_saver, "write_file", lambda *a: (b"", {}))
+    monkeypatch.setattr(v3_saver, "Storage", lambda root: types.SimpleNamespace(write=broken))
+    event = types.SimpleNamespace(set=lambda: failures.append(True))
+    with pytest.raises(OSError, match="failed publication"):
+        v3_saver.PairedLogitsSaver._write_batched_tar(
+            str(tmp_path),
+            {0: {"start": 0, "end": 8, "batch": types.SimpleNamespace(num_rows=8)}},
+            "{}",
+            {"key": "k", "start": 0, "end": 1, "directory": "d", "writer": 0},
+            {},
+            event,
+        )
+    assert failures == [True]
