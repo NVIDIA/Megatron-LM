@@ -83,7 +83,7 @@ async def test_routed_native_model_modes_match_direct(monkeypatch, mode):
         num_layers=2,
         add_bias_linear=False,
     )
-    options = dict(hidden_size=256, context_max_requests=128, context_max_tokens=128)
+    options = dict(hidden_size=256, context_max_requests=128, context_max_tokens=256)
     if mode == "mla":
         overrides.update(
             multi_latent_attention=True,

@@ -584,7 +584,9 @@ class InferenceConfig:
     """
     Max number of tokens to use for forward passes. This is primarily limited by prefill activation
     memory usage. Must be divisible by the tensor parallel size. Batch-invariant inference also
-    requires alignment to the dynamic context's token rounding size. (Defaults to 16384).
+    requires alignment to the dynamic context's token rounding size. Without chunked prefill it
+    must be at least `max_sequence_length`, since an evicted request is re-prefilled in one step.
+    (Defaults to 16384).
     """
 
     unified_memory_level: int = 0

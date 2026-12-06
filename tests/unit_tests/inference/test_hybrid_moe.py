@@ -180,12 +180,13 @@ class _TestDynamicInferenceBase:
         max_tokens=None,
         cuda_graph_max_tokens=512,
         reserve_recurrent_state_dummy_slot=False,
+        max_sequence_length=None,
     ):
         mamba_config = MambaInferenceStateConfig.from_model(model)
         return DynamicInferenceContext(
             model_config=model.config,
             inference_config=InferenceConfig(
-                max_sequence_length=self.MAX_SEQ_LEN,
+                max_sequence_length=max_sequence_length or self.MAX_SEQ_LEN,
                 buffer_size_gb=1.0,
                 block_size_tokens=256,
                 materialize_only_last_token_logits=False,
@@ -325,6 +326,7 @@ class TestDynamicInferenceNVLS(_TestDynamicInferenceBase):
                 use_cuda_graphs_for_non_decode_steps=False,
                 max_requests=4,
                 max_tokens=128,
+                max_sequence_length=128,
             )
             request = DynamicInferenceRequest(
                 request_id=0,

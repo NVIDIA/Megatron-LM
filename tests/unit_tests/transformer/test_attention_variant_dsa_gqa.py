@@ -1309,6 +1309,7 @@ class TestDSGQADynamicInference:
                 max_sequence_length=262144,
                 max_requests=8,
                 max_tokens=1024,
+                enable_chunked_prefill=True,
                 block_size_tokens=256,
                 buffer_size_gb=0.01,
                 unified_memory_level=0,

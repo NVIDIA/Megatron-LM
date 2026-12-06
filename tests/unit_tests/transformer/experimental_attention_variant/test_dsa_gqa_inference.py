@@ -85,6 +85,8 @@ def topk_workspace():
 @pytest.fixture
 def native_context_factory():
     def make_context(*, max_sequence_length, max_requests, max_tokens, num_layers=1, **kwargs):
+        # Long sequences with a small step budget need chunked prefill.
+        kwargs.setdefault("enable_chunked_prefill", max_tokens < max_sequence_length)
         return DynamicInferenceContext(
             model_config=TransformerConfig(
                 num_layers=num_layers,

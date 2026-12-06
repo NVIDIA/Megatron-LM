@@ -61,6 +61,7 @@ MODEL_OPTIONS="\
   --rl-partial-rollouts \
   --moe-pad-experts-for-cuda-graph-inference \
   --inference-dynamic-batching-max-tokens 8192 \
+  --enable-chunked-prefill \
   --inference-dynamic-batching-max-requests 128 \
   --inference-dynamic-batching-num-cuda-graphs 2 \
   --decode-only-cuda-graphs \

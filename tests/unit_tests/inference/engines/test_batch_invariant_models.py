@@ -94,6 +94,11 @@ def _build_model_engine(case, backend, version, *, mamba, engines, patch):
         gc_mode=bi.GC_MODE,
     )
     context_options.update(case.context)
+    if not context_options.get("enable_chunked_prefill"):
+        # Without chunked prefill, max_tokens must cover max_sequence_length.
+        context_options["max_sequence_length"] = min(
+            context_options["max_sequence_length"], context_options["max_tokens"]
+        )
     ctx = DynamicInferenceContext(cfg, InferenceConfig(**context_options))
     if mamba:
         assert ctx.mamba_ssm_states.dtype == torch.float32
