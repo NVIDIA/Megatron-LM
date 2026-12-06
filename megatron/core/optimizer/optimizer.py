@@ -5,6 +5,7 @@
 import copy
 import logging
 import math
+import os
 import warnings
 from abc import ABC, abstractmethod
 from itertools import chain
@@ -829,6 +830,27 @@ class MegatronOptimizer(ABC):
                 for k, v in state_dict.items():
                     if isinstance(v, torch.Tensor) and not v.is_cuda:
                         state_dict[k] = v.cuda()
+
+    has_external_parameter_state: bool = False
+
+    def save_external_parameter_state(self, checkpoint_dir: str) -> None:
+        """Persist externally managed parameter state (e.g., file-backed NVMe state).
+
+        Args:
+            checkpoint_dir: Directory reserved for external optimizer parameter state.
+        """
+        return
+
+    def load_external_parameter_state(self, checkpoint_dir: str) -> bool:
+        """Restore externally managed parameter state from ``checkpoint_dir``.
+
+        Args:
+            checkpoint_dir: Directory containing previously saved external parameter state.
+
+        Returns:
+            True if external parameter state was loaded, False otherwise.
+        """
+        return False
 
     @staticmethod
     def _filter_and_reorder_param_groups(
@@ -2037,7 +2059,7 @@ class ChainedOptimizer(MegatronOptimizer):
                 optim_state_dict = optimizer.sharded_state_dict(
                     model_sharded_state_dict, is_loading, **kwargs
                 )
-                if should_add_prefix:
+                if should_add_prefix or getattr(optimizer, "has_external_parameter_state", False):
                     add_prefix_for_sharding(optim_state_dict, f'chained_{optimizer_idx}.')
                 sharded_state_dict[optimizer_idx] = optim_state_dict
             return sharded_state_dict
@@ -2477,6 +2499,42 @@ class ChainedOptimizer(MegatronOptimizer):
 
         return update_successful, grad_norm, num_zeros_in_grad
 
+    @property
+    def has_external_parameter_state(self) -> bool:
+        """Return whether any member optimizer manages parameter state externally."""
+        return any(
+            getattr(optimizer, "has_external_parameter_state", False)
+            for optimizer in self.chained_optimizers
+        )
+
+    @override
+    def save_external_parameter_state(self, checkpoint_dir: str) -> None:
+        """Persist external parameter state for each member that owns one."""
+        if self.is_stub_optimizer:
+            return
+        for idx, optimizer in enumerate(self.chained_optimizers):
+            if getattr(optimizer, "is_stub_optimizer", False):
+                continue
+            if getattr(optimizer, "has_external_parameter_state", False):
+                optimizer.save_external_parameter_state(
+                    os.path.join(checkpoint_dir, f"optimizer_{idx}")
+                )
+
+    @override
+    def load_external_parameter_state(self, checkpoint_dir: str) -> bool:
+        """Restore external parameter state for every member that owns one."""
+        if self.is_stub_optimizer:
+            return True
+        results = [
+            optimizer.load_external_parameter_state(
+                os.path.join(checkpoint_dir, f"optimizer_{idx}")
+            )
+            for idx, optimizer in enumerate(self.chained_optimizers)
+            if not getattr(optimizer, "is_stub_optimizer", False)
+            and getattr(optimizer, "has_external_parameter_state", False)
+        ]
+        return all(results)
+
     def save_parameter_state(self, filename: str):
         """Save the distributed parameter states of all optimizers to a file.
 
@@ -2489,7 +2547,9 @@ class ChainedOptimizer(MegatronOptimizer):
         save_states = False
         states = []
         for optimizer in self.chained_optimizers:
-            if hasattr(optimizer, 'get_parameter_state_dp_zero'):
+            if hasattr(optimizer, 'get_parameter_state_dp_zero') and not getattr(
+                optimizer, "has_external_parameter_state", False
+            ):
                 state_dict = optimizer.get_parameter_state_dp_zero()
 
                 # Save checkpoint economically, only when DP rank = 0, state dict
@@ -2500,6 +2560,8 @@ class ChainedOptimizer(MegatronOptimizer):
                 else:
                     assert state_dict is None
                     states.append(None)
+            else:
+                states.append(None)
 
         if save_states:
             torch.save(states, filename)
@@ -2517,7 +2579,9 @@ class ChainedOptimizer(MegatronOptimizer):
             return
         states = None
         for idx, optimizer in enumerate(self.chained_optimizers):
-            if not hasattr(optimizer, 'load_parameter_state_from_dp_zero'):
+            if not hasattr(optimizer, 'load_parameter_state_from_dp_zero') or getattr(
+                optimizer, "has_external_parameter_state", False
+            ):
                 continue
 
             # Lazy loading checkpoint, state dict is needed only when DP rank = 0.
@@ -2544,6 +2608,8 @@ class ChainedOptimizer(MegatronOptimizer):
         # still land on the real groups.
         steps = []
         for optimizer in self.chained_optimizers:
+            if getattr(optimizer, "has_external_parameter_state", False):
+                continue
             for param_group in optimizer.param_groups:
                 if len(param_group['params']) > 0 and 'step' in param_group:
                     steps.append(param_group['step'])
@@ -2551,6 +2617,8 @@ class ChainedOptimizer(MegatronOptimizer):
         assert len(steps) <= 1, f"steps: {steps}"
         step = steps[0] if len(steps) == 1 else None
         for optimizer in self.chained_optimizers:
+            if getattr(optimizer, "has_external_parameter_state", False):
+                continue
             for param_group in optimizer.param_groups:
                 if len(param_group['params']) > 0 and 'step' in param_group:
                     param_group['step'] = step

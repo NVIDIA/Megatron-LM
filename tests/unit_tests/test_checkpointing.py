@@ -20,6 +20,7 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     unset_num_microbatches_calculator,
 )
+from megatron.core.optimizer.optimizer import ChainedOptimizer
 from megatron.core.parallel_state import get_data_parallel_world_size
 from megatron.core.rerun_state_machine import RerunMode, RerunState, RerunStateMachine
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -2373,3 +2374,501 @@ def test_the_fsdp_dtensor_reader_follows_the_train_state_tracker(
     with pytest.raises(StopAtTheReader):
         load_checkpoint([object()], None, None, restore_training_state=True)
     assert readers == [wanted]
+
+
+class _MockExternalOptimizer(MockOptimizer):
+    """Test optimizer that persists parameter tensors via the external-state contract."""
+
+    def __init__(self, state_dict, weights: Optional[torch.Tensor] = None):
+        super().__init__(state_dict)
+        self.config = None
+        self.has_external_parameter_state = True
+        self.external_weights = (
+            weights if weights is not None else torch.tensor([1.5, -2.5], dtype=torch.float32)
+        )
+        self.events: list[tuple] = []
+        self.save_parameter_state_calls = 0
+        self.load_parameter_state_calls = 0
+
+    def save_parameter_state(self, *args, **kwargs):
+        self.save_parameter_state_calls += 1
+
+    def load_parameter_state(self, *args, **kwargs):
+        self.load_parameter_state_calls += 1
+
+    def save_external_parameter_state(self, checkpoint_dir: str) -> None:
+        self.events.append(("save_external", checkpoint_dir))
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        torch.save({"weights": self.external_weights}, os.path.join(checkpoint_dir, "state.pt"))
+
+    def load_external_parameter_state(self, checkpoint_dir: str) -> bool:
+        self.events.append(("load_external", checkpoint_dir))
+        path = os.path.join(checkpoint_dir, "state.pt")
+        if not os.path.exists(path):
+            return False
+        payload = torch.load(path, weights_only=False)
+        self.external_weights = payload["weights"]
+        return True
+
+    def reload_model_params(self, state_dict=None):
+        self.events.append(("reload_model_params", state_dict is not None))
+
+    def quantize_and_sync_model_params_from_main_params(self):
+        self.events.append(("quantize_and_sync",))
+
+
+def _patch_non_gpu_checkpoint_env(monkeypatch, train_state: Optional[TrainState] = None):
+    """Stub distributed/CUDA environment calls so checkpoint tests run without GPU."""
+    rerun_stub = SimpleNamespace(
+        state_dict=lambda **kwargs: {}, validate_state_dict=lambda sd: False
+    )
+    monkeypatch.setattr(checkpointing.torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(checkpointing.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(checkpointing, "get_rng_state", lambda *args, **kwargs: [])
+    monkeypatch.setattr(checkpointing, "get_rerun_state_machine", lambda: rerun_stub)
+    monkeypatch.setattr(checkpointing, "get_train_state", lambda: train_state)
+    monkeypatch.setattr(checkpointing, "get_pg_rank", lambda group: getattr(group, "rank", 0))
+    monkeypatch.setattr(checkpointing, "get_pg_size", lambda group: getattr(group, "size", 1))
+    monkeypatch.setattr(checkpointing.mpu, "get_tensor_model_parallel_group", lambda: None)
+    monkeypatch.setattr(checkpointing.mpu, "get_pipeline_model_parallel_group", lambda: None)
+    monkeypatch.setattr(checkpointing.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(checkpointing.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(checkpointing.mpu, "get_pipeline_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(checkpointing.mpu, "get_pipeline_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(checkpointing.mpu, "get_expert_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(checkpointing.mpu, "get_expert_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(checkpointing.mpu, "get_gtp_weight_remat_rank", lambda: 0)
+    monkeypatch.setattr(checkpointing.mpu, "get_gtp_weight_remat_world_size", lambda: 1)
+    monkeypatch.setattr(checkpointing.mpu, "get_data_parallel_group", lambda **kwargs: None)
+    monkeypatch.setattr(checkpointing.mpu, "get_data_parallel_world_size", lambda **kwargs: 1)
+    monkeypatch.setattr(checkpointing.mpu, "get_data_parallel_rank", lambda: 0)
+    monkeypatch.setattr(checkpointing.mpu, "get_expert_data_parallel_rank", lambda: 0)
+
+
+def test_external_optimizer_save_and_load_roundtrip_and_ordering(
+    monkeypatch, create_ckpt_load_args, run_config, tmp_path
+):
+    """Save and resume file-backed ChainedOptimizer state while honoring scheduler override and
+    quantized-param sync ordering."""
+    train_state = TrainState(consumed_train_samples=64)
+    _patch_non_gpu_checkpoint_env(monkeypatch, train_state=train_state)
+    args = create_ckpt_load_args
+    args.save = str(tmp_path)
+    args.load = str(tmp_path)
+    args.ckpt_format = "torch"
+    args.use_dist_ckpt = False
+    args.use_distributed_optimizer = True
+    args.save_tokenizer_assets = False
+    args.fp16 = False
+    args.bf16 = True
+    set_args(args)
+    run_config.checkpoint.save = str(tmp_path)
+    run_config.checkpoint.load = str(tmp_path)
+    run_config.checkpoint.ckpt_format = "torch"
+    run_config.checkpoint.save_rng = False
+    run_config.checkpoint.load_rng = False
+    run_config.checkpoint.save_tokenizer_assets = False
+    run_config.optimizer.use_distributed_optimizer = True
+    run_config.model.transformer.bf16 = True
+
+    model = MockModel(TransformerConfig(num_layers=1, kv_channels=1))
+    m0 = _MockExternalOptimizer({"optimizer": "meta0"}, weights=torch.tensor([3.0, 4.0]))
+    m1 = _MockExternalOptimizer({"optimizer": "meta1"}, weights=torch.tensor([5.0, 6.0]))
+    m0.param_groups = [{"is_decoupled_lr": False, "max_lr": 0.01, "min_lr": 0.001}]
+    m1.param_groups = [{"is_decoupled_lr": True, "max_lr": 0.02, "min_lr": 0.002}]
+    optimizer = ChainedOptimizer([m0, m1])
+    scheduler = MockOptParamScheduler({"opt_param_scheduler": "sched", "num_steps": 64})
+
+    save_checkpoint(12, [model], optimizer, scheduler, 999)
+
+    ext_dir = tmp_path / "iter_0000012" / "external_optim"
+    assert (ext_dir / "optimizer_0" / "state.pt").exists()
+    assert (ext_dir / "optimizer_1" / "state.pt").exists()
+    # External-only distributed optimizer skips legacy distrib_optim.pt.
+    assert not (tmp_path / "iter_0000012" / "mp_rank_00" / "distrib_optim.pt").exists()
+    assert m0.save_parameter_state_calls == 0
+    assert m1.save_parameter_state_calls == 0
+
+    # Resume with scheduler override and quantized_params active.
+    run_config.scheduler.override_opt_param_scheduler = True
+    run_config.optimizer.lr = 0.5
+    run_config.optimizer.min_lr = 0.05
+    run_config.optimizer.decoupled_lr = 0.25
+    run_config.optimizer.decoupled_min_lr = 0.025
+    run_config.ddp.fp8_param_gather = True
+
+    new_m0 = _MockExternalOptimizer({"optimizer": "stale0"}, weights=torch.zeros(2))
+    new_m1 = _MockExternalOptimizer({"optimizer": "stale1"}, weights=torch.zeros(2))
+    new_m0.param_groups = [{"is_decoupled_lr": False, "max_lr": -1.0, "min_lr": -1.0}]
+    new_m1.param_groups = [{"is_decoupled_lr": True, "max_lr": -1.0, "min_lr": -1.0}]
+    new_opt = ChainedOptimizer([new_m0, new_m1])
+    new_sched = MockOptParamScheduler({"opt_param_scheduler": "stale", "num_steps": 0})
+    new_opt.quantize_and_sync_model_params_from_main_params = mock.Mock(
+        side_effect=lambda: new_m0.events.append(("quantize_and_sync",))
+    )
+
+    loaded_iter, loaded_flops = load_checkpoint(
+        [MockModel(TransformerConfig(num_layers=1, kv_channels=1))],
+        new_opt,
+        new_sched,
+        restore_training_state=True,
+    )
+    assert loaded_iter == 12
+    assert loaded_flops == 999
+    assert torch.equal(new_m0.external_weights, torch.tensor([3.0, 4.0]))
+    assert torch.equal(new_m1.external_weights, torch.tensor([5.0, 6.0]))
+    assert new_m0.load_parameter_state_calls == 0
+    assert new_m1.load_parameter_state_calls == 0
+    assert new_m0.param_groups[0]["max_lr"] == 0.5
+    assert new_m0.param_groups[0]["min_lr"] == 0.05
+    assert new_m1.param_groups[0]["max_lr"] == 0.25
+    assert new_m1.param_groups[0]["min_lr"] == 0.025
+    # quantize_and_sync runs after external parameter state is restored.
+    assert [e[0] for e in new_m0.events] == ["load_external", "quantize_and_sync"]
+
+
+@pytest.mark.parametrize("save_optim,freeze_all", [(False, False), (True, True)])
+def test_external_optimizer_save_respects_save_optim_and_freeze_flags(
+    monkeypatch, create_args, run_config, tmp_path, save_optim, freeze_all
+):
+    _patch_non_gpu_checkpoint_env(monkeypatch)
+    args = create_args
+    args.save = str(tmp_path)
+    args.ckpt_format = "torch"
+    args.use_dist_ckpt = False
+    args.use_distributed_optimizer = True
+    args.save_tokenizer_assets = False
+    set_args(args)
+    run_config.checkpoint.save = str(tmp_path)
+    run_config.checkpoint.ckpt_format = "torch"
+    run_config.checkpoint.save_optim = save_optim
+    run_config.checkpoint.save_tokenizer_assets = False
+    run_config.train.freeze_all_layers = freeze_all
+
+    opt = _MockExternalOptimizer({"optimizer": "meta"})
+    save_checkpoint(4, [MockModel(TransformerConfig(num_layers=1, kv_channels=1))], opt, None, 0)
+
+    assert opt.events == []
+    assert not (tmp_path / "iter_0000004" / "external_optim").exists()
+
+
+def test_external_optimizer_legacy_save_runs_on_nonzero_dp_rank(
+    monkeypatch, create_args, run_config, tmp_path
+):
+    """Non-zero DP ranks skip model_optim_rng.pt in LEGACY mode yet still persist their
+    rank-local external optimizer shard."""
+    _patch_non_gpu_checkpoint_env(monkeypatch)
+    monkeypatch.setattr(checkpointing.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(checkpointing.torch.distributed, "get_rank", lambda: 1)
+    monkeypatch.setattr(checkpointing.torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(checkpointing.torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(checkpointing, "is_last_rank", lambda: False)
+    monkeypatch.setattr(checkpointing.mpu, "get_data_parallel_rank", lambda: 1)
+    monkeypatch.setattr(checkpointing.mpu, "get_expert_data_parallel_rank", lambda: 1)
+
+    args = create_args
+    args.save = str(tmp_path)
+    args.ckpt_format = "torch"
+    args.use_dist_ckpt = False
+    args.use_distributed_optimizer = True
+    args.save_tokenizer_assets = False
+    set_args(args)
+    run_config.checkpoint.save = str(tmp_path)
+    run_config.checkpoint.ckpt_format = "torch"
+    run_config.checkpoint.save_tokenizer_assets = False
+
+    opt = _MockExternalOptimizer({"optimizer": "meta"}, weights=torch.tensor([9.0]))
+    save_checkpoint(6, [MockModel(TransformerConfig(num_layers=1, kv_channels=1))], opt, None, 0)
+
+    assert not (tmp_path / "iter_0000006" / "mp_rank_00" / "model_optim_rng.pt").exists()
+    assert (tmp_path / "iter_0000006" / "external_optim" / "state.pt").exists()
+
+
+def test_external_optimizer_torch_dist_save_runs_after_dist_ckpt_save(
+    monkeypatch, create_args, run_config, tmp_path
+):
+    """In torch_dist mode, external optimizer state is written after dist_checkpointing.save."""
+    _patch_non_gpu_checkpoint_env(monkeypatch)
+    args = create_args
+    args.save = str(tmp_path)
+    args.ckpt_format = "torch_dist"
+    args.use_dist_ckpt = True
+    args.use_distributed_optimizer = True
+    args.save_tokenizer_assets = False
+    set_args(args)
+    run_config.checkpoint.save = str(tmp_path)
+    run_config.checkpoint.ckpt_format = "torch_dist"
+    run_config.checkpoint.save_tokenizer_assets = False
+    run_config.optimizer.use_distributed_optimizer = True
+
+    opt = _MockExternalOptimizer({"optimizer": "meta"}, weights=torch.tensor([11.0]))
+    call_order = []
+
+    def fake_dist_save(state_dict, checkpoint_dir, *a, **k):
+        call_order.append(("dist_save", checkpoint_dir))
+        assert not (tmp_path / "iter_0000008" / "external_optim").exists()
+        return None
+
+    monkeypatch.setattr(checkpointing.dist_checkpointing, "save", fake_dist_save)
+    save_checkpoint(8, [MockModel(TransformerConfig(num_layers=1, kv_channels=1))], opt, None, 0)
+
+    assert call_order == [("dist_save", str(tmp_path / "iter_0000008"))]
+    assert opt.events == [("save_external", str(tmp_path / "iter_0000008" / "external_optim"))]
+    assert (tmp_path / "iter_0000008" / "external_optim" / "state.pt").exists()
+
+
+@pytest.mark.parametrize(
+    "case_kwargs, expect_reload",
+    [
+        ({"load_optim": False}, True),
+        ({"finetune": True}, True),
+        ({"restore_training_state": False}, True),
+        ({"skip_load_to_model_and_opt": True}, False),
+    ],
+)
+def test_external_optimizer_load_respects_flags_and_refreshes_main_params(
+    monkeypatch, create_ckpt_load_args, run_config, tmp_path, case_kwargs, expect_reload
+):
+    """Opting out of optimizer loading skips external load and calls reload_model_params() even
+    when fp16 and bf16 are both False."""
+    _patch_non_gpu_checkpoint_env(monkeypatch, train_state=TrainState())
+    args = create_ckpt_load_args
+    args.save = str(tmp_path)
+    args.load = str(tmp_path)
+    args.ckpt_format = "torch"
+    args.use_dist_ckpt = False
+    args.use_distributed_optimizer = True
+    args.save_tokenizer_assets = False
+    args.fp16 = False
+    args.bf16 = False
+    set_args(args)
+    run_config.checkpoint.save = str(tmp_path)
+    run_config.checkpoint.load = str(tmp_path)
+    run_config.checkpoint.ckpt_format = "torch"
+    run_config.checkpoint.save_rng = False
+    run_config.checkpoint.load_rng = False
+    run_config.checkpoint.save_tokenizer_assets = False
+    run_config.model.transformer.fp16 = False
+    run_config.model.transformer.bf16 = False
+
+    save_opt = _MockExternalOptimizer({"optimizer": "meta"}, weights=torch.tensor([7.0]))
+    save_checkpoint(
+        3, [MockModel(TransformerConfig(num_layers=1, kv_channels=1))], save_opt, None, 0
+    )
+
+    load_opt = _MockExternalOptimizer({"optimizer": "stale"}, weights=torch.zeros(1))
+    load_kwargs = {"restore_training_state": True}
+    load_kwargs.update(case_kwargs)
+    load_checkpoint(
+        [MockModel(TransformerConfig(num_layers=1, kv_channels=1))], load_opt, None, **load_kwargs
+    )
+
+    assert not any(e[0] == "load_external" for e in load_opt.events)
+    assert any(e[0] == "reload_model_params" for e in load_opt.events) is expect_reload
+
+
+def test_external_optimizer_load_fails_fast_when_external_dir_missing(
+    monkeypatch, create_ckpt_load_args, run_config, tmp_path
+):
+    """Resuming with load_optim=True against a checkpoint lacking external_optim raises."""
+    _patch_non_gpu_checkpoint_env(monkeypatch, train_state=TrainState())
+    args = create_ckpt_load_args
+    args.save = str(tmp_path)
+    args.load = str(tmp_path)
+    args.ckpt_format = "torch"
+    args.use_dist_ckpt = False
+    args.use_distributed_optimizer = False
+    args.save_tokenizer_assets = False
+    set_args(args)
+    run_config.checkpoint.save = str(tmp_path)
+    run_config.checkpoint.load = str(tmp_path)
+    run_config.checkpoint.ckpt_format = "torch"
+    run_config.checkpoint.save_tokenizer_assets = False
+
+    # Save with a regular internal optimizer (no external_optim/ directory).
+    save_checkpoint(
+        2,
+        [MockModel(TransformerConfig(num_layers=1, kv_channels=1))],
+        MockOptimizer({"optimizer": "internal"}),
+        None,
+        0,
+    )
+
+    ext_opt = _MockExternalOptimizer({"optimizer": "stale"})
+    with pytest.raises(RuntimeError, match="External optimizer parameter state"):
+        load_checkpoint(
+            [MockModel(TransformerConfig(num_layers=1, kv_channels=1))],
+            ext_opt,
+            None,
+            restore_training_state=True,
+        )
+
+
+def test_external_optimizer_rejects_local_checkpoint_save_and_load(
+    monkeypatch, create_ckpt_load_args, run_config, tmp_path
+):
+    _patch_non_gpu_checkpoint_env(monkeypatch, train_state=TrainState())
+    args = create_ckpt_load_args
+    args.ckpt_format = "torch_dist"
+    args.use_dist_ckpt = True
+    args.use_distributed_optimizer = True
+    set_args(args)
+    run_config.checkpoint.ckpt_format = "torch_dist"
+    run_config.checkpoint.non_persistent_ckpt_type = "local"
+    run_config.optimizer.use_distributed_optimizer = True
+
+    opt = _MockExternalOptimizer({"optimizer": "meta"})
+    local_mgr = SimpleNamespace(local_ckpt_dir=str(tmp_path / "local"))
+    with pytest.raises(RuntimeError, match="Local checkpointing does not support"):
+        save_checkpoint(
+            1,
+            [MockModel(TransformerConfig(num_layers=1, kv_channels=1))],
+            opt,
+            None,
+            0,
+            non_persistent_ckpt=True,
+            checkpointing_context={"local_checkpoint_manager": local_mgr},
+        )
+
+    saved_args = SimpleNamespace(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        world_size=1,
+        data_parallel_size=1,
+    )
+    monkeypatch.setattr(
+        checkpointing,
+        "_load_base_checkpoint",
+        lambda *a, **k: (
+            {"args": saved_args, "model": {}, "checkpoint_version": 3.1},
+            str(tmp_path / "local" / "iter_0000001"),
+            False,
+            CheckpointType.LOCAL,
+        ),
+    )
+    monkeypatch.setattr(checkpointing, "_read_checkpoint_run_config", lambda *a, **k: None)
+    monkeypatch.setattr(
+        checkpointing, "_maybe_setup_gpt_to_hybrid_load", lambda *a, **k: (None, False)
+    )
+    with pytest.raises(RuntimeError, match="Local checkpointing does not support"):
+        load_checkpoint(
+            [MockModel(TransformerConfig(num_layers=1, kv_channels=1))],
+            opt,
+            None,
+            restore_training_state=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "parallel_overrides",
+    [
+        {"tensor_model_parallel_size": 2},
+        {"pipeline_model_parallel_size": 2},
+        {"world_size": 2},
+        {"data_parallel_size": 2},
+    ],
+)
+def test_external_optimizer_rejects_topology_change_on_torch_dist_load(
+    monkeypatch, create_ckpt_load_args, run_config, tmp_path, parallel_overrides
+):
+    _patch_non_gpu_checkpoint_env(monkeypatch, train_state=TrainState())
+    args = create_ckpt_load_args
+    args.ckpt_format = "torch_dist"
+    args.use_dist_ckpt = True
+    args.use_distributed_optimizer = True
+    args.world_size = 1
+    args.data_parallel_size = 1
+    set_args(args)
+    run_config.checkpoint.ckpt_format = "torch_dist"
+    run_config.optimizer.use_distributed_optimizer = True
+
+    saved_args = SimpleNamespace(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        world_size=1,
+        data_parallel_size=1,
+    )
+    for k, v in parallel_overrides.items():
+        setattr(saved_args, k, v)
+    saved_state = {
+        "args": saved_args,
+        "model": {},
+        "checkpoint_version": 3.1,
+        "parallel_state": {
+            "world_size": saved_args.world_size,
+            "data_parallel_size": saved_args.data_parallel_size,
+        },
+    }
+    monkeypatch.setattr(
+        checkpointing,
+        "_load_base_checkpoint",
+        lambda *a, **k: (saved_state, str(tmp_path / "iter_0000001"), False, CheckpointType.GLOBAL),
+    )
+    monkeypatch.setattr(checkpointing, "_read_checkpoint_run_config", lambda *a, **k: None)
+    monkeypatch.setattr(
+        checkpointing, "_maybe_setup_gpt_to_hybrid_load", lambda *a, **k: (None, False)
+    )
+    monkeypatch.setattr(
+        checkpointing.dist_checkpointing,
+        "load_content_metadata",
+        lambda **kwargs: {"distrib_optim_sharding_type": "dp_reshardable"},
+    )
+
+    opt = _MockExternalOptimizer({"optimizer": "meta"})
+    with pytest.raises(RuntimeError, match="changed parallel topology"):
+        load_checkpoint(
+            [MockModel(TransformerConfig(num_layers=1, kv_channels=1))],
+            opt,
+            None,
+            restore_training_state=True,
+        )
+
+
+def test_external_optimizer_rejects_gpt_to_hybrid_load(
+    monkeypatch, create_ckpt_load_args, run_config, tmp_path
+):
+    _patch_non_gpu_checkpoint_env(monkeypatch, train_state=TrainState())
+    args = create_ckpt_load_args
+    args.ckpt_format = "torch_dist"
+    args.use_dist_ckpt = True
+    args.use_distributed_optimizer = True
+    args.world_size = 1
+    args.data_parallel_size = 1
+    set_args(args)
+    run_config.checkpoint.ckpt_format = "torch_dist"
+    run_config.optimizer.use_distributed_optimizer = True
+
+    saved_args = SimpleNamespace(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        world_size=1,
+        data_parallel_size=1,
+    )
+    monkeypatch.setattr(
+        checkpointing,
+        "_load_base_checkpoint",
+        lambda *a, **k: (
+            {"args": saved_args, "model": {}, "checkpoint_version": 3.1},
+            str(tmp_path / "iter_0000001"),
+            False,
+            CheckpointType.GLOBAL,
+        ),
+    )
+    monkeypatch.setattr(checkpointing, "_read_checkpoint_run_config", lambda *a, **k: None)
+    monkeypatch.setattr(
+        checkpointing, "_maybe_setup_gpt_to_hybrid_load", lambda *a, **k: (SimpleNamespace(), True)
+    )
+    monkeypatch.setattr(
+        checkpointing.dist_checkpointing,
+        "load_content_metadata",
+        lambda **kwargs: {"distrib_optim_sharding_type": "fully_reshardable"},
+    )
+
+    opt = _MockExternalOptimizer({"optimizer": "meta"})
+    with pytest.raises(RuntimeError, match="GPT checkpoint into a hybrid model"):
+        load_checkpoint(
+            [MockModel(TransformerConfig(num_layers=1, kv_channels=1))],
+            opt,
+            None,
+            restore_training_state=True,
+        )
