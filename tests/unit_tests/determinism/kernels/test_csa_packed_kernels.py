@@ -17,6 +17,7 @@ from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exac
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
+@pytest.mark.single_rank
 def test_cp_compressor_layout_replays():
     seeded()
     cu = torch.tensor([0, 37, 37, 215, 512], device="cuda", dtype=torch.int32)
@@ -47,6 +48,7 @@ def test_cp_compressor_layout_replays():
     assert_replays_bit_exact(indices, (layout[-2], layout[-1]), backward=False, contention=True)
 
 
+@pytest.mark.single_rank
 def test_packed_indexer_metadata_and_loss_replay():
     seeded()
     cu_q = torch.tensor([0, 65, 65, 256], device="cuda", dtype=torch.int32)

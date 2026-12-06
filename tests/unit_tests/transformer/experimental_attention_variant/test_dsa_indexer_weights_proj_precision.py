@@ -36,7 +36,7 @@ from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_pari
     run_absorbed_mla_dsa_parity,
 )
 
-pytestmark = pytest.mark.launch_on_gb200
+pytestmark = [pytest.mark.launch_on_gb200, pytest.mark.single_rank]
 
 
 def _precision_config(

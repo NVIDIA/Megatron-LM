@@ -41,6 +41,8 @@ from megatron.core.ops.attention.dsa.kernels.dsa_min_memory_triton import (
     triton_simplified_selected_index_scores_backward_qk,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 class _DummyTPGroup:
     def size(self):

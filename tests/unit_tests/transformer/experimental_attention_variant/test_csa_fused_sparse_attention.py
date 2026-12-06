@@ -14,6 +14,8 @@ from megatron.core.ops.attention.csa.kernels.csa_teacher_lse import (
     fused_csa_teacher_lse,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 def test_local_to_global_flat_preserves_sbhd_row_order_and_invalid_entries():
     local = torch.tensor([[[0, -1], [2, 3], [4, -1]], [[1, 2], [0, -1], [3, 4]]], dtype=torch.int64)
