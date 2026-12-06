@@ -7,15 +7,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.core.ops.ssm.gdp import mixer as gdp_module
+from megatron.core.ops.ssm.gdp.context_parallel import GDPContextParallel
+from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer, GatedDeltaProductMixerSubmodules
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import get_tensor_model_parallel_group
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm import gated_delta_product as gdp_module
-from megatron.core.ssm.gated_delta_product import (
-    GatedDeltaProductMixer,
-    GatedDeltaProductMixerSubmodules,
-)
-from megatron.core.ssm.gdp_context_parallel import GDPContextParallel
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.test_utilities import Utils

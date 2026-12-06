@@ -9,7 +9,7 @@ from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
-from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention
+from megatron.core.ops.ssm.gated_delta.kda import KimiDeltaAttention
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP

@@ -35,7 +35,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
-from megatron.core.ssm.packed_seq_helpers import check_fla_sequence_packing_support
+from megatron.core.ops.ssm.common.packed_seq import check_fla_sequence_packing_support
 from megatron.core.tensor_parallel import inference_layers
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention import HAVE_FA3

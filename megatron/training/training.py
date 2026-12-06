@@ -910,7 +910,7 @@ def num_floating_point_operations(
     )
 
     def linear_attention_flops():
-        from megatron.core.ssm.gated_delta_net.common import gdn_flops
+        from megatron.core.ops.ssm.gated_delta.common import gdn_flops
 
         return gdn_flops(
             legacy_config,
@@ -995,11 +995,11 @@ def num_floating_point_operations(
         if counts[Symbols.MOE]:
             forward += counts[Symbols.MOE] * moe_flops(legacy_config, total_real_tokens_in_batch)
         if counts[Symbols.MAMBA]:
-            from megatron.core.ssm.gated_delta_product import (
+            from megatron.core.ops.ssm.gdp.mixer import (
                 GatedDeltaProductMixer,
                 gated_delta_product_flops,
             )
-            from megatron.core.ssm.mamba_mixer import mamba_mixer_flops
+            from megatron.core.ops.ssm.mamba2.mixer import mamba_mixer_flops
 
             spec = getattr(model_config, "hybrid_stack_spec", None)
             layer = getattr(getattr(spec, "submodules", None), "mamba_layer", None)

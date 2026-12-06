@@ -18,14 +18,13 @@ from megatron.core.models.gpt.moe_module_specs import (
 )
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.ops.norm.backends import get_norm_module_spec
-from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2, GatedDeltaNetSubmodules
-from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention, KimiDeltaAttentionSubmodules
-from megatron.core.ssm.gated_delta_product import (
-    GatedDeltaProductMixer,
-    GatedDeltaProductMixerSubmodules,
-)
+from megatron.core.ops.ssm.gated_delta.common import GatedDeltaNetSubmodules
+from megatron.core.ops.ssm.gated_delta.gdn import GatedDeltaNet
+from megatron.core.ops.ssm.gated_delta.gdn2 import GatedDeltaNet2
+from megatron.core.ops.ssm.gated_delta.kda import KimiDeltaAttention, KimiDeltaAttentionSubmodules
+from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer, GatedDeltaProductMixerSubmodules
+from megatron.core.ops.ssm.mamba2.mixer import MambaMixer, MambaMixerSubmodules
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
-from megatron.core.ssm.mamba_mixer import MambaMixer, MambaMixerSubmodules
 from megatron.core.ssm.mlp_layer import MLPLayer
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.tensor_parallel import (
