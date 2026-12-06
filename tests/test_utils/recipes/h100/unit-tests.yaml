@@ -344,6 +344,14 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # ~9 of the MFSDP v2 job's ~33 minutes; split out to keep each job near 25 min.
+  - test_case: [tests/unit_tests/distributed/mfsdp_v2/test_mcore_hybrid.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/distributed/mfsdp_v2/**/*.py]
     products:
       - environment: [lts, dev]
