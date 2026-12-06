@@ -4511,6 +4511,9 @@ class TestInlineCaptureManager:
         model_parallel_cuda_manual_seed(
             seed=123, inference_rng_tracker=True, use_cudagraphable_rng=False, force_reset_rng=True
         )
+        # Tests with num_warmup_steps=0 capture their first matmul. cuBLAS cannot create its
+        # handle during a capture, so create it here for a test run in a fresh process.
+        torch.cuda.current_blas_handle()
 
     def teardown_method(self, method):
         _CudagraphGlobalRecord.cudagraph_created = False
