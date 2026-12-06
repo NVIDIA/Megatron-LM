@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -278,3 +279,70 @@ def test_every_rank_resolves_the_checkpoint_dir(monkeypatch, checkpoint_keys):
 
     assert resolved == [args]
     assert read == []  # Only rank 0 reads the checkpoint metadata.
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="MXFP8 parameter storage requires Blackwell",
+)
+@pytest.mark.parametrize(
+    ("transformer_impl", "fp8_recipe", "converts"),
+    [("inference_optimized", "mxfp8", True), ("transformer_engine", "mxfp8", False)],
+)
+def test_vlm_model_load_converts_language_model_mxfp8_weights(
+    monkeypatch, transformer_impl, fp8_recipe, converts
+):
+    """The VLM path gives the language model MCore MXFP8 weights, like the text path."""
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor as TEMXFP8Tensor
+
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+
+    def is_te_mxfp8(weight):
+        return isinstance(weight, TEMXFP8Tensor) or isinstance(weight.data, TEMXFP8Tensor)
+
+    def te_mxfp8_linear():
+        linear = torch.nn.Linear(128, 64, bias=False, device="cuda", dtype=torch.bfloat16)
+        linear.weight = torch.nn.Parameter(quantizer(linear.weight.detach()), requires_grad=False)
+        return linear
+
+    # Checkpoint-loaded storage as built under --fp8-param-gather: TE MXFP8 GEMM weights, BF16
+    # router-like weights, and a TE MXFP8 vision encoder.
+    model = torch.nn.Module()
+    model.language_model = torch.nn.Module()
+    model.language_model.linear = te_mxfp8_linear()
+    model.language_model.router = torch.nn.Linear(
+        128, 8, bias=False, device="cuda", dtype=torch.bfloat16
+    )
+    model.vision_model = te_mxfp8_linear()
+    router_weight = model.language_model.router.weight
+
+    args = SimpleNamespace(
+        mimo_checkpoint_prefix_map=None,
+        inference_ckpt_non_strict=False,
+        transformer_impl=transformer_impl,
+        fp8_recipe=fp8_recipe,
+        inference_grouped_gemm_backend="vllm",
+    )
+    run_config = SimpleNamespace(checkpoint=SimpleNamespace(load="checkpoint"))
+    monkeypatch.setitem(sys.modules, "model", SimpleNamespace(model_provider=lambda: None))
+    monkeypatch.setattr(vlm, "get_args", lambda: args)
+    monkeypatch.setattr(vlm, "get_run_config", lambda: run_config)
+    monkeypatch.setattr(vlm, "_get_model", lambda *args, **kwargs: [model])
+    monkeypatch.setattr(vlm, "load_checkpoint", lambda **kwargs: None)
+
+    assert vlm.get_model(is_vlm=True) is model
+
+    language_weight = model.language_model.linear.weight
+    if converts:
+        assert isinstance(language_weight, MXFP8Tensor)
+    else:
+        assert is_te_mxfp8(language_weight)
+    assert model.language_model.router.weight is router_weight
+    assert router_weight.dtype == torch.bfloat16
+    # The vision encoder is a TE module and keeps its TE storage.
+    assert is_te_mxfp8(model.vision_model.weight)
