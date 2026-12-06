@@ -2,6 +2,8 @@
 
 """GTP capture dispatch preserves repeated gathers, reductions and scratch ownership."""
 
+import time
+
 import pytest
 import torch
 
@@ -165,3 +167,48 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
     finally:
         torch.cuda.synchronize()
         graph.reset()
+
+
+def test_direct_dispatch_rs_completion_excludes_later_rs_stream_work(monkeypatch):
+    """A drained direct-dispatch RS signals its own completion, not later rs_stream work."""
+    group = torch.distributed.group.WORLD
+    if not gtp.HAVE_TE or group.size() < 2:
+        pytest.skip("requires TransformerEngine GTP and at least two ranks")
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    monkeypatch.setattr(gtp, "_AG_STREAMS", {})
+    monkeypatch.setattr(gtp, "_RS_STREAMS", {})
+    monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", False)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", False)
+    # Dispatch as a whole-step capture does, without capturing, so the event can be polled.
+    monkeypatch.setattr(gtp, "should_dispatch_on_gtp_stream", lambda: True)
+    model = torch.nn.Module()
+    shape = (32 * group.size(), 32)
+    model.register_parameter(
+        "weight", torch.nn.Parameter(torch.zeros(shape, device="cuda", dtype=torch.bfloat16))
+    )
+    gtp.wrap_module_params_gtp(model, ["weight"], group, is_grouped=False)
+    gtp.classify_gtp_remat_chains(model, cuda_graph_impl="full_iteration")
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    param = next(model.parameters())
+    param.main_grad = torch.zeros_like(param)
+    rs_stream = gtp.get_rs_stream(param.chain_id, group)
+    torch.cuda.synchronize()
+    torch.distributed.barrier()
+
+    param.wgrad_reduce_scatter(
+        [torch.ones(shape, device="cuda", dtype=torch.bfloat16)], async_op=True
+    )
+    # Stands in for the next weight's RS, issued on rs_stream before this one is drained.
+    with torch.cuda.stream(rs_stream):
+        torch.cuda._sleep(4_000_000_000)
+    param._wait_reduce_scatter()
+    deadline = time.monotonic() + 1.0
+    while not param.rs_event.query() and time.monotonic() < deadline:
+        time.sleep(0.001)
+    try:
+        assert param.rs_event.query(), "rs_event waits for work queued after the RS"
+        assert not rs_stream.query(), "later rs_stream work finished too early to tell"
+    finally:
+        torch.cuda.synchronize()
+        torch.distributed.barrier()

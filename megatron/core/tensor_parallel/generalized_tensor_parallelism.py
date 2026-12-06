@@ -2563,9 +2563,12 @@ class GTPShardedParam(torch.nn.Parameter):
             if self._wgrad_rs_handle is not None:
                 waited = True
                 self._wgrad_rs_handle.wait()
-                self._record_wgrad_ring_slots_ready()
                 self._wgrad_rs_handle = None
-                self.rs_event.record()
+                if getattr(self, "_rs_completion_recorded", False):
+                    self._rs_completion_recorded = False
+                else:
+                    self._record_wgrad_ring_slots_ready()
+                    self.rs_event.record()
                 if finalize_grad:
                     cache = get_global_GTP_cache()
                     for w in self._weights:
@@ -2739,6 +2742,7 @@ class GTPShardedParam(torch.nn.Parameter):
             dispatch_on_gtp_stream = (
                 async_op and not fp32_accumulation and should_dispatch_on_gtp_stream()
             )
+            self._rs_dispatched_on_stream = dispatch_on_gtp_stream
             if dispatch_on_gtp_stream:
                 # Padding may create temporary input tensors. Without a Work handle to
                 # keep them alive, record their RS-stream use so the allocator cannot
@@ -2911,6 +2915,14 @@ class GTPShardedParam(torch.nn.Parameter):
                 wgrads, async_op=True, nvtx_label=nvtx_label
             )
             self._wgrad_rs_handle = GTPShardHandle(rs_handle, weights, reduce_scatter=True)
+            if getattr(self, "_rs_dispatched_on_stream", False):
+                # No Work handle: record completion right behind this collective on rs_stream.
+                # Recording it at the drain would also cover reduce-scatters issued since,
+                # making compute wait for them instead of overlapping them.
+                with torch.cuda.stream(get_rs_stream(self.chain_id, self.group)):
+                    self._record_wgrad_ring_slots_ready()
+                    self.rs_event.record()
+                self._rs_completion_recorded = True
             # Cannot recycle yet: the async RS is still reading these on rs_stream.
             self._wgrad_input_bufs = release_bufs
             ret = tuple([None] * len(wgrads)) if batched else None
