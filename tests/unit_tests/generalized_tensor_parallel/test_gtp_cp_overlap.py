@@ -166,7 +166,8 @@ def _step(model, optimizer, pg, step):
         gradients = {n: p.main_grad.clone() for n, p in model.module.named_parameters()}
     success, norm, _ = optimizer.step()
     assert success
-    model.start_param_sync(force_sync=True)
+    if model.ddp_config.param_sync_via_bucket_group:
+        model.start_param_sync(force_sync=True)
     return (
         float(norm),
         gradients,
