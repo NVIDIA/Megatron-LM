@@ -43,6 +43,7 @@ from megatron.bridge.models.inkling.modeling_inkling2.context_parallel import (
     context_parallel_layout,
 )
 from megatron.bridge.models.inkling.modeling_inkling2.ops import (
+    _compiled,
     document_ids,
     document_positions,
     dynamic_short_conv,
@@ -68,6 +69,8 @@ from megatron.core.transformer.utils import (
 )
 
 _compiled_flex_attention = None
+# FlexAttention's default sparse block size.
+_FLEX_BLOCK = 128
 _block_mask_cache: "OrderedDict[tuple, object]" = OrderedDict()
 
 # FlexAttention backward tiles for Blackwell (compute capability 10.x) and heads up to 128 wide. The
@@ -87,11 +90,21 @@ _BLACKWELL_BACKWARD_KERNEL_OPTIONS = {
 
 
 def _flex_attention():
+    """FlexAttention compiled with automatic dynamic shapes.
+
+    The first sequence length compiles static, the next one recompiles with the length symbolic, and
+    that graph serves every later length. Compiled per length (``dynamic=False``) a batch of varied
+    lengths, as in RL, recompiles for every new length and, past torch.compile's recompile limit (8
+    by default), silently falls back to an eager kernel that materializes the ``[S, S]`` scores of
+    every head: out of memory at long context. Local and global layers, grad mode, and the static
+    first graph still take about 8 graphs, the default limit, so the limit is raised as for the
+    compiled operators.
+    """
     global _compiled_flex_attention
     if _compiled_flex_attention is None:
         from torch.nn.attention.flex_attention import flex_attention
 
-        _compiled_flex_attention = torch.compile(flex_attention, dynamic=False)
+        _compiled_flex_attention = _compiled(flex_attention, dynamic=None)
     return _compiled_flex_attention
 
 
@@ -154,9 +167,62 @@ def packed_cu_seqlens(packed_seq_params: PackedSeqParams | None) -> torch.Tensor
     return get_cu_seqlens(packed_seq_params)
 
 
-def _block_mask(seq_len: int, window: int | None, docs: torch.Tensor, cache_key: tuple):
-    from torch.nn.attention.flex_attention import create_block_mask
+def document_causal_block_mask(
+    docs: torch.Tensor, window: int | None, mask_mod, block_size: int = _FLEX_BLOCK
+):
+    """FlexAttention ``BlockMask`` of ``mask_mod`` over ``len(docs)`` tokens, from per-block bounds.
 
+    ``mask_mod`` must keep exactly the causal pairs within one document and, when ``window`` is set,
+    with ``q - kv < window``; ``docs`` (the document of each token) must be non-decreasing, as
+    packed documents are.
+
+    ``create_block_mask`` evaluates ``mask_mod`` on every (q, kv) pair first, a dense ``[S, S]``
+    mask plus the gathered document ids: ~40 GiB at 64k tokens and out of memory past that. The
+    bounds of each block need ``[S / block, S / block]``: a block pair is partial when some of its
+    pairs pass (the kernel then applies ``mask_mod``) and full when all of them do (the kernel skips
+    it). A trailing partial block is never full, as with ``create_block_mask``.
+    """
+    from torch.nn.attention.flex_attention import BlockMask
+
+    seq_len = docs.numel()
+    num_blocks = -(-seq_len // block_size)
+    pad = num_blocks * block_size - seq_len
+    padded = torch.cat((docs, docs[-1:].expand(pad))) if pad else docs
+    blocks = padded.view(num_blocks, block_size)
+    lo, hi = blocks[:, 0], blocks[:, -1]  # the document range of each block
+    index = torch.arange(num_blocks, device=docs.device)
+    q, kv = index[:, None], index[None, :]
+    # Some pair passes: the kv block is not after the q block, their document ranges overlap, and
+    # the closest pair (first query, last key) is within the window.
+    some = (kv <= q) & (lo[:, None] <= hi[None, :]) & (lo[None, :] <= hi[:, None])
+    # Every pair passes: the kv block is before the q block, one document spans both, the farthest
+    # pair (last query, first key) is within the window, and the q block is not a trailing partial
+    # one.
+    single = lo == hi
+    every = (kv < q) & single[:, None] & single[None, :] & (lo[:, None] == lo[None, :])
+    if pad:
+        every[-1] = False
+    if window is not None:
+        some &= (q - kv - 1) * block_size + 1 < window
+        every &= (q - kv + 1) * block_size - 1 < window
+    partial = some & ~every
+
+    def kv_blocks(keep: torch.Tensor):
+        # The kept kv blocks of each q block first, in order: the kernel reads the first ``count``.
+        count = keep.sum(-1, dtype=torch.int32)
+        indices = torch.argsort((~keep).to(torch.int8), dim=-1, stable=True).to(torch.int32)
+        return count[None, None], indices[None, None]
+
+    return BlockMask.from_kv_blocks(
+        *kv_blocks(partial),
+        *kv_blocks(every),
+        BLOCK_SIZE=block_size,
+        mask_mod=mask_mod,
+        seq_lengths=(seq_len, seq_len),
+    )
+
+
+def _block_mask(seq_len: int, window: int | None, docs: torch.Tensor, cache_key: tuple):
     key = (seq_len, window, str(docs.device), cache_key)
     mask = _block_mask_cache.get(key)
     if mask is not None:
@@ -175,7 +241,7 @@ def _block_mask(seq_len: int, window: int | None, docs: torch.Tensor, cache_key:
         return visible
 
     # The mask is identical for every batch row and head, so it broadcasts over both.
-    mask = create_block_mask(mask_mod, None, None, seq_len, seq_len, device=docs.device)
+    mask = document_causal_block_mask(docs, window, mask_mod)
     _block_mask_cache[key] = mask
     while len(_block_mask_cache) > 8:
         _block_mask_cache.popitem(last=False)
