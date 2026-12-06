@@ -1406,6 +1406,20 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "enough rows that no row's keys are split across CTAs, so a decode row gives the same "
         "bits at any batch size (tested). NVFP4 index keys are rejected in deterministic mode.",
     ),
+    KernelEntry(
+        name="dsa_kv_offload",
+        sources=("megatron/core/inference/kv_offload/dsa_kv_offload_kernels.py",),
+        tests=(K + "test_dsa_kv_offload.py",),
+        kind="triton",
+        training_path=False,
+        notes="DSA K/V offload (inference only): the hot-buffer plan (a request's misses deduped "
+        "and ranked in position order by a bitmap and prefix popcounts, deterministic LRU victims "
+        "by step age then slot index, one atomic per request for its miss-list base), the "
+        "host->HBM row gather and the prefill union staging (stamp + copy). The miss list's "
+        "request order follows the atomics, but every entry is a pure copy to a distinct "
+        "destination, so outputs do not depend on it; the replay compares outputs, hot rows, "
+        "staging rows and metadata bytes under contention.",
+    ),
     # ---------------------------------------------------------------- DeepSeek sparse attention (TileLang)
     KernelEntry(
         name="dsa_tilelang_absorbed_shape_dispatch",
