@@ -80,10 +80,10 @@ def _train(
         )
         success, norm, _ = optimizer.step()
         assert success
-        # Dev's ChainedOptimizer returns a float64 device norm when its optimizers keep separate
-        # grad stats (#8103); main returns a Python float. Compare both in the losses' dtype.
-        norm = torch.as_tensor(norm, device=tokens.device).to(losses[0].dtype)
-        values.append(torch.stack((losses[0], norm.squeeze())))
+        # Distinct grad-stats groups can return an FP64 device norm. Preserve its
+        # precision when comparing the two numerical trajectories.
+        norm = torch.as_tensor(norm, dtype=torch.float64, device=tokens.device).reshape(())
+        values.append(torch.stack((losses[0], norm)))
     return torch.stack(values)
 
 
