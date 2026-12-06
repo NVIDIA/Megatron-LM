@@ -240,6 +240,27 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placements)
     torch.testing.assert_close(grad, torch.full_like(grad, expected))
 
 
+def test_tied_embedding_and_fused_output_wgrad(distributed_setup):
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires inner reduction.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    embedding = nn.Embedding(16, 16, device=device)
+    output = te.Linear(16, 16, bias=False, device=device, fuse_wgrad_accumulation=True)
+    output.weight = embedding.weight
+    nn.init.ones_(embedding.weight)
+    model = nn.Sequential(embedding, output)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=_SHARDED)
+
+    model(torch.tensor([0], device=device)).sum().backward()
+    # The output contributes one everywhere. Looking up token 0 adds 16 to its row.
+    grad = embedding.weight.grad.full_tensor()
+    expected = torch.ones_like(grad)
+    expected[0] += 16
+    torch.testing.assert_close(grad, expected, rtol=0, atol=0)
+
+
 def test_fused_wgrad_accumulates_across_shared_layer_uses(distributed_setup):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
