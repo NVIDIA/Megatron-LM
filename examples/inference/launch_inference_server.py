@@ -78,6 +78,15 @@ def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
         "that free to apply, falling back to 0 if neither is set.",
     )
     group.add_argument(
+        "--inference-prefill-grouped-gemm-backend",
+        type=str,
+        default=None,
+        choices=["vllm", "flashinfer", "torch", "trtllm_bf16_routed"],
+        help="Routed-expert grouped GEMM of a prefill/decode-disaggregated prefill pool. The "
+        "decode pool (and an aggregated server) runs --inference-grouped-gemm-backend; unset, "
+        "the prefill pool does too. trtllm_bf16_routed is the fastest at prefill batch sizes.",
+    )
+    group.add_argument(
         "--eval-mode",
         action="store_true",
         help="Avoid returning prompt token IDs by default for pure serving.",
@@ -92,6 +101,11 @@ def _build_model_and_inference_config(args):
         world_size = dist.get_world_size()
         shards = build_inference_pg_collections_for_shards(world_size, args.inference_shards)
         local_shard = next(shard for shard in shards if shard.pg_collection is not None)
+        if (
+            local_shard.spec.role == "prefill"
+            and args.inference_prefill_grouped_gemm_backend is not None
+        ):
+            args.inference_grouped_gemm_backend = args.inference_prefill_grouped_gemm_backend
         model = get_model_for_inference(
             pg_collection=local_shard.pg_collection,
             checkpoint_group=local_shard.process_group,

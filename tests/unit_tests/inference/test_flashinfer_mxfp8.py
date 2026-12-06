@@ -13,7 +13,6 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
     FlashInferCutlassMXFP8Weight,
     flashinfer_cutlass_mxfp8_moe,
     prepare_cutlass_mxfp8_weights,
-    select_routed_mxfp8_active_rows,
 )
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 from megatron.core.inference.utils import InferenceMode
@@ -33,35 +32,6 @@ def _mxfp8_weight():
         data=torch.empty(1, dtype=torch.float8_e4m3fn),
         scale=torch.empty(1, dtype=torch.uint8),
         backend="triton",
-    )
-
-
-def test_inference_mode_tracks_bounded_mxfp8_rows():
-    InferenceMode.set_active()
-    assert not InferenceMode.use_bounded_mxfp8_rows()
-
-    InferenceMode.set_bounded_mxfp8_rows(True)
-    assert InferenceMode.use_bounded_mxfp8_rows()
-
-    InferenceMode.unset_active()
-    assert not InferenceMode.use_bounded_mxfp8_rows()
-
-
-@pytest.mark.parametrize(
-    ("token_capacity", "use_bounded_rows", "expected"),
-    [
-        (None, False, (65536, "full")),
-        (1024, False, (65536, "full")),
-        (1024, True, (1024, "bounded-decode")),
-        (131072, True, (65536, "bounded-decode")),
-    ],
-)
-def test_flashinfer_mxfp8_active_row_policy(token_capacity, use_bounded_rows, expected):
-    assert (
-        select_routed_mxfp8_active_rows(
-            65536, token_capacity=token_capacity, use_bounded_rows=use_bounded_rows
-        )
-        == expected
     )
 
 
@@ -173,7 +143,7 @@ def test_cutlass_mxfp8_uses_full_rows_and_preserves_output_buffer(monkeypatch):
     assert "swiglu_limit" not in captured["kwargs"]
 
 
-def _make_bounded_mxfp8_config(**overrides):
+def _make_mxfp8_config(**overrides):
     kwargs = dict(
         num_layers=1,
         hidden_size=128,
@@ -189,7 +159,6 @@ def _make_bounded_mxfp8_config(**overrides):
         expert_tensor_parallel_size=1,
         inference_grouped_gemm_backend="flashinfer",
         inference_moe_token_dispatcher_type="nvls",
-        inference_flashinfer_mxfp8_token_capacity=1024,
         fp8="hybrid",
         fp8_recipe="mxfp8",
         fp8_param=True,
@@ -199,15 +168,15 @@ def _make_bounded_mxfp8_config(**overrides):
     return TransformerConfig(**kwargs)
 
 
-def test_bounded_flashinfer_mxfp8_config_accepts_nvls_ep():
-    config = _make_bounded_mxfp8_config()
+def test_flashinfer_mxfp8_config_accepts_nvls_ep():
+    config = _make_mxfp8_config()
 
     assert config.inference_moe_token_dispatcher_type == "nvls"
     assert config.expert_model_parallel_size == 2
 
 
 def test_flashinfer_mxfp8_config_accepts_batch_invariant_mode():
-    config = _make_bounded_mxfp8_config(
+    config = _make_mxfp8_config(
         batch_invariant_mode=True,
         params_dtype=torch.bfloat16,
         attention_backend=AttnBackend.flash,
@@ -257,13 +226,12 @@ def test_flashinfer_clamped_relu2_backend_capability(monkeypatch, has_enum, has_
 def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, latent):
     # MXFP8 alignment applies to the latent expert width, not model hidden size;
     # BF16 does not require either expert dimension to be divisible by 128.
-    config = _make_bounded_mxfp8_config(
+    config = _make_mxfp8_config(
         hidden_size=192 if latent else 128,
         moe_latent_size=(128 if fp8 else 192) if latent else None,
         moe_ffn_hidden_size=192 if latent and not fp8 else 128,
         fp8=fp8,
         fp8_param=fp8 is not None,
-        inference_flashinfer_mxfp8_token_capacity=None,
         activation_func_tanh_clamp_scale=16.0,
     )
     assert config.activation_func_tanh_clamp_scale == 16.0
@@ -276,7 +244,6 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
             {"fp8": None, "fp8_param": False, "activation_func": F.relu},
             "only non-gated squared-ReLU",
         ),
-        ({"inference_flashinfer_mxfp8_token_capacity": 1024}, "unclamped routed backend"),
         ({"batch_invariant_mode": True}, "does not support batch_invariant_mode"),
         ({"add_bias_linear": True}, "requires add_bias_linear=False"),
         ({"activation_func_tanh_clamp_scale": float("nan")}, "finite clamp scale"),
@@ -287,12 +254,10 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
     ],
 )
 def test_flashinfer_clamped_relu2_rejects_unsupported_options(overrides, message):
-    kwargs = dict(
-        activation_func_tanh_clamp_scale=16.0, inference_flashinfer_mxfp8_token_capacity=None
-    )
+    kwargs = dict(activation_func_tanh_clamp_scale=16.0)
     kwargs.update(overrides)
     with pytest.raises(ValueError, match=message):
-        _make_bounded_mxfp8_config(**kwargs)
+        _make_mxfp8_config(**kwargs)
 
 
 def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion():
@@ -316,11 +281,10 @@ def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion():
 
 def test_flashinfer_bf16_config_rejects_batch_invariant_mode():
     with pytest.raises(ValueError, match="only for an MXFP8 model configuration"):
-        _make_bounded_mxfp8_config(
+        _make_mxfp8_config(
             fp8=None,
             fp8_param=False,
-            inference_flashinfer_mxfp8_token_capacity=None,
-            batch_invariant_mode=True,
+                batch_invariant_mode=True,
             params_dtype=torch.bfloat16,
             attention_backend=AttnBackend.flash,
             flash_attention_version=4,
@@ -329,20 +293,18 @@ def test_flashinfer_bf16_config_rejects_batch_invariant_mode():
 
 
 def test_bf16_config_ignores_inactive_mxfp8_recipe_gates():
-    config = _make_bounded_mxfp8_config(
+    config = _make_mxfp8_config(
         fp8=None,
         fp8_param=False,
         activation_func=F.gelu,
-        inference_flashinfer_mxfp8_token_capacity=None,
     )
 
     assert config.fp8 is None
 
 
 def test_vllm_backend_accepts_mxfp8_config_for_per_layer_dispatch():
-    config = _make_bounded_mxfp8_config(
+    config = _make_mxfp8_config(
         inference_grouped_gemm_backend="vllm",
-        inference_flashinfer_mxfp8_token_capacity=None,
         expert_model_parallel_size=1,
     )
 
@@ -393,21 +355,18 @@ def test_lazy_weight_build_rejects_partially_selected_expert_projection():
 @pytest.mark.parametrize("activation_func", [F.gelu, F.silu, F.relu])
 def test_flashinfer_mxfp8_config_rejects_unsupported_activation(activation_func):
     with pytest.raises(ValueError, match="supports only non-gated squared-ReLU experts"):
-        _make_bounded_mxfp8_config(activation_func=activation_func)
+        _make_mxfp8_config(activation_func=activation_func)
 
 
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
         ({"fp8_param": False}, "fp8_param must be enabled"),
-        ({"fp8": None, "fp8_param": False}, "requires.*FP8 enabled"),
-        ({"inference_moe_token_dispatcher_type": "nccl"}, "requires.*nvls"),
-        ({"expert_model_parallel_size": 1}, "requires.*expert_model_parallel_size > 1"),
     ],
 )
-def test_bounded_flashinfer_mxfp8_config_rejects_invalid_configuration(overrides, match):
+def test_flashinfer_mxfp8_config_rejects_invalid_configuration(overrides, match):
     with pytest.raises(ValueError, match=match):
-        _make_bounded_mxfp8_config(**overrides)
+        _make_mxfp8_config(**overrides)
 
 
 def test_missing_routed_mxfp8_capability_has_precise_error(monkeypatch):
