@@ -681,18 +681,20 @@ class FsdpParameterGroup:
         """Copy autograd gradients into the reduce-scatter input. TE writes fused weights directly."""
         partial_grad = self.partial_grad
         assert partial_grad is not None
-        # A tied weight can receive both a fused wgrad and an ordinary autograd gradient.
-        collect_grad = torch.Tensor.add_ if self.fuse_wgrad_accumulation else torch.Tensor.copy_
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             parameter = fsdp_parameter.unsharded
             if self.fuse_wgrad_accumulation:
+                if parameter.grad is not None:
+                    # A tied weight can receive an autograd gradient in addition to its fused wgrad.
+                    parameter.main_grad.add_(parameter.grad)
                 del parameter.main_grad
-            elif parameter.grad is None:
-                raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
-
-            if parameter.grad is not None:
-                collect_grad(partial_grad.get_tensor_view(index), parameter.grad)
-                parameter.grad = None
+            else:
+                if parameter.grad is None:
+                    raise RuntimeError(
+                        f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
+                    )
+                partial_grad.get_tensor_view(index).copy_(parameter.grad)
+            parameter.grad = None
 
     def accumulate_local_gradients(self) -> None:
         """Accumulate on compute, retaining source gradients for caller cleanup.
