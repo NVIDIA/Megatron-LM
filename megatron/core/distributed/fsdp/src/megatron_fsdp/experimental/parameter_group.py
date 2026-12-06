@@ -351,19 +351,18 @@ class FsdpParameterGroup:
         if self.model_weight.can_redistribute_locally(unsharded_placements):
             self._unsharded_model_weight = self.model_weight.view(unsharded_placements)
         else:
-            with self._symmetric_memory_context():
-                if isinstance(self.model_weight, DBuffer):
-                    self._unsharded_model_weight = DBuffer(
-                        mesh=self.mesh,
-                        placements=unsharded_placements,
-                        layout=layout,
-                        dtype=self.dtype,
-                        device=self.main_weight.device,
-                    )
-                else:
-                    self._unsharded_model_weight = QuantizedDBuffer(
-                        self.mesh, unsharded_placements, layout, self.main_weight.device
-                    )
+            if isinstance(self.model_weight, DBuffer):
+                self._unsharded_model_weight = DBuffer(
+                    mesh=self.mesh,
+                    placements=unsharded_placements,
+                    layout=layout,
+                    dtype=self.dtype,
+                    device=self.main_weight.device,
+                )
+            else:
+                self._unsharded_model_weight = QuantizedDBuffer(
+                    self.mesh, unsharded_placements, layout, self.main_weight.device
+                )
 
         self.main_grad = None
         self.pre_optimizer_main_grad = None
