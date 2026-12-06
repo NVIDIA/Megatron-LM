@@ -4,6 +4,7 @@
 
 import bisect
 import concurrent.futures
+import functools
 import itertools
 import os
 import queue
@@ -17,8 +18,9 @@ import torch
 
 from .format.arrow import block_range, decode_block, load_schema, read_block_bytes
 from .format.blend import MANIFEST_VERSION
+from .format.contract import LOGPROB_SENTINEL
 from .format.index_cache import BoundedIndexCache
-from .v3_format import LOGPROB_SENTINEL, TOKEN_FIELDS, mismatched_settings, validate_metadata
+from .v3_format import TOKEN_FIELDS, mismatched_settings, validate_metadata
 from .v3_prefetch import PartFiles
 from .v3_storage import INDEX, REPLAY, Storage, flush_dir, published_spans, read_group
 
@@ -72,8 +74,7 @@ def token_map(
         if hybrid_padded_zigzag:
             from megatron.core.context_parallel.layout import _build_thd_zigzag_metadata
 
-            real = merged_boundaries(inputs["cu_seqlens"], lengths)
-            metadata = _build_thd_zigzag_metadata(real, boundaries, cp_size, tp_alignment)
+            metadata = _build_thd_zigzag_metadata(boundaries, boundaries, cp_size, tp_alignment)
             index = metadata.rank_order_indices.reshape(cp_size, -1)[cp_rank].to(torch.int64)
             return index.reshape(-1, 1)
     if boundaries is None or per_sequence:
@@ -104,7 +105,9 @@ def map_targets(
     local_indices = indices.index_select(0, selected).reshape(shape)
     local_tail = tail.index_select(0, selected).reshape(mapping.shape)
     if not valid.all():
-        local_values = local_values.masked_fill(~valid.reshape(*mapping.shape, 1), -1e3)
+        local_values = local_values.masked_fill(
+            ~valid.reshape(*mapping.shape, 1), LOGPROB_SENTINEL
+        )
         local_indices = local_indices.masked_fill(~valid.reshape(*mapping.shape, 1), 0)
         local_tail = local_tail.masked_fill(~valid.reshape(mapping.shape), 0.0)
     return local_values, local_indices, local_tail
@@ -359,18 +362,21 @@ class ReplayReader(_BlockReader):
         self._reindex()
 
     def _reindex(self) -> None:
-        self.ends = []
-        self.group_starts = []
-        logical_start = 0
-        for start, end in self.groups:
-            self.group_starts.append(logical_start)
-            logical_start += end - start
-            self.ends.append(logical_start)
+        with self.condition:
+            ends = []
+            group_starts = []
+            logical_start = 0
+            for start, end in self.groups:
+                group_starts.append(logical_start)
+                logical_start += end - start
+                ends.append(logical_start)
+            self.ends, self.group_starts = ends, group_starts
 
     @property
     def total_samples(self) -> int:
         """Number of currently available samples in replay order."""
-        return self.ends[-1] if self.ends else 0
+        with self.condition:
+            return self.ends[-1] if self.ends else 0
 
     def extend(self, groups: list[tuple[int, int]]) -> None:
         """Append newly published sequential groups (agreed collectively by all ranks)."""
@@ -434,9 +440,11 @@ class ReplayReader(_BlockReader):
 
     def _following_part(self, group_index: int, writer: int) -> dict | None:
         """Return ``writer``'s part in the next known flush, if it has one."""
-        if group_index + 1 >= len(self.groups):
-            return None
-        parts = self._group(self.groups[group_index + 1])["parts"]
+        with self.condition:
+            if group_index + 1 >= len(self.groups):
+                return None
+            span = self.groups[group_index + 1]
+        parts = self._group(span)["parts"]
         return parts[writer] if writer < len(parts) else None
 
     def _lane(self, writer: int, group_index: int, first_block: int) -> _Lane:
@@ -463,12 +471,17 @@ class ReplayReader(_BlockReader):
                         if writer >= len(info["parts"]):
                             return  # The teacher's DP shrank; a later need restarts the stream.
                         part = info["parts"][writer]
-                        source = self.storage if parts is None else parts.enter(part)
+                        upcoming = functools.partial(self._following_part, group, writer)
+                        source = (
+                            self.storage
+                            if parts is None
+                            else parts.enter(part, following=upcoming)
+                        )
                         for block in range(start_block, len(part["blocks"])):
                             if stopped.is_set():
                                 return
                             if parts is not None:
-                                parts.prefetch(lambda: self._following_part(group, writer))
+                                parts.prefetch(upcoming)
                             label = f"{part['path']} block {block} (teacher DP rank {writer})"
                             yield (group, block), (
                                 source,
@@ -477,6 +490,8 @@ class ReplayReader(_BlockReader):
                                 part["blocks"][block],
                                 label,
                             )
+                            if parts is not None and not stopped.is_set():
+                                parts.prefetch(upcoming)
                         group, start_block = group + 1, 0
                 finally:
                     if parts is not None:
@@ -487,11 +502,15 @@ class ReplayReader(_BlockReader):
 
     def samples(self, positions: list[int], available_end: int) -> list[dict[str, Any]]:
         """Fetch samples at logical replay positions (non-decreasing across calls)."""
-        self.ensure_available(available_end)
+        with self.condition:
+            self.ensure_available(available_end)
+            ends = self.ends
+            group_starts = self.group_starts
+            groups = list(self.groups)
         samples = []
         for position in positions:
-            group_index = bisect.bisect_right(self.ends, position)
-            span = self.groups[group_index]
+            group_index = bisect.bisect_right(ends, position)
+            span = groups[group_index]
             if span != self.pinned:
                 # Keep the consumer's flush resident while lanes prefetch later ones.
                 self.group_cache.set_pinned([span])
@@ -499,7 +518,7 @@ class ReplayReader(_BlockReader):
             info = self._group(span)
             writers, mbs = len(info["parts"]), info["writer_mbs"]
             rows = self.gbs // writers
-            iteration, within = divmod(position - self.group_starts[group_index], self.gbs)
+            iteration, within = divmod(position - group_starts[group_index], self.gbs)
             writer, local = divmod(within, rows)
             row = iteration * rows + local
             # The teacher's own sample index: Megatron interleaves writers by microbatch.

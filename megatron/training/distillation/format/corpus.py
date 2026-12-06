@@ -48,6 +48,24 @@ def check_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
     return metadata
 
 
+def check_chunk_metadata(
+    meta: dict[str, Any],
+    reference: dict[str, Any],
+    *,
+    label: str = "Corpus source",
+    reason: str = "mixes settings",
+) -> list[str]:
+    """Verify two chunks of one corpus source agree on required and ordering settings.
+
+    Returns the list of differing non-fatal recorded setting names.
+    """
+    required, recorded = mismatched_settings(meta, reference)
+    differing = required + mismatched_corpus_order(meta, reference)
+    if differing:
+        raise ValueError(f"{label} {reason}: {', '.join(differing)}")
+    return recorded
+
+
 def publish_chunk(storage: Storage, directory: str, chunk: dict[str, Any]) -> None:
     """Publish an index only after every referenced part has been written."""
     check_chunk(chunk)
@@ -78,10 +96,7 @@ class CorpusInventory:
             relative_path(directory)
             metadata = check_chunk(chunk)
             if self.metadata is not None:
-                differing = mismatched_settings(metadata, self.metadata)[0]
-                differing += mismatched_corpus_order(metadata, self.metadata)
-                if differing:
-                    raise ValueError(f"Corpus source mixes settings: {', '.join(differing)}")
+                check_chunk_metadata(metadata, self.metadata)
             self.metadata = metadata
 
     def add(self, directory: str, chunk: dict[str, Any]) -> None:

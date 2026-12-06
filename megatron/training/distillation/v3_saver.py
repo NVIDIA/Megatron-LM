@@ -15,6 +15,7 @@ from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.training import get_tensorboard_writer, get_tokenizer
 
 from .format.arrow import samples_batch, share_schemas, write_file
+from .format.contract import LOGPROB_SENTINEL
 from .logits_saver import LogitsSaverHooks
 from .v3_format import MAX_VOCAB_SIZE, capture_batch, finalize_record, join_inputs, tail_logprob
 from .v3_options import get_args
@@ -136,7 +137,9 @@ class PairedLogitsSaver(LogitsSaverHooks):
             if self.cp_rank != 0:
                 continue
             k = values.shape[-1]
-            full_values = torch.full((captured["tokens"].numel(), k), -1e3, dtype=values.dtype)
+            full_values = torch.full(
+                (captured["tokens"].numel(), k), LOGPROB_SENTINEL, dtype=values.dtype
+            )
             full_indices = torch.zeros_like(full_values, dtype=torch.int64)
             full_tail = torch.zeros(full_values.shape[0], dtype=torch.float32)
             seen = torch.zeros(full_values.shape[0], dtype=torch.bool)
@@ -307,7 +310,7 @@ class PairedLogitsSaver(LogitsSaverHooks):
             local = None
             if self.tp_rank == self.cp_rank == 0:
                 try:
-                    if self._failure_event.is_set():
+                    if self._failure_event is not None and self._failure_event.is_set():
                         raise RuntimeError("Offline KD v3 upload failed")
                     if task is not None:
                         local = self._results.pop(task["key"], None)
@@ -344,6 +347,19 @@ class PairedLogitsSaver(LogitsSaverHooks):
 
         return finalize
 
+    def close(self) -> None:
+        """Release registered hooks and shut down the result manager (idempotent)."""
+        if getattr(self, "_hook_handles", None) or getattr(self, "_loss_overrides", None):
+            self.remove_hooks()
+        manager = getattr(self, "_result_manager", None)
+        if manager is not None:
+            self._result_manager = None
+            self._results = None
+            try:
+                manager.shutdown()
+            except (EOFError, OSError):
+                pass
+
     def finish(self) -> None:
         """Publish a final partial flush synchronously, then record a frozen dump's progress.
 
@@ -353,9 +369,31 @@ class PairedLogitsSaver(LogitsSaverHooks):
         args = get_args()
         iteration = args.consumed_train_samples // args.global_batch_size
         request = self.take_pending_data()
+        task = request[3]
         finalize = self.flush_finalize_fn(iteration)
-        self._write_batched_tar(*request)
-        finalize()
-        frozen = getattr(args, "freeze_all_layers", False)
-        if frozen and self.tp_rank == self.cp_rank == self.dp_rank == 0:
-            Storage(args.save).write(TRACKER, str(iteration).encode())
+        write_error = None
+        try:
+            if task is not None:
+                try:
+                    self._write_batched_tar(*request)
+                except Exception as error:
+                    write_error = error
+                    if self._failure_event is not None:
+                        self._failure_event.set()
+            try:
+                finalize()
+            except Exception as error:
+                if write_error is not None:
+                    raise error from write_error
+                raise
+            if write_error is not None:
+                raise write_error
+            frozen = getattr(args, "freeze_all_layers", False)
+            if (
+                frozen
+                and task is not None
+                and self.tp_rank == self.cp_rank == self.dp_rank == 0
+            ):
+                Storage(args.save).write(TRACKER, str(iteration).encode())
+        finally:
+            self.close()

@@ -30,8 +30,8 @@ from typing import Any
 import numpy as np
 
 from ..v3_storage import Storage
-from .contract import blend_contract, mismatched_corpus_order, mismatched_settings
-from .corpus import check_chunk, relative_path
+from .contract import blend_contract
+from .corpus import check_chunk, check_chunk_metadata, relative_path
 
 MANIFEST_VERSION = 5
 DEFAULTS = {"seed": 1234, "lanes": 64}
@@ -58,7 +58,10 @@ def load_config(path: str) -> dict[str, Any]:
         config = {**DEFAULTS, **json.load(stream)}
     if not isinstance(config.get("corpus"), str) or not config.get("sources"):
         raise ValueError("A corpus blend config needs a corpus directory and weighted sources")
-    if any(not isinstance(w, (int, float)) or w <= 0 for w in config["sources"].values()):
+    if any(
+        isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or w <= 0
+        for w in config["sources"].values()
+    ):
         raise ValueError("Corpus blend weights must be positive numbers")
     if type(config["lanes"]) is not int or config["lanes"] < 1:
         raise ValueError("Corpus blend lanes must be a positive integer")
@@ -100,10 +103,7 @@ def _read_source(
         if "start_iteration" in producer and "end_iteration" in producer:
             intervals.append((producer["start_iteration"], producer["end_iteration"], folder))
         if metadata is not None:
-            differing = mismatched_settings(current, metadata)[0]
-            differing += mismatched_corpus_order(current, metadata)
-            if differing:
-                raise ValueError(f"Corpus source {name} mixes settings: {', '.join(differing)}")
+            check_chunk_metadata(current, metadata, label=f"Corpus source {name}")
         metadata = current
         ids = [
             schemas.setdefault(base64.b64decode(schema), len(schemas))
@@ -202,22 +202,27 @@ def plan(config: dict[str, Any], *, budget: int) -> dict[str, Any]:
         if differing:
             raise ValueError(f"Corpus source {name} differs on {', '.join(differing)}")
         rows = blocks["rows"].astype(np.int64)
-        chosen, take = _select(rows, targets[name], seed, name)
-        supervised = blocks["supervised"][chosen] * take / rows[chosen]
-        # Spread each source evenly along the stream: sort by position within its source.
-        spread = np.random.RandomState(_seed(seed, name, "spread") % (1 << 32))
-        cursor = np.cumsum(take) - take
-        keys = (cursor + spread.random_sample(len(take)) * take) / targets[name]
-        streams.append((keys, chosen + first_block, take))
+        target = targets[name]
+        if target == 0:
+            supervised_sum = 0.0
+        else:
+            chosen, take = _select(rows, target, seed, name)
+            supervised = blocks["supervised"][chosen] * take / rows[chosen]
+            supervised_sum = float(supervised.sum())
+            # Spread each source evenly along the stream: sort by position within its source.
+            spread = np.random.RandomState(_seed(seed, name, "spread") % (1 << 32))
+            cursor = np.cumsum(take) - take
+            keys = (cursor + spread.random_sample(len(take)) * take) / target
+            streams.append((keys, chosen + first_block, take))
         tables.append(blocks)
         first_block += len(blocks)
         sources.append(
             {
                 "name": name,
-                "samples": targets[name],
+                "samples": target,
                 "available": int(rows.sum()),
-                "passes": -(-targets[name] // int(rows.sum())),
-                "supervised": float(supervised.sum()),
+                "passes": -(-target // int(rows.sum())),
+                "supervised": supervised_sum,
                 "teacher": meta.get("recorded", {}).get("teacher"),
             }
         )

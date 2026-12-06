@@ -44,8 +44,11 @@ class Storage:
     """Use local storage or Megatron's configured MSC backend."""
 
     def __init__(self, root: str):
-        self.root = root
         self.remote = root.startswith("msc://")
+        if self.remote:
+            self.root = "msc://" + re.sub(r"/+", "/", root[len("msc://") :]).rstrip("/")
+        else:
+            self.root = os.path.normpath(root)
         self.backend = None
         if self.remote:
             from megatron.core.msc_utils import MultiStorageClientFeature
@@ -75,14 +78,25 @@ class Storage:
             self.backend.glob(self.path(pattern)) if self.remote else glob.glob(self.path(pattern))
         )
         prefix = self.path("")
-        return sorted(
-            (
-                str(path)[len(prefix) :]
-                if str(path).startswith(prefix)
-                else os.path.basename(str(path))
-            )
-            for path in paths
-        )
+        relative = []
+        for path in paths:
+            raw = str(path)
+            if self.remote:
+                normalized = (
+                    "msc://" + re.sub(r"/+", "/", raw[len("msc://") :])
+                    if raw.startswith("msc://")
+                    else raw
+                )
+                if not normalized.startswith(prefix):
+                    raise ValueError(
+                        f"Listed path {raw!r} does not match storage root {self.root!r}"
+                    )
+                relative.append(normalized[len(prefix) :])
+            elif raw.startswith(prefix):
+                relative.append(raw[len(prefix) :])
+            else:
+                relative.append(os.path.relpath(raw, self.root))
+        return sorted(relative)
 
     def remove(self, name: str) -> None:
         """Delete an object."""
@@ -129,11 +143,22 @@ class Storage:
             with self.open(name, "wb") as stream:
                 stream.write(data)
             return
-        os.makedirs(os.path.dirname(self.path(name)), exist_ok=True)
+        target = self.path(name)
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         staged = f"{name}.{uuid.uuid4().hex}.tmp"
-        with self.open(staged, "wb") as stream:
-            stream.write(data)
-        os.replace(self.path(staged), self.path(name))
+        staged_path = self.path(staged)
+        try:
+            with self.open(staged, "wb") as stream:
+                stream.write(data)
+            os.replace(staged_path, target)
+        except BaseException:
+            try:
+                os.unlink(staged_path)
+            except OSError:
+                pass
+            raise
 
 
 def flush_objects(storage: Storage, kind: str) -> list[str]:
