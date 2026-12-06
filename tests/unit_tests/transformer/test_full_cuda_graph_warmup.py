@@ -15,7 +15,7 @@ from megatron.core.full_cuda_graph import (
 )
 from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
 from megatron.core.rerun_state_machine import RerunMode, RerunStateMachine
-from tests.unit_tests.test_utilities import Utils, reset_cuda_graph_global_state
+from tests.unit_tests.test_utilities import Utils
 
 
 def _reset_class_state():
@@ -33,6 +33,9 @@ def _reset_class_state():
 @pytest.fixture
 def graph_env():
     """A single-rank setup with the rerun state machine and RNG tracking stubbed out."""
+    # Start where a training loop does, on the default stream, whatever an earlier test left.
+    torch.cuda.default_stream().wait_stream(torch.cuda.current_stream())
+    torch.cuda.set_stream(torch.cuda.default_stream())
     Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
     _reset_class_state()
     machine = RerunStateMachine(mode=RerunMode.DISABLED)
@@ -129,40 +132,6 @@ class TestValidationGraphWarmup:
             torch.testing.assert_close(result[0]["loss"], torch.full_like(source, 8))
         finally:
             torch._dynamo.reset()
-
-
-class TestCudaGraphStateReset:
-    """The per-test reset returns to the default stream a capture stream that was left current."""
-
-    def test_restores_the_default_stream_after_waiting_on_the_leaked_one(self, monkeypatch):
-        waits = []
-        wait_stream = torch.cuda.Stream.wait_stream
-
-        def recording_wait_stream(stream, other):
-            waits.append((stream, other))
-            wait_stream(stream, other)
-
-        monkeypatch.setattr(torch.cuda.Stream, "wait_stream", recording_wait_stream)
-        leaked = torch.cuda.Stream()
-        torch.cuda.set_stream(leaked)
-        try:
-            reset_cuda_graph_global_state()
-            assert torch.cuda.current_stream() == torch.cuda.default_stream()
-            assert waits == [(torch.cuda.default_stream(), leaked)]
-        finally:
-            torch.cuda.set_stream(torch.cuda.default_stream())
-
-    @pytest.mark.parametrize("available,initialized", [(False, False), (True, False)])
-    def test_leaves_streams_alone_without_an_initialized_cuda(
-        self, monkeypatch, available, initialized
-    ):
-        monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
-        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: initialized)
-        for name in ("current_stream", "default_stream", "set_stream"):
-            monkeypatch.setattr(
-                torch.cuda, name, lambda *_, name=name: pytest.fail(f"torch.cuda.{name} was called")
-            )
-        reset_cuda_graph_global_state()
 
 
 class TestOptimizerGraphWarmup:
