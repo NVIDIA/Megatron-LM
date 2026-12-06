@@ -397,6 +397,14 @@ class MtpCase:
     batch_invariant: bool = False
     cuda_graphs: bool = False
     drafts: str = "rejected"
+    # NVFP4 index keys support neither deterministic nor batch-invariant mode: outputs are then
+    # compared within LOGPROB_BUDGET["nvfp4"]; the transferred pages still bit for bit.
+    index_key_dtype: str = "bf16"
+
+    @property
+    def exact(self) -> bool:
+        """Whether disaggregated serving must match aggregated serving bit for bit."""
+        return self.index_key_dtype == "bf16"
 
 
 def _mtp_config(case: MtpCase):
@@ -584,6 +592,7 @@ def _mtp_engine(config, case, weights, role=None):
             kv_transport_backend="nccl",
             disaggregation_role=role,
             dsa_backend="flashinfer",
+            dsa_indexer_key_dtype=case.index_key_dtype,
             num_speculative_tokens=MTP_DEPTH,
         ),
     )
@@ -623,10 +632,13 @@ def _mtp_engine(config, case, weights, role=None):
 
 
 def _mtp_result(request):
+    """Tokens, log-probs and tokens per step; then the top-2 log-probs (aggregated only)."""
+    tops = request.generated_top_n_logprobs or []
     return (
         list(request.generated_tokens),
         list(request.generated_log_probs),
         list(request.acceptance_step_lengths),
+        [sorted(top.values(), reverse=True) for top in tops],
     )
 
 
@@ -663,13 +675,18 @@ def _poison_unread_pages(engine, pending, prompt_length):
     (the MTP draft plane included) past the prompt, in the last prompt block and in the
     continuation blocks. Values stay as allocated (masked value tails are zero-initialized)."""
     context = engine.context
+    index_keys = context.dsa_memory_buffer
+    # NVFP4 index keys are packed 64-key pages of bytes: poison whole pages past the prompt with
+    # 0xFF (NaN FP8 scales).
+    tokens_per_row = BLOCK // index_keys.size(2)
+    poison = float("nan") if index_keys.is_floating_point() else 0xFF
     offset = prompt_length % BLOCK
     if offset:
         last = pending.local_blocks[-1]
-        context.dsa_memory_buffer[:, last, offset:] = float("nan")
+        index_keys[:, last, -(-offset // tokens_per_row) :] = poison
         context.memory_buffer[0, :, last, offset:] = float("nan")
     for block in pending.continuation_blocks:
-        context.dsa_memory_buffer[:, block] = float("nan")
+        index_keys[:, block] = poison
         context.memory_buffer[0, :, block] = float("nan")
 
 
@@ -721,6 +738,14 @@ MTP_CASES = [
     pytest.param(
         MtpCase(tp=2, cuda_graphs=True, drafts="mixed"), id="bf16-tp2-sp-cuda_graphs-mixed"
     ),
+    # NVFP4 index keys, incl. the MTP draft plane's, across the handoff.
+    *(
+        pytest.param(MtpCase(index_key_dtype="nvfp4", drafts=d), id=f"nvfp4-keys-tp1-{d}")
+        for d in ("rejected", "accepted")
+    ),
+    pytest.param(
+        MtpCase(tp=2, index_key_dtype="nvfp4", drafts="mixed"), id="nvfp4-keys-tp2-sp-mixed"
+    ),
 ]
 
 
@@ -749,7 +774,12 @@ def test_disaggregated_dsa_mtp_matches_aggregated(monkeypatch, case, mtp_world):
     if not dsa_gqa_flashinfer.HAVE_FLASHINFER_DSA:
         pytest.skip("FlashInfer's DSA kernels are not installed")
     control, tp = mtp_world, case.tp
-    with _batch_invariant(case.batch_invariant), _deterministic(not case.batch_invariant):
+    if case.index_key_dtype == "nvfp4" and not dsa_gqa_flashinfer.HAVE_FLASHINFER_DSA_NVFP4:
+        pytest.skip("FlashInfer's NVFP4 indexer kernels are not installed")
+    with (
+        _batch_invariant(case.batch_invariant),
+        _deterministic(case.exact and not case.batch_invariant),
+    ):
         model_parallel_cuda_manual_seed(
             123, inference_rng_tracker=True, use_cudagraphable_rng=False, force_reset_rng=True
         )
@@ -797,10 +827,22 @@ def test_disaggregated_dsa_mtp_matches_aggregated(monkeypatch, case, mtp_world):
         assert_no_negative_page()
         repeat, repeat_logits = _serve_mtp_aggregated(config, case, weights, prompts)
         assert_no_negative_page()
-        assert repeat == expected, f"{label}: aggregated serving is not reproducible"
-        for request_id in prompts:
-            assert len(repeat_logits[request_id]) == len(expected_logits[request_id])
-            assert all(map(torch.equal, repeat_logits[request_id], expected_logits[request_id]))
+        budget = LOGPROB_BUDGET[case.index_key_dtype]
+        if case.exact:
+            assert repeat == expected, f"{label}: aggregated serving is not reproducible"
+            for request_id in prompts:
+                assert len(repeat_logits[request_id]) == len(expected_logits[request_id])
+                assert all(map(torch.equal, repeat_logits[request_id], expected_logits[request_id]))
+        else:
+            for request_id in prompts:
+                delta, flipped = _divergence(
+                    _without_steps(repeat[request_id]), _without_steps(expected[request_id]), budget
+                )
+                print(
+                    f"DSA_MTP_AGG_FLOOR {label} request={request_id} max_logprob_delta={delta:.3e} "
+                    f"first_flip={flipped}",
+                    flush=True,
+                )
         steps = [s for result in expected.values() for s in result[2][1:]]
         print(f"DSA_MTP_AGG {label} accepted-per-step {sorted(set(steps))}", flush=True)
         if case.drafts == "accepted":
@@ -834,7 +876,10 @@ def test_disaggregated_dsa_mtp_matches_aggregated(monkeypatch, case, mtp_world):
                         f"shapes={[tuple(t.shape) for t in prefill_logits]}",
                         flush=True,
                     )
-                    assert all(map(torch.equal, prefill_logits[:MTP_DEPTH], reference[:MTP_DEPTH]))
+                    if case.exact:
+                        assert all(
+                            map(torch.equal, prefill_logits[:MTP_DEPTH], reference[:MTP_DEPTH])
+                        )
                     metadata, state = snapshot_source(engine, request, request_id)
                     assert_no_negative_page()
                     assert len(metadata["kv_meta"]["resume_tokens"]) == MTP_DEPTH + 1
@@ -844,9 +889,13 @@ def test_disaggregated_dsa_mtp_matches_aggregated(monkeypatch, case, mtp_world):
                         assert rank_meta["dsa"]["num_layers_global"] == slot + 1
                     assert dummy not in metadata["block_ids"] and min(metadata["block_ids"]) >= 0
                     # The prompt's MTP draft plane holds real KV and index keys.
-                    for plane in (state["kv"][:, slot], state["dsa"][slot][None]):
-                        plane = plane.flatten(1, 2)[:, : len(tokens) - 1]
-                        assert torch.isfinite(plane).all() and plane.count_nonzero() > 0
+                    plane = state["kv"][:, slot].flatten(1, 2)[:, : len(tokens) - 1]
+                    assert torch.isfinite(plane).all() and plane.count_nonzero() > 0
+                    index_plane = state["dsa"][slot]
+                    if index_plane.is_floating_point():
+                        index_plane = index_plane.flatten(0, 1)[: len(tokens) - 1]
+                        assert torch.isfinite(index_plane).all()
+                    assert index_plane.count_nonzero() > 0
                 _, peer = _exchange_with_peer(
                     (metadata, state, draft_calls) if source else None, control, tp
                 )
@@ -892,12 +941,23 @@ def test_disaggregated_dsa_mtp_matches_aggregated(monkeypatch, case, mtp_world):
                         f"steps={actual[2]} expected_steps={expected[request_id][2]}",
                         flush=True,
                     )
-                    # Tokens, log-probs (handoffs carry no top-n) and tokens per step.
-                    assert actual == expected[request_id]
-                    # The prefill step ran the first draft forwards; the decode runs the rest.
-                    reference = expected_logits[request_id]
-                    assert len(decode_logits) == len(reference) - MTP_DEPTH, draft_calls
-                    assert all(map(torch.equal, decode_logits, reference[MTP_DEPTH:]))
+                    if case.exact:
+                        # Tokens, log-probs and tokens per step (handoffs carry no top-n).
+                        assert actual[:3] == expected[request_id][:3]
+                        # The prefill step ran the first draft forwards; the decode the rest.
+                        reference = expected_logits[request_id]
+                        assert len(decode_logits) == len(reference) - MTP_DEPTH, draft_calls
+                        assert all(map(torch.equal, decode_logits, reference[MTP_DEPTH:]))
+                    else:
+                        delta, flipped = _divergence(
+                            _without_steps(actual), _without_steps(expected[request_id]), budget
+                        )
+                        print(
+                            f"DSA_MTP_DISAGG_DELTA {label} request={request_id} "
+                            f"max_logprob_delta={delta:.3e} first_flip={flipped}",
+                            flush=True,
+                        )
+                        assert delta < budget
                     assert all(torch.isfinite(logits).all() for logits in decode_logits)
                     assert_no_negative_page()
                 dist.barrier(group=control)
@@ -905,6 +965,11 @@ def test_disaggregated_dsa_mtp_matches_aggregated(monkeypatch, case, mtp_world):
         if gemms is not None:
             print(f"MXFP8 GEMM calls: {gemms}", flush=True)
             assert gemms["mcore_mxfp8"] > 0 and gemms["te_quantized"] == 0
+
+
+def _without_steps(result):
+    """(tokens, log-probs, top-2 log-probs) of an MTP result, as `_divergence` takes them."""
+    return result[0], result[1], result[3]
 
 
 @contextmanager
