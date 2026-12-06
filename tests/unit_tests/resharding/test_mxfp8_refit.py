@@ -355,7 +355,7 @@ class TestMXFP8ReshardTransform:
         )
         if clamp_scale is None:
             hidden = torch.randn(512, rows, dtype=torch.bfloat16, device="cuda")
-            routing_map = torch.tensor([0, 1], device="cuda").expand(512, -1)
+            routing_map = torch.tensor([0, 1], device="cuda").repeat(512, 1)
             probs = torch.full((512, 2), 0.5, dtype=torch.float32, device="cuda")
             before = flashinfer_routed_mxfp8_moe(
                 hidden,
