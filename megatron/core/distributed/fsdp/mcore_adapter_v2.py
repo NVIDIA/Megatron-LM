@@ -226,6 +226,14 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             "Setting up Megatron-FSDP MixedPrecisionPolicy with config %s",
             self.mp_policy,
         )
+        # Expert gradients may communicate in their own dtype, e.g. BF16 over an expert-DP
+        # group that spans network domains, while dense gradients keep the default.
+        expert_grad_comm_dtype = ddp_config.megatron_fsdp_expert_grad_comm_dtype
+        self.expert_mp_policy = (
+            self.mp_policy
+            if expert_grad_comm_dtype is None
+            else replace(self.mp_policy, grad_comm_dtype=expert_grad_comm_dtype)
+        )
 
         device_type = device.type if device is not None else "cuda"
 
@@ -270,12 +278,11 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             register_hooks=not config.overlap_moe_expert_parallel_comm,
         )
         common_fully_shard_kwargs = dict(
-            mixed_precision_policy=self.mp_policy,
             shard_layout=(
                 ShardLayout.PADDED
                 if ddp_config.megatron_fsdp_padded_shards
                 else ShardLayout.UNPADDED
-            ),
+            )
         )
         # Join the caller's ambient context when one is active (VPP chunks); otherwise
         # open and finalize our own. MCore's finalize_model_grads() owns the wait
@@ -305,6 +312,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     mesh=expert_dp_mesh if is_expert else dp_mesh,
                     placements=expert_placements if is_expert else dense_placements,
                     grad_scale=expert_grad_scale if is_expert else dense_grad_scale,
+                    mixed_precision_policy=self.expert_mp_policy if is_expert else self.mp_policy,
                     schedule_policy=replace(
                         schedule_policy,
                         unshard_all_planes_in_backward=collector.is_partially_recomputed(submodule),
