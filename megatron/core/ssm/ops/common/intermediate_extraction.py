@@ -27,6 +27,8 @@ try:
     import triton
     import triton.language as tl
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
     HAVE_TRITON = True
 except ImportError:
     from unittest.mock import MagicMock
@@ -49,6 +51,7 @@ def _scatter_intermediate_ssm_kernel(
     states_row_stride,  # tl.int64: stride between chunks in states_ptr
     out_row_stride,  # tl.int64: stride between slots in out_ptr
     BLOCK_N: tl.constexpr,  # columns per program
+    USE_PDL: tl.constexpr = False,
 ):
     """Conditional gather+scatter for SSM intermediate states.
 
@@ -56,6 +59,8 @@ def _scatter_intermediate_ssm_kernel(
     (slot, column-block) pair; programs with ``pid_slot >= real_count`` exit
     immediately, so padded slots produce no HBM traffic.
     """
+    if USE_PDL:
+        gdc_wait()
     pid_slot = tl.program_id(0)
     pid_col = tl.program_id(1)
 
@@ -128,6 +133,7 @@ def scatter_intermediate_ssm(
         states_row_stride=state_flat,
         out_row_stride=state_flat,
         BLOCK_N=BLOCK_N,
+        **pdl_kwargs(),
     )
 
 
@@ -144,6 +150,7 @@ def _scatter_intermediate_conv_kernel(
     out_slot_stride,  # tl.int64: stride between slots in out_ptr (conv_dim * D_CONV)
     D_CONV: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Conditional gather of a length-``D_CONV`` conv window per slot.
 
@@ -152,6 +159,8 @@ def _scatter_intermediate_conv_kernel(
     ``(conv_dim, D_CONV)``. The transpose is folded into the write pattern to
     match the slot allocator's storage layout.
     """
+    if USE_PDL:
+        gdc_wait()
     pid_slot = tl.program_id(0)
     pid_c = tl.program_id(1)
 
@@ -231,4 +240,5 @@ def scatter_intermediate_conv(
         out_slot_stride=conv_dim * d_conv,
         D_CONV=d_conv,
         BLOCK_C=BLOCK_C,
+        **pdl_kwargs(),
     )
