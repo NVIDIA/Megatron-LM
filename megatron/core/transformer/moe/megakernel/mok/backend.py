@@ -16,6 +16,9 @@ from torch import nn
 from torch.distributed import ProcessGroup
 
 from megatron.core.activations import situlu
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.megakernel.factory import split_megakernel_backend_config
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
@@ -85,7 +88,16 @@ class MoKMegakernel(MegakernelBackend):
                 f"size, got routed={self.intermediate_size}, "
                 f"shared={shared_intermediate_size}"
             )
-        self.checkpoint_forward_context = getattr(config, "moe_mok_checkpoint_forward_context", False)
+        offload_modules = set(getattr(config, "offload_modules", None) or ())
+        self.offload_moe_act = bool(
+            getattr(config, "fine_grained_activation_offloading", False)
+            and bool(offload_modules & {"moe_act", "expert_fc1"})
+        )
+        # Pack MoK schedule & forward_context into ctx.save_for_backward when offloading
+        # so PyTorch saved_tensors_hooks intercept and offload them asynchronously to CPU.
+        self.checkpoint_forward_context = (
+            getattr(config, "moe_mok_checkpoint_forward_context", False) or self.offload_moe_act
+        )
         self.topk = config.moe_router_topk
         self.swiglu_limit = config.activation_func_clamp_value
         self.situ_beta = (
@@ -441,7 +453,11 @@ class MoKMegakernel(MegakernelBackend):
         # representation. Missing routes are encoded as expert -1 with zero weight.
         router_weights, top_experts = routing_map_to_mok_inputs(probs, routing_map, self.topk)
 
-        return self._apply_compact(x, router_weights, top_experts).view(original_shape)
+        mok_offload_manager = off_interface(self.offload_moe_act and self.training, x, "moe_act")
+        with mok_offload_manager as x:
+            out = self._apply_compact(x, router_weights, top_experts)
+        out = mok_offload_manager.group_offload(out, forced_released_tensors=[])
+        return out.view(original_shape)
 
     def forward_null(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Serve peer tokens on the local experts without routing any local token.

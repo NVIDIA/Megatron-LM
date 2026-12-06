@@ -420,7 +420,8 @@ def validate_hybrid_loop_config(config: "TransformerConfig") -> None:
         # A loop_recompute round's recompute must route as its forward (the routing tape).
         UNTAPED_RECOMPUTE_ROUTING: bool(untaped_recompute_routing(config)),
         FP4: bool(config.fp4),
-        ACTIVATION_OFFLOAD: config.cpu_offloading or config.fine_grained_activation_offloading,
+        ACTIVATION_OFFLOAD: config.cpu_offloading
+        or (config.fine_grained_activation_offloading and not fixed_glm_loop(config)),
         # Standard recompute hooks would re-enter once per round and nest inside the
         # loop_recompute checkpoints. mhc / residual_stream have their own rules above.
         OTHER_RECOMPUTE: (

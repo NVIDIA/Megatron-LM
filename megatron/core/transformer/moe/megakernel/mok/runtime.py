@@ -190,6 +190,19 @@ class _MoKAutograd(torch.autograd.Function):
             ctx.schedule = schedule
             ctx.forward_context = forward_context
         ctx.routed_weight_views = native_views
+        if getattr(module, "offload_moe_act", False):
+            from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+                FineGrainedActivationOffloadingInterface as off_interface,
+            )
+
+            for param_tensor in (
+                shared_output_gate_weight,
+                *routed_parameters,
+                shared_fc1,
+                shared_fc2,
+            ):
+                if param_tensor is not None:
+                    off_interface.mark_not_offload(param_tensor)
         ctx.save_for_backward(
             x, router_weights, shared_output_gate_weight, *routed_parameters, shared_fc1, shared_fc2,
             *call_tensors,
