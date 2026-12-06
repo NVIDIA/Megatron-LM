@@ -1,0 +1,435 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#
+# DeepSeek-V4.1 Flash Hybrid — full text backbone with Engram, GB300 MXFP8 THD 64K.
+# 40 logical V/E blocks (80 physical layers), 384 experts (top-6), 2 Engram layers
+# (logical blocks 1 and 14, 128 symmetric row shards independent of MoE EP64).
+# Run from the repository root so relative companion paths resolve.
+#
+# Measured Performance (unprofiled 50-iter mock-data run, forced balanced routing):
+#   Cluster / Scale : 128x GB300 (32 nodes x 4 GPUs, 2x NVL72, --segment=16)
+#   Parallelism     : TP1 / PP1 / EP64 / CP16 / ETP1 (DP8, Engram 128-way row-sharded)
+#   Batch / Context : MBS=1, GBS=256 (32 microbatches/DP), SL=65536 (THD packed, 4096 tok/rank)
+#   Source Commit   : d8d5cd83e5de44fb4b929226c75680b022418305 (branch dsv41)
+#   Validity        : 50/50 iters completed, 0 skipped, 0 NaN; iter 1 init/compile = 281.58 s,
+#                     iter 2 full-CG capture = 58.94 s.
+#   Throughput      :
+#     - Iters  7-50 (n=44, all steady-state)   : median 826.9 TFLOP/s/GPU (17.055 s/step)
+#                                                mean   808.4 TFLOP/s/GPU (17.444 s/step)
+#                                                peak   833.4 TFLOP/s/GPU (16.922 s/step)
+#     - Iters 21-50 (n=30, post-warmup)        : median 828.0 TFLOP/s/GPU (17.033 s/step)
+#                                                mean   823.4 TFLOP/s/GPU (17.127 s/step)
+#     - Iters  7-50 clean (n=36, excl. GC/14-16): median 827.3 TFLOP/s/GPU (17.047 s/step)
+#   Peak Memory (max across ranks over 50 iters):
+#     - PyTorch allocated   : 209.04 GiB (214,061.9 MiB)
+#     - PyTorch reserved    : 214.84 GiB (219,994.0 MiB)
+#     - Total device memory : 247.81 GiB (253,757.2 MiB)
+#   Step Breakdown (companion nsys trace on same cluster/image/commit, ~17.35 s profiled
+#   with ~0.30-0.43 s profiling overhead):
+#     - Full-CG replay   : 93.2% (16.16 s wall; MoE/MoK/Router 37.1%, CSA2/Indexer/SWA 22.0%,
+#                          Attn proj 11.9%, mHC+recompute 10.8%, DDP AG/AR 8.4%,
+#                          LM-Head/Loss/Norm/Emb 3.9%, Pad/Misc 4.0%, Engram ~1.2% E2E incl.
+#                          direct critical path ~0.9% + SM contention + wkv DDP share)
+#     - Post-CG Optimizer:  4.5% (0.78 s; Muon NS 0.54 s, elem/cast 0.13 s, Engram Sinkhorn 0.02 s)
+#     - Host / Data prep :  2.2% (0.38 s; post-step logging/memory sync + pre-step prep)
+
+DEPENDENCIES:
+  pytorch_base_image: nvcr.io/nvidia/pytorch:26.09-py3
+  dockerfile: |
+    # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+    # Build with an ARM64 builder for GB200/GB300.
+    # Requires local ./TransformerEngine/ and ./ntrace/ checkouts in the Docker build context.
+    # Validated component revisions from the measured 2026-11-04 GB300 image:
+    #   - Base image           : nvcr.io/nvidia/pytorch:26.09-py3 (torch 2.14.0a0+b2c75dd062.nv26.9.68203377)
+    #   - NCCL / NCCL4Py       : libnccl2/libnccl-dev 2.32.3-1+cuda13.4, nccl4py 0.6.0, nvidia-cutlass-dsl 4.8.1
+    #   - TransformerEngine    : 3b3013bbeb4d69b9524dfc4bc572089d30893168 (PR #3160 on 45a6d7cf5, TE 2.22.0.dev0)
+    #     - 3rdparty/cutlass   : cdcf8d86daa9b417840fd99875a1b1af685d389d
+    #     - 3rdparty/nccl-ext  : 998d9223e00c20ee515ceeccf4f0f086ee8038cd
+    #   - DeepEP (hybrid-ep)   : 14101b031306442258dbb273024cc69a0162e49d
+    #   - fast-hadamard-xform  : e7706faf8d1c3b9f241e36860640ad1dac644ede
+    #   - Emerging-Optimizers  : 6ea4840300b7a0baea01ae45e04c7cba71f8e665
+    #   - FlashMLA (nv_dev)    : b7643bd54521f563b839b98289b5cd048c062ba2
+    #   - cudnn-frontend       : 98ff541b2aac13d94d17ec851c336381cd0060f7 (1.33.0)
+    #   - mixture-of-kittens   : b1a40ec182b93980bf3d5af2028d011db6706af4
+    #   - ntrace               : c2aee480b77bf048c93734995b86c9d25bfe6602 (0.2.0)
+
+    FROM nvcr.io/nvidia/pytorch:26.09-py3 AS base
+
+    ENV SHELL=/bin/bash
+
+    # System packages + yq
+    RUN bash -ex <<"EOF"
+        rm -rf /opt/megatron-lm
+        apt-get update
+        apt-get install -y --no-install-recommends \
+            sudo gdb bash-builtins git zsh autojump tmux curl gettext libfabric-dev
+        wget https://github.com/mikefarah/yq/releases/download/v4.27.5/yq_linux_arm64 -O /usr/bin/yq
+        chmod +x /usr/bin/yq
+        apt-get clean
+        rm -rf /var/lib/apt/lists/*
+    EOF
+
+    # Python deps (mcore + dev + test + one-logger pin)
+    # Preserve NGC's NumPy 2.x. PyTriton requires NumPy <2 and is omitted.
+    RUN unset PIP_CONSTRAINT && pip install --no-cache-dir \
+        numpy==2.1.0 debugpy dm-tree torch_tb_profiler einops wandb \
+        sentencepiece tokenizers transformers==4.57.1 torchvision ftfy modelcards datasets tqdm pydantic omegaconf \
+        py-spy yapf darker \
+        tiktoken flask-restful \
+        nltk wrapt pytest pytest_asyncio pytest-cov pytest_mock pytest-random-order \
+        black==24.4.2 isort==5.13.2 flake8==7.1.0 pylint==3.2.6 coverage mypy \
+        one-logger --index-url https://sc-hw-artf.nvidia.com/artifactory/api/pypi/hwinf-mlwfo-pypi/simple
+
+    RUN pip install --no-cache-dir --upgrade 'nvidia-resiliency-ext>=0.6.0'
+
+    # Engram symmetric transport: keep NCCL runtime, headers and device bitcode together.
+    ARG NCCL_DEB_VERSION=2.32.3-1+cuda13.4
+    RUN wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb \
+            -O /tmp/cuda-keyring.deb && \
+        dpkg -i /tmp/cuda-keyring.deb && \
+        rm /tmp/cuda-keyring.deb && \
+        apt-get update && \
+        apt-get install -y --no-install-recommends \
+            libnccl2=${NCCL_DEB_VERSION} \
+            libnccl-dev=${NCCL_DEB_VERSION} && \
+        rm -rf /var/lib/apt/lists/*
+
+    # NCCL4Py resolves device bitcode from ${NCCL_HOME}/lib/libnccl_device.bc.
+    ENV NCCL_HOME=/opt/nccl
+    RUN mkdir -p ${NCCL_HOME} && \
+        ln -sT /usr/lib/aarch64-linux-gnu ${NCCL_HOME}/lib && \
+        ln -sT /usr/include ${NCCL_HOME}/include && \
+        test -s ${NCCL_HOME}/lib/libnccl_device.bc
+
+    # Install bindings without the cu13 extra: NCCL is supplied by the system packages.
+    # CuTe DSL 4.8.1 includes the extern recompilation fix; no local patch is needed.
+    RUN unset PIP_CONSTRAINT && \
+        python -m pip install --no-cache-dir \
+            nccl4py==0.6.0 \
+            'nvidia-cutlass-dsl[cu13]==4.8.1' \
+            'cuda-bindings>=13,<14'
+
+    WORKDIR /opt/
+    COPY ./TransformerEngine/ /opt/TransformerEngine/
+    # PR #3160 uses an undefined rounding helper; use the helper from common.h.
+    RUN pip install --no-cache-dir \
+            nvidia-mathdx==25.1.1 \
+            nvidia-cudnn-frontend==1.26.0 && \
+        unset PIP_CONSTRAINT && \
+        cd /opt/TransformerEngine && \
+        sed -i 's/round_up_to_multiple(/DIVUP_TO_MULTIPLE(/g' transformer_engine/common/swizzle/swizzle.cu && \
+        NVTE_CUDA_ARCHS="100a;103a" NVTE_BUILD_THREADS_PER_JOB=8 NVTE_FRAMEWORK=pytorch \
+        pip install --no-build-isolation --no-cache-dir .
+
+    # HybridEP
+    WORKDIR /home/
+    RUN git clone --branch hybrid-ep https://github.com/deepseek-ai/DeepEP.git && \
+        cd DeepEP && git checkout 14101b031306442258dbb273024cc69a0162e49d && \
+        TORCH_CUDA_ARCH_LIST="10.0" pip install --no-build-isolation .
+
+    # Fast Hadamard Transform (used by DSA indexer)
+    WORKDIR /home/
+    RUN git clone https://github.com/Dao-AILab/fast-hadamard-transform.git && \
+        cd fast-hadamard-transform && \
+        TORCH_CUDA_ARCH_LIST="10.0" pip install --no-build-isolation .
+
+    # Emerging-Optimizers (Muon + Sinkhorn)
+    WORKDIR /home/
+    RUN git clone https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git && \
+        cd Emerging-Optimizers && \
+        pip install --no-build-isolation .
+
+    # FlashMLA (DSA kernels)
+    WORKDIR /opt/
+    RUN git clone --branch nv_dev https://github.com/deepseek-ai/FlashMLA.git && \
+        cd FlashMLA && \
+        FLASH_MLA_DISABLE_SM90=1 \
+        NVCC_THREADS=16 \
+        CFLAGS="-I/usr/local/cuda/include/cccl" \
+        CXXFLAGS="-I/usr/local/cuda/include/cccl" \
+        pip install --no-build-isolation .
+
+    WORKDIR /opt/
+    RUN pip install apache-tvm-ffi 'pybind11[global]' nanobind && \
+        git clone --branch develop https://github.com/NVIDIA/cudnn-frontend.git && \
+        cd cudnn-frontend && \
+        CXXFLAGS=-Wno-error=unused-parameter pip install --force-reinstall --no-deps --no-build-isolation .
+
+    WORKDIR /opt/
+    RUN python -m pip install --upgrade "setuptools>=80" wheel && \
+        git clone --branch qizhang/mcore-integration \
+          https://github.com/QiZhangNV/mixture-of-kittens.git \
+          /opt/mixture-of-kittens && \
+        cd /opt/mixture-of-kittens && \
+        bash scripts/prepare_thunderkittens.sh && \
+        MOK_ARCH=SM103 python -m pip install --no-build-isolation .
+
+    WORKDIR /opt/
+    COPY ./ntrace/ /opt/ntrace/
+    RUN python -m pip install --no-cache-dir "scikit-build-core>=0.10" "pybind11>=2.12" && \
+        cd /opt/ntrace && \
+        NTRACE_BUILD_CUPTI_CPP=ON pip install --no-cache-dir --no-build-isolation .
+
+    # SciPy's import path is used by ModelOpt during Megatron startup.
+    RUN python - <<'PY'
+    import numpy as np
+    from scipy.interpolate import LinearNDInterpolator, interp1d
+    from scipy.sparse.linalg import LinearOperator
+
+    assert np.__version__ == "2.1.0", np.__version__
+    assert np.dtype(np.long).itemsize == 8
+    assert np.dtype(np.ulong).itemsize == 8
+    PY
+
+    # Validate the final Engram dependency set without initializing a GPU.
+    RUN python - <<'PY_NCCL'
+    import ctypes
+    import os
+    from importlib.metadata import version
+    from pathlib import Path
+
+    import torch
+
+    # torch.cuda.nccl.version() reports build-time headers, not the loaded runtime.
+    libtorch_cuda = ctypes.CDLL(str(Path(torch.__file__).parent / "lib/libtorch_cuda.so"))
+    get_nccl_version = libtorch_cuda.ncclGetVersion
+    get_nccl_version.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    get_nccl_version.restype = ctypes.c_int
+    runtime_version = ctypes.c_int()
+    assert get_nccl_version(ctypes.byref(runtime_version)) == 0
+    assert runtime_version.value == 23203, runtime_version.value
+
+    # Import after torch so the check uses the same library-loading order as training.
+    import nccl.core as nccl
+    import nccl.core.device.cute as nccl_device_cute
+
+    v = nccl.get_version()
+    nccl.show_versions()
+    assert version("nvidia-cutlass-dsl") == "4.8.1"
+    assert str(v.nccl4py) == "0.6.0"
+    assert str(v.nccl_bindings) == "2.32.3"
+    assert v.libnccl is not None
+    assert v.libnccl.version == v.nccl_bindings, v
+    nccl_lib = Path(os.environ["NCCL_HOME"]) / "lib"
+    assert (nccl_lib / "libnccl_device.bc").stat().st_size > 0
+    assert v.libnccl.path is not None
+    assert v.libnccl.path.resolve() == (nccl_lib / "libnccl.so.2").resolve(), v.libnccl
+    PY_NCCL
+
+    # Cleanup
+    RUN rm -rf /root/.cache /tmp/*
+    WORKDIR /home/
+ENTRY:
+  script: pretrain_hybrid.py
+ENV_VARS:
+  TORCH_NCCL_AVOID_RECORD_STREAMS: '0'
+  NVTE_ALLOW_NONDETERMINISTIC_ALGO: '1'
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True,graph_capture_record_stream_reuse:True
+  NVTE_FUSED_ATTN: '1'
+  NVTE_NORM_FWD_USE_CUDNN: '1'
+  NVTE_NORM_BWD_USE_CUDNN: '1'
+  NCCL_HOME: /opt/nccl
+  NCCL_DEBUG: VERSION
+  NCCL_GRAPH_REGISTER: '0'
+  NUM_OF_TOKENS_PER_CHUNK_COMBINE_API: '128'
+  NUM_OF_STAGES_DISPATCH_API: '10'
+  NUM_OF_IN_FLIGHT_S2G_DISPATCH_API: '8'
+  # Bit-identical fixed-length mock THD pad-row cap (<=1 pad row/MB at 65536).
+  MCORE_CSA2_PAD_ROW_CAPACITY: '32'
+  # Opt-in fused training kernels (see examples/deepseek_v41/README.md).
+  MCORE_ENGRAM_FUSED_GATE: '1'
+  MCORE_SINKHORN_FUSED: '1'
+  MCORE_CSA2_CUDNN_INDEXER_LOSS: '1'
+  MCORE_MHC_SP_CUTILE_PROJ_RMS: '1'
+  MCORE_MHC_SP_FUSED_GRAD_ADD: fp32
+ARGS:
+  tokenizer_type: HuggingFaceTokenizer
+  tokenizer_model: unsloth/DeepSeek-V3
+  make_vocab_size_divisible_by: 3232
+  hidden_size: 5120
+  num_attention_heads: 64
+  kv_channels: 512
+  hybrid_layer_pattern: VEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVEVE
+  normalization: RMSNorm
+  norm_epsilon: 1e-6
+  swiglu: true
+  disable_bias_linear: true
+  untie_embeddings_and_output_weights: true
+  attention_dropout: 0.0
+  hidden_dropout: 0.0
+  position_embedding_type: rope
+  rotary_base: 10000
+  multi_latent_attention: true
+  q_lora_rank: 1280
+  qk_pos_emb_head_dim: 64
+  v_head_dim: 512
+  rotary_scaling_factor: 16
+  yarn_beta_fast: 32
+  yarn_beta_slow: 1
+  mscale: 0.0
+  mscale_all_dim: 0.0
+  qk_layernorm: true
+  output_projection_groups: 8
+  output_projection_lora_rank: 1024
+  original_max_position_embeddings: 65536
+  experimental_attention_variant: dsv4_hybrid
+  dsv4_version: v4.1
+  csa_window_size: 128
+  csa_compress_rotary_base: 160000
+  csa_compress_ratios: ([0,0]*2+[2,0]*18+[1,0]*20)
+  csa2_kv_source_layers:
+  - 4
+  - 16
+  - 28
+  - 40
+  csa2_index_source_layers:
+  - 4
+  - 16
+  - 28
+  - 40
+  - 48
+  - 56
+  - 64
+  - 72
+  csa2_candidate_source_layer: 40
+  csa2_candidate_topk_blocks: 2048
+  csa2_candidate_block_size: 8
+  dsa_indexer_n_heads: 32
+  dsa_indexer_head_dim: 128
+  dsa_indexer_topk: 512
+  no_dsa_indexer_rotate_activation: true
+  dsa_indexer_loss_coeff: 1e-2
+  dsa_indexer_use_sparse_loss: true
+  num_experts: 384
+  moe_num_hash_layers: 0
+  moe_ffn_hidden_size: 2304
+  moe_shared_expert_intermediate_size: 2304
+  moe_router_load_balancing_type: seq_aux_loss
+  moe_router_topk: 6
+  moe_aux_loss_coeff: 1e-4
+  moe_router_topk_scaling_factor: 1.5
+  moe_router_score_function: sqrtsoftplus
+  moe_router_dtype: fp32
+  moe_router_enable_expert_bias: true
+  moe_router_bias_update_rate: 1e-3
+  activation_func_clamp_value: 10.0
+  enable_mhc_connections: true
+  mhc_single_pass: true
+  mhc_num_residual_streams: 4
+  mhc_sinkhorn_iterations: 20
+  mhc_epsilon: 1.0e-06
+  use_fused_mhc: true
+  engram_config: examples/moe_recipes/deepseek_v41_flash/gb300/engram_config.json
+  # Build the int64 remap tensor from unsloth/DeepSeek-V3 using
+  # megatron.core.models.deepseek_v41.engram_hash.build_compressed_token_map
+  # (compressed_vocab_size = 98627) and save with torch.save().
+  engram_token_map: ${ENGRAM_TOKEN_MAP_PATH}
+  mock_data: true
+  seq_length: 65536
+  moe_router_force_load_balancing: true
+  tensor_model_parallel_size: 1
+  pipeline_model_parallel_size: 1
+  expert_model_parallel_size: 64
+  context_parallel_size: 16
+  expert_tensor_parallel_size: 1
+  use_distributed_optimizer: true
+  overlap_grad_reduce: true
+  overlap_param_gather: true
+  moe_token_dispatcher_type: flex
+  moe_flex_dispatcher_backend: hybridep
+  moe_flex_dispatcher_num_sms: 32
+  moe_grouped_gemm: true
+  moe_permute_fusion: true
+  moe_router_fusion: true
+  recompute_granularity: selective
+  recompute_modules:
+  - mhc
+  mhc_recompute_layer_num: 2
+  cuda_graph_impl: full_iteration
+  te_rng_tracker: true
+  cuda_graph_warmup_steps: 1
+  use_mcore_models: true
+  use_flash_attn: true
+  transformer_impl: transformer_engine
+  micro_batch_size: 1
+  global_batch_size: 256
+  max_position_embeddings: 65536
+  train_iters: 50
+  exit_duration_in_mins: 220
+  no_save_optim: true
+  no_check_for_nan_in_loss_and_grad: true
+  cross_entropy_loss_fusion: true
+  cross_entropy_fusion_impl: native
+  no_create_attention_mask_in_dataloader: true
+  num_workers: 0
+  num_dataset_builder_threads: 1
+  manual_gc: true
+  manual_gc_interval: 10
+  use_varlen_dataset: true
+  varlen_mock_dataset_config_json: '{"mode":"distribution","type":"lognormal","format":"thd","min_seq_len":65536,"max_seq_len":65536,"mean_seq_len":65536,"lognormal_sigma":1.1}'
+  sequence_packing_scheduler: dp_balanced
+  calculate_per_token_loss: true
+  max_seqlen_per_dp_cp_rank: 4096
+  linear_cp_layout: contiguous
+  attention_cp_layout: contiguous
+  lr: 0.0002
+  min_lr: 2.0e-05
+  lr_warmup_init: 2.0e-05
+  lr_decay_style: cosine
+  lr_decay_iters: 50
+  lr_warmup_iters: 0
+  weight_decay: 0.1
+  apply_wd_to_norm: true
+  clip_grad: 1.0
+  optimizer: muon
+  muon_split_qkv_per_head: true
+  muon_tp_mode: duplicated
+  muon_nesterov: true
+  muon_momentum: 0.95
+  muon_coefficient_type: deepseekv4
+  muon_num_ns_steps: 10
+  muon_scale_mode: rms
+  muon_extra_scale_factor: 0.18
+  muon_scalar_optimizer: adam
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-20
+  muon_use_sinkhorn: true
+  sinkhorn_momentum: 0.95
+  sinkhorn_num_normalization_steps: 11
+  sinkhorn_zero_row_threshold: 0.001
+  sinkhorn_eps: 1.0e-20
+  sinkhorn_extra_scale_factor: 0.18
+  no_use_layer_wise_param_layout: true
+  bf16: true
+  fp8_recipe: mxfp8
+  fp8_format: e4m3
+  fp8_param_gather: true
+  reuse_grad_buf_for_mxfp8_param_ag: true
+  moe_router_padding_for_quantization: true
+  dsa_kernel_backend: cudnn
+  dsa_indexer_precision: mxfp8
+  moe_megakernel_backend: mok
+  moe_megakernel_backend_config: '{"fwd_num_comm_sms":34,"bwd_num_comm_sms":34,"minibatch_size":8192,"macrobatch_size":32768,"schedule_capacity_multiplier":0.0625,"all_gather_top_experts_chunk_bytes":2048}'
+  moe_hybridep_routing_map_mode: bool
+  init_method_std: 0.02
+  eval_iters: 0
+  eval_interval: 200
+  finetune: false
+  no_load_optim: true
+  no_load_rng: true
+  auto_detect_ckpt_format: true
+  load: ${LOAD_PATH}
+  save_interval: 500
+  dist_ckpt_strictness: log_all
+  log_throughput: true
+  log_interval: 1
+  logging_level: 20
+  timing_log_level: 0
+  log_timers_to_tensorboard: true
+  log_memory_to_tensorboard: true
+  log_validation_ppl_to_tensorboard: true
+  log_memory_interval: 1
+  log_device_memory_used: true
+  tensorboard_dir: ${OUTPUT_PATH}/tensorboard
+  wandb_exp_name: DeepSeek-V41-Flash-Hybrid-GB300-MXFP8-THD-TP1PP1EP64-GBS256SEQLEN65536
+  enable_experimental: true
