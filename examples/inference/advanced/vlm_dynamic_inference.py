@@ -28,6 +28,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_pg_size, unwrap_model
+from megatron.inference.utils import quantize_model_weights_for_inference
 from megatron.training import get_args
 from megatron.training import get_model as _get_model
 from megatron.training import get_run_config, print_rank_0
@@ -585,4 +586,12 @@ def get_model(
     assert len(model) == 1, "Virtual PP not supported for VLM inference"
     model = model[0]
     model.eval()
+
+    # Same MXFP8 weight conversion as the text path (get_model_for_inference). Only the
+    # language model is converted: the vision encoder and projector are TE modules, which
+    # cannot consume MCore MXFP8 weights.
+    unwrapped = unwrap_model(model)
+    language_model = getattr(unwrapped, 'language_model', unwrapped)
+    if language_model is not None:
+        quantize_model_weights_for_inference(language_model, args)
     return model
