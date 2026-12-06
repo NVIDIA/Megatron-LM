@@ -43,7 +43,9 @@ from megatron.core.tensor_parallel.random import (
     HAVE_TE,
     CheckpointWithoutOutput,
     _probe_cudagraph_needs_generator_registration,
+    checkpoint,
     initialize_rng_tracker,
+    is_checkpointing,
     model_parallel_cuda_manual_seed,
 )
 from megatron.core.transformer.cuda_graphs import (
@@ -95,6 +97,159 @@ from tests.unit_tests.test_utilities import (
 
 fp8_available, _ = check_fp8_support()
 mxfp8_available, _ = check_mxfp8_support()
+
+
+@pytest.fixture
+def eval_graph_manager(monkeypatch):
+    manager = object.__new__(CudaGraphManager)
+    torch.nn.Module.__init__(manager)
+    manager.eval()
+    manager.func = torch.neg
+    manager.need_backward = False
+    manager.reuse_cudagraphs = True
+    manager.cudagraph_runners = []
+    manager.is_first_microbatch = False
+    manager._inline_capture = False
+    manager._num_warmup_steps = None
+    monkeypatch.setattr(manager, "_initialize_mempool", lambda: None)
+
+    return manager
+
+
+@pytest.mark.single_rank
+def test_no_grad_checkpoint_records_eval_graph_for_replay(monkeypatch, eval_graph_manager):
+    """An eval forward still records its graph when checkpoint() skips recomputation."""
+    manager = eval_graph_manager
+    calls = []
+
+    def record(args, kwargs):
+        calls.append("record")
+        assert not is_checkpointing()
+        return manager.func(*args, **kwargs)
+
+    def replay(first_microbatch, args, kwargs):
+        calls.append("replay")
+        return manager.func(*args, **kwargs)
+
+    runner = SimpleNamespace(
+        mempool=None,
+        fwd_graph_recorded=True,
+        record_graph_capture=record,
+        replay_graph_capture=replay,
+        get_mismatch_errors=lambda args, kwargs: [],
+    )
+    monkeypatch.setattr(cuda_graphs_module, "_CudaGraphRunner", lambda *args: runner)
+    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", False)
+    x = torch.tensor([2.0])
+    with torch.no_grad():
+        result = checkpoint(lambda value: manager(None, (value,), {}), False, x)
+        torch.testing.assert_close(result, -x)
+        # An ordinary eval forward still runs eagerly after exiting the checkpoint.
+        torch.testing.assert_close(manager(None, (x,), {}), -x)
+        monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", True)
+        manager.train()
+        torch.testing.assert_close(manager(None, (x,), {}), -x)
+    assert calls == ["record", "replay"]
+
+
+@pytest.mark.single_rank
+@pytest.mark.parametrize("reuse_runners", [False, True])
+def test_failed_nested_eval_recording_retries_with_a_fresh_runner(
+    eval_graph_manager, isolated_cuda_graph_record, monkeypatch, reuse_runners
+):
+    manager = eval_graph_manager
+    manager.reuse_cudagraphs = reuse_runners
+    manager.need_backward = reuse_runners
+    original_save = torch.autograd.function.FunctionCtx.save_for_backward
+    monkeypatch.setattr(torch.autograd.function.FunctionCtx, "save_for_backward", original_save)
+    module = MegatronModule(config=None)
+    attempts = iter([True, False])
+
+    def forward(value):
+        if next(attempts):
+            raise RuntimeError("eval forward failed")
+        return -value
+
+    manager.func = forward
+
+    def outer(value):
+        value = checkpoint(torch.neg, False, value)
+        return manager(module, (value,), {})
+
+    x = torch.tensor([2.0], requires_grad=True)
+    with pytest.raises(RuntimeError, match="eval forward failed"):
+        checkpoint(outer, False, x)
+    assert torch.autograd.function.FunctionCtx.save_for_backward is original_save
+    if reuse_runners:
+        # A training retry needs a grad-enabled runner for the same input shape.
+        manager.train()
+        manager(module, (-x,), {}).sum().backward()
+    else:
+        torch.testing.assert_close(checkpoint(outer, False, x), x)
+
+    # Only the successful retry has a graph available for the first replay.
+    (record,) = (entry for entry in _CudagraphGlobalRecord.cudagraph_record if entry[1] == "fwd")
+    replay_output = torch.tensor([3.0])
+    monkeypatch.setattr(record[0], "replay_graph_capture", lambda *args: replay_output)
+    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", True)
+    with torch.no_grad():
+        assert manager(module, (x,), {}) is replay_output
+
+
+@pytest.mark.single_rank
+@pytest.mark.parametrize("fail_after_enqueue", [False, True], ids=["outer-forward", "enqueue"])
+def test_failed_checkpoint_discards_only_its_new_graphs(
+    eval_graph_manager, isolated_cuda_graph_record, monkeypatch, fail_after_enqueue
+):
+    manager = eval_graph_manager
+    manager.reuse_cudagraphs = False
+    module = MegatronModule(config=None)
+
+    def call_manager(x):
+        return manager(module, (x,), {})
+
+    # A completed checkpoint must retain its place in the replay order.
+    x = torch.ones(2, requires_grad=True)
+    with torch.no_grad():
+        checkpoint(call_manager, False, x)
+    (first_record,) = _CudagraphGlobalRecord.cudagraph_record
+    metadata = x.cg_buffer_metadata
+    assert metadata.input_use_count == 1
+    manager.need_backward = True
+    original_save = torch.autograd.function.FunctionCtx.save_for_backward
+    monkeypatch.setattr(torch.autograd.function.FunctionCtx, "save_for_backward", original_save)
+    # The failed runner returns a view sharing the preceding graph's input metadata.
+    manager.func = lambda value: value.view_as(value)
+
+    def outer(x):
+        checkpoint(torch.neg, False, x)
+        call_manager(x)
+        raise RuntimeError("outer forward failed")
+
+    with monkeypatch.context() as patch:
+        if fail_after_enqueue:
+            record = _CudagraphGlobalRecord.record_fwd_graph
+
+            def interrupted(*args):
+                record(*args)
+                raise RuntimeError("graph recording interrupted")
+
+            patch.setattr(_CudagraphGlobalRecord, "record_fwd_graph", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted|outer forward failed"):
+            checkpoint(outer, False, x)
+
+    observer_after_failure = torch.autograd.function.FunctionCtx.save_for_backward
+    manager.func = torch.neg
+    with torch.no_grad():
+        retry_input = torch.ones(3)
+        checkpoint(call_manager, False, retry_input)
+    first, retry = _CudagraphGlobalRecord.cudagraph_record
+    assert observer_after_failure is original_save
+    assert first is first_record
+    assert x.cg_buffer_metadata is metadata
+    assert metadata.input_use_count == 1
+    assert manager.cudagraph_runners == [first[0], retry[0]]
+    assert not retry[0].get_mismatch_errors((retry_input,), {})
 
 
 @pytest.mark.single_rank
