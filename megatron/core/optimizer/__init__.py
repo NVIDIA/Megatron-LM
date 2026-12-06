@@ -985,6 +985,7 @@ def _get_megatron_emerging_optimizer(
     # ``use_distributed_optimizer``.
     distopt_process_groups = None
     distopt_per_model_buffers = None
+    distributed_optimizer_instance_id = 0
     if use_layer_wise:
         ddp_config = getattr(model_chunks[0], 'ddp_config', None)
         if ddp_config is None or not ddp_config.use_distributed_optimizer:
@@ -1036,6 +1037,9 @@ def _get_megatron_emerging_optimizer(
         distopt_process_groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
             pg_collection, model_chunks, use_gloo_process_groups=use_gloo_process_groups
         )
+        inter_group = distopt_process_groups['inter_dist_opt_group']
+        if inter_group is not None:
+            distributed_optimizer_instance_id = get_pg_rank(inter_group)
         # DistOpt should only manage non-LayerWise buffers (those holding
         # embeddings, biases, layernorm, etc.). Filter out the LayerWise
         # buffers that the LayerWiseDistributedOptimizer owns. Dense and expert
@@ -1140,6 +1144,7 @@ def _get_megatron_emerging_optimizer(
                     data_parallel_group_gloo=distopt_data_parallel_group_gloo,
                     data_parallel_group_idx=get_pg_rank(distopt_model_parallel_group),
                     intra_dist_opt_group=distopt_process_groups['intra_dist_opt_group'],
+                    distributed_optimizer_instance_id=distributed_optimizer_instance_id,
                     pg_collection=pg_collection,
                     param_norm_check=param_norm_check,
                 )
