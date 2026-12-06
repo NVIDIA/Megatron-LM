@@ -72,7 +72,7 @@ def initialize_corpus_metadata(saver: Any, expected: dict) -> dict:
     def initialize() -> dict:
         global _INVENTORY
         try:
-            inventory = CorpusInventory(Storage(args.logits_save_dir))
+            inventory = CorpusInventory(Storage(args.logits_save_directory))
             start, end = dump_range(args)
             if start > args.train_iters:
                 raise ValueError(
@@ -156,7 +156,7 @@ def validate_corpus_dump(args: Any) -> None:
     name = getattr(args, "logits_save_corpus_source", None)
     if not name:
         return
-    if not args.logits_save_dir:
+    if not args.logits_save_directory:
         raise ValueError(
             "--logits-save-corpus-source requires --logits-save-dir (the corpus directory)"
         )
@@ -189,8 +189,8 @@ def validate_corpus_dump(args: Any) -> None:
     if getattr(args, "logits_save_corpus_root", None) is None:
         if getattr(args, "train_samples", None):
             raise ValueError("Corpus dumps size themselves to one epoch; omit --train-samples")
-        args.logits_save_corpus_root = args.logits_save_dir
-        args.logits_save_dir = os.path.join(args.logits_save_dir, name)
+        args.logits_save_corpus_root = args.logits_save_directory
+        args.logits_save_directory = os.path.join(args.logits_save_directory, name)
         args.train_iters = _UNTIL_EPOCH_END // args.global_batch_size
     # The whole source is the training part: a corpus source is never split.
     args.split = "100,0,0"
@@ -211,7 +211,7 @@ def validate_corpus_blend(args: Any) -> None:
         raise ValueError("A corpus blend is ordered by its plan; omit --logits-load-shuffle-shards")
     config = load_config(path)
     args.logits_load_inputs = True
-    args.logits_load_dir = args.logits_load_dir or config["corpus"]
+    args.logits_load_directory = args.logits_load_directory or config["corpus"]
 
 
 def epoch_length(dataset: Any) -> int:

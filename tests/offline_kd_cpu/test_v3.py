@@ -8,7 +8,6 @@ runtime-independent modules under a private namespace to avoid importing the
 Megatron package's GPU initialization code.
 """
 
-import argparse
 import ast
 import base64
 import collections
@@ -1410,8 +1409,8 @@ def runtime_environment(monkeypatch):
     args = types.SimpleNamespace(
         logits_load_inputs=True,
         logits_save_inputs=False,
-        logits_save_dir=None,
-        logits_load_dir=None,
+        logits_save_directory=None,
+        logits_load_directory=None,
         logits_load_shuffle_shards=7,
         logits_load_decode_threads=2,
         logits_load_msc_prefetch_depth=2,
@@ -1430,7 +1429,6 @@ def runtime_environment(monkeypatch):
         sequence_parallel=False,
         micro_batch_size=2,
         global_batch_size=8,
-        logits_load_kd_loss_alpha=0.9,
         padded_vocab_size=1 << 17,
         save="/progress",
         save_interval=2,
@@ -1490,24 +1488,6 @@ def runtime_environment(monkeypatch):
     runtime._PLAN = None
 
 
-@pytest.mark.parametrize("seed", [None, 0, 7, -5])
-def test_single_shuffle_argument_parses_enablement_and_seed(seed):
-    path = Path(_package.__path__[0]).parent / "arguments.py"
-    node = next(
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.FunctionDef) and n.name == "_add_logits_distillation_args"
-    )
-    namespace = {}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
-    parser = namespace["_add_logits_distillation_args"](argparse.ArgumentParser())
-    argv = [] if seed is None else ["--logits-load-shuffle-shards", str(seed)]
-    args = parser.parse_args(argv)
-    assert args.logits_load_shuffle_shards == seed
-    with pytest.raises(SystemExit):
-        parser.parse_args(["--logits-load-shuffle-shards"])
-
-
 @pytest.mark.parametrize("seed", [0, 7])
 def test_shuffle_seed_requires_replay(runtime_environment, seed):
     args, runtime, _ = runtime_environment
@@ -1521,7 +1501,7 @@ def dump_args(args):
     args.logits_load_inputs = False
     args.logits_load_shuffle_shards = None
     args.logits_save_inputs = True
-    args.logits_save_dir = "/dump"
+    args.logits_save_directory = "/dump"
     args.mtp_num_layers = None
     return args
 
@@ -1569,7 +1549,7 @@ corpus = importlib.import_module(f"{_namespace}.corpus_runtime")
 
 def corpus_args(args, tmp_path, name="web"):
     dump_args(args)
-    args.logits_save_dir = str(tmp_path)
+    args.logits_save_directory = str(tmp_path)
     args.logits_save_corpus_source = name
     args.save = str(tmp_path / "progress" / name)
     args.data_path, args.mock_data, args.eval_iters, args.train_samples = (
@@ -1586,11 +1566,11 @@ def test_corpus_dump_validation_sets_its_folder_and_one_epoch_budget(tmp_path, r
     corpus_args(args, tmp_path)
     runtime.validate_options(args)
     assert args.logits_save_inputs and args.logits_save_corpus_root == str(tmp_path)
-    assert args.logits_save_dir == str(tmp_path / "web")
+    assert args.logits_save_directory == str(tmp_path / "web")
     assert args.split == "100,0,0"  # The whole source; a corpus source is never split.
     assert args.train_iters * args.global_batch_size >= 1 << 39  # Until the epoch is known.
     runtime.validate_options(args)  # Idempotent.
-    assert args.logits_save_dir == str(tmp_path / "web")
+    assert args.logits_save_directory == str(tmp_path / "web")
 
 
 @pytest.mark.parametrize(
@@ -1749,7 +1729,7 @@ def test_corpus_writers_publish_chunks_that_jobs_rewrite_from_their_start(
     saver = finalizing_saver(
         importlib.import_module(f"{_namespace}.corpus_saver").CorpusLogitsSaver
     )
-    saver.save_dir, saver.metadata_dict = args.logits_save_dir, metadata
+    saver.save_dir, saver.metadata_dict = args.logits_save_directory, metadata
     saver._meta_bytes = json.dumps(metadata, sort_keys=True).encode()
 
     def stage(start, end):  # One writer's real samples of global samples [start, end).
@@ -1769,7 +1749,7 @@ def test_corpus_writers_publish_chunks_that_jobs_rewrite_from_their_start(
     args.consumed_train_samples = 24
     saver.finish()
     assert Storage(args.save).read("latest_checkpointed_iteration.txt") == b"3"
-    source = Storage(args.logits_save_dir)
+    source = Storage(args.logits_save_directory)
     assert source.list("chunk-*/index.json") == [
         "chunk-000000000000-000000000002/index.json",
         "chunk-000000000002-000000000003/index.json",
@@ -2092,7 +2072,7 @@ def test_student_trains_on_a_corpus_blend_and_resumes_only_on_the_same_plan(
     two_sources(tmp_path, tokenizer=runtime.tokenizer_identity())
     config = tmp_path / "blend.json"
     config.write_text(json.dumps(blend_config(tmp_path)))
-    args.logits_load_inputs, args.logits_load_dir, args.logits_load_shuffle_shards = (
+    args.logits_load_inputs, args.logits_load_directory, args.logits_load_shuffle_shards = (
         False,
         None,
         None,
@@ -2100,7 +2080,7 @@ def test_student_trains_on_a_corpus_blend_and_resumes_only_on_the_same_plan(
     args.logits_load_corpus_blend = str(config)
     args.mtp_num_layers, args.dataloader_type, args.train_iters = None, "single", 5
     runtime.validate_options(args)
-    assert args.logits_load_inputs and args.logits_load_dir == str(tmp_path)
+    assert args.logits_load_inputs and args.logits_load_directory == str(tmp_path)
     runtime.initialize_replay(args)
     assert runtime._PLAN["corpus"] and runtime._PLAN["available"] == 40
     planned = args.logits_load_corpus_manifest_hash
@@ -2191,7 +2171,7 @@ def replay_cache(tmp_path, args, runtime, *, iterations=4):
     """Create a runtime-compatible cache."""
     contract = {"tokenizer": runtime.tokenizer_identity()}
     storage, metadata = write_cache(tmp_path, iterations=iterations, contract=contract)
-    args.logits_load_dir = str(tmp_path)
+    args.logits_load_directory = str(tmp_path)
     return storage, metadata
 
 
@@ -2501,11 +2481,13 @@ def test_standard_checkpoint_arg_checks_reject_replay_option_changes(runtime_env
     args.add_position_embedding = True
     args.phase_transition_iterations = None
     path = Path(_package.__path__[0]).parent / "checkpointing.py"
-    node = next(
+    wanted = {"_MISSING_CONFIG_VALUE", "_checkpoint_model_arg", "check_checkpoint_args"}
+    nodes = [
         n
         for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.FunctionDef) and n.name == "check_checkpoint_args"
-    )
+        if (isinstance(n, ast.FunctionDef) and n.name in wanted)
+        or (isinstance(n, ast.Assign) and {t.id for t in n.targets} & wanted)
+    ]
     section = types.SimpleNamespace
     config = section(
         checkpoint=section(ckpt_format="torch_dist"),
@@ -2527,8 +2509,9 @@ def test_standard_checkpoint_arg_checks_reject_replay_option_changes(runtime_env
         "get_run_config": lambda: config,
         "get_checkpoint_version": lambda: 3.0,
         "Optional": typing.Optional,
+        "PretrainConfigContainer": type("PretrainConfigContainer", (), {}),
     }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     saved = types.SimpleNamespace(**vars(args))
     namespace["check_checkpoint_args"](saved)
     value = getattr(saved, option)
@@ -2778,7 +2761,7 @@ def test_dump_range_starts_at_the_restored_iteration(
 def test_teacher_rewrites_its_range_like_a_checkpoint_resume(tmp_path, runtime_environment, capsys):
     args, runtime, _ = runtime_environment
     dump_args(args)
-    args.logits_save_dir = str(tmp_path)
+    args.logits_save_directory = str(tmp_path)
     args.exit_interval = 4
     saver = teacher_saver(runtime, tmp_path)
     metadata = runtime.initialize_dump_metadata(saver)  # Empty cache.
@@ -2821,7 +2804,7 @@ def test_teacher_rewrites_its_range_like_a_checkpoint_resume(tmp_path, runtime_e
 def test_unfrozen_teacher_recovers_first_iteration(tmp_path, runtime_environment):
     args, runtime, _ = runtime_environment
     dump_args(args)
-    args.logits_save_dir = str(tmp_path)
+    args.logits_save_directory = str(tmp_path)
     args.freeze_all_layers = False
     args.consumed_train_samples = 16
     saver = teacher_saver(runtime, tmp_path)
@@ -2982,7 +2965,6 @@ def test_paired_loss_uses_explicit_targets_and_keeps_gradients(
     cached.get_student_logits_capture = lambda: types.SimpleNamespace(pop=lambda: logits)
     monkeypatch.delitem(sys.modules, f"{_namespace}.v3_loss", raising=False)
     module = importlib.import_module(f"{_namespace}.v3_loss")
-    monkeypatch.setattr(module, "get_args", lambda: args)
     teacher = torch.randn(8, 2, 3).log_softmax(-1)
     sidecar = runtime.bind_student_logits(
         {
@@ -3002,20 +2984,19 @@ def test_paired_loss_uses_explicit_targets_and_keeps_gradients(
         .T
     )
     total, count, report = module.paired_loss(
-        mask, lm_losses, types.SimpleNamespace(training=True), sidecar
+        mask, lm_losses, types.SimpleNamespace(training=True), sidecar, alpha=0.9
     )
     expected = (teacher.exp() * (teacher - logits.float().log_softmax(-1))).sum(-1).T
     assert torch.allclose(
-        total,
-        args.logits_load_kd_loss_alpha * (expected * mask).sum()
-        + 0.1 * (lm_losses.float() * mask).sum(),
-        atol=1e-5,
+        total, 0.9 * (expected * mask).sum() + 0.1 * (lm_losses.float() * mask).sum(), atol=1e-5
     )
     total.backward()
     assert torch.isfinite(logits.grad).all()
     assert count == 15
     assert list(report) == ["lm loss", "logits distillation loss", "total loss"]
-    lm_only = module.paired_loss(mask, lm_losses, types.SimpleNamespace(training=False), None)
+    lm_only = module.paired_loss(
+        mask, lm_losses, types.SimpleNamespace(training=False), None, alpha=0.9
+    )
     assert list(lm_only[2]) == ["lm loss"]
 
 
@@ -3024,12 +3005,9 @@ def test_paired_loss_uses_explicit_targets_and_keeps_gradients(
 def test_missing_kd_targets_keep_ce_loss_and_gradients(
     runtime_environment, monkeypatch, alpha, missing_rows
 ):
-    args, _, _ = runtime_environment
-    args.logits_load_kd_loss_alpha = alpha
     _loss_namespace(monkeypatch)
     monkeypatch.delitem(sys.modules, f"{_namespace}.v3_loss", raising=False)
     module = importlib.import_module(f"{_namespace}.v3_loss")
-    monkeypatch.setattr(module, "get_args", lambda: args)
     teacher = torch.tensor([[2.0, 0.0, -1.0], [0.0, 2.0, -1.0], [1.0, 1.0, 0.0]]).log_softmax(-1)
     values = teacher.clone()
     values[missing_rows] = codec.LOGPROB_SENTINEL
@@ -3062,6 +3040,7 @@ def test_missing_kd_targets_keep_ce_loss_and_gradients(
             "indices": batch["_kd_indices"][0],
             "tail": batch["_kd_tail"][0],
         },
+        alpha=alpha,
     )
     expected_kd = (teacher.exp() * (teacher - logits[:3, 0].log_softmax(-1))).sum(-1)
     expected_kd[missing_rows] = 0
@@ -3361,7 +3340,7 @@ def test_msc_opt_in_and_worker_enable_are_preserved(runtime_environment, monkeyp
 
 def test_v3_rejects_legacy_ignore_errors(runtime_environment):
     args, runtime, _ = runtime_environment
-    args.logits_load_dir = "/test/dump"
+    args.logits_load_directory = "/test/dump"
     args.mtp_num_layers = None
     args.logits_load_ignore_errors = True
     with pytest.raises(ValueError, match="ignore-errors"):

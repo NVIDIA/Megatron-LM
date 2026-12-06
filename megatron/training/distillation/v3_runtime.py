@@ -54,9 +54,9 @@ def validate_options(args: Any) -> None:
     validate_corpus_blend(args)
     saving = getattr(args, "logits_save_inputs", False)
     loading = getattr(args, "logits_load_inputs", False)
-    if saving and not args.logits_save_dir:
+    if saving and not args.logits_save_directory:
         raise ValueError("--logits-save-inputs requires --logits-save-dir")
-    if loading and not args.logits_load_dir:
+    if loading and not args.logits_load_directory:
         raise ValueError("--logits-load-inputs requires --logits-load-dir")
     if saving and loading:
         raise ValueError("Paired v3 dumping and replay cannot run together")
@@ -439,7 +439,7 @@ def initialize_replay(args: Any) -> None:
     result = [None]
     if rank == 0:
         try:
-            storage = Storage(args.logits_load_dir)
+            storage = Storage(args.logits_load_directory)
             if has_legacy_tars(storage):
                 raise ValueError("Input replay requires a v3 dump; found legacy tars")
             indexes = storage.list(f"{REPLAY}-*/{INDEX}")
@@ -591,7 +591,7 @@ def ensure_replay_frontier(args: Any) -> None:
         result = [None]
         if rank == 0:
             try:
-                storage = Storage(args.logits_load_dir)
+                storage = Storage(args.logits_load_directory)
                 groups, hole = discover_groups(storage, _PLAN["metadata"])
                 known = _PLAN["groups"]
                 if groups[: len(known)] != known:
@@ -729,7 +729,7 @@ def build_replay_loader(args: Any, consumed: int) -> torch.utils.data.DataLoader
             reader = CorpusReader(manifest["config"]["corpus"], manifest, **options)
         else:
             reader = ReplayReader(
-                Storage(args.logits_load_dir),
+                Storage(args.logits_load_directory),
                 _PLAN["metadata"],
                 _PLAN["groups"],
                 shuffle=args.logits_load_shuffle_shards is not None,

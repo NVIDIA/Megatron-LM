@@ -24,6 +24,7 @@ Add these flags to a normal `pretrain_gpt.py` or `pretrain_hybrid.py` teacher la
 --save /data/teacher-progress --save-interval 100
 ```
 
+`--logits-save-dtype` is `fp16` or `fp32`; V3 files do not store `bf16` targets.
 The teacher still uses its original dataset flags. `--freeze-all-layers` is optional;
 omit it only when intentionally collecting targets while training the teacher.
 `--save` and `--save-interval` are required: the save interval is the flush interval,
