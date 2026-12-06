@@ -24,6 +24,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     OffloadTensorPool,
     PipelineOffloadManager,
 )
+from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CheckpointWithoutOutput,
@@ -1927,4 +1928,129 @@ def test_fine_grained_activation_offloading_with_cuda_graph(
         )
 
     finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading.")
+@pytest.mark.parametrize("fraction", [0.0, 0.5, 1.0])
+def test_offload_resident_groups_preserve_forward_chunks(monkeypatch, fraction):
+    """Keep chunk ownership through fixed-length native training when groups stay on GPU."""
+    Utils.initialize_model_parallel()
+    off_interface.reset_instance()
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        snapshots = []
+        copied_groups = []
+        original_bulk_offload = ChunkOffloadHandler.bulk_offload_group
+
+        def record_copied_group(handler, group):
+            original_bulk_offload(handler, group)
+            if any(isinstance(state, tuple) for state in group._tensors.values()):
+                copied_groups.append((handler.is_warmup, group._name))
+
+        monkeypatch.setattr(ChunkOffloadHandler, "bulk_offload_group", record_copied_group)
+        for enabled in (False, True):
+            config = TransformerConfig(
+                num_layers=4,
+                hidden_size=128,
+                num_attention_heads=4,
+                use_cpu_initialization=True,
+                attention_backend=AttnBackend.unfused,
+                qk_layernorm=True,
+                attention_dropout=0.0,
+                hidden_dropout=0.0,
+                bf16=True,
+                fine_grained_activation_offloading=enabled,
+                offload_modules=["core_attn", "attn_proj"] if enabled else [],
+                activation_offload_fraction=fraction,
+                min_offloaded_tensor_size=1024,
+            )
+            torch.manual_seed(31)
+            model_parallel_cuda_manual_seed(31)
+            model = (
+                GPTModel(
+                    config=config,
+                    transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(
+                        qk_layernorm=True
+                    ),
+                    vocab_size=256,
+                    max_sequence_length=128,
+                    pg_collection=groups,
+                )
+                .bfloat16()
+                .cuda()
+            )
+            optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
+
+            def forward_step(batches, model):
+                tokens, labels, positions = next(batches)
+                output = model(tokens, positions, None, labels=labels)
+
+                def loss_func(token_losses):
+                    loss = token_losses.float().mean()
+                    return loss, {"loss": loss.detach().clone()}
+
+                return output, loss_func
+
+            results = []
+            for _ in range(3):
+                optimizer.zero_grad(set_to_none=True)
+                positions = torch.arange(128, device="cuda").unsqueeze(0)
+                batches = []
+                for _ in range(2):
+                    tokens = torch.randint(0, 256, (1, 129), device="cuda")
+                    batches.append(
+                        (tokens[:, :-1].contiguous(), tokens[:, 1:].contiguous(), positions)
+                    )
+                losses = get_forward_backward_func()(
+                    forward_step_func=forward_step,
+                    data_iterator=iter(batches),
+                    model=model,
+                    num_microbatches=2,
+                    seq_length=128,
+                    micro_batch_size=1,
+                    forward_only=False,
+                    pg_collection=groups,
+                )
+                results.append(
+                    (
+                        [item["loss"].cpu() for item in losses],
+                        {
+                            name: p.grad.cpu().clone()
+                            for name, p in model.named_parameters()
+                            if p.grad is not None
+                        },
+                    )
+                )
+                optimizer.step()
+            snapshots.append(results)
+            del optimizer, model
+        torch.testing.assert_close(snapshots[1], snapshots[0], rtol=0, atol=0)
+        chunks = PipelineOffloadManager.get_instance()._cached_chunks_forward
+        assert len(chunks) == 2
+        for chunk in chunks:
+            core_attn_groups = [
+                group for group in chunk.offload_groups if group._name == "core_attn"
+            ]
+            assert len(core_attn_groups) == 4
+            assert all(group.total_offload_bytes > 0 for group in core_attn_groups)
+
+        assert copied_groups.count((True, "core_attn")) == 2 * math.ceil(4 * fraction)
+
+        for chunk in chunks:
+            eligible = [
+                group
+                for group in chunk.offload_groups
+                if not group.is_offload_margin and group.total_offload_bytes > 0
+            ]
+            assert sum(group.offload for group in eligible) == len(eligible) - int(
+                len(eligible) * (1 - fraction)
+            )
+
+        if fraction == 0.0:
+            assert copied_groups == []
+        assert copied_groups.count((False, "core_attn")) == {0.0: 0, 0.5: 8, 1.0: 12}[fraction]
+    finally:
+        torch.cuda.synchronize()
+        off_interface.reset_instance()
         Utils.destroy_model_parallel()
