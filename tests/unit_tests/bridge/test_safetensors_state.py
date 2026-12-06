@@ -2,10 +2,14 @@
 """Repeated reads must be independent without caching a whole first pass.
 
 Saving writes the tensors a mapping exports although the source checkpoint lacks them to their own
-shard, named apart from every source shard, and still rejects other keys the source lacks.
+shard, named apart from every source shard, and still rejects other keys the source lacks. Writer
+threads write the same files as the calling thread, keep a bounded number of writes pending, and
+finish every write before the save returns or raises.
 """
 
 import json
+import threading
+import time
 
 import pytest
 import torch
@@ -15,6 +19,7 @@ from megatron.bridge.models.hf_pretrained.state import (
     EXTRA_KEYS_SHARD_FILENAME,
     SafeTensorsStateSource,
     _extra_keys_shards,
+    _ShardWriter,
 )
 
 _BIAS = "layers.3.ffn.gate.bias"
@@ -223,3 +228,150 @@ def test_save_generator_still_rejects_other_keys_missing_from_source(tmp_path, d
 
     weight_map, _ = _read_output(tmp_path / "not-strict")
     assert set(weight_map) == {*weights, _BIAS}
+
+
+def _write_shards(directory, shard_count):
+    """A source checkpoint of ``shard_count`` one-tensor shards with an index."""
+    directory.mkdir()
+    weights, weight_map = {}, {}
+    for i in range(shard_count):
+        key = f"layers.{i}.weight"
+        filename = f"model-{i + 1:05d}-of-{shard_count:05d}.safetensors"
+        weights[key] = torch.arange(4.0) + 4 * i
+        save_file({key: weights[key]}, directory / filename)
+        weight_map[key] = filename
+    index = {"metadata": {"total_size": 16 * shard_count}, "weight_map": weight_map}
+    (directory / "model.safetensors.index.json").write_text(json.dumps(index))
+    return weights
+
+
+def _output_files(directory):
+    """Every saved safetensors file's bytes and the saved index, parsed."""
+    files = {path.name: path.read_bytes() for path in directory.glob("*.safetensors")}
+    index = json.loads((directory / "model.safetensors.index.json").read_text())
+    return files, index
+
+
+@pytest.mark.usefixtures("single_process")
+@pytest.mark.parametrize("source_kind", ["shards", "single-file-with-extra-key"])
+def test_save_generator_writer_threads_write_the_same_files(tmp_path, source_kind):
+    if source_kind == "shards":
+        weights = _write_shards(tmp_path / "source", shard_count=6)
+        stream = list(weights.items())
+    else:
+        # The shard written in the loop is renamed once the extra shard joins it, so the rename
+        # must wait for the threaded write.
+        weights = _write_source(tmp_path / "source", sharded=False)
+        stream = [*weights.items(), (_BIAS, torch.tensor([0.5, -0.25]))]
+    source = SafeTensorsStateSource(tmp_path / "source")
+
+    outputs = {}
+    for writer_threads in (1, 4):
+        output = tmp_path / f"out-{writer_threads}"
+        saved = source.save_generator(
+            iter(stream),
+            output,
+            export_if_missing_from_source=_is_router_bias,
+            writer_threads=writer_threads,
+        )
+        outputs[writer_threads] = (saved, _output_files(output))
+
+    assert outputs[4] == outputs[1]
+
+
+@pytest.mark.parametrize("threads", [2, 3])
+def test_shard_writer_holds_at_most_threads_pending_writes(tmp_path, monkeypatch, threads):
+    release = threading.Event()
+    started = []
+
+    def blocked_save_file(tensors, path):
+        started.append(path.name)
+        assert release.wait(timeout=30)
+
+    monkeypatch.setattr("safetensors.torch.save_file", blocked_save_file)
+    returned = threading.Event()
+
+    def write_shards():
+        with _ShardWriter(threads) as writer:
+            for i in range(threads + 1):
+                writer.write({"w": torch.ones(1)}, tmp_path / f"{i}.safetensors")
+            returned.set()
+
+    worker = threading.Thread(target=write_shards)
+    worker.start()
+    deadline = time.monotonic() + 30
+    while len(started) < threads and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(started) == threads
+    # One more shard than there are threads: its write must wait for one of the pending ones.
+    assert not returned.wait(timeout=0.5)
+    assert len(started) == threads
+    release.set()
+    worker.join(timeout=30)
+    assert returned.is_set()
+    assert sorted(started) == [f"{i}.safetensors" for i in range(threads + 1)]
+
+
+@pytest.mark.usefixtures("single_process")
+@pytest.mark.parametrize(
+    ("failing_shard", "writer_threads"),
+    # Shard 2 fails while later shards wait for a free thread. The last shard fails with a thread
+    # to spare, so only the end of the loop can raise its error.
+    [(2, 2), (4, 8)],
+    ids=["while-writing", "last-shard"],
+)
+def test_save_generator_writer_threads_raise_a_failed_write(
+    tmp_path, monkeypatch, failing_shard, writer_threads
+):
+    weights = _write_shards(tmp_path / "source", shard_count=4)
+
+    def save_file_failing_on_one_shard(tensors, path):
+        if path.name.startswith(f"model-{failing_shard:05d}-"):
+            raise OSError("disk full")
+        save_file(tensors, path)
+
+    monkeypatch.setattr("safetensors.torch.save_file", save_file_failing_on_one_shard)
+
+    with pytest.raises(OSError, match="disk full"):
+        SafeTensorsStateSource(tmp_path / "source").save_generator(
+            iter(weights.items()), tmp_path / "out", writer_threads=writer_threads
+        )
+    assert not (tmp_path / "out" / "model.safetensors.index.json").exists()
+
+
+@pytest.mark.usefixtures("single_process")
+def test_save_generator_waits_for_pending_writes_when_the_generator_fails(tmp_path, monkeypatch):
+    weights = _write_shards(tmp_path / "source", shard_count=4)
+    finished = []
+
+    def slow_save_file(tensors, path):
+        time.sleep(0.2)
+        finished.append(path.name)
+
+    monkeypatch.setattr("safetensors.torch.save_file", slow_save_file)
+
+    def failing_stream():
+        yield from list(weights.items())[:3]
+        raise RuntimeError("export failed")
+
+    with pytest.raises(RuntimeError, match="export failed"):
+        SafeTensorsStateSource(tmp_path / "source").save_generator(
+            failing_stream(), tmp_path / "out", writer_threads=4
+        )
+    assert len(finished) == 3
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"writer_threads": 0}, "at least 1"),
+        ({"writer_threads": 2, "distributed_save": True}, "distributed_save"),
+    ],
+)
+def test_save_generator_rejects_invalid_writer_threads(tmp_path, kwargs, message):
+    weights = _write_shards(tmp_path / "source", shard_count=2)
+
+    with pytest.raises(ValueError, match=message):
+        SafeTensorsStateSource(tmp_path / "source").save_generator(
+            iter(weights.items()), tmp_path / "out", **kwargs
+        )

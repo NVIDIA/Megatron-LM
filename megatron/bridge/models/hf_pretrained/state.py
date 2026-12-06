@@ -25,6 +25,7 @@ import re
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from typing import (
@@ -169,6 +170,48 @@ def _contiguous_safetensors(tensors: Mapping[str, torch.Tensor]) -> dict[str, to
         name: tensor if tensor.is_contiguous() else tensor.contiguous()
         for name, tensor in tensors.items()
     }
+
+
+class _ShardWriter:
+    """Write safetensors shards on ``threads`` threads, with at most ``threads`` writes pending.
+
+    With one thread, each shard is written on the calling thread. With more, ``write`` waits for
+    a free thread when all of them are busy. A failed write raises in a later ``write`` that waits
+    for a free thread, or when the ``with`` block ends. Leaving the block waits for every pending
+    write. When the block raised, its error propagates and the errors of the pending writes are
+    dropped.
+    """
+
+    def __init__(self, threads: int) -> None:
+        self._threads = threads
+        self._pool = ThreadPoolExecutor(threads) if threads > 1 else None
+        self._pending: set[Future] = set()
+
+    def __enter__(self) -> "_ShardWriter":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        if self._pool is None:
+            return
+        try:
+            if exc_type is None:
+                for future in self._pending:
+                    future.result()
+        finally:
+            self._pool.shutdown(wait=True)
+
+    def write(self, tensors: Mapping[str, torch.Tensor], path: Path) -> None:
+        """Write ``tensors`` to ``path``, after waiting for a free thread when all are busy."""
+        from safetensors.torch import save_file
+
+        if self._pool is None:
+            save_file(tensors, path)
+            return
+        while len(self._pending) >= self._threads:
+            done, self._pending = wait(self._pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                future.result()
+        self._pending.add(self._pool.submit(save_file, tensors, path))
 
 
 class StateDict(Mapping[str, torch.Tensor]):
@@ -947,6 +990,7 @@ class SafeTensorsStateSource(StateSource):
         ignored_source_key_prefixes: Iterable[str] | None = None,
         ignored_source_key_suffixes: Iterable[str] | None = None,
         export_if_missing_from_source: Callable[[str], bool] | None = None,
+        writer_threads: int = 1,
     ) -> Set[str]:
         """
         Saves tensors from a generator to `.safetensors` files, preserving the
@@ -988,11 +1032,22 @@ class SafeTensorsStateSource(StateSource):
                 ``model-00001-of-00002.safetensors`` and ``model-00002-of-00002.safetensors``
                 (the extra tensors) instead. Other names missing from the source are still
                 rejected (strict) or skipped.
+            writer_threads: Number of threads that write completed shards while the generator
+                goes on. With the default of 1, each shard is written on the calling thread. With
+                more, at most ``writer_threads`` writes are pending at once, and a shard completed
+                while all of them are busy waits for a free thread, so memory stays bounded. Every
+                write finishes before this method reports or returns. The files are the same
+                either way. ``distributed_save`` takes only 1.
 
         Returns:
             Relative paths of safetensors artifacts written by this call.
 
         """
+        if writer_threads < 1:
+            raise ValueError(f"writer_threads must be at least 1, got {writer_threads}.")
+        if writer_threads > 1 and distributed_save:
+            raise ValueError("writer_threads > 1 is not supported with distributed_save.")
+
         if distributed_save:
             return self._save_generator_distributed(
                 generator,
@@ -1057,57 +1112,59 @@ class SafeTensorsStateSource(StateSource):
         saved_filenames = set()
         total_saved_tensor_bytes = 0
 
-        for name, tensor in generator:
-            all_yielded_keys.add(name)
-            if name not in all_expected_keys:
-                if export_if_missing_from_source is not None and export_if_missing_from_source(
-                    name
-                ):
-                    extra_tensors[name] = tensor
+        with _ShardWriter(writer_threads) as writer:
+            for name, tensor in generator:
+                all_yielded_keys.add(name)
+                if name not in all_expected_keys:
+                    if export_if_missing_from_source is not None and export_if_missing_from_source(
+                        name
+                    ):
+                        extra_tensors[name] = tensor
+                        continue
+                    if strict:
+                        raise KeyError(
+                            f"Tensor '{name}' from generator not found in the original model structure. "
+                            "Re-run with strict=False to save the partial checkpoint instead of failing."
+                        )
+                    else:
+                        print(
+                            f"Warning: tensor '{name}' from generator not found in original model structure. Skipping."
+                        )
+                        continue
+
+                buffered_tensors[name] = tensor
+
+                # Update only the shard containing this tensor. Scanning every shard
+                # for every yielded tensor becomes prohibitively expensive for models
+                # with tens of thousands of tensors.
+                filename = key_to_filename_map[name]
+                remaining_keys = remaining_keys_by_file.get(filename)
+                if remaining_keys is None:
+                    # The shard was already saved. Preserve the previous duplicate-key
+                    # behavior by leaving the tensor buffered for final reporting.
                     continue
-                if strict:
-                    raise KeyError(
-                        f"Tensor '{name}' from generator not found in the original model structure. "
-                        "Re-run with strict=False to save the partial checkpoint instead of failing."
+
+                remaining_keys.discard(name)
+                if not remaining_keys:
+                    keys_for_file = files_to_save[filename]
+                    tensors_to_save = {key: buffered_tensors[key] for key in keys_for_file}
+
+                    output_file_path = _resolve_output_shard_path(output_path, filename)
+                    output_file_path.parent.mkdir(parents=True, exist_ok=True)
+                    writer.write(_contiguous_safetensors(tensors_to_save), output_file_path)
+                    saved_filenames.add(filename)
+                    total_saved_tensor_bytes += sum(
+                        tensor.numel() * tensor.element_size()
+                        for tensor in tensors_to_save.values()
                     )
-                else:
-                    print(
-                        f"Warning: tensor '{name}' from generator not found in original model structure. Skipping."
-                    )
-                    continue
 
-            buffered_tensors[name] = tensor
+                    # Free memory by removing saved tensors from the buffer.
+                    for key in keys_for_file:
+                        del buffered_tensors[key]
 
-            # Update only the shard containing this tensor. Scanning every shard
-            # for every yielded tensor becomes prohibitively expensive for models
-            # with tens of thousands of tensors.
-            filename = key_to_filename_map[name]
-            remaining_keys = remaining_keys_by_file.get(filename)
-            if remaining_keys is None:
-                # The shard was already saved. Preserve the previous duplicate-key
-                # behavior by leaving the tensor buffered for final reporting.
-                continue
-
-            remaining_keys.discard(name)
-            if not remaining_keys:
-                keys_for_file = files_to_save[filename]
-                tensors_to_save = {key: buffered_tensors[key] for key in keys_for_file}
-
-                output_file_path = _resolve_output_shard_path(output_path, filename)
-                output_file_path.parent.mkdir(parents=True, exist_ok=True)
-                save_file(_contiguous_safetensors(tensors_to_save), output_file_path)
-                saved_filenames.add(filename)
-                total_saved_tensor_bytes += sum(
-                    tensor.numel() * tensor.element_size() for tensor in tensors_to_save.values()
-                )
-
-                # Free memory by removing saved tensors from the buffer.
-                for key in keys_for_file:
-                    del buffered_tensors[key]
-
-                all_saved_keys.update(keys_for_file)
-                del files_to_save[filename]
-                del remaining_keys_by_file[filename]
+                    all_saved_keys.update(keys_for_file)
+                    del files_to_save[filename]
+                    del remaining_keys_by_file[filename]
 
         # --- Final Reporting ---
         if files_to_save:
