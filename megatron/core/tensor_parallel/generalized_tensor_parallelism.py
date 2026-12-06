@@ -580,6 +580,10 @@ def _coalesced_per_op_handles_complete(group) -> bool:
     key = id(group)
     if key not in _COALESCED_PER_OP_COMPLETION:
         backend = group._get_backend(torch.device("cuda", torch.cuda.current_device()))
+        # TORCH_DISTRIBUTED_DEBUG=DETAIL wraps the backend in a _ProcessGroupWrapper, which
+        # forwards every collective, and returns the works, of the backend it wraps.
+        while hasattr(backend, "wrapped_pg"):
+            backend = backend.wrapped_pg
         _COALESCED_PER_OP_COMPLETION[key] = type(backend).__name__ == "ProcessGroupNCCL2"
     return _COALESCED_PER_OP_COMPLETION[key]
 
