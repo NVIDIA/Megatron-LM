@@ -64,7 +64,6 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.utils import capped_causal_attention_fraction
 from megatron.core.utils import get_pg_size
 
 try:
@@ -507,24 +506,38 @@ class QSACoreAttention(torch.nn.Module):
         seqlen_squared_sum_in_batch: float,
         include_backward: bool = False,
     ) -> float:
-        """Approximate selected causal pairs using Core's capped-attention convention.
+        """Count selected complete blocks and the changing partial block separately.
 
-        The cap includes the partial current block. Packed batches use their
-        token-weighted mean length; this does not count padding or kernel tiling.
-        Projections and the frozen indexer are counted by the owning attention.
+        Equal-length sequences get the exact number of selected causal pairs,
+        including self-attention. Unequal lengths use the token-weighted mean
+        length, interpolating between integer lengths; this remains an estimate.
+        Packing does not change the count. Projections and the frozen indexer
+        are counted by the owning attention.
         """
+        tokens = total_real_tokens_in_batch
+        if tokens <= 0 or seqlen_squared_sum_in_batch <= 0:
+            return 0.0
+        length = seqlen_squared_sum_in_batch / tokens
+        whole_length = math.floor(length)
         ratio = self.config.qsa_indexer_compress_ratio
-        max_keys = (self.config.qsa_indexer_budget // ratio) * ratio + ratio - 1
-        support = capped_causal_attention_fraction(
-            total_real_tokens_in_batch, seqlen_squared_sum_in_batch, max_keys
+        complete_keys = (self.config.qsa_indexer_budget // ratio) * ratio
+
+        # Before the budget fills, every causal key is selected. Afterwards each
+        # query sees complete_keys plus (query_position + 1) % ratio tail keys.
+        dense_length = min(whole_length, complete_keys)
+        sparse_length = max(0, whole_length - complete_keys)
+        cycles, tail = divmod(sparse_length, ratio)
+        pairs = (
+            dense_length * (dense_length + 1) / 2
+            + sparse_length * complete_keys
+            + cycles * ratio * (ratio - 1) / 2
+            + tail * (tail + 1) / 2
         )
-        forward = (
-            2
-            * seqlen_squared_sum_in_batch
-            * self.config.num_attention_heads
-            * self.config.kv_channels
-            * support
-        )
+        next_length = whole_length + 1
+        next_keys = min(next_length // ratio * ratio, complete_keys) + next_length % ratio
+        pairs += (length - whole_length) * next_keys
+        pairs *= tokens / length
+        forward = 4 * pairs * self.config.num_attention_heads * self.config.kv_channels
         return (3 if include_backward else 1) * forward
 
     def __init__(

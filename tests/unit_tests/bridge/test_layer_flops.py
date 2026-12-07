@@ -32,8 +32,11 @@ from megatron.bridge.models.qwen.modeling_qwen4_exp.per_layer_embedding import (
 from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa import (
     QSACoreAttention,
     QSAIndexer,
+    QSASelection,
     QwenSparseSelfAttention,
+    _qsa_mask_mod_factory,
 )
+from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa_selection import select_document_blocks
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.identity_op import IdentityOp
@@ -72,7 +75,7 @@ def config(**kwargs):
     )
 
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.launch_on_gb200]
 
 STATS = dict(total_real_tokens_in_batch=12, seqlen_squared_sum_in_batch=80)
 
@@ -212,13 +215,66 @@ def test_qsa_indexer_is_forward_only(backward):
     )
 
 
-@pytest.mark.parametrize("budget", [2, 64])
-def test_qsa_core_caps_causal_attention(budget):
-    layer = bare(QSACoreAttention, config(qsa_indexer_budget=budget, qsa_indexer_compress_ratio=2))
-    cap = budget + 1  # selected complete blocks plus the partial current block
-    pairs = 80 / 2 if cap >= 80 / 12 else cap * 12 - cap * cap * 12 * 12 / (2 * 80)
-    assert layer.estimate_flops(**STATS, include_backward=True) == pytest.approx(
-        3 * 4 * pairs * 4 * 4
+@pytest.mark.parametrize("backward", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    "length,budget,ratio",
+    [
+        (512, 32, 32),
+        (65, 32, 32),
+        (63, 32, 32),
+        (64, 32, 32),
+        (67, 65, 32),
+        (17, 8, 4),
+        (32, 8, 4),
+        (8, 64, 4),
+        (16, 2, 1),
+    ],
+)
+def test_qsa_core_matches_selected_mask(length, budget, ratio, packed, backward):
+    # Two equal-length documents: batching and packing must count the same useful work.
+    docs = torch.arange(2).repeat_interleave(length)
+    positions = torch.arange(length).repeat(2)
+    blocks = length // ratio
+    bits, all_selected = select_document_blocks(
+        torch.ones(2 * length, 1, 1),
+        torch.ones(2, blocks, 1),
+        torch.ones(2, blocks, dtype=torch.bool),
+        docs,
+        positions,
+        compress_ratio=ratio,
+        block_topk=budget // ratio,
+    )
+    shape = (1, 2 * length) if packed else (2, length)
+    selection = QSASelection(
+        doc_ids=docs.reshape(shape),
+        positions=positions.reshape(shape),
+        selected_bits=bits.flatten(),
+        bits_per_row=bits.shape[1],
+        bits_per_row_t=torch.tensor(bits.shape[1]),
+        compress_ratio=ratio,
+        all_selected=all_selected,
+    )
+    mask = _qsa_mask_mod_factory(selection)
+    rows = torch.arange(shape[1])
+    pairs = (
+        mask(torch.arange(shape[0])[:, None, None], 0, rows[None, :, None], rows[None, None, :])
+        .sum()
+        .item()
+    )
+    if length == 512:
+        assert pairs == 2 * 23328
+    layer = bare(
+        QSACoreAttention, config(qsa_indexer_budget=budget, qsa_indexer_compress_ratio=ratio)
+    )
+    expected = 4 * pairs * 4 * 4 * (3 if backward else 1)
+    assert (
+        layer.estimate_flops(
+            total_real_tokens_in_batch=2 * length,
+            seqlen_squared_sum_in_batch=2 * length**2,
+            include_backward=backward,
+        )
+        == expected
     )
 
 
