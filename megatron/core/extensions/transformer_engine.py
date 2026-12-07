@@ -2626,6 +2626,8 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
     cp_stream: torch.cuda.Stream = None
     # Backend modules the gathered shared-prefix call switches to cross attention.
     _SHARED_PREFIX_BACKENDS = ("flash_attention", "fused_attention", "unfused_attention")
+    # Whether this module runs the gathered call of a shared-prefix batch. Set when it is built.
+    supports_shared_prefix: bool = False
 
     def __init__(
         self,
@@ -2873,8 +2875,14 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         if self.config.softmax_type == "learnable":
             set_tensor_model_parallel_attributes(self.softmax_offset, True, 0, 1)
 
-        self.supports_shared_prefix = is_te_min_version("2.15.0") and all(
-            hasattr(self, name) for name in ("attention_type",) + self._SHARED_PREFIX_BACKENDS
+        # A subclass with a forward of its own changes the call that the gathered
+        # shared-prefix call makes, so it does not inherit the support.
+        self.supports_shared_prefix = (
+            is_te_min_version("2.15.0")
+            and type(self).forward is TEDotProductAttention.forward
+            and all(
+                hasattr(self, name) for name in ("attention_type",) + self._SHARED_PREFIX_BACKENDS
+            )
         )
 
         if self.config.attention_cp_layout == "contiguous":
@@ -2936,7 +2944,8 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             return
         if not self.supports_shared_prefix:
             raise NotImplementedError(
-                f"shared-prefix attention needs TE >= 2.15, found {get_te_version()}"
+                f"{type(self).__name__} does not support shared-prefix attention: it needs TE >= "
+                f"2.15 (found {get_te_version()}) and the forward of TEDotProductAttention"
             )
         backends = [getattr(self, name) for name in self._SHARED_PREFIX_BACKENDS]
         previous = self.attention_type, self.num_gqa_groups_per_partition

@@ -3,27 +3,54 @@
 """The plan of a shared-prefix packed batch, derived from the ``seq_prefix`` fields of
 ``PackedSeqParams``. What a producer sets is stated in docs/developer/shared_prefix.md."""
 
-import numbers
-from dataclasses import dataclass
+import itertools
+import math
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
 
 from megatron.core.packed_seq_params import PackedSeqParams
 
+if TYPE_CHECKING:
+    from megatron.core.transformer.module import MegatronModule
+
 
 @dataclass(frozen=True)
-class SharedPrefixPlan:
-    """Geometry of the gathered attention call, unsharded, padded token order."""
+class SharedPrefixRankMajorRows:
+    """The rows of a plan for a tensor in rank-major order: the rows of context-parallel rank
+    0, then those of rank 1, and so on. The all-to-all from context-parallel to head-parallel
+    returns its rows in this order, and the rows of rank `r` are the `r`-th of `cp_size` equal
+    parts. At context-parallel size 1 it is the order of the plan."""
 
     q_index: Tensor
     kv_index: Tensor
+    read_counts: Tensor
+
+
+@dataclass(frozen=True)
+class SharedPrefixPlan:
+    """What the consumers of a shared-prefix pack read: the geometry of the gathered attention
+    call and the number of readers of each row, in the unsharded, padded token order."""
+
+    q_index: Tensor
+    kv_index: Tensor
+    # Segments that read each row of the padded layout. A head row counts the dependent
+    # segments that read it too. A pad row counts 0.
+    read_counts: Tensor
     cu_seqlens_q: Tensor
     cu_seqlens_kv: Tensor
     max_seqlen_q: int
     max_seqlen_kv: int
     # Rows the padded layout spans; every index above is below it.
     num_rows: int
+    # The greatest common divisor of the slot lengths: every slot is a multiple of it.
+    slot_multiple: int
+    # The rows in rank-major order, by context-parallel size. `get_rank_major_rows` fills it.
+    rank_major_rows: dict[int, SharedPrefixRankMajorRows] = field(
+        default_factory=dict, repr=False, compare=False, kw_only=True
+    )
     # Rotary positions the segments reach, the pad rows of their slots included.
     num_positions: int
     start_positions: Tensor
@@ -48,30 +75,61 @@ def capturing_cuda_graph() -> bool:
     )
 
 
-def held_dropout(module: object, name: str) -> float:
-    """The dropout probability `module` holds under `name`: a real number, a NumPy scalar
-    included, or the `p` of a torch.nn.Dropout. A layer spec can pass a module a probability
-    that the config does not show. A module without the attribute, or with another kind of
-    value, counts as 0."""
-    value = getattr(module, name, 0.0)
-    value = getattr(value, "p", value)
-    return float(value) if isinstance(value, numbers.Real) else 0.0
+def check_shared_prefix_support(model: torch.nn.Module) -> None:
+    """Refuse, when a run is set up, a model that cannot run a shared-prefix batch.
+
+    Call it on the module that receives the pack, after it is built. It raises for what the
+    config and the built modules decide: every module states it in `shared_prefix_unsupported`.
+    What depends on the batch or on the call is refused in the forward
+    (docs/developer/shared_prefix.md)."""
+    # Imported here: megatron.core.transformer imports this module when it is imported.
+    from megatron.core.transformer.module import MegatronModule
+
+    modules = [module for module in model.modules() if isinstance(module, MegatronModule)]
+    unsupported = [reason for module in modules for reason in module.shared_prefix_unsupported()]
+    if unsupported:
+        # Every layer of one type gives the same reasons.
+        raise NotImplementedError(
+            "shared-prefix batches do not support " + ", ".join(dict.fromkeys(unsupported))
+        )
+    for module in modules:
+        module.shared_prefix_support_checked = True
 
 
-def check_hidden_dropout(packed_seq_params: PackedSeqParams | None, stack: torch.nn.Module) -> None:
-    """Refuse a shared-prefix batch when a layer of `stack` has hidden dropout: one draw on a
-    reused row would serve every sequence that reads it."""
-    if packed_seq_params is None or packed_seq_params.seq_prefix is None:
-        return
-    if any(getattr(module, "hidden_dropout", 0) > 0 for module in stack.modules()):
-        raise NotImplementedError("shared-prefix batches do not support hidden dropout")
+def ensure_shared_prefix_support(
+    module: "MegatronModule", packed_seq_params: PackedSeqParams | None
+) -> None:
+    """Run `check_shared_prefix_support` on `module` at its first shared-prefix batch, unless
+    it ran before on the module or on a model that holds it.
+
+    A model that no producer checked is refused here, on its first shared-prefix batch. A
+    module that passed is not checked again: a later batch reads one flag."""
+    if (
+        packed_seq_params is not None
+        and packed_seq_params.seq_prefix is not None
+        and not module.shared_prefix_support_checked
+    ):
+        check_shared_prefix_support(module)
+
+
+def _check_slot_multiple(plan: SharedPrefixPlan, cp_size: int) -> None:
+    """Refuse a layout that context parallelism cannot shard. The zigzag layout cuts every slot
+    into `2 * cp_size` equal chunks and gives each rank two of them. With a slot of another
+    length the rows of the ranks do not partition the pack."""
+    if cp_size > 1 and plan.slot_multiple % (2 * cp_size) != 0:
+        raise ValueError(
+            f"context-parallel size {cp_size} needs every slot of a shared-prefix pack to be a "
+            f"multiple of {2 * cp_size} tokens, but the slot lengths of this pack have the "
+            f"greatest common divisor {plan.slot_multiple}"
+        )
 
 
 def check_shared_prefix_rows(
-    plan: SharedPrefixPlan, rows: int, consumer: str = "attention"
+    plan: SharedPrefixPlan, rows: int, cp_size: int, consumer: str = "attention"
 ) -> None:
-    """Refuse a tensor that does not hold exactly the rows of the padded layout. `rows` counts
-    the rows of all context-parallel ranks. `consumer` names the caller in the message.
+    """Refuse a tensor that does not hold exactly the rows of the padded layout, and a layout
+    that context parallelism cannot shard. `rows` counts the rows of all context-parallel ranks
+    and `cp_size` the ranks. `consumer` names the caller in the message.
 
     Fused RoPE takes the rows from the segment boundaries and does not compare them with the
     tensor. Past the last row of the tensor it can read and write out of bounds. A row after
@@ -81,6 +139,38 @@ def check_shared_prefix_rows(
             f"the shared-prefix layout spans {plan.num_rows} rows but {consumer} received "
             f"{rows} tokens; the last slot must end at the last token"
         )
+    _check_slot_multiple(plan, cp_size)
+
+
+def get_rank_major_rows(
+    plan: SharedPrefixPlan, packed_seq_params: PackedSeqParams, cp_size: int
+) -> SharedPrefixRankMajorRows:
+    """The rows of `plan` for a tensor in rank-major order at context-parallel size `cp_size`.
+    `packed_seq_params` is the pack the plan was derived from. The rows are derived once per
+    plan and size, so a consumer moves no tensor to the unsharded order and back."""
+    rows = plan.rank_major_rows.get(cp_size)
+    if rows is None:
+        # The permutation below is defined only for slots that the zigzag layout can cut.
+        _check_slot_multiple(plan, cp_size)
+        q_index, kv_index, read_counts = plan.q_index, plan.kv_index, plan.read_counts
+        if cp_size > 1:
+            from megatron.core.ssm.mamba_context_parallel import (
+                _redo_attention_load_balancing,
+                _undo_attention_load_balancing,
+            )
+
+            # Where each row of the unsharded order sits in rank-major order.
+            position = _undo_attention_load_balancing(
+                torch.arange(plan.num_rows, device=q_index.device), cp_size, packed_seq_params
+            )
+            q_index = position.index_select(0, q_index)
+            kv_index = position.index_select(0, kv_index)
+            read_counts = _redo_attention_load_balancing(read_counts, cp_size, packed_seq_params)
+        rows = SharedPrefixRankMajorRows(
+            q_index=q_index, kv_index=kv_index, read_counts=read_counts
+        )
+        plan.rank_major_rows[cp_size] = rows
+    return rows
 
 
 def _layout_key(
@@ -161,6 +251,8 @@ def get_shared_prefix_plan(
             "counts the tokens of all context-parallel ranks"
         )
     lengths = [real[s + 1] - real[s] for s in range(n)]
+    # +1 at the first row of every run of rows that a segment reads, -1 after its last row.
+    reads = [0] * (padded[-1] + 1)
     for s in range(n):
         p, slot = prefix[s], padded[s + 1] - padded[s]
         if not 0 <= lengths[s] <= slot:
@@ -185,6 +277,10 @@ def get_shared_prefix_plan(
         p = prefix[s]
         head = range(padded[p], padded[p] + prefix_len[s]) if p >= 0 else ()
         own = range(padded[s], padded[s] + lengths[s])
+        for run in (head, own):
+            if run:
+                reads[run.start] += 1
+                reads[run.stop] -= 1
         q_rows.extend(own)
         kv_rows.extend(head)
         kv_rows.extend(own)
@@ -195,11 +291,16 @@ def get_shared_prefix_plan(
     plan = SharedPrefixPlan(
         q_index=torch.tensor(q_rows, dtype=torch.int64, device=device),
         kv_index=torch.tensor(kv_rows, dtype=torch.int64, device=device),
+        # Counted on the host, so no consumer waits for the device to count the rows.
+        read_counts=torch.tensor(
+            list(itertools.accumulate(reads[:-1])), dtype=torch.int64, device=device
+        ),
         cu_seqlens_q=torch.tensor(cu_q, dtype=torch.int32, device=device),
         cu_seqlens_kv=torch.tensor(cu_kv, dtype=torch.int32, device=device),
         max_seqlen_q=max(lengths, default=0),
         max_seqlen_kv=max((prefix_len[s] + lengths[s] for s in range(n)), default=0),
         num_rows=padded[-1],
+        slot_multiple=math.gcd(*(padded[s + 1] - padded[s] for s in range(n))),
         num_positions=max((prefix_len[s] + padded[s + 1] - padded[s] for s in range(n)), default=0),
         start_positions=torch.tensor(prefix_len, dtype=torch.int32, device=device),
         forks=tuple(

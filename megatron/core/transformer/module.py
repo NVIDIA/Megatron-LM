@@ -105,6 +105,13 @@ class MegatronModule(torch.nn.Module):
         config (TransformerConfig): Transformer config
     """
 
+    # Whether this module runs a shared-prefix batch when another module hands it one: a core
+    # attention module its gathered call, a custom hybrid layer the pack
+    # (docs/developer/shared_prefix.md). A module that does sets it.
+    supports_shared_prefix: bool = False
+    # Set by check_shared_prefix_support once this module has passed it.
+    shared_prefix_support_checked: bool = False
+
     # def __init__(self, config: TransformerConfig, share_word_embeddings=True):
     def __init__(self, config: TransformerConfig):
         super().__init__()
@@ -138,6 +145,13 @@ class MegatronModule(torch.nn.Module):
         that cache values derived from parameters can override this method; the refit
         receiver calls it after all parameter and buffer transfers have completed.
         """
+
+    def shared_prefix_unsupported(self) -> list[str]:
+        """What keeps this module, as built, from running a shared-prefix batch
+        (docs/developer/shared_prefix.md): the settings of its config and of its submodules
+        that are not exact on reused rows. `check_shared_prefix_support` collects these when a
+        run is set up. A module without such a setting has none."""
+        return []
 
     def state_dict_for_save_checkpoint(self, prefix: str = '', keep_vars: bool = False):
         """Override state dict for saving checkpoints Use this function to override the

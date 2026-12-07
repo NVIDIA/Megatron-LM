@@ -24,6 +24,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
+from megatron.core.shared_prefix import ensure_shared_prefix_support
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
@@ -831,6 +832,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             self.preprocess_for_paged_stash()
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        # A model that no producer checked is checked on its first shared-prefix batch.
+        ensure_shared_prefix_support(self, packed_seq_params)
         check_shared_prefix_mtp(packed_seq_params, self.config)
         if inference_context is not None:
             require_flat(packed_seq_params, "inference")
