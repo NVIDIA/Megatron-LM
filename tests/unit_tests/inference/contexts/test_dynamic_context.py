@@ -4695,7 +4695,9 @@ class TestDynamicContext:
     def _context_with_full_pool_and_paused_requests(self, chunked_prefill_block_count):
         """Two paused requests own two full blocks each and need a third; both fit the
         retention budget. Optionally an active chunked prefill request (row 2) owns the rest of
-        the pool; otherwise those blocks are allocated to nothing a test frees."""
+        the pool; otherwise those blocks are allocated to nothing a test frees. Chunked prefill
+        is enabled, as a mid-prompt chunked prefill request requires (and max_sequence_length
+        exceeds max_tokens)."""
         ctx = self._get_dynamic_context(
             params_dtype=torch.float32,
             num_layers=2,
@@ -4705,6 +4707,7 @@ class TestDynamicContext:
             buffer_size_gb=0.01,
             block_size_tokens=16,
             max_tokens=64,
+            enable_chunked_prefill=True,
             paused_buffer_size_gb=0.0,
             max_requests=8,
         )
