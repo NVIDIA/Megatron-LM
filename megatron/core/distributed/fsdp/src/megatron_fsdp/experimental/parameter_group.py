@@ -24,7 +24,7 @@ import torch
 import torch.distributed._symmetric_memory as symm_mem
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Partial, Replicate
+from torch.distributed.tensor import DTensor, Partial, Replicate
 from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
@@ -435,7 +435,7 @@ class FsdpParameterGroup:
             setattr(parameter, _CONTAINING_PARAMETER_GROUP_ATTR, ref(self))
 
             sharded_parameter = nn.Parameter(
-                self.main_weight.get_dtensor(index), requires_grad=parameter.requires_grad
+                self.main_weight.get_tensor_view(index), requires_grad=parameter.requires_grad
             )
             copy_parameter_attributes(parameter, sharded_parameter)
             if main_grad_dtype:
@@ -834,7 +834,7 @@ class FsdpParameterGroup:
         """Attach the optimizer's gradient views to the sharded parameters."""
         assert self.pre_optimizer_main_grad is not None
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            fsdp_parameter.sharded.grad = self.pre_optimizer_main_grad.get_dtensor(index)
+            fsdp_parameter.sharded.grad = self.pre_optimizer_main_grad.get_tensor_view(index)
 
 
 def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGroup | None:
@@ -845,3 +845,16 @@ def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGrou
     if parameter_group_ref is None:
         return None
     return parameter_group_ref()
+
+
+def as_dtensor(parameter: nn.Parameter, tensor: torch.Tensor | None = None) -> DTensor:
+    """Wrap a parameter shard or its elementwise state using the owning buffer's layout."""
+    if isinstance(tensor, DTensor):
+        return tensor
+    group = get_containing_parameter_group(parameter)
+    if group is None:
+        raise ValueError("Parameter is not owned by Megatron-FSDP.")
+    index = next(i for i, p in enumerate(group.fsdp_parameters) if p.sharded is parameter)
+    if tensor is not None and tensor.shape != parameter.shape:
+        raise ValueError("Tensor must have the same local shape as its parameter.")
+    return group.main_weight.get_dtensor(index, local_tensor=tensor)

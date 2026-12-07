@@ -429,9 +429,7 @@ def test_fused_expert_ep_overlap_training(process_group_collections, delay_wgrad
     torch.testing.assert_close(actual_losses, reference_losses)
     assert actual.keys() == reference.keys()
     for name, parameter in actual.items():
-        torch.testing.assert_close(
-            parameter.to_local(), reference[name].to_local(), msg=lambda error: f"{name}: {error}"
-        )
+        torch.testing.assert_close(parameter, reference[name], msg=lambda error: f"{name}: {error}")
 
 
 def _sync_model_parameters(reference_model, model):

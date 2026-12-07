@@ -14,12 +14,8 @@
 
 """PyTorch Distributed Checkpoint (DCP) save/load for the experimental Megatron-FSDP path.
 
-After :func:`fully_shard`, a module's parameters rest as ``DTensor`` views over the optimizer
-(``main_weight``) buffers, and the optimizer's ``exp_avg``/``exp_avg_sq`` states are ``DTensor`` s
-on the same device mesh. The standard DCP state-dict helpers
-(:func:`torch.distributed.checkpoint.state_dict.get_model_state_dict` /
-:func:`~torch.distributed.checkpoint.state_dict.get_optimizer_state_dict`) expose those as FQN-keyed
-DTensors and initialize the (empty) optimizer state on load, so we do not reimplement that here.
+Runtime parameters and optimizer state are local tensors. Their owning parameter groups
+provide DTensor views for checkpointing; loaded views are unwrapped before restoring state.
 
 The one Megatron-FSDP-specific step is :func:`attach_uneven_dtensor_metadata`, which describes each
 parameter's true position inside its packed parameter-group buffer. Without it the default planner
@@ -30,18 +26,52 @@ import os
 
 import torch
 import torch.distributed.checkpoint as dcp
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import _CHECKPOINT_PREFIX
 from torch.distributed.checkpoint.state_dict import (
     get_model_state_dict,
     get_optimizer_state_dict,
     set_model_state_dict,
     set_optimizer_state_dict,
 )
+from torch.distributed.tensor import DTensor
+from torch.utils._pytree import tree_map
 
 from .optimizer import init_optimizer_state
-from .parameter_group import sync_model_weights_from_main_weights
+from .parameter_group import (
+    as_dtensor,
+    get_containing_parameter_group,
+    sync_model_weights_from_main_weights,
+)
 from .uneven_dtensor import attach_uneven_dtensor_metadata
 
 __all__ = ["save_checkpoint", "load_checkpoint"]
+
+
+def wrap_checkpoint_state(model: torch.nn.Module, state_dict: dict, prefix: str = "") -> None:
+    """Wrap local model or FQN-keyed optimizer state without modifying runtime tensors."""
+    for name, parameter in model.named_parameters(remove_duplicate=False):
+        if get_containing_parameter_group(parameter) is None:
+            continue
+        key = prefix + name.replace(_CHECKPOINT_PREFIX, "")
+        if key in state_dict:
+            state_dict[key] = tree_map(
+                lambda value: (
+                    as_dtensor(parameter, value)
+                    if isinstance(value, torch.Tensor) and value.ndim > 0
+                    else value
+                ),
+                state_dict[key],
+            )
+
+
+def unwrap_checkpoint_state(state_dict: dict) -> dict:
+    """Return local state while preserving module version metadata."""
+    result = tree_map(
+        lambda value: value.to_local() if isinstance(value, DTensor) else value, state_dict
+    )
+    if hasattr(state_dict, "_metadata"):
+        result._metadata = state_dict._metadata
+    return result
 
 
 def save_checkpoint(
@@ -56,6 +86,8 @@ def save_checkpoint(
     """
     model_state_dict = get_model_state_dict(model)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
+    wrap_checkpoint_state(model, model_state_dict)
+    wrap_checkpoint_state(model, optimizer_state_dict["state"])
     attach_uneven_dtensor_metadata(model, model_state_dict, optimizer_state_dict)
     dcp.save(
         {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
@@ -69,9 +101,9 @@ def load_checkpoint(
 
     The model and optimizer must already be sharded with the same layout used at save time (the same
     module structure and mesh); DCP reshards the on-disk data to this rank's shards.
-    :func:`~torch.distributed.checkpoint.state_dict.get_optimizer_state_dict` initializes the
-    (empty) optimizer state so DCP has DTensors to load into in place, and the ``set_*`` helpers
-    reinstall the loaded state. Compute weights are then refreshed from the loaded main weights.
+    The optimizer state is initialized and wrapped in DTensor views for DCP to load into in place.
+    The ``set_*`` helpers reinstall local tensors, then compute weights are refreshed from the
+    loaded main weights.
 
     Args:
         model: A module tree sharded with :func:`fully_shard`, whose weights receive the load.
@@ -81,10 +113,12 @@ def load_checkpoint(
     init_optimizer_state(optimizer)
     model_state_dict = get_model_state_dict(model)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
+    wrap_checkpoint_state(model, model_state_dict)
+    wrap_checkpoint_state(model, optimizer_state_dict["state"])
     attach_uneven_dtensor_metadata(model, model_state_dict, optimizer_state_dict)
     dcp.load(
         {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
     )
-    set_model_state_dict(model, model_state_dict)
-    set_optimizer_state_dict(model, optimizer, optimizer_state_dict)
+    set_model_state_dict(model, unwrap_checkpoint_state(model_state_dict))
+    set_optimizer_state_dict(model, optimizer, unwrap_checkpoint_state(optimizer_state_dict))
     sync_model_weights_from_main_weights(model.parameters())

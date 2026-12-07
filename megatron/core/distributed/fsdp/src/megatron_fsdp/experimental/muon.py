@@ -6,11 +6,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cached_property
-from typing import Any, cast
+from typing import Any
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
 
 try:
     import emerging_optimizers  # pylint: disable=unused-import
@@ -242,7 +241,7 @@ class FsdpMuon(Muon):
     This optimizer updates only the main weights. Wrap it with ``fully_shard_optimizer``, using
     ``precision_aware=True`` because it casts gradients itself, or with an MCore
     ``FullyShardedOptimizer`` to refresh the FSDP model weights after each step.
-    Momentum is initialized lazily as DTensors in the standard optimizer state.
+    Momentum is initialized lazily as local tensors in the standard optimizer state.
 
     Limitations:
         - Non-2D parameters are skipped. Use a separate optimizer for them and for
@@ -355,15 +354,15 @@ class FsdpMuon(Muon):
             grads: list[torch.Tensor] = []
             local_inputs: list[torch.Tensor] = []
             for i in indices:
-                param: DTensor = cast(DTensor, fsdp_group.fsdp_parameters[i].sharded)
-                assert isinstance(param.grad, DTensor)
+                param = fsdp_group.fsdp_parameters[i].sharded
+                assert param.grad is not None
                 state: dict[str, Any] = self.state[param]
                 if not state:
                     state["momentum_buffer"] = torch.zeros_like(param)
-                momentum: torch.Tensor = state["momentum_buffer"].to_local()
+                momentum: torch.Tensor = state["momentum_buffer"]
                 momenta.append(momentum)
-                grads.append(param.grad.to_local().to(momentum.dtype))
-                weights.append(param.to_local())
+                grads.append(param.grad.to(momentum.dtype))
+                weights.append(param)
                 local_inputs.append(momentum_inputs.get_tensor_view(i))
             # Match EO's decay before momentum without calling its private helper.
             weight_decay: float = group["weight_decay"]
@@ -417,10 +416,10 @@ class FsdpMuon(Muon):
         fsdp_group = assignment.fsdp_group
         buffer: DBuffer = fsdp_group.main_weight
         for i, group_index in assignment.tensor_to_optimizer_group_index.items():
-            param: DTensor = cast(DTensor, fsdp_group.fsdp_parameters[i].sharded)
+            param = fsdp_group.fsdp_parameters[i].sharded
             if param.grad is None:
                 continue
-            weight: torch.Tensor = param.to_local()
+            weight: torch.Tensor = param
             if i in full_updates:
                 # Scatter writes only remote-owned shards; owners keep their full result.
                 offset: int = max(buffer.offset - buffer.layout.get_tensor_range(i).start, 0)

@@ -44,6 +44,9 @@ from megatron.core.dist_checkpointing.strategies.torch import (
     TorchDistLoadShardedStrategy,
     TorchDistSaveShardedStrategy,
 )
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.checkpoint import (
+    wrap_checkpoint_state,
+)
 from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
 from megatron.core.optimizer import DistributedOptimizer
 from megatron.core.optimizer.distrib_optimizer import get_legacy_grad_dtypes
@@ -1931,7 +1934,8 @@ def generate_state_dict(
     checkpoint section: the format shapes the template, and all three are recorded in the
     persisted arguments.
     """
-    checkpoint = get_run_config().checkpoint
+    cfg = get_run_config()
+    checkpoint = cfg.checkpoint
     if ckpt_format is None:
         ckpt_format = checkpoint.ckpt_format
     saved_policy = dict(ckpt_format=ckpt_format, save=save, verify_integrity=verify_integrity)
@@ -1951,7 +1955,6 @@ def generate_state_dict(
         state_dict['args'].padded_vocab_size = get_run_config().tokenizer.padded_vocab_size
     state_dict['checkpoint_version'] = 3.1
     if ckpt_format == 'torch_dist':
-        cfg = get_run_config()
         # Launch topology is runtime metadata, not user configuration. RNG/rerun
         # restoration needs it even when the checkpoint has no CLI namespace.
         # Other formats do not consume this metadata; adding it to their strict
@@ -1985,6 +1988,12 @@ def generate_state_dict(
             )
         else:  # torch, torch_dcp, fsdp_dtensor
             model_sd = model[i].state_dict_for_save_checkpoint()
+            if (
+                isinstance(cfg, PretrainConfigContainer)
+                and cfg.ddp.use_megatron_fsdp
+                and cfg.ddp.megatron_fsdp_version == 2
+            ):
+                wrap_checkpoint_state(model[i], model_sd)
 
         state_dict[key] = model_sd
 

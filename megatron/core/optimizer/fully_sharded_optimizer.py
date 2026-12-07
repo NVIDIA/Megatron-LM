@@ -11,7 +11,10 @@ from torch.distributed.tensor import DTensor, Shard
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..dist_checkpointing.mapping import ShardedStateDict
 from ..distributed.fsdp.src.megatron_fsdp.experimental import init_optimizer_state
+from ..distributed.fsdp.src.megatron_fsdp.experimental.checkpoint import unwrap_checkpoint_state
 from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+    as_dtensor,
+    get_containing_parameter_group,
     sync_model_weights_from_main_weights,
 )
 from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
@@ -23,20 +26,13 @@ from .optimizer_config import OptimizerConfig
 from .param_norm_constraints import get_param_norm_recipe
 
 
-def count_replication(tensor: DTensor) -> int:
-    """Return how many ranks hold an identical copy of ``tensor``'s local shard.
-
-    A sharded mesh axis holds disjoint pieces that must all be counted; a replicated
-    axis holds identical copies that must be counted once, so a gradient statistic
-    summed over the grad-stats group has to divide by this.
-
-    MFSDP v2 gradients are always DTensors, so this takes one rather than accepting
-    a plain tensor and guessing a layout for it.
-    """
+def count_replication(parameter: torch.nn.Parameter) -> int:
+    """Count replicas of the parameter's finalized gradient using its owning buffer."""
+    buffer = get_containing_parameter_group(parameter).pre_optimizer_main_grad
     replication = 1
-    for axis, placement in enumerate(tensor.placements):
+    for axis, placement in enumerate(buffer.placements):
         if placement.is_replicate():
-            replication *= tensor.device_mesh.size(axis)
+            replication *= buffer.mesh.size(axis)
         elif placement.is_partial():
             raise RuntimeError(
                 "MFSDP v2 gradient is still Partial when gradient statistics are taken; "
@@ -55,7 +51,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
     MFSDP-specific storage operations explicit.
     """
 
-    # DTensor replication must be counted by this wrapper even when chained
+    # Gradient replication must be counted by this wrapper even when chained
     # optimizers share the same final reduction group.
     requires_individual_grad_stats = True
 
@@ -179,10 +175,10 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             fqn: sorted(key for key, value in state.items() if isinstance(value, DTensor))
             for fqn, state in state_by_fqn.items()
         }
-        parameters_by_mesh: dict[DeviceMesh, list[DTensor]] = {}
+        parameters_by_mesh: dict[DeviceMesh, list[torch.nn.Parameter]] = {}
         for param in self._param_to_fqn:
-            if isinstance(param, DTensor):
-                parameters_by_mesh.setdefault(param.device_mesh, []).append(param)
+            mesh = get_containing_parameter_group(param).main_weight.mesh
+            parameters_by_mesh.setdefault(mesh, []).append(param)
 
         # Keep collectives on overlapping dense and expert-DP meshes in a common order.
         for mesh in sorted(
@@ -195,7 +191,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
                 {
                     axis
                     for param in parameters
-                    for axis, placement in enumerate(param.placements)
+                    for axis, placement in enumerate(
+                        get_containing_parameter_group(param).main_weight.placements
+                    )
                     if isinstance(placement, Shard) and mesh.size(axis) > 1
                 }
             )
@@ -207,7 +205,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             for param in parameters:
                 fqn = self._param_to_fqn[param]
                 if fqn not in state_by_fqn and fqn in mesh_keys:
-                    state_by_fqn[fqn] = {key: torch.zeros_like(param) for key in mesh_keys[fqn]}
+                    state_by_fqn[fqn] = {
+                        key: as_dtensor(param, torch.zeros_like(param)) for key in mesh_keys[fqn]
+                    }
 
     def _param_groups_from_group_meta(
         self, param_to_group_meta: dict[str, Any]
@@ -251,7 +251,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         """Load optimizer state produced by :meth:`sharded_state_dict`.
 
         By the time this runs DCP has already written the checkpoint's tensors into the
-        resting optimizer-state DTensors in place, since ``sharded_state_dict(is_loading=True)``
+        DTensor views of the local optimizer state, since ``sharded_state_dict(is_loading=True)``
         exposed them as the load destinations. What is left is to restore the param-group
         hyperparameters (including the group-level ``step``) and re-bind the FQN-keyed state
         to the current parameters, mirroring the Megatron-FSDP branch of
@@ -264,7 +264,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             for fqn in group["params"]:
                 if fqn in state_dict["state"]:
                     state[fqn] = state_dict["state"][fqn]
-        self.optimizer.load_state_dict({"state": state, "param_groups": param_groups})
+        self.optimizer.load_state_dict(
+            {"state": unwrap_checkpoint_state(state), "param_groups": param_groups}
+        )
 
     @override
     def sharded_state_dict(
@@ -301,7 +303,14 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             init_optimizer_state(self.optimizer)
 
         state_by_fqn = {
-            self._param_to_fqn[param]: param_state
+            self._param_to_fqn[param]: {
+                key: (
+                    as_dtensor(param, value)
+                    if isinstance(value, torch.Tensor) and value.ndim > 0
+                    else value
+                )
+                for key, value in param_state.items()
+            }
             for param, param_state in self.optimizer.state.items()
         }
         if not is_te_min_version("2.18.0"):
@@ -310,12 +319,12 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
 
     @override
     def get_grad_norm(self):
-        """Compute the global gradient L2 norm from each gradient's own DTensor layout.
+        """Compute the global gradient L2 norm from each owning buffer's layout.
 
-        MFSDP v2 gradients are DTensors that record how they are distributed, and the
+        MFSDP v2 buffers record how gradients are distributed, and the
         dense and expert gradients do not share a device mesh: with EP=2 over eight
         ranks the dense gradients live on all eight while the expert gradients live on
-        the four-rank expert-DP stripe. Reading the layout off each gradient keeps the
+        the four-rank expert-DP stripe. Reading each owning buffer's layout keeps the
         norm correct without assuming a single mesh for all of them.
 
         Each rank contributes ``||local||^2`` divided by the product of its replicated
@@ -324,10 +333,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         over the grad-stats group is then exact, because every shard is held by exactly
         one rank in that group.
 
-        ``get_grad_norm_fp32`` cannot do this: ``get_main_grads_for_grad_norm``
-        replaces each DTensor with ``grad._local_tensor`` before it runs, so
-        ``get_data_parallel_group_if_dtensor`` always sees plain tensors, returns None,
-        and the layout is gone by the time the norm is taken.
+        ``get_grad_norm_fp32`` cannot recover these layouts from plain local tensors.
         """
         return self._get_grad_norm(self.get_parameters())
 
@@ -353,8 +359,8 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             grad = parameter.grad
             if grad is None:
                 continue
-            replication = count_replication(grad)
-            local_grad = grad.to_local()
+            replication = count_replication(parameter)
+            local_grad = grad
             if local_grad.numel() > 0:
                 total_norm_squared += local_grad.float().pow(2).sum() / replication
 
@@ -367,7 +373,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
 
     @override
     def count_zeros(self) -> float:
-        """Count zero gradient entries from each gradient's own DTensor layout.
+        """Count zero gradient entries using each owning buffer's layout.
 
         ``count_zeros_fp32`` has the same single-mesh assumption as the grad-norm path,
         and additionally rejects the combination of a Megatron-FSDP parameter with a
@@ -380,8 +386,8 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             grad = parameter.grad
             if grad is None:
                 continue
-            replication = count_replication(grad)
-            local_grad = grad.to_local()
+            replication = count_replication(parameter)
+            local_grad = grad
             if local_grad.numel() > 0:
                 zeros = local_grad.numel() - torch.count_nonzero(local_grad)
                 total_zeros += zeros.float() / replication
