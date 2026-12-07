@@ -95,7 +95,9 @@ class TestGradNormAndClip:
         group = torch.distributed.group.WORLD
         mesh = DeviceMesh.from_group(group, "cuda")
         params = []
-        for local_grad in _grads(num=16):
+        for index, local_grad in enumerate(_grads(num=16)):
+            if index % 2:
+                local_grad = local_grad.to(torch.bfloat16)
             grad = DTensor.from_local(local_grad, mesh, [Shard(0)])
             param = torch.nn.Parameter(torch.zeros_like(grad))
             param.grad = grad
@@ -115,7 +117,11 @@ class TestGradNormAndClip:
             contention=True,
             what="FullyShardedOptimizer.get_grad_norm",
         )
-        assert applier.call_count == replays
+        batch_dtypes = [{grad.dtype for grad in call.args[2][0]} for call in applier.call_args_list]
+        expected_batch_dtypes = [{torch.float32}]
+        if fully_sharded_optimizer.USING_TE_MULTI_TENSOR:
+            expected_batch_dtypes.append({torch.bfloat16})
+        assert batch_dtypes == expected_batch_dtypes * replays
 
     def test_clip_grad_by_total_norm_replays(self):
         seeded()

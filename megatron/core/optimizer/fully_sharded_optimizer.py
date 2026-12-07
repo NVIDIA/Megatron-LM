@@ -17,7 +17,7 @@ from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
 from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from ..transformer.module import MegatronModule
 from ..utils import is_te_min_version, local_multi_tensor_l2_norm
-from .clip_grads import l2_norm_impl, multi_tensor_applier
+from .clip_grads import USING_TE_MULTI_TENSOR, l2_norm_impl, multi_tensor_applier
 from .grad_scaler import MegatronGradScaler
 from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
 from .optimizer_config import OptimizerConfig
@@ -352,8 +352,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         - A native TE or Apex multi-tensor L2 kernel is available.
         - Its replica factor is one, since the fused kernel returns one unweighted norm
           for the batch and cannot divide each shard's squared contribution separately.
-        - Its dtype is FP32. The kernel dispatches on the first tensor's dtype, so the
-          entire batch must have the same dtype.
+        - Its dtype is FP32, or BF16 with TE. The kernel dispatches on the first tensor's
+          dtype, so each dtype gets a separate batch. Both accumulate in FP32.
+          Older Apex L2 kernels lack BF16 support.
         - It is on the accumulator's CUDA device, so the batch uses one device.
         - It is contiguous, so the kernel can read the existing storage directly.
         - Its element count fits in a signed 32-bit integer for older TE and Apex kernels.
@@ -365,7 +366,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             (), dtype=torch.float32, device=torch.cuda.current_device()
         )
         use_fused_norm = l2_norm_impl is not local_multi_tensor_l2_norm
-        fused_grads = []
+        fused_grads_by_dtype: dict[torch.dtype, list[torch.Tensor]] = {torch.float32: []}
+        if USING_TE_MULTI_TENSOR:
+            fused_grads_by_dtype[torch.bfloat16] = []
         for parameter in parameters:
             # MFSDP v2 reduces into parameter.grad; it never populates decoupled_grad,
             # which is a v1 param-and-grad-buffer concept.
@@ -377,21 +380,24 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             numel = local_grad.numel()
             if not numel:
                 continue
+            fused_batch = fused_grads_by_dtype.get(local_grad.dtype)
             if (
                 use_fused_norm
                 and replication == 1
-                and local_grad.dtype == torch.float32
+                and fused_batch is not None
                 and local_grad.device == total_norm_squared.device
                 and local_grad.is_contiguous()
                 and numel < 2**31
             ):
-                fused_grads.append(local_grad)
+                fused_batch.append(local_grad)
             else:
                 total_norm_squared += local_grad.float().pow(2).sum() / replication
 
-        if fused_grads:
+        for fused_batch in fused_grads_by_dtype.values():
+            if not fused_batch:
+                continue
             overflow = torch.zeros(1, dtype=torch.int32, device=total_norm_squared.device)
-            local_norm, _ = multi_tensor_applier(l2_norm_impl, overflow, [fused_grads], False)
+            local_norm, _ = multi_tensor_applier(l2_norm_impl, overflow, [fused_batch], False)
             total_norm_squared += local_norm.reshape(()).square()
 
         torch.distributed.all_reduce(

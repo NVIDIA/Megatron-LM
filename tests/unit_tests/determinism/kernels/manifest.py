@@ -866,8 +866,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_optimizer_kernels.py",),
         kind="dispatch",
         notes="FullyShardedOptimizer.get_grad_norm dispatches TE or Apex multi-tensor L2 for "
-        "contiguous unreplicated FP32 shards. The native reduction and global norm are replayed "
-        "under side-stream contention.",
+        "contiguous unreplicated FP32 shards. TE dispatches BF16 shards in a separate batch. "
+        "The native reductions and global norm are replayed under side-stream contention.",
     ),
     KernelEntry(
         name="param_norm_constraints",

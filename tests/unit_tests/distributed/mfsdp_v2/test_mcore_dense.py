@@ -965,12 +965,20 @@ def test_gradient_clipping_reaches_global_norm(
 
 
 @pytest.mark.parametrize(
-    "shard_value", [2.0, float("inf"), float("nan")], ids=["finite", "inf", "nan"]
+    ("fp32_value", "bf16_value"),
+    [
+        (2.0, 5.0),
+        (float("inf"), 5.0),
+        (float("nan"), 5.0),
+        (2.0, float("inf")),
+        (2.0, float("nan")),
+    ],
+    ids=["finite", "fp32-inf", "fp32-nan", "bf16-inf", "bf16-nan"],
 )
 def test_fused_grad_norm_with_mixed_shard_layouts(
-    process_group_collection, monkeypatch, shard_value
+    process_group_collection, monkeypatch, fp32_value, bf16_value
 ):
-    """Fuse contiguous FP32 shards and preserve the norm's fallback contributions."""
+    """Fuse unreplicated FP32 and BF16 shards in homogeneous batches."""
     world_size = dist.get_world_size()
     if world_size < 2:
         pytest.skip("The test requires multiple ranks to exercise replica weighting.")
@@ -978,16 +986,19 @@ def test_fused_grad_norm_with_mixed_shard_layouts(
         pytest.skip("The test requires a native multi-tensor L2 backend.")
 
     mesh = init_device_mesh("cuda", (world_size,))
-    fused_grads = [
-        torch.full((4,), shard_value, device="cuda"),
-        torch.full((5,), 3.0, device="cuda"),
+    fp32_grads = [torch.full((4,), fp32_value, device="cuda"), torch.full((5,), 3.0, device="cuda")]
+    bf16_grads = [
+        torch.full((3,), bf16_value, dtype=torch.bfloat16, device="cuda"),
+        torch.full((7,), 7.0, dtype=torch.bfloat16, device="cuda"),
     ]
     local_grads = [
-        (fused_grads[0], Shard(0)),
+        (fp32_grads[0], Shard(0)),
         (torch.full((3,), 4.0, device="cuda"), Replicate()),
-        (torch.full((3,), 5.0, dtype=torch.bfloat16, device="cuda"), Shard(0)),
+        (bf16_grads[0], Shard(0)),
+        (torch.full((2,), 8.0, dtype=torch.float16, device="cuda"), Shard(0)),
         (torch.full((8,), 6.0, device="cuda")[::2], Shard(0)),
-        (fused_grads[1], Shard(0)),
+        (fp32_grads[1], Shard(0)),
+        (bf16_grads[1], Shard(0)),
     ]
     parameters = []
     for local_grad, placement in local_grads:
@@ -1010,10 +1021,16 @@ def test_fused_grad_norm_with_mixed_shard_layouts(
     monkeypatch.setattr(fully_sharded_optimizer, "multi_tensor_applier", record_applier)
     norm = optimizer.get_grad_norm()
 
-    expected_squared = (4 * shard_value**2 + 5 * 3**2 + 3 * 5**2 + 4 * 6**2) * world_size + 3 * 4**2
+    sharded_squared = (
+        4 * fp32_value**2 + 5 * 3**2 + 3 * bf16_value**2 + 7 * 7**2 + 2 * 8**2 + 4 * 6**2
+    )
+    expected_squared = sharded_squared * world_size + 3 * 4**2
     expected = torch.tensor(expected_squared, dtype=torch.float32, device="cuda").sqrt()
     torch.testing.assert_close(norm, expected, equal_nan=True)
-    assert fused_batches == [[grad.data_ptr() for grad in fused_grads]]
+    expected_batches = [fp32_grads]
+    if fully_sharded_optimizer.USING_TE_MULTI_TENSOR:
+        expected_batches.append(bf16_grads)
+    assert fused_batches == [[grad.data_ptr() for grad in batch] for batch in expected_batches]
 
 
 def test_transformer_layer_weights_released_before_final_callback(process_group_collection):

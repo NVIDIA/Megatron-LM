@@ -7,6 +7,7 @@ from typing import List, Optional, Union
 import torch
 from torch import inf
 
+USING_TE_MULTI_TENSOR = False
 try:
     from transformer_engine.pytorch.optimizers import (
         multi_tensor_applier,
@@ -15,6 +16,7 @@ try:
         multi_tensor_scale_tensor,
     )
 
+    USING_TE_MULTI_TENSOR = True
     l2_norm_impl = multi_tensor_l2norm
     multi_tensor_scale_impl = multi_tensor_scale
     multi_tensor_scale_tensor_impl = multi_tensor_scale_tensor
