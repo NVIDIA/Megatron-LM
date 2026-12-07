@@ -46,15 +46,17 @@ __all__ = ["save_checkpoint", "load_checkpoint"]
 
 
 def wrap_checkpoint_state(
-    model_state_dict: dict, optimizer_state_dict: dict | None = None, *, keep_vars: bool = False
+    model_state_dict: dict, optimizer_state_dict: dict | None = None
 ) -> None:
-    """Prepare DTensor views for DCP from a model state dict taken with ``keep_vars=True``."""
+    """Prepare detached DTensor views for DCP from state collected with ``keep_vars=True``."""
     for key, parameter in model_state_dict.items():
-        if isinstance(parameter, torch.Tensor) and not keep_vars:
-            model_state_dict[key] = parameter.detach()
+        if not isinstance(parameter, torch.Tensor):
+            continue
+        local_tensor = parameter.detach()
+        model_state_dict[key] = local_tensor
         if get_containing_parameter_group(parameter) is None:
             continue
-        model_state_dict[key] = as_dtensor(parameter, model_state_dict[key])
+        model_state_dict[key] = as_dtensor(parameter, local_tensor)
         if optimizer_state_dict is not None and key in optimizer_state_dict["state"]:
             optimizer_state_dict["state"][key] = tree_map(
                 lambda value: (
