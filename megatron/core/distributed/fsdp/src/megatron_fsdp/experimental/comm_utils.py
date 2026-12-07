@@ -102,7 +102,7 @@ def _has_full_lsa_coverage(handle) -> bool:
     return peers is not None and len(peers) == handle.world_size and all(peers)
 
 
-def allgather_uneven_staged(
+def _allgather_uneven_staged(
     shard: torch.Tensor, peer_chunks: list[torch.Tensor], group: dist.ProcessGroup
 ) -> None:
     """Gather uneven shards into ``peer_chunks`` through a regular padded NCCL temporary buffer.
@@ -141,13 +141,13 @@ def uneven_allgather_to_symmetric_peers(
 
     - ``_multicast_to_peers``: one write to the NVLS multicast address reaches every peer.
     - ``_copy_to_peers``: one write into each peer's buffer, without NVLS multicast.
-    - ``allgather_uneven_staged``: padded NCCL all-gather into ``peer_chunks()``, for groups
+    - ``_allgather_uneven_staged``: padded NCCL all-gather into ``peer_chunks()``, for groups
       not fully LSA-accessible, e.g. spanning NVLink domains. Only this path calls
       ``peer_chunks``.
     """
     handle = symm_mem.rendezvous(out, group=group.group_name)
     if not _has_full_lsa_coverage(handle):
-        allgather_uneven_staged(shard, peer_chunks(), group)
+        _allgather_uneven_staged(shard, peer_chunks(), group)
         return
     handle.barrier(channel=0)
     # Multicast sends the shard once whatever the group size, but multicast_ptr is null

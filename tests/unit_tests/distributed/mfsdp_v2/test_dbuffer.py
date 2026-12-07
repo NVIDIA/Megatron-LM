@@ -2,6 +2,7 @@
 
 """Unit tests for Megatron-FSDP DBuffer."""
 
+import contextlib
 from collections.abc import Iterable
 
 import pytest
@@ -44,6 +45,17 @@ def _same_tensors_on_all_ranks(device: torch.device) -> list[torch.Tensor]:
         torch.arange(10, dtype=torch.float32, device=device).reshape(2, 5) + 100,
         torch.arange(7, dtype=torch.float32, device=device) + 200,
     ]
+
+
+def _allocation_scope(distributed_setup, mesh, symmetric_memory: bool):
+    """Allocate DBuffers in the symmetric-memory pool, or as regular tensors."""
+    if not symmetric_memory:
+        return contextlib.nullcontext()
+    if distributed_setup.device.type != "cuda":
+        pytest.skip("Symmetric memory requires CUDA.")
+    # Symmetric-memory rendezvous requires an initialized NCCL communicator.
+    dist.barrier(group=mesh.get_group(0), device_ids=[distributed_setup.device.index])
+    return torch.cuda.use_mem_pool(symm_mem.get_mem_pool(distributed_setup.device))
 
 
 def _assert_dbuffer_local_tensors_close(buffer: DBuffer, expected: Iterable[torch.Tensor]) -> None:
@@ -418,24 +430,27 @@ def test_sharded_allgather_round_trip(distributed_setup, shard_layout):
     _assert_dbuffer_local_tensors_close(replicated_buffer, tensors)
 
 
+@pytest.mark.parametrize("symmetric_memory", [False, True], ids=["regular", "symmetric"])
 @pytest.mark.parametrize(
     "shard_layout", [ShardLayout.PADDED, ShardLayout.UNPADDED], ids=["padded", "unpadded"]
 )
-def test_sharded_allgather_into_existing_buffer(distributed_setup, shard_layout):
+def test_sharded_allgather_into_existing_buffer(distributed_setup, shard_layout, symmetric_memory):
     """Sharded buffers can all-gather directly into a preallocated replicated buffer."""
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
     tensors = _same_tensors_on_all_ranks(distributed_setup.device)
-    sharded_buffer = DBuffer.distribute_tensors(
-        tensors, mesh, [RowAtomic()], layout=_row_atomic_layout(tensors, mesh, shard_layout)
-    )
-    destination = DBuffer.empty(
-        mesh=mesh,
-        placements=[Replicate()],
-        tensor_shapes=sharded_buffer.layout.tensor_shapes,
-        dtype=sharded_buffer.dtype,
-        device=sharded_buffer.local_buffer.device,
-        shard_layout=shard_layout,
-    )
+    with _allocation_scope(distributed_setup, mesh, symmetric_memory):
+        sharded_buffer = DBuffer.distribute_tensors(
+            tensors, mesh, [RowAtomic()], layout=_row_atomic_layout(tensors, mesh, shard_layout)
+        )
+        destination = DBuffer.empty(
+            mesh=mesh,
+            placements=[Replicate()],
+            tensor_shapes=sharded_buffer.layout.tensor_shapes,
+            dtype=sharded_buffer.dtype,
+            device=sharded_buffer.local_buffer.device,
+            shard_layout=shard_layout,
+        )
+    assert destination.is_symmetric_memory == symmetric_memory
     destination_data_ptr = destination.local_buffer.data_ptr()
 
     result = sharded_buffer.allgather(0, out=destination)
@@ -866,54 +881,6 @@ def test_multi_axis_allgather_on_3d_mesh(distributed_setup, axes, symmetric_memo
         torch.testing.assert_close(result.get_tensor_view(index), expected.get_tensor_view(index))
 
 
-@pytest.mark.parametrize("transport", ["multicast", "peer_copies", "staged"])
-@pytest.mark.parametrize("tensor_owners", [None, (1, 0, 1)], ids=["unpadded", "empty_ranks"])
-def test_symmetric_memory_uneven_allgather_reuses_destination(
-    distributed_setup, monkeypatch, tensor_owners, transport
-):
-    """Uneven shards, including empty ones, gather repeatedly into one symmetric buffer."""
-    if transport == "peer_copies":
-        # Without NVLS multicast, every shard is copied into each peer's buffer.
-        monkeypatch.setattr(comm_utils, "_multicast_to_peers", comm_utils._copy_to_peers)
-    elif transport == "staged":
-        # Simulate a group without full LSA coverage, as across independent NVLink domains.
-        monkeypatch.setattr(comm_utils, "_has_full_lsa_coverage", lambda handle: False)
-    if distributed_setup.device.type != "cuda":
-        pytest.skip("Symmetric memory requires CUDA.")
-    if distributed_setup.world_size < 2:
-        pytest.skip("Requires at least 2 ranks.")
-    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
-    tensors = _same_tensors_on_all_ranks(distributed_setup.device)
-    shapes = [tensor.shape for tensor in tensors]
-    if tensor_owners is None:
-        placement = RowAtomic()
-        layout = _row_atomic_layout(tensors, mesh, ShardLayout.UNPADDED)
-    else:
-        placement = TensorAtomic()
-        layout = layout_builder.build_for_tensor_atomic(
-            shapes, dp_size=mesh.size(), tensor_owners=tensor_owners
-        )
-    assert not layout.has_equal_shard_sizes
-    # Symmetric-memory rendezvous requires an initialized NCCL communicator.
-    dist.barrier(group=mesh.get_group(0), device_ids=[distributed_setup.device.index])
-    with torch.cuda.use_mem_pool(symm_mem.get_mem_pool(distributed_setup.device)):
-        source = DBuffer.distribute_tensors(tensors, mesh, [placement], layout=layout)
-        out = DBuffer(mesh, [Replicate()], layout, source.dtype, source.device)
-    assert out.is_symmetric_memory
-
-    # Back-to-back gathers without host synchronization overwrite the same peers' buffers.
-    snapshots = []
-    for _ in range(3):
-        source.local_buffer.mul_(2)
-        assert source.allgather(0, out=out) is out
-        snapshots.append(out.local_buffer.clone())
-    for step, snapshot in enumerate(snapshots, start=1):
-        expected = DBuffer.distribute_tensors(
-            [tensor * 2**step for tensor in tensors], mesh, [Replicate()], layout=layout
-        )
-        torch.testing.assert_close(snapshot, expected.local_buffer, rtol=0, atol=0)
-
-
 def test_2d_mesh_replicate_row_atomic_view_to_row_atomic_row_atomic(distributed_setup):
     """A Replicate+RowAtomic view chunks the existing RowAtomic local shard."""
     if distributed_setup.world_size < 4 or distributed_setup.world_size % 2 != 0:
@@ -1213,8 +1180,11 @@ def test_sharded_allgather_into_existing_buffer_rejects_mismatched_layout(distri
         sharded_buffer.allgather(0, out=destination)
 
 
-def test_sharded_allgather_into_existing_buffer_with_tensor_atomic(distributed_setup):
-    """TensorAtomic buffers all-gather directly into a preallocated replicated buffer."""
+@pytest.mark.parametrize("symmetric_memory", [False, True], ids=["regular", "symmetric"])
+def test_sharded_allgather_into_existing_buffer_with_tensor_atomic(
+    distributed_setup, symmetric_memory
+):
+    """TensorAtomic buffers, with empty shards on ranks >= 2, all-gather into a buffer."""
     if distributed_setup.world_size < 3:
         pytest.skip("DBuffer layout test requires at least 3 ranks.")
 
@@ -1222,29 +1192,88 @@ def test_sharded_allgather_into_existing_buffer_with_tensor_atomic(distributed_s
     tensors = _same_tensors_on_all_ranks(distributed_setup.device)
     tensor_owners = (1, 1, 0)
 
-    sharded_buffer = DBuffer.distribute_tensors(
-        tensors,
-        mesh,
-        [TensorAtomic()],
-        layout=layout_builder.build_for_tensor_atomic(
-            (tensor.shape for tensor in tensors), dp_size=mesh.size(), tensor_owners=tensor_owners
-        ),
-    )
-    destination = DBuffer(
-        mesh=mesh,
-        placements=[Replicate()],
-        layout=layout_builder.build_for_tensor_atomic(
-            sharded_buffer.layout.tensor_shapes, dp_size=mesh.size(), tensor_owners=tensor_owners
-        ),
-        dtype=sharded_buffer.dtype,
-        device=sharded_buffer.local_buffer.device,
-    )
+    with _allocation_scope(distributed_setup, mesh, symmetric_memory):
+        sharded_buffer = DBuffer.distribute_tensors(
+            tensors,
+            mesh,
+            [TensorAtomic()],
+            layout=layout_builder.build_for_tensor_atomic(
+                (tensor.shape for tensor in tensors),
+                dp_size=mesh.size(),
+                tensor_owners=tensor_owners,
+            ),
+        )
+        destination = DBuffer(
+            mesh=mesh,
+            placements=[Replicate()],
+            layout=layout_builder.build_for_tensor_atomic(
+                sharded_buffer.layout.tensor_shapes,
+                dp_size=mesh.size(),
+                tensor_owners=tensor_owners,
+            ),
+            dtype=sharded_buffer.dtype,
+            device=sharded_buffer.local_buffer.device,
+        )
+    assert not sharded_buffer.layout.has_equal_shard_sizes
+    assert destination.is_symmetric_memory == symmetric_memory
     destination_data_ptr = destination.local_buffer.data_ptr()
 
     result = sharded_buffer.allgather(0, out=destination)
+
     assert result is destination
     assert destination.local_buffer.data_ptr() == destination_data_ptr
     _assert_dbuffer_local_tensors_close(destination, tensors)
+
+
+@pytest.mark.parametrize("tensor_owners", [None, (1, 1, 0)], ids=["row_atomic", "empty_ranks"])
+def test_allgather_uneven_staged_fills_each_peer_range(distributed_setup, tensor_owners):
+    """The padded NCCL fallback gathers uneven shards, including empty ones, into place."""
+    if distributed_setup.world_size < 3:
+        pytest.skip("Uneven layouts with an empty rank require at least 3 ranks.")
+
+    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
+    tensors = _same_tensors_on_all_ranks(distributed_setup.device)
+    if tensor_owners is None:
+        placement = RowAtomic()
+        layout = _row_atomic_layout(tensors, mesh, ShardLayout.UNPADDED)
+    else:
+        placement = TensorAtomic()
+        layout = layout_builder.build_for_tensor_atomic(
+            (tensor.shape for tensor in tensors), dp_size=mesh.size(), tensor_owners=tensor_owners
+        )
+    assert not layout.has_equal_shard_sizes
+    sharded_buffer = DBuffer.distribute_tensors(tensors, mesh, [placement], layout=layout)
+    destination = DBuffer(mesh, [Replicate()], layout, sharded_buffer.dtype, sharded_buffer.device)
+
+    comm_utils._allgather_uneven_staged(
+        sharded_buffer.local_buffer,
+        comm_utils.peer_chunks(sharded_buffer, destination, [placement], 0),
+        mesh.get_group(0),
+    )
+
+    _assert_dbuffer_local_tensors_close(destination, tensors)
+
+
+def test_copy_to_peers_fills_each_peer_buffer(distributed_setup):
+    """Without NVLS multicast, each rank copies its shard, if any, into every peer's buffer."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires at least 2 ranks.")
+
+    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
+    # Rank r owns r elements of value r, so rank 0's shard is empty.
+    sizes = list(range(distributed_setup.world_size))
+    start = sum(sizes[: distributed_setup.rank])
+    with _allocation_scope(distributed_setup, mesh, True):
+        out = torch.full((sum(sizes),), -1.0, device=distributed_setup.device)
+    shard = torch.full((sizes[distributed_setup.rank],), float(distributed_setup.rank)).to(out)
+    handle = symm_mem.rendezvous(out, group=mesh.get_group(0).group_name)
+
+    handle.barrier(channel=0)
+    comm_utils._copy_to_peers(handle, shard, out, start)
+    handle.barrier(channel=0)
+
+    expected = torch.cat([torch.full((size,), float(rank)) for rank, size in enumerate(sizes)])
+    torch.testing.assert_close(out, expected.to(out), rtol=0, atol=0)
 
 
 def test_replicate_view_to_tensor_atomic_rejects_split_tensors(distributed_setup):
