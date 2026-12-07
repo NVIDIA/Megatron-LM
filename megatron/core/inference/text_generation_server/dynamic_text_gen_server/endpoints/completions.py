@@ -5,9 +5,11 @@ import dataclasses
 import logging
 
 from megatron.core.inference.inference_request import prepare_multimodal_data
-from megatron.core.inference.utils import detokenize_tokens
 
-from ..incremental_detokenizer import HuggingFaceFastIncrementalDetokenizer
+from ..incremental_detokenizer import (
+    HuggingFaceFastIncrementalDetokenizer,
+    detokenize_generated_tokens,
+)
 from ..openai_streaming import json_safe_logprobs, json_safe_top_n_logprobs, openai_stream
 from .common import (
     add_moe_routing_to_choice,
@@ -21,6 +23,7 @@ from .common import (
     run_inference,
     sampling_params_for_choice,
     submit_requests,
+    submit_streaming_requests,
     unwrap_batch,
     validate_offload_params,
 )
@@ -90,8 +93,8 @@ def parse_multi_modal_data(req):
 def _completions_logprobs(result, tokenizer, echo):
     """OpenAI text-completion ``logprobs`` block; with ``echo`` the prompt tokens lead.
 
-    Non-finite logprobs are clamped for JSON. The leading ``None`` matches the OpenAI format,
-    where the first token carries no logprob.
+    Non-finite logprobs are clamped for JSON. With ``echo`` the leading ``None`` is the first
+    prompt token, which carries no logprob; each generated token has its own entry.
     """
     generated_tokens = result["generated_tokens"] or []
     generated_log_probs = json_safe_logprobs(result.get("generated_log_probs") or [])
@@ -115,8 +118,8 @@ def _completions_logprobs(result, tokenizer, echo):
         )
     else:
         token_ids = generated_tokens
-        token_logprobs = [None] + generated_log_probs
-        top_logprobs = [None] + generated_top_n_logprobs if generated_top_n_logprobs else None
+        token_logprobs = generated_log_probs
+        top_logprobs = generated_top_n_logprobs if generated_top_n_logprobs else None
 
     tokens = [tokenizer.detokenize([tok]) for tok in token_ids]
     text_offset = []
@@ -133,7 +136,7 @@ def _completions_logprobs(result, tokenizer, echo):
 
 
 def format_completions_response(
-    batch_results, prompts_as_strings, sampling_params, echo, tokenizer
+    batch_results, prompts_as_tokens, prompts_as_strings, sampling_params, echo, tokenizer
 ):
     """Build the OpenAI text-completion body from the finished replies."""
     results, response_uid, response_metadata = unwrap_batch(batch_results)
@@ -143,8 +146,11 @@ def format_completions_response(
     cached_tokens_counts = []
     for request_idx, result in enumerate(results):
         generated_tokens = result.get("generated_tokens") or []
-        full_text = detokenize_tokens(
-            tokenizer, generated_tokens, remove_EOD=not sampling_params.detokenize_stop_sequence
+        full_text = detokenize_generated_tokens(
+            tokenizer,
+            prompts_as_tokens[request_idx],
+            generated_tokens,
+            remove_eos=not sampling_params.detokenize_stop_sequence,
         )
         total_completion_tokens += len(generated_tokens)
         prompt_len = reply_prompt_length(result)
@@ -180,7 +186,9 @@ def format_completions_response(
         add_moe_routing_to_choice(choice_data, result, prompt_len)
         choices.append(choice_data)
 
-    usage = build_usage(prompt_tokens_counts, total_completion_tokens, cached_tokens_counts)
+    usage = build_usage(
+        prompt_tokens_counts, total_completion_tokens, cached_tokens_counts, shared_prompt=False
+    )
     return build_response(response_uid, "text_completion", choices, usage, response_metadata)
 
 
@@ -197,7 +205,7 @@ try:
         tokenizer = current_app.config['tokenizer']
 
         req = await request.get_json(force=True)
-        if req is None:
+        if not isinstance(req, dict):
             return "Invalid or missing JSON body", 400
 
         # Opaque metadata forwarded to the engine's payload stager. Keys starting
@@ -239,15 +247,16 @@ try:
             # Streaming currently supports only Hugging Face fast tokenizers.
             try:
                 incremental_detokenizers = [
-                    HuggingFaceFastIncrementalDetokenizer(tokenizer, prompt_tokens)
+                    HuggingFaceFastIncrementalDetokenizer(
+                        tokenizer,
+                        prompt_tokens,
+                        remove_eos=not sampling_params.detokenize_stop_sequence,
+                    )
                     for prompt_tokens in prompts_as_tokens
                 ]
             except ValueError as error:
                 return str(error), 400
 
-        # TODO: streaming submissions made before a mid-loop failure are not aborted. Their
-        # handles are AsyncStreams, not ids, and they abort through openai_stream's finally,
-        # which never runs because the generator is never started.
         request_ids = []
         tasks = []
         streams = []
@@ -266,15 +275,12 @@ try:
                 for index, prompt_tokens in enumerate(prompts_as_tokens)
             ]
             if stream_requested:
-                streams = [
-                    client.add_request_streaming(
-                        prompt_tokens,
-                        per_request_params,
-                        multi_modal_data=prepared_multimodal_data,
-                        offload_params=offload_params,
-                    )
-                    for prompt_tokens, per_request_params in submissions
-                ]
+                streams = submit_streaming_requests(
+                    client,
+                    submissions,
+                    multi_modal_data=prepared_multimodal_data,
+                    offload_params=offload_params,
+                )
             else:
                 request_ids, tasks = submit_requests(
                     client,
@@ -321,7 +327,12 @@ try:
         # --- 5. Format Response ---
         return jsonify(
             format_completions_response(
-                batch_results, prompts_as_strings, sampling_params, echo, tokenizer
+                batch_results,
+                prompts_as_tokens,
+                prompts_as_strings,
+                sampling_params,
+                echo,
+                tokenizer,
             )
         )
 
