@@ -251,7 +251,7 @@ class MTPControllerMixin:
         under rejection sampling stores q, the backend's filtered distribution (`probs_kernel`,
         the request's temperature / top-k / top-p), in `_mtp_draft_probs[depth]` and samples
         the draft from that stored q, so verification uses exactly the distribution the draft
-        was drawn from. Greedy (top_k == 1) rows draft their argmax in every mode, and an
+        was drawn from. Greedy (`is_greedy`) rows draft their argmax in every mode, and an
         all-greedy batch keeps the plain sampler, so it is bit-identical across modes.
 
         Args:
@@ -263,9 +263,10 @@ class MTPControllerMixin:
             Tensor: `[num_rows]` draft tokens.
         """
         context = self.inference_wrapped_model.inference_context
-        # Pinned CPU metadata: no device sync. An all-greedy (top_k == 1) batch keeps the plain
-        # sampler in every mode, so its drafts are bit-identical across modes.
-        greedy = context.active_request_metadata["top_k"][:num_rows] == 1
+        # Pinned CPU metadata: no device sync. An all-greedy batch keeps the plain sampler in
+        # every mode, so its drafts are bit-identical across modes. Greedy rows are flagged by
+        # `is_greedy`; their top_k / top_p / temperature metadata hold neutral values.
+        greedy = context.active_request_metadata["is_greedy"][:num_rows].bool()
         if num_rows == 0 or bool(greedy.all()):
             return self._sample_from_logits_2d(logits_2d)
         if self._mtp_greedy_drafts():
@@ -323,12 +324,12 @@ class MTPControllerMixin:
         context = self.inference_wrapped_model.inference_context
         start = context.paused_request_count
         request_ids = context.request_ids[start : start + num_decode_requests].tolist()
-        top_k = context.active_request_metadata["top_k"][:num_decode_requests].tolist()
+        is_greedy = context.active_request_metadata["is_greedy"][:num_decode_requests].tolist()
         rows: List[int] = []
         draft_rows: List[int] = []
         plan_imported: Dict[int, Tuple[Tensor, Tensor]] = {}
-        for row, (rid, k) in enumerate(zip(request_ids, top_k)):
-            if k == 1:
+        for row, (rid, greedy) in enumerate(zip(request_ids, is_greedy)):
+            if greedy:
                 continue
             draft_row = row_of_request.get(rid)
             if draft_row is None:

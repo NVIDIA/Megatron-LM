@@ -223,7 +223,7 @@ class FlashInferSampling(Sampling):
             top_k = gpu_view.top_k[token_to_request_index]
             top_p = gpu_view.top_p[token_to_request_index]
 
-        temperature = temperature.clamp(min=MIN_SAMPLING_TEMPERATURE)
+        # Every temperature is positive: greedy requests carry the neutral 1.0.
         # bf16 logits / fp32 temperature promotes to fp32 in one pass.
         probs = torch.softmax(logits / temperature.unsqueeze(1), dim=-1, dtype=torch.float32)
 

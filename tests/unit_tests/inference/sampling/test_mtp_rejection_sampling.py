@@ -21,8 +21,10 @@ from megatron.core.inference.disaggregation.mtp_draft_handoff import (
     decode_mtp_draft_q,
     encode_mtp_draft_q,
 )
+from megatron.core.inference.inference_request import _GREEDY_SAMPLING_METADATA
 from megatron.core.inference.sampling.speculative import chain_speculative_sampling_torch
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
+from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.text_generation_controllers.mtp_controller_mixin import (
     MTPControllerMixin,
 )
@@ -212,17 +214,35 @@ class TestChainSpeculativeSampling:
 
 
 class _Ctx:
-    """Minimal DynamicInferenceContext stand-in for the sampling / rejection paths."""
+    """Minimal DynamicInferenceContext stand-in for the sampling / rejection paths.
+
+    Rows are stored the way the context stores requests: `SamplingParams` derives `is_greedy`
+    (top_k=1 or temperature 0), and a greedy row carries neutral sampling metadata
+    (temperature 1.0, top_k 0, top_p 0) plus the flag. Greedy detection must read the flag.
+    """
 
     def __init__(self, temperature, top_k, top_p, request_id_base=100):
         n = len(temperature)
         self.total_request_count = n
         self.paused_request_count = 0
         self.request_ids = torch.arange(request_id_base, request_id_base + n, dtype=torch.int32)
+        params = [
+            SamplingParams(temperature=t, top_k=k, top_p=p)
+            for t, k, p in zip(temperature, top_k, top_p)
+        ]
+        rows = [
+            (
+                _GREEDY_SAMPLING_METADATA
+                if sp.is_greedy
+                else {"temperature": sp.temperature, "top_k": sp.top_k, "top_p": sp.top_p}
+            )
+            for sp in params
+        ]
         self.active_request_metadata = {
-            "temperature": torch.tensor(temperature, dtype=torch.float32),
-            "top_k": torch.tensor(top_k, dtype=torch.int32),
-            "top_p": torch.tensor(top_p, dtype=torch.float32),
+            "temperature": torch.tensor([r["temperature"] for r in rows], dtype=torch.float32),
+            "top_k": torch.tensor([r["top_k"] for r in rows], dtype=torch.int32),
+            "top_p": torch.tensor([r["top_p"] for r in rows], dtype=torch.float32),
+            "is_greedy": torch.tensor([sp.is_greedy for sp in params], dtype=torch.bool),
         }
         self.gpu_view = SimpleNamespace(
             **{k: v.to(DEVICE) for k, v in self.active_request_metadata.items()}
@@ -408,11 +428,17 @@ class TestControllerRejectionSampling:
 
     @pytest.mark.parametrize("backend", BACKENDS)
     def test_mixed_batch_with_prefill(self, backend):
-        """Greedy + sampled rows with per-row params, plus a trailing prefill row."""
+        """Greedy + sampled rows with per-row params, plus a trailing prefill row.
+
+        Row 0 is greedy through top_k=1 and row 5 through temperature 0; both are stored with
+        neutral metadata, so only `is_greedy` marks them. They draft their argmax and stay out
+        of the rejection plan; only the sampled rows reach the chain sampler.
+        """
         num_spec = 3
-        temps = [1.0, 0.8, 1.0, 1.2, 0.6, 1.0, 1.0]
-        top_ks = [1, 0, 0, 4, 0, 1, 0]
+        temps = [1.0, 0.8, 1.0, 1.2, 0.6, 0.0, 1.0]
+        top_ks = [1, 0, 0, 4, 0, 0, 0]
         top_ps = [0.0, 0.9, 0.0, 0.0, 0.95, 0.0, 0.0]
+        greedy_rows = (0, 5)
         n, num_prefill = len(temps), 1
         num_decode = n - num_prefill
         gen = torch.Generator(device=DEVICE).manual_seed(31)
@@ -436,9 +462,16 @@ class TestControllerRejectionSampling:
         # Greedy decode rows (0, 5) and the prefill row keep the independent target sample
         # (argmax for greedy); only the sampled rows are left to the chain sampler.
         stride = num_spec + 1
-        sampled_rows = [row for row in range(num_decode) if top_ks[row] != 1]
+        sampled_rows = [row for row in range(num_decode) if row not in greedy_rows]
+        assert ctx.active_request_metadata["is_greedy"].tolist() == [
+            row in greedy_rows for row in range(n)
+        ]
+        assert (ctx.active_request_metadata["top_k"] != 1).all()
         assert r.plan.rows == sampled_rows
-        for row in (0, 5):
+        for row in greedy_rows:
+            assert torch.equal(
+                ctrl._sampled_mtp_tokens_cuda[:, row], draft_logits[:, row].argmax(-1)
+            )
             sl = slice(row * stride, (row + 1) * stride)
             assert torch.equal(r.output[sl], r.before[sl])
             assert torch.equal(r.output[sl], target_logits[sl].argmax(-1))
@@ -717,7 +750,7 @@ class TestGreedyDrafts:
 
     @pytest.mark.parametrize("backend", BACKENDS)
     def test_greedy_requests_identical_across_draft_methods(self, backend):
-        """An all-greedy (top_k == 1) batch produces bit-identical drafts and outputs in every
+        """An all-greedy (`is_greedy`) batch produces bit-identical drafts and outputs in every
         mode and draft sampling method."""
         num_spec, n = 3, 64
         gen = torch.Generator(device=DEVICE).manual_seed(91)
