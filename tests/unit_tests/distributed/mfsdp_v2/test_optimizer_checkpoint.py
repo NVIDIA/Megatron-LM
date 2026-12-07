@@ -300,6 +300,10 @@ def test_checkpoint_roundtrip(
         _train_step(config, source_model, source_optimizer)
 
     model_snapshot = _snapshot_model_state(source_model)
+    assert model_snapshot and all(
+        isinstance(model_snapshot[name], DTensor)
+        for name, _ in source_model.module.named_parameters()
+    )
     state_snapshot = _snapshot_optimizer_state(source_optimizer)
     param_group_snapshot = _snapshot_param_group_hyperparameters(source_optimizer)
     assert {group["step"] for group in param_group_snapshot} == {source_steps}
@@ -309,7 +313,7 @@ def test_checkpoint_roundtrip(
         empty_local = sum(
             1
             for param in source_model.parameters()
-            if param.requires_grad and isinstance(param, DTensor) and param.to_local().numel() == 0
+            if param.requires_grad and _local_numel(param) == 0
         )
         empty_local_counts = [None] * world_size
         torch.distributed.all_gather_object(empty_local_counts, empty_local)
@@ -342,6 +346,7 @@ def test_checkpoint_roundtrip(
         # optimizer's momentum buffers are restored by this call alone; load_state_dict
         # then reinstalls the param-group hyperparameters.
         dcp.load(load_state_dict, checkpoint_id=ckpt_dir)
+        destination_model.load_state_dict(load_state_dict["model"])
         destination_optimizer.load_state_dict(load_state_dict["optimizer"])
 
     local_nonempty = _assert_model_matches_snapshot(destination_model, model_snapshot)
@@ -396,6 +401,10 @@ def test_tied_parameter_roundtrip(process_group_collection, tmp_path_dist_ckpt: 
         _train_step(config, source_model, source_optimizer)
 
     model_snapshot = _snapshot_model_state(source_model)
+    assert model_snapshot and all(
+        isinstance(model_snapshot[name], DTensor)
+        for name, _ in source_model.module.named_parameters()
+    )
     state_snapshot = _snapshot_optimizer_state(source_optimizer)
     param_group_snapshot = _snapshot_param_group_hyperparameters(source_optimizer)
 
@@ -431,6 +440,7 @@ def test_tied_parameter_roundtrip(process_group_collection, tmp_path_dist_ckpt: 
         }
         preprocess_state_dict_for_uneven_dtensor(load_state_dict)
         dcp.load(load_state_dict, checkpoint_id=ckpt_dir)
+        destination_model.load_state_dict(load_state_dict["model"])
         destination_optimizer.load_state_dict(load_state_dict["optimizer"])
 
     _assert_model_matches_snapshot(destination_model, model_snapshot)

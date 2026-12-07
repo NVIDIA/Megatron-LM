@@ -660,9 +660,10 @@ class DBuffer:
             0, owned_range.buffer_relative_offset, owned_range.numel
         ).view(local_shape)
 
-    def get_dtensor(self, index: int) -> DTensor:
-        """Return logical tensor ``index`` as a DTensor."""
-        local_tensor = self.get_tensor_view(index)
+    def get_dtensor(self, index: int, local_tensor: torch.Tensor | None = None) -> DTensor:
+        """Wrap a local tensor with logical tensor ``index``'s distributed layout."""
+        if local_tensor is None:
+            local_tensor = self.get_tensor_view(index)
         tensor_shape = self.layout.tensor_shapes[index]
         # Keep internal storage details (e.g. RowAtomic and BlockAtomic) out of DTensor placements.
         dtensor_placements = tuple(

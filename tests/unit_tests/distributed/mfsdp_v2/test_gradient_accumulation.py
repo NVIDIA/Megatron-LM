@@ -15,7 +15,7 @@ import torch.distributed as dist
 import transformer_engine.pytorch as te
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor import Partial, Replicate, Shard
 from transformer_engine.common.recipe import MXFP8BlockScaling
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
@@ -30,6 +30,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     FsdpParameterGroup,
+    get_containing_parameter_group,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.quantized_dbuffer import (
     QuantizedDBuffer,
@@ -402,7 +403,7 @@ def test_local_accumulation_scaling_matches_reference(distributed_setup, grad_co
         context.finish_grad_sync()
         expected = expected + x.float() * scale
 
-    actual = model.weight.grad.to_local().reshape(8, 4096)
+    actual = model.weight.grad.reshape(8, 4096)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -430,10 +431,10 @@ def _forward_backward(model, inputs, node, *, sharded: bool) -> torch.Tensor:
     return loss.detach()
 
 
-def _full_tensor(tensor: DTensor) -> torch.Tensor:
+def _full_tensor(parameter: nn.Parameter, tensor: torch.Tensor | None = None) -> torch.Tensor:
     # DTensor.full_tensor() assumes the standard Shard(0) sizes.
-    local = tensor.to_local().detach()
-    group = tensor.device_mesh.get_group()
+    local = (parameter if tensor is None else tensor).detach()
+    group = get_containing_parameter_group(parameter).main_weight.mesh.get_group()
     local_rows = local.new_tensor([local.shape[0]], dtype=torch.int64)
     rows_per_rank = local.new_empty((group.size(),), dtype=torch.int64)
     dist.all_gather_into_tensor(rows_per_rank, local_rows, group=group)
@@ -480,7 +481,7 @@ def test_multiple_backward_calls_match_baseline(distributed_setup):
                 context.finish_grad_sync()
             for parameter in module.parameters():
                 if sharded:
-                    gradients.append(_full_tensor(parameter.grad))
+                    gradients.append(_full_tensor(parameter, parameter.grad))
                 else:
                     dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG)
                     gradients.append(parameter.grad.detach().clone())
@@ -525,5 +526,5 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(x.fill_(99840)).sum().backward()
     model(x.fill_(64)).sum().backward()
-    actual = model.weight.grad.to_local()
+    actual = model.weight.grad
     torch.testing.assert_close(actual, torch.full_like(actual, 49952), rtol=0, atol=0)
