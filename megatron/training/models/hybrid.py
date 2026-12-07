@@ -7,6 +7,7 @@ from typing import Any, Callable, ClassVar, Literal, Sequence, override
 import torch
 
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
+from megatron.core.distributed.fsdp import mcore_adapter_v1
 from megatron.core.enums import ModelType
 from megatron.core.models.hybrid import HybridLayerEntry
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
@@ -157,18 +158,26 @@ def hybrid_configured(model_config) -> bool:
     )
 
 
+def _unwrap_for_model_inspection(chunk):
+    """Reach the model inside the FSDP v1 wrapper that checkpoint I/O retains."""
+    chunk = unwrap_model(chunk)
+    if mcore_adapter_v1.HAVE_MEGATRON_FSDP and isinstance(chunk, mcore_adapter_v1.MegatronFSDP):
+        return unwrap_model(chunk.module)
+    return chunk
+
+
 def get_hybrid_decoder(chunk) -> HybridModel | None:
     """Return the built Hybrid decoder, including one wrapped independently by MiMo."""
-    chunk = unwrap_model(chunk)
+    chunk = _unwrap_for_model_inspection(chunk)
     if isinstance(chunk, HybridModel):
         return chunk
-    decoder = unwrap_model(getattr(chunk, "language_model", None))
+    decoder = _unwrap_for_model_inspection(getattr(chunk, "language_model", None))
     return decoder if isinstance(decoder, HybridModel) else None
 
 
 def is_hybrid_encoder_stage(chunk, model_config) -> bool:
     """Identify an explicitly encoder-only stage of a Hybrid language backbone."""
-    chunk = unwrap_model(chunk)
+    chunk = _unwrap_for_model_inspection(chunk)
     if not hasattr(chunk, "language_model") or chunk.language_model is not None:
         return False
     if isinstance(chunk, MimoModel):
@@ -183,6 +192,7 @@ def is_hybrid_encoder_stage(chunk, model_config) -> bool:
 
 def hybrid_metrics_group(chunk) -> tuple[torch.distributed.ProcessGroup | None, bool]:
     """Return the reduction group and whether this rank contributes decoder FLOPs."""
+    chunk = _unwrap_for_model_inspection(chunk)
     pp_group = getattr(getattr(chunk, "pg_collection", None), "pp", None)
     if isinstance(chunk, MimoModel) and chunk.role.mode is ModuleLayout.NON_COLOCATED:
         # The encoder and language pipelines have disjoint groups. Sum one complete
