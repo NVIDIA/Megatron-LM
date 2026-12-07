@@ -5420,7 +5420,7 @@ def train(
         one_logger and one_logger.log_metrics(
             {'app_finish_time': one_logger_utils.get_timestamp_in_ms()}
         )
-        finish_experiment_logging("FAILED" if exit_code else "KILLED")
+        finish_experiment_logging("FAILED" if exit_code else "FINISHED")
         ft_integration.shutdown()
         one_logger_utils.finish()
         # This sys.exit() bypasses the rest of pretrain() -- including its normal
