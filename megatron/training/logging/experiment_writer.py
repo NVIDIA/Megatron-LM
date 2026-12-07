@@ -212,7 +212,9 @@ class ExperimentWriter:
                     self._mlflow_entities.Metric(name, value, timestamp, step)
                     for name, value in sanitized.items()
                 ],
-                synchronous=True,
+                # Per-step metrics must not block training on a tracking-server round trip.
+                # set_terminated() flushes queued batches when the run closes.
+                synchronous=False,
             )
         if self.comet is not None:
             self.comet.log_metrics(scalars, step=step)

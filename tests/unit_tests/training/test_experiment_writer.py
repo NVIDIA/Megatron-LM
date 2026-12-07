@@ -532,7 +532,7 @@ def test_scalar_logging_with_independent_backend_selection(
             client.log_batch.assert_called_once()
             batch = client.log_batch.call_args
             assert batch.args == ("run-id",)
-            assert batch.kwargs["synchronous"] is True
+            assert batch.kwargs["synchronous"] is False
             assert {(m.key, m.value, m.step) for m in batch.kwargs["metrics"]} == {
                 (name.replace("[", "_").replace("=", "_").replace("]", "_"), value, 7)
                 for name, value in expected.items()
