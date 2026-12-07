@@ -34,10 +34,6 @@ class _DevicePointer:
     """Expose a raw device address to ``torch.as_tensor`` as a byte array without copying."""
 
     def __init__(self, address: int, nbytes: int) -> None:
-        # The symmetric-memory handle gives the NVLS multicast address only as an integer.
-        # torch.as_tensor() wraps any object exposing the CUDA Array Interface as a tensor
-        # over that memory without copying or allocating, so copy_() can write through it.
-        # See https://numba.readthedocs.io/en/stable/cuda/cuda_array_interface.html.
         self.__cuda_array_interface__ = {
             # One dimension of nbytes elements; no "strides" key means C-contiguous.
             "shape": (nbytes,),
@@ -53,7 +49,9 @@ class _DevicePointer:
 def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
     """Write ``shard`` once to ``out[start:]``'s NVLS multicast address, reaching every peer.
 
-    NVSwitch replicates the write into every peer's ``out``, including this rank's own.
+    NVSwitch replicates the write into every peer's ``out``, including this rank's own, so
+    this rank issues a single copy and sends its shard over NVLink once, whatever the
+    group size. Requires NVLS multicast, i.e. a non-null ``handle.multicast_ptr``.
     """
     # An empty shard has nothing to send; a zero-byte view of a non-null address is invalid.
     if not shard.numel():
@@ -64,6 +62,10 @@ def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: i
     window_offset = handle.get_buffer(peer, (1,), out.dtype, 0).data_ptr()
     window_offset -= handle.buffer_ptrs[peer]
     address = handle.multicast_ptr + window_offset + start * out.element_size()
+    # The symmetric-memory handle gives the NVLS multicast address only as an integer.
+    # torch.as_tensor() wraps any object exposing the CUDA Array Interface as a tensor
+    # over that memory without copying or allocating, so copy_() can write through it.
+    # See https://numba.readthedocs.io/en/stable/cuda/cuda_array_interface.html.
     multicast = torch.as_tensor(
         _DevicePointer(address, shard.numel() * out.element_size()), device=out.device
     )
@@ -71,7 +73,11 @@ def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: i
 
 
 def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
-    """Copy ``shard`` into ``out[start:]`` on every peer, one copy per peer buffer."""
+    """Copy ``shard`` into ``out[start:]`` on every peer, one copy per peer buffer.
+
+    Needs only each peer's buffer mapping, but this rank sends its shard over NVLink once
+    to each of the ``world_size - 1`` peers, so the cost grows with the group size.
+    """
     numel = shard.numel()
     if not numel:
         return
@@ -101,7 +107,9 @@ def allgather_uneven_staged(
 ) -> None:
     """Gather uneven shards into ``peer_chunks`` through a regular padded NCCL temporary buffer.
 
-    ``peer_chunks`` are the destinations of each peer's shard, in group-rank order.
+    ``peer_chunks`` are the destinations of each peer's shard, in group-rank order. Works for
+    any group, including one spanning NVLink domains, at the cost of temporary buffers and
+    a copy-in and copy-out around the padded all-gather.
     """
     sizes = [chunk.numel() for chunk in peer_chunks]
     width = max(sizes, default=0)
@@ -127,25 +135,24 @@ def uneven_allgather_to_symmetric_peers(
     group: dist.ProcessGroup,
     peer_chunks: Callable[[], list[torch.Tensor]],
 ) -> None:
-    """Copy ``shard`` into ``out[start:start + shard.numel()]`` on every peer of ``group``.
+    """All-gather uneven shards: copy ``shard`` into ``out[start:]`` on every peer of ``group``.
 
-    ``out`` is a symmetric-memory buffer holding the same range on every peer, so
-    ``shard`` lands at the same offset in each peer's buffer. Copy engines write it
-    once to the NVLS multicast address, which NVSwitch delivers to every peer, or to
-    each peer's buffer without multicast. Shards of any size need no padding, staging
-    buffer or SMs when the whole group is LSA-accessible. Groups spanning independent
-    NVLink domains use ordinary NCCL staging instead, into the destinations of each
-    peer's shard in this rank's ``out``, in group-rank order. ``peer_chunks`` returns
-    them only on that path, sparing the direct paths the per-peer layout lookups.
+    ``out`` is a symmetric-memory buffer holding the same range on every peer. Uses one of:
+
+    - ``_multicast_to_peers``: one write to the NVLS multicast address reaches every peer.
+    - ``_copy_to_peers``: one write into each peer's buffer, without NVLS multicast.
+    - ``allgather_uneven_staged``: padded NCCL all-gather into ``peer_chunks()``, for groups
+      not fully LSA-accessible, e.g. spanning NVLink domains. Only this path calls
+      ``peer_chunks``.
     """
     handle = symm_mem.rendezvous(out, group=group.group_name)
     if not _has_full_lsa_coverage(handle):
         allgather_uneven_staged(shard, peer_chunks(), group)
         return
-    # Peers may still be using their out buffers for earlier work on their streams.
     handle.barrier(channel=0)
-    # Ranks with empty shards still join both barriers: peers wait on every rank's signal,
-    # and this rank's out receives the other shards.
+    # Multicast sends the shard once whatever the group size, but multicast_ptr is null
+    # without NVLS (no NVLS-capable NVSwitch, or NVLS disabled in NCCL), and a one-rank
+    # group has no peers to reach. Per-peer copies need only the mappings checked above.
     if handle.world_size > 1 and getattr(handle, "multicast_ptr", 0):
         _multicast_to_peers(handle, shard, out, start)
     else:
