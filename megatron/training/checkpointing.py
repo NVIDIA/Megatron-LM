@@ -297,6 +297,39 @@ def get_load_checkpoint_path(load_dir: str, checkpoint: CheckpointConfig) -> str
     return get_checkpoint_name(load_dir, iteration, release, return_base_dir=True)
 
 
+def _offline_kd_phase(cfg, args, phase):
+    """Read the run-owned phase, retaining args-only compatibility for older callers."""
+    if hasattr(cfg, "offline_distillation"):
+        offline = cfg.offline_distillation
+        options = getattr(offline, phase, None)
+        if options is None:
+            return False, None
+        corpus = getattr(
+            options, "corpus_source" if phase == "teacher_save" else "corpus_blend", None
+        )
+        return bool(options.inputs or corpus), getattr(options, "shuffle_shards", None)
+    prefix = "logits_save" if phase == "teacher_save" else "logits_load"
+    return bool(getattr(args, f"{prefix}_inputs", False)), getattr(
+        args, "logits_load_shuffle_shards", None
+    )
+
+
+def _restore_offline_kd_plan(state, saved_state, saved_args, *, reset=False, args=None):
+    """Restore V3's pinned schedule, including checkpoints predating TrainState ownership."""
+    for name, legacy_name in (
+        ("offline_kd_replay_end", "logits_load_replay_end"),
+        ("offline_kd_corpus_manifest_hash", "logits_load_corpus_manifest_hash"),
+    ):
+        value = None if reset else getattr(saved_state, name, None)
+        if not reset and value is None:
+            value = getattr(saved_args, legacy_name, None)
+        if state is not None:
+            setattr(state, name, value)
+        if args is not None:
+            # Keep legacy consumers synchronized without requiring an args namespace.
+            setattr(args, legacy_name, value)
+
+
 def check_checkpoint_args(
     checkpoint_args,
     skip_args: set[str] | None = None,
@@ -407,12 +440,25 @@ def check_checkpoint_args(
         and cfg.train.phase_transition_iterations
     ):
         _compare('global_batch_size', config_section='train')
-    if getattr(args, 'logits_load_inputs', False):
-        for name, default in (
-            ('logits_load_inputs', False),
-            ('logits_load_shuffle_shards', None),
+    replay_inputs, shuffle_seed = _offline_kd_phase(cfg, args, "student_load")
+    if check_training_state and replay_inputs:
+        if checkpoint_config is not None and "offline_distillation" in checkpoint_config:
+            saved_offline = checkpoint_config.get("offline_distillation") or {}
+            saved_load = saved_offline.get("student_load") or {}
+            saved_inputs = bool(saved_load.get("inputs") or saved_load.get("corpus_blend"))
+            saved_shuffle = saved_load.get("shuffle_shards")
+        else:
+            saved_inputs = getattr(checkpoint_args, "logits_load_inputs", False)
+            saved_shuffle = getattr(checkpoint_args, "logits_load_shuffle_shards", None)
+        for name, saved, current in (
+            ("logits_load_inputs", saved_inputs, replay_inputs),
+            ("logits_load_shuffle_shards", saved_shuffle, shuffle_seed),
         ):
-            _compare(name, default=default)
+            if name not in skip_args:
+                assert saved == current, (
+                    f"{name} value from checkpoint ({saved}) is not equal to the input value "
+                    f"({current})."
+                )
         _compare('seq_length', config_section='model')
     if get_checkpoint_version() < 3.0:
         _compare('tensor_model_parallel_size', old_arg_name='model_parallel_size', config_section='model.transformer')
@@ -893,6 +939,7 @@ def save_checkpoint(
     # --freeze-all-layers: weights are frozen, so skip the weight write and its finalizers; dump
     # progress is recorded separately via the post-logits finalize (see the async block below).
     skip_weight_ckpt = getattr(getattr(cfg, "train", None), "freeze_all_layers", False)
+    v3_teacher, _ = _offline_kd_phase(cfg, args, "teacher_save")
 
     # Handle non_persistent_ckpt flag. Besides overwriting the save directory and the checkpoint
     # type, non-persistent global ckpt requires no additional logic
@@ -1480,7 +1527,7 @@ def save_checkpoint(
 
                 logits_finalize_fns.append(progress_finalize_fn)
             logits_async_args = logits_saver.take_pending_data()
-            if getattr(args, 'logits_save_inputs', False):
+            if v3_teacher:
                 # Offline KD v3: confirm every writer's upload (described by the pending data
                 # just taken) before any progress callback.
                 logits_finalize_fns.insert(0, logits_saver.flush_finalize_fn(iteration))
@@ -1489,7 +1536,7 @@ def save_checkpoint(
                 async_fn_args=logits_async_args,
                 finalize_fns=logits_finalize_fns,
             )
-        elif getattr(args, 'logits_save_inputs', False):
+        elif v3_teacher:
             # Only the last PP stage owns a saver, but async queue completion is
             # collective across WORLD. Match its request on every other stage, and
             # move finalize_fns here so rank 0 does not record checkpoint completion
@@ -1507,7 +1554,7 @@ def save_checkpoint(
             async_save_request.add_finalize_fn(on_saved)
         if async_save_request is not None:
             schedule_async_save(async_save_request)
-        if logits_saver is not None or getattr(args, 'logits_save_inputs', False):
+        if logits_saver is not None or v3_teacher:
             schedule_async_save(async_logits_request)
         print_rank_0(
             f'  [{datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")}] scheduled '
@@ -3658,11 +3705,16 @@ def load_checkpoint(
             else:
                 print_rank_0('could not find runtime training state in the checkpoint ...')
 
-    if getattr(args, "logits_load_inputs", False) and "args" in state_dict and not finetune:
-        args.logits_load_replay_end = getattr(checkpoint_args, "logits_load_replay_end", None)
-        args.logits_load_corpus_manifest_hash = getattr(
-            checkpoint_args, "logits_load_corpus_manifest_hash", None
-        )
+    if restore_training_state:
+        v3_student, _ = _offline_kd_phase(cfg, args, "student_load")
+        if v3_student or finetune or release:
+            _restore_offline_kd_plan(
+                current_train_state,
+                ckpt_train_state,
+                state_dict.get("args"),
+                reset=bool(finetune or release),
+                args=args,
+            )
 
     # --override-ckpt-iteration: rewind the data loader to this iteration, operating on `args`
     # (not state_dict) so it also works on checkpoints with no saved `args` (release / HF). The

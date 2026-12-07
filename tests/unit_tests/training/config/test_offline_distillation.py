@@ -100,6 +100,7 @@ def test_offline_run_requires_a_dataset_for_cache_identity(offline_run_config):
 
 def test_v3_student_allows_rampup_batch_size_and_no_dataset(offline_run_config):
     cfg = offline_run_config
+    cfg.model.transformer.max_seq_length_per_sample = 16
     cfg.offline_distillation = OfflineDistillationConfig(
         student_load=LogitsLoadConfig(directory="/cache", inputs=True)
     )

@@ -287,7 +287,7 @@ def _dump_settings(saver: Any) -> dict[str, Any]:
             "padding_divisor": student_padding_divisor(args),
             "data": _blend_identifiers(args),
             "split": getattr(args, "split", None),
-            "seed": args.seed,
+            "seed": getattr(args, "random_seed", args.seed),
             "train_samples": args.train_samples or args.train_iters * args.global_batch_size,
             "builder": (
                 "SFTDataset"
@@ -422,11 +422,15 @@ def _check_student_compatibility(args: Any, metadata: dict, *, replay: bool = Tr
             f"Student vocabulary ({args.padded_vocab_size}) is smaller than the tokenizer "
             f"({student_tokenizer_size})"
         )
-    mode = attention_mode_for_layout(
-        sft=args.sft,
-        inter_document_masking=args.dataloader_inter_document_masking,
-        reset_attention_mask=args.reset_attention_mask,
-        create_attention_mask=args.create_attention_mask_in_dataloader,
+    mode = (
+        contract["attention_mode"]
+        if getattr(args, "native", False)
+        else attention_mode_for_layout(
+            sft=args.sft,
+            inter_document_masking=args.dataloader_inter_document_masking,
+            reset_attention_mask=args.reset_attention_mask,
+            create_attention_mask=args.create_attention_mask_in_dataloader,
+        )
     )
     if mode != contract["attention_mode"]:
         raise ValueError(
@@ -507,7 +511,7 @@ def initialize_replay(args: Any) -> None:
     if "error" in result[0]:
         raise RuntimeError(result[0]["error"])
     if shuffle:
-        # Saved with the checkpoint's args so a resume shuffles the same groups.
+        # Saved in TrainState so a resume shuffles the same groups.
         args.logits_load_replay_end = result[0]["replay_end"]
     passes = result[0]["passes"]
     _PLAN = {
@@ -571,7 +575,7 @@ def _initialize_corpus(args: Any) -> dict:
         micro_batch_size=args.micro_batch_size,
         start=args.consumed_train_samples,
     )
-    # Saved with the checkpoint's args so a resume must replay the same schedule.
+    # Saved in TrainState so a resume must replay the same schedule.
     args.logits_load_corpus_manifest_hash = manifest["hash"]
     return {
         **result[0],
@@ -838,6 +842,25 @@ def capture_dump_batch(batch: dict, *, hybrid: bool = False, vp_stage: int | Non
         saver.capture(batch, hybrid=hybrid)
 
 
+def replay_batch_options() -> dict:
+    """Native student batching derives its attention layout from the saved contract.
+
+    Isolated documents use Core's SFT partition consistently for input and target
+    views, even when the teacher originally used inter-document pretraining.
+    """
+    from .v3_options import get_args
+
+    if _PLAN is None:
+        raise RuntimeError("Initialize V3 replay before requesting batch options")
+    args = get_args()
+    return {
+        "seq_length": args.seq_length,
+        "has_cu_seqlens": args.sft or args.dataloader_inter_document_masking,
+        "create_attention_mask_in_dataloader": args.create_attention_mask_in_dataloader,
+        "use_per_sequence_balancing": args.dataloader_inter_document_masking and not args.sft,
+    }
+
+
 def prepare_replay_batch(batch: dict) -> tuple[dict, dict | None]:
     """Separate this CP rank's already-mapped targets from the model batch fields."""
     from .v3_options import get_args
@@ -924,6 +947,7 @@ def bind_student_logits(sidecar: dict | None) -> dict | None:
 
 def v3_saver_class(args: Any) -> type:
     """The teacher saver for a v3 dump: a corpus source, or a replay cache."""
+    args = runtime_options(args)
     if getattr(args, "logits_save_corpus_source", None):
         from .corpus_saver import CorpusLogitsSaver
 

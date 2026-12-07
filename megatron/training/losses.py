@@ -88,7 +88,7 @@ def build_loss_func(cfg: "PretrainConfigContainer") -> LossFunction:
     if (
         offline_kd_cfg is not None
         and offline_kd_cfg.student_load is not None
-        and offline_kd_cfg.student_load.inputs
+        and offline_kd_cfg.student_load.paired_inputs
     ):
         from megatron.training.distillation.v3_loss import replay_loss
 

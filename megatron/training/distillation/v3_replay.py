@@ -115,7 +115,10 @@ def layout_options(args: Any, *, hybrid: bool = False) -> dict[str, Any]:
     """Match the entrypoint's standard CP partitioning options."""
     layout = "zigzag"
     attention_layout = "zigzag"
-    if hybrid:
+    # Native GPT and Hybrid both use the shared LLM step's configurable CP views.
+    # The legacy GPT entrypoint retains its original fixed zigzag partition.
+    configurable_layout = hybrid or bool(getattr(args, "native", False))
+    if configurable_layout:
         config = getattr(args, "transformer_config", None)
         if config is None:
             from megatron.training.arguments import core_transformer_config_from_args
@@ -126,7 +129,7 @@ def layout_options(args: Any, *, hybrid: bool = False) -> dict[str, Any]:
     return {
         "layout": layout,
         "per_sequence": bool(args.dataloader_inter_document_masking and not args.sft),
-        "hybrid_padded_zigzag": hybrid
+        "hybrid_padded_zigzag": configurable_layout
         and layout == "zigzag"
         and (
             attention_layout == "contiguous"

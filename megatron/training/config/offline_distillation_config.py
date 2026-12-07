@@ -39,6 +39,11 @@ class LogitsSaveConfig:
     training dataset once, in dataset order, with a frozen teacher. The run sizes itself
     to the source, ignoring the training iterations and split."""
 
+    @property
+    def paired_inputs(self) -> bool:
+        """Whether this writer produces V3 paired samples."""
+        return self.inputs or self.corpus_source is not None
+
     def validate(self) -> None:
         """Check cache settings before attaching model hooks."""
         if not self.directory:
@@ -95,10 +100,15 @@ class LogitsLoadConfig:
     """Shuffle V3 replay flushes with this seed. The shuffled extent is fixed at the first
     launch; a larger budget replays it in repeated, freshly shuffled passes."""
 
+    @property
+    def paired_inputs(self) -> bool:
+        """Whether the training data comes from a V3 cache."""
+        return self.inputs or self.corpus_blend is not None
+
     def validate(self) -> None:
         """Check reader and loss settings before opening the cache."""
-        if not self.directory:
-            raise ValueError("student_load requires a directory.")
+        if not self.directory and not self.corpus_blend:
+            raise ValueError("student_load requires a directory or corpus_blend.")
         if not 0.0 <= self.loss_alpha <= 1.0:
             raise ValueError("student_load.loss_alpha must be in [0, 1].")
         if self.decode_threads < 1:

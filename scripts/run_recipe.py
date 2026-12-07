@@ -64,8 +64,11 @@ def main(argv: list[str] | None = None) -> None:
         # use the VLM step. VLM configs inherit from HybridModelConfig, so isinstance
         # would select the wrong step. Expand this logic as recipes and steps are added.
         if type(config.model) in (GPTModelConfig, HybridModelConfig):
-            step = "megatron.training.forward_steps.llm_step:forward_step"
+            module = "offline_kd_step" if config.offline_distillation is not None else "llm_step"
+            step = f"megatron.training.forward_steps.{module}:forward_step"
         else:
+            if config.offline_distillation is not None:
+                raise ValueError("Native offline KD supports text GPT/Hybrid models, not VLMs")
             step = "megatron.training.forward_steps.vlm_step:forward_step"
     forward_step = _load_callable(step)
     if options.dry_run:

@@ -644,8 +644,9 @@ def test_check_checkpoint_args_missing_shuffle_defaults_none(monkeypatch):
     checkpointing.check_checkpoint_args(ckpt_args)
 
 
+@pytest.mark.parametrize("native", [False, True])
 def test_save_checkpoint_non_last_pp_stage_moves_finalize_fns_to_async_logits_request(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, native
 ):
     """On non-last PP stages (logits_saver is None), finalize_fns move onto async_logits_request."""
 
@@ -676,6 +677,11 @@ def test_save_checkpoint_non_last_pp_stage_moves_finalize_fns_to_async_logits_re
 
     cfg = _minimal_ckpt_cfg(async_save=True, save_dir=str(tmp_path))
     args = SimpleNamespace(logits_save_inputs=True, dataloader_save=None)
+    if native:
+        cfg.offline_distillation = SimpleNamespace(
+            teacher_save=SimpleNamespace(inputs=True, corpus_source=None)
+        )
+        args = None
     monkeypatch.setattr(checkpointing, "get_run_config", lambda: cfg)
     monkeypatch.setattr(checkpointing, "get_args", lambda: args)
     monkeypatch.setattr(checkpointing, "get_train_state", lambda: None)

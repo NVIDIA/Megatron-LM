@@ -10,6 +10,90 @@ See [Storage](#storage) for the directory layouts, Arrow columns, JSON sidecar f
 and metadata contract. The [student corpus manifest](#student-corpus-manifest) is a
 separate, in-memory loading plan.
 
+## Native Python recipes
+
+V3 is supported by `scripts/run_recipe.py` and
+`megatron.training.api.pretrain` with native configs; no CLI namespace is needed.
+Start with the runnable `offline_kd_recipes.py` example in the
+[V1/V2 guide](offline_logits_distillation.md#native-python-recipe-launch), then add:
+
+```python
+def teacher_v3():
+    cfg = _base("/tmp/offline-kd/v3-teacher-progress")
+    cfg.train.freeze_all_layers = True
+    cfg.offline_distillation = OfflineDistillationConfig(
+        teacher_save=LogitsSaveConfig(
+            directory="/tmp/offline-kd/v3", inputs=True, top_k=32
+        )
+    )
+    return cfg
+
+
+def student_v3():
+    cfg = _base("/tmp/offline-kd/v3-student-progress")
+    cfg.data.dataset = None
+    cfg.offline_distillation = OfflineDistillationConfig(
+        student_load=LogitsLoadConfig(directory="/tmp/offline-kd/v3", inputs=True)
+    )
+    return cfg
+```
+
+```sh
+uv run python -m torch.distributed.run --nproc_per_node=1 scripts/run_recipe.py \
+    --recipe offline_kd_recipes:teacher_v3
+uv run python -m torch.distributed.run --nproc_per_node=1 scripts/run_recipe.py \
+    --recipe offline_kd_recipes:student_v3
+```
+
+The student needs the matching tokenizer and an explicit execution width in
+`cfg.model.transformer.max_seq_length_per_sample` (128 in `_base`).
+`cfg.model.seq_length` is the model's positional capacity, which may be larger;
+it is not the requested replay width. CP requires an execution width divisible by
+`2 * context_parallel_size`. The validated cache contract supplies the training
+attention/packed layout automatically, including SFT segments; no dummy SFT dataset
+or layout flag is required. With `cfg.data.dataset = None`, no original training
+dataset is constructed. To retain ordinary LM validation, keep a dataset configured
+for validation; its layout and loss remain independent of replay training.
+Validation rows may be shorter than the replay execution width; they must still fit
+within that width and the model's position capacity. An SFT validation dataset uses
+its own `sequence_length` as its pack width.
+
+For corpus production, set `corpus_source` instead of `inputs=True`:
+
+```python
+def teacher_corpus():
+    cfg = teacher_v3()
+    cfg.offline_distillation.teacher_save = LogitsSaveConfig(
+        directory="/tmp/offline-kd/corpus", corpus_source="source", top_k=32
+    )
+    # For a real source, supply exactly one unweighted prefix (or SFT file).
+    cfg.data.dataset.blend = (["/datasets/source"], None)
+    cfg.checkpoint.save = "/tmp/offline-kd/corpus-progress/source"
+    return cfg
+
+
+def student_corpus():
+    cfg = student_v3()
+    cfg.offline_distillation.student_load = LogitsLoadConfig(
+        corpus_blend="/datasets/student-blend.json"
+    )
+    return cfg
+```
+
+The teacher writes under `directory/corpus_source`; the declared `directory`
+remains the corpus root. Native finalization enables paired inputs, selects the
+whole source (`split="100,0,0"`), and replaces the requested iteration budget with
+one epoch after dataset construction. Omit `train_samples`, disable validation
+(`cfg.validation.eval_iters = 0`), use the sequential loader, and keep the teacher
+frozen with a fixed global batch size. These constraints are validated for native
+recipes as well as CLI launches.
+
+For the student, the [blend JSON](#training-on-a-corpus-blend) supplies the corpus
+root when `directory` is omitted, and `corpus_blend` enables paired loading
+automatically. The student's own `train_iters` or `train_samples` sets its budget;
+it may use fewer samples than the teacher saved. Corpus shuffle ordering is selected
+by the blend's seed; `shuffle_shards` is reserved for replay caches.
+
 ## Dumping
 
 Add these flags to a normal `pretrain_gpt.py` or `pretrain_hybrid.py` teacher launch:
@@ -917,7 +1001,16 @@ mismatched-settings detection, and differentiable sparse KL. They need no GPU bu
 Megatron, so run them in the CI container like the rest of the unit tests:
 
 ```sh
-python -m pytest -q tests/unit_tests/training/distillation -k v3
+python -m torch.distributed.run --nproc_per_node=1 -m pytest -q \
+    tests/unit_tests/training/distillation -k "v3 or native"
+```
+
+The native teacher/student integration regression covers V2, V3 replay and V3 corpus
+with real asynchronous dumping, KD updates and ordinary LM validation. Run it on a GPU:
+
+```sh
+python -m torch.distributed.run --nproc_per_node=1 -m pytest -q \
+    tests/unit_tests/training/test_config_only_offline_kd.py
 ```
 
 GPU training, distributed collectives, and MSC integration still require validation.

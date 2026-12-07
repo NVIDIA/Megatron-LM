@@ -1,14 +1,33 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Bind V3's CLI options to the run-owned configuration and mutable TrainState.
+"""Local V3 option view backed by typed run configuration and mutable TrainState.
 
-V3 flags remain in the argument namespace. Shared training/model options must read
-their live configuration, and counters must never read the stale CLI namespace.
-Before runtime initialization (argument validation and isolated codec callers), the
-original namespace is used directly.
+Legacy callers may still supply argparse settings. Native recipes never construct
+or install an argparse namespace; the aliases here bridge the existing V3 codec.
 """
 
 from typing import Any
+
+_STATE_ALIASES = {
+    "logits_load_replay_end": "offline_kd_replay_end",
+    "logits_load_corpus_manifest_hash": "offline_kd_corpus_manifest_hash",
+    "logits_save_corpus_samples": "offline_kd_corpus_samples",
+}
+_SAVE_ALIASES = {
+    "directory": "directory",
+    "inputs": "paired_inputs",
+    "corpus_source": "corpus_source",
+}
+_LOAD_ALIASES = {
+    "directory": "directory",
+    "inputs": "paired_inputs",
+    "corpus_blend": "corpus_blend",
+    "shuffle_shards": "shuffle_shards",
+    "ignore_errors": "ignore_errors",
+    "ignore_hash": "ignore_hash",
+    "decode_threads": "decode_threads",
+    "msc_prefetch_depth": "msc_prefetch_depth",
+}
 
 
 class _RunOptions:
@@ -16,6 +35,26 @@ class _RunOptions:
         object.__setattr__(self, "_args", args)
         object.__setattr__(self, "_config", config)
         object.__setattr__(self, "_state", state)
+
+    @property
+    def native(self) -> bool:
+        return self._args is None
+
+    def _phase(self, name):
+        offline = getattr(self._config, "offline_distillation", None)
+        return getattr(offline, name, None)
+
+    def _alias(self, name):
+        for prefix, phase, fields in (
+            ("logits_save_", "teacher_save", _SAVE_ALIASES),
+            ("logits_load_", "student_load", _LOAD_ALIASES),
+        ):
+            suffix = name.removeprefix(prefix)
+            if name.startswith(prefix) and suffix in fields:
+                owner = self._phase(phase)
+                if owner is not None:
+                    return owner, fields[suffix]
+        return None
 
     def _owner(self, name: str) -> Any:
         if name in (
@@ -37,23 +76,97 @@ class _RunOptions:
                 return owner
         if hasattr(self._config.model.transformer, name):
             return self._config.model.transformer
-        if hasattr(self._config.data.dataloader, name):
-            return self._config.data.dataloader
-        if self._config.data.dataset is not None and hasattr(self._config.data.dataset, name):
-            return self._config.data.dataset
+        data = self._config.data
+        if hasattr(data.dataloader, name):
+            return data.dataloader
+        if data.dataset is not None and hasattr(data.dataset, name):
+            return data.dataset
         return self._args
 
     def __getattr__(self, name: str) -> Any:
         if name == "transformer_config":
             return self._config.model.transformer
+        if name in _STATE_ALIASES and self._state is not None:
+            # Legacy setup initializes the corpus epoch before a run-owned state exists.
+            if name == "logits_save_corpus_samples" and not self.native:
+                return getattr(self._args, name, getattr(self._state, _STATE_ALIASES[name]))
+            return getattr(self._state, _STATE_ALIASES[name])
+        alias = self._alias(name)
+        if alias is not None:
+            owner, field = alias
+            value = getattr(owner, field)
+            if name == "logits_save_directory" and self.native and owner.corpus_source:
+                from os.path import join
+
+                value = join(value, owner.corpus_source)
+            return value
+        if self.native:
+            save, load = self._phase("teacher_save"), self._phase("student_load")
+            if name == "logits_save_corpus_root":
+                return save.directory if save is not None and save.corpus_source else None
+            if name in ("logits_save_inputs", "logits_load_inputs"):
+                return False
+            if name in ("logits_load_corpus_blend", "logits_save_corpus_source"):
+                return None
+            if name == "seq_length":
+                if load is not None and load.paired_inputs:
+                    return self._config.model.transformer.max_seq_length_per_sample
+                from megatron.training.datasets.utils import get_training_data_sequence_length
+
+                return get_training_data_sequence_length(self._config)
+            layout_names = {
+                "sft",
+                "dataloader_inter_document_masking",
+                "reset_attention_mask",
+                "create_attention_mask_in_dataloader",
+            }
+            data = self._config.data
+            if name in layout_names:
+                if load is not None and load.paired_inputs:
+                    from .v3_runtime import _PLAN
+
+                    if _PLAN is None:
+                        raise RuntimeError("Initialize V3 replay before resolving its batch layout")
+                    mode = _PLAN["metadata"]["contract"]["attention_mode"]
+                    return {
+                        "sft": mode == "isolated_segments",
+                        "dataloader_inter_document_masking": False,
+                        "reset_attention_mask": mode == "causal_eod_reset",
+                        "create_attention_mask_in_dataloader": mode == "causal_eod_reset",
+                    }[name]
+                return {
+                    "sft": data.is_sft(),
+                    "dataloader_inter_document_masking": getattr(
+                        data.dataset, "inter_document_masking", False
+                    ),
+                    "reset_attention_mask": getattr(data.dataset, "reset_attention_mask", False),
+                    "create_attention_mask_in_dataloader": data.creates_attention_mask(),
+                }[name]
+            if name == "use_varlen_dataset":
+                return data._family() == "varlen"
+            if name == "mock_data":
+                return getattr(data.dataset, "mock", False)
+            if name == "data_path":
+                blend = getattr(data.dataset, "blend", None)
+                return blend[0] if blend is not None else None
         return getattr(self._owner(name), name)
 
     def __setattr__(self, name: str, value: Any) -> None:
+        if name in _STATE_ALIASES and self._state is not None:
+            setattr(self._state, _STATE_ALIASES[name], value)
+            if self._args is not None:
+                setattr(self._args, name, value)
+            return
+        alias = self._alias(name)
+        if alias is not None:
+            owner, field = alias
+            setattr(owner, "inputs" if field == "paired_inputs" else field, value)
+            return
         setattr(self._owner(name), name, value)
 
 
 def runtime_options(args: Any) -> Any:
-    """Resolve shared V3 settings through the initialized run rather than args copies."""
+    """Resolve V3 settings through the initialized run, retaining legacy standalone use."""
     if isinstance(args, _RunOptions):
         return args
     try:
@@ -63,7 +176,6 @@ def runtime_options(args: Any) -> Any:
             is_run_config_initialized,
         )
     except ImportError:
-        # Standalone CPU consumers provide only an argument namespace.
         return args
     if not is_run_config_initialized():
         return args
@@ -71,7 +183,7 @@ def runtime_options(args: Any) -> Any:
 
 
 def get_args() -> Any:
-    """Return V3 flags together with live run configuration and counters."""
+    """Return the local compatibility view; global get_args remains None in native runs."""
     from megatron.training import get_args as get_namespace
 
     return runtime_options(get_namespace())

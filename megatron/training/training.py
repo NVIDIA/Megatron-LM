@@ -1814,6 +1814,12 @@ def pretrain(
         # The flags follow the hooks: train when there are iterations, validate only when
         # the caller supplied run_eval (no data exists for the default one), never test.
         backfill_consumed_samples_from_iteration()
+
+    offline = cfg.offline_distillation
+    if offline is not None and offline.student_load is not None and offline.student_load.paired_inputs:
+        from megatron.training.distillation.v3_runtime import initialize_replay
+
+        initialize_replay(args)  # Collective: establish layout before filtering loader ranks.
         train_data_iterator = valid_data_iterator = test_data_iterator = None
         broadcast_data_flags(
             do_train=(cfg_container.train.train_iters or 0) > 0,
@@ -2623,12 +2629,15 @@ def setup_model_and_optimizer(
 
         teacher_save_cfg = offline_kd_cfg.teacher_save
         saver_class = LogitsSaverHooks
-        if teacher_save_cfg.inputs:
+        save_directory = teacher_save_cfg.directory
+        if teacher_save_cfg.paired_inputs:
+            from megatron.training.distillation.v3_options import runtime_options
             from megatron.training.distillation.v3_runtime import v3_saver_class
 
             saver_class = v3_saver_class(args)
+            save_directory = runtime_options(args).logits_save_directory
         logits_saver = saver_class(
-            save_dir=teacher_save_cfg.directory,
+            save_dir=save_directory,
             k=teacher_save_cfg.top_k,
             p=teacher_save_cfg.top_p,
             min_k=teacher_save_cfg.min_k,
@@ -3152,7 +3161,11 @@ def train_step(
     save_dgrads_in_this_iteration = (checkpoint.save_dgrads_interval is not None and
                                      (iteration + 1) % checkpoint.save_dgrads_interval == 0)
     while rerun_state_machine.should_run_forward_backward(rerun_data_iterator):
-        if getattr(args, "logits_save_inputs", False):
+        if (
+            cfg.offline_distillation is not None
+            and cfg.offline_distillation.teacher_save is not None
+            and cfg.offline_distillation.teacher_save.paired_inputs
+        ):
             from megatron.training.distillation.v3_runtime import begin_attempt
 
             begin_attempt()
@@ -3318,7 +3331,11 @@ def train_step(
     if should_exit:
         return {}, True, should_checkpoint, should_exit, exit_code, None, None, 0, None, scheduled_num_microbatches
 
-    if getattr(args, "logits_save_inputs", False):
+    if (
+        cfg.offline_distillation is not None
+        and cfg.offline_distillation.teacher_save is not None
+        and cfg.offline_distillation.teacher_save.paired_inputs
+    ):
         from megatron.training.distillation.v3_runtime import commit_attempt
 
         commit_attempt()
@@ -4964,7 +4981,11 @@ def train(
         update_num_microbatches(train_state.consumed_train_samples, consistency_check=True, verbose=True)
 
         # Offline KD v3: agree on the replay frontier before each step.
-        if getattr(args, "logits_load_inputs", False):
+        if (
+            cfg.offline_distillation is not None
+            and cfg.offline_distillation.student_load is not None
+            and cfg.offline_distillation.student_load.paired_inputs
+        ):
             from megatron.training.distillation.v3_runtime import before_train_step
 
             before_train_step(args)
@@ -5395,7 +5416,11 @@ def train(
     # function.
     with _otel_managed_span('checkpoint', 'megatron.checkpoint.exit_finalize', is_goodput_span=True):
         maybe_finalize_async_save(blocking=True, terminate=should_exit)
-    if getattr(args, "logits_save_inputs", False):
+    if (
+        cfg.offline_distillation is not None
+        and cfg.offline_distillation.teacher_save is not None
+        and cfg.offline_distillation.teacher_save.paired_inputs
+    ):
         from megatron.training.distillation.v3_runtime import finish_dump
 
         finish_dump()
@@ -5473,6 +5498,12 @@ def evaluate(
     callback_manager = normalize_callbacks(callback_manager)
     cfg = get_run_config()
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
+    offline = cfg.offline_distillation
+    if offline is not None and offline.student_load is not None and offline.student_load.paired_inputs:
+        from megatron.training.datasets.utils import get_dataset_input_length
+
+        # Paired training owns a separate width; PP evaluation buffers follow validation rows.
+        sequence_length = get_dataset_input_length(cfg.data.dataset)
     timers = get_timers()
     train_state = get_train_state()
 
@@ -5907,7 +5938,7 @@ def build_train_valid_test_data_loaders(
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use config; remaining settings still use legacy args.
     cfg = get_run_config()
-    args = get_args()  # Offline KD v3 data settings remain arguments.
+    args = get_args()
 
     (train_dataloader, valid_dataloaders, test_dataloader) = (None, None, None)
 
@@ -5929,7 +5960,11 @@ def build_train_valid_test_data_loaders(
     if is_distributed or mpu.get_tensor_model_parallel_rank() == 0:
 
         # Build datasets.
-        if getattr(args, "logits_save_corpus_source", None):
+        if (
+            cfg.offline_distillation is not None
+            and cfg.offline_distillation.teacher_save is not None
+            and cfg.offline_distillation.teacher_save.corpus_source
+        ):
             from megatron.training.distillation.corpus_runtime import build_corpus_dump_datasets
 
             train_ds, valid_ds, test_ds = build_corpus_dump_datasets(
@@ -5943,7 +5978,11 @@ def build_train_valid_test_data_loaders(
         if cfg.validation.skip_train or not build_train_dataloader:
             train_dataloader = None
         else:
-            if getattr(args, "logits_load_inputs", False):
+            if (
+                cfg.offline_distillation is not None
+                and cfg.offline_distillation.student_load is not None
+                and cfg.offline_distillation.student_load.paired_inputs
+            ):
                 from megatron.training.distillation.v3_runtime import build_replay_loader
 
                 train_dataloader = build_replay_loader(
@@ -5975,7 +6014,11 @@ def build_train_valid_test_data_loaders(
     else:
         do_train, do_valid, do_test = False, False, False
 
-    if getattr(args, "logits_save_corpus_source", None):
+    if (
+        cfg.offline_distillation is not None
+        and cfg.offline_distillation.teacher_save is not None
+        and cfg.offline_distillation.teacher_save.corpus_source
+    ):
         from megatron.training.distillation.corpus_runtime import agree_corpus_epoch
 
         agree_corpus_epoch(args)  # Every rank sizes the run to the source's epoch.

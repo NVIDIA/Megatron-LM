@@ -31,6 +31,12 @@ class TrainState(Stateful):
     # and schedule): --finetune, the pretrained-checkpoint fallback or --freeze-all-layers.
     # Written by load_checkpoint(record_finetune=True); not checkpointed.
     effective_finetune: bool = False
+    # Pin the input schedule when a V3 student resumes. Storage directories remain
+    # configuration, so an equivalent replacement dump can be used after corruption.
+    offline_kd_replay_end: int | None = None
+    offline_kd_corpus_manifest_hash: str | None = None
+    # Corpus teacher epoch discovery is repeated at startup, not restored from a checkpoint.
+    offline_kd_corpus_samples: int = 0
 
     def state_dict(self) -> dict[str, torch.Tensor]:
         """Serializes the training state into a dictionary of tensors.
@@ -46,7 +52,7 @@ class TrainState(Stateful):
             # for both the state dict and the dataclass attribute. 'iteration' is more consistent with
             # Megatron-LM, but using 'step' for the state dict will allow pre-unification Bridge checkpoints
             # to work without issue when loading in Megatron-LM after unification.
-            # The same applies for 'floating_point_operations_so_far' (Megatron-Bridge) vs 
+            # The same applies for 'floating_point_operations_so_far' (Megatron-Bridge) vs
             # 'num_floating_point_operations_so_far' (Megatron-LM).
             "step": torch.tensor(self.iteration, dtype=torch.int64),
             "consumed_train_samples": torch.tensor(self.consumed_train_samples, dtype=torch.int64),
@@ -57,6 +63,14 @@ class TrainState(Stateful):
                 self.num_floating_point_operations_so_far, dtype=torch.float64
             ),
             "release": torch.tensor(self.release, dtype=torch.bool),
+            "offline_kd_replay_end": torch.tensor(
+                -1 if self.offline_kd_replay_end is None else self.offline_kd_replay_end,
+                dtype=torch.int64,
+            ),
+            "offline_kd_corpus_manifest_hash": torch.tensor(
+                list((self.offline_kd_corpus_manifest_hash or "").encode("utf-8")),
+                dtype=torch.uint8,
+            ),
         }
 
     def load_state_dict(self, state_dict: dict[str, torch.Tensor]) -> None:
@@ -73,3 +87,13 @@ class TrainState(Stateful):
             state_dict["floating_point_operations_so_far"].item()
         )
         self.release = state_dict.get("release", torch.tensor(False, dtype=torch.bool)).item()
+        replay_end = state_dict.get("offline_kd_replay_end")
+        self.offline_kd_replay_end = (
+            None if replay_end is None or replay_end.item() < 0 else int(replay_end.item())
+        )
+        manifest_hash = state_dict.get("offline_kd_corpus_manifest_hash")
+        self.offline_kd_corpus_manifest_hash = (
+            bytes(manifest_hash.tolist()).decode("utf-8")
+            if manifest_hash is not None and manifest_hash.numel()
+            else None
+        )

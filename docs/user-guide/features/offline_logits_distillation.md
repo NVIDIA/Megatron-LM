@@ -98,6 +98,96 @@ remain supported. They populate these config sections once; the saver, reader, a
 then use the active run config rather than the CLI namespace. Dataset hashes and the
 on-disk cache format are unchanged, so existing v1 and v2 teacher caches remain readable.
 
+### Native Python recipe launch
+
+The recipe runner and `megatron.training.api.pretrain` select the offline KD forward
+step for text GPT/Hybrid models automatically. No legacy argument namespace or custom
+forward step is required. This small example produces and consumes a V2 cache with
+mock data and randomly initialized weights; it is a pipeline smoke run, not a useful
+distilled model. Save it as `offline_kd_recipes.py` at the repository root:
+
+```python
+from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.recipes.common import _pretrain_common
+from megatron.training.config import (
+    LogitsLoadConfig,
+    LogitsSaveConfig,
+    OfflineDistillationConfig,
+    TokenizerConfig,
+)
+from megatron.training.models import GPTModelConfig
+
+
+def _base(progress):
+    cfg = _pretrain_common()
+    cfg.model = GPTModelConfig(
+        transformer=TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            max_seq_length_per_sample=128,
+        ),
+        seq_length=128,
+        vocab_size=128,
+    )
+    cfg.tokenizer = TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=128)
+    cfg.data.dataset.sequence_length = 128
+    cfg.train.train_iters = 8
+    cfg.train.global_batch_size = 8
+    cfg.train.micro_batch_size = 1
+    cfg.validation.eval_iters = 0
+    cfg.validation.eval_interval = None
+    cfg.scheduler.lr_warmup_iters = 0
+    cfg.checkpoint.load = None
+    cfg.checkpoint.save = progress
+    cfg.checkpoint.save_interval = 2
+    cfg.checkpoint.async_save = True
+    cfg.checkpoint.use_persistent_ckpt_worker = True
+    cfg.logger.tensorboard_dir = None
+    return cfg
+
+
+def teacher_v2():
+    cfg = _base("/tmp/offline-kd/teacher-progress")
+    cfg.train.freeze_all_layers = True
+    cfg.offline_distillation = OfflineDistillationConfig(
+        teacher_save=LogitsSaveConfig(directory="/tmp/offline-kd/v2", top_k=32)
+    )
+    return cfg
+
+
+def student_v2():
+    cfg = _base("/tmp/offline-kd/student-progress")
+    cfg.offline_distillation = OfflineDistillationConfig(
+        student_load=LogitsLoadConfig(directory="/tmp/offline-kd/v2")
+    )
+    return cfg
+```
+
+Launch the teacher, then the student on one GPU:
+
+```sh
+uv run python -m torch.distributed.run --nproc_per_node=1 scripts/run_recipe.py \
+    --recipe offline_kd_recipes:teacher_v2
+uv run python -m torch.distributed.run --nproc_per_node=1 scripts/run_recipe.py \
+    --recipe offline_kd_recipes:student_v2
+```
+
+For real runs, replace the model and tokenizer together, set the teacher's
+`checkpoint.load` to its trained checkpoint, and configure matching teacher/student
+datasets through `cfg.data`. V2 reconstructs training inputs from that dataset, so its
+construction, order, masks and packing must stay aligned with the dump. Ordinary
+validation uses the validation dataset and LM loss, independently of cached KD targets.
+Keep teacher and student progress directories separate; use fresh paths for a new run.
+`--dry-run` validates a recipe without launching training. Existing text forward-step
+callables supplied explicitly to the native API are also adapted for offline KD;
+custom steps remain responsible for their own KD integration.
+
+V3's [native recipe examples](offline_logits_distillation_v3.md#native-python-recipes)
+extend this file to store inputs and eliminate the student's original-dataset dependency.
+
 ## How It Works
 
 **Saving (teacher run):** pass `--logits-save-dir`. `LogitsSaverHooks` attaches a

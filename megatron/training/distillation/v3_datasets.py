@@ -44,6 +44,8 @@ def build_validation_datasets(
         use_hybrid_layout()
     if not config.validation.eval_iters and not config.validation.full_validation:
         return None, None, None
+    if config.data.dataset is None:
+        raise ValueError("V3 validation requires an explicit validation dataset")
     data = copy.copy(config.data)
     _, dataset, _ = data.builder_inputs()
     if not (dataset.mock or dataset.blend or dataset.blend_per_split):
