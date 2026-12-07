@@ -370,7 +370,6 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             torch.float32: [],
             torch.bfloat16: [],
         }
-        unfused_grads: list[tuple[torch.Tensor, int]] = []
         for parameter in parameters:
             # MFSDP v2 reduces into parameter.grad; it never populates decoupled_grad,
             # which is a v1 param-and-grad-buffer concept.
@@ -393,10 +392,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             ):
                 fused_batch.append(local_grad)
             else:
-                unfused_grads.append((local_grad, replication))
-
-        for local_grad, replication in unfused_grads:
-            total_norm_squared += local_grad.float().pow(2).sum() / replication
+                total_norm_squared += local_grad.float().pow(2).sum() / replication
 
         for fused_batch in fused_grads_by_dtype.values():
             if not fused_batch:
