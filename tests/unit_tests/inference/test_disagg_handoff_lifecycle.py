@@ -35,12 +35,17 @@ from megatron.core.inference.disaggregation.handoff_completion_tracker import (
 from megatron.core.inference.disaggregation.inference_state_handoff import (
     InferenceStateHandoffMixin,
 )
+from megatron.core.inference.disaggregation.kv_reshard import KVShardLayout, plan_kv_reshard
 from megatron.core.inference.disaggregation.pending_handoff_imports import (
     DeferredKvHandoff,
     PendingKvImport,
     PendingSSMImport,
 )
-from megatron.core.inference.disaggregation.transfer_backends.base import TransferStartError
+from megatron.core.inference.disaggregation.transfer_backends.base import (
+    TransferStartError,
+    compute_buffer_geometry,
+    export_geometry_meta,
+)
 from megatron.core.inference.engines.dynamic_engine import (
     DynamicInferenceEngine,
     EngineState,
@@ -99,6 +104,7 @@ class _KvAllocator:
         # context's shared registry; keep the fake's views on those same objects.
         self.pc_state = SimpleNamespace(block_ref_counts=torch.zeros(256, dtype=torch.int32))
         self.registry = registry
+        self.block_generation = torch.zeros(256, dtype=torch.int64)
 
     def is_memory_available(self, _count, potential_matched_count=0):
         assert potential_matched_count >= 0
@@ -183,10 +189,16 @@ class _HandoffHarness(InferenceStateHandoffMixin, _SchedulerHarness):
             mamba_metadata=_MambaMetadata(available) if hybrid else None,
             memory_buffer=torch.full((2, 1, 256, 4, 1, 1), 7.0),
             cache_mla_latent=False,
+            _pending_kv_pages=[],
+            _kv_page_ids_cpu=torch.empty(256, dtype=torch.int64),
+            _kv_page_ids_gpu=torch.empty(256, dtype=torch.int64),
         )
-        self.context._initialize_mha_value_pages = partial(
-            DynamicInferenceContext._initialize_mha_value_pages, self.context
-        )
+        for method in ("_queue_kv_page_zeroing", "_zero_pending_kv_pages"):
+            setattr(
+                self.context,
+                method,
+                partial(getattr(DynamicInferenceContext, method), self.context),
+            )
         self._kv_transfer_agent = _TransferAgent()
         if hybrid:
             self._ssm_transfer_agents = {"conv": _TransferAgent(), "recurrent": _TransferAgent()}
@@ -572,6 +584,75 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache(
     assert _Backend.instances[2].kwargs["memory_buffer"] is engine.context.mamba_ssm_states
     assert [backend.kwargs["expected_num_blocks"] for backend in _Backend.instances[1:]] == [9, 9]
     assert_ssm_layouts()
+
+
+def test_setup_counts_no_kv_layer_for_a_stage_with_only_a_placeholder_plane():
+    """Stage 1 of the hybrid pattern `*|-` holds no KV-cache layer but keeps one placeholder
+    plane. It must advertise one global KV layer and an empty local range, so a PP=1 peer, which
+    also counts one layer, plans a transfer from stage 0 only."""
+
+    class _Backend:
+        def __init__(self, *, agent_name, **kwargs):
+            self.geometry = compute_buffer_geometry(backend_name="test", **kwargs)
+
+        def export_meta(self):
+            return export_geometry_meta(self.geometry)
+
+    engine = object.__new__(InferenceStateHandoffMixin)
+    engine._initialize_disaggregation_state()
+    engine.context = SimpleNamespace(
+        config=SimpleNamespace(kv_transport_backend="nccl", cuda_graph_all_prefills=False),
+        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
+        moe_enable_routing_replay=False,
+        cache_dsa_indexer_keys=False,
+        kv_block_allocator=SimpleNamespace(
+            enable_prefix_caching=True, enable_handoff_pinning=False, pool_size=8
+        ),
+        # [K/V, placeholder plane, blocks, tokens, heads, head dim]
+        memory_buffer=torch.empty(2, 1, 8, 4, 1, 1),
+        is_hybrid_model=False,
+        num_attention_layers=0,
+        num_mamba_layers=0,
+        num_attention_heads_per_partition=1,
+        hidden_size_per_attention_head=1,
+        block_size_tokens=4,
+    )
+    model_config = SimpleNamespace(num_query_groups=1, num_attention_heads=1)
+    engine.controller = SimpleNamespace(
+        inference_wrapped_model=SimpleNamespace(model=SimpleNamespace(config=model_config))
+    )
+    engine.pg_collection = SimpleNamespace(tp="tp", pp="pp", mp=None)
+
+    # (KV layers, SSM layers) of stages 0 and 1, as their contexts report them.
+    stage_layer_counts = [(1, 0), (0, 0)]
+
+    def all_gather_object(output, obj, group=None):
+        # The first gather exchanges layer counts, the second the stages' transfer metadata.
+        if isinstance(obj, tuple):
+            assert obj == stage_layer_counts[1]
+            output[:] = stage_layer_counts
+        else:
+            output[:] = [obj] * len(output)
+
+    handoff_module = "megatron.core.inference.disaggregation.inference_state_handoff"
+    with (
+        mock.patch(f"{handoff_module}.construct_kv_transfer_backend_class", return_value=_Backend),
+        mock.patch(f"{handoff_module}.get_pg_size", side_effect=lambda g: 2 if g == "pp" else 1),
+        mock.patch(f"{handoff_module}.get_pg_rank", side_effect=lambda g: 1 if g == "pp" else 0),
+        mock.patch("torch.distributed.is_initialized", return_value=True),
+        mock.patch("torch.distributed.get_rank", return_value=1),
+        mock.patch("torch.distributed.all_gather_object", side_effect=all_gather_object),
+    ):
+        engine.setup_kv_transfer("prefill")
+
+    stage_1 = engine._kv_transfer_agent.geometry.layout
+    assert stage_1.num_layers == 1
+    assert stage_1.layer_range() == (1, 1)
+
+    stage_0 = KVShardLayout(1, 1, 1, 0, 2, 0, 0, layer_start=0, num_local_layers=1)
+    decode = KVShardLayout(1, 1, 1, 0, 1, 0, 2)
+    plan = plan_kv_reshard([stage_0, stage_1], [decode])
+    assert [(t.src_rank, t.global_layer_lo, t.global_layer_hi) for t in plan] == [(0, 0, 1)]
 
 
 def test_handoff_salt_is_used_for_lookup_and_retained_after_import(handoff_loop):
@@ -1669,6 +1750,8 @@ def test_nixl_handoff_reuses_decode_cached_prefix(handoff_loop):
     assert engine._kv_transfer_agent.calls == [(kv_meta, [102], [12])]
     assert pending.local_blocks == [10, 11, 12]
     assert pending.cached_prefix_block_count == 2
+    # The continuation pages are zeroed by the publish ahead of the next forward.
+    engine.context._zero_pending_kv_pages()
     values = engine.context.memory_buffer[1, :, pending.continuation_blocks]
     assert pending.continuation_blocks == [13] and torch.count_nonzero(values) == 0
     assert torch.count_nonzero(engine.context.memory_buffer != 7) == values.numel()
@@ -1685,6 +1768,49 @@ def test_nixl_handoff_reuses_decode_cached_prefix(handoff_loop):
     admit.assert_called_once_with(
         engine.context, engine.get_request(5), [10, 11, 12], [13], [99], ssm_state_idx=None
     )
+
+
+def test_released_continuation_block_keeps_a_later_imports_kv(handoff_loop):
+    """Zeroing queued for an aborted import's block must not reach the next owner's import.
+
+    Nothing publishes on an idle decode engine, so A's continuation block is still queued for
+    zeroing when A is aborted. The allocator hands it back to B as B's last imported block,
+    and the publish ahead of B's first decode must keep the KV the transfer wrote there.
+    """
+    engine = _HandoffHarness(handoff_loop)
+    engine.context.prefix_cache_lru_clock = 0
+    allocator = KVBlockAllocator(
+        engine.context,
+        pool_size=16,
+        paused_limit=0,
+        pc_state=PrefixCacheBlockState(16, PrefixCachingEvictionPolicy.REF_ZERO),
+        prefix_cache_registry=engine.context.prefix_cache_registry,
+    )
+    engine.context.kv_block_allocator = allocator
+    engine._notify_request_aborted = mock.Mock()
+    params = SamplingParams(num_tokens_to_generate=2)
+
+    # A's prompt fills its block, so its first decode token needs a continuation block.
+    engine.add_request_with_kv_handoff(7, [1, 2, 3, 4], params, {"resume_tokens": [99]}, [100])
+    (continuation_block,) = engine._pending_kv_imports[0].continuation_blocks
+    assert engine.abort_kv_handoff(7)
+    engine._handoff_completion_notifications[7] = (False, True)
+    engine._admit_pending_kv_imports()
+    assert not engine._pending_kv_imports and allocator.get_total_used() == 0
+
+    # B's partial last block holds its first decode token, so B only imports.
+    engine.add_request_with_kv_handoff(
+        8, [5, 6, 7, 8, 9, 10, 11], params, {"resume_tokens": [99]}, [200, 201]
+    )
+    pending = engine._pending_kv_imports[0]
+    assert pending.continuation_blocks == [] and pending.local_blocks[-1] == continuation_block
+    for block in pending.local_blocks:  # the transfer writes B's prompt KV
+        engine.context.memory_buffer[:, :, block] = 3.0
+
+    engine.context._zero_pending_kv_pages()
+
+    assert torch.all(engine.context.memory_buffer[:, :, pending.local_blocks] == 3.0)
+    _drain_loop(handoff_loop)
 
 
 def test_decode_handoff_defers_until_kv_capacity_is_available(handoff_loop):
