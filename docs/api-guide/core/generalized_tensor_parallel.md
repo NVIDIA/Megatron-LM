@@ -87,7 +87,7 @@ Each weight is sharded 1/N across a GTP_remat group along `out_features`, stored
 
 - **Independent state per param**: each has its own AG state (`state`) and RS state (`rs_state`) machines, both cycling `NONE → ASYNC_WAIT → DATA_READY → NONE` and tracked separately so fwd and bwd async ops don't interfere.
 - **Prefetch chain for AG** (doubly-linked `prev_w` / `next_w`): during fwd, each weight's `all_gather_and_prefetch` issues async AG for `next_w`; during bwd, `all_gather_and_prefetch_bwd` issues async AG for `prev_w`. Layer *i*'s AG overlaps with layer *i−1*'s GEMM. For an L-layer model, L−1 all-gathers are fully hidden behind compute. When activation recompute is enabled, a **third** chain prefetches the recompute-forward gathers during backward — see §3.1 *Recompute-forward prefetch chain*. One GEMM of runway covers a gather that stays inside the NVLink domain, but **not one that leaves it** — the case for MoE routed-expert weights, which also dominate the bytes gathered per block; those get their own *one-block-ahead* chains — see §3.4 *Grouped-expert chains*.
-- **Deferred RS finalize for wgrad**: `wgrad_reduce_scatter` on param *i* launches an **async** reduce-scatter (handle stashed in `_wgrad_rs_handle`) and returns `None` to autograd — the wgrad is NOT finalized into `main_grad` yet. Finalization is **deferred one step**: the next bwd step (param *i−1*'s `wgrad_reduce_scatter`) calls `self.next_w._wait_reduce_scatter()` + `_finalize_wgrad()`, which waits on the stashed handle, accumulates the reduced wgrad into `main_grad`, and fires the DDP `register_grad_ready` hook. The chain's head (first-in-fwd, last-in-bwd) uses a synchronous RS since nothing follows it. This one-step deferral is what lets layer *i*'s RS overlap with layer *i−1*'s bwd GEMMs.
+- **Deferred RS finalize for wgrad**: `wgrad_reduce_scatter` on param *i* launches an **async** reduce-scatter (handle stashed in `_wgrad_rs_handle`), queues it on its chain's in-flight queue and returns `None` to autograd — the wgrad is NOT finalized into `main_grad` yet. Finalization is **deferred one step**: the chain's next `wgrad_reduce_scatter` (param *i−1*'s, on a chain walked in reverse) drains the queued one: it waits on the stashed handle, accumulates the reduced wgrad into `main_grad` and fires the DDP `register_grad_ready` hook. It drains earlier when the new RS is for the same weight. The chain's head (first-in-fwd, last-in-bwd) uses a synchronous RS since nothing follows it, and the end-of-backward fence collects whatever is still queued. This one-step deferral is what lets layer *i*'s RS overlap with layer *i−1*'s bwd GEMMs.
 - **Cold start only**: every weight's very first AG is synchronous (`DATA_READY_SYNC`, no prefetch has run yet); the async prefetch chain kicks in from the second forward onward.
 
 Contrast with FSDP: FSDP gathers at module-group granularity in full precision with PyTorch-managed lifecycle. GTP_remat works at individual-weight granularity, in quantized form, with its own explicit ticket-based buffer pool and a one-step-deferred RS finalizer.
@@ -247,8 +247,7 @@ The table below covers every GTP-related CLI flag and Python knob. "Required" me
 | `--gtp-remat-nccl-ub [ag] [rs]` | **Optional** | For enabling symmetric-memory NCCL kernels on supported systems | off | Enables symmetric memory registration on the dense gtp_remat group. Takes a subset of `{ag, rs}`: `ag` covers the weight all-gather buffers (except the NVFP4 backward gather), `rs` the wgrad reduce-scatter send buffers; bare flag enables both. `rs` takes precedence over fp32-accum on its group; incompatible with `--disable-symmetric-registration`. [§2.7](#27-nccl-symmetric-memory-gtp-communication-optional) |
 | `--gtp-expert-remat-nccl-ub [ag] [rs]` | **Optional** | For enabling symmetric-memory NCCL kernels on supported systems | off | Like `--gtp-remat-nccl-ub` but for the routed-expert egtp_remat group. [§2.7](#27-nccl-symmetric-memory-gtp-communication-optional) |
 | `--gtp-remat-opt-in-modules` | **Optional** | MoE models with large `--moe-latent-size` | `[]` | Space-separated list of module tokens to opt in to GTP_remat sharding. Currently supported: `moe_latent_proj` (shards `fc1_latent_proj` / `fc2_latent_proj`; only beneficial when the latent size is large enough to amortize the all-gather). [§1.5](#15-opt-in-minimally-invasive-integration) |
-| `--fp8-param-gather` | **Required** | GTP + `--fp8-recipe mxfp8` | off | Gathers native MXFP8 shard directly; without it the grad-buffer reuse path is unavailable and `arguments.py` asserts. Always paired with `--reuse-grad-buf-for-mxfp8-param-ag`. [§1.3](#13-low-precision-gather-native-fp8--nvfp4-param) |
-| `--reuse-grad-buf-for-mxfp8-param-ag` | **Required** | GTP + `--fp8-recipe mxfp8` | off | Reuses the grad buffer for the MXFP8 all-gather (MXFP8 cannot map into the contiguous param buffer). Must accompany `--fp8-param-gather`. [§1.3](#13-low-precision-gather-native-fp8--nvfp4-param) |
+| `--fp8-param-gather` | **Required** | GTP + `--fp8-recipe mxfp8` | off | Gathers native MXFP8 shard directly; without it the grad-buffer reuse path is unavailable and `arguments.py` asserts. The MXFP8 all-gather then reuses the grad buffer automatically (MXFP8 cannot map into the contiguous param buffer). [§1.3](#13-low-precision-gather-native-fp8--nvfp4-param) |
 | `--fp4-param-gather` | **Required** | GTP + `--fp4-format` | off | Gathers native NVFP4 shard directly; without it NVFP4 weights fall back to a BF16 gather that fails the backward GEMM. [§1.3 → GTP + NVFP4](#gtp--nvfp4-native-nvfp4-param) |
 | `--high-priority-stream-groups ep gtp_remat expt_gtp_remat tp` | **Recommended** | Blackwell (GB200/GB300) and later | — | Gives GTP_remat comm streams the SM priority needed for AG/RS overlap with compute. Also export `CUDA_GRAPHS_USE_NODE_PRIORITY=1` when using CUDA graphs. [§2.3](#23-high-priority-streams-blackwell-and-later) |
 
@@ -284,10 +283,10 @@ The table below covers every GTP-related CLI flag and Python knob. "Required" me
 > `gtp_weight_remat_size` / `expert_gtp_weight_remat_size` config fields are derived from them and
 > have no CLI flag.
 
-**Low precision (MXFP8).** GTP_remat + `--fp8-recipe mxfp8` **requires** both `--fp8-param-gather`
-and `--reuse-grad-buf-for-mxfp8-param-ag` (`arguments.py` asserts this) — the weight is a native FP8
-param, and since MXFP8 cannot map into the contiguous param buffer (`replace_raw_data` unsupported)
-the all-gather reuses the grad buffer. Mechanism: §1.3, §3.1.
+**Low precision (MXFP8).** GTP_remat + `--fp8-recipe mxfp8` **requires** `--fp8-param-gather`
+(`arguments.py` asserts this) — the weight is a native FP8 param, and since MXFP8 cannot map into
+the contiguous param buffer (`replace_raw_data` unsupported) the all-gather reuses the grad buffer,
+which `arguments.py` enables automatically. Mechanism: §1.3, §3.1.
 
 **Low precision (NVFP4).** GTP_remat + `--fp4-format` **requires** `--fp4-param-gather`
 (`arguments.py` asserts this) — without it NVFP4 weights fall back to a BF16 gather that fails the
@@ -638,7 +637,7 @@ The request goes through a **backend-agnostic** hook:
 
 - **Contract** (`megatron/core/utils.py`): a backend attaches a zero-argument callable under `PARAM_READY_CALLBACK_ATTR`; a consumer reading `param.data` outside the owning module's pre-hook calls `ensure_params_ready(params)` first. Unmarked params no-op, so the contract is open to FSDP or any other backend.
 - **Neither side names the other**: DDP registers one `_BucketParamReadyCallback` per bucket group (weakly held), knowing nothing of GTP_remat; GTP_remat calls `ensure_params_ready`, knowing nothing of DDP.
-- **Forward only**: backward re-reads what forward published, and recompute runs *inside* backward, where publishing could gather into the buffer that aliases grads under `--reuse-grad-buf-for-mxfp8-param-ag`.
+- **Forward only**: backward re-reads what forward published, and recompute runs *inside* backward, where publishing could gather into the buffer that aliases grads under the MXFP8 grad-buffer all-gather.
 - **Cost**: publishing early can *start* an undispatched gather and chain-dispatch the next bucket, draining it about one block earlier than the pre-hook would — so that bucket loses some gather/compute overlap. Negligible when the gather was already dispatched early, as `--align-param-gather` and `--overlap-param-gather-with-optimizer-step` do.
 - **Not covered — CUDA-graph capture**: no collective may be issued during capture, so the callback no-ops and the captured gather carries no dependency on DDP's. A consumer that captures its reads must publish before launching.
 
@@ -741,7 +740,7 @@ Because the offsets reconstruct the global shape, the checkpoint is independent 
 
 **Optimizer state.** The distributed optimizer's master/moment `ShardedObject`s are keyed by `dp_group_idx`. Under GTP_remat/EGTP_remat each peer owns a *different* master shard (the optimizer shards over the gtp_remat/egtp_remat-**excluded** replicate group), so the index is taken from the gtp_remat/egtp_remat-**merged** model-parallel group (`mp_group` for dense, `expt_tp_pp_with_egtp_remat_group` for expert) — giving every peer a distinct key while replicate-group ranks remain true replicas under that key.
 
-**Pre-save forced param-sync.** Before a save (and around any `disable_forward_pre_hook(param_sync=True)`, e.g. pre-eval), the training loop force-syncs DDP params. `force_param_sync` / `disable_forward_pre_hook` first call `optimizer.prepare_model_params_for_param_sync()`, which copies the FP32 masters into the DDP param buffer, so the sync's `_post_param_sync` copy-back re-quantizes each native-FP8 weight — GTP_remat shards included — from up-to-date masters instead of stale grad scratch under `--reuse-grad-buf-for-mxfp8-param-ag`. The copy-back therefore writes the correct MXFP8 shard, so the forced sync leaves GTP_remat's self-gathered weight intact and does not perturb the next iteration's loss — no GTP-specific preservation is needed.
+**Pre-save forced param-sync.** Before a save (and around any `disable_forward_pre_hook(param_sync=True)`, e.g. pre-eval), the training loop force-syncs DDP params. `force_param_sync` / `disable_forward_pre_hook` first call `optimizer.prepare_model_params_for_param_sync()`, which copies the FP32 masters into the DDP param buffer, so the sync's `_post_param_sync` copy-back re-quantizes each native-FP8 weight — GTP_remat shards included — from up-to-date masters instead of stale grad scratch under the MXFP8 grad-buffer all-gather. The copy-back therefore writes the correct MXFP8 shard, so the forced sync leaves GTP_remat's self-gathered weight intact and does not perturb the next iteration's loss — no GTP-specific preservation is needed.
 
 ### 3.4 Prefetch-chain construction and its design assumptions
 
@@ -754,6 +753,8 @@ The prefetch chains (§3.1) are **not configured — they are observed at runtim
    Routed grouped experts are the exception: their `fc1`/`fc2` weights get their own homogeneous chains for a deeper prefetch — see [Grouped-expert chains](#grouped-expert-chains-one-block-ahead) below.
 
 2. **Linking (lazily, on the first forward).** The doubly-linked list (`prev_w` / `next_w`) is built the **first time each weight is materialized** inside `all_gather_and_prefetch`: a class-level per-chain cursor (`GTPShardedParam._chain_state[chain_id]["last_weight"]`) records the previously-seen weight, and the current weight links itself after it. The chain therefore **encodes the forward execution order of the first step** and replays it every step after to predict the next weight to prefetch. The recompute chain (`_recompute_next`) self-populates the same way, from the weights re-gathered while `in_fp8_activation_recompute_phase()` is true.
+
+   From the first gradient fence on (`wait_for_gtp_grad_reduction_on_current_stream()`, called by `finalize_model_grads`), ungraphed chains also record every consume of a step, repeats included, plan their all-gathers from that list, and reuse a gather still held in its buffer. The fence forgets every held gather, so **shards may change only after the fence**. A loop that never calls it keeps the links above and gathers at every consume.
 
 A weight can be kept **out** of a chain by setting `weight.prefetch_initialized = True` (and `_need_weight_prefetch = False`) before its first materialization, which skips registration entirely. Nothing does this today: `embedding` and `output_layer` are ordinary `UNGRAPHED` chain members (they are the head and the tail — see the link table GTP logs on the first backward), and only run outside the CUDA-graph boundary. The hook remains available as the fallback for any weight that cannot satisfy the assumptions below.
 
@@ -868,7 +869,7 @@ Two independent violations of the *one consume per weight per step* assumption i
 
 The chain stays a plain linear list — one slot per weight, no branching. MTP is absorbed by three rules:
 
-- **Every consume needs its own all-gather.** A weight is gathered by its chain *neighbour* — predecessor in forward, successor in backward — so one pass of the chain issues exactly one gather per node. Consumes past the first have none of their own, and the prefetched path would hand the GEMM whatever the shared buffer last held. They fall back to an on-demand gather instead: correct, at the cost of that consume's comm/compute overlap.
+- **Every consume needs a current gathered weight, not necessarily its own all-gather.** On the linked chain a weight is gathered by its chain *neighbour* — predecessor in forward, successor in backward — so one pass of the chain issues exactly one gather per node. Consumes past the first have none of their own, and the prefetched path would hand the GEMM whatever the shared buffer last held, so they gather on demand. With weight prefetch on, an eager (ungraphed) chain stops relying on that once it reaches the first gradient fence: a consume reads the gather its buffers still hold, whichever gather put it there (residency), and only a consume whose weight no buffer holds gathers on demand. The fence clears residency before the optimizer changes any shard. Consumes between the first and second fence are recorded, and the second fence builds them into the chain's per-use prefetch plan. Graphed chains and activation recompute keep the linked prefetch, and a loop that never calls the fence never enables residency.
 
 - **Per-consume gradients accumulate.** Every consume produces its own wgrad and its own reduce-scatter, and the weight's `main_grad` ends up holding their sum — which is its true gradient. A weight keeps only one reduce-scatter in flight at a time, so an outstanding one is completed and accumulated before the next begins.
 
@@ -878,6 +879,8 @@ The chain stays a plain linear list — one slot per weight, no branching. MTP i
   `WgradAccumulationWindow` tracks outstanding uses: each counted forward adds one,
   and each backward removes one. Closing the forward window allows reduction when
   that count reaches zero, including repeated MTP heads, with compute left to overlap.
+  That reduce-scatter is collected at the fence (or drained by this weight's next one), not by
+  the chain's next reduce-scatter, so the rest of backward hides it.
   Counts never depend on the global microbatch calculator or a previous iteration.
   Grad-disabled or unexpected forwards select an explicit `FENCE_ONLY` state until
   finalization resets the window; counters never double as fallback flags.
@@ -892,9 +895,9 @@ The chain stays a plain linear list — one slot per weight, no branching. MTP i
   Pipeline-parallel and CUDA-graphed weights retain per-consume reduction. TE-backed weights
   never reach this accumulation hook.
 
-- **The deferred finalize is conditional.** Normally a weight finalizes its chain *successor's* reduce-scatter, hiding that latency behind the next backward. Once backward stops following chain order, the successor may not have started one yet, so the finalize runs only when something is actually in flight.
+- **The deferred finalize follows issue order, not the chain.** Each reduce-scatter finalizes the one its chain issued before it, hiding that latency behind the next backward. Once backward stops following chain order, that is not the chain successor, so the in-flight reduce-scatters are queued per chain rather than looked up through `next_w`.
 
-Output-layer accumulation is independent of `async_reduction`. Deferred finalization applies only when that option is on; with it off, each issued reduce-scatter completes inline.
+The first rule applies with or without `async_reduction`, and so does output-layer accumulation. Deferred finalization applies only when that option is on; with it off, each issued reduce-scatter completes inline.
 
 > Both hazards are **silent**. A stale gather keeps the loss finite and merely wrong, and a dropped reduce-scatter trains on an incomplete gradient — neither raises. The state guard that would catch the first (`check_param_states`) is off outside debug builds.
 
@@ -910,6 +913,25 @@ Link tables are logged from the first backward all-gather — the earliest point
 ### 3.6 CUDA graph integration
 
 GTP supports both **full-iteration CUDA graphs** and **local/partial CUDA graphs**. The common integration keeps graph and eager chains separate, builds lazy prefetch links during warmup, materializes side streams before capture, and preserves stable addresses for captured communication buffers. Full-iteration capture has no boundary between individual layer graphs. Local capture divides the model into independently replayed graph runners, so communication at a runner boundary requires an explicit completion protocol. The features below describe CUDA-graph-specific GTP optimizations and the ownership rules required to make them safe.
+
+#### Full-iteration collective dispatch
+
+Repeated GTP-to-NCCL stream handoffs can create dense dependencies during
+full-iteration CUDA graph capture. GTP automatically detects full-iteration
+capture and enqueues weight all-gathers and ordinary gradient reduce-scatters
+directly on its communication streams, which use the highest supported CUDA
+stream priority. No additional configuration is required.
+
+![All-gather completion with private NCCL dispatch versus automatic direct GTP-stream dispatch during full-iteration capture](../../images/generalized_tensor_parallel/gtp_full_iteration_collective_dispatch.png)
+
+Compute waits on `ag_event` in both paths. During full-iteration capture, GTP
+records this event after the collective on the same stream, preserving compute
+overlap without an asynchronous NCCL Work handle for that dependency.
+
+Eager and partial-capture collective dispatch, prefetch, completion events and
+asynchronous gradient finalization are unchanged. Deferred FP32-sum reduce-scatter
+retains its asynchronous Work lifecycle. Initial validation used PyTorch
+`2.13.0a0+9186a08b2c`, CUDA 13.3 and NCCL 2.31.2.
 
 #### Cross-graph backward reduce-scatter overlap
 
