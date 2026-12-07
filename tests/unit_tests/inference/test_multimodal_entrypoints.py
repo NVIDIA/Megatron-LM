@@ -331,7 +331,7 @@ async def test_generate_multimodal_entrypoint_with_toy_model(
 
     payload = OffloadedRequestPayload.from_request(result)
     toy = _toy_preprocessed_media(modality)
-    assert payload.prompt_token_ids == result.prompt_tokens.tolist()
+    assert payload.prompt_tokens is result.prompt_tokens
     expected_keys = {"imgs", "imgs_sizes"} | ({"num_frames"} if modality == "video" else set())
     assert set(payload.media_tensors) == expected_keys
     assert torch.equal(payload.media_tensors["imgs"], toy["imgs"])
