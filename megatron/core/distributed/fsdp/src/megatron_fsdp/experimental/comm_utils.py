@@ -157,7 +157,6 @@ def uneven_allgather_to_symmetric_peers(
         _multicast_to_peers(handle, shard, out, start)
     else:
         _copy_to_peers(handle, shard, out, start)
-    # Every peer's writes into this rank's out buffer must land before it is read.
     handle.barrier(channel=0)
 
 
