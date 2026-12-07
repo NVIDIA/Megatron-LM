@@ -10,7 +10,6 @@ from abc import ABC
 from typing import TYPE_CHECKING, Any
 
 from megatron.core.dist_checkpointing.strategies.nvrx import make_nvrx_async_request
-from megatron.training import get_args
 from megatron.training.global_vars import get_run_config
 from megatron.training.utils import print_rank_0
 
