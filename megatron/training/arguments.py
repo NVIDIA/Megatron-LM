@@ -2272,8 +2272,8 @@ def _add_network_size_args(parser):
         "output_layer_init_method",
         "embedding_init_method",
         # optimizer-specific model initialization; declared in regularization args
-        "muon_ht_radius",
-        "muon_ht_eps",
+        "muon_h_radius",
+        "muon_h_eps",
         "activation_func",
         "experimental_attention_variant_loss_scale_func",
         # types affect docstring
@@ -2723,13 +2723,13 @@ def _add_regularization_args(parser):
                        help='Optimizer for scalar parameters (embeddings, biases, norms) '
                        'when using muon. Defaults to adam.')
     group.add_argument(
-        "--muon-ht-eps",
+        "--muon-h-eps",
         type=float,
         default=1e-15,
         help="Minimum norm used for numerical stability by muon_h and muon_ht",
     )
     group.add_argument(
-        "--muon-ht-radius",
+        "--muon-h-radius",
         type=float,
         default=None,
         help="Optional common Frobenius radius for muon_h/muon_ht; by default use fan-in "

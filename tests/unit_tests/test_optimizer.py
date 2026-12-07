@@ -36,9 +36,7 @@ from megatron.core.optimizer import (
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer import (
     Float16OptimizerWithFloat16Params,
-    FP32Optimizer,
     MegatronOptimizer,
-    MixedPrecisionOptimizer,
     copy_optimizer_param_metadata,
     get_param_group_identifier_tuple,
 )
@@ -117,22 +115,6 @@ def test_copy_optimizer_param_metadata_preserves_allreduce():
     assert destination.allreduce is False
 
 
-@pytest.mark.parametrize("wrapper_class", [FP32Optimizer, MixedPrecisionOptimizer])
-def test_model_only_reload_invalidates_derived_optimizer_parameter_cache(mocker, wrapper_class):
-    """Reloading weights without optimizer state must invalidate cached sampled radii."""
-    raw_optimizer = mocker.Mock()
-    copy_weights = mocker.Mock()
-    wrapper = SimpleNamespace(
-        optimizer=raw_optimizer,
-        param_groups=[{"params": []}],
-        _copy_model_params_to_main_params=copy_weights,
-    )
-    wrapper_class.reload_model_params(wrapper)
-    raw_optimizer.reset_parameter_cache.assert_called_once_with()
-    if wrapper_class is MixedPrecisionOptimizer:
-        copy_weights.assert_called_once_with(state_dict=None)
-
-
 def test_get_param_groups_scopes_alignment_to_explicit_process_group(mocker):
     """Disjoint module domains must not import each other's optimizer-group keys."""
     module_group = object()
@@ -169,16 +151,6 @@ def test_get_param_groups_scopes_alignment_to_explicit_process_group(mocker):
     assert any(not group['params'] and group['lr_mult'] == 2.0 for group in world_groups)
     get_world_size.assert_called_once_with(group=None)
     assert all_gather_object.call_args.kwargs == {'group': None}
-
-
-def test_copy_optimizer_param_metadata_preserves_muon_ht_radius():
-    source = torch.empty(1)
-    destination = torch.empty_like(source)
-    source._muon_ht_radius = torch.tensor(2.5)
-
-    copy_optimizer_param_metadata(destination, source)
-
-    assert destination._muon_ht_radius is source._muon_ht_radius
 
 
 @patch('torch.distributed.get_world_size', return_value=1)

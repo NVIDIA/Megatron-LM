@@ -810,13 +810,13 @@ def test_finalization_selects_hyperball_model_initialization(
     run_config.model = GPTModelConfig(transformer=transformer, vocab_size=128, seq_length=16)
     run_config.train.micro_batch_size = 1
     run_config.optimizer.optimizer = optimizer
-    run_config.optimizer.muon_ht_radius = radius
-    run_config.optimizer.muon_ht_eps = 1e-12
+    run_config.optimizer.muon_h_radius = radius
+    run_config.optimizer.muon_h_eps = 1e-12
     run_config.finalize()
-    assert transformer.muon_ht_init is (optimizer != "adam")
-    assert transformer.muon_ht_radius == (radius if optimizer != "adam" else None)
+    assert transformer.muon_h_init is (optimizer != "adam")
+    assert transformer.muon_h_radius == (radius if optimizer != "adam" else None)
     if optimizer != "adam":
-        assert transformer.muon_ht_eps == 1e-12
+        assert transformer.muon_h_eps == 1e-12
 
 
 @pytest.mark.parametrize(

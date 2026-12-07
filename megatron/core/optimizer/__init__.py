@@ -65,6 +65,9 @@ from .distrib_optimizer import DistributedOptimizer
 from .emerging_optimizers import (
     _EMERGING_OPTIMIZERS,
     HAVE_EMERGING_OPTIMIZERS,
+    MuonHFloat16Optimizer,
+    MuonHFP32Optimizer,
+    TensorParallelMuonH,
     _create_emerging_optimizer,
     _create_fsdp_emerging_optimizer,
 )
@@ -1088,12 +1091,15 @@ def _get_megatron_emerging_optimizer(
             if use_layer_wise:
                 layer_wise_base_results.append((optimizer, init_state_fn))
                 continue
+            hyperball = isinstance(optimizer, TensorParallelMuonH)
             if config.bf16:
-                optimizer = Float16OptimizerWithFloat16Params(
-                    optimizer, config, None, init_state_fn
+                wrapper_cls = (
+                    MuonHFloat16Optimizer if hyperball else Float16OptimizerWithFloat16Params
                 )
+                optimizer = wrapper_cls(optimizer, config, None, init_state_fn)
             else:
-                optimizer = FP32Optimizer(optimizer, config, init_state_fn)
+                fp32_wrapper_cls = MuonHFP32Optimizer if hyperball else FP32Optimizer
+                optimizer = fp32_wrapper_cls(optimizer, config, init_state_fn)
             setattr(optimizer, 'grad_stats_parallel_group', model_parallel_group)
             tp_group = pg_collection.tp
             expert_tp_group = getattr(pg_collection, 'expt_tp', tp_group)

@@ -174,7 +174,7 @@ def logical_frobenius_inner_product(
 
 
 @torch.no_grad()  # type: ignore[misc]
-def initialize_muon_ht_parameters(
+def initialize_muon_h_parameters(
     model_chunks: Iterable[torch.nn.Module],
     radius: float | None,
     eps: float,

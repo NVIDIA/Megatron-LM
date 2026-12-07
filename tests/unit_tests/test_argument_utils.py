@@ -68,8 +68,10 @@ class CapturingTransformerConfig:
         self.__dict__.update(kwargs)
 
 
-def _minimal_training_args(monkeypatch):
-    monkeypatch.setattr(sys, 'argv', ['test_argument_utils.py', '--freeze-base-model-for-mtp'])
+def _minimal_training_args(monkeypatch, *extra_args):
+    monkeypatch.setattr(
+        sys, 'argv', ['test_argument_utils.py', '--freeze-base-model-for-mtp', *extra_args]
+    )
     args = parse_args()
     args.num_layers = 2
     args.hidden_size = 128
@@ -164,8 +166,31 @@ def test_hyperball_optimizer_enables_model_initialization_without_radius(optimiz
     args = parser.parse_args(["--optimizer", optimizer])
     args.params_dtype = torch.float32
     config = core_transformer_config_from_args(args, config_class=CapturingTransformerConfig)
-    assert config.muon_ht_init is (optimizer in ("muon_h", "muon_ht"))
-    assert args.muon_ht_radius is None
+    assert config.muon_h_init is (optimizer in ("muon_h", "muon_ht"))
+    assert args.muon_h_radius is None
+
+
+@pytest.mark.parametrize("optimizer", ["muon_h", "muon_ht"])
+def test_hyperball_cli_overrides_reach_model_and_optimizer(monkeypatch, optimizer):
+    args = _minimal_training_args(
+        monkeypatch,
+        "--optimizer",
+        optimizer,
+        "--weight-decay",
+        "0",
+        "--muon-h-radius",
+        "2.5",
+        "--muon-h-eps",
+        "1e-12",
+    )
+    args.freeze_base_model_for_mtp = False
+    validate_args(args)
+    cfg = pretrain_cfg_container_from_args(args)
+    assert cfg.optimizer.optimizer == optimizer
+    assert cfg.model.transformer.muon_h_init
+    for section in (cfg.optimizer, cfg.model.transformer):
+        assert section.muon_h_radius == 2.5
+        assert section.muon_h_eps == 1e-12
 
 
 def test_no_megatron_fsdp_padded_shards_flag_reaches_ddp_config():

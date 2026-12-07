@@ -12,7 +12,7 @@ from packaging.version import Version
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.model_initialization import (
-    initialize_muon_ht_parameters,
+    initialize_muon_h_parameters,
     logical_frobenius_norm,
     logical_matrix_rows,
 )
@@ -22,6 +22,8 @@ from megatron.core.optimizer import get_megatron_optimizer
 from megatron.core.optimizer.emerging_optimizers import (
     _PROFILES,
     HAVE_EMERGING_OPTIMIZERS,
+    MuonHFloat16Optimizer,
+    MuonHFP32Optimizer,
     TensorParallelAdaptiveMuon,
     TensorParallelMuon,
     TensorParallelMuonH,
@@ -31,6 +33,7 @@ from megatron.core.optimizer.emerging_optimizers import (
     get_supported_coefficient_types,
     validate_coefficient_type,
 )
+from megatron.core.optimizer.layer_wise_optimizer import GraphedGradCopyFloat16Optimizer
 from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -710,7 +713,7 @@ def test_muon_ht_model_initialization_constrains_only_muon_parameters():
     embedding_before = model.embedding.detach().clone()
     excluded_before = model.excluded_weight.detach().clone()
 
-    initialize_muon_ht_parameters(
+    initialize_muon_h_parameters(
         [model], radius=2.5, eps=1e-15, pg_collection=_muon_ht_process_groups()
     )
 
@@ -719,7 +722,7 @@ def test_muon_ht_model_initialization_constrains_only_muon_parameters():
     torch.testing.assert_close(model.excluded_weight, excluded_before, rtol=0.0, atol=0.0)
 
 
-def test_muon_ht_initializes_unsharded_cpu_parameter_without_collective(monkeypatch):
+def test_muon_h_initializes_unsharded_cpu_parameter_without_collective(monkeypatch):
     """An explicit empty topology should normalize an unsharded CPU parameter locally."""
     model = nn.Linear(4, 3, bias=False, device="cpu")
     pg_collection = ProcessGroupCollection(
@@ -730,7 +733,7 @@ def test_muon_ht_initializes_unsharded_cpu_parameter_without_collective(monkeypa
         raise AssertionError("Unsharded initialization must not perform a collective")
 
     monkeypatch.setattr(torch.distributed, "all_reduce", unexpected_all_reduce)
-    initialize_muon_ht_parameters([model], radius=2.5, eps=1e-15, pg_collection=pg_collection)
+    initialize_muon_h_parameters([model], radius=2.5, eps=1e-15, pg_collection=pg_collection)
 
     assert model.weight.device.type == "cpu"
     torch.testing.assert_close(model.weight.norm(), torch.tensor(2.5))
@@ -742,7 +745,7 @@ def test_muon_ht_model_initialization_rejects_norm_below_eps():
     model.weight.data.fill_(0.125)
 
     with pytest.raises(ValueError, match="finite, non-zero norm"):
-        initialize_muon_ht_parameters(
+        initialize_muon_h_parameters(
             [model], radius=1.0, eps=0.25, pg_collection=_muon_ht_process_groups()
         )
 
@@ -752,7 +755,7 @@ def test_muon_ht_model_initialization_rejects_missing_process_groups():
     model = nn.Linear(1, 1, bias=False, device="cuda")
 
     with pytest.raises(ValueError, match="explicit ProcessGroupCollection"):
-        initialize_muon_ht_parameters([model], radius=1.0, eps=1e-15, pg_collection=None)
+        initialize_muon_h_parameters([model], radius=1.0, eps=1e-15, pg_collection=None)
 
 
 def test_muon_ht_model_initialization_scales_norm_equal_to_eps():
@@ -760,7 +763,7 @@ def test_muon_ht_model_initialization_scales_norm_equal_to_eps():
     model = nn.Linear(1, 1, bias=False, device="cuda")
     model.weight.data.fill_(0.25)
 
-    initialize_muon_ht_parameters(
+    initialize_muon_h_parameters(
         [model], radius=1.0, eps=0.25, pg_collection=_muon_ht_process_groups()
     )
 
@@ -850,7 +853,7 @@ def test_muon_ht_optimizer_step_preserves_configured_radius_without_state():
     optimizer.step()
 
     torch.testing.assert_close(model.weight.norm(), initial_radius, rtol=1e-5, atol=1e-6)
-    assert not hasattr(model.weight, "_muon_ht_radius")
+    assert not hasattr(model.weight, "_muon_h_radius")
     assert "hyperball_R" not in optimizer.state[model.weight]
 
     optimizer.load_state_dict(optimizer.state_dict())
@@ -1039,7 +1042,7 @@ def test_sampled_radius_uses_logical_tp_gtp_matrix_excluding_padding(is_expert, 
         valid_rows = logical_matrix_rows(parameter, groups)
         start = gtp.rank() * local_rows
         torch.manual_seed(314)
-        initialize_muon_ht_parameters([model], None, 1e-15, groups)
+        initialize_muon_h_parameters([model], None, 1e-15, groups)
         torch.testing.assert_close(
             parameter[:valid_rows], expected_tp[start : start + valid_rows], rtol=0, atol=0
         )
@@ -1236,7 +1239,7 @@ class TestMuonOptimizerMultiRank:
         """The public optimizer factory should construct and run both Hyperball variants."""
         model = Net().bfloat16().cuda()
         model_parallel_cuda_manual_seed(123)
-        initialize_muon_ht_parameters(
+        initialize_muon_h_parameters(
             [model], radius=radius, eps=1e-15, pg_collection=_muon_ht_process_groups()
         )
         initial_radii = {p: p.float().norm().clone() for p in model.parameters() if p.ndim == 2}
@@ -1250,8 +1253,8 @@ class TestMuonOptimizerMultiRank:
             muon_nesterov=True,
             muon_num_ns_steps=5,
             muon_tp_mode="duplicated",
-            muon_ht_eps=1e-15,
-            muon_ht_radius=radius,
+            muon_h_eps=1e-15,
+            muon_h_radius=radius,
             muon_scalar_optimizer=scalar_optimizer,
         )
 
@@ -1293,6 +1296,74 @@ class TestMuonOptimizerMultiRank:
         assert update_successful
         for p, initial_radius in initial_radii.items():
             torch.testing.assert_close(p.float().norm(), initial_radius, rtol=1e-2, atol=1e-2)
+
+    @pytest.mark.parametrize("optimizer_name", ["muon_h", "muon_ht"])
+    @pytest.mark.parametrize(
+        ("bf16", "layer_wise", "graphed_copy"),
+        [
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (True, True, False),
+            (True, True, True),
+        ],
+    )
+    def test_hyperball_model_only_restore_recaptures_radius(
+        self, optimizer_name, bf16, layer_wise, graphed_copy
+    ):
+        """A model-only restore establishes a new sampled radius on the next update."""
+        dtype = torch.bfloat16 if bf16 else torch.float32
+        model = nn.Linear(16, 16, bias=False, device="cuda", dtype=dtype)
+        with torch.no_grad():
+            model.weight.copy_(torch.eye(16, device="cuda", dtype=dtype))
+        model = (
+            self.create_ddp_model_for_layerwise(model)
+            if layer_wise
+            else self.create_ddp_model(model)
+        )
+        if graphed_copy:
+            model.config.cuda_graph_impl = "full_iteration"
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                optimizer=optimizer_name,
+                use_layer_wise_distributed_optimizer=layer_wise,
+                bf16=bf16,
+                lr=0.01,
+                weight_decay=0,
+                clip_grad=0,
+            ),
+            [model],
+            pg_collection=_optimizer_process_groups(),
+            use_gloo_process_groups=False,
+        )
+        (wrapper,) = optimizer.chained_optimizers
+        assert isinstance(wrapper, MuonHFloat16Optimizer if bf16 else MuonHFP32Optimizer)
+        assert isinstance(wrapper, GraphedGradCopyFloat16Optimizer) == graphed_copy
+        raw = wrapper.optimizer
+        sample = torch.eye(16, device="cuda", dtype=dtype)
+
+        def step():
+            model.zero_grad_buffer()
+            optimizer.zero_grad()
+            model(sample).sum().backward()
+            model.finish_grad_sync()
+            assert optimizer.step()[0]
+
+        step()
+        # Each layer-wise owner caches only its own matrices.
+        owned = [p for group in raw.param_groups for p in group["params"]]
+        assert set(raw._hyperball_radii) == set(owned)
+        with torch.no_grad():
+            model.module.weight.copy_(sample * 3)
+        restored_radius = model.module.weight.float().norm()
+        optimizer.reload_model_params()
+        assert not raw._hyperball_radii
+        step()
+        for p in owned:
+            torch.testing.assert_close(raw._hyperball_radii[p], restored_radius)
+        torch.testing.assert_close(
+            model.module.weight.float().norm(), restored_radius, rtol=0.01, atol=0
+        )
 
     def test_get_megatron_optimizer_layer_wise(self):
         """Test get_megatron_optimizer with layer-wise distributed optimizer."""
@@ -1532,7 +1603,7 @@ class TestMuonOptimizerMultiRankTP:
 
         model = nn.Module()
         model.register_parameter("weight", parameter)
-        initialize_muon_ht_parameters([model], radius=2.5, eps=1e-15, pg_collection=pg_collection)
+        initialize_muon_h_parameters([model], radius=2.5, eps=1e-15, pg_collection=pg_collection)
         radius = torch.tensor(2.5, device=parameter.device)
 
         optimizer = TensorParallelMuonHT(
@@ -1574,7 +1645,7 @@ class TestMuonOptimizerMultiRankTP:
 
         model = nn.Module()
         model.register_parameter("weight", parameter)
-        initialize_muon_ht_parameters([model], radius=2.5, eps=1e-15, pg_collection=pg_collection)
+        initialize_muon_h_parameters([model], radius=2.5, eps=1e-15, pg_collection=pg_collection)
         optimizer = TensorParallelMuonHT(
             params=[parameter],
             weight_decay=0.0,
@@ -1592,7 +1663,7 @@ class TestMuonOptimizerMultiRankTP:
             global_inner_product, torch.zeros_like(global_inner_product), atol=1e-5, rtol=0.0
         )
 
-    def test_muon_ht_initializes_cpu_tp_shards_over_nccl(self):
+    def test_muon_h_initializes_cpu_tp_shards_over_nccl(self):
         """CPU-initialized TP shards should use CUDA scalars for NCCL reductions."""
         pg_collection = _optimizer_process_groups()
         tp_rank = pg_collection.tp.rank()
@@ -1605,7 +1676,7 @@ class TestMuonOptimizerMultiRankTP:
             hidden_size=4,
             num_attention_heads=1,
             use_cpu_initialization=True,
-            muon_ht_radius=2.5,
+            muon_h_radius=2.5,
         )
 
         result = prepare_existing_model_chunks_for_distributed_training(
@@ -1647,7 +1718,7 @@ class TestMuonOptimizerMultiRankGTP:
 
         model = nn.Module()
         model.register_parameter("weight", parameter)
-        initialize_muon_ht_parameters([model], radius=2.5, eps=1e-15, pg_collection=pg_collection)
+        initialize_muon_h_parameters([model], radius=2.5, eps=1e-15, pg_collection=pg_collection)
         radius = torch.tensor(2.5, device=parameter.device)
 
         optimizer = TensorParallelMuonHT(

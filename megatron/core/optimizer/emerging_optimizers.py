@@ -33,6 +33,7 @@ from megatron.core.utils import (
 )
 
 from ..transformer.qkv_layout import QKVLayout
+from .optimizer import Float16OptimizerWithFloat16Params, FP32Optimizer
 from .optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
 
 try:
@@ -830,6 +831,23 @@ class TensorParallelMuonH(TensorParallelMuon):
         p.mul_(scale.to(dtype=p.dtype))
 
 
+class MuonHFloat16Optimizer(Float16OptimizerWithFloat16Params):
+    """Recompute sampled radii from restored master weights on the next update."""
+
+    def reload_model_params(self, state_dict=None):
+        """Refresh the master weights used to sample the next radius."""
+        super().reload_model_params(state_dict)
+        self.optimizer.reset_parameter_cache()
+
+
+class MuonHFP32Optimizer(FP32Optimizer):
+    """Recompute sampled radii after an in-place model-only restore."""
+
+    def reload_model_params(self, state_dict=None):
+        """Invalidate cached radii for the restored FP32 parameters."""
+        self.optimizer.reset_parameter_cache()
+
+
 class TensorParallelMuonHT(TensorParallelMuonH):
     """MuonH with a tangent-space projection of the raw gradient.
 
@@ -1055,8 +1073,8 @@ def _adaptive_muon_config_to_kwargs(config, model_chunks, pg_collection) -> Dict
 def _hyperball_muon_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any]:
     """Convert OptimizerConfig to TensorParallelMuonH/HT constructor kwargs."""
     kwargs = _muon_config_to_kwargs(config, model_chunks, pg_collection)
-    kwargs["hyperball_eps"] = config.muon_ht_eps
-    kwargs["hyperball_radius"] = config.muon_ht_radius
+    kwargs["hyperball_eps"] = config.muon_h_eps
+    kwargs["hyperball_radius"] = config.muon_h_radius
     return kwargs
 
 

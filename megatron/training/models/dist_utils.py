@@ -14,7 +14,7 @@ from megatron.core.distributed import (
 )
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV2
 from megatron.core.full_cuda_graph import get_shared_capture_stream
-from megatron.core.model_initialization import initialize_muon_ht_parameters
+from megatron.core.model_initialization import initialize_muon_h_parameters
 from megatron.core.optimizer.layer_wise_optimizer import configure_ddp_for_layer_wise_optimizer
 
 try:
@@ -178,9 +178,9 @@ def prepare_existing_model_chunks_for_distributed_training(
         raise ValueError("ddp_config is required when wrap_with_ddp is True")
 
     init_model_with_meta_device = transformer_config.init_model_with_meta_device
-    muon_ht_radius = transformer_config.muon_ht_radius
+    muon_h_radius = transformer_config.muon_h_radius
     initialize_hyperball = transformer_config.perform_initialization and (
-        transformer_config.muon_ht_init or muon_ht_radius is not None
+        transformer_config.muon_h_init or muon_h_radius is not None
     )
     if initialize_hyperball and init_model_with_meta_device and (
         use_torch_fsdp2 or use_megatron_fsdp
@@ -216,10 +216,10 @@ def prepare_existing_model_chunks_for_distributed_training(
                     model_module.to(target_device)
 
     if not init_model_with_meta_device and initialize_hyperball:
-        initialize_muon_ht_parameters(
+        initialize_muon_h_parameters(
             model_list,
-            radius=muon_ht_radius,
-            eps=transformer_config.muon_ht_eps,
+            radius=muon_h_radius,
+            eps=transformer_config.muon_h_eps,
             pg_collection=pg_collection,
         )
 
@@ -232,10 +232,10 @@ def prepare_existing_model_chunks_for_distributed_training(
             for model_module in model_list
         ]
         if initialize_hyperball:
-            initialize_muon_ht_parameters(
+            initialize_muon_h_parameters(
                 model_list,
-                radius=muon_ht_radius,
-                eps=transformer_config.muon_ht_eps,
+                radius=muon_h_radius,
+                eps=transformer_config.muon_h_eps,
                 pg_collection=pg_collection,
             )
 

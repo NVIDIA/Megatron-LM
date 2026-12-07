@@ -6,7 +6,7 @@ import torch.nn as nn
 
 import megatron.core.parallel_state as ps
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TERowParallelLinear
-from megatron.core.model_initialization import initialize_muon_ht_parameters
+from megatron.core.model_initialization import initialize_muon_h_parameters
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import (
     ColumnParallelLinear,
@@ -56,7 +56,7 @@ class Test:
             hidden_size=12,
             num_attention_heads=4,
             use_cpu_initialization=True,
-            muon_ht_init=enabled,
+            muon_h_init=enabled,
             perform_initialization=perform_initialization,
         )
         model = nn.Linear(12, 8, bias=True)
@@ -95,7 +95,7 @@ class Test:
         expected = torch.empty(8, 16).normal_(std=16**-0.5)
         next_draw = torch.randn(3)
         torch.manual_seed(111)
-        initialize_muon_ht_parameters([model, model], None, 1e-15, groups)
+        initialize_muon_h_parameters([model, model], None, 1e-15, groups)
         torch.testing.assert_close(model.weight, expected, rtol=0, atol=0)
         torch.testing.assert_close(torch.randn(3), next_draw, rtol=0, atol=0)
         for param in (model.excluded, model.embedding, model.frozen):
@@ -108,7 +108,7 @@ class Test:
         model.weight._high_precision_init_val = snapshot
         groups = ProcessGroupCollection(tp=None, expt_tp=None, gtp_remat=None, expt_gtp_remat=None)
 
-        initialize_muon_ht_parameters([model], radius, 1e-15, groups)
+        initialize_muon_h_parameters([model], radius, 1e-15, groups)
 
         torch.testing.assert_close(snapshot, model.weight, rtol=0, atol=0)
 
@@ -119,7 +119,7 @@ class Test:
             num_layers=1,
             hidden_size=12,
             num_attention_heads=4,
-            muon_ht_init=True,
+            muon_h_init=True,
             init_model_with_meta_device=True,
         )
         groups = ProcessGroupCollection(tp=None, expt_tp=None, gtp_remat=None, expt_gtp_remat=None)
@@ -133,11 +133,11 @@ class Test:
             )
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-    def test_muon_ht_init_runs_before_distributed_wrapping(self):
+    def test_muon_h_init_runs_before_distributed_wrapping(self):
         """The model initialization lifecycle should enforce a configured Hyperball radius."""
         Utils.initialize_model_parallel(1, 1)
         config = TransformerConfig(
-            num_layers=1, hidden_size=12, num_attention_heads=4, muon_ht_radius=2.5
+            num_layers=1, hidden_size=12, num_attention_heads=4, muon_h_radius=2.5
         )
         model = nn.Linear(12, 12, bias=True, device="cuda")
 
@@ -152,14 +152,14 @@ class Test:
         torch.testing.assert_close(result[0].weight.norm(), torch.tensor(2.5, device="cuda"))
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-    def test_muon_ht_init_respects_disabled_parameter_initialization(self):
+    def test_muon_h_init_respects_disabled_parameter_initialization(self):
         """Checkpoint-oriented model construction should not modify uninitialized parameters."""
         Utils.initialize_model_parallel(1, 1)
         config = TransformerConfig(
             num_layers=1,
             hidden_size=12,
             num_attention_heads=4,
-            muon_ht_radius=2.5,
+            muon_h_radius=2.5,
             perform_initialization=False,
         )
         model = nn.Linear(12, 12, bias=False, device="cuda")
