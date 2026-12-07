@@ -1347,6 +1347,7 @@ def test_model_precision_is_derived_centrally(monkeypatch, run_config, fp8_recip
             num_attention_heads=4,
             bf16=True,
             params_dtype=torch.bfloat16,
+            fp8="hybrid",
             fp8_recipe=fp8_recipe,
         ),
         seq_length=64,
