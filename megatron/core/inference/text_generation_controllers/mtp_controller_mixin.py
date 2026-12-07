@@ -114,6 +114,21 @@ class MTPControllerMixin:
         etp_size = getattr(config, "expert_tensor_parallel_size", None) or 1
         return ep_size * etp_size > 1
 
+    def _reset_mtp_step_state(self) -> None:
+        """Return the per-step speculative-decoding buffers to their idle state.
+
+        A completed step leaves no accepted drafts behind: every row of
+        `_accepted_tokens_per_request` is -1 and every accepted count is 0. The other MTP
+        buffers (sampled tokens, draft tokens, last-accepted indices) are rewritten for the
+        active rows before every read, so they carry no idle state. Anything that runs the
+        verify path outside a real step, such as CUDA-graph warmup on dummy requests, must
+        call this afterwards so that the next real step starts from the same state.
+        """
+        if not self.num_speculative_tokens:
+            return
+        self._accepted_tokens_per_request.fill_(-1)
+        self._accepted_token_counts_per_request.fill_(0)
+
     def _init_mtp_sampling_tensors(self):
         """Pre-allocate MTP sampling tensors.
 

@@ -765,6 +765,11 @@ class DynamicInferenceEngine(
         if mtp_warmup_enabled and mtp_seen_batch_sizes:
             logger.info("> MTP CUDA graph warmup: %d batch size(s)", len(mtp_seen_batch_sizes))
 
+        # Warmup ran the speculative verify path on dummy decode requests without the end of a
+        # real step, so dummy drafts that happened to match their sampled token are still marked
+        # accepted. Leave the controller as a completed step would.
+        controller._reset_mtp_step_state()
+
         # Memory usage.
         time_end = time.time()
         mem_stats_end = torch.cuda.memory_stats()
