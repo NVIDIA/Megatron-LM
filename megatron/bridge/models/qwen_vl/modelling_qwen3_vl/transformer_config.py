@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 
-from megatron.bridge.utils.cuda_graph import clear_cuda_graph_modules, set_cuda_graph_modules
+from megatron.training.utils.cuda_graph import clear_cuda_graph_modules, set_cuda_graph_modules
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 
