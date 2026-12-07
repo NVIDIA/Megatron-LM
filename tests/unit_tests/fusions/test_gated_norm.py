@@ -233,6 +233,7 @@ def test_generalized_layout_forward_backward(shape, layout, dtype, zero_centered
         ("weight_device", "RMSNorm weight"),
         ("weight_shape", "contiguous RMSNorm weight"),
         ("weight_stride", "contiguous RMSNorm weight"),
+        ("rows", r"fewer than 2\*\*31 rows"),
         ("batch_grid", "a batch of at most 65535"),
     ],
 )
@@ -270,6 +271,9 @@ def test_validate_rejects_unsupported_inputs(norm_inputs, case, match):
         module.out_norm.weight = torch.nn.Parameter(torch.ones(256, device=x.device))
     elif case == "weight_stride":
         module.out_norm.weight = torch.nn.Parameter(torch.ones(256, device=x.device)[::2])
+    elif case == "rows":
+        batch = 2**31 // (x.shape[1] * x.shape[2]) + 1
+        x, gate = x.expand(batch, -1, -1, -1), gate.expand(batch, -1, -1, -1)
     elif case == "batch_grid":
         # A batch stride of 0 does not fold the batch into the tokens.
         x, gate = x.expand(65536, -1, -1, -1), gate.expand(65536, -1, -1, -1)
