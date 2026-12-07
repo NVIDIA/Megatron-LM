@@ -12,7 +12,10 @@ import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Partial, Replicate, Shard
 
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import comm_utils, layout_builder
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+    layout_builder,
+    uneven_all_gather,
+)
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.dbuffer import DBuffer
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import (
     BlockAtomic,
@@ -1245,9 +1248,9 @@ def test_allgather_uneven_staged_fills_each_peer_range(distributed_setup, tensor
     sharded_buffer = DBuffer.distribute_tensors(tensors, mesh, [placement], layout=layout)
     destination = DBuffer(mesh, [Replicate()], layout, sharded_buffer.dtype, sharded_buffer.device)
 
-    comm_utils._allgather_uneven_staged(
+    uneven_all_gather._allgather_uneven_staged(
         sharded_buffer.local_buffer,
-        comm_utils.peer_chunks(sharded_buffer, destination, [placement], 0),
+        sharded_buffer._peer_chunks(destination, [placement], 0),
         mesh.get_group(0),
     )
 
@@ -1277,7 +1280,11 @@ def test_symmetric_peer_writes_into_view_keep_surrounding_data(distributed_setup
     handle = symm_mem.rendezvous(out, group=group.group_name)
     if send == "multicast" and not handle.multicast_ptr:
         pytest.skip("Requires NVLS multicast.")
-    write = comm_utils._multicast_to_peers if send == "multicast" else comm_utils._copy_to_peers
+    write = (
+        uneven_all_gather._multicast_to_peers
+        if send == "multicast"
+        else uneven_all_gather._copy_to_peers
+    )
     handle.barrier(channel=0)
     write(handle, shard, out, start)
     handle.barrier(channel=0)
