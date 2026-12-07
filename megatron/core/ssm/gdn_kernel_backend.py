@@ -27,11 +27,11 @@ MIN_CUDNN_FRONTEND_VERSION = Version("1.33.0")
 TE_GDN_KEY_HEAD_DIM_MULTIPLE = 64
 """Key head dim multiple that every cuDNN GDN engine needs from nvidia-cudnn-frontend 1.34 on."""
 
-TE_GDN_KEY_HEAD_DIM_MULTIPLE_VERSION = Version("1.34.0.dev85883254")
+TE_GDN_KEY_HEAD_DIM_MULTIPLE_VERSION = Version("1.34.0.dev0")
 """First nvidia-cudnn-frontend version whose GDN engines all decline other key head dims.
 
-This is the first 1.34 dev wheel with the cuTile guard (NVIDIA/cudnn-frontend#2927). Earlier 1.34
-dev wheels still take a key head dim of 32.
+The cuTile guard came in NVIDIA/cudnn-frontend#2927, during the 1.34 dev cycle. ``dev0`` treats
+every 1.34 pre-release as having it, so container dev builds are covered too.
 """
 
 

@@ -210,7 +210,6 @@ def test_gdn_rejects_te_backend_with_old_cudnn_frontend(monkeypatch, version, ex
     [
         ("1.34.0", 32, True),
         ("1.34.0.dev85883254", 32, True),
-        ("1.34.0.dev85638137", 32, False),
         ("1.34.0", 64, False),
         ("1.34.0", 128, False),
         ("1.33.0", 32, False),
