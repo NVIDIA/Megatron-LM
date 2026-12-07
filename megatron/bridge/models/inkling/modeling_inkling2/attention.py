@@ -52,7 +52,7 @@ from megatron.bridge.models.inkling.modeling_inkling2.ops import (
 )
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TERowParallelLinear
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.packed_seq_helpers import get_cu_seqlens
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
@@ -147,6 +147,8 @@ def packed_cu_seqlens(packed_seq_params: PackedSeqParams | None) -> torch.Tensor
     """Return the token-layout document boundaries of a packed batch, or ``None``."""
     if packed_seq_params is None:
         return None
+    # The attention and the MoE short convolution read only these boundaries.
+    require_flat(packed_seq_params, "Inkling2")
     if packed_seq_params.qkv_format != "thd":
         raise ValueError(
             f"Inkling2 supports packed sequences only in THD format, got {packed_seq_params.qkv_format}"

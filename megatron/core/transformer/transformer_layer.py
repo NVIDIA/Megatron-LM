@@ -636,6 +636,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             return get_fp4_context(self.config, self.layer_number - 1)
         return nullcontext()
 
+    def shared_prefix_unsupported(self) -> list[str]:
+        """The hidden dropout this layer holds. A layer spec can pass one that the config does
+        not show. One draw on a reused row would serve every sequence that reads it."""
+        return ["hidden dropout"] if self.hidden_dropout > 0 else []
+
     def create_mcore_cudagraph_manager(self, config):
         """Register the transformer layer for cudagraphs."""
 

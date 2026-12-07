@@ -30,7 +30,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
-from megatron.core.shared_prefix import check_hidden_dropout
+from megatron.core.shared_prefix import ensure_shared_prefix_support
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
@@ -722,6 +722,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             self.preprocess_for_paged_stash()
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        # A model that no producer checked is checked on its first shared-prefix batch.
+        ensure_shared_prefix_support(self, packed_seq_params)
         check_shared_prefix_mtp(packed_seq_params, self.config)
         if inference_context is not None:
             require_flat(packed_seq_params, "inference")
@@ -1061,10 +1063,9 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             self.preprocess_for_fine_grained_offloading()
         if self.config.moe_paged_stash:
             self.preprocess_for_paged_stash()
+        # The schedule plan runs the layers without the forward of the model.
+        ensure_shared_prefix_support(self, packed_seq_params)
         check_shared_prefix_mtp(packed_seq_params, self.config)
-        # The schedule plan runs the layers without the forward of their stacks, and that
-        # forward holds this check.
-        check_hidden_dropout(packed_seq_params, self)
 
         from ..common.model_chunk_schedule_plan import TransformerModelChunkSchedulePlan
 

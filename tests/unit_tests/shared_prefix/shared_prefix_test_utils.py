@@ -377,7 +377,7 @@ class Pack:
 
     input_ids: torch.Tensor
     position_ids: torch.Tensor
-    loss_mask: torch.Tensor  # 1 on completion tokens (the tokens that are predicted)
+    loss_mask: torch.Tensor  # 1 on every stored token, 0 on a pad row
     labels: torch.Tensor  # next-token target of a row, -1 where the row predicts no completion
     real_lengths: list
     slot_lengths: list
@@ -455,7 +455,7 @@ def _assemble(problem: Problem, segments: list, pad_multiple: int, **extra) -> t
         length = int(ids.numel())
         input_ids[start : start + length] = ids
         position_ids[start : start + length] = seg["first_position"] + torch.arange(length)
-        loss_mask[start + prompt : start + length] = 1
+        loss_mask[start : start + length] = 1
         # The last stored prompt row predicts the first completion token, and every completion
         # row but the last predicts the next one.
         labels[start + prompt - 1 : start + length - 1] = ids[prompt:]
@@ -485,8 +485,8 @@ def _check_pack(problem: Problem, pack: Pack) -> None:
         raise AssertionError("a logical row maps to a buffer row with another position")
     if int((pack.labels >= 0).sum()) != problem.num_targets:
         raise AssertionError("the pack does not hold one target per completion token")
-    if int(pack.loss_mask.sum()) != problem.num_targets:
-        raise AssertionError("the loss mask does not mark every completion token once")
+    if int(pack.loss_mask.sum()) != sum(pack.real_lengths):
+        raise AssertionError("the loss mask does not mark every stored token once")
 
 
 def build_flat_pack(problem: Problem, pad_multiple: int = 1) -> Pack:
@@ -765,7 +765,11 @@ def run_pack(
         attention_mask=None,
         packed_seq_params=pack.packed_seq_params(on, par.cp_size),
     )
-    if handle.mtp_depth:
+    if handle.mtp_depth and par.cp_size > 1:
+        # Under context parallelism the MTP loss rolls inside the slots, so without a mask it
+        # counts their pad rows, which the two packs do not share. On one rank the model gets
+        # no mask: the MTP loss counts every stored row, a head row once per segment that
+        # reads it.
         kwargs["loss_mask"] = shard(pack.loss_mask)[None]
     if par.tp_size > 1:
         kwargs["runtime_gather_output"] = True

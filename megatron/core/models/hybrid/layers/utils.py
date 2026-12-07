@@ -155,9 +155,10 @@ def invoke_custom_layer(
 
     ``input_ids`` is optional and may be None, including in HybridModel's MTP stacks.
     Custom layers must handle missing IDs; token-dependent MTP execution is not supported.
-    A layer that handles shared-prefix batches sets ``supports_shared_prefix``.
+    A layer that handles shared-prefix batches sets ``supports_shared_prefix``, which
+    ``MegatronModule`` declares as False.
     """
-    if not getattr(layer, "supports_shared_prefix", False):
+    if not layer.supports_shared_prefix:
         require_flat(packed_seq_params, type(layer).__name__)
     output = layer(
         hidden_states,
