@@ -965,25 +965,28 @@ def test_gradient_clipping_reaches_global_norm(
 
 
 @pytest.mark.parametrize(
-    ("fp32_value", "bf16_value"),
+    ("fp32_value", "bf16_value", "use_te"),
     [
-        (2.0, 5.0),
-        (float("inf"), 5.0),
-        (float("nan"), 5.0),
-        (2.0, float("inf")),
-        (2.0, float("nan")),
+        (2.0, 5.0, True),
+        (float("inf"), 5.0, True),
+        (float("nan"), 5.0, True),
+        (2.0, float("inf"), True),
+        (2.0, float("nan"), True),
+        (2.0, 5.0, False),
     ],
-    ids=["finite", "fp32-inf", "fp32-nan", "bf16-inf", "bf16-nan"],
+    ids=["finite", "fp32-inf", "fp32-nan", "bf16-inf", "bf16-nan", "without-te"],
 )
 def test_fused_grad_norm_with_mixed_shard_layouts(
-    process_group_collection, monkeypatch, fp32_value, bf16_value
+    process_group_collection, monkeypatch, fp32_value, bf16_value, use_te
 ):
-    """Fuse unreplicated FP32 and BF16 shards in homogeneous batches."""
+    """Check homogeneous TE batches and per-shard FP32 accumulation without TE."""
     world_size = dist.get_world_size()
     if world_size < 2:
         pytest.skip("The test requires multiple ranks to exercise replica weighting.")
-    if fully_sharded_optimizer.l2_norm_impl is fully_sharded_optimizer.local_multi_tensor_l2_norm:
-        pytest.skip("The test requires a native multi-tensor L2 backend.")
+    if use_te and not fully_sharded_optimizer.USING_TE_MULTI_TENSOR:
+        pytest.skip("The test requires Transformer Engine multi-tensor L2.")
+    if not use_te:
+        monkeypatch.setattr(fully_sharded_optimizer, "USING_TE_MULTI_TENSOR", False)
 
     mesh = init_device_mesh("cuda", (world_size,))
     fp32_grads = [torch.full((4,), fp32_value, device="cuda"), torch.full((5,), 3.0, device="cuda")]
@@ -1027,9 +1030,7 @@ def test_fused_grad_norm_with_mixed_shard_layouts(
     expected_squared = sharded_squared * world_size + 3 * 4**2
     expected = torch.tensor(expected_squared, dtype=torch.float32, device="cuda").sqrt()
     torch.testing.assert_close(norm, expected, equal_nan=True)
-    expected_batches = [fp32_grads]
-    if fully_sharded_optimizer.USING_TE_MULTI_TENSOR:
-        expected_batches.append(bf16_grads)
+    expected_batches = (fp32_grads, bf16_grads) if use_te else ()
     assert fused_batches == [[grad.data_ptr() for grad in batch] for batch in expected_batches]
 
 
