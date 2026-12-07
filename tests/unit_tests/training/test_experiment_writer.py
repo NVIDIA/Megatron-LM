@@ -176,12 +176,12 @@ def test_logger_validation_reads_environment_without_changing_the_recipe(monkeyp
     logger_config.validate()
     assert asdict(logger_config) == original
 
-    logger_config.finalize()
-    logger_config.finalize()
-    assert logger_config.mlflow_run_name == "launcher-run"
+    assert logger_config.resolved().mlflow_run_name == "launcher-run"
+    assert asdict(logger_config) == original
+    # The environment is re-read on every use and never pinned into the config.
     monkeypatch.setenv("MLFLOW_RUN_NAME", "later-environment")
-    logger_config.finalize()
-    assert logger_config.mlflow_run_name == "launcher-run"
+    assert logger_config.resolved().mlflow_run_name == "later-environment"
+    assert logger_config.mlflow_run_name is None
 
 
 def test_wandb_environment_alone_enables_tracking_and_beats_generated_defaults(

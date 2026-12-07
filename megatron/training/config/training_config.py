@@ -3,7 +3,7 @@
 import json
 import os
 import signal
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Literal, Optional
 
 
@@ -603,10 +603,14 @@ class LoggerConfig:
         settings["mlflow_experiment_id"] = experiment_id
         return settings
 
-    def finalize(self) -> None:
-        """Store environment defaults before runtime services and config logging start."""
-        for name, value in self._environment_defaults().items():
-            setattr(self, name, value)
+    def resolved(self) -> "LoggerConfig":
+        """Return a copy with environment defaults applied, leaving this config unchanged.
+
+        Environment variables are never written back into the config: explicitly set
+        values always win over the environment, so copying a stray variable into the
+        config would pin it for every later use of that config (saved, reloaded or reused).
+        """
+        return replace(self, **self._environment_defaults())
 
     def validate(self) -> None:
         """Check logging requirements shared by CLI and native configurations."""

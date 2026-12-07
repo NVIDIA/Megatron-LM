@@ -54,8 +54,12 @@ class ExperimentWriter:
         self._closed = False
         self._previous_excepthook = None
         self._failure_hook = None
-        logger_cfg = cfg.logger
+        # Environment defaults are resolved here, on a copy, instead of being stored in cfg.
+        logger_cfg = cfg.logger.resolved()
         config = serialize_config_for_logging(cfg)
+        config["logger"].update(
+            {name: getattr(logger_cfg, name) for name in cfg.logger._environment_defaults()}
+        )
         try:
             if logger_cfg.wandb_project:
                 if logger_cfg.wandb_exp_name == "":

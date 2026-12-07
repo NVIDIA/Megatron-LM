@@ -394,11 +394,12 @@ def _set_experiment_writer(args):
     global _GLOBAL_EXPERIMENT_WRITER
     _ensure_var_is_not_initialized(_GLOBAL_EXPERIMENT_WRITER, 'experiment writer')
     cfg = get_run_config()
+    logger_cfg = cfg.logger.resolved()
     if (
-        cfg.logger.wandb_project
-        or cfg.logger.mlflow_experiment
-        or cfg.logger.mlflow_experiment_id
-        or cfg.logger.comet_project
+        logger_cfg.wandb_project
+        or logger_cfg.mlflow_experiment
+        or logger_cfg.mlflow_experiment_id
+        or logger_cfg.comet_project
     ) and safe_get_rank() == safe_get_world_size() - 1:
         from megatron.training.logging.experiment_writer import ExperimentWriter
 
@@ -411,7 +412,7 @@ def _set_one_logger(args):
     _ensure_var_is_not_initialized(_GLOBAL_ONE_LOGGER, 'one logger')
 
     if cfg.logger.enable_one_logger and safe_get_rank() == (safe_get_world_size() - 1):
-        if cfg.logger.one_logger_async or cfg.logger.wandb_project:
+        if cfg.logger.one_logger_async or cfg.logger.resolved().wandb_project:
             one_logger_async = True
         else:
             one_logger_async = False
