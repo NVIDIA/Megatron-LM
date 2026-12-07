@@ -269,7 +269,6 @@ def test_flashinfer_replays_in_cuda_graph(
         max_context=bound,
         page_table=page_table,
         group=dsa_gqa_flashinfer.union_group(NUM_HEADS),
-        union_keys=bound,
         **buffers,
     )
 
@@ -481,7 +480,6 @@ def test_padding_rows_are_zero_and_unwritten_cache_is_never_read(case, index_key
         max_context=bound,
         page_table=page_table,
         group=dsa_gqa_flashinfer.union_group(NUM_HEADS),
-        union_keys=bound,
         **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
     )
 
@@ -864,7 +862,6 @@ def test_flashinfer_mixed_step_replays_bit_exactly_when_deterministic():
         max_context=bound,
         page_table=page_table,
         group=dsa_gqa_flashinfer.union_group(NUM_HEADS),
-        union_keys=bound,
         **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
     )
 
@@ -1008,7 +1005,6 @@ def test_deterministic_selection_breaks_ties_toward_smaller_positions(
         max_context=bound,
         page_table=page_table,
         group=dsa_gqa_flashinfer.union_group(NUM_HEADS),
-        union_keys=bound,
         **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
     )
     output = dsa_gqa_flashinfer.flashinfer_sparse_attention(
@@ -1278,7 +1274,6 @@ def _random_step(
     heads=NUM_HEADS,
     topk=TOPK,
     group=None,
-    union_keys=None,
     shared_pages=False,
     seed=0,
 ):
@@ -1327,7 +1322,6 @@ def _random_step(
         max_context=bound,
         page_table=page_table,
         group=group,
-        union_keys=bound if union_keys is None else union_keys,
         **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
     )
     return SimpleNamespace(
@@ -1420,50 +1414,167 @@ def test_context_beyond_every_union_group_is_rejected_at_creation():
         )
 
 
-@pytest.mark.skipif(
+requires_flashinfer_dsa_2048 = pytest.mark.skipif(
     not torch.cuda.is_available() or not _flashinfer_supported(2048),
     reason="FlashInfer's DSA kernels are not installed or not supported on this device",
 )
-def test_million_token_context_serves_short_and_long_prefills():
-    """A context configured for 1M tokens with one local query head and top-k 2048 builds; an
-    eager two-token prompt runs with the step's own key bound (128-row groups) and a CUDA-graph
-    plan with the configured bound picks a group that fits FlashInfer's union_key_limit, and
-    both match the exact reference (the first prefill used to raise)."""
+
+
+def _million_token_metadata(heads=1, topk=2048):
     device = torch.device("cuda", torch.cuda.current_device())
-    context_len, topk = 1 << 20, 2048
-    limits = dsa_gqa_flashinfer.union_key_limits(device, 1, topk)
-    metadata = FlashInferDSAMetadata(
+    context_len = 1 << 20
+    return FlashInferDSAMetadata(
         max_requests=4,
-        max_tokens=256,
+        max_tokens=2048,
         max_kv_blocks=context_len // 256,
         block_size_tokens=256,
         max_sequence_length=context_len,
-        query_heads=1,
+        query_heads=heads,
         index_topk=topk,
-        union_key_limits=limits,
+        union_key_limits=dsa_gqa_flashinfer.union_key_limits(device, heads, topk),
     )
+
+
+@requires_flashinfer_dsa_2048
+def test_million_token_context_serves_short_and_long_prefills():
+    """A context configured for 1M tokens with one local query head and top-k 2048 builds, with
+    the largest union-core group whose FlashInfer union_key_limit covers 1M keys; a two-token
+    prompt runs in that group over the configured key bound and matches the exact reference
+    (the first prefill used to raise)."""
+    metadata = _million_token_metadata()
+    context_len, topk, limits = 1 << 20, 2048, metadata.union_key_limits
     metadata.update([2, 37], [2, 3000], padded_tokens=256, padded_requests=4, decode_only=False)
-    graph_group = metadata.plan().group
-    assert limits[graph_group] >= context_len and metadata.plan().union_keys == context_len
-    assert graph_group < 128 or limits[128] >= context_len
-    metadata.update(
-        [2, 37], [2, 3000], padded_tokens=256, padded_requests=4, decode_only=False, union_keys=3000
+    group = metadata.plan().group
+    assert limits[group] >= context_len and metadata.plan().max_context == context_len
+    assert group < 128 or limits[128] >= context_len
+    step = _random_step(
+        [2, 37],
+        [2, 3000],
+        256,
+        4,
+        bound=context_len,
+        heads=1,
+        topk=topk,
+        group=group,
+        shared_pages=True,
     )
-    assert metadata.plan().group == 128 and metadata.plan().union_keys == 3000
-    for group, union_keys in ((128, 3000), (graph_group, context_len)):
-        step = _random_step(
-            [2, 37],
-            [2, 3000],
-            256,
-            4,
-            bound=context_len,
-            heads=1,
-            topk=topk,
-            group=group,
-            union_keys=union_keys,
-            shared_pages=True,
+    _assert_matches_reference(step, _attend(step))
+
+
+def _compiled_kernel_count():
+    """FlashInfer CuTe-DSL kernels and FA4 forward kernels compiled (or loaded from a disk
+    cache) by this process."""
+    from flash_attn.cute.interface import _flash_attn_fwd
+    from flashinfer.cute_dsl import launch
+
+    return launch.compiled.cache_info().misses + len(_flash_attn_fwd.compile_cache.cache)
+
+
+@requires_flashinfer_dsa_2048
+@pytest.mark.parametrize("heads", [1, 16])
+def test_eager_steps_compile_nothing_after_warm_up_and_keep_their_bits(heads):
+    """After ``warm_up_union_core`` (what the context runs at creation), eager steps whose
+    longest request sweeps 16K .. 1M keys (across every size at which FlashInfer's union kernel
+    used to recompile when it was sized for the step's longest request) and a step with more
+    than 256 union-core groups compile no new FlashInfer or FA4 kernel. A request's output is
+    bitwise the same whatever longer request shares the step: the union-core group is fixed for
+    the context (with one head, a step with a request past 524,288 keys used to switch from
+    128-row to 64-row groups)."""
+    metadata = _million_token_metadata(heads)
+    context_len, topk = 1 << 20, 2048
+    probe = _random_step(
+        [2048], [5000], 2048, 1, bound=context_len, heads=heads, topk=topk, shared_pages=True
+    )
+    dsa_gqa_flashinfer.warm_up_union_core(metadata, probe.keys, probe.values, index_topk=topk)
+
+    def eager(query_lengths, kv_lengths, padded_rows, query, index_query):
+        """The step as dynamic_context plans it when eager, on ``probe``'s caches."""
+        step = SimpleNamespace(**vars(probe))
+        step.query, step.index_query = query, index_query
+        metadata.update(
+            query_lengths,
+            kv_lengths,
+            padded_tokens=padded_rows,
+            padded_requests=len(query_lengths),
+            decode_only=False,
         )
-        _assert_matches_reference(step, _attend(step))
+        table = step.table[:1].expand(len(query_lengths), -1).contiguous()
+        metadata.transfer(table, non_blocking=False)
+        step.plan = metadata.plan()
+        assert (step.plan.group, step.plan.max_context) == (metadata.group, context_len)
+        # Deterministic selection, so that only the union core could change a row's bits.
+        return _attend(step, deterministic=True)
+
+    def padded(*parts, rows):
+        """``parts`` stacked, then zero padding rows up to ``rows``."""
+        pad = parts[0].new_zeros(rows - sum(p.size(0) for p in parts), *parts[0].shape[1:])
+        return torch.cat((*parts, pad))
+
+    query, index_query = probe.query[:300], probe.index_query[:300]
+    # The first step also compiles the rest of the prefill path.
+    alone = eager([300], [5000], 384, padded(query, rows=384), padded(index_query, rows=384))
+    alone = alone[:300].clone()
+    compiled = _compiled_kernel_count()
+    # More than 256 union-core groups with 16 heads (8-row groups).
+    eager([2048], [5000], 2048, probe.query, probe.index_query)
+    if heads == 16:
+        assert metadata.plan().batch_starts.numel() - 1 > (
+            dsa_gqa_flashinfer.FA4_BATCH_LOOKUP_THRESHOLD
+        )
+    edges = [(1 << b) + d for b in range(14, 21) for d in (-1, 0, 1) if (1 << b) + d <= context_len]
+    for longest in edges:
+        output = eager(
+            [300, 300],
+            [5000, longest],
+            684,
+            padded(query, query * 0.5, rows=684),
+            padded(index_query, index_query, rows=684),
+        )
+        # Request 0's rows keep their bits next to a request of any length.
+        assert torch.equal(output[:300].view(torch.int16), alone.view(torch.int16)), longest
+    assert _compiled_kernel_count() == compiled
+
+
+@requires_flashinfer_dsa
+def test_eager_and_graphed_steps_use_the_same_union_core():
+    """The context plans eager and CUDA-graphed steps with the same union-core group and key
+    bound (the configured context), so a request's prefill rows do not depend on whether its
+    step ran as a graph."""
+    from megatron.core.transformer.enums import InferenceCudaGraphScope
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        context = DynamicInferenceContext(
+            model_config=_config(
+                cuda_graph_impl="local", inference_cuda_graph_scope=InferenceCudaGraphScope.block
+            ),
+            inference_config=_inference_config(
+                dsa_backend="flashinfer",
+                block_size_tokens=256,
+                max_sequence_length=8192,
+                num_cuda_graphs=4,
+                cuda_graph_max_tokens=256,
+            ),
+        )
+        plans = {}
+        for request_id, length in enumerate([100, 3000]):  # in a graph bucket, then eager
+            context.reset()
+            context.add_request(
+                DynamicInferenceRequest(
+                    request_id=request_id,
+                    prompt_tokens=torch.arange(length, device="cpu") % 100,
+                    sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=-1),
+                )
+            )
+            context.initialize_attention_state()
+            plan = context.dsa_metadata.plan()
+            plans[context.using_cuda_graph_this_step()] = (plan.group, plan.max_context)
+        assert plans == {
+            True: (context.dsa_metadata.group, 8192),
+            False: (context.dsa_metadata.group, 8192),
+        }
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @requires_flashinfer_dsa

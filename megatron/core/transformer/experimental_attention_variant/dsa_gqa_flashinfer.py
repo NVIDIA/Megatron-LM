@@ -10,10 +10,13 @@ when the path is requested.
   (gvr_2), then trtllm-gen token-sparse attention.
 - **Prefill rows**, in 128-row tiles of one request each: a threshold from sampled scores, one
   fused sweep that keeps the keys above it (``indexer_threshold_select``, with an exact in-launch
-  repair), the exact top-k among them (``top_k_from_candidates``), then FA4 attention over each
-  8-token group's union of selected keys with a per-token bitmask (the "union" core; at every
-  context length measured, 4K prompts to 2K-token chunks on 1M keys, it beat attending per
-  token).
+  repair), the exact top-k among them (``top_k_from_candidates``), then FA4 attention over the
+  union of selected keys of each group of consecutive tokens, with a per-token bitmask (the
+  "union" core; at every context length measured, 4K prompts to 2K-token chunks on 1M keys, it
+  beat attending per token). A group has ``union_group(heads)`` tokens (as many as fit FA4's
+  128-row tile: 8 for 16 query heads), or fewer when FlashInfer's ``union_key_limit`` needs a
+  smaller group to cover ``max_sequence_length`` keys (``fitting_union_group``); the group is
+  fixed for the context, so it does not depend on the batch.
 
 Megatron's caches are used as they are: the ``[blocks, block_size, Di]`` indexer cache is viewed
 as FlashInfer's 64-key pages (a derived block table), and the ``[blocks, block_size, 1, D]`` K/V
@@ -151,6 +154,9 @@ SAMPLE_OFFSET_SEED = 0x5D5A
 SAMPLE_OFFSET_COUNT = 1 << 20
 # Deterministic mode: the most bytes of FP32 prefill score rows held at once.
 SCORE_BUFFER_BYTES = 1 << 30
+# FA4's varlen forward compiles a separate kernel, with a batch lookup in its scheduler, for more
+# than this many batches (union-core groups; flash_attn.cute.interface.BIN_BATCH_SEARCH_THRESH).
+FA4_BATCH_LOOKUP_THRESHOLD = 256
 
 
 def require_flashinfer_dsa(index_key_dtype: str = "bf16") -> None:
@@ -548,21 +554,122 @@ def _select_prefill_topk_deterministic(plan, caches, packed, *, index_topk, widt
     return keys[plan.tiled_compact.long()]
 
 
+def _union_columns(group: int, num_keys: int, index_topk: int) -> int:
+    """Columns of a union-core group's union and mask rows: the most keys its union can hold,
+    in whole 128-key tiles."""
+    return ceil_div(min(group * index_topk, TILE_ROWS * ceil_div(num_keys, TILE_ROWS)), 128) * 128
+
+
+def _union_core_fa4(
+    query,
+    key_rows,
+    value_rows,
+    unions,
+    union_sizes,
+    batch_starts,
+    group,
+    mask,
+    out,
+    *,
+    softmax_scale,
+):
+    """FA4 attention of each ``group``-row batch of ``query`` (FA4 ``cu_seqlens_q``
+    ``batch_starts``) over its union of slots of the page-size-1 K/V caches (``unions``,
+    ``union_sizes``), each row masked to its own keys by its row of ``mask``
+    (``_union_mask_mod``)."""
+    _flash_attn_fwd(
+        query,
+        key_rows,
+        value_rows,
+        page_table=unions,
+        seqused_k=union_sizes,
+        softmax_scale=softmax_scale,
+        out=out,
+        cu_seqlens_q=batch_starts,
+        max_seqlen_q=group,
+        mask_mod=_union_mask_mod,
+        aux_tensors=[mask],
+    )
+
+
+def warm_up_union_core(metadata, key_cache, value_cache, *, index_topk: int) -> None:
+    """Compile the union core's kernel variants up front, so that no step compiles one
+    mid-serve. A no-op without FlashInfer's DSA kernels; run it outside CUDA graph capture.
+
+    - ``group_union_masks``, in ``metadata.group``-row groups over the context's
+      ``max_sequence_length`` keys: the one variant every step runs (FlashInfer specializes it
+      on the group and on the size of its key bitmap, which follows the key bound).
+    - FA4's forward for one group, for ``FA4_BATCH_LOOKUP_THRESHOLD`` groups, and for one more
+      (as far as ``metadata``'s prefill tiles reach): FA4 compiles a separate kernel with a
+      batch lookup in its scheduler above that many batches, and for head counts that do not
+      divide 128 it picks the head packing from the batch count. It does not specialize on
+      the key bound or on the union sizes.
+
+    Every launch is over padding: rows without keys, unions of size 0, union and mask rows of
+    -1, which write nothing to the caches. The arguments take their dtypes, ranks and
+    alignments from the real ones (the metadata's page table, a layer's K/V caches
+    ``[blocks, block_size, 1, D]``, union and mask rows of whole 128-key tiles), which is what
+    FlashInfer and FA4 compile for.
+    """
+    if not HAVE_FLASHINFER_DSA:
+        return
+    group, page_table = metadata.group, metadata.page_table[:1]
+    device, heads = page_table.device, metadata.query_heads
+    dim, value_dim = key_cache.size(-1), value_cache.size(-1)
+
+    def int32(*shape, fill=0):
+        return torch.full(shape, fill, dtype=torch.int32, device=device)
+
+    num_keys = metadata.max_sequence_length
+    columns = _union_columns(group, num_keys, index_topk)
+    group_union_masks(
+        int32(group, index_topk, fill=-1),
+        int32(group, fill=-1),
+        int32(1, fill=-1),
+        int32(1),
+        page_table,
+        union=int32(1, columns),
+        union_sizes=int32(1),
+        mask=int32(group, columns // 32),
+        num_keys=num_keys,
+    )
+    key_rows, value_rows = key_cache.view(-1, 1, 1, dim), value_cache.view(-1, 1, 1, value_dim)
+    max_groups = metadata.max_prefill_tiles * TILE_ROWS // group
+    for groups in sorted(
+        {
+            min(n, max_groups)
+            for n in (1, FA4_BATCH_LOOKUP_THRESHOLD, FA4_BATCH_LOOKUP_THRESHOLD + 1)
+        }
+    ):
+        rows = groups * group
+        _union_core_fa4(
+            torch.zeros(rows, heads, dim, dtype=key_cache.dtype, device=device),
+            key_rows,
+            value_rows,
+            int32(groups, columns),
+            int32(groups),
+            torch.arange(0, rows + 1, group, dtype=torch.int32, device=device),
+            group,
+            int32(rows, columns // 32),
+            torch.empty(rows, heads, value_dim, dtype=key_cache.dtype, device=device),
+            softmax_scale=dim**-0.5,
+        )
+
+
 def _union_core_attention(plan, caches, query, positions, out, *, index_topk, softmax_scale):
     """FA4 attention of the prefill rows into ``out``, in union-core groups.
 
     Each group of ``plan.group`` consecutive tiled rows attends to the union of its rows'
-    selected keys among the step's first ``plan.union_keys`` (``group_union_masks``), with a
-    per-row bitmask (``_union_mask_mod``) that keeps each row on its own keys;
-    ``plan.batch_starts`` are the groups' FA4 ``cu_seqlens_q``. The planner picks the group so
-    that ``union_keys`` fits FlashInfer's ``union_key_limit``.
+    selected keys (``group_union_masks`` over ``plan.max_context`` keys, the same bound for
+    every step), with a per-row bitmask (``_union_mask_mod``) that keeps each row on its own
+    keys; ``plan.batch_starts`` are the groups' FA4 ``cu_seqlens_q``. The metadata fixes the
+    group so that ``max_context`` fits FlashInfer's ``union_key_limit``.
     """
     rows, _, _ = query.shape
     device = query.device
-    group, num_keys = plan.group, plan.union_keys
+    group = plan.group
     groups = plan.num_tiles * TILE_ROWS // group
-    key_tiles = ceil_div(num_keys, TILE_ROWS)
-    columns = ceil_div(min(group * index_topk, TILE_ROWS * key_tiles), 128) * 128
+    columns = _union_columns(group, plan.max_context, index_topk)
     unions = torch.zeros(groups, columns, dtype=torch.int32, device=device)
     union_sizes = torch.zeros(groups, dtype=torch.int32, device=device)
     mask = torch.zeros(rows, columns // 32, dtype=torch.int32, device=device)
@@ -575,20 +682,19 @@ def _union_core_attention(plan, caches, query, positions, out, *, index_topk, so
         union=unions,
         union_sizes=union_sizes,
         mask=mask,
-        num_keys=num_keys,
+        num_keys=plan.max_context,
     )
-    _flash_attn_fwd(
+    _union_core_fa4(
         query,
         caches.key_rows,
         caches.value_rows,
-        page_table=unions,
-        seqused_k=union_sizes,
+        unions,
+        union_sizes,
+        plan.batch_starts,
+        group,
+        mask,
+        out,
         softmax_scale=softmax_scale,
-        out=out,
-        cu_seqlens_q=plan.batch_starts,
-        max_seqlen_q=group,
-        mask_mod=_union_mask_mod,
-        aux_tensors=[mask],
     )
 
 
