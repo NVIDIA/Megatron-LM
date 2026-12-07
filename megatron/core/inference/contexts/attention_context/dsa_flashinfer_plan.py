@@ -9,7 +9,8 @@ The FlashInfer DSA backend (``dsa_gqa_flashinfer``) splits a dynamic-batching st
   its causal keys, selects its top-k and attends to them;
 - **prefill tiles**: every other request's rows, cut into ``TILE_ROWS``-row tiles of one request
   each. A tile's rows select their keys through a sampled threshold, and attend in groups of
-  ``union_group(heads)`` consecutive rows (the "union core").
+  consecutive rows (the "union core"): ``union_group(heads)`` rows, or the smaller group
+  ``fitting_union_group`` picks when that one cannot cover ``max_sequence_length`` keys.
 
 Every kernel launch has a shape fixed by the *padded* batch, never by the live requests, so the
 plan can be built once per step on the CPU and replayed inside a CUDA graph. This module builds
@@ -75,8 +76,8 @@ def union_group(heads: int) -> int:
 
 
 def fitting_union_group(heads: int, num_keys: int, key_limits: Mapping[int, int]) -> int:
-    """The union-core group for a step whose rows see at most ``num_keys`` keys: the largest
-    power of two up to ``union_group(heads)`` whose ``key_limits[group]`` (FlashInfer's
+    """The union-core group for rows that see at most ``num_keys`` keys: the largest power of
+    two up to ``union_group(heads)`` whose ``key_limits[group]`` (FlashInfer's
     ``union_key_limit`` for that group and the top-k) is at least ``num_keys``.
 
     A union's key bitmap and its rows' masks share the union kernel's shared memory, so a larger
@@ -145,10 +146,9 @@ class StepPlan:
     compact_ends: torch.Tensor  # [padded rows] causal key count of each compact row (pad: 0)
     compact_ordinals: torch.Tensor  # [padded rows] prefill request ordinal of each compact row
     tiled_compact: torch.Tensor  # [tiles * 128] compact index of each tiled row (pad: padded rows)
-    max_context: int  # bound on every row length (the graph's bound under CUDA graphs)
+    max_context: int  # bound on every row length, and the union core's key bound
     page_table: torch.Tensor  # [requests, pages] FlashInfer's 64-key pages (fill_page_table)
     group: int  # rows per union-core group, as batch_starts was built for
-    union_keys: int  # bound on the keys the union core sees (at most max_context)
 
 
 def plan_sizes(
