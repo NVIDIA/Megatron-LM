@@ -7,6 +7,7 @@ from copy import deepcopy
 import pytest
 import torch
 import torch.nn.functional as F
+from transformers import LlamaConfig
 
 from megatron.bridge.recipes import llama
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
@@ -17,7 +18,6 @@ from megatron.training.models.gpt import GPTModelConfig
 RECIPES = {
     "llama32_1b_pretrain_1gpu_h100_bf16_config": (1, 8192, (1, 1, None, 1), 1),
     "llama32_3b_pretrain_1gpu_h100_bf16_config": (1, 8192, (1, 1, None, 1), 1),
-    "llama3_8b_pretrain_2gpu_h100_bf16_config": (2, 8192, (1, 1, None, 2), 1),
     "llama3_8b_pretrain_16gpu_h100_bf16_16k_config": (16, 16384, (4, 2, None, 2), 1),
     "llama3_8b_pretrain_32gpu_h100_bf16_64k_config": (32, 65536, (4, 2, None, 4), 1),
     "llama3_8b_pretrain_64gpu_h100_bf16_128k_config": (64, 131072, (4, 2, None, 8), 1),
@@ -56,6 +56,67 @@ DETERMINISTIC = {
     ),
 }
 
+# The checkpoints' Hugging Face configs (values from each repository's config.json), served at
+# AutoBridge's config-loading boundary so the tests stay offline.
+_LLAMA = dict(
+    architectures=["LlamaForCausalLM"],
+    attention_bias=False,
+    attention_dropout=0.0,
+    bos_token_id=128000,
+    eos_token_id=128001,
+    hidden_act="silu",
+    initializer_range=0.02,
+    num_key_value_heads=8,
+    rms_norm_eps=1e-5,
+    rope_theta=500000.0,
+    torch_dtype="bfloat16",
+    vocab_size=128256,
+)
+_LLAMA3_ROPE = dict(
+    factor=8.0,
+    high_freq_factor=4.0,
+    low_freq_factor=1.0,
+    original_max_position_embeddings=8192,
+    rope_type="llama3",
+)
+
+
+def _llama(hidden, ffn, layers, heads, max_positions, rope_scaling, tied, **extra):
+    return dict(
+        _LLAMA,
+        hidden_size=hidden,
+        intermediate_size=ffn,
+        num_hidden_layers=layers,
+        num_attention_heads=heads,
+        max_position_embeddings=max_positions,
+        rope_scaling=rope_scaling,
+        tie_word_embeddings=tied,
+        **extra,
+    )
+
+
+_LLAMA32_ROPE = dict(_LLAMA3_ROPE, factor=32.0)
+HF_CONFIGS = {
+    "meta-llama/Llama-3.2-1B": _llama(2048, 8192, 16, 32, 131072, _LLAMA32_ROPE, True, head_dim=64),
+    "meta-llama/Llama-3.2-3B": _llama(
+        3072, 8192, 28, 24, 131072, _LLAMA32_ROPE, True, head_dim=128
+    ),
+    "meta-llama/Meta-Llama-3-8B": _llama(4096, 14336, 32, 32, 8192, None, False),
+    "meta-llama/Meta-Llama-3-70B": _llama(8192, 28672, 80, 64, 8192, None, False),
+    "meta-llama/Meta-Llama-3.1-8B": _llama(4096, 14336, 32, 32, 131072, _LLAMA3_ROPE, False),
+    "meta-llama/Meta-Llama-3.1-70B": _llama(8192, 28672, 80, 64, 131072, _LLAMA3_ROPE, False),
+    "meta-llama/Meta-Llama-3.1-405B": _llama(16384, 53248, 126, 128, 131072, _LLAMA3_ROPE, False),
+}
+
+
+@pytest.fixture(autouse=True)
+def offline_hf_configs(monkeypatch):
+    """Keep the tests offline while exercising the real Bridge config conversion."""
+    monkeypatch.setattr(
+        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry",
+        lambda path, *args, **kwargs: LlamaConfig(**HF_CONFIGS[path]),
+    )
+
 
 @pytest.fixture
 def launch_size(monkeypatch):
@@ -79,8 +140,7 @@ def build(name, launch_size, finalize=True):
 def test_recipe_validates_serializes_and_finalizes(name, launch_size, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cfg = build(name, launch_size, finalize=False)
-    # scripts/run_recipe.py selects the text forward step only for this exact model type.
-    assert type(cfg.model) is GPTModelConfig
+    assert isinstance(cfg.model, GPTModelConfig)
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
@@ -113,7 +173,9 @@ def test_recipe_keeps_bridge_architecture_and_layout(name, launch_size):
     if rope_factor is not None:
         assert cfg.model.rope_scaling_factor == rope_factor
     assert cfg.model.share_embeddings_and_output_weights is tied
-    assert cfg.model.vocab_size == cfg.tokenizer.vocab_size == 128256
+    # Bridge's tokenizer-owned vocabulary: the 32000-token NullTokenizer sizes the model.
+    assert cfg.model.vocab_size is None
+    assert (cfg.tokenizer.tokenizer_type, cfg.tokenizer.vocab_size) == ("NullTokenizer", 32000)
 
     _, seq_length, (tp, pp, vpp, cp), data_parallel = RECIPES[name]
     assert (
@@ -166,6 +228,7 @@ def test_recipe_keeps_bridge_convergence_settings(name, launch_size):
     assert optimizer.main_params_dtype is optimizer.main_grads_dtype is torch.float32
     assert optimizer.exp_avg_dtype is optimizer.exp_avg_sq_dtype is torch.float32
     assert cfg.ddp.grad_reduce_in_fp32 and cfg.ddp.average_in_collective
+    assert cfg.ddp.data_parallel_sharding_strategy == "no_shard"
 
     assert model.gradient_accumulation_fusion and model.bias_activation_fusion
     assert model.bias_dropout_fusion and model.masked_softmax_fusion
@@ -236,37 +299,31 @@ def test_deterministic_recipe_changes_only_determinism_settings(name, base):
     assert cfg.to_dict() == expected
 
 
-def test_fp8cs_recipe_changes_only_precision_batch_and_learning_rate():
+def test_fp8cs_recipe_sets_bridge_fp8_current_scaling(launch_size):
     """Bridge's FP8 current-scaling 8B recipe: GBS 768, LR 6e-4 -> 6e-6, BF16 first/last layer."""
-    base = llama.llama3_8b_pretrain_2gpu_h100_bf16_config()
-    cfg = llama.llama3_8b_pretrain_2gpu_h100_fp8cs_config()
-    expected = base.to_dict()
-    expected["model"]["transformer"].update(
-        fp8="hybrid",
-        fp8_recipe="tensorwise",
-        first_last_layers_bf16=True,
-        num_layers_at_start_in_bf16=1,
-        num_layers_at_end_in_bf16=1,
-    )
-    expected["ddp"]["fp8_param_gather"] = True
-    expected["train"]["global_batch_size"] = 768
-    expected["optimizer"].update(lr=6e-4, min_lr=6e-6)
-    assert cfg.to_dict() == expected
+    cfg = build("llama3_8b_pretrain_2gpu_h100_fp8cs_config", launch_size)
+    model = cfg.model.transformer
+    assert (model.fp8, model.fp8_recipe) == ("hybrid", "tensorwise")
+    assert model.first_last_layers_bf16
+    assert (model.num_layers_at_start_in_bf16, model.num_layers_at_end_in_bf16) == (1, 1)
+    assert cfg.ddp.fp8_param_gather and model.fp8_param  # Finalization copies the DDP setting.
+    assert cfg.optimizer.fp8_recipe == "tensorwise"
+    assert cfg.train.global_batch_size == 768
+    assert (cfg.optimizer.lr, cfg.optimizer.min_lr) == (6e-4, 6e-6)
 
 
 @pytest.mark.parametrize("name", RECIPES)
-def test_runner_dry_run_selects_text_step(name, monkeypatch, capsys):
+def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
     from scripts import run_recipe
 
-    loaded = []
-    load_callable = run_recipe._load_callable
-
-    def record(path):
-        loaded.append(path)
-        return load_callable(path)
-
-    monkeypatch.setattr(run_recipe, "_load_callable", record)
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
-    run_recipe.main(["--recipe", f"megatron.bridge.recipes.llama:{name}", "--dry-run"])
-    assert loaded[-1] == "megatron.training.forward_steps.llm_step:forward_step"
+    run_recipe.main(
+        [
+            "--recipe",
+            f"megatron.bridge.recipes.llama:{name}",
+            "--forward-step",
+            "megatron.training.forward_steps.llm_step:forward_step",
+            "--dry-run",
+        ]
+    )
     assert "Recipe config (not finalized)" in capsys.readouterr().out
