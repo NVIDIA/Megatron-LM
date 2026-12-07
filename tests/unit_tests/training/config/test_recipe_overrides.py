@@ -148,31 +148,74 @@ def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_con
 
 
 @pytest.mark.parametrize(
-    ("config_class", "step"),
+    ("config_class", "fields", "step"),
     [
-        ("megatron.training.models.gpt:GPTModelConfig", "llm_step"),
-        ("megatron.training.models.hybrid:HybridModelConfig", "llm_step"),
+        ("megatron.training.models.gpt:GPTModelConfig", {}, "llm_step"),
+        ("megatron.training.models.hybrid:HybridModelConfig", {}, "llm_step"),
         # AutoBridge's get_model_config() returns converter subclasses of the text configs.
-        ("megatron.bridge.models.gpt.model_config:BridgeGPTModelConfig", "llm_step"),
+        ("megatron.bridge.models.gpt.model_config:BridgeGPTModelConfig", {}, "llm_step"),
+        ("megatron.bridge.models.gpt.model_config:BridgeGPTMLAModelConfig", {}, "llm_step"),
+        ("megatron.bridge.models.hybrid.model_config:BridgeHybridModelConfig", {}, "llm_step"),
+        ("megatron.bridge.models.hybrid.model_config:BridgeHybridMLAModelConfig", {}, "llm_step"),
         (
             "megatron.bridge.models.qwen.modeling_qwen35.model_config:Qwen35HybridModelConfig",
+            {},
             "llm_step",
         ),
         # Vision-language configs subclass the same types and declare vision-encoder fields.
-        ("megatron.bridge.models.qwen_vl.qwen35_vl_config:Qwen35VLModelConfig", "vlm_step"),
-        ("megatron.training.models.llava:LLaVAModelConfig", "vlm_step"),
+        ("megatron.bridge.models.qwen_vl.qwen35_vl_config:Qwen35VLModelConfig", {}, "vlm_step"),
+        ("megatron.training.models.llava:LLaVAModelConfig", {}, "vlm_step"),
+        # Projected to its language model, Muse Spark still builds its wrapper, which takes full
+        # sequences and splits them for context parallelism itself.
+        (
+            "megatron.bridge.models.muse_spark_open.muse_spark_open_config:MuseSparkModelConfig",
+            {"hf_model_text_only": True},
+            "vlm_step",
+        ),
     ],
 )
-def test_default_forward_step_follows_the_model_config(config_class, step):
+def test_default_forward_step_follows_the_model_config(config_class, fields, step):
     from scripts import run_recipe
 
     module, _, name = config_class.partition(":")
     cls = getattr(importlib.import_module(module), name)
     transformer_class = getattr(cls, "transformer_config_class", TransformerConfig)
     transformer = transformer_class(num_layers=2, hidden_size=32, num_attention_heads=4)
-    model = cls(transformer=transformer, seq_length=16)
+    model = cls(transformer=transformer, seq_length=16, **fields)
     expected = f"megatron.training.forward_steps.{step}:forward_step"
     assert run_recipe._default_forward_step(model) == expected
+
+
+def test_merged_llama_recipe_defaults_to_the_text_step(monkeypatch):
+    from transformers import LlamaConfig
+
+    from megatron.bridge.recipes.llama import llama3_8b_pretrain_config
+    from scripts import run_recipe
+
+    monkeypatch.setattr(
+        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry",
+        lambda *args, **kwargs: LlamaConfig(architectures=["LlamaForCausalLM"]),
+    )
+    model = llama3_8b_pretrain_config().model
+    expected = "megatron.training.forward_steps.llm_step:forward_step"
+    assert run_recipe._default_forward_step(model) == expected
+
+
+def test_explicit_forward_step_overrides_the_default(run_config, monkeypatch):
+    from megatron.training import api
+    from scripts import run_recipe
+
+    loaded = []
+
+    def load(path):
+        loaded.append(path)
+        return lambda: run_config
+
+    monkeypatch.setattr(run_recipe, "_load_callable", load)
+    monkeypatch.setattr(api, "pretrain", lambda *args, **kwargs: None)
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
+    run_recipe.main(["--recipe", "test:recipe", "--forward-step", "test:step"])
+    assert loaded == ["test:recipe", "test:step"]
 
 
 def test_run_recipe_launches_converter_configs_with_the_text_step(run_config, monkeypatch):
