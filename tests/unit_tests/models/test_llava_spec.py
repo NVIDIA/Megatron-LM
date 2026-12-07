@@ -3,8 +3,8 @@
 """Tests that the LLaVA local decoder spec honours qk_layernorm and normalization."""
 
 from megatron.core.models.multimodal.llava_spec import decoder_model_with_local_default_spec
+from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.torch_norm import WrappedTorchNorm
 
 
 def test_local_spec_qk_layernorm():
