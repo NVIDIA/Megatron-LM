@@ -1254,26 +1254,37 @@ def test_allgather_uneven_staged_fills_each_peer_range(distributed_setup, tensor
     _assert_dbuffer_local_tensors_close(destination, tensors)
 
 
-def test_copy_to_peers_fills_each_peer_buffer(distributed_setup):
-    """Without NVLS multicast, each rank copies its shard, if any, into every peer's buffer."""
+@pytest.mark.parametrize("send", ["multicast", "copy_to_peers"])
+def test_symmetric_peer_writes_into_view_keep_surrounding_data(distributed_setup, send):
+    """Both direct paths write each shard into ``out``, a view inside a larger symmetric
+    tensor, and nowhere else.
+
+    Rank r owns r elements of value r, so rank 0's shard is empty.
+    """
     if distributed_setup.world_size < 2:
         pytest.skip("Requires at least 2 ranks.")
 
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
-    # Rank r owns r elements of value r, so rank 0's shard is empty.
+    group = mesh.get_group(0)
     sizes = list(range(distributed_setup.world_size))
     start = sum(sizes[: distributed_setup.rank])
+    pad = 5
     with _allocation_scope(distributed_setup, mesh, True):
-        out = torch.full((sum(sizes),), -1.0, device=distributed_setup.device)
+        base = torch.full((pad + sum(sizes) + pad,), -1.0, device=distributed_setup.device)
+    out = base.narrow(0, pad, sum(sizes))
     shard = torch.full((sizes[distributed_setup.rank],), float(distributed_setup.rank)).to(out)
-    handle = symm_mem.rendezvous(out, group=mesh.get_group(0).group_name)
 
+    handle = symm_mem.rendezvous(out, group=group.group_name)
+    if send == "multicast" and not handle.multicast_ptr:
+        pytest.skip("Requires NVLS multicast.")
+    write = comm_utils._multicast_to_peers if send == "multicast" else comm_utils._copy_to_peers
     handle.barrier(channel=0)
-    comm_utils._copy_to_peers(handle, shard, out, start)
+    write(handle, shard, out, start)
     handle.barrier(channel=0)
 
-    expected = torch.cat([torch.full((size,), float(rank)) for rank, size in enumerate(sizes)])
-    torch.testing.assert_close(out, expected.to(out), rtol=0, atol=0)
+    gathered = torch.cat([torch.full((size,), float(rank)) for rank, size in enumerate(sizes)])
+    expected = torch.cat([torch.full((pad,), -1.0), gathered, torch.full((pad,), -1.0)])
+    torch.testing.assert_close(base, expected.to(base), rtol=0, atol=0)
 
 
 def test_replicate_view_to_tensor_atomic_rejects_split_tensors(distributed_setup):

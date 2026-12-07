@@ -46,6 +46,14 @@ class _DevicePointer:
         }
 
 
+def _view_offset(tensor: torch.Tensor) -> int:
+    """Element offset of ``tensor`` from the start of its storage.
+
+    A rendezvous handle describes the storage, so it ignores views into it.
+    """
+    return (tensor.data_ptr() - tensor.untyped_storage().data_ptr()) // tensor.element_size()
+
+
 def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
     """Write ``shard`` once to ``out[start:]``'s NVLS multicast address, reaching every peer.
 
@@ -56,12 +64,12 @@ def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: i
     # An empty shard has nothing to send; a zero-byte view of a non-null address is invalid.
     if not shard.numel():
         return
-    # buffer_ptrs and multicast_ptr address the symmetric window; the rendezvoused
-    # tensor starts at the same offset in every mapping of it.
-    peer = (handle.rank + 1) % handle.world_size
-    window_offset = handle.get_buffer(peer, (1,), out.dtype, 0).data_ptr()
-    window_offset -= handle.buffer_ptrs[peer]
-    address = handle.multicast_ptr + window_offset + start * out.element_size()
+    # The handle maps a symmetric window: the registered memory block holding out's
+    # torch storage. multicast_ptr already points at the storage:
+    #
+    #   window start --handle.offset--> storage --_view_offset(out)--> out[0] --start--> shard
+    #   |<------ in multicast_ptr ------>|<----------- added here ------------------------>|
+    address = handle.multicast_ptr + (_view_offset(out) + start) * out.element_size()
     # The symmetric-memory handle gives the NVLS multicast address only as an integer.
     # torch.as_tensor() wraps any object exposing the CUDA Array Interface as a tensor
     # over that memory without copying or allocating, so copy_() can write through it.
@@ -81,6 +89,11 @@ def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -
     numel = shard.numel()
     if not numel:
         return
+    # get_buffer() offsets count from the window start, so all three offsets are added:
+    #
+    #   window start --handle.offset--> storage --_view_offset(out)--> out[0] --start--> shard
+    #   |<--------------------------------- offset ------------------------------------->|
+    offset = handle.offset // out.element_size() + _view_offset(out) + start
     for peer in range(handle.world_size):
         if peer == handle.rank:
             dst = out.narrow(0, start, numel)
@@ -88,7 +101,7 @@ def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -
             if dst.data_ptr() == shard.data_ptr():
                 continue
         else:
-            dst = handle.get_buffer(peer, (numel,), out.dtype, start)
+            dst = handle.get_buffer(peer, (numel,), out.dtype, offset)
         dst.copy_(shard)
 
 
