@@ -22,6 +22,7 @@ from megatron.core.hyper_comm_grid import HyperCommGrid
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -117,6 +118,25 @@ class TestFullyShardedDataParallel:
             fsdp_unit_modules=[torch.nn.Linear],
         )
         return fsdp_model
+
+    def test_embedding_min_norm_rejected_without_marked_weights(self):
+        if not is_torch_min_version("2.4.0"):
+            pytest.skip("Megatron FSDP requires torch >= 2.4.0")
+
+        fsdp_model = self._build_fsdp_model()
+        config = OptimizerConfig(lr=1e-3, use_distributed_optimizer=True, embedding_min_norm=1.0)
+        with pytest.raises(
+            ValueError, match="embedding_min_norm is not supported with Megatron FSDP"
+        ):
+            get_megatron_optimizer(config, [fsdp_model])
+
+    def test_embedding_min_norm_rejected_by_fsdp_v2_wrapper(self):
+        """MFSDP v2 also drops the word-embedding marker, so its wrapper rejects the floor."""
+        config = OptimizerConfig(lr=1e-3, embedding_min_norm=1.0)
+        with pytest.raises(
+            ValueError, match="embedding_min_norm is not supported with Megatron FSDP"
+        ):
+            FullyShardedOptimizer(None, config, None, None, model_chunks=[torch.nn.Linear(2, 2)])
 
     def test_fsdp_mp_policy_with_default_args(self):
         """Test that FullyShardedDataParallel with default dtype args produces the expected policy."""

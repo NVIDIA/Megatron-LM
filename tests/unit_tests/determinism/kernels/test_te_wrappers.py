@@ -13,7 +13,6 @@ replays live in ``context_parallel/runtime/test_te_replay.py`` and
 ``context_parallel/runtime/test_mla_replay.py`` so their distributed cases have a dedicated CI bucket.
 """
 
-import inspect
 import os
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -81,6 +80,7 @@ _IS_BLACKWELL = torch.cuda.is_available() and torch.cuda.get_device_capability()
 
 
 @pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
+@pytest.mark.single_rank
 def test_te_gemm_batched_operands_match_flattened_replay(layout):
     """TE flattens sequence and batch before its NT weight-gradient transpose."""
     seeded()
@@ -118,6 +118,7 @@ def test_te_gemm_batched_operands_match_flattened_replay(layout):
         )
 
 
+@pytest.mark.single_rank
 def test_te_wgrad_preserves_fp32_main_grad_accumulation():
     """Two NT backward GEMMs must preserve TE's FP32 accumulator semantics."""
     from transformer_engine.pytorch import cpp_extensions as te_cpp
@@ -164,6 +165,7 @@ def aux_loss_capability_cache():
         pytest.param(lambda deterministic=False, /: None, False, id="positional_only"),
     ],
 )
+@pytest.mark.single_rank
 def test_moe_aux_loss_deterministic_capability(
     monkeypatch, aux_loss_capability_cache, api, expected
 ):
@@ -173,6 +175,7 @@ def test_moe_aux_loss_deterministic_capability(
 
 @pytest.mark.internal
 @pytest.mark.parametrize("error", [TypeError, ValueError])
+@pytest.mark.single_rank
 def test_moe_aux_loss_uninspectable_api(monkeypatch, aux_loss_capability_cache, error):
     def unavailable_signature():
         raise error("signature unavailable")
@@ -340,6 +343,7 @@ def test_te_grouped_linear_virtual_expert_checkpoint(
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 class TestTEWrappers:
     def setup_method(self, method):
         Utils.initialize_model_parallel()
@@ -384,9 +388,8 @@ class TestTEWrappers:
 
     @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 output projection requires Blackwell")
     def test_te_lm_head_two_uses_replays(self):
-        """The MXFP8 LM head used twice in one backward pass, as by the main and MTP heads, with
-        its weight gradient accumulated into main_grad. TE versions that read
-        ``zero_tensor_dummy_wgrad`` hand autograd ZeroTensor dummies, whose sum is free."""
+        """The MXFP8 LM head used twice in one backward pass, as by the main and MTP heads,
+        with its weight gradient accumulated into main_grad."""
         seeded()
         config = _config(
             fp8="hybrid",
@@ -397,7 +400,6 @@ class TestTEWrappers:
         head = TELMHeadColumnParallelLinear(
             HIDDEN, 4096, config=config, init_method=init_method_normal(0.02), bias=False
         ).cuda()
-        assert head.weight.zero_tensor_dummy_wgrad
         # Called twice per microbatch: as for MTP's repeated layers, TE gets no
         # is_first_microbatch, so neither call overwrites main_grad.
         head.is_repeated_layer = True
@@ -417,13 +419,69 @@ class TestTEWrappers:
             for _ in range(2)
         )
         module = TwoUses()
-        assert_module_replays_bit_exact(
+        _, grads = assert_module_replays_bit_exact(
             module, (x, y), replays=3, contention=True, what="TELMHeadColumnParallelLinear x2"
         )
-        from transformer_engine.pytorch.module.base import get_dummy_wgrad
+        assert "chunk0.head.weight" in grads
+        assert torch.count_nonzero(grads["chunk0.head.weight"]) > 0
 
-        if "zero_tensor" in inspect.signature(get_dummy_wgrad).parameters:
-            assert head.weight.grad._is_zerotensor()
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 and NVFP4 require Blackwell")
+    @pytest.mark.parametrize("fp8_param", [False, True], ids=["bf16-param", "mxfp8-param"])
+    def test_fp4_model_mxfp8_linear_replays(self, fp8_param):
+        """A non-expert linear of an FP4 model that quant_recipe runs in MXFP8 inside the NVFP4
+        autocast (examples/quantization/fp4_experts_mxfp8_other_linears.yaml)."""
+        from megatron.core.fp4_utils import get_fp4_context
+        from megatron.core.quantization.quant_config import RecipeConfig
+
+        training_recipe = {"fp8_quantization_recipe": "mxfp8"}
+        if fp8_param:
+            training_recipe.update(fp8_param=True, param_storage_follows_model_init=True)
+        recipe = RecipeConfig.from_config_dict(
+            {
+                "configs": {
+                    "mxfp8": {
+                        "transformer_engine_config_type": "TEQuantizationParams",
+                        "training_recipe": training_recipe,
+                    }
+                },
+                "matchers": {
+                    "all": {"type": "glob", "enabled": True, "pattern": "*", "config": "mxfp8"}
+                },
+            }
+        )
+        seeded()
+        config = _config(fp4="e2m1", fp4_param=fp8_param, quant_recipe=recipe)
+        with get_fp4_context(config, is_init=True):
+            module = TELayerNormColumnParallelLinear(
+                HIDDEN,
+                FFN,
+                config=config,
+                init_method=init_method_normal(0.02),
+                gather_output=False,
+                bias=False,
+                skip_bias_add=False,
+                is_expert=False,
+                name="decoder.layers.0.self_attention.linear_qkv",
+            ).cuda()
+        assert is_mxfp8tensor(module.weight) is fp8_param
+
+        class UnderFp4Autocast(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = module
+
+            def forward(self, x):
+                with get_fp4_context(config):
+                    return self.linear(x)[0]
+
+        x = torch.randn(
+            TOKENS // 2, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        assert_module_replays_bit_exact(
+            UnderFp4Autocast(), (x,), replays=3, contention=True, what="FP4-model MXFP8 linear"
+        )
+        assert module.fp8_meta["recipe"].mxfp8()
 
     @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 output projection requires Blackwell")
     def test_te_lm_head_fp4_replays(self):
@@ -1184,6 +1242,89 @@ class TestTEWrappers:
         assert not bytes_equal(default[0]["out"], scaled[0]["out"])
 
 
+@pytest.mark.single_rank
+class TestBatchInvariantPerModuleFP8:
+    """Which dense TE linears batch-invariant mode refuses to build. The cases only build
+    layers, so they share one model-parallel setup."""
+
+    @classmethod
+    def setup_class(cls):
+        Utils.initialize_model_parallel()
+
+    @classmethod
+    def teardown_class(cls):
+        Utils.destroy_model_parallel()
+
+    def setup_method(self, method):
+        model_parallel_cuda_manual_seed(123)
+
+    @pytest.mark.parametrize(
+        "backend,precision,rejected",
+        [
+            ("triton", "fp8", True),
+            ("triton", "fp8-eval", True),
+            ("triton", "bf16", False),
+            ("te_native", "fp8", False),
+        ],
+        ids=["triton-fp8", "triton-fp8-eval", "triton-bf16", "te-native-fp8"],
+    )
+    @pytest.mark.parametrize("layer", ["linear", "layernorm-linear"])
+    def test_batch_invariant_triton_rejects_per_module_fp8(
+        self, backend, precision, rejected, layer
+    ):
+        """The triton batch-invariant backend replaces TE's dense GEMM with a BF16 kernel, so a
+        dense TE linear that quant_recipe makes FP8 fails when it is built, not at its first
+        GEMM. A module that trains in BF16 but evaluates in FP8 (fp8-eval) fails the same way."""
+        fp8_recipe = {"fp8_quantization_recipe": "mxfp8", "override_nonquantized_autocast": True}
+        params = {
+            "transformer_engine_config_type": "TEQuantizationParams",
+            "training_recipe": fp8_recipe if precision == "fp8" else {},
+        }
+        if precision == "fp8-eval":
+            params["evaluation_recipe"] = fp8_recipe
+        recipe = RecipeConfig.from_config_dict(
+            {
+                "configs": {"fc1": params},
+                "matchers": {
+                    "fc1": {
+                        "config": "fc1",
+                        "type": "glob",
+                        "pattern": "*linear_fc1",
+                        "enabled": True,
+                    }
+                },
+            }
+        )
+        config = _config(
+            batch_invariant_mode=True,
+            batch_invariant_backend=backend,
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=3,
+            normalization="RMSNorm",
+            quant_recipe=recipe,
+        )
+        layer_cls = TEColumnParallelLinear if layer == "linear" else TELayerNormColumnParallelLinear
+
+        def build():
+            return layer_cls(
+                128,
+                256,
+                config=config,
+                init_method=init_method_normal(0.02),
+                gather_output=False,
+                bias=False,
+                skip_bias_add=False,
+                is_expert=False,
+                name="decoder.layers.0.mlp.linear_fc1",
+            )
+
+        if rejected:
+            with pytest.raises(ValueError, match="batch_invariant_backend='triton'"):
+                build()
+        else:
+            build()
+
+
 # --- batch-invariant all-gather context parallelism -------------------------------------------
 
 
@@ -1307,11 +1448,83 @@ def test_te_dot_product_attention_batch_invariant_all_gather_cp_replays(
         Utils.destroy_model_parallel()
 
 
+# --- FP8 inference padding under sequence parallelism ------------------------------------------
+
+
+@pytest.mark.parametrize("parallel_mode", ["column", "row"])
+def test_te_linear_fp8_inference_padding_sequence_parallel_replays(parallel_mode):
+    """prepare_model_for_fp8_inference pads each rank's sequence chunk and leaves the
+    sequence-parallel all-gather (column) or reduce-scatter (row) to TE. Replay that path at
+    TP=2 with tensorwise FP8 on chunks that need padding."""
+    Utils.initialize_distributed()
+    if torch.distributed.get_world_size() % 2:
+        pytest.skip("requires a world size divisible by TP=2")
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 needs SM 8.9 or newer")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        seeded()
+        config = _config(
+            tensor_model_parallel_size=2,
+            sequence_parallel=True,
+            fp8="e4m3",
+            fp8_recipe=Fp8Recipe.tensorwise,
+        )
+        common = dict(
+            config=config,
+            init_method=init_method_normal(0.02),
+            bias=False,
+            skip_bias_add=False,
+            is_expert=False,
+            tp_group=parallel_state.get_tensor_model_parallel_group(),
+        )
+        # Rows per rank: not a multiple of the 16-row FP8 alignment, so every chunk is padded.
+        chunk = TOKENS // 4 + 4
+        if parallel_mode == "column":
+            module = TEColumnParallelLinear(HIDDEN, FFN, gather_output=False, **common)
+            x = torch.randn(chunk, 2, HIDDEN, device="cuda", dtype=torch.bfloat16)
+            out_shape = (2 * chunk, 2, FFN // 2)
+        else:
+            module = TERowParallelLinear(FFN, HIDDEN, input_is_parallel=True, **common)
+            x = torch.randn(2 * chunk, 2, FFN // 2, device="cuda", dtype=torch.bfloat16)
+            out_shape = (chunk, 2, HIDDEN)
+
+        # The wrapper pads the input of TE's own forward, which TELinear.forward runs first.
+        te_rows = []
+        te_forward = module._te_forward
+
+        def recording_forward(inp, *args, **kwargs):
+            te_rows.append(inp.shape[0])
+            return te_forward(inp, *args, **kwargs)
+
+        module._te_forward = recording_forward
+        prepare_model_for_fp8_inference(module.eval())
+
+        def fn(x):
+            with torch.no_grad(), get_fp8_context(config):
+                return module(x)[0]
+
+        outputs, _ = assert_replays_bit_exact(
+            fn,
+            (x,),
+            replays=3,
+            backward=False,
+            contention=True,
+            what=f"FP8-padded TE {parallel_mode}-parallel linear",
+        )
+        assert te_rows and min(te_rows) > x.shape[0], "the wrapper did not pad the FP8 input"
+        assert outputs["out"].shape == out_shape
+    finally:
+        Utils.destroy_model_parallel()
+
+
 # --- fused RoPE --------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("layout", ["sbhd", "thd", "thd_per_token"])
 @pytest.mark.parametrize("rotary_interleaved", [False, True])
+@pytest.mark.single_rank
 def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
     from megatron.core.models.common.embeddings import rope_utils
     from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
@@ -1367,6 +1580,7 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 def test_te_fused_mla_kv_rope_mxfp8_replays():
     """The fused MLA key/value split + key RoPE + MXFP8 quantization that MLA dispatches with
     use_fused_mla_kv_rope_quant (its backward is the replayed Triton key/value split RoPE)."""
@@ -1492,59 +1706,155 @@ def test_te_fused_mla_rope_backward_mxfp8_replays():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_te_quantile_balancing_histogram_replays(dtype):
+@pytest.mark.parametrize("space", ["score", "logit"])
+@pytest.mark.parametrize("indices_dtype", [None, torch.int64, torch.int16])
+@pytest.mark.single_rank
+def test_te_quantile_balancing_histogram_replays(dtype, space, indices_dtype):
     """Exercise the QB-capable TE dispatch, including its atomic histogram output."""
-    from megatron.core.extensions.transformer_engine import (
-        fused_topk_with_score_function_supports_qb,
-    )
-    from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+    from megatron.core.transformer.moe import moe_utils
 
-    if not fused_topk_with_score_function_supports_qb:
+    if not moe_utils.fused_topk_with_score_function_supports_qb:
         pytest.skip("requires the Transformer Engine QB fused-router API")
+    if space == "logit" and not moe_utils.fused_topk_with_score_function_supports_logit_bias:
+        pytest.skip("requires the Transformer Engine logit-bias fused-router API")
+    if (
+        indices_dtype is not None
+        and not moe_utils.fused_topk_with_score_function_supports_topk_indices
+    ):
+        pytest.skip("requires Transformer Engine dense top-k indices")
     seeded()
-    num_tokens, num_experts = 8192, 64
+    num_tokens, num_experts, topk = 8192, 64, 8
     logits = torch.randn(num_tokens, num_experts, device="cuda", dtype=dtype, requires_grad=True)
     bias = torch.linspace(-0.1, 0.1, num_experts, device="cuda")
-    bounds = torch.tensor([-1.0, 1.0], device="cuda")
+    bounds = torch.tensor([-16.0, 16.0] if space == "logit" else [-1.0, 1.0], device="cuda")
     histogram = torch.zeros(num_experts, 128, device="cuda", dtype=torch.int32)
+    span = torch.zeros((), device="cuda")
+    dense_output = indices_dtype is not None
 
-    def fn(logits, histogram):
+    def fn(logits, histogram, span):
         outputs = []
         for microbatch in logits.chunk(2):
+            indices = (
+                torch.empty(microbatch.shape[0], topk, device="cuda", dtype=indices_dtype)
+                if dense_output
+                else None
+            )
             outputs.append(
-                topk_routing_with_score_function(
+                moe_utils.topk_routing_with_score_function(
                     microbatch,
-                    topk=8,
+                    topk=topk,
                     score_function="sigmoid",
                     expert_bias=bias,
                     fused=True,
+                    dense_output=dense_output,
+                    topk_indices=indices,
+                    qb_bias_space=space,
                     qb_histogram=histogram,
                     qb_bin_bounds=bounds,
+                    qb_logit_span=span if space == "logit" else None,
                 )
             )
         return (
             torch.cat([output[0] for output in outputs]),
             torch.cat([output[1] for output in outputs]),
             histogram,
+            span,
         )
 
     outputs, grads = assert_replays_bit_exact(
         fn,
-        (logits, histogram),
-        grad_outputs={"out[0]": torch.randn(num_tokens, num_experts, device="cuda")},
+        (logits, histogram, span),
+        grad_outputs={
+            "out[0]": torch.randn(num_tokens, topk if dense_output else num_experts, device="cuda")
+        },
         replays=3,
         contention=True,
-        what=f"TE quantile balancing[{dtype}]",
+        what=f"TE quantile balancing[{space}, {dtype}, {indices_dtype}]",
     )
     assert torch.all(outputs["out[2]"].sum(dim=-1) == num_tokens)
-    assert torch.all(outputs["out[1]"].sum(dim=-1) == 8)
+    if dense_output:
+        ids = outputs["out[1]"]
+        assert ids.shape == (num_tokens, topk) and ids.dtype == indices_dtype
+        assert torch.all((ids >= 0) & (ids < num_experts))
+        assert torch.all(ids.sort(dim=-1).values.diff(dim=-1) != 0)
+    else:
+        assert outputs["out[1]"].dtype == torch.bool
+        assert torch.all(outputs["out[1]"].sum(dim=-1) == topk)
+    if space == "logit":
+        raw = logits.detach().float()
+        torch.testing.assert_close(outputs["out[3]"], (raw.amax(-1) - raw.amin(-1)).amax())
     assert grads["in[0]"].abs().sum() > 0
+
+
+@pytest.mark.parametrize("output_mode", ["map", "allocate", "int64", "int16"])
+def test_te_logit_quantile_balancing_reference(output_mode):
+    """Check real TE selection, unbiased weights, and gradients against an independent oracle."""
+    from megatron.core.transformer.moe import moe_utils
+
+    if not (
+        moe_utils.fused_topk_with_score_function_supports_qb
+        and moe_utils.fused_topk_with_score_function_supports_logit_bias
+    ):
+        pytest.skip("requires the Transformer Engine logit-bias QB fused-router API")
+    dense_output = output_mode != "map"
+    if dense_output and not moe_utils.fused_topk_with_score_function_supports_topk_indices:
+        pytest.skip("requires Transformer Engine dense top-k indices")
+    logits = torch.tensor(
+        [[0.0, -2.0, 1.0, 2.0], [-4.0, -1.0, 0.5, 1.5], [2.0, -3.0, 0.0, -1.0]],
+        device="cuda",
+        requires_grad=True,
+    )
+    bias = torch.tensor([0.2, 2.5, 0.0, 0.0], device="cuda")
+    reference_logits = logits.detach().clone().requires_grad_()
+    expected_ids = (reference_logits.detach() + bias).topk(2, dim=-1).indices
+    selected = reference_logits.sigmoid().gather(1, expected_ids)
+    expected_probs = 2.5 * selected / (selected.sum(-1, keepdim=True) + 1e-20)
+    expected = torch.zeros_like(reference_logits).scatter(1, expected_ids, expected_probs)
+    indices_dtype = {"int64": torch.int64, "int16": torch.int16}.get(output_mode)
+    indices = (
+        torch.empty(3, 2, device="cuda", dtype=indices_dtype) if indices_dtype is not None else None
+    )
+    histogram = torch.zeros(4, 128, device="cuda", dtype=torch.int32)
+    span = torch.zeros((), device="cuda")
+    probs, routes = moe_utils.topk_routing_with_score_function(
+        logits,
+        2,
+        score_function="sigmoid",
+        scaling_factor=2.5,
+        expert_bias=bias,
+        fused=True,
+        dense_output=dense_output,
+        topk_indices=indices,
+        qb_bias_space="logit",
+        qb_histogram=histogram,
+        qb_bin_bounds=torch.tensor([-16.0, 16.0], device="cuda"),
+        qb_logit_span=span,
+    )
+    expected_map = torch.zeros_like(logits, dtype=torch.bool).scatter(1, expected_ids, True)
+    if dense_output:
+        assert probs.shape == routes.shape == expected_ids.shape
+        assert routes.dtype == (indices_dtype or torch.int64)
+        if indices is not None:
+            assert routes.data_ptr() == indices.data_ptr()
+        actual_map = torch.zeros_like(expected_map).scatter(1, routes.long(), True)
+        actual = torch.zeros_like(logits).scatter(1, routes.long(), probs)
+    else:
+        actual_map, actual = routes, probs
+    assert torch.equal(actual_map, expected_map)
+    torch.testing.assert_close(actual, expected, atol=2e-7, rtol=2e-5)
+    upstream = torch.arange(logits.numel(), device="cuda", dtype=torch.float32).view_as(logits)
+    actual_grad = torch.autograd.grad((actual * upstream).sum(), logits)[0]
+    expected_grad = torch.autograd.grad((expected * upstream).sum(), reference_logits)[0]
+    torch.testing.assert_close(actual_grad, expected_grad, atol=2e-7, rtol=2e-5)
+    assert torch.all(histogram.sum(-1) == logits.shape[0])
+    torch.testing.assert_close(span, (logits.detach().amax(-1) - logits.detach().amin(-1)).amax())
 
 
 # --- fused top-k router with dense indices ------------------------------------------------------
 
 
 @pytest.mark.parametrize("indices_dtype", [torch.int64, torch.int16], ids=["int64", "int16"])
+@pytest.mark.single_rank
 def test_te_fused_topk_dense_indices_replays(indices_dtype):
     """The fused router wrapper can write dense [tokens, topk] expert ids into a caller-provided
     tensor (flex deepep/ncclep: int64, HybridEP: int16) instead of the bool routing map."""
