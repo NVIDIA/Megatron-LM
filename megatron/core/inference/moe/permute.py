@@ -484,12 +484,11 @@ def _zero_output_rows_kernel(
     if pid >= valid_tokens:
         return
     zero = tl.zeros([BLOCK_H], dtype=tl.float32)
-    for row in tl.range(pid, num_tokens, NUM_BLOCKS):
-        if row < valid_tokens:
-            for h in tl.range(0, hidden_dim, BLOCK_H):
-                o = h + tl.arange(0, BLOCK_H)
-                m = o < hidden_dim
-                tl.store(output_ptr + row.to(tl.int64) * hidden_dim + o, zero, mask=m)
+    for row in tl.range(pid, tl.minimum(valid_tokens, num_tokens), NUM_BLOCKS):
+        for h in tl.range(0, hidden_dim, BLOCK_H):
+            o = h + tl.arange(0, BLOCK_H)
+            m = o < hidden_dim
+            tl.store(output_ptr + row.to(tl.int64) * hidden_dim + o, zero, mask=m)
 
 
 @triton.jit
@@ -515,24 +514,21 @@ def _unpermute_tokens_kernel(
     n_used = tl.load(n_used_ptr)
     if pid >= n_used:
         return
-    for row in tl.range(pid, max_rows, NUM_BLOCKS):
-        if row < n_used:
-            source_idx = tl.load(src_idx_ptr + row)
-            # Skip alignment-padding rows within the used range
-            if source_idx >= 0:
-                prob = tl.load(probs_ptr + row)  # fp32
-                for h in tl.range(0, hidden_dim, BLOCK_H):
-                    offsets = h + tl.arange(0, BLOCK_H)
-                    m = offsets < hidden_dim
-                    # Upcast bf16 expert output to fp32 before multiply + accumulate
-                    v = tl.load(
-                        expert_out_ptr + row.to(tl.int64) * hidden_dim + offsets, mask=m
-                    ).to(tl.float32)
-                    tl.atomic_add(
-                        output_ptr + source_idx.to(tl.int64) * hidden_dim + offsets,
-                        v * prob,
-                        mask=m,
-                    )
+    for row in tl.range(pid, tl.minimum(n_used, max_rows), NUM_BLOCKS):
+        source_idx = tl.load(src_idx_ptr + row)
+        # Skip alignment-padding rows within the used range
+        if source_idx >= 0:
+            prob = tl.load(probs_ptr + row)  # fp32
+            for h in tl.range(0, hidden_dim, BLOCK_H):
+                offsets = h + tl.arange(0, BLOCK_H)
+                m = offsets < hidden_dim
+                # Upcast bf16 expert output to fp32 before multiply + accumulate
+                v = tl.load(expert_out_ptr + row.to(tl.int64) * hidden_dim + offsets, mask=m).to(
+                    tl.float32
+                )
+                tl.atomic_add(
+                    output_ptr + source_idx.to(tl.int64) * hidden_dim + offsets, v * prob, mask=m
+                )
 
 
 def unpermute_tokens(
