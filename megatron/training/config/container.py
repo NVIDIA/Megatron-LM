@@ -332,6 +332,14 @@ class PretrainConfigContainer(ConfigContainerBase):
     comm_overlap: CommOverlapConfig | None = None
     """Convenience config coordinating communication overlap across model, optimizer, and DDP configs."""
 
+    forward_step: str | None = None
+    """The forward step to train with, as a ``module:function`` reference; recipes set it.
+
+    ``megatron.training.api.pretrain`` loads it through the config target allowlist when no step is
+    passed. An explicitly passed step takes precedence and is recorded here, or ``None`` when it
+    has no importable name, so a saved run config names the step that ran.
+    """
+
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""
         launch_world_size = safe_get_world_size()

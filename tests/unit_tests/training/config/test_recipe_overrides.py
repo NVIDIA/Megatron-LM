@@ -2,13 +2,9 @@
 
 """Recipe overrides edit native config leaves without replacing Python objects."""
 
-import dataclasses
-import importlib
-
 import pytest
 import torch
 
-from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
 from megatron.training.config.utils import apply_config_overrides
@@ -148,108 +144,113 @@ def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_con
         run_recipe.main(["--recipe", "test:recipe", "--forward-step", "test:step"])
 
 
-@pytest.mark.parametrize(
-    ("config_class", "fields", "step"),
-    [
-        ("megatron.training.models.gpt:GPTModelConfig", {}, "llm_step"),
-        ("megatron.training.models.hybrid:HybridModelConfig", {}, "llm_step"),
-        # AutoBridge's get_model_config() returns converter subclasses of the text configs.
-        ("megatron.bridge.models.gpt.model_config:BridgeGPTModelConfig", {}, "llm_step"),
-        ("megatron.bridge.models.gpt.model_config:BridgeGPTMLAModelConfig", {}, "llm_step"),
-        ("megatron.bridge.models.hybrid.model_config:BridgeHybridModelConfig", {}, "llm_step"),
-        ("megatron.bridge.models.hybrid.model_config:BridgeHybridMLAModelConfig", {}, "llm_step"),
-        (
-            "megatron.bridge.models.qwen.modeling_qwen35.model_config:Qwen35HybridModelConfig",
-            {},
-            "llm_step",
-        ),
-        # Vision-language configs subclass the same types and declare vision-encoder fields.
-        ("megatron.bridge.models.qwen_vl.qwen35_vl_config:Qwen35VLModelConfig", {}, "vlm_step"),
-        ("megatron.training.models.llava:LLaVAModelConfig", {}, "vlm_step"),
-        # Projected to its language model, Muse Spark still builds its wrapper, which takes full
-        # sequences and splits them for context parallelism itself.
-        (
-            "megatron.bridge.models.muse_spark_open.muse_spark_open_config:MuseSparkModelConfig",
-            {"hf_model_text_only": True},
-            "vlm_step",
-        ),
-    ],
-)
-def test_default_forward_step_follows_the_model_config(config_class, fields, step):
+LLM_STEP = "megatron.training.forward_steps.llm_step:forward_step"
+VLM_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
+
+
+@pytest.fixture
+def launch_recipe(run_config, monkeypatch):
+    """Run run_recipe.py on ``run_config`` through MLM's pretrain, up to the training loop.
+
+    The returned function takes the arguments after ``--recipe`` and returns the forward steps
+    that reached the training loop.
+    """
+    from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
+    from megatron.training import api, global_vars
+    from megatron.training.config import DataConfig
     from scripts import run_recipe
 
-    module, _, name = config_class.partition(":")
-    cls = getattr(importlib.import_module(module), name)
-    transformer_class = getattr(cls, "transformer_config_class", TransformerConfig)
-    transformer = transformer_class(num_layers=2, hidden_size=32, num_attention_heads=4)
-    model = cls(transformer=transformer, seq_length=16, **fields)
-    expected = f"megatron.training.forward_steps.{step}:forward_step"
-    assert run_recipe._default_forward_step(model) == expected
+    run_config.data = DataConfig(
+        dataset=GPTDatasetConfig(
+            random_seed=1234,
+            sequence_length=16,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+        ),
+        dataset_type=MockGPTDataset,
+    )
+    # pretrain registers the run config itself.
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
+    steps = []
+    monkeypatch.setattr(api, "pretrain_loop", lambda *args, **kwargs: steps.append(args[3]))
+    load = run_recipe._load_callable
+    monkeypatch.setattr(
+        run_recipe,
+        "_load_callable",
+        lambda path: (lambda: run_config) if path == "test:recipe" else load(path),
+    )
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
+
+    def launch(*args):
+        run_recipe.main(["--recipe", "test:recipe", *args])
+        return steps
+
+    return launch
 
 
-def test_vision_must_be_a_whole_word_of_a_field_name():
-    from megatron.training.models.gpt import GPTModelConfig
-    from scripts import run_recipe
+def test_run_recipe_trains_with_the_recipe_forward_step(run_config, launch_recipe):
+    from megatron.training.forward_steps.vlm_step import forward_step
 
-    @dataclasses.dataclass(kw_only=True)
-    class RevisionedConfig(GPTModelConfig):
-        source_revision: str = ""
-
-    transformer = TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4)
-    model = RevisionedConfig(transformer=transformer, seq_length=16)
-    expected = "megatron.training.forward_steps.llm_step:forward_step"
-    assert run_recipe._default_forward_step(model) == expected
+    # The recipe's step, not one chosen from the model config type (GPT here).
+    run_config.forward_step = VLM_STEP
+    assert launch_recipe() == [forward_step]
+    assert run_config.forward_step == VLM_STEP
 
 
-def test_merged_llama_recipe_defaults_to_the_text_step(monkeypatch):
+def test_forward_step_flag_takes_precedence_over_the_recipe_step(run_config, launch_recipe):
+    from megatron.training.forward_steps.vlm_step import forward_step
+
+    run_config.forward_step = LLM_STEP
+    assert launch_recipe("--forward-step", VLM_STEP, f"forward_step={LLM_STEP}") == [forward_step]
+    # The saved run config names the step that ran.
+    assert run_config.forward_step == VLM_STEP
+
+
+def test_forward_step_override_replaces_the_recipe_step(run_config, launch_recipe):
+    from megatron.training.forward_steps.vlm_step import forward_step
+
+    run_config.forward_step = LLM_STEP
+    assert launch_recipe(f"forward_step={VLM_STEP}") == [forward_step]
+
+
+def test_run_recipe_without_a_forward_step_names_both_ways_to_set_one(launch_recipe):
+    with pytest.raises(ValueError, match=r"cfg\.forward_step.*--forward-step"):
+        launch_recipe()
+
+
+def test_forward_step_outside_the_config_target_allowlist_is_rejected(launch_recipe):
+    from megatron.training.config.instantiate_utils import InstantiationException
+
+    # Overrides and saved configs can set the field, so it loads only allowlisted targets.
+    with pytest.raises(InstantiationException, match="not in the allowlist"):
+        launch_recipe("forward_step=os:system")
+
+
+def test_dry_run_resolves_and_records_the_forward_step(
+    run_config, launch_recipe, monkeypatch, capsys
+):
+    from megatron.training.config.instantiate_utils import InstantiationException
+
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
+    run_config.forward_step = "megatron.training.forward_steps.llm_step:missing_step"
+    with pytest.raises(InstantiationException, match="missing_step"):
+        launch_recipe("--dry-run")
+    assert launch_recipe("--dry-run", "--forward-step", VLM_STEP) == []
+    assert repr(VLM_STEP) in capsys.readouterr().out
+
+
+def test_llama_recipe_trains_with_the_text_forward_step(monkeypatch):
     from transformers import LlamaConfig
 
     from megatron.bridge.recipes.llama import llama3_8b_pretrain_config
-    from scripts import run_recipe
+    from megatron.training.forward_steps import resolve_forward_step
+    from megatron.training.forward_steps.llm_step import forward_step
 
     monkeypatch.setattr(
         "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry",
         lambda *args, **kwargs: LlamaConfig(architectures=["LlamaForCausalLM"]),
     )
-    model = llama3_8b_pretrain_config().model
-    expected = "megatron.training.forward_steps.llm_step:forward_step"
-    assert run_recipe._default_forward_step(model) == expected
-
-
-def test_explicit_forward_step_overrides_the_default(run_config, monkeypatch):
-    from megatron.training import api
-    from scripts import run_recipe
-
-    loaded = []
-
-    def load(path):
-        loaded.append(path)
-        return lambda: run_config
-
-    monkeypatch.setattr(run_recipe, "_load_callable", load)
-    monkeypatch.setattr(api, "pretrain", lambda *args, **kwargs: None)
-    monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
-    run_recipe.main(["--recipe", "test:recipe", "--forward-step", "test:step"])
-    assert loaded == ["test:recipe", "test:step"]
-
-
-def test_run_recipe_launches_converter_configs_with_the_text_step(run_config, monkeypatch):
-    from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
-    from megatron.training import api
-    from scripts import run_recipe
-
-    transformer = BridgeGPTModelConfig.transformer_config_class(
-        num_layers=2, hidden_size=32, num_attention_heads=4
-    )
-    run_config.model = BridgeGPTModelConfig(transformer=transformer, seq_length=16, vocab_size=128)
-    loaded = []
-
-    def load(path):
-        loaded.append(path)
-        return lambda: run_config
-
-    monkeypatch.setattr(run_recipe, "_load_callable", load)
-    monkeypatch.setattr(api, "pretrain", lambda *args, **kwargs: None)
-    monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
-    run_recipe.main(["--recipe", "test:recipe"])
-    assert loaded == ["test:recipe", "megatron.training.forward_steps.llm_step:forward_step"]
+    cfg = llama3_8b_pretrain_config()
+    assert cfg.forward_step == LLM_STEP
+    assert resolve_forward_step(cfg) is forward_step

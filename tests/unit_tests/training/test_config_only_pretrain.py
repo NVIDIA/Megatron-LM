@@ -3,17 +3,25 @@
 """Exercise the recipe training path without a legacy argument namespace."""
 
 import math
+from functools import partial
 
 import pytest
 import torch
 
 from megatron.core import num_microbatches_calculator, rerun_state_machine
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
-from megatron.training import global_vars
+from megatron.training import api, global_vars
 from megatron.training.api import pretrain
 from megatron.training.callbacks import CallbackManager
-from megatron.training.config import DataConfig, DataloaderConfig, TokenizerConfig
+from megatron.training.config import (
+    DataConfig,
+    DataloaderConfig,
+    LogitsSaveConfig,
+    OfflineDistillationConfig,
+    TokenizerConfig,
+)
 from megatron.training.forward_steps.llm_step import forward_step
+from megatron.training.forward_steps.vlm_step import forward_step as vlm_forward_step
 from tests.unit_tests.process_group_test_utils import cleanup_process_groups
 from tests.unit_tests.test_utilities import Utils
 
@@ -121,3 +129,77 @@ def test_pretrain_updates_and_evaluates_without_args(run_config, monkeypatch):
         raise
     finally:
         Utils.destroy_model_parallel()
+
+
+LLM_STEP = "megatron.training.forward_steps.llm_step:forward_step"
+
+
+@pytest.fixture
+def training_loop(run_config, monkeypatch):
+    """Stand in for MLM's training loop under pretrain; return the forward steps it receives."""
+    run_config.data = DataConfig(
+        dataset=GPTDatasetConfig(
+            random_seed=1234,
+            sequence_length=16,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+        ),
+        dataset_type=MockGPTDataset,
+    )
+    # pretrain registers the run config itself.
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
+    steps = []
+    monkeypatch.setattr(api, "pretrain_loop", lambda *args, **kwargs: steps.append(args[3]))
+    return steps
+
+
+def test_pretrain_trains_with_the_configured_forward_step(run_config, training_loop):
+    run_config.forward_step = LLM_STEP
+    pretrain(run_config)
+    assert training_loop == [forward_step]
+    assert run_config.forward_step == LLM_STEP
+
+
+@pytest.mark.parametrize(
+    ("step", "recorded"),
+    [
+        (vlm_forward_step, "megatron.training.forward_steps.vlm_step:forward_step"),
+        # A step without an importable name is recorded as None, not as the configured step.
+        (partial(vlm_forward_step), None),
+    ],
+)
+def test_pretrain_records_the_explicit_forward_step_it_trains_with(
+    run_config, training_loop, step, recorded
+):
+    run_config.forward_step = LLM_STEP
+    pretrain(run_config, step)
+    assert training_loop == [step]
+    assert run_config.forward_step == recorded
+
+
+@pytest.mark.parametrize(
+    ("reference", "error"),
+    [
+        (None, "No forward step"),
+        ("megatron.training.forward_steps.llm_step.forward_step", "module:function"),
+        (f"{LLM_STEP}:extra", "module:function"),
+    ],
+)
+def test_pretrain_rejects_a_missing_or_malformed_forward_step(
+    run_config, training_loop, reference, error
+):
+    run_config.forward_step = reference
+    with pytest.raises(ValueError, match=error):
+        pretrain(run_config)
+    assert not training_loop
+
+
+def test_distillation_check_applies_to_the_configured_forward_step(run_config, training_loop):
+    run_config.forward_step = LLM_STEP
+    run_config.offline_distillation = OfflineDistillationConfig(
+        teacher_save=LogitsSaveConfig(directory="/out", top_k=32)
+    )
+    with pytest.raises(ValueError, match="do not support online or offline distillation"):
+        pretrain(run_config)
+    assert not training_loop
