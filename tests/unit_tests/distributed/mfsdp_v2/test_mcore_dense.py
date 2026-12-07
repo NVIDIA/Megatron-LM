@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Dense MCore adapter and optimizer integration tests for MFSDP v2."""
 
@@ -1007,3 +1007,400 @@ def test_transformer_layer_weights_released_before_final_callback(process_group_
         model, lambda: model(x, attention_mask=None).float().square().mean()
     )
     assert released == [True]
+
+
+def _tiny_h3_config():
+    """Keep hidden and attention widths different, as in the released H3."""
+    from megatron.core.models.dit.minimax_h3_spec import get_minimax_h3_config
+
+    return get_minimax_h3_config(
+        num_refiner_layers=1,
+        text_dim=16,
+        freq_dim=8,
+        time_embed_hidden_dim=32,
+        time_embed_dim=16,
+        rope_dims=(4, 4, 4),
+    )
+
+
+def _h3_transformer_config(**overrides):
+    values = dict(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=2,
+        kv_channels=64,
+        ffn_hidden_size=64,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        normalization="RMSNorm",
+        gradient_accumulation_fusion=False,
+        transformer_impl="transformer_engine",
+    )
+    values.update(overrides)
+    return TransformerConfig(**values)
+
+
+def test_h3_meta_initialization_preserves_units_and_precision(
+    process_group_collection, monkeypatch
+):
+    """Materialize H3 through real MFSDP, preserving block ownership and FP32 boundaries."""
+    from megatron.core.models.dit.minimax_h3_spec import build_minimax_h3_model
+
+    # Select fused packed THD attention after process-group fixtures clear TE flags.
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+    h3_config = _tiny_h3_config()
+    config = _h3_transformer_config(init_model_with_meta_device=True)
+    with torch.device("meta"):
+        model = build_minimax_h3_model(config, h3_config, process_group_collection)
+    assert all(parameter.is_meta for parameter in model.parameters())
+    frequencies = model.rope.inv_freq
+    assert frequencies.device.type == "cpu"
+    assert frequencies.dtype == torch.float32
+    assert "rope.inv_freq" not in dict(model.named_buffers())
+    # Conversion consults markers before FSDP replaces parameters. Afterwards,
+    # actual compute dtype, not marker persistence, defines the precision contract.
+    for name, parameter in model.named_parameters():
+        if name.split(".")[0] in model._keep_in_fp32_modules:
+            assert parameter.keep_in_fp32, name
+
+    wrapped = FullyShardedDataParallel(
+        config=config,
+        ddp_config=DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            use_distributed_optimizer=False,
+            data_parallel_sharding_strategy="optim_grads_params",
+            megatron_fsdp_main_params_dtype=torch.float32,
+            megatron_fsdp_main_grads_dtype=torch.float32,
+            megatron_fsdp_grad_comm_dtype=torch.float32,
+        ),
+        module=model,
+        pg_collection=process_group_collection,
+        device=torch.device("cuda"),
+    )
+    assert isinstance(wrapped.module, FsdpModule)
+    for block in [*model.token_refiner.refiner_blocks, *model.transformer_blocks]:
+        assert isinstance(block, FsdpModule)
+    assert all(not parameter.is_meta for parameter in model.parameters())
+    # FSDP does not own derived RoPE frequencies. The first forward transfers
+    # their real CPU values to the input device without meta materialization.
+    assert model.rope.inv_freq is frequencies
+    positions = torch.tensor([[1.0, 2.0, 3.0]], device="cuda")
+    cosine, sine = model.rope(positions)
+    assert model.rope.inv_freq.device == positions.device
+    assert model.rope.inv_freq.dtype == torch.float32
+    torch.testing.assert_close(model.rope.inv_freq, frequencies.cuda(), rtol=0, atol=0)
+    expected_inv_freq = torch.cat(
+        [
+            h3_config.rope_theta
+            ** (-torch.arange(0, width, 2, device="cuda", dtype=torch.float32) / width)
+            for width in h3_config.rope_dims
+        ]
+    )
+    torch.testing.assert_close(model.rope.inv_freq, expected_inv_freq)
+    assert cosine.dtype == sine.dtype == torch.float32
+    assert torch.isfinite(cosine).all() and torch.isfinite(sine).all()
+    # Inspect compute weights; optimizer-visible DTensors are FP32 for every group.
+    compute_dtypes = {
+        name: parameter.unsharded.dtype
+        for module in model.modules()
+        if isinstance(module, FsdpModule)
+        for group in module.parameter_groups
+        for parameter in group.fsdp_parameters
+        for name in parameter.fqns
+    }
+    assert set(compute_dtypes.values()) == {torch.float32, torch.bfloat16}
+    for name, dtype in compute_dtypes.items():
+        root_name = name.split(".")[0]
+        expected = torch.float32 if root_name in model._keep_in_fp32_modules else torch.bfloat16
+        assert dtype == expected, name
+    root_names = {
+        name
+        for group in model.parameter_groups
+        for parameter in group.fsdp_parameters
+        for name in parameter.fqns
+    }
+    assert root_names
+    assert not any(
+        name.startswith(("transformer_blocks.", "token_refiner.refiner_blocks."))
+        for name in root_names
+    )
+
+
+def _assert_h3_rankwise_close(comparisons, group, phase, *, rtol, atol):
+    """Report numerical errors and fail every DP rank together, retaining the full oracle."""
+    errors, metrics = [], []
+    for name, actual, expected in comparisons:
+        try:
+            torch.testing.assert_close(
+                actual, expected, rtol=rtol, atol=atol, msg=lambda detail: f"{name}: {detail}"
+            )
+        except AssertionError as error:
+            errors.append(str(error))
+        if actual.shape == expected.shape and actual.numel():
+            delta = actual.detach().float() - expected.detach().float()
+            max_abs = delta.abs().max().item()
+            relative_l2 = (delta.norm() / expected.detach().float().norm().clamp_min(1e-12)).item()
+            metrics.append((max_abs, relative_l2, name))
+    print(
+        f"H3 rank={dist.get_rank(group)} {phase} largest errors "
+        f"(max_abs, relative_l2, parameter): {sorted(metrics, reverse=True)[:5]}",
+        flush=True,
+    )
+    gathered_errors = [None] * dist.get_world_size(group)
+    dist.all_gather_object(gathered_errors, errors, group=group)
+    failures = [
+        f"rank={rank}: {error}" for rank, values in enumerate(gathered_errors) for error in values
+    ]
+    assert not failures, phase + "\n" + "\n".join(failures)
+
+
+def test_h3_recompute_clipped_adam_matches_unsharded(process_group_collection, monkeypatch):
+    """Adam updates surrounding evaluation match unsharded H3 gradients and weights."""
+    from types import SimpleNamespace
+
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
+        chunk_metadata_by_fqn,
+    )
+    from megatron.core.models.dit.batch import prepare_dit_batch
+    from megatron.core.models.dit.minimax_h3_spec import build_minimax_h3_model
+    from megatron.core.models.dit.noise import DiTNoiseConfig
+    from tests.unit_tests.models.dit.data_utils import make_dit_sample
+
+    # Select fused packed THD attention after process-group fixtures clear TE flags.
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+    # Production initializes the CPU RNG before the CUDA model-parallel tracker.
+    # The FP32 boundary nn.Linear modules are created on CPU before .cuda().
+    torch.manual_seed(1234)
+    model_parallel_cuda_manual_seed(1234)
+    h3_config = _tiny_h3_config()
+    config = _h3_transformer_config(
+        recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1
+    )
+    reference_config = replace(
+        config, recompute_granularity=None, recompute_method=None, recompute_num_layers=None
+    )
+    reference = build_minimax_h3_model(reference_config, h3_config, process_group_collection).cuda()
+    # Verify the DP oracle starts from identical full weights without overwriting
+    # any model parameters. MFSDP will assemble shards from all of these replicas.
+    initial_comparisons = []
+    for name, parameter in reference.named_parameters():
+        rank_zero_weight = parameter.detach().clone()
+        dist.broadcast(
+            rank_zero_weight,
+            src=dist.get_global_rank(process_group_collection.dp_cp, 0),
+            group=process_group_collection.dp_cp,
+        )
+        initial_comparisons.append((name, parameter.detach(), rank_zero_weight))
+    _assert_h3_rankwise_close(
+        initial_comparisons,
+        process_group_collection.dp_cp,
+        "initial replicated parameters",
+        rtol=0,
+        atol=0,
+    )
+    del initial_comparisons
+    candidate = build_minimax_h3_model(config, h3_config, process_group_collection).cuda()
+    candidate.load_state_dict(reference.state_dict())
+    reference.ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=False)
+    model = FullyShardedDataParallel(
+        config=config,
+        ddp_config=DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            use_distributed_optimizer=False,
+            data_parallel_sharding_strategy="optim_grads_params",
+            megatron_fsdp_main_params_dtype=torch.float32,
+            megatron_fsdp_main_grads_dtype=torch.float32,
+            megatron_fsdp_grad_comm_dtype=torch.float32,
+        ),
+        module=candidate,
+        pg_collection=process_group_collection,
+    )
+    optimizer_config = OptimizerConfig(
+        optimizer="adam",
+        lr=1e-3,
+        weight_decay=0.01,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        use_distributed_optimizer=False,
+        clip_grad=0.1,
+        adam_beta1=0.9,
+        adam_beta2=0.95,
+    )
+    reference_optimizer = get_megatron_optimizer(optimizer_config, [reference])
+    optimizer = get_megatron_optimizer(
+        replace(optimizer_config, use_precision_aware_optimizer=True), [model]
+    )
+    assert isinstance(optimizer, FullyShardedOptimizer)
+    optimizer.reload_model_params()
+    data_config = SimpleNamespace(frames=22, height=64, width=64, text_tokens=8)
+    noise_config = DiTNoiseConfig(video_shift=12.0, audio_shift=3.0)
+    data = [make_dit_sample(i, h3_config, data_config, seed=42, keyframes=True) for i in range(4)]
+    # Identical data on every DP rank gives an independent unsharded gradient oracle.
+    batches = [
+        prepare_dit_batch([data[i]], h3_config, noise_config=noise_config).to("cuda")
+        for i in range(4)
+    ]
+
+    expected_parameters = dict(reference.named_parameters())
+    actual_parameters = dict(model.module.named_parameters())
+    assert expected_parameters.keys() == actual_parameters.keys()
+    # MFSDP shards flat packed buffers, so a rank may own zero or all rows of
+    # one parameter. Ordinary DTensor.full_tensor() assumes evenly partitioned
+    # parameter rows and cannot reconstruct those shards. Compare every rank's
+    # real chunk to its independent reference slice, as in the native mHC test.
+    chunks = chunk_metadata_by_fqn(model.module)
+    assert chunks.keys() == actual_parameters.keys()
+    reference_slices = {
+        name: tuple(
+            slice(offset, offset + size) for offset, size in zip(chunk.offsets, chunk.sizes)
+        )
+        for name, chunk in chunks.items()
+    }
+    owned_numels = torch.tensor(
+        [parameter.to_local().numel() for parameter in actual_parameters.values()],
+        device="cuda",
+        dtype=torch.int64,
+    )
+    dist.all_reduce(owned_numels, group=process_group_collection.dp_cp)
+    for name, numel in zip(actual_parameters, owned_numels.tolist()):
+        assert (
+            numel == expected_parameters[name].numel()
+        ), f"{name}: shards do not cover the complete parameter"
+
+    def loss(module, batch):
+        video, audio = module(batch)
+        mask = batch.video_loss_mask
+        return torch.nn.functional.mse_loss(
+            video[mask].float(), batch.video_target[mask]
+        ) + torch.nn.functional.mse_loss(audio.float(), batch.audio_target)
+
+    for step in range(2):
+        reference_optimizer.zero_grad()
+        optimizer.zero_grad()
+        microbatches = batches[2 * step : 2 * step + 2]
+        expected_losses = []
+        for batch in microbatches:
+            value = loss(reference, batch)
+            (value / len(microbatches)).backward()
+            expected_losses.append(value.detach())
+        iterator = iter(microbatches)
+        actual_losses = run_forward_backward_on_microbatches(
+            model,
+            lambda: loss(model, next(iterator)),
+            num_microbatches=len(microbatches),
+            loss_scale=1 / len(microbatches),
+        )
+        print(
+            f"H3 rank={dist.get_rank(process_group_collection.dp_cp)} step={step + 1} "
+            f"microbatch losses actual={[value.item() for value in actual_losses]} "
+            f"expected={[value.item() for value in expected_losses]}",
+            flush=True,
+        )
+        _assert_h3_rankwise_close(
+            [("microbatch losses", torch.stack(actual_losses), torch.stack(expected_losses))],
+            process_group_collection.dp_cp,
+            f"step={step + 1} losses",
+            rtol=3e-2,
+            atol=2e-3,
+        )
+        norm_squared = torch.zeros((), device="cuda")
+        gradient_comparisons = []
+        for name, parameter in actual_parameters.items():
+            assert parameter.grad is not None, name
+            gradient = parameter.grad.to_local()
+            expected = expected_parameters[name].grad
+            assert expected is not None, name
+            assert torch.isfinite(gradient).all(), name
+            gradient_comparisons.append(
+                (name, gradient.float(), expected[reference_slices[name]].float())
+            )
+            norm_squared += gradient.float().square().sum()
+        _assert_h3_rankwise_close(
+            gradient_comparisons,
+            process_group_collection.dp_cp,
+            f"step={step + 1} gradients",
+            rtol=4e-2,
+            atol=3e-3,
+        )
+        # Sum each real shard once across DP; padded buffer rows are excluded.
+        # This independently checks the optimizer's global gradient-norm accounting.
+        dist.all_reduce(norm_squared, group=process_group_collection.dp_cp)
+        torch.testing.assert_close(
+            optimizer.get_grad_norm(),
+            norm_squared.sqrt(),
+            rtol=1e-5,
+            atol=1e-6,
+            msg="MFSDP global gradient norm differs from the explicit shard sum",
+        )
+        # The native non-FSDP mixed-precision optimizer reads FP32 .main_grad,
+        # normally populated by DDP. This unsharded oracle has ordinary autograd
+        # .grad instead: expose that same independent gradient without reducing
+        # or modifying it. BF16 parameters use the optimizer's normal FP32 masters.
+        for parameter in reference.parameters():
+            if parameter.dtype == torch.float32:
+                parameter.main_grad = parameter.grad
+        expected_success, expected_norm, _ = reference_optimizer.step()
+        success, norm, _ = optimizer.step()
+        print(
+            f"H3 rank={dist.get_rank(process_group_collection.dp_cp)} step={step + 1} "
+            f"grad norm actual={norm} expected={expected_norm}",
+            flush=True,
+        )
+        assert expected_success and success
+        assert torch.isfinite(torch.as_tensor(norm))
+        _assert_h3_rankwise_close(
+            [
+                (
+                    name,
+                    parameter.to_local().to(expected_parameters[name].dtype),
+                    expected_parameters[name][reference_slices[name]],
+                )
+                for name, parameter in actual_parameters.items()
+            ],
+            process_group_collection.dp_cp,
+            f"step={step + 1} updated weights",
+            rtol=3e-2,
+            atol=3e-3,
+        )
+        if step == 0:
+            # Independent Adam trajectories already differ at BF16 rounding
+            # boundaries. Reconstruct a separate eval oracle from the actual
+            # shards; do not overwrite either training model or relax its checks.
+            evaluation_reference = (
+                build_minimax_h3_model(reference_config, h3_config, process_group_collection)
+                .cuda()
+                .eval()
+            )
+            model.eval()
+            with torch.no_grad():
+                for name, parameter in evaluation_reference.named_parameters():
+                    full_weight = torch.zeros_like(parameter, dtype=torch.float32)
+                    full_weight[reference_slices[name]].copy_(actual_parameters[name].to_local())
+                    dist.all_reduce(full_weight, group=process_group_collection.dp_cp)
+                    parameter.copy_(full_weight)
+            # Native eval mode leaves the training prefetch trace untouched. The
+            # next update still independently checks every gradient and weight.
+            with torch.no_grad():
+                for index, batch in enumerate(batches[:2]):
+                    actual_outputs = model(batch)
+                    expected_outputs = evaluation_reference(batch)
+                    _assert_h3_rankwise_close(
+                        [
+                            ("video", actual_outputs[0], expected_outputs[0]),
+                            ("audio", actual_outputs[1], expected_outputs[1]),
+                        ],
+                        process_group_collection.dp_cp,
+                        f"evaluation microbatch={index}",
+                        rtol=1e-5,
+                        atol=1e-6,
+                    )
+            model.train()
+            del evaluation_reference

@@ -70,9 +70,12 @@ from megatron.training.utils import warn_rank_0
 
 # TODO: support arg renames
 
+
 class TypeInferenceError(Exception):
     """Custom exception type to be conditionally handled by ArgumentGroupFactory."""
+
     pass
+
 
 class ArgumentGroupFactory:
     """Utility that adds an argument group to an ArgumentParser based on the attributes of a dataclass.
@@ -80,7 +83,7 @@ class ArgumentGroupFactory:
     This utility uses dataclass metadata including type annotations and docstrings to automatically
         infer the type, default, and other argparse keyword arguments.
 
-    You can override or supplement the automatically inferred argparse kwargs for any 
+    You can override or supplement the automatically inferred argparse kwargs for any
         dataclass field by providing an "argparse_meta" key in the field's metadata dict.
         The value should be a dict of kwargs that will be passed to ArgumentParser.add_argument().
         These metadata kwargs take precedence over the automatically inferred values.
@@ -109,13 +112,13 @@ class ArgumentGroupFactory:
         that require some customized or additional handling.
 
     Args:
-        src_cfg_class: The source dataclass type (not instance) whose fields will be 
-            converted into command-line arguments. Each field's type annotation determines 
-            the argument type, default values become argument defaults, and field-level 
+        src_cfg_class: The source dataclass type (not instance) whose fields will be
+            converted into command-line arguments. Each field's type annotation determines
+            the argument type, default values become argument defaults, and field-level
             docstrings are extracted to populate argument help text.
-        exclude: Optional list of attribute names from `src_cfg_class` to exclude from 
+        exclude: Optional list of attribute names from `src_cfg_class` to exclude from
             argument generation. Useful for omitting internal fields, computed properties,
-            or attributes that should be configured through other means. If None, all 
+            or attributes that should be configured through other means. If None, all
             dataclass fields will be converted to command-line arguments. Default: None.
         prefix: Optional prefix for every argument name and destination, for dataclasses
             whose attribute names are only unique within the dataclass. For example, the
@@ -124,10 +127,7 @@ class ArgumentGroupFactory:
     """
 
     def __init__(
-        self,
-        src_cfg_class: type,
-        exclude: Optional[list[str]] = None,
-        prefix: Optional[str] = None,
+        self, src_cfg_class: type, exclude: Optional[list[str]] = None, prefix: Optional[str] = None
     ) -> None:
         self.src_cfg_class = src_cfg_class
         self.field_docstrings = self._get_field_docstrings(src_cfg_class)
@@ -139,7 +139,7 @@ class ArgumentGroupFactory:
 
         Args:
             config_attr_name: dataclass attribute name
-            prefix: prefix string to add to the dataclass attribute name. e.g. 'no' for bool 
+            prefix: prefix string to add to the dataclass attribute name. e.g. 'no' for bool
                 settings that are default True. A hyphen is added after the prefix. Default: None
         """
         arg_name = config_attr_name
@@ -154,6 +154,7 @@ class ArgumentGroupFactory:
         With these settings, the user must provide a valid enum value, e.g.
             'flash', for `AttnBackend.flash`.
         """
+
         def enum_type_handler(cli_arg):
             return config_type[cli_arg]
 
@@ -188,7 +189,9 @@ class ArgumentGroupFactory:
                 kwargs["nargs"] = "+"
                 return kwargs
             else:
-                raise TypeInferenceError(f"Multi-type lists not supported by argparse: {config_type}")
+                raise TypeInferenceError(
+                    f"Multi-type lists not supported by argparse: {config_type}"
+                )
 
         elif origin is tuple and len(type_tuple) == 2 and type_tuple[1] is Ellipsis:
             # Variable-length tuple of one type, such as tuple[str, ...]
@@ -198,12 +201,13 @@ class ArgumentGroupFactory:
 
         elif origin is typing.Literal:
             choices_types = [type(choice) for choice in type_tuple]
-            assert all([t == choices_types[0] for t in choices_types]), "Type of each choice in a Literal type should all be the same."
+            assert all(
+                [t == choices_types[0] for t in choices_types]
+            ), "Type of each choice in a Literal type should all be the same."
             kwargs = {"type": choices_types[0], "choices": type_tuple}
             return kwargs
         else:
             raise TypeInferenceError(f"Unsupported type: {config_type}")
-
 
     def _build_argparse_kwargs_from_field(self, attribute: Field) -> dict[str, Any]:
         """Assemble kwargs for add_argument().
@@ -215,7 +219,9 @@ class ArgumentGroupFactory:
         name = attribute.name if self.prefix is None else f"{self.prefix}_{attribute.name}"
         argparse_kwargs["arg_names"] = [self._format_arg_name(name)]
         argparse_kwargs["dest"] = name
-        argparse_kwargs["help"] = self.field_docstrings[attribute.name] if attribute.name in self.field_docstrings else ""
+        argparse_kwargs["help"] = (
+            self.field_docstrings[attribute.name] if attribute.name in self.field_docstrings else ""
+        )
 
         # dataclasses specifies that both should not be set
         if isinstance(attribute.default, type(dataclasses.MISSING)):
@@ -229,7 +235,6 @@ class ArgumentGroupFactory:
             # save metadata here, but update at the end so the metadata has highest precedence
             attr_argparse_meta = attribute.metadata["argparse_meta"]
 
-
         # if we cannot infer the argparse type, all of this logic may fail. we try to defer
         # to the developer-specified metadata if present
         try:
@@ -237,12 +242,17 @@ class ArgumentGroupFactory:
 
             # use store_true or store_false action for enable/disable flags, which doesn't accept a 'type'
             if argparse_kwargs["type"] == bool:
-                argparse_kwargs["action"] = "store_true" if attribute.default == False else "store_false"
+                argparse_kwargs["action"] = (
+                    "store_true" if attribute.default == False else "store_false"
+                )
                 argparse_kwargs.pop("type")
 
                 # add '--no-*' and '--disable-*' prefix if this is a store_false argument
                 if argparse_kwargs["action"] == "store_false":
-                    argparse_kwargs["arg_names"] = [self._format_arg_name(name, prefix="no"), self._format_arg_name(name, prefix="disable")] 
+                    argparse_kwargs["arg_names"] = [
+                        self._format_arg_name(name, prefix="no"),
+                        self._format_arg_name(name, prefix="disable"),
+                    ]
         except TypeInferenceError as e:
             if attr_argparse_meta is None:
                 raise e
@@ -254,7 +264,7 @@ class ArgumentGroupFactory:
                     f"Original failure: {e}"
                 )
 
-        # metadata provided by field takes precedence 
+        # metadata provided by field takes precedence
         if attr_argparse_meta is not None:
             argparse_kwargs.update(attr_argparse_meta)
 
@@ -304,8 +314,12 @@ class ArgumentGroupFactory:
 
             if a_cond and b_cond:
                 # These should be guaranteed by typechecks above, but assert just in case
-                assert isinstance(a.target.id, str), "Dataclass attribute not in the expected format. Name is not a string."
-                assert isinstance(b.value.value, str), "Dataclass attribute docstring is not a string."
+                assert isinstance(
+                    a.target.id, str
+                ), "Dataclass attribute not in the expected format. Name is not a string."
+                assert isinstance(
+                    b.value.value, str
+                ), "Dataclass attribute docstring is not a string."
 
                 # Formatting
                 docstring = inspect.cleandoc(b.value.value)
@@ -372,13 +386,20 @@ def _wide_residual_config_from_args(args: Namespace) -> WideResidualConfig | Non
     )
 
 
+def uses_legacy_yaml(args: Namespace) -> bool:
+    """Return whether arguments use the legacy nested YAML schema."""
+    return getattr(args, "yaml_cfg", None) is not None and not getattr(
+        args, "_yaml_cfg_as_args", False
+    )
+
+
 def _triton_autotune_config_from_args(args: Namespace) -> AutotunePolicy:
     """Build the Triton autotune policy from the ``--triton-autotune-*`` arguments.
 
-    A ``--yaml-cfg`` configuration replaces those arguments and sets the same fields in
+    A legacy nested YAML configuration replaces those arguments and sets the same fields in
     an optional top-level ``triton_autotune`` section.
     """
-    if args.yaml_cfg is None:
+    if not uses_legacy_yaml(args):
         return _default_config_from_args(AutotunePolicy, args, prefix='triton_autotune')
     # A YAML namespace only has the sections that the file sets.
     section = getattr(args, 'triton_autotune', None)
@@ -425,7 +446,9 @@ def core_transformer_config_from_args(args, config_class=None):
         config_class = MLATransformerConfig
 
     if args.heterogeneous_layers_config_path is not None:
-        assert not args.multi_latent_attention, "Multi latent attention with heterogeneous layers is not supported."
+        assert (
+            not args.multi_latent_attention
+        ), "Multi latent attention with heterogeneous layers is not supported."
         config_class = HeterogeneousTransformerConfig
 
     # Translate args to core transformer configuration
@@ -445,8 +468,8 @@ def core_transformer_config_from_args(args, config_class=None):
     if kw_args.get('hash_moe_vocab_size') is None:
         kw_args['hash_moe_vocab_size'] = args.vocab_size
     kw_args['rotary_interleaved'] = args.rotary_interleaved
-    kw_args['num_layers_in_first_pipeline_stage']= args.decoder_first_pipeline_num_layers
-    kw_args['num_layers_in_last_pipeline_stage']= args.decoder_last_pipeline_num_layers
+    kw_args['num_layers_in_first_pipeline_stage'] = args.decoder_first_pipeline_num_layers
+    kw_args['num_layers_in_last_pipeline_stage'] = args.decoder_last_pipeline_num_layers
     kw_args['fp8_param'] = args.fp8_param_gather
     kw_args['fp4_param'] = args.fp4_param_gather
     if args.swiglu:
@@ -474,9 +497,9 @@ def core_transformer_config_from_args(args, config_class=None):
         # Pop 'rope_type' to let the config class use the default value.
         kw_args.pop('rope_type', None)
     else:
-        assert (args.multi_latent_attention or args.rope_type == 'rope'), (
-            f'Common attention only support rope_type="rope", but got {args.rope_type}.'
-        )
+        assert (
+            args.multi_latent_attention or args.rope_type == 'rope'
+        ), f'Common attention only support rope_type="rope", but got {args.rope_type}.'
 
     if len(args.cp_comm_type) == 1:
         kw_args['cp_comm_type'] = args.cp_comm_type[0]
@@ -520,7 +543,6 @@ def core_transformer_config_from_args(args, config_class=None):
     wide_residual = _wide_residual_config_from_args(args)
     if wide_residual is not None or 'wide_residual' not in kw_args:
         kw_args['wide_residual'] = wide_residual
-
 
     if args.te_precision_config_file:
         assert not 'quant_recipe' in kw_args, "Quantization recipe already configured."
@@ -595,10 +617,9 @@ def _default_config_from_args(
         return kwargs
 
 
-def resolve_tokenizer_vocab_size(
-    cfg: PretrainConfigContainer | InferenceConfigContainer) -> None:
+def resolve_tokenizer_vocab_size(cfg: PretrainConfigContainer | InferenceConfigContainer) -> None:
     """Bind tokenizer-derived vocabulary after runtime tokenizer construction.
-        
+
     Final padded_vocab_size value is resolved by tokenizer initialization,
         and updated on cfg.tokenizer. including any CLI/checkpoint override.
         None is valid only when the model does not require a tokenizer-derived size.
@@ -616,6 +637,93 @@ def resolve_tokenizer_vocab_size(
             raise ValueError('Model vocabulary must be resolved before model construction')
         cfg.model.vocab_size = padded_vocab_size
         cfg.model.should_pad_vocab = False
+
+
+def dit_data_config_from_args(args):
+    """Build a train-only raw dataset from one native --data-path root."""
+    from megatron.training.config.dit import DiTDataConfig
+
+    if args.mock_data:
+        raise ValueError("DiT does not support --mock-data; provide --data-path")
+    if args.full_validation:
+        raise ValueError("DiT does not support --full-validation; set --eval-iters 0")
+    if args.eval_iters:
+        raise ValueError("Cached DiT data supports training only; set --eval-iters 0")
+    if any(
+        getattr(args, name, None) is not None
+        for name in (
+            "data_args_path",
+            "train_data_path",
+            "valid_data_path",
+            "test_data_path",
+            "per_split_data_args_path",
+            "per_dataset_sequences_path",
+        )
+    ):
+        raise ValueError(
+            "DiT requires one --data-path root; alternate data sources are unsupported"
+        )
+    if args.split.replace(" ", "") != "1,0,0":
+        raise ValueError("DiT supports training only; use --split 1,0,0")
+    if (
+        not isinstance(args.data_path, (list, tuple))
+        or len(args.data_path) != 1
+        or not isinstance(args.data_path[0], str)
+        or not args.data_path[0].strip()
+    ):
+        raise ValueError("DiT requires exactly one nonempty root in --data-path")
+    return DiTDataConfig(dataloader=dataloader_config_from_args(args), path=args.data_path[0])
+
+
+def dit_noise_config_from_args(args):
+    """Build timestep sampling and modality shifts independently of data geometry."""
+    from megatron.core.models.dit.noise import DiTNoiseConfig
+
+    return DiTNoiseConfig(
+        timestep_distribution=args.dit_timestep_distribution,
+        logit_mean=args.dit_logit_mean,
+        logit_std=args.dit_logit_std,
+        video_shift=args.dit_video_shift,
+        audio_shift=args.dit_audio_shift,
+    )
+
+
+def dit_training_config_from_args(args):
+    """Collect native loop settings and the DiT noise policy into the train section."""
+    from megatron.training.config.dit import DiTTrainingConfig
+
+    kwargs = _default_config_from_args(DiTTrainingConfig, args, return_instance=False)
+    kwargs["noise"] = dit_noise_config_from_args(args)
+    return DiTTrainingConfig(**kwargs)
+
+
+def dit_config_from_args(args):
+    """Construct model architecture/spec settings and check the FSDP runtime contract."""
+    from megatron.training.models.dit import DiTModelConfig
+
+    if args.use_torch_fsdp2:
+        raise ValueError("DiT uses native Megatron-FSDP v2")
+    if args.use_megatron_fsdp:
+        if args.megatron_fsdp_version != 2 or args.ckpt_format != "fsdp_dtensor":
+            raise ValueError("DiT MFSDP requires version 2 and --ckpt-format fsdp_dtensor")
+    if (
+        not isinstance(args.spec, (list, tuple))
+        or len(args.spec) != 2
+        or any(not isinstance(value, str) or not value for value in args.spec)
+    ):
+        raise ValueError("--spec must name MODULE FACTORY for a DiT module specification")
+    transformer = core_transformer_config_from_args(args)
+    model_spec = import_module(args.spec)
+    metadata = getattr(model_spec, "metainfo", {})
+    config_factory = metadata.get("config_factory") if isinstance(metadata, dict) else None
+    if not callable(config_factory):
+        raise ValueError("DiT --spec must provide metainfo['config_factory']")
+    dit = config_factory(args, transformer)
+    model = DiTModelConfig(
+        transformer=transformer, dit=dit, model_spec=model_spec, seq_length=args.seq_length
+    )
+    model.validate()
+    return model
 
 
 def gpt_config_from_args(
@@ -641,7 +749,7 @@ def gpt_config_from_args(
 
     kwargs = {}
     if config is None:
-        if args.yaml_cfg is not None:
+        if uses_legacy_yaml(args):
             from megatron.training.yaml_arguments import core_transformer_config_from_yaml
 
             transformer_cfg = core_transformer_config_from_yaml(args, "language_model")
@@ -677,10 +785,14 @@ def gpt_config_from_args(
         kwargs["should_pad_vocab"] = False
     else:
         if not (vocab_size_from_tokenizer and args.pad_vocab_size):
-            assert args.vocab_size is not None, "Either --padded-vocab-size or --vocab-size must be specified."
+            assert (
+                args.vocab_size is not None
+            ), "Either --padded-vocab-size or --vocab-size must be specified."
         # With padding enabled, legacy tokenizer setup derives the model's
         # vocabulary from the tokenizer, even if --vocab-size was supplied.
-        kwargs["vocab_size"] = None if vocab_size_from_tokenizer and args.pad_vocab_size else args.vocab_size
+        kwargs["vocab_size"] = (
+            None if vocab_size_from_tokenizer and args.pad_vocab_size else args.vocab_size
+        )
         kwargs["should_pad_vocab"] = True
 
     return model_config_cls(**kwargs)
@@ -791,8 +903,12 @@ def hybrid_config_from_args(
         kwargs["should_pad_vocab"] = False
     else:
         if not (vocab_size_from_tokenizer and args.pad_vocab_size):
-            assert args.vocab_size is not None, "Either --padded-vocab-size or --vocab-size must be specified."
-        kwargs["vocab_size"] = None if vocab_size_from_tokenizer and args.pad_vocab_size else args.vocab_size
+            assert (
+                args.vocab_size is not None
+            ), "Either --padded-vocab-size or --vocab-size must be specified."
+        kwargs["vocab_size"] = (
+            None if vocab_size_from_tokenizer and args.pad_vocab_size else args.vocab_size
+        )
         kwargs["should_pad_vocab"] = True
 
     return model_config_cls(**kwargs)
@@ -821,10 +937,10 @@ def profiling_config_from_args(args: Namespace) -> ProfilingConfig:
 def model_config_from_args(
     args: Namespace,
     *,
-    model_config_cls: type[
-        ModelConfig | BertModelConfig | T5ModelConfig | LLaVAModelConfig | MimoBuildConfig
-    ]
-    | None = None,
+    model_config_cls: (
+        type[ModelConfig | BertModelConfig | T5ModelConfig | LLaVAModelConfig | MimoBuildConfig]
+        | None
+    ) = None,
 ) -> ModelConfig | BertModelConfig | T5ModelConfig | LLaVAModelConfig | MimoBuildConfig:
     """Build a model-family config at the CLI boundary.
 
@@ -904,7 +1020,7 @@ def bert_config_from_args(
 
 def _model_config_kwargs_from_args(args: Namespace, model_config_cls: type) -> dict[str, Any]:
     """Map common CLI fields without applying model-specific policies."""
-    if args.yaml_cfg is not None:
+    if uses_legacy_yaml(args):
         from megatron.training.yaml_arguments import core_transformer_config_from_yaml
 
         transformer = core_transformer_config_from_yaml(args, "language_model")
@@ -968,7 +1084,14 @@ def project_checkpoint_policy(
     """
     missing = object()
     aliased_fields = frozenset(
-        ("save_optim", "save_rng", "load_optim", "load_rng", "fully_parallel_save", "fully_parallel_load")
+        (
+            "save_optim",
+            "save_rng",
+            "load_optim",
+            "load_rng",
+            "fully_parallel_save",
+            "fully_parallel_load",
+        )
     )
     unknown = set(overrides) - {item.name for item in fields(CheckpointConfig)}
     if unknown:
@@ -1185,9 +1308,12 @@ def get_megatron_ddp_config(
         kwargs["num_buckets"] = args.ddp_num_buckets
         kwargs["bucket_size"] = args.ddp_bucket_size
         kwargs["pad_buckets_for_high_nccl_busbw"] = args.ddp_pad_buckets_for_high_nccl_busbw
-        kwargs["reduce_scatter_with_fp32_accumulation"] = args.ddp_reduce_scatter_with_fp32_accumulation
-        kwargs["param_name_patterns_for_fp32_local_accumulation"] = \
-            tuple(args.ddp_param_name_patterns_for_fp32_local_accumulation)
+        kwargs["reduce_scatter_with_fp32_accumulation"] = (
+            args.ddp_reduce_scatter_with_fp32_accumulation
+        )
+        kwargs["param_name_patterns_for_fp32_local_accumulation"] = tuple(
+            args.ddp_param_name_patterns_for_fp32_local_accumulation
+        )
         kwargs["average_in_collective"] = args.ddp_average_in_collective
         # Megatron-FSDP arguments.
         kwargs["megatron_fsdp_main_params_dtype"] = args.megatron_fsdp_main_params_dtype
@@ -1234,14 +1360,19 @@ def offline_distillation_config_from_args(args: Namespace) -> OfflineDistillatio
 
 
 def pretrain_cfg_container_from_args(
-    args: Namespace, model_cfg=None, *, data_cfg: DataConfig | None = None
+    args: Namespace,
+    model_cfg=None,
+    *,
+    data_cfg: DataConfig | None = None,
+    train_cfg: TrainingConfig | None = None,
 ) -> PretrainConfigContainer:
     """Build a PretrainConfigContainer from the argparse arguments.
 
     ``data_cfg`` is the ``data`` section; the GPT entry points pass
     ``gpt_data_config_from_args(args)``. Without it the section carries the loader
     settings only, for entry points whose datasets are built by their own callbacks (nothing
-    dataset-related is validated, bound or read for them).
+    dataset-related is validated, bound or read for them). A supplied train_cfg
+    provides a specialized training section; otherwise TrainingConfig is built.
     """
     if data_cfg is None:
         data_cfg = DataConfig(dataloader=dataloader_config_from_args(args))
@@ -1260,9 +1391,13 @@ def pretrain_cfg_container_from_args(
         rerunsm_kwargs["rerun_mode"] = "report_determinism_stats"
 
     optim_cfg = _default_config_from_args(OptimizerConfig, args)
-    ddp_config = get_megatron_ddp_config(args, use_torch_fsdp2=getattr(args, "use_torch_fsdp2", False))
+    ddp_config = get_megatron_ddp_config(
+        args, use_torch_fsdp2=getattr(args, "use_torch_fsdp2", False)
+    )
 
-    training = _default_config_from_args(TrainingConfig, args)
+    training = (
+        train_cfg if train_cfg is not None else _default_config_from_args(TrainingConfig, args)
+    )
     if not getattr(args, "vision_pretraining", False):
         training.vision_pretraining_type = None
 

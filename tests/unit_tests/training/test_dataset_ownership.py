@@ -703,6 +703,35 @@ def test_dummy_train_step_reads_the_section_and_the_model_seams(monkeypatch):
     assert kw["has_cu_seqlens"] is True and kw["create_attention_mask_in_dataloader"] is False
 
 
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_unpacked_callback_dummy_step_consumes_only_the_skipped_microbatches(monkeypatch, cp_size):
+    from megatron.training import training
+    from megatron.training.config.dit import DiTDataConfig
+
+    cfg = SimpleNamespace(
+        model=_layout(context_parallel_size=cp_size, calculate_per_token_loss=False),
+        data=DiTDataConfig(path="unused-cache-root"),
+    )
+    monkeypatch.setattr(training, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(training, "get_num_microbatches", lambda: 2)
+    machine = Mock()
+    machine.should_run_forward_backward.side_effect = [True, False]
+    monkeypatch.setattr(training, "get_rerun_state_machine", lambda: machine)
+
+    def no_gpt_transfer(*args, **kwargs):
+        pytest.fail("Unpacked callback batches must not enter GPT batch transfer")
+
+    monkeypatch.setattr(training, "get_batch_on_this_tp_rank", no_gpt_transfer)
+    monkeypatch.setattr(training, "get_batch_on_this_cp_rank", no_gpt_transfer)
+    monkeypatch.setattr(torch.Tensor, "cuda", no_gpt_transfer)
+    batches = [[{"video_latent": torch.tensor([value])}] for value in (1.0, 2.0, 3.0)]
+    data_iterator = iter(batches)
+    training.dummy_train_step(data_iterator)
+    assert next(data_iterator) is batches[2]
+    assert all(set(batch[0]) == {"video_latent"} for batch in batches)
+    assert all(batch[0]["video_latent"].device.type == "cpu" for batch in batches)
+
+
 @pytest.mark.parametrize("with_mask", [False, True])
 def test_callback_dummy_step_agrees_on_mask_presence(monkeypatch, with_mask):
     from megatron.training import training
