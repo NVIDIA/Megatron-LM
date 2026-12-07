@@ -8,6 +8,7 @@ import torch.nn as nn
 
 from megatron.core.enums import ModelType
 from megatron.core.transformer.module import Float16Module
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models.dist_utils import (
     _ddp_wrap,
     _print_num_params,
@@ -44,15 +45,7 @@ def _make_pg():
 
 
 def _make_transformer_config(**kwargs):
-    cfg = Mock()
-    cfg.virtual_pipeline_model_parallel_size = None
-    cfg.init_model_with_meta_device = False
-    cfg.use_cpu_initialization = False
-    cfg.fp16 = False
-    cfg.bf16 = False
-    for k, v in kwargs.items():
-        setattr(cfg, k, v)
-    return cfg
+    return TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1, **kwargs)
 
 
 def _make_model_module():
