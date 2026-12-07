@@ -25,7 +25,10 @@ from megatron.core.process_groups_config import (
 )
 from megatron.core.transformer.cuda_graphs import CudaGraphManager
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.multi_token_prediction import tie_word_embeddings_state_dict
+from megatron.core.transformer.multi_token_prediction import (
+    shared_prefix_unsupported_settings,
+    tie_word_embeddings_state_dict,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group, set_attention_backend
 from megatron.core.utils import get_pg_rank, get_pg_size, make_tp_sharded_tensor_for_checkpoint
@@ -146,6 +149,10 @@ class LanguageModule(MegatronModule):
                 need_backward=False,
                 inline_capture=True,
             )
+
+    def shared_prefix_unsupported(self) -> list[str]:
+        """The model settings that a shared-prefix batch does not support."""
+        return shared_prefix_unsupported_settings(self.config, self.config.context_parallel_size)
 
     def _is_in_embd_group(self):
         if self.embd_group is None:

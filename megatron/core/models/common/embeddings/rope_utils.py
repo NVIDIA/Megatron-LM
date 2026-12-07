@@ -350,8 +350,12 @@ def apply_rotary_pos_emb(
             raise ValueError("start_positions needs the thd format and max_seqlen")
         if start_positions.numel() != cu_seqlens.numel() - 1:
             raise ValueError("start_positions needs one entry per packed sequence")
-        if freqs.size(0) < max_seqlen:
-            raise ValueError(f"start_positions needs freqs of >= max_seqlen={max_seqlen} rows")
+        # A table with more rows than max_seqlen holds one row per packed token.
+        if freqs.size(0) != max_seqlen:
+            raise ValueError(
+                f"start_positions needs freqs of exactly max_seqlen={max_seqlen} rows, got "
+                f"{freqs.size(0)}"
+            )
 
     if config.apply_rope_fusion:
         if cu_seqlens is None:
@@ -408,10 +412,6 @@ def apply_rotary_pos_emb(
             # Like unfused THD, infer packed-token frequencies from rows > max_seqlen.
             # These rows continue across sequences; shared position tables restart at row 0.
             freqs_in_packed_order = max_seqlen is not None and freqs.size(0) > max_seqlen
-            if start_positions is not None and freqs_in_packed_order:
-                raise ValueError(
-                    "start_positions needs a shared frequency table, not per-token rows"
-                )
             if not use_unfused and freqs_in_packed_order:
                 if cp_group.size() == 1 and freqs.size(0) == t.size(0):
                     # Frequencies already align with local tokens. RoPE is token-wise,
