@@ -3,11 +3,14 @@
 import copy
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Optional, Protocol, Tuple, Union
+from typing import Callable, Optional, Protocol, Tuple, Union
 
 import torch
 import torch.nn as nn
 
+from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface,
+)
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings import RotaryEmbedding, apply_rotary_pos_emb
@@ -45,6 +48,40 @@ from .csa_utils.packed_sparse_attention import (
     defer_reduce_scatter_wait,
     get_flash_mla_topk_alignment,
 )
+
+_CheckpointInputs = Callable[[], tuple[torch.Tensor, torch.Tensor]]
+
+
+def _share_packed_compressor_input(
+    compact, hidden, boundary, cu_seqlens, global_start, cp_size, ratio, checkpoint_inputs
+):
+    """Rebuild the saved compact rows from the inputs restored for the MLA up-projection."""
+    share = FineGrainedActivationOffloadingInterface.share_read_only_input
+    if checkpoint_inputs is None:
+        share(compact)
+        return
+
+    hidden_shape, boundary_shape = hidden.shape, boundary.shape
+    # Graph input buffers may be reused by another microbatch before backward.
+    sequence_boundaries = cu_seqlens.detach().clone()
+
+    def restore_local():
+        return checkpoint_inputs()[0].view(hidden_shape)
+
+    def restore_compact():
+        local, halo = checkpoint_inputs()
+        return cp_utils.prepare_cp_compressor_input(
+            local.view(hidden_shape),
+            halo.view(boundary_shape),
+            sequence_boundaries,
+            global_start,
+            cp_size,
+            ratio,
+        )[0]
+
+    share(compact, rebuild=restore_compact)
+    share(hidden, rebuild=restore_local)
+
 
 #: Bit-exact determinism status for the eager CSA operations introduced here.
 #: The operations use CUDA reductions and indexed accumulation, but bit-exact
@@ -441,6 +478,45 @@ def _pool_compressor_values(
     return (kv.float() * weights).sum(dim=1).to(output_dtype)
 
 
+class _PoolCompressorValuesForOffload(torch.autograd.Function):
+    """Save the probabilities once and retain the values in their original dtype for backward."""
+
+    @staticmethod
+    def forward(ctx, values, scores, output_dtype):
+        weights = torch.softmax(scores, dim=1, dtype=torch.float32)
+        output = (values.float() * weights).sum(dim=1).to(output_dtype)
+        ctx.set_materialize_grads(False)
+        ctx.value_dtype = values.dtype
+        ctx.score_dtype = scores.dtype
+        ctx.save_for_backward(weights, values if ctx.needs_input_grad[1] else None)
+        # Returning the probabilities gives double backward an edge back to the scores.
+        return output, weights
+
+    @staticmethod
+    def backward(ctx, output_gradient, weight_gradient):
+        weights, values = ctx.saved_tensors
+        value_gradient = score_gradient = None
+        if output_gradient is not None:
+            expanded_gradient = output_gradient.float().unsqueeze(1)
+            if ctx.needs_input_grad[0]:
+                value_gradient = (expanded_gradient * weights).to(ctx.value_dtype)
+            if ctx.needs_input_grad[1]:
+                from_output = expanded_gradient * values.float()
+                weight_gradient = (
+                    from_output if weight_gradient is None else weight_gradient + from_output
+                )
+        if weight_gradient is not None and ctx.needs_input_grad[1]:
+            score_gradient = torch.ops.aten._softmax_backward_data(
+                weight_gradient, weights, 1, torch.float32
+            ).to(ctx.score_dtype)
+        return value_gradient, score_gradient, None
+
+
+def _pool_compressor_values_for_offload(values, scores, output_dtype):
+    output, _ = _PoolCompressorValuesForOffload.apply(values, scores, output_dtype)
+    return output
+
+
 class Compressor(MegatronModule):
     """Gated pooling compressor for CSA and HCA sparse attention.
 
@@ -661,7 +737,17 @@ class Compressor(MegatronModule):
             is_first = compressed_group_ids == 0
             kv = self._overlap_transform_thd(kv, is_first, fill_value=0)
             score = self._overlap_transform_thd(score, is_first, fill_value=float("-inf"))
-        compressed = _pool_compressor_values(kv, score, x.dtype)
+        if (
+            self.training
+            and torch.is_grad_enabled()
+            and self.config.fine_grained_activation_offloading
+            and "core_attn" in self.config.offload_modules
+            and kv.dtype == torch.bfloat16
+            and score.dtype == torch.float32
+        ):
+            compressed = _pool_compressor_values_for_offload(kv, score, x.dtype)
+        else:
+            compressed = _pool_compressor_values(kv, score, x.dtype)
         compressed = apply_module(self.norm)(compressed)
         if self.config.apply_rope_fusion:
             cos, sin = self.rotary_pos_emb.get_cached_cos_sin(
@@ -923,6 +1009,7 @@ class CompressedSparseAttentionInterface(Protocol):
         boundary_hidden: torch.Tensor | None = None,
         boundary_kv: torch.Tensor | None = None,
         out_rope: Optional[OutputRopeParams] = None,
+        checkpoint_inputs: _CheckpointInputs | None = None,
     ) -> torch.Tensor:
         """Apply compressed sparse attention."""
         ...
@@ -1223,6 +1310,7 @@ class CompressedSparseAttention(MegatronModule):
         boundary_hidden: torch.Tensor | None = None,
         boundary_kv: torch.Tensor | None = None,
         out_rope: Optional[OutputRopeParams] = None,
+        checkpoint_inputs: _CheckpointInputs | None = None,
     ) -> torch.Tensor:
         """Forward pass for CompressedSparseAttention.
 
@@ -1254,7 +1342,15 @@ class CompressedSparseAttention(MegatronModule):
                 boundary_hidden = x.new_empty((0, *x.shape[1:]))
                 boundary_kv = key.new_empty((0, *key.shape[1:]))
             return self._forward_packed(
-                query, key, x, qr, boundary_hidden, boundary_kv, packed_seq_params, out_rope
+                query,
+                key,
+                x,
+                qr,
+                boundary_hidden,
+                boundary_kv,
+                packed_seq_params,
+                out_rope,
+                checkpoint_inputs,
             )
         if attention_mask is not None:
             raise ValueError(
@@ -1412,6 +1508,7 @@ class CompressedSparseAttention(MegatronModule):
         boundary_kv: Optional[torch.Tensor],
         packed_seq_params: PackedSeqParams,
         out_rope: Optional[OutputRopeParams] = None,
+        checkpoint_inputs: _CheckpointInputs | None = None,
     ) -> torch.Tensor:
         """THD-packed context-parallel branch.
 
@@ -1480,6 +1577,23 @@ class CompressedSparseAttention(MegatronModule):
             ) = cp_utils.prepare_cp_compressor_input(
                 x, boundary_hidden, cu_seqlens, global_start, cp_size, ratio
             )
+            if (
+                self.training
+                and self.config.fine_grained_activation_offloading
+                and "core_attn" in self.config.offload_modules
+            ):
+                # The attention and indexer compressors read this same BF16 input for
+                # their gate and value weight gradients. None of the projections mutates it.
+                _share_packed_compressor_input(
+                    hidden_compact,
+                    x,
+                    boundary_hidden,
+                    cu_seqlens,
+                    global_start,
+                    cp_size,
+                    ratio,
+                    checkpoint_inputs,
+                )
 
             if indexer is not None:
                 # ---- Step 4: optional indexer compressed path -----------------

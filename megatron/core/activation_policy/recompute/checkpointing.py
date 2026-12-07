@@ -404,6 +404,42 @@ class _RegionFunction(torch.autograd.Function):
         return (None,) + region.backpropagate(grad_outputs)
 
 
+class _RestoredInputs:
+    """Let a backward consumer reuse inputs that a checkpoint already has to restore."""
+
+    def __init__(self, region, positions):
+        self._region = weakref.ref(region)
+        self._indices = tuple(region._layout.tensor_positions.index(pos) for pos in positions)
+        self._values = None
+        self._events = {}
+
+    def capture(self, leaves):
+        values = tuple(leaves[i].detach() for i in self._indices)
+        for device in {tensor.device for tensor in values if tensor.is_cuda}:
+            producer = torch.cuda.current_stream(device)
+            self._events[device] = (producer, producer.record_event())
+        self._values = values
+
+    def __call__(self):
+        if self._values is None:
+            region = self._region()
+            if region is None:
+                raise RuntimeError(
+                    "The input checkpoint was released before its backward consumer."
+                )
+            region.rebuild()
+        if self._values is None:
+            raise RuntimeError("The checkpoint did not restore its registered tensor inputs.")
+        for device, (producer, ready) in self._events.items():
+            stream = torch.cuda.current_stream(device)
+            if stream != producer:
+                stream.wait_event(ready)
+                for tensor in self._values:
+                    if tensor.device == device:
+                        tensor.record_stream(stream)
+        return self._values
+
+
 class _RecomputeRegion:
     """One call of a checkpointed function, plus what is needed to re-run it in backward.
 
@@ -430,6 +466,7 @@ class _RecomputeRegion:
         self._output_aliases: tuple = ()
         # (rebuilt outputs, rebuilt input leaves), kept from the rebuild until backward.
         self._rebuilt: Optional[tuple] = None
+        self._input_readers = []
 
     def record(self, args: tuple):
         """Run the function under no_grad and stash its tensor inputs for the rebuild."""
@@ -474,6 +511,11 @@ class _RecomputeRegion:
             )
 
         leaves = self._unstash_inputs()
+        for reference in self._input_readers:
+            reader = reference()
+            if reader is not None:
+                reader.capture(leaves)
+        self._input_readers.clear()
         with _tp_random()._replay_rng_states(self._rng_states, self._rng_contents):
             with (
                 torch.enable_grad(),
@@ -691,6 +733,18 @@ class CheckpointWithoutOutput:
             self.ckpt_manager.add_checkpoint(self)
 
         return result
+
+    def restored_inputs(self, *argument_positions: int) -> Callable[[], tuple] | None:
+        """Return a backward reader for these tensor arguments, when the call recorded a region.
+
+        The reader holds no forward tensors. The region supplies detached input aliases when
+        it next rebuilds. Dropping the reader before backward leaves no extra inputs alive.
+        """
+        if self._region is None:
+            return None
+        reader = _RestoredInputs(self._region, argument_positions)
+        self._region._input_readers.append(weakref.ref(reader))
+        return reader
 
     def _release_outputs(self) -> Optional[_RecomputeRegion]:
         """Release the outputs of the latest checkpoint() call and return its region.

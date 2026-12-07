@@ -110,6 +110,13 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="csa_offload_saved_pooling",
+        sources=("megatron/core/transformer/experimental_attention_variant/csa.py",),
+        tests=(K + "test_csa_packed_kernels.py",),
+        kind="torch-op",
+        notes="Saved compressor pooling replays forward and backward under contention.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),

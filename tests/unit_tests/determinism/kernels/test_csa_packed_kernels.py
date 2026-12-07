@@ -75,12 +75,12 @@ def test_packed_indexer_metadata_and_loss_replay():
 def test_async_context_parallel_collectives_replay():
     """Launch/wait preserves autograd and bit-exact NCCL replay under the suite's Ring policy."""
     import torch.distributed as dist
+    from tests.unit_tests.test_utilities import Utils
 
     from megatron.core.tensor_parallel.mappings import (
         async_gather_from_sequence_parallel_region,
         async_reduce_scatter_along_first_dim,
     )
-    from tests.unit_tests.test_utilities import Utils
 
     Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
     try:
@@ -281,3 +281,22 @@ def test_packed_indexer_attention_padding_is_sink_only(monkeypatch, deterministi
     assert (saved[3] >= 0).all()
     assert torch.equal(indices, original_indices), "Caller-owned Top-K IDs were mutated"
     assert torch.equal(indexer_ids, original_indexer_ids), "Caller-owned indexer IDs were mutated"
+
+
+@pytest.mark.single_rank
+@pytest.mark.parametrize("ratio", [4, 128])
+def test_compressor_offload_pooling_replays(ratio):
+    from megatron.core.transformer.experimental_attention_variant.csa import (
+        _pool_compressor_values_for_offload,
+    )
+
+    seeded()
+    values = torch.randn(4, ratio, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    scores = torch.randn(4, ratio, 64, device="cuda", dtype=torch.float32, requires_grad=True)
+
+    def run(x, gates):
+        return _pool_compressor_values_for_offload(x, gates, torch.bfloat16)
+
+    assert_replays_bit_exact(
+        run, (values, scores), contention=True, what="compressor offload pooling"
+    )
