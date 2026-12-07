@@ -15,7 +15,7 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch import nn
 from torch.distributed.checkpoint import FileSystemReader
-from torch.distributed.checkpoint.state_dict import get_model_state_dict, get_optimizer_state_dict
+from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import Shard
 
@@ -215,10 +215,9 @@ def _save_through_stable_path(
     model: nn.Module, optimizer: torch.optim.Optimizer, checkpoint_dir: Path
 ) -> None:
     """Save the same state through Megatron-FSDP's stable, gather-based uneven-DTensor helper."""
-    model_state_dict = get_model_state_dict(model)
+    model_state_dict = model.state_dict(keep_vars=True)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    wrap_checkpoint_state(model, model_state_dict)
-    wrap_checkpoint_state(model, optimizer_state_dict["state"])
+    wrap_checkpoint_state(model_state_dict, optimizer_state_dict)
     preprocess_state_dict_for_uneven_dtensor(model_state_dict)
     preprocess_state_dict_for_uneven_dtensor(optimizer_state_dict)
     dcp.save(
@@ -484,10 +483,9 @@ def test_metadata_attach_issues_no_collectives(
     # shard's offset with one all_gather_object per DTensor; this path derives it from the layout.
     for name in ("all_gather", "all_gather_object", "all_gather_into_tensor", "all_reduce"):
         monkeypatch.setattr(dist, name, _fail)
-    model_state = get_model_state_dict(model)
+    model_state = model.state_dict(keep_vars=True)
     optimizer_state = get_optimizer_state_dict(model, optimizer)
-    wrap_checkpoint_state(model, model_state)
-    wrap_checkpoint_state(model, optimizer_state["state"])
+    wrap_checkpoint_state(model_state, optimizer_state)
     attach_uneven_dtensor_metadata(model, model_state, optimizer_state)
 
     assert model_state.keys() == global_shapes.keys()

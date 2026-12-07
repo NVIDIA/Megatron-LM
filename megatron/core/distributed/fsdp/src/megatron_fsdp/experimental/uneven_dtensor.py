@@ -36,7 +36,6 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import _CHECKPOINT_PREFIX
 from torch.distributed.checkpoint.metadata import (
     ChunkStorageMetadata,
     MetadataIndex,
@@ -117,12 +116,11 @@ def chunk_metadata_by_fqn(model: nn.Module) -> dict[str, ChunkStorageMetadata]:
                 metadata_by_parameter[fsdp_parameter.sharded] = _dbuffer_chunk_metadata(
                     parameter_group.main_weight, index
                 )
-    # Tied parameters share one nn.Parameter under several FQNs, and the state dict carries an
-    # entry for each of them, so iterate without deduplicating.
+    # Keep the parameter objects and let state_dict handle aliases and wrapper naming.
     return {
-        fqn.replace(_CHECKPOINT_PREFIX, ""): metadata_by_parameter[parameter]
-        for fqn, parameter in model.named_parameters(remove_duplicate=False)
-        if parameter in metadata_by_parameter
+        fqn: metadata_by_parameter[parameter]
+        for fqn, parameter in model.state_dict(keep_vars=True).items()
+        if isinstance(parameter, nn.Parameter) and parameter in metadata_by_parameter
     }
 
 

@@ -26,9 +26,7 @@ import os
 
 import torch
 import torch.distributed.checkpoint as dcp
-from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import _CHECKPOINT_PREFIX
 from torch.distributed.checkpoint.state_dict import (
-    get_model_state_dict,
     get_optimizer_state_dict,
     set_model_state_dict,
     set_optimizer_state_dict,
@@ -47,20 +45,24 @@ from .uneven_dtensor import attach_uneven_dtensor_metadata
 __all__ = ["save_checkpoint", "load_checkpoint"]
 
 
-def wrap_checkpoint_state(model: torch.nn.Module, state_dict: dict, prefix: str = "") -> None:
-    """Wrap local model or FQN-keyed optimizer state without modifying runtime tensors."""
-    for name, parameter in model.named_parameters(remove_duplicate=False):
+def wrap_checkpoint_state(
+    model_state_dict: dict, optimizer_state_dict: dict | None = None, *, keep_vars: bool = False
+) -> None:
+    """Prepare DTensor views for DCP from a model state dict taken with ``keep_vars=True``."""
+    for key, parameter in model_state_dict.items():
+        if isinstance(parameter, torch.Tensor) and not keep_vars:
+            model_state_dict[key] = parameter.detach()
         if get_containing_parameter_group(parameter) is None:
             continue
-        key = prefix + name.replace(_CHECKPOINT_PREFIX, "")
-        if key in state_dict:
-            state_dict[key] = tree_map(
+        model_state_dict[key] = as_dtensor(parameter, model_state_dict[key])
+        if optimizer_state_dict is not None and key in optimizer_state_dict["state"]:
+            optimizer_state_dict["state"][key] = tree_map(
                 lambda value: (
                     as_dtensor(parameter, value)
                     if isinstance(value, torch.Tensor) and value.ndim > 0
                     else value
                 ),
-                state_dict[key],
+                optimizer_state_dict["state"][key],
             )
 
 
@@ -84,10 +86,9 @@ def save_checkpoint(
         optimizer: Optimizer stepping the sharded parameters.
         checkpoint_dir: Destination directory for the DCP checkpoint.
     """
-    model_state_dict = get_model_state_dict(model)
+    model_state_dict = model.state_dict(keep_vars=True)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    wrap_checkpoint_state(model, model_state_dict)
-    wrap_checkpoint_state(model, optimizer_state_dict["state"])
+    wrap_checkpoint_state(model_state_dict, optimizer_state_dict)
     attach_uneven_dtensor_metadata(model, model_state_dict, optimizer_state_dict)
     dcp.save(
         {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
@@ -111,10 +112,9 @@ def load_checkpoint(
         checkpoint_dir: Source directory of the DCP checkpoint.
     """
     init_optimizer_state(optimizer)
-    model_state_dict = get_model_state_dict(model)
+    model_state_dict = model.state_dict(keep_vars=True)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    wrap_checkpoint_state(model, model_state_dict)
-    wrap_checkpoint_state(model, optimizer_state_dict["state"])
+    wrap_checkpoint_state(model_state_dict, optimizer_state_dict)
     attach_uneven_dtensor_metadata(model, model_state_dict, optimizer_state_dict)
     dcp.load(
         {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
