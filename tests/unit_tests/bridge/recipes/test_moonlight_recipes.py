@@ -8,14 +8,14 @@ import pytest
 import torch
 
 from megatron.bridge.models.deepseek.attention import MLASelfAttentionWithoutQueryNorm
+from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig
 from megatron.bridge.recipes.moonlight import (
     moonlight_16b_pretrain_8gpu_h100_bf16_config,
     moonlight_16b_pretrain_16gpu_h100_bf16_config,
     moonlight_16b_pretrain_16gpu_h100_bf16_deterministic_config,
 )
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
-from megatron.training.config import PretrainConfigContainer, container
-from megatron.training.models.gpt import GPTModelConfig
+from megatron.training.config import PretrainConfigContainer
 
 RECIPES = [
     pytest.param(moonlight_16b_pretrain_8gpu_h100_bf16_config, 8, id="8gpu"),
@@ -26,16 +26,6 @@ RECIPES = [
 ]
 
 
-@pytest.fixture
-def launch_size(monkeypatch):
-    """Finalize against the launch size a recipe is written for, not this test's ranks."""
-
-    def set_size(world_size):
-        monkeypatch.setattr(container, "safe_get_world_size", lambda: world_size)
-
-    return set_size
-
-
 @pytest.mark.parametrize("recipe,world_size", RECIPES)
 def test_recipe_validates_serializes_and_finalizes(
     recipe, world_size, launch_size, tmp_path, monkeypatch
@@ -43,8 +33,8 @@ def test_recipe_validates_serializes_and_finalizes(
     monkeypatch.chdir(tmp_path)
     launch_size(world_size)
     cfg = recipe()
-    # scripts/run_recipe.py selects the text forward step only for this exact model type.
-    assert type(cfg.model) is GPTModelConfig
+    # The conversion bridge's config for the Hugging Face architecture.
+    assert type(cfg.model) is BridgeGPTMLAModelConfig
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
@@ -55,12 +45,13 @@ def test_recipe_validates_serializes_and_finalizes(
     assert restored.data.dataset_type is MockGPTDataset
     assert restored.model.transformer.max_seq_length_per_sample == 4096
     assert restored.ddp.use_distributed_optimizer and restored.ddp.overlap_param_gather
+    assert restored.ddp.data_parallel_sharding_strategy == "no_shard"
     assert not (tmp_path / "megatron_experiments").exists()
 
 
 @pytest.mark.parametrize("recipe,world_size", RECIPES)
 def test_rotary_base_reaches_mla_attention(recipe, world_size, launch_size):
-    # GPTModelConfig declares rotary_base too and copies its own value into the MLA config.
+    # The Hugging Face rope_theta, which MLA attention reads from its transformer config.
     launch_size(world_size)
     cfg = recipe()
     assert cfg.model.transformer.rotary_base == 50000.0
@@ -73,15 +64,23 @@ def test_rotary_base_reaches_mla_attention(recipe, world_size, launch_size):
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GPTModelConfig serializes its own rotary_base default (10000), which from_dict copies "
-    "over the MLA transformer config's value",
-)
 def test_round_trip_keeps_rotary_base():
+    """A saved run config restores the MLA transformer config's RoPE base."""
     cfg = moonlight_16b_pretrain_8gpu_h100_bf16_config()
     restored = PretrainConfigContainer.from_dict(cfg.to_dict())
     assert restored.model.transformer.rotary_base == 50000.0
+
+
+def test_model_config_comes_from_the_pinned_hf_config():
+    cfg = moonlight_16b_pretrain_8gpu_h100_bf16_config()
+    assert cfg.model.extra_checkpoint_metadata == {
+        "hf_model_id": "moonshotai/Moonlight-16B-A3B",
+        "hf_model_revision": "476b36a473d4467f94469414bef6cee75c9c8172",
+    }
+    model = cfg.model.transformer
+    assert (model.num_layers, model.hidden_size, model.num_attention_heads) == (27, 2048, 16)
+    assert (model.num_moe_experts, model.moe_ffn_hidden_size) == (64, 1408)
+    assert model.moe_shared_expert_intermediate_size == 2816
 
 
 def test_attention_has_no_query_norm(launch_size):
@@ -152,11 +151,7 @@ def test_recipe_keeps_bridge_convergence_settings(
     assert optimizer.main_params_dtype is torch.float32
     assert optimizer.main_grads_dtype is torch.bfloat16
     assert optimizer.exp_avg_dtype is optimizer.exp_avg_sq_dtype is torch.bfloat16
-    # FP8 is off; with Bridge's recipe name Megatron Core keeps the FP32 main params and
-    # gradients (under "delayed", Transformer Engine's Adam would, with BF16 gradients).
-    assert model.fp8 is None and optimizer.fp8_recipe == model.fp8_recipe == "tensorwise"
-    assert not optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8
-    assert not cfg.ddp.grad_reduce_in_fp32
+    assert model.fp8 is None and not cfg.ddp.grad_reduce_in_fp32
 
     assert model.init_method_std == 0.02
     assert (model.moe_router_topk, model.moe_router_num_groups, model.moe_router_group_topk) == (

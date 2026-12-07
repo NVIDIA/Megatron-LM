@@ -8,28 +8,20 @@ import pytest
 import torch
 
 from megatron.bridge.models.deepseek.attention import get_deepseek_decoder_block_spec
+from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig
 from megatron.bridge.recipes.deepseek import (
     deepseek_v3_pretrain_256gpu_h100_bf16_32nodes_config,
     deepseek_v3_pretrain_1024gpu_h100_bf16_config,
 )
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
-from megatron.training.config import PretrainConfigContainer, container
-from megatron.training.models.gpt import GPTModelConfig
+from megatron.training.argument_utils import resolve_tokenizer_vocab_size
+from megatron.training.config import PretrainConfigContainer
+from megatron.training.vocab_utils import build_tokenizer_and_pad_vocab_size
 
 RECIPES = [
     pytest.param(deepseek_v3_pretrain_1024gpu_h100_bf16_config, 1024, 16, id="1024gpu"),
     pytest.param(deepseek_v3_pretrain_256gpu_h100_bf16_32nodes_config, 256, 8, id="256gpu"),
 ]
-
-
-@pytest.fixture
-def launch_size(monkeypatch):
-    """Finalize against the launch size a recipe is written for, not this test's ranks."""
-
-    def set_size(world_size):
-        monkeypatch.setattr(container, "safe_get_world_size", lambda: world_size)
-
-    return set_size
 
 
 @pytest.mark.parametrize("recipe,world_size,stages", RECIPES)
@@ -39,8 +31,8 @@ def test_recipe_validates_serializes_and_finalizes(
     monkeypatch.chdir(tmp_path)
     launch_size(world_size)
     cfg = recipe()
-    # scripts/run_recipe.py selects the text forward step only for this exact model type.
-    assert type(cfg.model) is GPTModelConfig
+    # The conversion bridge's config for the Hugging Face architecture.
+    assert type(cfg.model) is BridgeGPTMLAModelConfig
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
@@ -57,6 +49,7 @@ def test_recipe_validates_serializes_and_finalizes(
     assert model.moe_flex_dispatcher_backend == "hybridep"
     assert not model.moe_shared_expert_overlap
     assert restored.ddp.use_distributed_optimizer and restored.ddp.overlap_param_gather
+    assert restored.ddp.data_parallel_sharding_strategy == "no_shard"
     assert not (tmp_path / "megatron_experiments").exists()
 
 
@@ -94,11 +87,7 @@ def test_recipe_keeps_bridge_convergence_settings(recipe, world_size, stages, la
     assert optimizer.main_params_dtype is torch.float32
     assert optimizer.main_grads_dtype is torch.bfloat16
     assert optimizer.exp_avg_dtype is optimizer.exp_avg_sq_dtype is torch.bfloat16
-    # FP8 is off; with Bridge's recipe name Megatron Core keeps the FP32 main params and
-    # gradients (under "delayed", Transformer Engine's Adam would, with BF16 gradients).
-    assert model.fp8 is None and optimizer.fp8_recipe == model.fp8_recipe == "tensorwise"
-    assert not optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8
-    assert not cfg.ddp.grad_reduce_in_fp32
+    assert model.fp8 is None and not cfg.ddp.grad_reduce_in_fp32
 
     assert model.init_method_std == 0.006
     assert (model.moe_router_topk, model.moe_router_num_groups, model.moe_router_group_topk) == (
@@ -135,14 +124,32 @@ def test_pipeline_layout_places_every_layer(recipe, world_size, stages):
 
 
 @pytest.mark.parametrize("recipe,world_size,stages", RECIPES)
-def test_architecture_matches_the_conversion_bridge(recipe, world_size, stages):
+def test_architecture_comes_from_the_hf_config(recipe, world_size, stages):
     cfg = recipe()
     model = cfg.model.transformer
+    assert (model.num_layers, model.hidden_size, model.num_attention_heads) == (61, 7168, 128)
     assert model.moe_layer_freq == [0] * 3 + [1] * 58  # The first three layers are dense.
+    assert (model.num_moe_experts, model.moe_ffn_hidden_size) == (256, 2048)
     assert (model.q_lora_rank, model.kv_lora_rank) == (1536, 512)
     # The conversion bridge's block spec, so recipe and converted checkpoints share one layout.
-    spec = cfg.model.transformer_layer_spec
-    assert spec.func is get_deepseek_decoder_block_spec
-    assert spec.keywords == {"use_transformer_engine": True}
+    assert cfg.model.transformer_layer_spec.func is get_deepseek_decoder_block_spec
     assert cfg.model.position_embedding_type == "rope"  # MLA applies YaRN itself.
-    assert cfg.model.vocab_size == 129280 and not cfg.model.share_embeddings_and_output_weights
+    assert not cfg.model.share_embeddings_and_output_weights
+    assert cfg.model.extra_checkpoint_metadata == {"hf_model_id": "deepseek-ai/DeepSeek-V3"}
+
+
+@pytest.mark.parametrize("recipe,world_size,stages", RECIPES)
+def test_mock_vocabulary_comes_from_the_tokenizer(recipe, world_size, stages, launch_size):
+    """As in Bridge, the model takes the 32000-token NullTokenizer's size, padded to 1280 x TP."""
+    launch_size(world_size)
+    cfg = recipe()
+    assert cfg.model.vocab_size is None
+    assert (cfg.tokenizer.tokenizer_type, cfg.tokenizer.vocab_size) == ("NullTokenizer", 32000)
+    cfg.finalize()
+    # What MLM does at startup: build the tokenizer, then bind its padded size to the model.
+    tensor_parallel = cfg.model.transformer.tensor_model_parallel_size
+    build_tokenizer_and_pad_vocab_size(
+        cfg.tokenizer, cfg.model.make_vocab_size_divisible_by, tensor_parallel
+    )
+    resolve_tokenizer_vocab_size(cfg)
+    assert cfg.model.vocab_size == 33280
