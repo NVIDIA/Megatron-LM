@@ -1236,7 +1236,7 @@ def save_checkpoint(
     maybe_save_dataloader_state(
         train_data_iterator,
         iteration,
-        cfg.data.dataloader.dataloader_save,
+        getattr(getattr(getattr(cfg, 'data', None), 'dataloader', None), 'dataloader_save', None),
         tp_group=tp_group,
         pp_group=pp_group,
         dp_group=dp_gtp_remat_group,
