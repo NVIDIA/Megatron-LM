@@ -29,6 +29,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import zmq
+from transformer_engine.pytorch.fp8 import check_mxfp8_support
 
 from megatron.core import parallel_state
 from megatron.core.fp8_utils import get_fp8_context
@@ -98,19 +99,26 @@ class Case:
     drafts: str = "rejected"
 
 
+# Decide hardware support at collection so every rank skips the same rows: MXFP8 needs SM100+.
+MXFP8 = check_mxfp8_support()
+
+
+def _param(case, name):
+    """A case; MXFP8 cases skip where the device does not support MXFP8, BF16 cases run anywhere."""
+    marks = [pytest.mark.skipif(not MXFP8[0], reason=MXFP8[1])] if case.mxfp8 else []
+    return pytest.param(case, id=name, marks=marks)
+
+
 CASES = [
     *(
-        pytest.param(Case(mxfp8=mx, drafts=d), id=f"{'mxfp8' if mx else 'bf16'}-tp1-{d}")
+        _param(Case(mxfp8=mx, drafts=d), f"{'mxfp8' if mx else 'bf16'}-tp1-{d}")
         for mx in (False, True)
         for d in ("rejected", "accepted")
     ),
-    pytest.param(Case(cuda_graphs=True), id="bf16-tp1-cuda_graphs"),
-    pytest.param(Case(mxfp8=True, cuda_graphs=True), id="mxfp8-tp1-cuda_graphs"),
-    *(
-        pytest.param(Case(tp=2, mxfp8=mx), id=f"{'mxfp8' if mx else 'bf16'}-tp2-sp")
-        for mx in (False, True)
-    ),
-    pytest.param(Case(tp=2, cuda_graphs=True), id="bf16-tp2-sp-cuda_graphs"),
+    _param(Case(cuda_graphs=True), "bf16-tp1-cuda_graphs"),
+    _param(Case(mxfp8=True, cuda_graphs=True), "mxfp8-tp1-cuda_graphs"),
+    *(_param(Case(tp=2, mxfp8=mx), f"{'mxfp8' if mx else 'bf16'}-tp2-sp") for mx in (False, True)),
+    _param(Case(tp=2, cuda_graphs=True), "bf16-tp2-sp-cuda_graphs"),
 ]
 
 
