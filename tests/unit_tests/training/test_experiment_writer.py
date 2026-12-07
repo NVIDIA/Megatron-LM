@@ -690,6 +690,56 @@ def test_uncaught_exception_marks_runs_failed(monkeypatch, run_config, tracking_
     writer.finish()
 
 
+def test_exit_hook_marks_other_backends_killed_but_leaves_wandb_to_itself(
+    monkeypatch, run_config, tracking_sdks, tmp_path
+):
+    registered, unregistered = [], []
+    monkeypatch.setattr("atexit.register", lambda func, *a, **k: registered.append(func))
+    monkeypatch.setattr("atexit.unregister", lambda func: unregistered.append(func))
+    run_config.logger = LoggerConfig(
+        wandb_project="project",
+        wandb_exp_name="run",
+        wandb_save_dir=str(tmp_path),
+        comet_project="project",
+        comet_experiment_name="run",
+    )
+    writer = ExperimentWriter(run_config)
+    assert len(registered) == 1
+
+    registered[0]()
+
+    # W&B's own exit handler runs after ours, so the run must not be closed (or failed) here.
+    sys.modules["wandb"].finish.assert_not_called()
+    comet_experiment = tracking_sdks[1].Experiment.return_value
+    comet_experiment.log_other.assert_called_with("training_status", "KILLED")
+    comet_experiment.end.assert_called_once()
+    assert unregistered == registered
+    writer.finish()
+    sys.modules["wandb"].finish.assert_not_called()
+
+
+def test_get_wandb_writer_is_deprecated_and_returns_the_wandb_module(monkeypatch):
+    wandb = object()
+    monkeypatch.setattr(
+        global_vars, "_GLOBAL_EXPERIMENT_WRITER", SimpleNamespace(wandb=wandb), raising=False
+    )
+    with pytest.warns(DeprecationWarning, match="get_experiment_writer"):
+        assert global_vars.get_wandb_writer() is wandb
+
+    monkeypatch.setattr(global_vars, "_GLOBAL_EXPERIMENT_WRITER", SimpleNamespace(wandb=None))
+    with pytest.warns(DeprecationWarning):
+        assert global_vars.get_wandb_writer() is None
+    monkeypatch.setattr(global_vars, "_GLOBAL_EXPERIMENT_WRITER", None)
+    with pytest.warns(DeprecationWarning):
+        assert global_vars.get_wandb_writer() is None
+
+
+def test_get_wandb_writer_remains_importable_from_megatron_training():
+    from megatron.training import get_wandb_writer
+
+    assert get_wandb_writer is global_vars.get_wandb_writer
+
+
 def test_config_parameters_accept_mapping_keys(run_config, tracking_sdks, monkeypatch):
     run_config.logger = LoggerConfig(mlflow_experiment="experiment", mlflow_run_name="run")
     monkeypatch.setattr(
