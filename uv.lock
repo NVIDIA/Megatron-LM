@@ -2901,7 +2901,7 @@ requires-dist = [
     { name = "torch-memory-saver", marker = "extra == 'inference'", git = "https://github.com/fzyzcjy/torch_memory_saver.git?rev=9bc9a442e6d108c7b7903def199896a005143aaf" },
     { name = "tqdm", marker = "extra == 'dev'" },
     { name = "transformer-engine", extras = ["core-cu13", "pytorch"], marker = "extra == 'te'", git = "https://github.com/NVIDIA/TransformerEngine.git?rev=d05e4b83f3da7035e0bfae2d635608be86829bed" },
-    { name = "transformers", marker = "extra == 'bridge'", specifier = ">=5.21.1,<5.25" },
+    { name = "transformers", marker = "extra == 'bridge'", specifier = ">=5.21.1,!=5.24.0,<5.25" },
     { name = "transformers", marker = "extra == 'mlm'" },
     { name = "transformers", marker = "extra == 'training'" },
     { name = "wandb", marker = "extra == 'mlm'" },
