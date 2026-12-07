@@ -353,7 +353,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
     def state_dict_for_save_checkpoint(self, prefix="", keep_vars=False):
         """Expose DTensor views at the checkpoint boundary."""
         state_dict = super().state_dict_for_save_checkpoint(prefix=prefix, keep_vars=True)
-        wrap_checkpoint_state(state_dict, keep_vars=keep_vars)
+        wrap_checkpoint_state(state_dict)
         return state_dict
 
     def load_state_dict(self, state_dict, strict=True):
