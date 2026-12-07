@@ -23,22 +23,15 @@ from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.inference.moe.vllm_fused_moe import VllmFusedMoeBuffers
 from megatron.core.inference.sampling.base import Sampling
-from megatron.core.inference.sampling_params import (
-    MIN_SAMPLING_TEMPERATURE,
-    SamplingParams,
-    is_no_op_top_k,
-    is_no_op_top_p,
-)
+from megatron.core.inference.sampling_params import SamplingParams, is_no_op_top_k, is_no_op_top_p
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.unified_memory import (
     UnifiedMemoryUnsupportedError,
     create_unified_mempool,
 )
 from megatron.core.inference.utils import device_memory_summary, tensor_swap
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
-from megatron.core.models.hybrid.hybrid_layer_allocation import (
-    Symbols,
-    get_layer_maps_from_layer_type_list,
-)
+from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.ssm.ops.gdp.metadata import max_gdp_chunk_counts
 from megatron.core.transformer import MLATransformerConfig, TransformerConfig
 from megatron.core.transformer.moe.token_dispatcher_inference import (
@@ -60,6 +53,7 @@ from .attention_context.mha_metadata import GraphedMHAMetadata, NonGraphedMHAMet
 from .base_context import BaseInferenceContext
 from .gpu_view import ContextGPUView
 from .kv_block_allocator import MAX_CACHED_PROMPT_TOP_N_LOGPROBS, KVBlockAllocator
+from .mamba_replay_metadata import MambaReplayMetadata
 from .mamba_slot_allocator import MambaSlotAllocator
 from .mtp_context_mixin import MTPContextMixin
 from .prefix_cache_block_state import PrefixCacheBlockState
@@ -276,6 +270,7 @@ class PrefixMatch:
     effective_prefill_chunk_length: int
     backed_off_blocks: int = 0
     speculative_reserve_blocks: int = 0
+    mtp_declined_block_id: Optional[int] = None
 
 
 @dataclass
@@ -402,10 +397,43 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
     def __init__(self, model_config: TransformerConfig, inference_config: InferenceConfig):
         super().__init__(inference_config=inference_config)
 
+        # Dynamic inference owns a replicated paged KV cache and feeds complete
+        # request sequences directly to FlashAttention. It does not partition or
+        # gather those sequences across a context-parallel group. Reject CP here,
+        # including the direct engine path that bypasses inference-shard parsing,
+        # rather than silently returning results from an unsupported layout.
+        pg_collection = inference_config.pg_collection
+        configured_cp_size = (
+            get_pg_size(pg_collection.cp)
+            if pg_collection is not None
+            else model_config.context_parallel_size
+        )
+        if model_config.context_parallel_size != 1 or configured_cp_size != 1:
+            raise ValueError(
+                "Dynamic inference does not support context parallelism; "
+                "context_parallel_size and the CP process group must both have size 1."
+            )
+
         # Prefix caching configuration
         self.enable_prefix_caching = inference_config.enable_prefix_caching
         self.prefix_caching_eviction_policy = inference_config.prefix_caching_eviction_policy
         self.prefix_caching_coordinator_policy = inference_config.prefix_caching_coordinator_policy
+        # An external router (Dynamo) splits work without shards, so only native
+        # disaggregation can be checked here; its factory sets the role first.
+        assert (
+            inference_config.disaggregation_shards is None
+            or inference_config.disaggregation_role is not None
+        ), (
+            "disaggregation_shards is set but disaggregation_role is not; build the engine "
+            "with build_dynamic_inference_engine or set the role before the context"
+        )
+        # Decode imports each handoff straight into live SSM state and never
+        # restores a cached one, so it holds no Mamba prefix cache.
+        self.prefix_caching_mamba_gb = (
+            None
+            if inference_config.disaggregation_role == "decode"
+            else inference_config.prefix_caching_mamba_gb
+        )
 
         # Hyperparameter for choosing to prioritize prefix hit matches vs minimizing idle load
         self.prefix_caching_routing_alpha = inference_config.prefix_caching_routing_alpha
@@ -459,7 +487,6 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # Per partition num heads and hidden size.
         num_attention_heads = model_config.num_query_groups or model_config.num_attention_heads
         projection_size = model_config.kv_channels * num_attention_heads
-        pg_collection = inference_config.pg_collection
         if pg_collection is not None:
             tp_size = get_pg_size(pg_collection.tp)
             pp_size = get_pg_size(pg_collection.pp)
@@ -479,6 +506,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             f"block_size_tokens ({inference_config.block_size_tokens})"
         )
         self._async_sched_token_offsets = None
+
+        # Intermediate (rollback) buffers checkpoint the state after every verification
+        # window position (the guaranteed-accepted free token + the drafted tokens).
+        self.num_mamba_intermediate_states = self.num_speculative_tokens + 1
 
         # Cache the PP group we should use for PP collectives inside the context.
         # If the model provides a pg_collection with a pp group, prefer it.
@@ -520,9 +551,21 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # CPU, avoiding a per-step NCCL AllReduce kernel on the compute stream.
         self._ep_zmq_communicator = None
 
+        # Persistent logits destination the controller installs under CUDA graphs.
+        # The controller owns it, so it is exempt from asserts and deallocation.
+        self.logits_output_buffer = None
+
         # Mamba states.
         mamba_inference_state_config = inference_config.mamba_inference_state_config
         self.is_hybrid_model = mamba_inference_state_config is not None
+        # ReplaySSM (Mamba-2 speculative decoding); None unless enabled. Only replaces the
+        # intermediate SSM states; the conv intermediate machinery is unchanged.
+        self.mamba_replay = MambaReplayMetadata.create(
+            enabled=inference_config.mamba_replay_ssm,
+            num_speculative_tokens=self.num_speculative_tokens,
+            buffer_len=inference_config.mamba_replay_buffer_len,
+            state_config=mamba_inference_state_config,
+        )
         self.gdp_num_householder = 0
         if self.is_hybrid_model:
             self.mamba_conv_states_shape = mamba_inference_state_config.conv_states_shape
@@ -548,23 +591,31 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     "batch_invariant_mode requires FP32 Mamba SSM states so state-passing "
                     "boundaries are not rounded between decode chunks."
                 )
+        else:
+            self.mamba_conv_states_shape, self.mamba_ssm_states_shape = (None, None)
 
-            # Mamba and GDN use the same slot-indexed recurrent-state cache contract. Build
-            # one map in global layer order; independently generated per-symbol maps both
-            # start at zero and would alias if they were simply unioned.
-            attention_layer_map, dsa_layer_map = operator.itemgetter(
-                Symbols.ATTENTION, Symbols.DS_ATTENTION
-            )(get_layer_maps_from_layer_type_list(mamba_inference_state_config.layer_type_list))
+        layer_type_list = inference_config.layer_type_list
+        if layer_type_list is None and self.is_hybrid_model:
+            layer_type_list = mamba_inference_state_config.layer_type_list
+        if layer_type_list is not None:
+            # A hybrid model gives cache space only to the layers that use it. Attention, DSA
+            # and MLA layers share the paged KV cache, and Mamba and GDN layers share the
+            # slot-indexed recurrent-state cache. Build one map per cache in global layer order;
+            # independently generated per-symbol maps all start at zero and would alias if they
+            # were simply unioned. Hybrid patterns reject standard attention alongside the MLA
+            # family, so all KV-cache layers take one buffer layout (MLA latents or per-head
+            # keys and values).
+            kv_layer_map = {}
             recurrent_layer_map = {}
-            for global_layer_idx, layer_type in enumerate(
-                mamba_inference_state_config.layer_type_list
-            ):
-                if layer_type in (Symbols.MAMBA, Symbols.GDN):
+            for global_layer_idx, layer_type in enumerate(layer_type_list):
+                if layer_type in Symbols.KV_CACHE_LAYERS:
+                    kv_layer_map[global_layer_idx] = len(kv_layer_map)
+                elif layer_type in Symbols.RECURRENT_STATE_LAYERS:
                     recurrent_layer_map[global_layer_idx] = len(recurrent_layer_map)
 
-            self.num_attention_layers = len(attention_layer_map) + len(dsa_layer_map)
+            self.num_attention_layers = len(kv_layer_map)
             self.num_mamba_layers = len(recurrent_layer_map)
-            self.layer_map = attention_layer_map | dsa_layer_map | recurrent_layer_map
+            self.layer_map = kv_layer_map | recurrent_layer_map
         else:
             # The layer map is the identity function for pure Transformer models.
             # Use the same per-PP-rank layer count as TransformerBlock (handles
@@ -587,15 +638,72 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 model_config, vp_stage=None, pp_rank=pp_rank
             )
             self.num_mamba_layers = 0
-            self.mamba_conv_states_shape, self.mamba_ssm_states_shape = (None, None)
             self.layer_map = {i: i for i in range(self.num_attention_layers)}
+
+        self.max_tokens = inference_config.max_tokens or self.DEFAULT_MAX_TOKENS
+
+        # Prefill token budget per step. Batch-invariant hybrid chunked prefill ends
+        # every non-final chunk on an SSM chunk boundary, so a step whose decode
+        # tokens leave less than `max_tokens` of room would round its prefill chunk
+        # down by up to a whole SSM chunk. Budget prefill against `max_tokens` alone
+        # and add one SSM chunk of step capacity for the decode tokens, so a mixed
+        # step admits at least as many prefill tokens as without batch invariance.
+        self.max_prefill_tokens = self.max_tokens
+        if (
+            self.batch_invariant_mode
+            and self.is_hybrid_model
+            and inference_config.enable_chunked_prefill
+        ):
+            self.max_tokens += self.ssm_chunk_alignment
+
+        if self.max_tokens % tp_size:
+            raise ValueError(
+                f"max_tokens ({self.max_tokens}) must be divisible by tensor parallel size "
+                f"({tp_size}) so eager prefill padding fits the input buffers."
+            )
+        if (
+            self.batch_invariant_mode
+            and self.round_up_tokens(self.max_tokens, tp_size=tp_size) != self.max_tokens
+        ):
+            raise ValueError(
+                f"max_tokens ({self.max_tokens}) must respect token rounding "
+                f"({self.TOKEN_ROUNDER}) and tensor parallel size ({tp_size}) "
+                "in batch-invariant mode."
+            )
+
+        if (
+            model_config.transformer_impl == "inference_optimized"
+            and tp_size > 1
+            and not model_config.inference_disable_triton_nvls_kernels
+        ):
+            # Eager prefill can exceed the graph budget. Reserve every local shard's
+            # full output before KV-cache sizing and graph capture.
+            local_shards = (model_config.batch_invariant_tp_shards or tp_size) // tp_size
+            # MTP's embedding/hidden projection also gathers twice the hidden width.
+            buffer_width = model_config.hidden_size * max(
+                local_shards, 2 if model_config.mtp_num_layers else 1
+            )
+            nbytes = self.max_tokens * buffer_width * model_config.params_dtype.itemsize
+            SymmetricMemoryManager.get_buffer(
+                "tp",
+                process_group=inference_config.resolve_pg_collection().tp,
+                size_mb=math.ceil(nbytes / (1 << 20)),
+            )
 
         self._mtp_initialize_kv_cache(model_config, inference_config.mtp_layer_type_list)
 
-        if self.num_attention_layers == 0:
+        has_local_kv_layers = self.num_attention_layers > 0
+        if not has_local_kv_layers and pp_size == 1:
             raise NotImplementedError(
                 f"Using `DynamicInferenceContext` with no attention is not supported."
             )
+        # A pipeline stage can hold no KV-cache layer while other stages do, as stage 1 of the
+        # hybrid pattern `*|-` does. Its buffer keeps one placeholder plane that no layer maps
+        # to, so it sizes its cache and joins the pipeline collective below like the other
+        # stages; that collective rejects a model with no KV-cache layer on any stage. The
+        # placeholder is not a layer: `num_attention_layers` stays 0, so readers that sum it
+        # across stages, such as the disaggregated KV handoff, count only planes a layer uses.
+        self.num_kv_cache_planes = max(self.num_attention_layers, 1)
 
         # Block size tokens, bytes.
         kv_dtype_size_bytes = model_config.params_dtype.itemsize
@@ -605,7 +713,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.kv_reduced_dim = model_config.kv_lora_rank + model_config.qk_pos_emb_head_dim
             self.block_size_bytes = (
                 kv_dtype_size_bytes
-                * self.num_attention_layers
+                * self.num_kv_cache_planes
                 * self.block_size_tokens
                 * self.kv_reduced_dim
             )
@@ -613,7 +721,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.block_size_bytes = (
                 kv_dtype_size_bytes
                 * 2  # key, value
-                * self.num_attention_layers
+                * self.num_kv_cache_planes
                 * self.block_size_tokens
                 * self.num_attention_heads_per_partition
                 * self.hidden_size_per_attention_head
@@ -621,7 +729,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if self.cache_dsa_indexer_keys:
             self.block_size_bytes += (
                 kv_dtype_size_bytes
-                * self.num_attention_layers
+                * self.num_kv_cache_planes
                 * self.block_size_tokens
                 * self.dsa_indexer_head_dim
             )
@@ -629,21 +737,33 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         mamba_states_memory_per_request = 0
         if self.is_hybrid_model:
-            mamba_states_memory_per_request += (
+            conv_bytes_per_layer = (
                 math.prod(self.mamba_conv_states_shape) * self.mamba_conv_states_dtype.itemsize
             )
-            mamba_states_memory_per_request += (
+            ssm_bytes_per_layer = (
                 math.prod(self.mamba_ssm_states_shape) * self.mamba_ssm_states_dtype.itemsize
             )
-            mamba_states_memory_per_request *= self.num_mamba_layers
+            mamba_states_memory_per_request += (
+                conv_bytes_per_layer + ssm_bytes_per_layer
+            ) * self.num_mamba_layers
             if self.num_speculative_tokens > 0:
-                # Add memory for intermediate conv and SSM states
+                # Conv intermediate (checkpointed full conv windows).
                 intermediate_memory_per_request = (
-                    math.prod(self.mamba_conv_states_shape) * self.mamba_conv_states_dtype.itemsize
-                    + math.prod(self.mamba_ssm_states_shape) * self.mamba_ssm_states_dtype.itemsize
+                    conv_bytes_per_layer
+                    * self.num_mamba_layers
+                    * self.num_mamba_intermediate_states
                 )
-                intermediate_memory_per_request *= self.num_mamba_layers
-                intermediate_memory_per_request *= self.num_speculative_tokens + 1
+                if self.mamba_replay is not None:
+                    # ReplaySSM ring buffers instead of SSM intermediates.
+                    intermediate_memory_per_request += self.mamba_replay.ring_bytes_per_request(
+                        self.num_mamba_layers
+                    )
+                else:
+                    intermediate_memory_per_request += (
+                        ssm_bytes_per_layer
+                        * self.num_mamba_layers
+                        * self.num_mamba_intermediate_states
+                    )
                 mamba_states_memory_per_request += intermediate_memory_per_request
 
         # Unified memory and general tensor management.
@@ -674,6 +794,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # When not using `torch_memory_saver`, we manually offload/restore tensors.
         # We use storage resize, similar to the logic in `core/distributed/param_and_grad_buffer.py`
+        # Attribute paths, resolved with `operator.attrgetter`; dotted paths reach tensors held
+        # by sub-objects (e.g. `mamba_replay.write_pos`).
         self._offloadable_tensor_names: set[str] = set()
         self._offloadable_cpu_backups: dict[str, torch.Tensor] = {}
         self._offloadable_storage_sizes: dict[str, int] = {}
@@ -689,14 +811,20 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         mamba_max_requests = float('inf')
         # Handoff may retain every request-owned recurrent-state slot after the requests leave
-        # the batch. An idle EP rank must still run a dummy forward to join its peers' expert
+        # the batch. An idle rank must still run a dummy forward to join its tp_ep peers'
         # collectives, so disaggregated callers can reserve one slot outside request capacity.
+        # The engine's work consensus runs over the tp_ep group (ETP x EP), so a dummy forward
+        # can happen whenever that group has more than one rank, including TP > 1 with EP = 1.
         self.reserve_recurrent_state_dummy_slot = bool(
             self.is_hybrid_model
             and inference_config.reserve_recurrent_state_dummy_slot
-            and model_config.expert_model_parallel_size > 1
+            and model_config.expert_tensor_parallel_size * model_config.expert_model_parallel_size
+            > 1
         )
         reserved_mamba_slots = int(self.reserve_recurrent_state_dummy_slot)
+        # Set by setup_kv_transfer. Disaggregated handoffs can hold recurrent-state
+        # slots outside request rows, so admission must not assume one slot per row.
+        self.kv_transfer_enabled = False
         reserved_mamba_bytes = reserved_mamba_slots * mamba_states_memory_per_request
 
         if (mamba_memory_ratio := inference_config.mamba_memory_ratio) is not None:
@@ -732,7 +860,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             )
             assert mamba_memory_needed < total_memory, (
                 f"Not enough memory for {inference_config.max_requests} mamba requests "
-                f"plus {reserved_mamba_slots} reserved EP dummy slot(s). "
+                f"plus {reserved_mamba_slots} reserved tp_ep dummy slot(s). "
                 f"Need {mamba_memory_needed / 1024**3:.2f} GB for recurrent states, "
                 f"but total buffer is {total_memory / 1024**3:.2f} GB."
             )
@@ -759,13 +887,20 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # pipeline stages have different layer allocations. Non-uniform block counts
         # can lead to some ranks pausing requests earlier than other ranks
         # (i.e., divergence in the scheduling behavior). The same collective reports
-        # whether every stage holds recurrent (Mamba/GDN) layers; the MIN of the
-        # negated flag is the negated MAX.
+        # whether every and whether any stage holds recurrent (Mamba/GDN) layers, and
+        # whether any stage holds KV-cache layers; the MIN of a negated flag is the
+        # negated MAX.
         self.pipeline_has_recurrent_layers = self.is_hybrid_model
         if pp_size > 1:
             has_recurrent_layers = int(self.is_hybrid_model)
             block_count_tensor = torch.tensor(
-                (block_count, paused_block_count, has_recurrent_layers, -has_recurrent_layers),
+                (
+                    block_count,
+                    paused_block_count,
+                    has_recurrent_layers,
+                    -has_recurrent_layers,
+                    -int(has_local_kv_layers),
+                ),
                 dtype=torch.int32,
                 device=torch.cuda.current_device(),
             )
@@ -778,6 +913,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             paused_block_count = block_count_tensor[1].item()
             all_stages_recurrent = block_count_tensor[2].item() == 1
             self.pipeline_has_recurrent_layers = block_count_tensor[3].item() == -1
+            # Every stage sees the same flag, so all of them raise here together.
+            if block_count_tensor[4].item() == 0:
+                raise NotImplementedError(
+                    "Using `DynamicInferenceContext` with no attention is not supported."
+                )
 
             # Every stage must skip the same prompt tokens on a prefix-cache hit. With a
             # Mamba cache budget, a recurrent stage skips only the blocks whose Mamba
@@ -788,8 +928,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             # stage (see `_compute_prefix_match`), so it stays available.
             mamba_prefix_cache_requested = (
                 self.enable_prefix_caching
-                and inference_config.prefix_caching_mamba_gb is not None
-                and inference_config.prefix_caching_mamba_gb > 0
+                and self.prefix_caching_mamba_gb is not None
+                and self.prefix_caching_mamba_gb > 0
             )
             if (
                 mamba_prefix_cache_requested
@@ -849,7 +989,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 self._decode_kv_lookahead_tokens / self.block_size_tokens
             )
 
-        # Set max_requests, max_tokens.
+        # Set max_requests.
         if inference_config.max_requests is None:
             # Maximize compute utilization by defaulting to 1 block per request.
             self.max_requests = self.kv_block_allocator.pool_size - 1  # -1 for dummy block
@@ -867,22 +1007,6 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         assert (
             self.max_requests % tp_size == 0
         ), f"max_requests must be divisible by tp_size ({tp_size}), but got {self.max_requests}"
-
-        self.max_tokens = inference_config.max_tokens or self.DEFAULT_MAX_TOKENS
-
-        # Prefill token budget per step. Batch-invariant hybrid chunked prefill ends
-        # every non-final chunk on an SSM chunk boundary, so a step whose decode
-        # tokens leave less than `max_tokens` of room would round its prefill chunk
-        # down by up to a whole SSM chunk. Budget prefill against `max_tokens` alone
-        # and add one SSM chunk of step capacity for the decode tokens, so a mixed
-        # step admits at least as many prefill tokens as without batch invariance.
-        self.max_prefill_tokens = self.max_tokens
-        if (
-            self.batch_invariant_mode
-            and self.is_hybrid_model
-            and inference_config.enable_chunked_prefill
-        ):
-            self.max_tokens += self.ssm_chunk_alignment
 
         # Per-step upper bound on Mamba intermediate-state extractions, shared with
         # MambaMetadata and MambaSlotAllocator so scratch/metadata buffers and the
@@ -929,18 +1053,30 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             ), "Router recording/replay requested but no MoE experts specified!"
             self.moe_routing_metadata = RoutingMetadata(self, model_config.moe_router_topk)
 
+        # MoE layers cannot be built without num_moe_experts, so a model without it is dense
+        # and must not set up dispatcher state: the NVLS buffers need a symmetric-memory
+        # rendezvous over the tp_ep group, which equals the TP group for a dense model.
+        has_moe_layers = model_config.num_moe_experts is not None
+
         # are we using the inference_optimized nccl ep dispatcher for MoEs?
         self._nccl_ep_dispatcher = (
-            get_pg_size(self.expert_model_parallel_group) > 1
+            has_moe_layers
+            and get_pg_size(self.expert_model_parallel_group) > 1
             and model_config.inference_moe_token_dispatcher_type == 'nccl'
         )
 
-        # are we using the inference_optimized nvls ep dispatcher for MoEs?
-        # The NVLS dispatcher gathers over the tp_ep group, so it is also active
-        # for EP == 1 with expert tensor parallelism (ETP > 1).
+        # Are MoE layers using the NVLS dispatcher? It gathers over the tp_ep group,
+        # so it is active when that group has more than one rank (EP > 1, or EP == 1
+        # with ETP > 1). Optimized MoE layers also need the flag at a single rank, so
+        # the dispatcher receives the real-token-count tensor and can mask CUDA-graph
+        # padding before its communication-free early return.
         self._nvls_dispatcher = (
-            get_pg_size(self.expert_tensor_and_model_parallel_group) > 1
+            has_moe_layers
             and model_config.inference_moe_token_dispatcher_type == 'nvls'
+            and (
+                get_pg_size(self.expert_tensor_and_model_parallel_group) > 1
+                or model_config.transformer_impl == "inference_optimized"
+            )
         )
 
         # are we using the training a2a dispatcher for MoEs?
@@ -1017,7 +1153,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         InferenceAllGatherDispatcherBase.allocate_valid_tokens_tensor()
         if self._nccl_ep_dispatcher:
             NCCLAllGatherDispatcher.allocate_buffers()
-        elif self._nvls_dispatcher:
+        elif self._nvls_dispatcher and get_pg_size(self.expert_tensor_and_model_parallel_group) > 1:
+            # Symmetric buffers are only needed when the tp_ep gather has more than one
+            # participant: EP > 1, or EP == 1 with expert tensor parallelism (ETP > 1).
             # Use moe_latent_size if set (latent MoE: SuperV3, UltraV3), else hidden_size.
             moe_hidden_size = model_config.moe_latent_size or model_config.hidden_size
             NVLSAllGatherVDispatcher.allocate_buffers(
@@ -1025,6 +1163,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 topk=model_config.moe_router_topk,
                 hidden_size=moe_hidden_size,
                 tp_ep_group=self.expert_tensor_and_model_parallel_group,
+                ep_invariant_combine=model_config.moe_ep_invariant_combine,
             )
 
         # Pre-allocate the vLLM fused-MoE intermediates so no allocation happens
@@ -1091,14 +1230,6 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self._bookkeeping_no_real_work = False
         self.initialize_all_tensors()
 
-        # Bind the GPU real-token-count tensor onto the NVLS dispatcher class
-        # so it can mask out CUDA-graph padding tokens during routing. The
-        # tensor lives inside gpu_view._buf (fixed address) and is refreshed
-        # each step by transfer_bookkeeping_to_gpu(). NVLS-only — the NCCL
-        # dispatcher requires equal token counts across ranks already.
-        if self._nvls_dispatcher:
-            NVLSAllGatherVDispatcher.set_real_token_count_tensor(self.gpu_view.real_token_count)
-
         # Print info.
         pool_size = self.kv_block_allocator.pool_size
         usable_blocks = pool_size - 1
@@ -1149,17 +1280,24 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             ]
 
             if self.num_speculative_tokens > 0:
-                spec_multiplier = self.num_speculative_tokens + 1
-                spec_bytes_per_req = mamba_bytes_per_req * spec_multiplier
+                conv_int_bytes = mamba_conv_bytes * self.num_mamba_intermediate_states
+                if self.mamba_replay is not None:
+                    ssm_int_bytes = self.mamba_replay.ring_bytes_per_request(self.num_mamba_layers)
+                    spec_label = f"ReplaySSM ring buffers, buf={self.mamba_replay.cache_buf_len}"
+                else:
+                    ssm_int_bytes = mamba_ssm_bytes * self.num_mamba_intermediate_states
+                    spec_label = "full intermediate states"
+                spec_bytes_per_req = conv_int_bytes + ssm_int_bytes
                 spec_total_bytes = spec_bytes_per_req * state_slot_count
                 log_lines += [
-                    f"  Mamba speculative buffers (num_speculative_tokens={self.num_speculative_tokens}):",
+                    f"  Mamba speculative buffers ({spec_label}, "
+                    f"num_speculative_tokens={self.num_speculative_tokens}):",
                     f"    per_request:           {get_mem_size_str(spec_bytes_per_req)}",
                     f"    total ({state_slot_count} state slots):  "
                     f"{get_mem_size_str(spec_total_bytes)}",
                 ]
 
-            prefix_caching_mamba_gb = inference_config.prefix_caching_mamba_gb
+            prefix_caching_mamba_gb = self.prefix_caching_mamba_gb
             if (
                 inference_config.enable_prefix_caching
                 and prefix_caching_mamba_gb is not None
@@ -1191,7 +1329,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if self.cache_mla_latent:
             self.memory_buffer = torch.empty(
                 (
-                    self.num_attention_layers,
+                    self.num_kv_cache_planes,
                     self.kv_block_allocator.pool_size,
                     self.block_size_tokens,
                     self.kv_reduced_dim,
@@ -1200,10 +1338,13 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 device=torch.cuda.current_device(),
             )
         else:
-            self.memory_buffer = torch.empty(
+            # FA3 paged attention can load the physical tail of the final KV page even when
+            # seqused_k excludes it. Keep every unwritten cache location finite so those loads
+            # cannot contaminate valid query rows before a page is fully populated.
+            self.memory_buffer = torch.zeros(
                 (
                     2,  # key and value
-                    self.num_attention_layers,
+                    self.num_kv_cache_planes,
                     self.kv_block_allocator.pool_size,
                     self.block_size_tokens,
                     self.num_attention_heads_per_partition,
@@ -1215,7 +1356,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if self.cache_dsa_indexer_keys:
             self.dsa_memory_buffer = torch.empty(
                 (
-                    self.num_attention_layers,
+                    self.num_kv_cache_planes,
                     self.kv_block_allocator.pool_size,
                     self.block_size_tokens,
                     self.dsa_indexer_head_dim,
@@ -1238,13 +1379,51 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     self.dsa_memory_buffer, device="cpu"
                 ).pin_memory()
 
-    def _initialize_mha_value_pages(self, block_ids: Sequence[int] | Tensor) -> None:
-        """Zero newly acquired MHA value-cache pages before their first model write."""
-        # Paged attention can read masked V tails; initialize only newly private pages.
-        if self.cache_mla_latent or len(block_ids) == 0:
+    def _queue_kv_page_zeroing(self, block_ids: Sequence[int] | Tensor) -> None:
+        """Queue newly acquired KV pages to be zeroed before their first model write.
+
+        Paged attention multiplies the masked (zero) probabilities of a request's last page by
+        that page's unwritten rows, and 0 * NaN is NaN, so those rows must be finite. The next
+        transfer_bookkeeping_to_gpu() zeroes the queued pages, ahead of the forward that first
+        writes them: acquiring a block (e.g. in the async-scheduling prepare, while the previous
+        forward is in flight) must not wait on the GPU.
+
+        The zeroing belongs to the owner that acquired the block: it is dropped if the block
+        returns to the free pool before the publish, since its next owner may write the page
+        outside a forward. A disaggregated KV import does: it transfers prompt KV into the
+        blocks it acquires and does not queue them. Queue each acquisition once.
+        """
+        if len(block_ids) > 0:
+            block_ids = torch.as_tensor(block_ids, device="cpu").to(torch.int64, copy=True)
+            generations = self.kv_block_allocator.block_generation[block_ids]
+            self._pending_kv_pages.append((block_ids, generations))
+
+    def _zero_pending_kv_pages(self) -> None:
+        """Zero the KV pages queued by `_queue_kv_page_zeroing` since the last publish.
+
+        Runs ahead of the bookkeeping H2D in transfer_bookkeeping_to_gpu(). That copy either
+        blocks or is tracked by the event async scheduling synchronizes before re-staging, which
+        also guards the reuse of the pinned id buffer.
+        """
+        if not self._pending_kv_pages:
             return
-        block_ids = torch.as_tensor(block_ids, dtype=torch.int64, device=self.memory_buffer.device)
-        self.memory_buffer[1].index_fill_(1, block_ids, 0)
+        block_ids = torch.cat([ids for ids, _ in self._pending_kv_pages])
+        generations = torch.cat([queued for _, queued in self._pending_kv_pages])
+        self._pending_kv_pages.clear()
+        # Drop pages whose block returned to the free pool after it was queued. A block leaves
+        # the pool once per generation and each acquisition is queued once, so the remaining
+        # ids are distinct and fit the one-slot-per-block buffers.
+        block_ids = block_ids[self.kv_block_allocator.block_generation[block_ids] == generations]
+        count = block_ids.numel()
+        if count == 0:
+            return
+        self._kv_page_ids_cpu[:count] = block_ids
+        page_ids = self._kv_page_ids_gpu[:count]
+        page_ids.copy_(self._kv_page_ids_cpu[:count], non_blocking=True)
+        # MHA keys need no initialization (masked scores are assigned, not multiplied); MLA
+        # latents hold the values, so latent pages are zeroed whole.
+        pages = self.memory_buffer if self.cache_mla_latent else self.memory_buffer[1]
+        pages.index_fill_(1, page_ids, 0)
 
     def _allocate_mamba_states(self):
         """Allocate Mamba states for hybrid models."""
@@ -1252,8 +1431,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             # The prefix-cached subclass carries the intermediate-state extraction machinery.
             use_prefix_cached = (
                 self.config.enable_prefix_caching
-                and self.config.prefix_caching_mamba_gb is not None
-                and self.config.prefix_caching_mamba_gb > 0
+                and self.prefix_caching_mamba_gb is not None
+                and self.prefix_caching_mamba_gb > 0
             )
             if use_prefix_cached:
                 self.mamba_metadata = PrefixCachedMambaMetadata(
@@ -1316,22 +1495,30 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     (
                         self.num_mamba_layers,
                         state_slot_count,
-                        self.num_speculative_tokens + 1,
+                        self.num_mamba_intermediate_states,
                         *self.mamba_conv_states_shape,
                     ),
                     dtype=self.mamba_conv_states_dtype,
                     device=torch.cuda.current_device(),
                 )
-                self.mamba_intermediate_ssm_states = torch.empty(
-                    (
-                        self.num_mamba_layers,
-                        state_slot_count,
-                        self.num_speculative_tokens + 1,
-                        *self.mamba_ssm_states_shape,
-                    ),
-                    dtype=self.mamba_ssm_states_dtype,
-                    device=torch.cuda.current_device(),
-                )
+                if self.mamba_replay is not None:
+                    # ReplaySSM ring buffers replace the intermediate SSM states entirely; the
+                    # live mamba_ssm_states become the checkpoint (stale between flush steps).
+                    # Sized like the states so the reserved EP dummy slot is covered too.
+                    self.mamba_replay.allocate(
+                        self.num_mamba_layers, state_slot_count, torch.cuda.current_device()
+                    )
+                else:
+                    self.mamba_intermediate_ssm_states = torch.empty(
+                        (
+                            self.num_mamba_layers,
+                            state_slot_count,
+                            self.num_mamba_intermediate_states,
+                            *self.mamba_ssm_states_shape,
+                        ),
+                        dtype=self.mamba_ssm_states_dtype,
+                        device=torch.cuda.current_device(),
+                    )
             if (
                 self.kv_cache_management_mode == KVCacheManagementMode.OFFLOAD
                 and not self._uses_torch_memory_saver
@@ -1352,12 +1539,20 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                             self.mamba_intermediate_conv_states, device="cpu"
                         ).pin_memory()
                     )
-                    self._offloadable_tensor_names.add("mamba_intermediate_ssm_states")
-                    self._offloadable_cpu_backups["mamba_intermediate_ssm_states"] = (
-                        torch.empty_like(
-                            self.mamba_intermediate_ssm_states, device="cpu"
-                        ).pin_memory()
-                    )
+                    if self.mamba_replay is not None:
+                        for name in MambaReplayMetadata.PERSISTENT_TENSORS:
+                            name = f"mamba_replay.{name}"
+                            self._offloadable_tensor_names.add(name)
+                            self._offloadable_cpu_backups[name] = torch.empty_like(
+                                operator.attrgetter(name)(self), device="cpu"
+                            ).pin_memory()
+                    else:
+                        self._offloadable_tensor_names.add("mamba_intermediate_ssm_states")
+                        self._offloadable_cpu_backups["mamba_intermediate_ssm_states"] = (
+                            torch.empty_like(
+                                self.mamba_intermediate_ssm_states, device="cpu"
+                            ).pin_memory()
+                        )
         else:
             self.mamba_metadata = None
 
@@ -1370,6 +1565,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # Validate no tensors allocated prior to this method.
         for key in vars(self).keys():
+            if key == "logits_output_buffer":
+                continue
             value = getattr(self, key)
             assert not isinstance(value, torch.Tensor), (
                 "All tensors should be allocated within `initialize_all_tensors()`. "
@@ -1420,8 +1617,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # Track request metadata. Backed by pinned CPU memory: bookkeeping is
         # CPU-resident; GPU consumers read from the active-slice mirror in
         # `active_request_metadata` (also CPU pinned, refreshed each step).
+        # Zero-filled, so a column nothing has written yet reads as False / 0 (e.g. no
+        # request is greedy) rather than as stale memory.
         self.request_metadata = {
-            label: torch.empty((self.max_requests,), dtype=dtype, device='cpu', pin_memory=True)
+            label: torch.zeros((self.max_requests,), dtype=dtype, device='cpu', pin_memory=True)
             for label, dtype in self.request_metadata_types
         }
 
@@ -1429,7 +1628,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # kernels. Pinned CPU mirrors of `request_metadata`, refreshed each
         # step by `build_active_slices()` from the active subrange.
         self.active_request_metadata = {
-            label: torch.empty_like(tensor, pin_memory=True)
+            label: torch.empty_like(tensor, pin_memory=True).zero_()
             for label, tensor in self.request_metadata.items()
         }
 
@@ -1450,6 +1649,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         #   temperature                      (staging) (float32, max_requests)
         #   top_k                            (staging) (int32,   max_requests)
         #   top_p                            (staging) (float32, max_requests)
+        #   is_greedy                        (staging) (int32,   max_requests)
         #   active_request_last_token_idxs   (alias)   (int32,   max_requests)
         #
         # Token fields are aliased with the source-of-truth attributes
@@ -1461,7 +1661,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # slice from the persistent `request_*` tensors above.
         _tok_int64_bytes = self.max_tokens * 8
         _tok_int32_bytes = self.max_tokens * 4
-        # Request-level fields are all 4 bytes wide (5 int32 + 2 float32 = 7 fields).
+        # Request-level fields are all 4 bytes wide (6 int32 + 2 float32 = 8 fields).
         _req_4byte_bytes = self.max_requests * 4
         # Scalar: real (unpadded) token count for the current step. Refreshed
         # in transfer_bookkeeping_to_gpu(); read on GPU via
@@ -1477,7 +1677,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         _pre_mamba_bytes = (
             3 * _tok_int64_bytes
             + 3 * _tok_int32_bytes
-            + 7 * _req_4byte_bytes
+            + 8 * _req_4byte_bytes
             + _real_token_count_bytes
             + _mha_query_lengths_bytes
             + _mha_cu_query_seq_lengths_bytes
@@ -1611,7 +1811,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # Sampling-parameter staging slots, refreshed from `active_request_metadata`
         # in transfer_bookkeeping_to_gpu(). FlashInfer reads these via
-        # `gpu_view.{temperature, top_k, top_p}`.
+        # `gpu_view.{temperature, top_k, top_p, is_greedy}`.
         self._staging_temperature = self._cpu_bookkeeping_buf[_off : _off + _req_4byte_bytes].view(
             torch.float32
         )
@@ -1622,6 +1822,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         _off += _req_4byte_bytes
         self._staging_top_p = self._cpu_bookkeeping_buf[_off : _off + _req_4byte_bytes].view(
             torch.float32
+        )
+        _off += _req_4byte_bytes
+        self._staging_is_greedy = self._cpu_bookkeeping_buf[_off : _off + _req_4byte_bytes].view(
+            torch.int32
         )
         _off += _req_4byte_bytes
 
@@ -1766,6 +1970,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         )
         self._bookkeeping_h2d_done_event = torch.cuda.Event()
 
+        # Bind the GPU real-token-count tensor onto the NVLS dispatcher class
+        # so it can mask out CUDA-graph padding tokens during routing. The
+        # tensor lives inside gpu_view._buf (fixed address) and is refreshed
+        # each step by transfer_bookkeeping_to_gpu(). NVLS-only — the NCCL
+        # dispatcher requires equal token counts across ranks already.
+        # Bound here, not in __init__: a RECOMPUTE resume rebuilds gpu_view.
+        if self._nvls_dispatcher:
+            NVLSAllGatherVDispatcher.set_real_token_count_tensor(self.gpu_view.real_token_count)
+
         if self.cache_dsa_indexer_keys:
             self.dsa_metadata = DSAMetadata(
                 max_requests=self.max_requests, max_tokens=self.max_tokens
@@ -1787,6 +2000,18 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # update_requests() (CPU phase), executed by transfer_bookkeeping_to_gpu().
         self._pending_mamba_zeros: list = []
         self._pending_mamba_restores: list = []
+
+        # Deferred KV page initialization: (block ids, their allocator generations).
+        # Populated wherever KV blocks are acquired (CPU phase), executed by
+        # transfer_bookkeeping_to_gpu(), which stages the block ids through pinned
+        # memory. One slot per block bounds a step's ids.
+        self._pending_kv_pages: List[Tuple[Tensor, Tensor]] = []
+        self._kv_page_ids_cpu = torch.empty(
+            self.kv_block_allocator.pool_size, dtype=torch.int64, device="cpu", pin_memory=True
+        )
+        self._kv_page_ids_gpu = torch.empty(
+            self.kv_block_allocator.pool_size, dtype=torch.int64, device=torch.cuda.current_device()
+        )
 
         # Allocate large non-graphed buffers.
         need_static_addr = (
@@ -1811,12 +2036,17 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self.mamba_slot_allocator: Optional[MambaSlotAllocator] = None
         if (
             self.is_hybrid_model
-            and self.config.prefix_caching_mamba_gb is not None
-            and self.config.prefix_caching_mamba_gb > 0
+            and self.prefix_caching_mamba_gb is not None
+            and self.prefix_caching_mamba_gb > 0
             and self.config.enable_prefix_caching
         ):
-            self._allocate_mamba_cache(self.config.prefix_caching_mamba_gb)
-        elif self.is_hybrid_model and self.config.enable_prefix_caching:
+            self._allocate_mamba_cache(self.prefix_caching_mamba_gb)
+        elif (
+            self.is_hybrid_model
+            and self.config.enable_prefix_caching
+            # Decode skips the cache by design; the warning is for a forgotten budget.
+            and self.config.disaggregation_role != "decode"
+        ):
             # Memory-only mode: prefix caching on a hybrid model without a Mamba
             # cache budget deduplicates identical KV prefixes for memory savings,
             # but does NOT cache Mamba recurrent state. Prefill skipping is
@@ -1831,7 +2061,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 "memory savings, but Mamba state caching and prefill skipping are "
                 "disabled (every token is recomputed). Set prefix_caching_mamba_gb "
                 "> 0 to enable full prefix caching.",
-                self.config.prefix_caching_mamba_gb,
+                self.prefix_caching_mamba_gb,
             )
 
         self._mtp_allocate_buffers()
@@ -1869,7 +2099,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             return
 
         if self.kv_cache_management_mode == KVCacheManagementMode.OFFLOAD:
-            for name, tensor in ((n, getattr(self, n)) for n in self._offloadable_tensor_names):
+            for name, tensor in (
+                (n, operator.attrgetter(n)(self)) for n in self._offloadable_tensor_names
+            ):
                 tensor.storage().resize_(self._offloadable_storage_sizes[name])
                 tensor.copy_(self._offloadable_cpu_backups[name], non_blocking=True)
         elif self.kv_cache_management_mode == KVCacheManagementMode.RECOMPUTE:
@@ -1909,18 +2141,25 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.dsa_metadata.topk_workspace = None
 
         if self.kv_cache_management_mode == KVCacheManagementMode.OFFLOAD:
-            for name, tensor in ((n, getattr(self, n)) for n in self._offloadable_tensor_names):
+            for name, tensor in (
+                (n, operator.attrgetter(n)(self)) for n in self._offloadable_tensor_names
+            ):
                 self._offloadable_storage_sizes[name] = tensor.storage().size()
                 self._offloadable_cpu_backups[name].copy_(tensor, non_blocking=True)
                 tensor.storage().resize_(0)
         elif self.kv_cache_management_mode == KVCacheManagementMode.RECOMPUTE:
             # TODO(@lmcafee): check that device == 'cuda'?
             for key in list(vars(self).keys()):
+                if key == "logits_output_buffer":
+                    continue
                 value = getattr(self, key)
                 if isinstance(value, torch.Tensor):
                     delattr(self, key)
             # The MTP scratch buffers hang off `self.mtp_metadata`, so the sweep above misses them.
             self.mtp_metadata.deallocate()
+            # Likewise the ReplaySSM ring buffers, which hang off `self.mamba_replay`.
+            if self.mamba_replay is not None:
+                self.mamba_replay.deallocate()
             self.dsa_metadata = None
 
     @classmethod
@@ -1973,6 +2212,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # rather than being inferred from the request counts.
         if self.mtp_metadata.is_varlen_forward:
             return False
+        # The graphed commit pass is uniform (num_speculative_tokens rows per request) and is
+        # captured once per request count, so it takes the decode kernel even on a mixed step.
+        if self.mtp_metadata.is_graphed_commit_forward:
+            return True
         if self._using_cuda_graph_this_step:
             return self.padded_batch_dimensions.prefill_req_count == 0
         return self.num_prefill_requests == 0
@@ -2094,6 +2337,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self.active_request_metadata["temperature"][padding_request_slice].fill_(1.0)
         self.active_request_metadata["top_k"][padding_request_slice].fill_(0)
         self.active_request_metadata["top_p"][padding_request_slice].fill_(0.0)
+        self.active_request_metadata["is_greedy"][padding_request_slice].fill_(False)
         # Padded gather indices fan in to row 0 harmlessly when used by FlashInfer.
         self.active_request_last_token_idxs[padding_request_slice].fill_(0)
 
@@ -2225,7 +2469,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         mamba_layer_number = self.layer_map[layer_number - 1]
         if intermediate:
             conv_state = self.mamba_intermediate_conv_states[mamba_layer_number]
-            ssm_state = self.mamba_intermediate_ssm_states[mamba_layer_number]
+            # In ReplaySSM mode there is no full intermediate SSM buffer.
+            ssm_state = (
+                None
+                if self.mamba_replay is not None
+                else self.mamba_intermediate_ssm_states[mamba_layer_number]
+            )
         else:
             conv_state = self.mamba_conv_states[mamba_layer_number]
             ssm_state = self.mamba_ssm_states[mamba_layer_number]
@@ -2787,6 +3036,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     dummy_slots is not None
                 ), f"No free recurrent-state slots for {N} expert-parallel dummy request(s)"
                 self.mamba_metadata.request_to_mamba_state_idx[0:N] = dummy_slots
+                # Queue them for zeroing like every other allocation site so the deferred Mamba
+                # ops (state zeroing + ReplaySSM cursor reset) treat them uniformly.
+                self._pending_mamba_zeros.extend(dummy_slots.tolist())
 
     def initialize_attention_state(
         self,
@@ -2890,7 +3142,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     padded_decode_req_count = padded_token_count
                 padded_prefill_req_count = 0
             else:
-                padded_token_count = self.round_up_tokens(self.active_token_count)
+                padded_token_count = min(
+                    self.max_tokens, self.round_up_tokens(self.active_token_count)
+                )
                 target_padding_req_count = min(
                     self.max_requests,
                     self.round_up_requests(self.total_request_count - self.paused_request_count),
@@ -3124,6 +3378,14 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if not (self._pending_mamba_restores or self._pending_mamba_zeros):
             return
 
+        # ReplaySSM: any slot that is (re)initialized — zeroed for a new request or
+        # restored from the prefix cache — starts with an empty ring buffer. The
+        # restored/zeroed state is the checkpoint; cursors must reset with it.
+        if self.mamba_replay is not None:
+            self.mamba_replay.reset_slots(
+                [m for _, _, m in self._pending_mamba_restores] + list(self._pending_mamba_zeros)
+            )
+
         # Restore cached Mamba state to live buffers.  On failure, fall back to zeroing.
         for request_idx, block_id, mamba_idx in self._pending_mamba_restores:
             restored = self.mamba_slot_allocator.restore_to_live(request_idx, block_id)
@@ -3190,6 +3452,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         ]
         self._staging_top_k[:padded_active] = self.active_request_metadata["top_k"][:padded_active]
         self._staging_top_p[:padded_active] = self.active_request_metadata["top_p"][:padded_active]
+        self._staging_is_greedy[:padded_active] = self.active_request_metadata["is_greedy"][
+            :padded_active
+        ]
 
         # Full-iteration CUDA graphs may have captured GPU consumers with the
         # padded graph request count. Keep those padded staging rows bounded so
@@ -3207,6 +3472,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self._staging_real_token_count[0] = (
             0 if self._bookkeeping_no_real_work else self.batch_dimensions.token_count
         )
+
+        # Zero the KV pages acquired since the last publish before this step's
+        # forward writes them.
+        self._zero_pending_kv_pages()
 
         # Coalesced H2D: one copy for the entire bookkeeping buffer.
         # Copying the whole (max_tokens + max_requests)-sized buffer including
@@ -3361,6 +3630,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self.reset_mamba_state()
         if not preserve_prefix_cache:
             self.kv_block_allocator.reset()
+            # The dummy block is never acquired, so it is queued here. Padding rows, and the
+            # block-table columns past a row's last block, point at it; a kernel must not read
+            # it for a real row. Padding tokens map to it, but the fused MHA append skips their
+            # writes, so it would otherwise keep whatever the pool held when allocated.
+            self._queue_kv_page_zeroing([self.kv_block_allocator.dummy_block_idx])
         self.request_to_kv_block_ids.fill_(-1)
 
         # Reset chunked prefill state. The MTP draft-KV boundary carry is keyed to the request
@@ -3580,8 +3854,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             req, already_allocated_blocks, overall_required_blocks
         )
 
-        matched_block_ids, mtp_backed_off_blocks = self._mtp_trim_prefix_match(
-            req, matched_block_ids, already_allocated_blocks
+        matched_block_ids, mtp_backed_off_blocks, mtp_declined_block_id = (
+            self._mtp_trim_prefix_match(req, matched_block_ids, already_allocated_blocks)
         )
 
         num_matched = len(matched_block_ids)
@@ -3644,6 +3918,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 req._mamba_num_matched_blocks = 0
             prefix_skip_tokens = 0
 
+        # A continuation chunk holding the MTP boundary carry must start at `finished`, where
+        # the carry is consumable, so it inherits its matched blocks without skipping them.
+        if self.enable_mtp_kv_cache and self.mtp_metadata.chunk_boundary_req_id == req.request_id:
+            prefix_skip_tokens = 0
+
         # A one-token chunk is fine: `initialize_attention_state` keeps max_seqlen_q >= 2
         # for any batch containing prefill.
 
@@ -3665,6 +3944,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             effective_prefill_chunk_length=effective_prefill_chunk_length,
             backed_off_blocks=mtp_backed_off_blocks,
             speculative_reserve_blocks=speculative_reserve_blocks,
+            mtp_declined_block_id=mtp_declined_block_id,
         )
 
     def check_availability(
@@ -3678,15 +3958,29 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             prefill_chunk_length (Optional[int]): Prompt tokens in the chunk to admit.
                 Defaults to the whole remaining prompt.
         """
-        # Note that for hybrid models checking the total request count is sufficient
-        # because we allocate a single set of Mamba state tensors for each request.
         request_can_be_added = (
             self.total_request_count < self.max_requests and self.paused_request_count == 0
         )
-        # A handoff is the exception: it keeps its live recurrent-state slot after
-        # its request row is removed, so both capacities must be checked independently.
-        if self.is_hybrid_model and self.kv_block_allocator.enable_handoff_pinning:
-            request_can_be_added &= self.mamba_metadata.mamba_state_free_slot_count > 0
+        # Hybrid models also need a free recurrent-state slot. The slot pool has one
+        # entry per request row, but with KV transfer slots can be held by state that
+        # owns no row: a prefill engine keeps a finished handoff's slot until the
+        # decode peer has read it, and a decode engine reserves a slot for each
+        # incoming handoff before that request is admitted. A free row therefore does
+        # not imply a free slot, and add_request would fail mid-allocation without
+        # this check. Without KV transfer, the only slot held outside the counted rows
+        # is a chunked prefill request's between chunks: update_requests hides its row
+        # past total_request_count until the next chunk re-adds it, but keeps its slot.
+        if self.is_hybrid_model:
+            has_free_mamba_slot = self.mamba_metadata.mamba_state_free_slot_count > 0
+            if not self.kv_transfer_enabled and request_can_be_added:
+                assert has_free_mamba_slot or (
+                    self.chunked_prefill_request_id != -1
+                    and self.get_index_of_chunked_prefill_request(safe=True) == -1
+                ), (
+                    "A free request row has no free Mamba state slot, but only KV transfer "
+                    "or a hidden chunked prefill request may hold slots outside request rows"
+                )
+            request_can_be_added &= has_free_mamba_slot
 
         if prefill_chunk_length is None:
             prefill_chunk_length = req.remaining_prompt_length
@@ -3811,6 +4105,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             matched_tensor = torch.tensor(matched_block_ids, dtype=torch.int32, device='cpu')
             self.kv_block_allocator.pc_state.retain(matched_tensor, self.prefix_cache_lru_clock)
 
+        # Before drawing from the pool, so an evicted declined block is reusable right away.
+        mtp_replaced_declined_block = self._mtp_try_replace_declined_block(match)
+
         new_block_ids = None
         if num_blocks_from_pool > 0:
             new_block_ids = self.kv_block_allocator.allocate_memory_blocks(num_blocks_from_pool)
@@ -3820,7 +4117,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 if matched_tensor is not None:
                     self.kv_block_allocator.pc_state.block_ref_counts[matched_tensor] -= 1
                 raise BlockOverflowError(req.request_id)
-            self._initialize_mha_value_pages(new_block_ids)
+            self._queue_kv_page_zeroing(new_block_ids)
 
         # Track prefix cache hits only after allocation succeeds. Matched blocks
         # measure KV reuse, while num_cached_tokens accumulates the prefill tokens
@@ -4004,7 +4301,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             total_tokens_after = req.finished_chunk_token_count + prefill_chunk_length
             num_complete_blocks = total_tokens_after // self.block_size_tokens
             previously_complete = req.finished_chunk_token_count // self.block_size_tokens
-            if match.backed_off_blocks and req.mtp_private_suffix_start is None:
+            if (
+                match.backed_off_blocks
+                and not mtp_replaced_declined_block
+                and req.mtp_private_suffix_start is None
+            ):
                 req.mtp_private_suffix_start = already_allocated_blocks + num_matched_blocks
 
             def _register_range(start: int, end: int):
@@ -4393,7 +4694,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     assert (
                         block_ids is not None and block_ids.numel() == num_new_blocks
                     ), f"failed to allocate {num_new_blocks} blocks for resumed requests"
-                    self._initialize_mha_value_pages(block_ids)
+                    self._queue_kv_page_zeroing(block_ids)
 
                     # Apply updates only to the requests that required a new block
                     relative_row_idx = torch.nonzero(needs_new_block).squeeze(1)
@@ -4639,7 +4940,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     raise RuntimeError(
                         "Async scheduling cannot evict requests to allocate new blocks."
                     )
-                self._initialize_mha_value_pages(block_ids)
+                self._queue_kv_page_zeroing(block_ids)
 
             self.active_token_count = active_request_count * tokens_per_request
             active_token_slice = slice(0, self.active_token_count)
@@ -5385,9 +5686,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     temperature = self.gpu_view.temperature[
                         row_to_request.to(logits.device, non_blocking=True)
                     ]
-                scaled = active_logits / temperature.clamp(min=MIN_SAMPLING_TEMPERATURE).unsqueeze(
-                    1
-                )
+                # Greedy rows carry the neutral temperature 1.0, so every divisor is positive.
+                scaled = active_logits / temperature.unsqueeze(1)
                 gathered = scaled.gather(1, new_tokens.view(-1, 1).long()).squeeze(1)
                 tempered = gathered - scaled.logsumexp(dim=1)
                 selected_log_probs = torch.where(
@@ -5429,7 +5729,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if num_sampled > 0 and not all(self.active_sampling_filter_flags(n_active)):
             # Sampled tokens outside the filtered support fall back to the tempered logprob.
             temperature = self.gpu_view.temperature[:num_sampled]
-            scaled = sampled_logits / temperature.clamp(min=MIN_SAMPLING_TEMPERATURE).unsqueeze(1)
+            scaled = sampled_logits / temperature.unsqueeze(1)
             gathered = scaled.gather(1, new_tokens[:num_sampled].view(-1, 1).long()).squeeze(1)
             tempered = gathered - scaled.logsumexp(dim=1)
             sampled = selected_log_probs[sampled_idx]

@@ -157,11 +157,10 @@ class InferenceSetupConfig:
     scheduling phases by reordering them to prepare-before-resolve. Select "legacy" to disable
     async scheduling and use the resolve-before-prepare path."""
 
-    inference_gc_mode: Literal["default", "freeze", "freeze_overlap"] = "freeze_overlap"
+    inference_gc_mode: Literal["default", "defer_full"] = "defer_full"
     """Python garbage collection policy while the inference engine serves requests. `default`
-    leaves automatic collection unchanged. `freeze` freezes the long-lived heap after engine
-    setup so collections skip it. `freeze_overlap` also runs due collections right after each
-    forward pass is submitted, overlapping them with GPU work. Defaults to `freeze_overlap`."""
+    leaves automatic collection unchanged. `defer_full` keeps collecting young objects and defers
+    full collections until the engine is idle, suspended or shut down. Defaults to `defer_full`."""
 
     inference_dynamic_batching_logprobs_mode: Literal["raw_logprobs", "processed_logprobs"] = (
         "raw_logprobs"
@@ -190,6 +189,15 @@ class InferenceSetupConfig:
 
     num_speculative_tokens: int = 0
     """Number of speculative tokens generated during decode."""
+
+    mamba_replay_ssm: bool = False
+    """For Mamba speculative decoding: enable ReplaySSM state management — checkpoint SSM state +
+    ring buffer of cached inputs, output-only decode, flush-on-buffer-full, and pointer-move
+    rollback. Requires a per-head scalar A (Mamba-2 / TIE_HDIM). Mirrors `--mamba-replay-ssm`."""
+
+    mamba_replay_buffer_len: int = 16
+    """ReplaySSM committed-history buffer length B (tokens); logical flush threshold is
+    B + (1 + num_speculative_tokens). Mirrors `--mamba-replay-buffer-len`."""
 
     # ---------------- Prefix caching ----------------
 
@@ -299,6 +307,10 @@ class InferenceSetupConfig:
     inference_dynamic_batching_allow_stale_multimodal_embeddings: bool = False
     """Allow request-local and cached multimodal embeddings across weight-change boundaries."""
 
+    require_gpu_local_cpu_affinity: bool | None = None
+    """Check that inference ranks are bound to GPU-local CPUs. None enables it on Grace
+    (aarch64) hosts only. Disable with --no-require-gpu-local-cpu-affinity."""
+
     inference_shortcut_moe_overlap: bool = False
     """Overlap Shortcut MoE routing, experts and communication during dynamic inference."""
 
@@ -378,6 +390,7 @@ class InferenceSetupConfig:
             MediaCacheCoordinatorPolicy,
             PrefixCachingCoordinatorPolicy,
             PrefixCachingEvictionPolicy,
+            layer_types_from_model,
             mtp_layer_types_from_model,
         )
         from megatron.core.inference.shards_spec import spec_declares_disaggregation
@@ -442,6 +455,7 @@ class InferenceSetupConfig:
             static_kv_memory_pointers=self.static_kv_memory_pointers,
             max_sequence_length=max_sequence_length,
             mamba_inference_state_config=mamba_inference_state_config,
+            layer_type_list=layer_types_from_model(model),
             mtp_layer_type_list=mtp_layer_types_from_model(model),
             pg_collection=pg_collection,
             use_flashinfer_fused_rope=self.use_flashinfer_fused_rope,
@@ -472,6 +486,7 @@ class InferenceSetupConfig:
             allow_stale_multimodal_embeddings=(
                 self.inference_dynamic_batching_allow_stale_multimodal_embeddings
             ),
+            require_gpu_local_cpu_affinity=self.require_gpu_local_cpu_affinity,
             prefix_caching_mamba_gb=self.inference_dynamic_batching_prefix_caching_mamba_gb,
             disaggregation_shards=(
                 self.inference_shards
@@ -482,6 +497,8 @@ class InferenceSetupConfig:
             metrics_writer=metrics_writer,
             logging_step_interval=self.inference_logging_step_interval,
             num_speculative_tokens=self.num_speculative_tokens,
+            mamba_replay_ssm=self.mamba_replay_ssm,
+            mamba_replay_buffer_len=self.mamba_replay_buffer_len,
             use_synchronous_zmq_collectives=self.inference_use_synchronous_zmq_collectives,
             sampling_backend=self.inference_dynamic_batching_sampling_backend,
             offset_sampling_seed_by_dp_rank=self.offset_sampling_seed_by_dp_rank,
