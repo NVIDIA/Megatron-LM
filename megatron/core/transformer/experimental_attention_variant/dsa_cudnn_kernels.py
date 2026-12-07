@@ -22,6 +22,9 @@ from megatron.core.transformer.experimental_attention_variant.dsa_fused_safety i
     FUSED_INDEXER_MAX_SAFE_ROWS,
     warn_fused_indexer_row_limit_once,
 )
+from megatron.core.transformer.experimental_attention_variant.dsa_kernels import (
+    resolve_dsa_indexer_topk_tie_break,
+)
 from megatron.core.transformer.experimental_attention_variant.dsa_scoring_plan import (
     IndexerScoringDecision,
     IndexerScoringPlan,
@@ -397,7 +400,7 @@ def run_fused_dsa_attention(
         local_packed_cp_query_start=local_packed_cp_query_start,
         local_packed_cp_query_len=local_packed_cp_query_len,
         tp_group=getattr(pg_collection, "tp", None),
-        topk_tie_break=config._dsa_indexer_topk_tie_break,
+        topk_tie_break=resolve_dsa_indexer_topk_tie_break(config.dsa_indexer_topk_tie_break),
         **packed_thd_kwargs,
     )
 
@@ -1932,7 +1935,11 @@ def run_fused_qk_topk_with_loss(
         cp_size,
         tp_group,
         varlen_is_plain_causal,
-        None if config is None else config._dsa_indexer_topk_tie_break,
+        (
+            None
+            if config is None
+            else resolve_dsa_indexer_topk_tie_break(config.dsa_indexer_topk_tie_break)
+        ),
     )
 
 

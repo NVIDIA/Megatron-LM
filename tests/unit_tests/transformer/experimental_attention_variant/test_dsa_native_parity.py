@@ -208,7 +208,7 @@ class _SingleRankProcessGroups:
 
 
 class _PackedCpCudnnConfig:
-    _dsa_indexer_topk_tie_break = None
+    dsa_indexer_topk_tie_break = None
     dsa_kernel_backend = "cudnn"
     attention_backend = AttnBackend.auto
     kv_lora_rank = 512
@@ -1528,7 +1528,7 @@ def test_cudnn_split_topk_threads_multi_packed_cp_metadata(monkeypatch):
         softmax_scale=1.0,
         loss_coeff=0.001,
         pg_collection=SimpleNamespace(tp=None),
-        config=SimpleNamespace(kv_lora_rank=512, _dsa_indexer_topk_tie_break=None),
+        config=SimpleNamespace(kv_lora_rank=512, dsa_indexer_topk_tie_break=None),
         use_local_indexer_varlen=True,
         packed_seq_params=packed_seq_params,
         cp_size=2,
@@ -2095,11 +2095,15 @@ def test_cudnn_fused_hooks_reject_non_relu_scoring(hook):
             )
 
 
-@pytest.mark.parametrize("topk_tie_break", [None, 0, 1, 2])
-def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatch, topk_tie_break):
+@pytest.mark.parametrize(
+    ("tie_break", "expected_mode"), [(None, None), ("none", 0), ("small", 1), ("large", 2)]
+)
+def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(
+    monkeypatch, tie_break, expected_mode
+):
     class Config:
         kv_lora_rank = 512
-        _dsa_indexer_topk_tie_break = topk_tie_break
+        dsa_indexer_topk_tie_break = tie_break
 
     seen = {}
 
@@ -2202,7 +2206,7 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
     assert seen["single_packed_thd_sequence"] is False
     assert seen["local_packed_cp_rank"] == 0
     assert seen["varlen_is_plain_causal"] is True
-    assert seen["topk_tie_break"] == topk_tie_break
+    assert seen["topk_tie_break"] == expected_mode
     assert seen["tp_group"] is pg_collection.tp
     assert seen["d_v"] == Config.kv_lora_rank
     torch.testing.assert_close(
@@ -3709,10 +3713,14 @@ def test_cudnn_full_fusion_declines_unsupported_flashmla_value_dim(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("topk_tie_break", [None, 0, 1, 2])
-def test_cudnn_full_fusion_accepts_varlen_when_indexer_loss_disabled(monkeypatch, topk_tie_break):
+@pytest.mark.parametrize(
+    ("tie_break", "expected_mode"), [(None, None), ("none", 0), ("small", 1), ("large", 2)]
+)
+def test_cudnn_full_fusion_accepts_varlen_when_indexer_loss_disabled(
+    monkeypatch, tie_break, expected_mode
+):
     class Config:
-        _dsa_indexer_topk_tie_break = topk_tie_break
+        dsa_indexer_topk_tie_break = tie_break
         dsa_kernel_backend = "cudnn"
         attention_backend = AttnBackend.auto
         kv_lora_rank = 512
@@ -3800,13 +3808,13 @@ def test_cudnn_full_fusion_accepts_varlen_when_indexer_loss_disabled(monkeypatch
     assert seen["sparse_loss"] is False
     assert seen["loss_coeff"] == 0.0
     assert seen["use_local_indexer_varlen"] is True
-    assert seen["topk_tie_break"] == topk_tie_break
+    assert seen["topk_tie_break"] == expected_mode
     torch.testing.assert_close(seen["varlen_starts"], torch.tensor([0, 2], dtype=torch.int64))
 
 
 def test_cudnn_full_fusion_skips_varlen_dense_indexer_loss_under_no_grad(monkeypatch):
     class Config:
-        _dsa_indexer_topk_tie_break = None
+        dsa_indexer_topk_tie_break = None
         dsa_kernel_backend = "cudnn"
         attention_backend = AttnBackend.auto
         kv_lora_rank = 512
@@ -3895,7 +3903,7 @@ def test_cudnn_full_fusion_skips_varlen_dense_indexer_loss_under_no_grad(monkeyp
 
 def test_cudnn_full_fusion_accepts_local_varlen_for_sparse_indexer_loss(monkeypatch):
     class Config:
-        _dsa_indexer_topk_tie_break = None
+        dsa_indexer_topk_tie_break = None
         dsa_kernel_backend = "cudnn"
         attention_backend = AttnBackend.auto
         kv_lora_rank = 512
@@ -4048,7 +4056,7 @@ def test_cudnn_full_fusion_strips_flagged_plain_causal_varlen(monkeypatch):
     """
 
     class Config:
-        _dsa_indexer_topk_tie_break = None
+        dsa_indexer_topk_tie_break = None
         dsa_kernel_backend = "cudnn"
         attention_backend = AttnBackend.auto
         kv_lora_rank = 512

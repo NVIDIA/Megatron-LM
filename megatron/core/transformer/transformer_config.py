@@ -3198,12 +3198,6 @@ class TransformerConfig(ModelParallelConfig):
                 "dsa_indexer_topk_tie_break requires experimental_attention_variant='dsa', "
                 "dsa_kernel_backend='cudnn', attention_backend != unfused, and dsa_indexer_kpool=1."
             )
-        self._dsa_indexer_topk_tie_break: Optional[int] = {
-            None: None,
-            "none": 0,
-            "small": 1,
-            "large": 2,
-        }[self.dsa_indexer_topk_tie_break]
 
         if self.dsa_indexer_weights_proj_output_dtype not in ("bf16", "fp32"):
             raise ValueError(

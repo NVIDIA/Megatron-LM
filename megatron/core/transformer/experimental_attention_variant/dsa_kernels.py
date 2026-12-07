@@ -23,9 +23,20 @@ _BACKEND_MODULE_NAME_BY_BACKEND = {
     "tilelang": "megatron.core.transformer.experimental_attention_variant.dsa_tilelang_kernels",
     "cudnn": "megatron.core.transformer.experimental_attention_variant.dsa_cudnn_kernels",
 }
+_DSA_INDEXER_TOPK_TIE_BREAK_MODES = {None: None, "none": 0, "small": 1, "large": 2}
 _BACKEND: Optional[ModuleType] = None
 _BACKEND_SELECTION: Optional[str] = None
 _LOGGER = logging.getLogger(__name__)
+
+
+def resolve_dsa_indexer_topk_tie_break(tie_break: Optional[str]) -> Optional[int]:
+    """Map ``dsa_indexer_topk_tie_break`` config values to cuDNN integer tie-break modes."""
+    if tie_break not in _DSA_INDEXER_TOPK_TIE_BREAK_MODES:
+        raise ValueError(
+            "dsa_indexer_topk_tie_break must be None, 'none', 'small', or 'large', got "
+            f"{tie_break!r}."
+        )
+    return _DSA_INDEXER_TOPK_TIE_BREAK_MODES[tie_break]
 
 
 def _get_dsa_kernel_backend(config: TransformerConfig) -> str:
@@ -173,7 +184,7 @@ def run_fused_qk_topk(
         packed_thd_single_sequence=single_packed_thd_sequence,
     )
     if config.dsa_kernel_backend == "cudnn":
-        topk_tie_break = config._dsa_indexer_topk_tie_break
+        topk_tie_break = resolve_dsa_indexer_topk_tie_break(config.dsa_indexer_topk_tie_break)
         if topk_tie_break is not None:
             backend_kwargs["topk_tie_break"] = topk_tie_break
         else:
@@ -393,6 +404,7 @@ def run_fused_dsa_attention(
 
 
 __all__ = [
+    "resolve_dsa_indexer_topk_tie_break",
     "run_fused_absorbed_sparse_attention",
     "run_fused_dsa_attention",
     "run_fused_qk_topk",

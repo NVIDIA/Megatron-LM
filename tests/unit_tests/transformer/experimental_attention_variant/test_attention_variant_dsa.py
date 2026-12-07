@@ -907,14 +907,20 @@ def test_dsa_kernel_hooks_log_declined_backend(monkeypatch, caplog):
 
 
 @pytest.mark.parametrize(
-    ("backend", "tie_break"),
-    [("tilelang", None), ("cudnn", None), ("cudnn", 0), ("cudnn", 1), ("cudnn", 2)],
+    ("backend", "tie_break", "expected_mode"),
+    [
+        ("tilelang", None, None),
+        ("cudnn", None, None),
+        ("cudnn", "none", 0),
+        ("cudnn", "small", 1),
+        ("cudnn", "large", 2),
+    ],
 )
-def test_dsa_kernel_hooks_dispatch_to_backend(monkeypatch, backend, tie_break):
+def test_dsa_kernel_hooks_dispatch_to_backend(monkeypatch, backend, tie_break, expected_mode):
     class Config:
         attention_backend = "auto"
         dsa_kernel_backend = backend
-        _dsa_indexer_topk_tie_break = tie_break
+        dsa_indexer_topk_tie_break = tie_break
 
     q = torch.zeros((1, 1, 1, 1))
     k = torch.ones((1, 1, 1, 1))
@@ -976,7 +982,7 @@ def test_dsa_kernel_hooks_dispatch_to_backend(monkeypatch, backend, tie_break):
     assert seen["topk_kwargs"]["packed_thd_single_sequence"] is True
     assert seen["topk_kwargs"]["local_packed_cp_rank"] == 3
     if backend == "cudnn":
-        assert seen["topk_kwargs"]["topk_tie_break"] == tie_break
+        assert seen["topk_kwargs"]["topk_tie_break"] == expected_mode
     else:
         assert "topk_tie_break" not in seen["topk_kwargs"]
     assert (
@@ -4864,12 +4870,19 @@ class TestDSAModuleSpecDispatch:
             **overrides,
         }
         if error is not None:
+            if tie_break == "invalid":
+                with pytest.raises(ValueError, match="dsa_indexer_topk_tie_break must be None"):
+                    dsa_kernels.resolve_dsa_indexer_topk_tie_break(tie_break)
             with pytest.raises(ValueError, match=f"dsa_indexer_topk_tie_break {error}"):
                 self._make_dsa_config(**kwargs)
         else:
             config = self._make_dsa_config(**kwargs)
             assert config.dsa_indexer_topk_tie_break == tie_break
-            assert config._dsa_indexer_topk_tie_break == expected
+            assert "_dsa_indexer_topk_tie_break" not in vars(config)
+            assert (
+                dsa_kernels.resolve_dsa_indexer_topk_tie_break(config.dsa_indexer_topk_tie_break)
+                == expected
+            )
 
     @pytest.mark.parametrize("use_indexer_loss", [False, True])
     @pytest.mark.parametrize("tie_break", [None, "small"])
@@ -4913,7 +4926,6 @@ class TestDSAModuleSpecDispatch:
             attention_backend="auto",
             dsa_kernel_backend="cudnn",
             dsa_indexer_topk_tie_break=tie_break,
-            _dsa_indexer_topk_tie_break=1 if tie_break == "small" else None,
             dsa_indexer_loss_coeff=0.01 if use_indexer_loss else 0.0,
             dsa_indexer_use_sparse_loss=True,
             dsa_indexer_scoring_relu=True,
