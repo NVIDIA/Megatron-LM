@@ -212,6 +212,9 @@ class FsdpParameterGroup:
             use_symmetric_memory,
         )
         self.fsdp_parameters = self._build_fsdp_parameters(parameter_to_fqns)
+        self._sharded_parameter_to_index = {
+            parameter.sharded: index for index, parameter in enumerate(self.fsdp_parameters)
+        }
 
         # Building Parameter views requires live storage. Release temporary gather
         # storage afterward; replicated weights keep their persistent buffer.
@@ -848,13 +851,9 @@ def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGrou
 
 
 def as_dtensor(parameter: nn.Parameter, tensor: torch.Tensor | None = None) -> DTensor:
-    """Wrap a parameter shard or its elementwise state using the owning buffer's layout."""
-    if isinstance(tensor, DTensor):
-        return tensor
+    """Wrap the detached weight or a supplied local tensor using the parameter's layout."""
     group = get_containing_parameter_group(parameter)
-    if group is None:
-        raise ValueError("Parameter is not owned by Megatron-FSDP.")
-    index = next(i for i, p in enumerate(group.fsdp_parameters) if p.sharded is parameter)
-    if tensor is not None and tensor.shape != parameter.shape:
-        raise ValueError("Tensor must have the same local shape as its parameter.")
+    index = group._sharded_parameter_to_index[parameter]
+    if tensor is None:
+        tensor = parameter.detach()
     return group.main_weight.get_dtensor(index, local_tensor=tensor)
