@@ -30,7 +30,9 @@ class LogitsSaveConfig:
     """On-disk dtype of the retained log-probabilities."""
 
     inputs: bool = False
-    """Write a self-contained V3 replay cache: exact inputs with their paired targets."""
+    """Select the dump format: False (default) writes V2 targets only; True writes
+    V3 replay inputs and their paired targets. Setting corpus_source selects V3
+    corpus dumping regardless of this flag."""
 
     corpus_source: str | None = field(
         default=None, metadata={"argparse_meta": {"metavar": "SOURCE"}}
@@ -85,8 +87,10 @@ class LogitsLoadConfig:
     """Skip validation of the cache's dataset-identity hash."""
 
     inputs: bool = False
-    """Train on a V3 cache: its inputs are the training data and its paired targets the
-    KD targets."""
+    """Select the loading method: False (default) reads legacy V1/V2 targets alongside
+    the ordinary training dataset; True reads V3 inputs and paired targets, replacing
+    the training dataloader. Setting corpus_blend selects V3 corpus loading regardless
+    of this flag."""
 
     corpus_blend: str | None = field(
         default=None, metadata={"argparse_meta": {"metavar": "CONFIG"}}
