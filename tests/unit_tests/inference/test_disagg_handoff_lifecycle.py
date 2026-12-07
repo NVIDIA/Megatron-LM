@@ -2131,6 +2131,8 @@ def test_mtp_handoff_reuses_cached_blocks_only_with_matching_draft_slot(handoff_
     blocks = first.local_blocks
     # Imported blocks record their draft slot's token, as a local prefill does.
     assert next_token[blocks[0]] == 5 and next_token[blocks[1]] == 9
+    # Nothing was declined (no limit): every hashed block is registered.
+    assert first.shared_block_count is None
     assert [registry[h] for h in first.hashes] == blocks[:2]
 
     # Same two full blocks, then another token: block 1's draft slot does not match.
@@ -2140,6 +2142,9 @@ def test_mtp_handoff_reuses_cached_blocks_only_with_matching_draft_slot(handoff_
     assert second.shared_block_count == 1
     ((_, src, dst),) = engine._kv_transfer_agent.calls[calls:]
     assert src == [201, 202] and dst == second.local_blocks[1:]
+    # Only the shared prefix is registered to this import's blocks.
+    assert [registry.get(h) for h in second.hashes] == [blocks[0], blocks[1]]
+    assert second.local_blocks[1] not in registry.values()
     # The private copy does not replace the producer's block, and later chunks stay private.
     assert registry[second.hashes[1]] == blocks[1]
     assert next_token[second.local_blocks[1]] == -1
@@ -2226,8 +2231,11 @@ def test_handoff_without_mtp_kv_cache_reuses_every_cached_block(handoff_loop):
     engine = _mtp_import_harness(handoff_loop)
     engine.context.enable_mtp_kv_cache = False
     first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    assert first.shared_block_count is None
+    registry = engine.context.prefix_cache_registry.kv_hash_to_block_id
+    assert [registry[h] for h in first.hashes] == first.local_blocks[:2]
     second = _import_and_finalize(engine, handoff_loop, 8, [*range(1, 9), 42], [200, 201, 202])
-    assert second.cached_prefix_block_count == 2
+    assert second.cached_prefix_block_count == 2 and second.shared_block_count is None
     assert second.local_blocks[:2] == first.local_blocks[:2]
     assert engine.get_request(8).mtp_private_suffix_start is None
     third = _import_and_finalize(engine, handoff_loop, 9, list(range(1, 9)), [300, 301])
