@@ -526,12 +526,17 @@ def test_mxfp8_fused_wgrad_matches_reference(distributed_setup, placements):
         model = te.Linear(128, out_features, fuse_wgrad_accumulation=True, **kwargs)
         torch.manual_seed(1234)
         reference = te.Linear(128, out_features, **kwargs)
-    with fully_shard_context(FsdpContext(device=device)):
+    with fully_shard_context(FsdpContext(device=device)) as context:
         fully_shard(model, mesh=mesh, placements=placements, grad_scale=0.5)
-    for _ in range(2):
-        with te.autocast(recipe=recipe):
-            output = model(x)
-        output.float().square().mean().backward()
+    # Finalize after both contributions so no_shard keeps the first partial gradient.
+    for mode in (
+        GradientFinalizationMode.SKIP_OUTER,
+        GradientFinalizationMode.REDUCE_OUTER_AND_WAIT,
+    ):
+        with context.finalize_gradients(mode=mode):
+            with te.autocast(recipe=recipe):
+                output = model(x)
+            output.float().square().mean().backward()
 
     for _ in range(2):
         with te.autocast(recipe=recipe):
