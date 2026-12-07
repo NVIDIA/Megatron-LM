@@ -15,25 +15,30 @@ from megatron.training import argument_utils, arguments, global_vars, utils
 
 
 def test_hybrid_cached_logits_loss_uses_reader_and_keeps_reporting(monkeypatch, run_config):
-    # Since main #8798, loss checks read the rerun config; args keep only application inputs.
-    args = SimpleNamespace(
-        logits_load_dir="teacher-cache",
-        logits_load_decode_threads=2,
-        logits_load_msc_prefetch_depth=4,
-        logits_load_kd_loss_alpha=0.5,
-        logits_load_ignore_errors=False,
-        logits_load_ignore_hash=True,
+    # Since main #9786, the entry passes forward_step a loss callback built from the run
+    # config's offline distillation section; args no longer carry the cached-logits inputs.
+    from megatron.training import distillation
+    from megatron.training.config import LogitsLoadConfig, OfflineDistillationConfig
+
+    run_config.offline_distillation = OfflineDistillationConfig(
+        student_load=LogitsLoadConfig(
+            directory="teacher-cache",
+            loss_alpha=0.5,
+            decode_threads=2,
+            msc_prefetch_depth=4,
+            ignore_errors=False,
+            ignore_hash=True,
+        )
     )
     run_config.rerun_state_machine.check_for_nan_in_loss = False
     run_config.rerun_state_machine.check_for_spiky_loss = False
     expected = (torch.tensor(12.0), torch.tensor(3), {"kd loss": torch.tensor([12.0, 3.0])})
     reader = Mock(return_value=expected)
     factory = Mock(return_value=reader)
-    monkeypatch.setattr(pretrain_hybrid, "get_args", lambda: args)
-    monkeypatch.setattr(pretrain_hybrid, "get_rerun_state_machine", Mock())
-    monkeypatch.setattr(pretrain_hybrid, "_build_cached_logits_loss_func", factory)
+    monkeypatch.setattr(distillation, "LossFuncCallable", factory)
+    loss_func = pretrain_hybrid.build_loss_func(run_config)
     mask, output, model = torch.ones(3), torch.randn(3), object()
-    result = pretrain_hybrid.loss_func(mask, output, model=model)
+    result = loss_func(mask, output, model=model)
     reader.assert_called_once_with(mask, output, model=model)
     factory.assert_called_once_with(
         logprobs_dir="teacher-cache",

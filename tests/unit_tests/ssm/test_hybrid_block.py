@@ -758,6 +758,7 @@ TWO_STAGE_ATTENTION_CASES = [
             "mamba_head_dim": 64,
             "mamba_num_groups": 4,
             "mamba_state_dim": 16,
+            "gdp_backend": "fla",
         },
         marks=pytest.mark.skipif(
             not (HAVE_GDP and HAVE_GDP_MAMBA), reason="GDP dependencies are not installed"
@@ -853,7 +854,7 @@ class TestHybridBlock:
                 max_sequence_length=8,
                 hybrid_layer_pattern=f"{Symbols.MAMBA}/{Symbols.MAMBA}",
                 pg_collection=ProcessGroupCollection.use_mpu_process_groups(
-                    required_pgs=["tp", "pp", "cp", "dp_cp"]
+                    required_pgs=["tp", "pp", "cp", "dp_cp", "embd"]
                 ),
             )
 

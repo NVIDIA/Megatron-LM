@@ -230,6 +230,8 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                             "decoder layer in the same pipeline chunk; standalone MTP chunks "
                             "do not carry both contracted and multistream decoder outputs."
                         )
+        if config.rmsnorm_impl != "te":
+            raise ValueError("rmsnorm_impl='liger' is supported only by HybridModel.")
         if config.context_parallel_size > 1 and config.attention_cp_layout == "contiguous":
             raise ValueError("GPTModel does not support contiguous attention CP.")
         super().__init__(config=config, pg_collection=pg_collection)

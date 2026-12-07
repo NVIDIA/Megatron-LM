@@ -88,8 +88,8 @@ def initialize_megatron(
     `training` enables training rerun, checkpoint workers, autoresume and dataset
     compilation in addition to the shared distributed execution and RNG setup.
     `build_tokenizer` is False for workloads that provide their own tokenization.
-    Returns a function to finalize distributed env initialization
-    (optionally, only when cfg.dist.lazy_mpu_init == True)
+    Returns the initialized ProcessGroupCollection, or a callback returning it for lazy
+    initialization. Returns None when model-parallel setup is skipped or unavailable.
     """
     if not allow_no_cuda:
         # Make sure cuda is available.
@@ -164,7 +164,7 @@ def initialize_megatron(
         cfg = get_run_config()
         args = get_args()
         # Pytorch distributed.
-        _initialize_distributed(
+        pg_collection = _initialize_distributed(
             get_embedding_ranks,
             get_position_embedding_ranks,
             store,
@@ -216,6 +216,7 @@ def initialize_megatron(
             from megatron.core.transformer.moe.router import MoEAuxLossAutoScaler
 
             MoEAuxLossAutoScaler.set_loss_scale(torch.ones(1, device=torch.cuda.current_device()))
+        return pg_collection
 
     if skip_mpu_initialization:
         return None
@@ -233,7 +234,7 @@ def initialize_megatron(
         return finish_mpu_init
     else:
         # Megatron's MPU is the master. Complete initialization right away.
-        finish_mpu_init()
+        pg_collection = finish_mpu_init()
 
         # Autoresume.
         if training:
@@ -257,8 +258,7 @@ def initialize_megatron(
                 tp_comm_overlap_cfg=tp_comm_overlap_cfg,
             )
 
-        # No continuation function
-        return None
+        return pg_collection
 
 
 def _compile_dependencies():
@@ -361,6 +361,56 @@ def _initialize_tp_communicators(
         )
 
 
+def _bind_to_device_numa_node(device_index: int, rank: int) -> None:
+    """Keep this rank on the CPUs of the NUMA node of its GPU.
+
+    Host memory lands on the NUMA node of the thread that first touches it.
+    Unbound, every rank of a machine can run on one node and fill it while the others stay free.
+    Only CPUs are bound, and a thread keeps only CPUs it already had, so a launcher's binding is
+    never widened. A rank with too few of its CPUs on the node is left as it is.
+    """
+    prefix = f"rank {rank}, cuda:{device_index}:"
+    try:
+        device = torch.cuda.get_device_properties(device_index)
+        address = f"{device.pci_domain_id:04x}:{device.pci_bus_id:02x}:{device.pci_device_id:02x}.0"
+        with open(f"/sys/bus/pci/devices/{address}/numa_node") as f:
+            node = int(f.read())
+        if node < 0:
+            logger.info(f"{prefix} CPU affinity unchanged (the GPU reports no NUMA node)")
+            return
+        with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+            cpulist = f.read().strip()
+        node_cpus = set()
+        for part in cpulist.split(","):
+            first, _, last = part.partition("-")
+            node_cpus.update(range(int(first), int(last or first) + 1))
+        had = os.sched_getaffinity(0)
+        kept = had & node_cpus
+        # What an even spread of the rank's CPUs over the machine would put on the node.
+        even = len(had) * len(node_cpus) / os.sysconf("SC_NPROCESSORS_ONLN")
+        if len(kept) < even / 2:  # binding would squeeze the rank onto them, or there are none
+            logger.warning(
+                f"{prefix} CPU affinity unchanged (only {len(kept)} of {len(had)} CPUs are on "
+                f"the GPU's NUMA node {node}, CPUs {cpulist})"
+            )
+            return
+        bound = 0
+        for thread in os.listdir("/proc/self/task"):
+            try:
+                cpus = os.sched_getaffinity(int(thread)) & node_cpus
+                if cpus:
+                    os.sched_setaffinity(int(thread), cpus)
+                    bound += 1
+            except OSError:  # the thread has exited
+                pass
+        logger.info(
+            f"{prefix} bound {bound} threads to CPUs {cpulist} of NUMA node {node}, "
+            f"kept {len(kept)} of {len(had)} CPUs"
+        )
+    except Exception as error:
+        logger.info(f"{prefix} CPU affinity unchanged ({type(error).__name__}: {error})")
+
+
 def _initialize_distributed(
     get_embedding_ranks,
     get_position_embedding_ranks,
@@ -384,6 +434,8 @@ def _initialize_distributed(
         print_rank_0("torch distributed is already initialized, skipping initialization ...")
         args.rank = torch.distributed.get_rank()
         args.world_size = torch.distributed.get_world_size()
+        if device_count > 0 and cfg.dist.bind_to_gpu_numa_node:
+            _bind_to_device_numa_node(torch.cuda.current_device(), args.rank)
 
     else:
 
@@ -391,6 +443,8 @@ def _initialize_distributed(
         # Manually set the device ids.
         if device_count > 0:
             device_index = 0 if cfg.dist.external_gpu_device_mapping else cfg.dist.local_rank
+            if cfg.dist.bind_to_gpu_numa_node:  # before anything is allocated for the device
+                _bind_to_device_numa_node(device_index, args.rank)
             torch.cuda.set_device(device_index)
             device_id = torch.device(f'cuda:{device_index}')
         else:
@@ -473,6 +527,10 @@ def _initialize_distributed(
     # (skipped when caller owns model-parallel setup)
     if device_count > 0 and not skip_model_parallel_init:
         if mpu.model_parallel_is_initialized():
+            if cfg.dist.create_separate_param_all_gather_groups:
+                raise RuntimeError(
+                    "Retain the collection from the first initialization and skip model-parallel init when reusing AG groups."
+                )
             print("model parallel is already initialized")
         else:
             if model_config.gtp_weight_remat_size > 1 or model_config.expert_gtp_weight_remat_size > 1:
@@ -486,12 +544,13 @@ def _initialize_distributed(
             # Dense grid: world_size must be divisible by
             # TP * PP * (runtime_CP / gtp_remat_num_sequence_shards) * GTP_remat.
             # Expert grid: world_size must be divisible by ETP * EP * PP * EGTP_remat.
-            mpu.initialize_model_parallel(
+            pg_collection = mpu.initialize_model_parallel(
                 model_config.tensor_model_parallel_size,
                 model_config.pipeline_model_parallel_size,
                 model_config.virtual_pipeline_model_parallel_size,
                 pipeline_model_parallel_comm_backend=model_config.pipeline_model_parallel_comm_backend,
                 use_sharp=cfg.dist.use_sharp,
+                create_separate_param_all_gather_groups=cfg.dist.create_separate_param_all_gather_groups,
                 gtp_remat_size=model_config.gtp_weight_remat_size,
                 expert_gtp_remat_size=model_config.expert_gtp_weight_remat_size,
                 gtp_remat_num_sequence_shards=model_config.gtp_remat_num_sequence_shards,
@@ -524,6 +583,7 @@ def _initialize_distributed(
                 f"> initialized pipeline model parallel with size "
                 f"{mpu.get_pipeline_model_parallel_world_size()}"
             )
+            return pg_collection
 
 
 def _init_autoresume():
