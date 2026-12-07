@@ -233,6 +233,7 @@ def test_generalized_layout_forward_backward(shape, layout, dtype, zero_centered
         ("weight_device", "RMSNorm weight"),
         ("weight_shape", "contiguous RMSNorm weight"),
         ("weight_stride", "contiguous RMSNorm weight"),
+        ("batch_grid", "a batch of at most 65535"),
     ],
 )
 def test_validate_rejects_unsupported_inputs(norm_inputs, case, match):
@@ -269,5 +270,8 @@ def test_validate_rejects_unsupported_inputs(norm_inputs, case, match):
         module.out_norm.weight = torch.nn.Parameter(torch.ones(256, device=x.device))
     elif case == "weight_stride":
         module.out_norm.weight = torch.nn.Parameter(torch.ones(256, device=x.device)[::2])
+    elif case == "batch_grid":
+        # A batch stride of 0 does not fold the batch into the tokens.
+        x, gate = x.expand(65536, -1, -1, -1), gate.expand(65536, -1, -1, -1)
     with pytest.raises(ValueError, match=match):
         gated_norm.validate_gated_norm(module, x, gate)
