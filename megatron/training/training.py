@@ -2010,9 +2010,10 @@ def pretrain(
         status = "KILLED" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "FAILED"
         if isinstance(exc, SystemExit) and exc.code not in (None, 0):
             status = "FAILED"
-        if not isinstance(exc, SystemExit):
+        if not isinstance(exc, SystemExit) and get_experiment_writer() is not None:
             # The re-raise below prints the traceback only after the writers are closed, so
             # emit it now for the writers' console capture to record why the run ended.
+            # Only the rank owning a writer needs this; other ranks print it once on re-raise.
             traceback.print_exception(exc, file=sys.stderr)
             sys.stderr.flush()
         finish_experiment_logging(status)
