@@ -275,12 +275,17 @@ def _bmm_row_kernel(
     BLOCK_SIZE_K: tl.constexpr,
 ):
     """``_bmm_chunk_fwd_kernel`` in target-rows mode, loading and storing only the target row."""
-    pid_ch = tl.program_id(axis=1).to(tl.int64)
+    # Tiles and (chunk, group) pairs share grid axis 0, the tile varying fastest, so the
+    # programs keep their order: CUDA caps axis 1 at 65535 programs, which nchunks * ngroups
+    # passes from 8192 chunks of 8 groups.
+    num_pid_n = tl.cdiv(chunk_size, BLOCK_SIZE_N)
+    num_tiles = tl.cdiv(chunk_size, BLOCK_SIZE_M) * num_pid_n
+    pid_ch = (tl.program_id(axis=0) // num_tiles).to(tl.int64)
     pid_c = pid_ch // ngroups
     pid_h = pid_ch - pid_c * ngroups
-    num_pid_n = tl.cdiv(chunk_size, BLOCK_SIZE_N)
-    pid_m = tl.program_id(axis=0) // num_pid_n
-    pid_n = tl.program_id(axis=0) % num_pid_n
+    pid_tile = tl.program_id(axis=0) % num_tiles
+    pid_m = pid_tile // num_pid_n
+    pid_n = pid_tile % num_pid_n
     tr = tl.load(target_rows_ptr + pid_c)
     if tr < 0:
         return
@@ -536,8 +541,9 @@ def bmm_rows(C, B, chunk_size, target_rows, chunk_starts, config):
     blocks = _block_sizes(config)
     grid = (
         triton.cdiv(chunk_size, blocks["BLOCK_SIZE_M"])
-        * triton.cdiv(chunk_size, blocks["BLOCK_SIZE_N"]),
-        nchunks * ngroups,
+        * triton.cdiv(chunk_size, blocks["BLOCK_SIZE_N"])
+        * nchunks
+        * ngroups,
     )
     _bmm_row_kernel[grid](
         C,
