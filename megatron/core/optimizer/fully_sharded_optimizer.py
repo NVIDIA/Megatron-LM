@@ -16,7 +16,8 @@ from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
 )
 from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from ..transformer.module import MegatronModule
-from ..utils import is_te_min_version
+from ..utils import is_te_min_version, local_multi_tensor_l2_norm
+from .clip_grads import l2_norm_impl, multi_tensor_applier
 from .grad_scaler import MegatronGradScaler
 from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
 from .optimizer_config import OptimizerConfig
@@ -347,6 +348,8 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         total_norm_squared = torch.zeros(
             (), dtype=torch.float32, device=torch.cuda.current_device()
         )
+        use_fused_norm = l2_norm_impl is not local_multi_tensor_l2_norm
+        fused_grads = []
         for parameter in parameters:
             # MFSDP v2 reduces into parameter.grad; it never populates decoupled_grad,
             # which is a v1 param-and-grad-buffer concept.
@@ -355,8 +358,27 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
                 continue
             replication = count_replication(grad)
             local_grad = grad.to_local()
-            if local_grad.numel() > 0:
+            numel = local_grad.numel()
+            if not numel:
+                continue
+            # A single fused L2 norm can combine shards with no replica weighting.
+            # Apex uses 32-bit indexing, so large tensors use the regular path.
+            if (
+                use_fused_norm
+                and replication == 1
+                and local_grad.dtype == torch.float32
+                and local_grad.device == total_norm_squared.device
+                and local_grad.is_contiguous()
+                and numel < 2**31
+            ):
+                fused_grads.append(local_grad)
+            else:
                 total_norm_squared += local_grad.float().pow(2).sum() / replication
+
+        if fused_grads:
+            overflow = torch.zeros(1, dtype=torch.int32, device=total_norm_squared.device)
+            local_norm, _ = multi_tensor_applier(l2_norm_impl, overflow, [fused_grads], False)
+            total_norm_squared += local_norm.reshape(()).square()
 
         torch.distributed.all_reduce(
             total_norm_squared,

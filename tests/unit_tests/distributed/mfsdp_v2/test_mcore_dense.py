@@ -8,7 +8,8 @@ import pytest
 import torch
 import torch.distributed as dist
 import transformer_engine.pytorch as te
-from torch.distributed.tensor import DTensor
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
 
 import megatron.core.distributed.fsdp.mcore_adapter_v2 as mcore_adapter_v2
@@ -31,7 +32,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer import OptimizerConfig, fully_sharded_optimizer, get_megatron_optimizer
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -961,6 +962,58 @@ def test_gradient_clipping_reaches_global_norm(
     torch.testing.assert_close(
         global_norm([p.grad.to_local() for p in parameters]), clip_grad, rtol=1e-3, atol=0
     )
+
+
+@pytest.mark.parametrize(
+    "shard_value", [2.0, float("inf"), float("nan")], ids=["finite", "inf", "nan"]
+)
+def test_fused_grad_norm_with_mixed_shard_layouts(
+    process_group_collection, monkeypatch, shard_value
+):
+    """Fuse contiguous FP32 shards and preserve the norm's fallback contributions."""
+    world_size = dist.get_world_size()
+    if world_size < 2:
+        pytest.skip("The test requires multiple ranks to exercise replica weighting.")
+    if fully_sharded_optimizer.l2_norm_impl is fully_sharded_optimizer.local_multi_tensor_l2_norm:
+        pytest.skip("The test requires a native multi-tensor L2 backend.")
+
+    mesh = init_device_mesh("cuda", (world_size,))
+    fused_grads = [
+        torch.full((4,), shard_value, device="cuda"),
+        torch.full((5,), 3.0, device="cuda"),
+    ]
+    local_grads = [
+        (fused_grads[0], Shard(0)),
+        (torch.full((3,), 4.0, device="cuda"), Replicate()),
+        (torch.full((3,), 5.0, dtype=torch.bfloat16, device="cuda"), Shard(0)),
+        (torch.full((8,), 6.0, device="cuda")[::2], Shard(0)),
+        (fused_grads[1], Shard(0)),
+    ]
+    parameters = []
+    for local_grad, placement in local_grads:
+        grad = DTensor.from_local(local_grad, mesh, [placement])
+        parameter = torch.nn.Parameter(torch.zeros_like(grad))
+        parameter.grad = grad
+        parameters.append(parameter)
+
+    optimizer = FullyShardedOptimizer.__new__(FullyShardedOptimizer)
+    optimizer.optimizer = torch.optim.SGD(parameters, lr=0.1)
+    optimizer.grad_stats_parallel_group = dist.group.WORLD
+
+    original_applier = fully_sharded_optimizer.multi_tensor_applier
+    fused_batches = []
+
+    def record_applier(op, overflow_buf, tensor_lists, *args, **kwargs):
+        fused_batches.append([grad.data_ptr() for grad in tensor_lists[0]])
+        return original_applier(op, overflow_buf, tensor_lists, *args, **kwargs)
+
+    monkeypatch.setattr(fully_sharded_optimizer, "multi_tensor_applier", record_applier)
+    norm = optimizer.get_grad_norm()
+
+    expected_squared = (4 * shard_value**2 + 5 * 3**2 + 3 * 5**2 + 4 * 6**2) * world_size + 3 * 4**2
+    expected = torch.tensor(expected_squared, dtype=torch.float32, device="cuda").sqrt()
+    torch.testing.assert_close(norm, expected, equal_nan=True)
+    assert fused_batches == [[grad.data_ptr() for grad in fused_grads]]
 
 
 def test_transformer_layer_weights_released_before_final_callback(process_group_collection):
