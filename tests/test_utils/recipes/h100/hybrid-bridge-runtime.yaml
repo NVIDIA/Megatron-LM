@@ -1,0 +1,26 @@
+type: basic
+format_version: 1
+maintainers: [mcore]
+loggers: [stdout]
+spec:
+  name: "{test_case}_{environment}"
+  model: hybrid
+  build: mcore-pyt-{environment}
+  nodes: 1
+  gpus: 2
+  platforms: dgx_h100
+  artifacts: null
+  time_limit: 900
+  n_repeat: 1
+  script: |-
+    set -euo pipefail
+    cd /opt/megatron-lm
+    export UV_NO_SYNC=1
+    uv run --no-sync pytest -s \
+      tests/functional_tests/test_cases/hybrid/{test_case}/test_training.py \
+      --basetemp="{assets_dir}/hybrid-runtime"
+products:
+  - test_case: [hybrid_bridge_runtime]
+    products:
+      - environment: [dev]
+        scope: [mr-github]
