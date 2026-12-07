@@ -10,6 +10,13 @@ model's 163840-token vocabulary, as in Bridge. Model weights are not downloaded.
 Constructing a recipe reads the Hugging Face model config of moonshotai/Moonlight-16B-A3B
 at revision 476b36a473d4467f94469414bef6cee75c9c8172 (or its cached copy).
 
+MLM's scripts/run_recipe.py does not yet select the text forward step for these
+configs by default, so name it explicitly:
+
+    python -m torch.distributed.run --nproc-per-node=8 scripts/run_recipe.py \\
+        --recipe megatron.bridge.recipes.moonlight:moonlight_16b_pretrain_8gpu_h100_bf16_config \\
+        --forward-step megatron.training.forward_steps.llm_step:forward_step
+
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 
 Native configs carry no process environment. Bridge launches every recipe here with the
