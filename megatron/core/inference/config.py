@@ -18,7 +18,13 @@ if TYPE_CHECKING:
 
 
 class InferenceMetricsWriter(Protocol):
-    """Scalar logging interface with a separate inference step counter."""
+    """Scalar logging interface with a separate inference step counter.
+
+    ``log_inference`` is called synchronously from the engine's step loop, so it must
+    not block: implementations should hand metrics to a background queue or an
+    asynchronous SDK call and return immediately. Network round trips or disk I/O
+    here directly reduce inference throughput.
+    """
 
     def start_inference_logging(self) -> int:
         """Return the last inference step recorded before a restart."""
