@@ -10,6 +10,7 @@ import torch
 
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.distributed import param_and_grad_buffer as param_and_grad_buffer_module
 from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBuffer, partition_buckets
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer import TransformerConfig
@@ -995,12 +996,15 @@ def test_grad_shard_range_matches_optimizer(
     bucket_size: Optional[int], num_distributed_optimizer_instances: int
 ):
     """``get_grad_shard_range`` is the part of each param that the distributed optimizer of this
-    rank owns, and the union over the buffer's data-parallel group is the whole param."""
+    rank owns, and the union over the buffer's data-parallel group is the whole param.
+
+    The optimizer's ranges, the reduce-scatter output and the all-gather input are all this rank's
+    ``_ParamAndGradBucket.get_shard_range`` of each bucket."""
     Utils.initialize_model_parallel(
         num_distributed_optimizer_instances=num_distributed_optimizer_instances
     )
 
-    _, param_and_grad_buffer, _ = get_model_and_buffers(
+    _, param_and_grad_buffer, bucket_groups = get_model_and_buffers(
         input_dim=100,
         output_dim=100,
         num_layers=3,
@@ -1013,15 +1017,55 @@ def test_grad_shard_range_matches_optimizer(
         num_distributed_optimizer_instances=num_distributed_optimizer_instances,
     )
 
+    group = param_and_grad_buffer.data_parallel_group
+    shard_ranges = {
+        bucket.grad_data.data_ptr(): (bucket, bucket.get_shard_range(group.rank(), group.size()))
+        for bucket in param_and_grad_buffer.buckets
+    }
+
     owned = {}
-    for bucket_index in range(len(param_and_grad_buffer.buckets)):
+    for bucket_index, bucket in enumerate(param_and_grad_buffer.buckets):
+        shard_start, shard_end = bucket.get_shard_range(group.rank(), group.size())
         param_map = DistributedOptimizer._build_model_gbuf_range(
             param_and_grad_buffer, bucket_index
         )["param_map"]
         for param, param_ranges in param_map.items():
             owned[param] = (param_ranges["param"].start, param_ranges["param"].end)
+            in_bucket = param_ranges["gbuf_world_in_bucket"]
+            assert shard_start <= in_bucket.start < in_bucket.end <= shard_end
 
-    group = param_and_grad_buffer.data_parallel_group
+    # The reduce-scatter writes into, and the all-gather reads from, the same shard of each bucket.
+    with (
+        mock.patch.object(
+            param_and_grad_buffer_module,
+            "dist_reduce_scatter_func",
+            wraps=param_and_grad_buffer_module.dist_reduce_scatter_func,
+        ) as reduce_scatter,
+        mock.patch.object(
+            param_and_grad_buffer_module,
+            "dist_all_gather_func",
+            wraps=param_and_grad_buffer_module.dist_all_gather_func,
+        ) as all_gather_into_tensor,
+    ):
+        for bucket_group in bucket_groups:
+            bucket_group.finish_grad_sync()
+            bucket_group.start_param_sync()
+    assert reduce_scatter.call_count == len(param_and_grad_buffer.buckets)
+    assert all_gather_into_tensor.call_count == len(param_and_grad_buffer.buckets)
+    for call in reduce_scatter.call_args_list:
+        local_view, bucket_data = call.args[0], call.args[1]
+        bucket, (shard_start, shard_end) = shard_ranges[bucket_data.data_ptr()]
+        expected = bucket.grad_data[shard_start:shard_end]
+        assert local_view.data_ptr() == expected.data_ptr()
+        assert local_view.numel() == expected.numel()
+    for call in all_gather_into_tensor.call_args_list:
+        bucket_data, local_view = call.args[0], call.args[1]
+        bucket = next(b for b in param_and_grad_buffer.buckets if b.param_data is bucket_data)
+        shard_start, shard_end = bucket.get_shard_range(group.rank(), group.size())
+        expected = bucket.param_data[shard_start:shard_end]
+        assert local_view.data_ptr() == expected.data_ptr()
+        assert local_view.numel() == expected.numel()
+
     for param in param_and_grad_buffer.params:
         assert param_and_grad_buffer.get_grad_shard_range(param) == owned.get(param, (0, 0))
         assert param_and_grad_buffer.get_grad_shard_range_union(param, param.main_grad, group) == (
