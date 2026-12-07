@@ -20,7 +20,7 @@ from megatron.core.msc_utils import maybe_msc
 
 from . import ShardedTensor
 from .core import CheckpointingConfig, save_config
-from .dict_utils import merge
+from .dict_utils import merge, nested_values
 from .mapping import (
     CommonStateDict,
     ShardedObject,
@@ -28,7 +28,13 @@ from .mapping import (
     StateDict,
     apply_factory_merges,
 )
-from .state_dict_utils import load_preprocess, save_preprocess
+from .state_dict_utils import (
+    _elect_checkpoint_replicas,
+    _is_checkpoint_subgroup,
+    _set_checkpoint_replicas,
+    load_preprocess,
+    save_preprocess,
+)
 from .strategies.common import COMMON_STATE_FNAME, load_common
 from .strategies.torch import (
     TorchDistLoadShardedStrategy,
@@ -57,6 +63,16 @@ else:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_checkpoint_parallelization_group(checkpoint_group, parallelization_group):
+    """Keep fully parallel exchanges inside the checkpoint's rank domain."""
+    if checkpoint_group is None:
+        return
+    checkpoint_ranks = set(torch.distributed.get_process_group_ranks(checkpoint_group))
+    parallelization_ranks = set(torch.distributed.get_process_group_ranks(parallelization_group))
+    if not parallelization_ranks.issubset(checkpoint_ranks):
+        raise ValueError('Fully parallel group must be contained in the checkpoint process group')
 
 
 def get_default_load_sharded_strategy(checkpoint_dir: str | Path | None = None):
@@ -126,9 +142,27 @@ def load(
             the loaded state dict is returned. If `strict` flag was set to
     """
 
+    from .strategies.fully_parallel import FullyParallelLoadStrategyWrapper
+
+    if isinstance(sharded_strategy, FullyParallelLoadStrategyWrapper):
+        configured_group = sharded_strategy.checkpoint_process_group
+        if (
+            process_group is not None
+            and configured_group is not None
+            and configured_group is not process_group
+        ):
+            raise ValueError("Load strategy uses a different checkpoint process group")
+        if process_group is None:
+            process_group = configured_group
+        else:
+            sharded_strategy.checkpoint_process_group = process_group
+        _validate_checkpoint_parallelization_group(
+            process_group, sharded_strategy.parallelization_group
+        )
+
     verify_checkpoint(checkpoint_dir)
     if verify_integrity:
-        verify_integrity_manifest(checkpoint_dir)
+        verify_integrity_manifest(checkpoint_dir, process_group=process_group)
     if sharded_strategy is None:
         sharded_strategy = TorchDistLoadShardedStrategy()
 
@@ -179,10 +213,28 @@ def load(
         ckpt_sharded_metadata = {
             k: v for k, v in ckpt_sharded_metadata.items() if v.key != 'common_state'
         }
-    if validate_access_integrity or StrictHandling.requires_global_app_metadata(strict):
+    subgroup = _is_checkpoint_subgroup(process_group)
+    parallel_domain_load = subgroup and isinstance(
+        sharded_strategy, FullyParallelLoadStrategyWrapper
+    )
+    if (
+        validate_access_integrity
+        or parallel_domain_load
+        or StrictHandling.requires_global_app_metadata(strict)
+    ):
         local_metadata, global_metadata = determine_global_metadata(
             sharded_state_dict, process_group=process_group
         )
+        if subgroup and (validate_access_integrity or parallel_domain_load):
+            readers = _elect_checkpoint_replicas(global_metadata)
+            if parallel_domain_load:
+                # The wrapper reassigns tensors but uses these replica IDs to
+                # select which ranks read and exchange sharded objects.
+                _set_checkpoint_replicas(
+                    nested_values(sharded_state_dict),
+                    readers,
+                    torch.distributed.get_rank(process_group),
+                )
 
     sharded_state_dict, missing_keys, unexpected_keys = validate_integrity_and_strict_load(
         sharded_state_dict,
@@ -191,6 +243,7 @@ def load(
         local_metadata,
         global_metadata,
         ckpt_sharded_metadata,
+        process_group=process_group,
     )
 
     loaded_state_dict = sharded_strategy.load(sharded_state_dict, checkpoint_dir)
@@ -372,6 +425,7 @@ def save(
     ] = None,
     content_metadata: Optional[dict] = None,
     verify_integrity: bool = False,
+    process_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> Optional[AsyncRequest]:
     """Saving entrypoint.
 
@@ -408,7 +462,8 @@ def save(
         async_sharded_save (bool, optional): if True, for the sharded state dict part
             an async save implementation will be called, with the AsyncRequest
             being returned to the caller. Note that it is the caller responsibility to
-            actually schedule the async save. Defaults to False.
+            actually schedule the async save. Subgroup saves are not supported
+            because NVRx finalization uses WORLD collectives. Defaults to False.
         preprocess_common_before_consistancy_check (Callable[[CommonStateDict], StateDict], None):
             A callable function that will preprocess the common state dict (i.e can be used  to
             remove keys that we expect to be different in the state dict). The function must not
@@ -420,6 +475,9 @@ def save(
             later be verified on load with `load(..., verify_integrity=True)`.
             Adds I/O overhead proportional to the total checkpoint size (one extra
             read pass over all files on rank 0).
+        process_group (ProcessGroup, optional): ranks that collectively write one
+            complete checkpoint. Defaults to the global process group.
+            A subgroup elects one writer per shard from its own members.
 
     Returns:
         AsyncRequest (optional): if `async_sharded_save` is True, returns
@@ -428,26 +486,54 @@ def save(
     """
     from .strategies.fully_parallel import FullyParallelSaveStrategyWrapper
 
-    if torch.distributed.get_rank() == 0:
-        checkpoint_dir_path = maybe_msc.Path(str(checkpoint_dir))
-
-        if next(checkpoint_dir_path.iterdir(), None) is not None:
-            # Don't throw exception here since this could cause a cascade of failures
-            # without human intervention in cases where multiple jobs are queued up.
-            if torch.distributed.get_rank() == 0:
-                logger.warning("Overwriting old incomplete / corrupted checkpoint...")
-
     if not (
         isinstance(sharded_strategy, TorchDistSaveShardedStrategy)
         or isinstance(sharded_strategy, FullyParallelSaveStrategyWrapper)
     ):
         sharded_strategy = TorchDistSaveShardedStrategy()
 
+    base_strategy = (
+        sharded_strategy.base_strategy
+        if isinstance(sharded_strategy, FullyParallelSaveStrategyWrapper)
+        else sharded_strategy
+    )
+    if process_group is not None:
+        if (
+            base_strategy.process_group is not None
+            and base_strategy.process_group is not process_group
+        ):
+            raise ValueError("Save strategy uses a different checkpoint process group")
+        base_strategy.process_group = process_group
+    else:
+        process_group = base_strategy.process_group
+    if isinstance(sharded_strategy, FullyParallelSaveStrategyWrapper):
+        _validate_checkpoint_parallelization_group(
+            process_group, sharded_strategy.parallelization_group
+        )
+    # NVRx passes the subgroup through planning, but AsyncRequest finalization
+    # still synchronizes on WORLD. Avoid a hang when checkpoint domains advance
+    # independently until NVRx supports subgroup-scoped async requests.
+    if async_sharded_save and _is_checkpoint_subgroup(process_group):
+        raise NotImplementedError(
+            'Asynchronous torch_dist checkpointing with a subgroup is unsupported: '
+            'NVRx AsyncRequest finalization uses WORLD collectives.'
+        )
+
+    if torch.distributed.get_rank(group=process_group) == 0:
+        checkpoint_dir_path = maybe_msc.Path(str(checkpoint_dir))
+        if next(checkpoint_dir_path.iterdir(), None) is not None:
+            # Don't throw exception here since this could cause a cascade of failures
+            # without human intervention in cases where multiple jobs are queued up.
+            logger.warning("Overwriting old incomplete / corrupted checkpoint...")
+
     if content_metadata is not None:
         sharded_state_dict[_CONTENT_METADATA_KEY] = content_metadata
 
     sharded_state_dict, state_dict = save_preprocess(
-        sharded_state_dict, validate_access_integrity, preprocess_common_before_consistancy_check
+        sharded_state_dict,
+        validate_access_integrity,
+        preprocess_common_before_consistancy_check,
+        process_group=process_group,
     )
 
     sharded_state_dict["common_state"] = ShardedObject(
@@ -455,21 +541,21 @@ def save(
         data=state_dict,
         global_shape=(1,),
         global_offset=(0,),
-        replica_id=torch.distributed.get_rank(),
+        replica_id=torch.distributed.get_rank(group=process_group),
     )
 
     def metadata_finalize_fn():
-        if torch.distributed.get_rank() == 0:
+        if torch.distributed.get_rank(group=process_group) == 0:
             save_config(
                 CheckpointingConfig(sharded_strategy.backend, sharded_strategy.version),
                 checkpoint_dir,
             )
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=process_group)
 
     def integrity_finalize_fn():
-        if torch.distributed.get_rank() == 0:
+        if torch.distributed.get_rank(group=process_group) == 0:
             save_integrity_manifest(checkpoint_dir)
-        torch.distributed.barrier()
+        torch.distributed.barrier(group=process_group)
 
     if not async_sharded_save:
         sharded_strategy.save(sharded_state_dict, checkpoint_dir)
