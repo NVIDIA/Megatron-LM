@@ -589,7 +589,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             extra_kwargs = dict(core_attention_extra_kwargs)
             for name, kwarg_value in zip(tensor_kwarg_names, tensor_kwarg_values):
                 extra_kwargs[name] = kwarg_value
-            output_ = self._run_core_attention(
+            output_ = apply_module(self.core_attention)(
                 query,
                 key,
                 value,
@@ -610,29 +610,6 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         hidden_states = tensor_parallel.checkpoint(custom_forward, False, *checkpoint_inputs)
 
         return hidden_states
-
-    def _run_core_attention(
-        self,
-        query,
-        key,
-        value,
-        attention_mask,
-        attn_mask_type=None,
-        attention_bias=None,
-        packed_seq_params=None,
-        **extra_kwargs,
-    ):
-        """Run the configured core attention module."""
-        return apply_module(self.core_attention)(
-            query,
-            key,
-            value,
-            attention_mask,
-            attn_mask_type=attn_mask_type,
-            attention_bias=attention_bias,
-            packed_seq_params=packed_seq_params,
-            **extra_kwargs,
-        )
 
     def _allocate_memory(self, inference_max_sequence_length, batch_size, dim, dtype):
         """Allocate memory to store kv cache during inference."""
