@@ -351,7 +351,9 @@ class InferenceStateHandoffMixin:
         tp_size = get_pg_size(self.pg_collection.tp)
         tp_rank = get_pg_rank(self.pg_collection.tp)
 
-        # Compute this PP rank's global attention- and SSM-layer ranges.
+        # Compute this PP rank's global attention- and SSM-layer ranges. A stage without
+        # KV-cache layers reports 0 and owns an empty range, though its buffer keeps a
+        # placeholder plane.
         pp_size = get_pg_size(self.pg_collection.pp)
         pp_rank = get_pg_rank(self.pg_collection.pp)
         local_num_layers = self.context.num_attention_layers
@@ -1112,7 +1114,8 @@ class InferenceStateHandoffMixin:
         allocated_blocks = [int(block) for block in allocated_blocks_tensor.tolist()]
         imported_blocks = allocated_blocks[:num_blocks_to_import]
         continuation_blocks = allocated_blocks[num_blocks_to_import:]
-        self.context._initialize_mha_value_pages(continuation_blocks)
+        # The transfer writes the imported blocks; only the decode continuation needs zeroing.
+        self.context._queue_kv_page_zeroing(continuation_blocks)
         local_blocks = cached_blocks + imported_blocks
         owned_blocks_tensor = torch.tensor(
             local_blocks + continuation_blocks, dtype=torch.int32, device="cpu"
