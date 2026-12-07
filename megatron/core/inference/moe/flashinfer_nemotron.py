@@ -46,7 +46,7 @@ def supports_flashinfer_nemotron(config):
     if not callable(getattr(nemotron_mxfp8, "refit_nemotron_mxfp8_weights", None)):
         warnings.warn(
             "This FlashInfer installation lacks Nemotron MXFP8 refit support. "
-            "Refit is targeted for an upcoming FlashInfer release (#10411). "
+            "Refit requires the API introduced in FlashInfer 0.7.7rc2 (#10411). "
             "Using the existing FlashInfer backend.",
             stacklevel=2,
         )

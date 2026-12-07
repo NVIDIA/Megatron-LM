@@ -517,6 +517,16 @@ def _shard_transformer_config(
     return shard_config
 
 
+def _quantize_vlm_experts(model, backend):
+    """Keep Transformer Engine weights in vision and projection layers."""
+    from megatron.core.inference.quantization.utils import quantize_model_to_mxfp8
+    from megatron.core.transformer.moe.experts import InferenceGroupedMLP
+
+    for layer in model.modules():
+        if isinstance(layer, InferenceGroupedMLP):
+            quantize_model_to_mxfp8(layer, backend=backend)
+
+
 def get_model(
     is_vlm: bool,
     pg_collection: Optional[ProcessGroupCollection] = None,
@@ -592,5 +602,9 @@ def get_model(
         )
 
         backend = resolve_mxfp8_backend(args.inference_grouped_gemm_backend)
-        quantize_model_to_mxfp8(unwrap_model(model), backend=backend)
+        core = unwrap_model(model)
+        if is_vlm:
+            _quantize_vlm_experts(core, backend)
+        else:
+            quantize_model_to_mxfp8(core, backend=backend)
     return model

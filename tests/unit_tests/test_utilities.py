@@ -1,5 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import gc
 import os
+import sys
 from argparse import Namespace
 from contextlib import contextmanager
 from datetime import timedelta
@@ -26,6 +28,14 @@ try:
     from transformer_engine.pytorch import distributed as te_distributed
 except ImportError:
     te_distributed = None
+
+try:
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+except ImportError:
+    try:
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+    except ImportError:
+        FP8GlobalStateManager = None
 
 _NVTE_ATTN_ENV_VARS = (
     'NVTE_FLASH_ATTN',
@@ -187,6 +197,87 @@ def restore_process_state(state):
         te_distributed._ALL_ACTIVE_RNG_STATES = state["te_rng_states"]
 
 
+@contextmanager
+def frozen_heap():
+    """Leave every object that exists now out of the garbage collector's scans until exit.
+
+    A test package's first test finds the heap holding what the process imported (megatron, TE,
+    FLA, transformers), which lives as long as the process. A full gc.collect() walks all of it,
+    about 0.45 s per call in an inference test process, and engine tests collect several times
+    per test. Frozen, those objects stay alive and reachable; collections just skip them. Before
+    PyTorch 2.9, a CUDA graph capture that freezes the heap itself thaws this freeze when it ends.
+    """
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+
+
+def _registered_process_groups():
+    """The process groups torch still holds.
+
+    A test may destroy groups itself, by walking this map or by destroying the default group,
+    which destroys them all; those groups are no longer here and can't be destroyed again.
+    """
+    return torch.distributed.distributed_c10d._world.pg_map
+
+
+def _release_cuda_graphs():
+    """CUDA graphs, whose captured collectives run on the groups: the layer and inference graphs
+    (reset_cuda_graph_global_state) and the full-iteration graphs FullCudaGraphWrapper keeps on
+    its class, which the layer graphs' teardown does not reach."""
+    reset_cuda_graph_global_state()
+    full_cuda_graph = sys.modules.get("megatron.core.full_cuda_graph")
+    if full_cuda_graph is not None:
+        wrapper = full_cuda_graph.FullCudaGraphWrapper
+        if any(graph is not None for graph in wrapper.cuda_graph.values()):
+            # reset_cuda_graph reads and writes only class state.
+            wrapper.reset_cuda_graph(None)
+
+
+def _release_moe_all_to_all_buffers():
+    """The MoE all-to-all buffers bound to an expert-parallel group (fused_a2a). DeepEP's two
+    buffers are rebuilt when the group changes, which would free the old one after its group is
+    destroyed; HybridEP's is reused whatever group it was built on."""
+    fused_a2a = sys.modules.get("megatron.core.transformer.moe.fused_a2a")
+    if fused_a2a is not None:
+        fused_a2a._buffer = None
+        fused_a2a._elastic_buffer = None
+        fused_a2a.reset_hybrid_ep_buffer()
+
+
+def _release_generalized_tensor_parallel_state():
+    """GTP's process-wide weight-gradient state (reset_gtp_state): the parameters whose
+    accumulated weight gradients wait for a reduce-scatter on their group, and the prefetch-chain
+    and wgrad-ring state. A later test's gradient fence would otherwise flush an earlier test's
+    pending parameters on that test's group."""
+    gtp = sys.modules.get("megatron.core.tensor_parallel.generalized_tensor_parallelism")
+    if gtp is not None:
+        gtp.reset_gtp_state()
+
+
+def _release_gtp_symmetric_memory_pools():
+    """The GTP symmetric-memory pools, registered on their groups by group name."""
+    gtp_symmetric_memory = sys.modules.get("megatron.core.tensor_parallel.gtp_symmetric_memory")
+    if gtp_symmetric_memory is not None:
+        gtp_symmetric_memory.deregister_and_clear_gtp_symm_pools()
+
+
+# Process-wide state built on model-parallel NCCL groups that would outlive the test that made
+# it. Utils.release_model_parallel runs each entry while the groups are still alive, before they
+# are destroyed when the test ends; CUDA graphs go first, since their captures can use the
+# others. parallel_state's own teardown already releases the NCCL EP context, MoonEP's windows
+# and the symmetric-memory manager. New state of this kind registers here.
+PROCESS_GROUP_STATE_RELEASERS = [
+    _release_cuda_graphs,
+    _release_moe_all_to_all_buffers,
+    # The pools are deregistered while the GTP state's wgrad rings, allocated from them, are alive.
+    _release_gtp_symmetric_memory_pools,
+    _release_generalized_tensor_parallel_state,
+]
+
+
 def reset_transient_process_state():
     """Drop the lazily built caches no later test may inherit."""
     reset_cuda_graph_global_state()
@@ -289,11 +380,18 @@ class Utils:
     # tests never use Gloo groups can turn it off in its conftest.py: each group costs a
     # TCP rendezvous to create and a blocking teardown to destroy.
     create_gloo_process_groups = True
-    # Whether destroy_model_parallel also destroys the NCCL groups model-parallel init created.
-    # parallel_state drops its references but torch keeps every group registered until
-    # destroy_process_group(), which then spends ~27 ms on each: 14-35 s at the end of a
-    # multi-rank test process. Destroying a test's groups when it tears down costs less.
+    # Whether the NCCL groups model-parallel init created are destroyed once their test ends.
+    # parallel_state drops its references, but torch keeps every group, and the threads it
+    # starts, until destroy_process_group(). A test process that initializes model parallelism
+    # in thousands of tests would hold thousands of groups and run out of threads ("Process
+    # group watchdog thread terminated with exception: Resource temporarily unavailable").
+    # destroy_model_parallel and a re-initialization release the groups, and they are destroyed
+    # when the test ends: a test may still use objects built on them after a re-initialization,
+    # such as a checkpoint's device mesh. The root conftest.py turns this on for each test under
+    # DESTROY_NCCL_GROUPS_PATHS, unless its class sets keep_nccl_process_groups.
     destroy_nccl_process_groups = False
+    # NCCL groups released during the current test, destroyed when it ends.
+    released_nccl_groups = []
 
     @staticmethod
     def initialize_distributed():
@@ -380,13 +478,42 @@ class Utils:
         except Exception:
             Utils.inited = False
             return
-        if Utils.destroy_nccl_process_groups:
-            for group in ps._global_process_group_list or ():
-                if group is not None and torch.distributed.get_backend(group) == "nccl":
-                    torch.distributed.destroy_process_group(group)
-        ps.destroy_model_parallel()
+        Utils.release_model_parallel()
         Utils.inited = False
         torch.cuda.memory.empty_cache()
+
+    @staticmethod
+    def release_model_parallel():
+        """Tear down parallel_state and keep its NCCL groups for destroy_released_process_groups.
+
+        What is built on the groups is released while they are alive: the state registered in
+        PROCESS_GROUP_STATE_RELEASERS, then parallel_state's own (the NCCL EP context, MoonEP's and
+        the symmetric-memory manager's windows, and the Gloo groups it destroys). parallel_state
+        never destroys an NCCL group.
+        """
+        if Utils.destroy_nccl_process_groups and torch.distributed.is_initialized():
+            for release in PROCESS_GROUP_STATE_RELEASERS:
+                release()
+            registered = _registered_process_groups()
+            Utils.released_nccl_groups.extend(
+                group
+                for group in ps._global_process_group_list or ()
+                if group in registered and torch.distributed.get_backend(group) == "nccl"
+            )
+        ps.destroy_model_parallel()
+
+    @staticmethod
+    def destroy_released_process_groups():
+        """Destroy the NCCL groups released during the test that just ended."""
+        groups, Utils.released_nccl_groups = Utils.released_nccl_groups, []
+        registered = _registered_process_groups()
+        for group in groups:
+            if group in registered:
+                torch.distributed.destroy_process_group(group)
+        if groups and FP8GlobalStateManager is not None:
+            # TE keeps each FP8 autocast's amax-reduction group and reduces over all of them at
+            # the next autocast exit, which would reach the destroyed groups.
+            FP8GlobalStateManager.reset()
 
     @staticmethod
     def initialize_model_parallel(
@@ -406,7 +533,7 @@ class Utils:
             # by peer", and the ranks fall out of step.
             torch.cuda.synchronize()
             torch.distributed.barrier()
-        ps.destroy_model_parallel()
+        Utils.release_model_parallel()
         Utils.initialize_distributed()
         kwargs.setdefault("create_gloo_process_groups", Utils.create_gloo_process_groups)
         ag_groups = ps.initialize_model_parallel(

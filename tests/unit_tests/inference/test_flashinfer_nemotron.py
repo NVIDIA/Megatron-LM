@@ -48,7 +48,42 @@ def test_nemotron_dispatch_requires_refit(monkeypatch):
         activation_func_tanh_clamp_scale=16.0,
         inference_flashinfer_mxfp8_token_capacity=None,
     )
-    with pytest.warns(UserWarning, match="upcoming FlashInfer release"):
+    with pytest.warns(UserWarning, match="FlashInfer 0.7.7rc2"):
         assert not supports_flashinfer_nemotron(config)
     api.refit_nemotron_mxfp8_weights = lambda: None
     assert supports_flashinfer_nemotron(config)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="MXFP8 parameter storage requires Blackwell",
+)
+def test_nemotron_vlm_expert_conversion():
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    from examples.inference.advanced.vlm_dynamic_inference import _quantize_vlm_experts
+    from megatron.core.inference.moe.fused_moe import _mxfp8_grouped_mm
+    from megatron.core.transformer.moe.experts import InferenceGroupedMLP
+
+    quantize = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    identity = torch.eye(128, dtype=torch.bfloat16, device="cuda")
+    model = torch.nn.Module()
+    model.vision = torch.nn.Sequential(*(torch.nn.Linear(128, 128, bias=False) for _ in range(2)))
+    for linear in model.vision:
+        linear.weight = torch.nn.Parameter(quantize(identity), requires_grad=False)
+    model.experts = InferenceGroupedMLP.__new__(InferenceGroupedMLP)
+    torch.nn.Module.__init__(model.experts)
+    model.experts.num_local_experts = 1
+    model.experts.linear_fc1 = torch.nn.Module()
+    model.experts.linear_fc1.weight0 = torch.nn.Parameter(
+        quantize(2 * identity), requires_grad=False
+    )
+
+    _quantize_vlm_experts(model, "triton")
+    activations = MXFP8Tensor.from_bf16(model.vision(identity), backend="triton")
+    weight = model.experts._stack_mxfp8_linear_weight("linear_fc1", "triton")
+    offsets = torch.tensor([128], device="cuda", dtype=torch.int32)
+    torch.testing.assert_close(
+        _mxfp8_grouped_mm(activations, weight, offsets), 2 * identity, rtol=0, atol=0
+    )

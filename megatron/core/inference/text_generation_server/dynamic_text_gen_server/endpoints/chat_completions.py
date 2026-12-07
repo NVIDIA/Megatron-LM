@@ -28,10 +28,13 @@ from megatron.core.inference.inference_request import (
     PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
     prepare_multimodal_data,
 )
-from megatron.core.inference.utils import detokenize_tokens, model_eos_token_ids
+from megatron.core.inference.utils import model_eos_token_ids
 from megatron.core.tokenizers.text.parsers import PARSER_MAPPING
 
-from ..incremental_detokenizer import HuggingFaceFastIncrementalDetokenizer
+from ..incremental_detokenizer import (
+    HuggingFaceFastIncrementalDetokenizer,
+    detokenize_generated_tokens,
+)
 from ..openai_streaming import (
     StreamingChatParser,
     json_safe_logprobs,
@@ -50,6 +53,7 @@ from .common import (
     run_inference,
     sampling_params_for_choice,
     submit_requests,
+    submit_streaming_requests,
     unwrap_batch,
     validate_offload_params,
 )
@@ -1178,7 +1182,9 @@ def _chat_logprobs_content(result, tokenizer):
     return content
 
 
-def format_chat_response(batch_results, sampling_params, tokenizer, options, *, parsers, verbose):
+def format_chat_response(
+    batch_results, prompt_tokens, sampling_params, tokenizer, options, *, parsers, verbose
+):
     """Build the OpenAI chat-completion body from the finished replies.
 
     `finish_reason` follows vLLM: "length" at the token limit,
@@ -1191,10 +1197,11 @@ def format_chat_response(batch_results, sampling_params, tokenizer, options, *, 
     prompt_tokens_counts = []
     cached_tokens_counts = []
     for request_idx, result in enumerate(results):
-        text_output = detokenize_tokens(
+        text_output = detokenize_generated_tokens(
             tokenizer,
+            prompt_tokens,
             result["generated_tokens"],
-            remove_EOD=not sampling_params.detokenize_stop_sequence,
+            remove_eos=not sampling_params.detokenize_stop_sequence,
         )
         prompt_len = reply_prompt_length(result)
         prompt_tokens_counts.append(prompt_len)
@@ -1271,7 +1278,9 @@ def format_chat_response(batch_results, sampling_params, tokenizer, options, *, 
             )
         total_completion_tokens += len(result["generated_tokens"])
 
-    usage = build_usage(prompt_tokens_counts, total_completion_tokens, cached_tokens_counts)
+    usage = build_usage(
+        prompt_tokens_counts, total_completion_tokens, cached_tokens_counts, shared_prompt=True
+    )
     return build_response(response_uid, "chat.completion", choices, usage, response_metadata)
 
 
@@ -1300,23 +1309,33 @@ try:
         multi_modal_data,
         offload_params,
     ):
-        """SSE response streaming `n` choices of one prompt; 400 when cannot stream."""
+        """SSE response streaming `n` choices of one prompt; 400 when cannot stream, 500 when a
+        submission fails."""
         # Streaming currently supports only Hugging Face fast tokenizers.
         try:
             incremental_detokenizers = [
-                HuggingFaceFastIncrementalDetokenizer(tokenizer, prompt_tokens) for _ in range(n)
+                HuggingFaceFastIncrementalDetokenizer(
+                    tokenizer,
+                    prompt_tokens,
+                    remove_eos=not sampling_params.detokenize_stop_sequence,
+                )
+                for _ in range(n)
             ]
         except ValueError as error:
             return Response(str(error), status=400)
-        streams = [
-            client.add_request_streaming(
-                prompt_tokens,
-                sampling_params_for_choice(sampling_params, index),
+        try:
+            streams = submit_streaming_requests(
+                client,
+                (
+                    (prompt_tokens, sampling_params_for_choice(sampling_params, index))
+                    for index in range(n)
+                ),
                 multi_modal_data=multi_modal_data,
                 offload_params=offload_params,
             )
-            for index in range(n)
-        ]
+        except Exception as error:
+            logger.error(f"Error submitting request: {error}")
+            return Response(f"Error submitting request: {error}", status=500)
         response = Response(
             openai_stream(
                 streams,
@@ -1342,6 +1361,8 @@ try:
         prompt_config = current_app.config['multimodal_prompt_config']
 
         req = await request.get_json()
+        if not isinstance(req, dict):
+            return Response("Invalid or missing JSON body", status=400)
         offload_params = req.get("offload_params")
         offload_params_error = validate_offload_params(offload_params)
         if offload_params_error is not None:
@@ -1424,6 +1445,8 @@ try:
                 return_prompt_tokens=options.return_tokenized_data or options.return_raw_text,
             )
             n = extras["n"]  # Number of choices to generate
+            if n < 1:
+                return Response("'n' must be at least 1", status=400)
             prompt_tokens = _apply_bos_policy(
                 prompt_tokens, tokenizer, sampling_params.add_BOS, offload_params
             )
@@ -1482,6 +1505,7 @@ try:
         # --- 5. Format OpenAI Response ---
         response = format_chat_response(
             batch_results,
+            prompt_tokens,
             sampling_params,
             tokenizer,
             options,
