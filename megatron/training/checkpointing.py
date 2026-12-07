@@ -1987,13 +1987,14 @@ def generate_state_dict(
                 )
             )
         else:  # torch, torch_dcp, fsdp_dtensor
-            model_sd = model[i].state_dict_for_save_checkpoint()
-            if (
+            use_mfsdp_v2 = (
                 isinstance(cfg, PretrainConfigContainer)
                 and cfg.ddp.use_megatron_fsdp
                 and cfg.ddp.megatron_fsdp_version == 2
-            ):
-                wrap_checkpoint_state(model[i], model_sd)
+            )
+            model_sd = model[i].state_dict_for_save_checkpoint(keep_vars=use_mfsdp_v2)
+            if use_mfsdp_v2:
+                wrap_checkpoint_state(model_sd)
 
         state_dict[key] = model_sd
 
