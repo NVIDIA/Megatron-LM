@@ -150,7 +150,8 @@ def prepare_native_config(cfg: Any) -> None:
     save, load = offline.teacher_save, offline.student_load
     if save is not None and save.corpus_source:
         save.inputs = True
-        cfg.data.dataset.split = "100,0,0"
+        if cfg.data.dataset is not None:
+            cfg.data.dataset.split = "100,0,0"
         global_batch_size = cfg.train.global_batch_size or cfg._resolve_batch_sizes()[0]
         cfg.train.train_iters = (1 << 40) // global_batch_size
     if load is not None and load.corpus_blend:

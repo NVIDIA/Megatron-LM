@@ -49,7 +49,7 @@ def forward_step(data_iterator, model, return_schedule_plan=False, *, loss_func)
     # its sequence layout may differ from the replay training cache's contract.
     replay_training = replay and model.training
     options = {}
-    if paired_dump or replay_training:
+    if (paired_dump and model.training) or replay_training:
         from megatron.training.distillation.v3_runtime import on_tp0_batch
 
         options["_tp0_batch_transform"] = partial(
@@ -59,7 +59,7 @@ def forward_step(data_iterator, model, return_schedule_plan=False, *, loss_func)
         from megatron.training.distillation.v3_runtime import replay_batch_options
 
         options["_batch_options"] = replay_batch_options()
-    elif not model.training:
+    elif not model.training and cfg.data.dataset is not None:
         options["_batch_options"] = {
             "seq_length": get_dataset_input_length(cfg.data.dataset),
             "micro_batch_size": cfg.validation.eval_micro_batch_size or cfg.train.micro_batch_size,

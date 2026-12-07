@@ -55,6 +55,18 @@ def test_legacy_gpt_keeps_its_fixed_zigzag_map():
     assert options["hybrid_padded_zigzag"] is False
 
 
+class _FakeProcessGroup:
+    def __init__(self, ranks: list[int], rank: int):
+        self._ranks = list(ranks)
+        self._rank = rank
+
+    def size(self) -> int:
+        return len(self._ranks)
+
+    def rank(self) -> int:
+        return self._rank
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("linear", ["contiguous", "zigzag"])
 @pytest.mark.parametrize("inter_document", [False, True])
@@ -63,8 +75,16 @@ def test_native_packed_target_maps_match_core_batch_views(
 ):
     # The middle segment needs padding in zigzag. Compare actual Core input
     # partitioning to the canonical indices used to gather teacher and student targets.
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: rank)
+    cp_group = _FakeProcessGroup([0, 2], rank)
+    tp_group = _FakeProcessGroup([0, 1] if rank == 0 else [2, 3], 0)
+    tp_cp_group = _FakeProcessGroup([0, 1, 2, 3], rank * 2)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda g: list(g._ranks))
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda group=None: group.size() if group else 4
+    )
+    monkeypatch.setattr(
+        torch.distributed, "get_rank", lambda group=None: group.rank() if group else rank * 2
+    )
     attention = "contiguous" if linear == "zigzag" else "zigzag"
     args = _options(linear=linear, attention=attention, inter_document=inter_document)
     boundaries = torch.tensor([[0, 3, 12]], dtype=torch.int32)
@@ -79,10 +99,11 @@ def test_native_packed_target_maps_match_core_batch_views(
         boundary_layout=linear,
         additional_layouts=[attention],
         dynamic_cp=False,
-        cp_group=object(),
+        cp_group=cp_group,
         use_per_sequence_balancing=inter_document,
         sequence_parallel=True,
-        tp_group=SimpleNamespace(size=lambda: 2),
+        tp_group=tp_group,
+        tp_cp_group=tp_cp_group,
         tokens_per_sample=12,
     )
     mapping = token_map(

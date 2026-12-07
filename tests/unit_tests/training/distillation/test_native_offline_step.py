@@ -295,3 +295,65 @@ def test_native_api_rejects_offline_vlm_before_launch(run_config, monkeypatch):
     with pytest.raises(ValueError, match="not VLMs"):
         api.pretrain(run_config, offline_kd_step.forward_step)
     loop.assert_not_called()
+
+
+def test_teacher_validation_skips_tp0_capture_and_handles_missing_dataset(run_config, monkeypatch):
+    cfg = run_config
+    cfg.offline_distillation = OfflineDistillationConfig(
+        teacher_save=LogitsSaveConfig(directory="cache", inputs=True)
+    )
+    cfg.data.dataset = None
+    monkeypatch.setattr(offline_kd_step, "get_run_config", lambda: cfg)
+    shared = MagicMock(return_value=(object(), object()))
+    monkeypatch.setattr(llm_step, "forward_step", shared)
+    offline_kd_step.forward_step(None, SimpleNamespace(training=False), loss_func=object())
+    assert "_tp0_batch_transform" not in shared.call_args.kwargs
+    assert "_batch_options" not in shared.call_args.kwargs
+
+
+def test_native_api_validates_before_building_step_and_preserves_bound_loss(
+    run_config, monkeypatch
+):
+    cfg = run_config
+    cfg.offline_distillation = OfflineDistillationConfig(
+        student_load=LogitsLoadConfig(directory="cache", inputs=True)
+    )
+    cfg.data.dataset = None
+    events = []
+    monkeypatch.setattr(cfg, "validate", lambda: events.append("validate"))
+    monkeypatch.setattr(api, "set_run_config", lambda config: None)
+    loop = MagicMock()
+    monkeypatch.setattr(api, "pretrain_loop", loop)
+    monkeypatch.setattr(
+        offline_kd_step, "build_loss_func", lambda config: events.append("build_loss") or "built"
+    )
+
+    api.pretrain(cfg, llm_step.forward_step)
+    assert events == ["validate", "build_loss"]
+
+    events.clear()
+    custom_loss = object()
+    custom_step = partial(offline_kd_step.forward_step, loss_func=custom_loss)
+    api.pretrain(cfg, custom_step)
+    assert events == ["validate"]
+    assert loop.call_args.args[3] is custom_step
+
+
+def test_v3_validation_config_preserves_gpt_dataset_isinstance():
+    from megatron.training.distillation.v3_datasets import _ValidationConfig
+
+    source = GPTDatasetConfig(
+        random_seed=1234,
+        sequence_length=16,
+        reset_position_ids=False,
+        reset_attention_mask=False,
+        eod_mask_loss=False,
+        fast_cache_load=True,
+        path_to_cache="/cache",
+        blend_per_split=[(["/train"], None), (["/valid"], None), None],
+    )
+    view = _ValidationConfig(source)
+    assert isinstance(view, GPTDatasetConfig)
+    assert view.fast_cache_load is True
+    assert view.blend_per_split == [None, (["/valid"], None), None]
+    assert source.blend_per_split[0] == (["/train"], None)

@@ -460,6 +460,12 @@ def check_checkpoint_args(
                     f"({current})."
                 )
         _compare('seq_length', config_section='model')
+        if args is None:
+            _compare(
+                'max_seq_length_per_sample',
+                old_arg_name='seq_length',
+                config_section='model.transformer',
+            )
     if get_checkpoint_version() < 3.0:
         _compare('tensor_model_parallel_size', old_arg_name='model_parallel_size', config_section='model.transformer')
     if get_checkpoint_version() >= 3.0 and not use_dist_ckpt:

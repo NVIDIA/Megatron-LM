@@ -174,3 +174,16 @@ def test_native_v3_validation_width_is_independent(native_cfg, monkeypatch, data
     assert cfg.data.dataset.sequence_length == 8
     if dataset_class is SFTDatasetConfig:
         assert cfg.data.dataset.packed_sequence_length == 8
+
+
+def test_prepare_native_config_handles_missing_dataset(native_cfg):
+    cfg = native_cfg
+    cfg.train.freeze_all_layers = True
+    cfg.data.dataset = None
+    cfg.offline_distillation = OfflineDistillationConfig(
+        teacher_save=LogitsSaveConfig(directory="/corpus", corpus_source="web")
+    )
+    prepare_native_config(cfg)
+    assert cfg.offline_distillation.teacher_save.inputs
+    with pytest.raises(ValueError, match="data.dataset"):
+        validate_native_config(cfg)

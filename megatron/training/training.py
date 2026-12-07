@@ -1774,6 +1774,11 @@ def pretrain(
     # tracing systems are independent.
     app_metrics['app_build_dataiters_start_time'] = one_logger_utils.get_timestamp_in_ms()
     timers('train/valid/test-data-iterators-setup', log_level=0).start(barrier=True)
+    offline = cfg_container.offline_distillation
+    if offline is not None and offline.student_load is not None and offline.student_load.paired_inputs:
+        from megatron.training.distillation.v3_runtime import initialize_replay
+
+        initialize_replay(args)  # Collective: establish layout before filtering loader ranks.
     if next_train_iterator is None or train_valid_test_dataset_provider is not None:
         with _otel_managed_span(
             'data_loading', 'megatron.startup.dataloader', is_goodput_span=True
@@ -1814,12 +1819,6 @@ def pretrain(
         # The flags follow the hooks: train when there are iterations, validate only when
         # the caller supplied run_eval (no data exists for the default one), never test.
         backfill_consumed_samples_from_iteration()
-
-    offline = cfg.offline_distillation
-    if offline is not None and offline.student_load is not None and offline.student_load.paired_inputs:
-        from megatron.training.distillation.v3_runtime import initialize_replay
-
-        initialize_replay(args)  # Collective: establish layout before filtering loader ranks.
         train_data_iterator = valid_data_iterator = test_data_iterator = None
         broadcast_data_flags(
             do_train=(cfg_container.train.train_iters or 0) > 0,
@@ -5499,7 +5498,12 @@ def evaluate(
     cfg = get_run_config()
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     offline = cfg.offline_distillation
-    if offline is not None and offline.student_load is not None and offline.student_load.paired_inputs:
+    if (
+        offline is not None
+        and offline.student_load is not None
+        and offline.student_load.paired_inputs
+        and cfg.data.dataset is not None
+    ):
         from megatron.training.datasets.utils import get_dataset_input_length
 
         # Paired training owns a separate width; PP evaluation buffers follow validation rows.

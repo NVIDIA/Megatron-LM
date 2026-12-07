@@ -16,6 +16,10 @@ class _ValidationConfig:
     def __init__(self, source: Any):
         self.source = source
 
+    @property
+    def __class__(self) -> type:
+        return type(object.__getattribute__(self, "source"))
+
     def __getattr__(self, name: str) -> Any:
         return getattr(object.__getattribute__(self, "source"), name)
 

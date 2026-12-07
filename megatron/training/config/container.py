@@ -664,12 +664,6 @@ class PretrainConfigContainer(ConfigContainerBase):
         offline_kd_cfg = self.offline_distillation
         if offline_kd_cfg is None:
             return
-        from megatron.training.global_vars import get_args
-
-        if get_args() is None:
-            from megatron.training.distillation.native_config import validate_native_config
-
-            validate_native_config(self)
         is_v3_student = (
             offline_kd_cfg.student_load is not None and offline_kd_cfg.student_load.paired_inputs
         )
@@ -694,6 +688,12 @@ class PretrainConfigContainer(ConfigContainerBase):
             raise ValueError("student_load cannot be combined with online ModelOpt distillation.")
         if not is_v3_student and self.data.dataset is None:
             raise ValueError("Offline distillation requires cfg.data.dataset for cache identity.")
+        from megatron.training.global_vars import get_args
+
+        if get_args() is None:
+            from megatron.training.distillation.native_config import validate_native_config
+
+            validate_native_config(self)
 
     def _validate_checkpoint(self) -> None:
         """Check the checkpoint format and optimizer policy against the sections that own the

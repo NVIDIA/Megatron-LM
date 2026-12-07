@@ -64,6 +64,7 @@ def test_native_replay_checks_schedule_but_accepts_replacement_directories(monke
         num_attention_heads=2,
         gdp_num_householder=3,
         wide_residual=None,
+        max_seq_length_per_sample=64,
     )
     load = LogitsLoadConfig(directory="/replacement", inputs=True, shuffle_shards=0)
     cfg = SimpleNamespace(
@@ -74,14 +75,18 @@ def test_native_replay_checks_schedule_but_accepts_replacement_directories(monke
         offline_distillation=OfflineDistillationConfig(student_load=load),
     )
     saved_load = {"directory": "/original", "inputs": True, "shuffle_shards": 0}
+    saved_transformer = dict(vars(transformer))
     saved = {
-        "model": {"seq_length": 128, "transformer": vars(transformer)},
+        "model": {"seq_length": 128, "transformer": saved_transformer},
         "offline_distillation": {"student_load": saved_load},
     }
     saved_args = None
     if legacy:
         del saved["offline_distillation"]
-        saved_args = SimpleNamespace(logits_load_inputs=True, logits_load_shuffle_shards=0)
+        del saved_transformer["max_seq_length_per_sample"]
+        saved_args = SimpleNamespace(
+            logits_load_inputs=True, logits_load_shuffle_shards=0, seq_length=64
+        )
     monkeypatch.setattr(checkpointing, "get_args", lambda: None)
     monkeypatch.setattr(checkpointing, "get_run_config", lambda: cfg)
     monkeypatch.setattr(checkpointing, "get_checkpoint_version", lambda: 3.0)
@@ -90,6 +95,10 @@ def test_native_replay_checks_schedule_but_accepts_replacement_directories(monke
     with pytest.raises(AssertionError, match="logits_load_shuffle_shards"):
         checkpointing.check_checkpoint_args(saved_args, checkpoint_config=saved)
     load.shuffle_shards = 0
+    cfg.model.transformer.max_seq_length_per_sample = 32
+    with pytest.raises(AssertionError, match="max_seq_length_per_sample"):
+        checkpointing.check_checkpoint_args(saved_args, checkpoint_config=saved)
+    cfg.model.transformer.max_seq_length_per_sample = 64
     cfg.model.seq_length = 64
     with pytest.raises(AssertionError, match="seq_length"):
         checkpointing.check_checkpoint_args(saved_args, checkpoint_config=saved)

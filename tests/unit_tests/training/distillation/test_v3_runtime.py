@@ -338,22 +338,18 @@ def test_tp_target_broadcast_preserves_shape_dtype_and_virtual_stage(
     assert len(pinned) == 3
 
 
-def test_on_tp0_batch_captures_only_during_attempt(runtime_environment, monkeypatch):
+def test_on_tp0_batch_forwards_capture_and_attempt_lifecycle(runtime_environment, monkeypatch):
     args = runtime_environment
     dump_args(args)
-    captured = []
+    events = []
     fake_saver = types.SimpleNamespace(
-        begin_attempt=lambda: None,
-        commit_attempt=lambda: None,
-        capture=lambda batch, hybrid=False: captured.append((batch, hybrid)),
+        begin_attempt=lambda: events.append("begin"),
+        commit_attempt=lambda: events.append("commit"),
+        capture=lambda batch, hybrid=False: events.append(("capture", batch, hybrid)),
     )
     monkeypatch.setattr(logits_saver, "_ACTIVE_LOGITS_SAVER", fake_saver)
     batch = {"tokens": torch.zeros(1, 8, dtype=torch.long)}
-    v3_runtime.on_tp0_batch(batch)
-    assert not captured  # Outside an attempt (e.g. validation), never capture.
     v3_runtime.begin_attempt()
     v3_runtime.on_tp0_batch(batch, hybrid=True)
-    assert captured == [(batch, True)]
     v3_runtime.commit_attempt()
-    v3_runtime.on_tp0_batch(batch)
-    assert len(captured) == 1
+    assert events == ["begin", ("capture", batch, True), "commit"]

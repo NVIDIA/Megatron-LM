@@ -57,7 +57,10 @@ def pretrain(
         from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
 
         step = forward_step_func
+        has_bound_loss = False
         while isinstance(step, partial):
+            if "loss_func" in (step.keywords or {}):
+                has_bound_loss = True
             step = step.func
         if config.distillation is not None and step in (llm_step, vlm_step, offline_kd_step):
             raise ValueError(
@@ -67,9 +70,11 @@ def pretrain(
         if offline is not None:
             if type(config.model) not in (GPTModelConfig, HybridModelConfig) or step is vlm_step:
                 raise ValueError("Native offline KD supports text GPT/Hybrid models, not VLMs")
-            if step in (llm_step, offline_kd_step):
-                forward_step_func = build_forward_step(config)
     config.validate()
+    if offline is not None and (
+        step is llm_step or (step is offline_kd_step and not has_bound_loss)
+    ):
+        forward_step_func = build_forward_step(config)
     set_run_config(config)
     if paired_student:
         from megatron.training.datasets.providers import is_dataset_built_on_rank
