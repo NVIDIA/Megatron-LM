@@ -86,14 +86,14 @@ def test_partial_grad_buffer_follows_grad_comm_dtype(
 
     # Observe the dtype of the partial-grad buffer FSDP allocates during backward.
     allocated_dtypes: list[torch.dtype] = []
-    original = FsdpParameterGroup.allocate_partial_grad_buffer
+    original = FsdpParameterGroup.allocate_partial_gradients
 
     def spy(self: FsdpParameterGroup):
-        buffer = original(self)
-        allocated_dtypes.append(buffer.dtype)
-        return buffer
+        original(self)
+        assert self.partial_grad is not None
+        allocated_dtypes.append(self.partial_grad.dtype)
 
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", spy)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_gradients", spy)
 
     x = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
     model(x).float().sum().backward()
@@ -102,6 +102,48 @@ def test_partial_grad_buffer_follows_grad_comm_dtype(
     assert allocated_dtypes == expected_dtypes, allocated_dtypes
     for name, parameter in model.named_parameters():
         assert parameter.grad.dtype == (main_grads_dtype or torch.bfloat16), name
+
+
+@pytest.mark.parametrize("dp_inner_size", [1, 2])
+def test_fused_wgrad_destination_dtype(distributed_setup, dp_inner_size):
+    """TE accumulates in FP32 locally or writes BF16 for an inner reduce-scatter."""
+    device = distributed_setup.device
+    world_size = distributed_setup.world_size
+    if world_size % dp_inner_size:
+        pytest.skip(f"Cannot form DP-inner groups of {dp_inner_size} from {world_size} ranks.")
+    mesh = init_device_mesh(device.type, (world_size // dp_inner_size, dp_inner_size))
+    placements = Placements(
+        dp_axes=[0, 1],
+        parameter=[Replicate(), Shard(0)],
+        gradient=[Partial("avg"), Shard(0)],
+        optimizer=[Replicate(), Shard(0)],
+    )
+    model = te.Linear(
+        16, 16, bias=False, params_dtype=torch.bfloat16, device=device, fuse_wgrad_accumulation=True
+    )
+    policy = MixedPrecisionPolicy(
+        main_params_dtype=torch.float32,
+        main_grads_dtype=torch.float32,
+        grad_comm_dtype=torch.bfloat16,
+    )
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
+
+    def check_te_wgrad_destination(module, _grad_output):
+        # With one inner rank, TE accumulates directly into FP32 main_grad.
+        # With two, it writes into the BF16 reduce-scatter input.
+        expected = torch.float32 if dp_inner_size == 1 else torch.bfloat16
+        assert module.weight.main_grad.dtype == expected
+        if dp_inner_size == 1:
+            (group,) = module.parameter_groups
+            assert (
+                module.weight.main_grad.data_ptr() == group.main_grad.get_tensor_view(0).data_ptr()
+            )
+
+    model.register_full_backward_pre_hook(check_te_wgrad_destination)
+    x = torch.randn(4, 16, device=device, dtype=torch.bfloat16)
+    model(x).float().sum().backward()
+    assert model.weight.grad.dtype == torch.float32
 
 
 @pytest.mark.launch_on_gb200
@@ -148,14 +190,14 @@ def test_mxfp8_partial_grad_buffer_follows_grad_comm_dtype(
         assert group.main_grad.dtype == (main_grads_dtype or torch.bfloat16)
 
     allocated_dtypes: list[torch.dtype] = []
-    original = FsdpParameterGroup.allocate_partial_grad_buffer
+    original = FsdpParameterGroup.allocate_partial_gradients
 
     def spy(self: FsdpParameterGroup):
-        buffer = original(self)
-        allocated_dtypes.append(buffer.dtype)
-        return buffer
+        original(self)
+        assert self.partial_grad is not None
+        allocated_dtypes.append(self.partial_grad.dtype)
 
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", spy)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_gradients", spy)
 
     # FP8 GEMMs need the token count divisible by 8 and the feature dim by 16.
     x = torch.randn(32, 64, device=device, dtype=torch.bfloat16)
