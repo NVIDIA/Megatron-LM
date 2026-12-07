@@ -94,3 +94,36 @@ midtraining) packed through the same THD path as SFT.
   a list of image/text parts raise a `ValueError`.
 - Non-string values in instruction/output fields raise a `ValueError` rather
   than being coerced.
+
+### Global-batch mock lengths
+
+Pass a JSON object or file to `--varlen-mock-dataset-config-json`. With
+`mode: distribution`, the sequential sampler can generate one repeatable
+length vector per global batch and return its documents individually.
+Explicit counts must add up to the global batch size. Use a fixed batch size.
+The packing scheduler still chooses physical microbatches and CP padding.
+
+For example, the following generates four documents totaling 1,024 content
+tokens. The first two are 64 tokens each and the other two evenly share 896.
+
+```json
+{"mode":"distribution","type":"grouped","target_tokens":1024,
+ "groups":[{"type":"fix","count":2,"length":64}],
+ "remaining_group":{"type":"fix","count":2}}
+```
+
+Use `fix` for an integer token length, `uniform` with `low`, `high` and
+optional integer `step`, or `lognormal` with `mean_seq_len` (arithmetic
+mean) and `lognormal_sigma`. A top-level leaf defaults to the global batch
+size. A leaf inside a group requires `count`. Use `seed` for reproducibility.
+Legacy lognormal configurations continue to use the existing sampler.
+
+Without a target, sampled lengths are clipped to the document limits. With
+`target_tokens`, the default policy is `normalize`: divide the budget among
+randomly sampled weights in units of `alignment` tokens (default 1).
+With `pack_policy: clip`, a leaf can underfill the target. Fixed groups can
+declare `remaining_group` to allocate unused tokens. Its type can itself be
+`grouped`. Within a budgeted group, a uniform child with `unit: fraction`
+draws a fraction of the group's entering budget. A remaining `fix` without
+`length` divides the residual evenly. Use `order` to select `declared`
+(default), `ascending`, `descending` `shuffled`, or `alternating` (shortest, longest, next shortest, next longest).
