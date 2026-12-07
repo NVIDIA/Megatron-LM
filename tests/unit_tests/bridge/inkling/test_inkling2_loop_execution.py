@@ -172,8 +172,11 @@ def test_native_logits_gradients_and_checkpoint_round_trip(
             parameter.copy_(
                 parameter.grad if parameter.grad is not None else torch.zeros_like(parameter)
             )
-    native.save_pretrained(tmp_path / "grads", is_main_process=True)
-    reference_grads = load_file(tmp_path / "grads" / "model.safetensors")
+    # Transformers writes weights on rank zero, so every rank must read a shared path.
+    gradients = tmp_path_dist_ckpt / f"mini_gradients_{core_end}_{passes}"
+    native.save_pretrained(gradients, is_main_process=torch.distributed.get_rank() == 0)
+    torch.distributed.barrier()
+    reference_grads = load_file(gradients / "model.safetensors")
     actual_grads = export(bridge, model)
     assert actual_grads.keys() == reference_grads.keys()
     for name, value in actual_grads.items():
@@ -311,7 +314,7 @@ def test_single_pass_matches_ordinary_stack_and_supports_overlapping_ddp():
         wrapped.finish_grad_sync()
 
 
-def test_bf16_builder_and_plain_export_keep_loop_fp32_parameters(tmp_path):
+def test_bf16_builder_and_plain_export_keep_loop_fp32_parameters(tmp_path, tmp_path_dist_ckpt):
     bridge, _, model = build_random()
     with torch.no_grad():
         for index, layer in enumerate(model.decoder.layers[1::2]):
@@ -381,11 +384,14 @@ def test_bf16_builder_and_plain_export_keep_loop_fp32_parameters(tmp_path):
                 parameter.copy_(
                     parameter.grad if parameter.grad is not None else torch.zeros_like(parameter)
                 )
-    native.save_pretrained(tmp_path / "native_gradients")
-    reference.save_pretrained(tmp_path / "reference_gradients")
+    gradients = tmp_path_dist_ckpt / "mini_bf16_gradients"
+    is_main_process = torch.distributed.get_rank() == 0
+    native.save_pretrained(gradients / "native", is_main_process=is_main_process)
+    reference.save_pretrained(gradients / "reference", is_main_process=is_main_process)
+    torch.distributed.barrier()
     actual_grads = export(loaded, model)
-    native_grads = load_file(tmp_path / "native_gradients" / "model.safetensors")
-    reference_grads = load_file(tmp_path / "reference_gradients" / "model.safetensors")
+    native_grads = load_file(gradients / "native" / "model.safetensors")
+    reference_grads = load_file(gradients / "reference" / "model.safetensors")
     actual_flat, native_flat, reference_flat = [], [], []
     gradient_errors = []
     assert actual_grads.keys() == native_grads.keys() == reference_grads.keys()
