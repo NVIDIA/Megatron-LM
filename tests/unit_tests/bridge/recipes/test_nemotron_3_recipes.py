@@ -2,16 +2,39 @@
 
 """Nemotron-3 and Nemotron-3.5 recipes build, serialize and finalize as native MLM configs."""
 
+import json
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 import torch
+from transformers import NemotronHConfig
 
+from megatron.bridge.models.hybrid import BridgeHybridModelConfig
 from megatron.bridge.recipes import nemotron_3
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern
 from megatron.training.config import PretrainConfigContainer, container
-from megatron.training.models.hybrid import HybridModelConfig, resolve_hybrid_stack_spec
+
+TEXT_FORWARD_STEP = "megatron.training.forward_steps.llm_step:forward_step"
+
+NANO_4B_ID = "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"
+NANO_ID = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
+LIGHTNING_ID = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
+SUPER_ID = "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16"
+ULTRA_ID = "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16"
+
+# Hugging Face model -> (revision the recipe pins, the config.json these tests serve for it). The fixture
+# file names carry the revision their config.json was copied from.
+HF_CONFIGS = {
+    NANO_4B_ID: (
+        "dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f",
+        "nemotron_3_nano_4b_dfaf35de_config.json",
+    ),
+    NANO_ID: (None, "nemotron_3_nano_30b_a3b_bf77c317_config.json"),
+    SUPER_ID: (None, "nemotron_3_super_120b_a12b_2dc98e2a_config.json"),
+    ULTRA_ID: (None, "nemotron_3_ultra_550b_a55b_77df655d_config.json"),
+}
 
 # (recipe name, GPUs it is written for)
 RECIPES = [
@@ -67,6 +90,25 @@ ARCHITECTURE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def hf_config_reads(monkeypatch):
+    """Serve the recipes' Hugging Face configs locally and record which ones a recipe reads."""
+    reads = []
+
+    def load_config(path, *args, **kwargs):
+        revision, fixture = HF_CONFIGS[str(path)]
+        requested = kwargs.get("revision")
+        assert requested == revision, f"{path} read at revision {requested}"
+        reads.append(str(path))
+        config_dict = json.loads((Path(__file__).parent / "fixtures" / fixture).read_text())
+        return NemotronHConfig.from_dict(config_dict)
+
+    monkeypatch.setattr(
+        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry", load_config
+    )
+    return reads
+
+
 @pytest.fixture
 def launch_size(monkeypatch):
     """Finalize against the launch size a recipe is written for, not this test's ranks."""
@@ -89,8 +131,8 @@ def test_recipe_validates_serializes_and_finalizes(
     launch_size(world_size)
     recipe = getattr(nemotron_3, name)
     cfg = recipe()
-    # scripts/run_recipe.py selects the text forward step only for this exact model type.
-    assert type(cfg.model) is HybridModelConfig
+    # AutoBridge's Hybrid config for the Hugging Face architecture, as in Bridge.
+    assert type(cfg.model) is BridgeHybridModelConfig
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
@@ -114,10 +156,46 @@ def test_recipe_validates_serializes_and_finalizes(
         assert model.mtp_num_layers == mtp_depths and model.mtp_use_repeated_layer
         assert model.mtp_loss_scaling_factor == 0.3
     else:
-        assert model.mtp_num_layers is None
-    mixer = resolve_hybrid_stack_spec(restored.model).submodules.mamba_layer.submodules.mixer
-    assert mixer.params.get("chunk_size", 128) == chunk_size
+        assert not model.mtp_num_layers
+    assert restored.model.mamba_chunk_size == chunk_size
     assert not (tmp_path / "megatron_experiments").exists()
+
+
+# Hugging Face config each recipe reads, as Bridge's recipe does, and whether the tokenizer sets the vocabulary.
+SOURCE = {
+    "nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config": (NANO_4B_ID, False),
+    "nemotron_3_nano_pretrain_8gpu_h100_bf16_config": (NANO_ID, True),
+    "nemotron_3_5_lightning_pretrain_config": (NANO_ID, True),
+    "nemotron_3_nano_pretrain_8gpu_gb200_bf16_config": (NANO_ID, True),
+    "nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config": (NANO_ID, True),
+    "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config": (NANO_ID, True),
+    "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_deterministic_config": (NANO_ID, True),
+    "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_fsdp_config": (NANO_ID, True),
+    "nemotron_3_super_pretrain_16gpu_h100_bf16_config": (SUPER_ID, False),
+    "nemotron_3_super_pretrain_64gpu_h100_bf16_config": (SUPER_ID, False),
+    "nemotron_3_super_pretrain_64gpu_gb200_bf16_config": (SUPER_ID, False),
+    "nemotron_3_ultra_pretrain_24gpu_h100_bf16_config": (ULTRA_ID, False),
+    "nemotron_3_ultra_pretrain_256gpu_h100_bf16_fsdp_config": (ULTRA_ID, False),
+    "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config": (ULTRA_ID, False),
+    "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config": (ULTRA_ID, False),
+}
+
+
+@pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
+def test_recipe_model_comes_from_bridge_hf_config(name, world_size, hf_config_reads):
+    cfg = getattr(nemotron_3, name)()
+    hf_model_id, tokenizer_sets_vocab = SOURCE[name]
+    assert hf_config_reads == [hf_model_id]
+    assert cfg.model.vocab_size == (None if tokenizer_sets_vocab else 131072)
+
+    # Checkpoints record the model they train; Lightning is the Nano architecture with MTP.
+    metadata = cfg.model.extra_checkpoint_metadata
+    if "lightning" in name:
+        assert metadata["hf_model_id"] == LIGHTNING_ID
+        assert metadata["hf_model_revision"] == "b3caaabed0263651a17dc1f2d4ce97e794f76c44"
+    else:
+        assert metadata["hf_model_id"] == hf_model_id
+        assert metadata.get("hf_model_revision") == HF_CONFIGS[hf_model_id][0]
 
 
 @pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
@@ -305,19 +383,19 @@ def test_recipe_keeps_bridge_convergence_settings(name, launch_size):
 
 
 @pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
-def test_optimizer_master_weights_follow_bridge(name, world_size, launch_size):
-    """FP32 master weights stay where Bridge keeps them: TE's FusedAdam only for Super's FP16 main params.
+def test_precision_aware_optimizer_keeps_master_weights_in_te(name, world_size, launch_size):
+    """With FP8 and FP4 off, TE's FusedAdam holds the master weights exactly when the precision-aware optimizer is on.
 
-    With the precision-aware optimizer and FP32 main params, Bridge's "tensorwise" fp8_recipe (FP8 off) keeps
-    the master weights and FP32 grads in the distributed optimizer; MLM's default "delayed" would move them
-    into TE's FusedAdam and change the update numerics.
+    Bridge keeps them there only for Super's FP16 main params. For FP32 main params (Nano 4B, Ultra 256), Bridge's
+    "tensorwise" fp8_recipe keeps them in the distributed optimizer, a path MLM no longer takes since #10043.
     """
     launch_size(world_size)
     cfg = getattr(nemotron_3, name)()
     cfg.finalize()
-    assert cfg.model.transformer.fp8 is None
-    te_holds_master_weights = "super" in name and "h100" in name
-    assert cfg.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is te_holds_master_weights
+    model, optimizer = cfg.model.transformer, cfg.optimizer
+    assert model.fp8 is None and model.fp4 is None
+    te_holds_master_weights = optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+    assert te_holds_master_weights is optimizer.use_precision_aware_optimizer
 
 
 def test_super_64gpu_h100_recipe_pads_experts_to_capacity(launch_size):
@@ -397,20 +475,18 @@ def test_deterministic_recipe_changes_only_determinism_settings(deterministic, b
 
 
 @pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
-def test_runner_dry_run_selects_text_forward_step(
-    name, world_size, launch_size, monkeypatch, capsys
-):
+def test_runner_dry_run_validates_recipe(name, world_size, launch_size, capsys):
     from scripts import run_recipe
 
     launch_size(world_size)
-    loaded = []
-    load_callable = run_recipe._load_callable
-
-    def record(path):
-        loaded.append(path)
-        return load_callable(path)
-
-    monkeypatch.setattr(run_recipe, "_load_callable", record)
-    run_recipe.main(["--recipe", f"megatron.bridge.recipes.nemotron_3:{name}", "--dry-run"])
-    assert loaded[-1] == "megatron.training.forward_steps.llm_step:forward_step"
+    # The module docstring's launch line names the text forward step explicitly.
+    run_recipe.main(
+        [
+            "--recipe",
+            f"megatron.bridge.recipes.nemotron_3:{name}",
+            "--forward-step",
+            TEXT_FORWARD_STEP,
+            "--dry-run",
+        ]
+    )
     assert "Recipe config (not finalized)" in capsys.readouterr().out

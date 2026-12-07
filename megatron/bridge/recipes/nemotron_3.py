@@ -23,17 +23,26 @@
 
 """Nemotron-3 and Nemotron-3.5 pretraining recipes using MLM config types and MLM's training loop.
 
-Each recipe follows the Megatron Bridge recipe of the same name at commit
-98c436ee3a9a484643e40cc6814dcd1e531073ef (``recipes/nemotronh/h100`` and ``gb200``).
-Bridge's ``nemotron_3_5_lightning_pretrain_8k*`` GB200 recipes are named
+Each recipe follows the Megatron Bridge recipe of the same name at
+98c436ee3a9a484643e40cc6814dcd1e531073ef (``recipes/nemotronh/h100`` and ``gb200``;
+unchanged on Bridge main through 7ba8133b3), adapted to native MLM config
+ownership. No separate Bridge package is required. Bridge's
+``nemotron_3_5_lightning_pretrain_8k*`` GB200 recipes are named
 ``nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k*`` here so that their names
 carry their hardware, and Bridge's private 64-GPU H100 Super recipe (public there
 as ``nemotron_3_super_pretrain_config``) is public here.
 
-Architectures are written out as ``Nemotron3Bridge`` converts the Hugging Face
-checkpoints named in each recipe, so building a recipe downloads nothing. Hybrid
-layer patterns use MLM's unified format: the decoder pattern, then one
-``/<pattern>`` per multi-token prediction (MTP) depth.
+As in Bridge, each model comes from its Hugging Face config through
+``AutoBridge.get_model_config()``: constructing a recipe reads that config, not
+the model weights. Nemotron 3.5 Lightning is built, like Bridge's, from the
+Nemotron 3 Nano config with two multi-token prediction depths added.
+
+MLM's scripts/run_recipe.py does not yet select the text forward step for these
+configs by default, so name it explicitly:
+
+    RECIPE=megatron.bridge.recipes.nemotron_3:nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config
+    python -m torch.distributed.run --nproc-per-node=8 scripts/run_recipe.py --recipe $RECIPE \\
+        --forward-step megatron.training.forward_steps.llm_step:forward_step
 
 The recipes keep Bridge's Hugging Face tokenizers, which load at startup from each
 repository's main branch (MLM's TokenizerConfig has no revision field). Where a
@@ -50,14 +59,10 @@ list them in their docstrings.
 
 import torch
 
-from megatron.bridge.models.hybrid.hybrid_builder import configure_mamba_chunk_size
-from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge import AutoBridge
 from megatron.bridge.recipes.common import _pretrain_common
-from megatron.core.activations import squared_relu
-from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.config import PretrainConfigContainer
-from megatron.training.models.hybrid import HybridModelConfig
 
 _NEMOTRON_3_NANO_4B_HF_MODEL_ID = "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16"
 _NEMOTRON_3_NANO_4B_HF_MODEL_REVISION = "dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f"
@@ -75,53 +80,29 @@ def nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContain
     initialization by default; loading the released HF checkpoint is not part of
     this recipe's verification contract.
     """
-    transformer = TransformerConfig(
-        num_layers=42,
-        hidden_size=3136,
-        ffn_hidden_size=12544,
-        num_attention_heads=40,
-        num_query_groups=8,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=96,
-        mamba_head_dim=80,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        init_method_std=0.02,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        # FP8 stays off. Like Bridge's value, "tensorwise" keeps the FP32 main params and grads in
-        # the distributed optimizer rather than in TE's FusedAdam.
-        fp8_recipe="tensorwise",
-        deallocate_pipeline_outputs=True,
-        apply_rope_fusion=True,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-    )
     cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        vocab_size=131072,
-        seq_length=4096,
-        hybrid_layer_pattern="M-M-M-MM-M-M*-M-M*-M-M-M*-M-M-MM*-MMM-M-M-",
-        # The Mamba scan chunk; HybridModelConfig has no field for it.
-        hybrid_stack_spec=configure_mamba_chunk_size(hybrid_stack_spec, 256),
-        extra_checkpoint_metadata={
-            "hf_model_id": _NEMOTRON_3_NANO_4B_HF_MODEL_ID,
-            "hf_model_revision": _NEMOTRON_3_NANO_4B_HF_MODEL_REVISION,
-        },
-    )
+    cfg.model = AutoBridge.from_hf_pretrained(
+        _NEMOTRON_3_NANO_4B_HF_MODEL_ID, revision=_NEMOTRON_3_NANO_4B_HF_MODEL_REVISION
+    ).get_model_config()
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    # The model is dense, but Transformers' NemotronHConfig fills in MoE defaults that the
+    # conversion carries over. Keep Megatron Core's MoE defaults, as Bridge's recipe does.
+    transformer.num_moe_experts = None
+    transformer.moe_ffn_hidden_size = None
+    transformer.moe_shared_expert_intermediate_size = None
+    transformer.moe_router_topk_scaling_factor = None
+    transformer.moe_router_num_groups = None
+    transformer.moe_router_group_topk = None
+    transformer.moe_router_score_function = "softmax"
+    transformer.moe_router_enable_expert_bias = False
+    transformer.moe_router_load_balancing_type = "aux_loss"
+    transformer.moe_aux_loss_coeff = 0.0
+    transformer.moe_router_dtype = None
+    transformer.moe_permute_fusion = False
+    transformer.moe_shared_expert_overlap = False
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.attention_backend = None
     cfg.train.train_iters = 100
     cfg.train.global_batch_size = 1024
     cfg.train.micro_batch_size = 1
@@ -129,8 +110,7 @@ def nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContain
     cfg.train.manual_gc_interval = 0
     cfg.validation.eval_interval = 0
     cfg.validation.eval_iters = 0
-    # Bridge applies its scheduler's constant 0.033 every step; MLM's follows the optimizer.
-    cfg.optimizer.weight_decay = 0.033
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
     cfg.optimizer.use_precision_aware_optimizer = True
     cfg.scheduler.lr_warmup_iters = 40
     cfg.scheduler.lr_decay_iters = 100
@@ -164,74 +144,32 @@ def nemotron_3_nano_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     Returns:
         PretrainConfigContainer: Pre-training configuration for Nemotron 3 Nano.
     """
-    transformer = TransformerConfig(
-        num_layers=52,
-        hidden_size=2688,
-        ffn_hidden_size=1856,
-        num_attention_heads=32,
-        num_query_groups=2,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=64,
-        mamba_head_dim=64,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        num_moe_experts=128,
-        moe_ffn_hidden_size=1856,
-        moe_shared_expert_intermediate_size=3712,
-        moe_router_topk=6,
-        moe_router_num_groups=1,
-        moe_router_group_topk=1,
-        moe_router_topk_scaling_factor=2.5,
-        moe_router_score_function="sigmoid",
-        moe_router_enable_expert_bias=True,
-        moe_router_dtype="fp32",
-        moe_router_load_balancing_type="seq_aux_loss",
-        moe_aux_loss_coeff=1e-4,
-        init_method_std=0.0173,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        deallocate_pipeline_outputs=True,
-        expert_model_parallel_size=8,
-        expert_tensor_parallel_size=1,
-        moe_token_dispatcher_type="flex",
-        moe_flex_dispatcher_backend="hybridep",
-        moe_flex_dispatcher_num_sms=16,
-        moe_permute_fusion=True,
-        use_fused_weighted_squared_relu=True,
-        attention_backend=AttnBackend.fused,
-        apply_rope_fusion=True,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-        cuda_graph_impl="transformer_engine",
-        cuda_graph_modules=["attn", "mamba"],
-        recompute_granularity="selective",
-        recompute_modules=["moe", "layernorm"],
-    )
     cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        hybrid_layer_pattern="MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
-        extra_checkpoint_metadata={"hf_model_id": _NEMOTRON_3_NANO_HF_MODEL_ID},
-    )
+    cfg.model = AutoBridge.from_hf_pretrained(_NEMOTRON_3_NANO_HF_MODEL_ID).get_model_config()
+    # As in Bridge, the tokenizer sets the vocabulary size.
+    cfg.model.vocab_size = None
+    cfg.model.seq_length = 8192
+    transformer = cfg.model.transformer
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.expert_tensor_parallel_size = 1
+    transformer.expert_model_parallel_size = 8
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_flex_dispatcher_num_sms = 16
+    transformer.moe_shared_expert_overlap = False
+    transformer.use_fused_weighted_squared_relu = True
+    transformer.init_method_std = 0.0173
+    transformer.attention_backend = AttnBackend.fused
+    transformer.cuda_graph_impl = "transformer_engine"
+    transformer.cuda_graph_modules = ["attn", "mamba"]
+    transformer.recompute_granularity = "selective"
+    transformer.recompute_modules = ["moe", "layernorm"]
     cfg.train.train_iters = 39735
     cfg.train.global_batch_size = 1024
     cfg.train.micro_batch_size = 1
     cfg.optimizer.lr = 1.6e-3
     cfg.optimizer.min_lr = 1.6e-5
-    # Bridge applies its scheduler's constant 0.033 every step; MLM's follows the optimizer.
-    cfg.optimizer.weight_decay = 0.033
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
     cfg.scheduler.lr_warmup_iters = 333
     cfg.ddp.grad_reduce_in_fp32 = False
     cfg.ddp.check_for_large_grads = True
@@ -254,94 +192,25 @@ def nemotron_3_5_lightning_pretrain_config() -> PretrainConfigContainer:
     Like the Nano recipe, it needs 16 H100 GPUs, and the launch environment is
     the Nano recipe's.
     """
-    transformer = TransformerConfig(
-        num_layers=52,
-        hidden_size=2688,
-        ffn_hidden_size=1856,
-        num_attention_heads=32,
-        num_query_groups=2,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=64,
-        mamba_head_dim=64,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        num_moe_experts=128,
-        moe_ffn_hidden_size=1856,
-        moe_shared_expert_intermediate_size=3712,
-        moe_router_topk=6,
-        moe_router_num_groups=1,
-        moe_router_group_topk=1,
-        moe_router_topk_scaling_factor=2.5,
-        moe_router_score_function="sigmoid",
-        moe_router_enable_expert_bias=True,
-        moe_router_dtype="fp32",
-        moe_router_load_balancing_type="seq_aux_loss",
-        moe_aux_loss_coeff=1e-4,
-        init_method_std=0.0173,
-        mtp_num_layers=2,
-        mtp_use_repeated_layer=True,
-        mtp_loss_scaling_factor=0.3,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        deallocate_pipeline_outputs=True,
-        context_parallel_size=2,
-        cp_comm_type="p2p",
-        expert_model_parallel_size=8,
-        expert_tensor_parallel_size=1,
-        moe_token_dispatcher_type="flex",
-        moe_flex_dispatcher_backend="hybridep",
-        moe_flex_dispatcher_num_sms=16,
-        moe_permute_fusion=True,
-        use_fused_weighted_squared_relu=True,
-        attention_backend=AttnBackend.fused,
-        apply_rope_fusion=True,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-        cuda_graph_impl="transformer_engine",
-        cuda_graph_modules=["mamba"],
-        recompute_granularity="selective",
-        recompute_modules=["moe", "layernorm", "core_attn"],
+    cfg = nemotron_3_nano_pretrain_8gpu_h100_bf16_config()
+    transformer = cfg.model.transformer
+    # Split the 8K sequence across two ranks so each MTP head materializes only half of its
+    # vocabulary-loss workspace on an 80-GiB H100. P2P keeps the fused-attention path for this
+    # model's grouped-query layout.
+    transformer.context_parallel_size = 2
+    transformer.cp_comm_type = "p2p"
+    transformer.recompute_modules = ["moe", "layernorm", "core_attn"]
+    transformer.cuda_graph_modules = ["mamba"]
+    transformer.mtp_num_layers = 2
+    transformer.mtp_hybrid_override_pattern = "*E"
+    transformer.mtp_use_repeated_layer = True
+    transformer.mtp_loss_scaling_factor = 0.3
+    cfg.model.extra_checkpoint_metadata.update(
+        hf_model_id=_NEMOTRON_3_5_LIGHTNING_HF_MODEL_ID,
+        hf_model_revision=_NEMOTRON_3_5_LIGHTNING_HF_MODEL_REVISION,
     )
-    cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        # The decoder pattern, then two depths of the shared "*E" MTP block.
-        hybrid_layer_pattern="MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME/*E/*E",
-        extra_checkpoint_metadata={
-            "hf_model_id": _NEMOTRON_3_5_LIGHTNING_HF_MODEL_ID,
-            "hf_model_revision": _NEMOTRON_3_5_LIGHTNING_HF_MODEL_REVISION,
-        },
-    )
-    cfg.train.train_iters = 39735
     cfg.train.global_batch_size = 512
-    cfg.train.micro_batch_size = 1
-    cfg.optimizer.lr = 1.6e-3
-    cfg.optimizer.min_lr = 1.6e-5
-    # Bridge applies its scheduler's constant 0.033 every step; MLM's follows the optimizer.
-    cfg.optimizer.weight_decay = 0.033
-    cfg.scheduler.lr_warmup_iters = 333
-    cfg.ddp.grad_reduce_in_fp32 = False
-    cfg.ddp.check_for_large_grads = True
-    cfg.ddp.bucket_size = 128 * 1024 * 1024
-    cfg.data.dataset.sequence_length = 8192
-    cfg.data.dataset.mmap_bin_files = False
-    cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_model = _NEMOTRON_3_5_LIGHTNING_HF_MODEL_ID
-    cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     return cfg
 
 
@@ -365,73 +234,30 @@ def nemotron_3_nano_pretrain_8gpu_gb200_bf16_config() -> PretrainConfigContainer
     Returns:
         GB200 BF16 pretraining configuration.
     """
-    transformer = TransformerConfig(
-        num_layers=52,
-        hidden_size=2688,
-        ffn_hidden_size=1856,
-        num_attention_heads=32,
-        num_query_groups=2,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=64,
-        mamba_head_dim=64,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        num_moe_experts=128,
-        moe_ffn_hidden_size=1856,
-        moe_shared_expert_intermediate_size=3712,
-        moe_router_topk=6,
-        moe_router_num_groups=1,
-        moe_router_group_topk=1,
-        moe_router_topk_scaling_factor=2.5,
-        moe_router_score_function="sigmoid",
-        moe_router_enable_expert_bias=True,
-        moe_router_dtype="fp32",
-        moe_router_load_balancing_type="seq_aux_loss",
-        moe_aux_loss_coeff=1e-4,
-        init_method_std=0.0173,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        deallocate_pipeline_outputs=True,
-        expert_model_parallel_size=8,
-        expert_tensor_parallel_size=1,
-        moe_token_dispatcher_type="flex",
-        moe_flex_dispatcher_backend="ncclep",
-        moe_flex_dispatcher_num_sms=16,
-        moe_use_grouped_tensor=True,
-        moe_permute_fusion=True,
-        use_fused_weighted_squared_relu=True,
-        attention_backend=AttnBackend.fused,
-        apply_rope_fusion=True,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-        cuda_graph_impl="transformer_engine",
-        cuda_graph_modules=["attn", "mamba", "moe_router", "moe_preprocess"],
-    )
     cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        seq_length=4096,
-        hybrid_layer_pattern="MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
-        extra_checkpoint_metadata={"hf_model_id": _NEMOTRON_3_NANO_HF_MODEL_ID},
-    )
+    cfg.model = AutoBridge.from_hf_pretrained(_NEMOTRON_3_NANO_HF_MODEL_ID).get_model_config()
+    # As in Bridge, the tokenizer sets the vocabulary size.
+    cfg.model.vocab_size = None
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.expert_tensor_parallel_size = 1
+    transformer.expert_model_parallel_size = 8
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "ncclep"
+    transformer.moe_flex_dispatcher_num_sms = 16
+    transformer.moe_shared_expert_overlap = False
+    transformer.moe_use_grouped_tensor = True
+    transformer.use_fused_weighted_squared_relu = True
+    transformer.init_method_std = 0.0173
+    transformer.attention_backend = AttnBackend.fused
+    transformer.cuda_graph_impl = "transformer_engine"
+    transformer.cuda_graph_modules = ["attn", "mamba", "moe_router", "moe_preprocess"]
     cfg.train.train_iters = 39735
     cfg.train.global_batch_size = 512
     cfg.optimizer.lr = 1.6e-3
     cfg.optimizer.min_lr = 1.6e-5
-    # Bridge applies its scheduler's constant 0.033 every step; MLM's follows the optimizer.
-    cfg.optimizer.weight_decay = 0.033
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
     cfg.scheduler.lr_warmup_iters = 333
     cfg.ddp.grad_reduce_in_fp32 = False
     cfg.ddp.check_for_large_grads = True
@@ -457,10 +283,11 @@ def nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config() -> PretrainC
     CAUSAL_CONV1D_DETERMINISTIC=1, plus the base recipe's launch environment.
     """
     cfg = nemotron_3_nano_pretrain_8gpu_gb200_bf16_config()
-    cfg.model.transformer.deterministic_mode = True
-    cfg.model.transformer.cross_entropy_loss_fusion = False
+    transformer = cfg.model.transformer
+    transformer.deterministic_mode = True
+    transformer.cross_entropy_loss_fusion = False
     # Only the MoE aux-loss fusion is non-deterministic; fused TopK routing stays on.
-    cfg.model.transformer.moe_router_aux_loss_fusion = False
+    transformer.moe_router_aux_loss_fusion = False
     return cfg
 
 
@@ -472,90 +299,19 @@ def nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config() -> PretrainConfi
     settings. Bridge exports the H100 recipe's environment with
     NVLINK_DOMAIN_SIZE=72 and USE_MNNVL=1.
     """
-    transformer = TransformerConfig(
-        num_layers=52,
-        hidden_size=2688,
-        ffn_hidden_size=1856,
-        num_attention_heads=32,
-        num_query_groups=2,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=64,
-        mamba_head_dim=64,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        num_moe_experts=128,
-        moe_ffn_hidden_size=1856,
-        moe_shared_expert_intermediate_size=3712,
-        moe_router_topk=6,
-        moe_router_num_groups=1,
-        moe_router_group_topk=1,
-        moe_router_topk_scaling_factor=2.5,
-        moe_router_score_function="sigmoid",
-        moe_router_enable_expert_bias=True,
-        moe_router_dtype="fp32",
-        moe_router_load_balancing_type="seq_aux_loss",
-        moe_aux_loss_coeff=1e-4,
-        init_method_std=0.0173,
-        mtp_num_layers=2,
-        mtp_use_repeated_layer=True,
-        mtp_loss_scaling_factor=0.3,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        deallocate_pipeline_outputs=True,
-        expert_model_parallel_size=8,
-        expert_tensor_parallel_size=1,
-        moe_token_dispatcher_type="flex",
-        moe_flex_dispatcher_backend="hybridep",
-        moe_flex_dispatcher_num_sms=16,
-        moe_permute_fusion=True,
-        use_fused_weighted_squared_relu=True,
-        attention_backend=AttnBackend.fused,
-        apply_rope_fusion=True,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-        cross_entropy_fusion_impl="te",
-    )
-    cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        # The decoder pattern, then two depths of the shared "*E" MTP block.
-        hybrid_layer_pattern="MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME/*E/*E",
-        extra_checkpoint_metadata={
-            "hf_model_id": _NEMOTRON_3_5_LIGHTNING_HF_MODEL_ID,
-            "hf_model_revision": _NEMOTRON_3_5_LIGHTNING_HF_MODEL_REVISION,
-        },
-    )
-    cfg.train.train_iters = 39735
-    cfg.train.global_batch_size = 512
-    cfg.optimizer.lr = 1.6e-3
-    cfg.optimizer.min_lr = 1.6e-5
-    # Bridge applies its scheduler's constant 0.033 every step; MLM's follows the optimizer.
-    cfg.optimizer.weight_decay = 0.033
-    cfg.scheduler.lr_warmup_iters = 333
-    cfg.ddp.grad_reduce_in_fp32 = False
-    cfg.ddp.check_for_large_grads = True
-    cfg.ddp.bucket_size = 128 * 1024 * 1024
+    cfg = nemotron_3_5_lightning_pretrain_config()
+    transformer = cfg.model.transformer
+    transformer.context_parallel_size = 1
+    transformer.cp_comm_type = None
+    transformer.cross_entropy_fusion_impl = "te"
+    transformer.cuda_graph_impl = "none"
+    transformer.cuda_graph_modules = []
+    transformer.recompute_granularity = None
+    transformer.recompute_modules = None
+    cfg.train.micro_batch_size = 2
     cfg.ddp.average_in_collective = False
-    cfg.data.dataset.sequence_length = 8192
-    cfg.data.dataset.mmap_bin_files = False
-    cfg.data.dataloader.num_workers = 8
-    cfg.tokenizer.tokenizer_model = _NEMOTRON_3_5_LIGHTNING_HF_MODEL_ID
     cfg.rng.te_rng_tracker = True
     cfg.checkpoint.save_interval = 50
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     return cfg
 
 
@@ -571,10 +327,11 @@ def nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_deterministic_config() ->
     determinism environment.
     """
     cfg = nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config()
-    cfg.model.transformer.deterministic_mode = True
-    cfg.model.transformer.cross_entropy_loss_fusion = False
+    transformer = cfg.model.transformer
+    transformer.deterministic_mode = True
+    transformer.cross_entropy_loss_fusion = False
     # Only the MoE aux-loss fusion is non-deterministic; fused TopK routing stays on.
-    cfg.model.transformer.moe_router_aux_loss_fusion = False
+    transformer.moe_router_aux_loss_fusion = False
     return cfg
 
 
@@ -585,7 +342,6 @@ def nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_fsdp_config() -> Pretrain
     """
     cfg = nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config()
     cfg.ddp.use_megatron_fsdp = True
-    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
     cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
     cfg.ddp.megatron_fsdp_grad_comm_dtype = torch.bfloat16
     cfg.checkpoint.load = None
@@ -605,75 +361,26 @@ def nemotron_3_super_pretrain_16gpu_h100_bf16_config() -> PretrainConfigContaine
     Returns:
         PretrainConfigContainer: Pre-training configuration for Nemotron 3 Super.
     """
-    transformer = TransformerConfig(
-        num_layers=88,
-        hidden_size=4096,
-        ffn_hidden_size=2688,
-        num_attention_heads=32,
-        num_query_groups=2,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=128,
-        mamba_head_dim=64,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        num_moe_experts=512,
-        moe_ffn_hidden_size=2688,
-        moe_shared_expert_intermediate_size=5376,
-        moe_latent_size=1024,
-        moe_router_topk=22,
-        moe_router_num_groups=1,
-        moe_router_group_topk=1,
-        moe_router_topk_scaling_factor=5.0,
-        moe_router_score_function="sigmoid",
-        moe_router_enable_expert_bias=True,
-        moe_router_dtype="fp32",
-        moe_router_load_balancing_type="seq_aux_loss",
-        moe_aux_loss_coeff=1e-4,
-        init_method_std=0.014,
-        mtp_num_layers=2,
-        mtp_use_repeated_layer=True,
-        mtp_loss_scaling_factor=0.3,
-        calculate_per_token_loss=True,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        tensor_model_parallel_size=8,
-        sequence_parallel=True,
-        deallocate_pipeline_outputs=True,
-        expert_model_parallel_size=16,
-        expert_tensor_parallel_size=1,
-        moe_flex_dispatcher_backend="hybridep",
-        moe_permute_fusion=True,
-        use_fused_weighted_squared_relu=True,
-        attention_backend=AttnBackend.fused,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-        cross_entropy_fusion_impl="te",
-        cuda_graph_impl="transformer_engine",
-        cuda_graph_modules=["attn", "mamba", "moe_router", "moe_preprocess"],
-    )
     cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        vocab_size=131072,
-        # The decoder pattern, then two depths of the shared "*E" MTP block.
-        hybrid_layer_pattern=(
-            "MEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEM*"
-            "EMEMEMEME/*E/*E"
-        ),
-        extra_checkpoint_metadata={"hf_model_id": _NEMOTRON_3_SUPER_HF_MODEL_ID},
-    )
+    cfg.model = AutoBridge.from_hf_pretrained(_NEMOTRON_3_SUPER_HF_MODEL_ID).get_model_config()
+    cfg.model.seq_length = 8192
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 8
+    transformer.sequence_parallel = True
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.expert_tensor_parallel_size = 1
+    transformer.expert_model_parallel_size = 16
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.use_fused_weighted_squared_relu = True
+    transformer.init_method_std = 0.014
+    transformer.apply_rope_fusion = False
+    transformer.attention_backend = AttnBackend.fused
+    transformer.cross_entropy_fusion_impl = "te"
+    transformer.calculate_per_token_loss = True
+    # The Hugging Face config has one shared MTP block; it runs for two prediction depths.
+    transformer.mtp_num_layers = 2
+    transformer.cuda_graph_impl = "transformer_engine"
+    transformer.cuda_graph_modules = ["attn", "mamba", "moe_router", "moe_preprocess"]
     cfg.train.train_iters = 100
     cfg.train.global_batch_size = 1024
     cfg.train.micro_batch_size = 1
@@ -723,112 +430,29 @@ def nemotron_3_super_pretrain_64gpu_h100_bf16_config() -> PretrainConfigContaine
     Returns:
         BF16 pretraining configuration for 64 H100 GPUs.
     """
-    transformer = TransformerConfig(
-        num_layers=88,
-        hidden_size=4096,
-        ffn_hidden_size=2688,
-        num_attention_heads=32,
-        num_query_groups=2,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=128,
-        mamba_head_dim=64,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        num_moe_experts=512,
-        moe_ffn_hidden_size=2688,
-        moe_shared_expert_intermediate_size=5376,
-        moe_latent_size=1024,
-        moe_router_topk=22,
-        moe_router_num_groups=1,
-        moe_router_group_topk=1,
-        moe_router_topk_scaling_factor=5.0,
-        moe_router_score_function="sigmoid",
-        moe_router_enable_expert_bias=True,
-        moe_router_dtype="fp32",
-        moe_router_load_balancing_type="seq_aux_loss",
-        moe_aux_loss_coeff=1e-4,
-        init_method_std=0.014,
-        mtp_num_layers=2,
-        mtp_use_repeated_layer=True,
-        mtp_loss_scaling_factor=0.3,
-        calculate_per_token_loss=True,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        pipeline_model_parallel_size=2,
-        deallocate_pipeline_outputs=True,
-        expert_model_parallel_size=32,
-        expert_tensor_parallel_size=1,
-        moe_token_dispatcher_type="flex",
-        moe_flex_dispatcher_backend="hybridep",
-        moe_flex_dispatcher_num_sms=32,
-        # Fixed 1.1x expert capacity, padded: tokens beyond it are dropped.
-        moe_expert_capacity_factor=1.1,
-        moe_pad_expert_input_to_capacity=True,
-        moe_permute_fusion=True,
-        use_fused_weighted_squared_relu=True,
-        attention_backend=AttnBackend.fused,
-        apply_rope_fusion=True,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-        cross_entropy_fusion_impl="te",
-        recompute_granularity="selective",
-        recompute_modules=["layernorm", "moe_act", "moe", "core_attn"],
-    )
-    cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        vocab_size=131072,
-        seq_length=4096,
-        # The decoder pattern, then two depths of the shared "*E" MTP block.
-        hybrid_layer_pattern=(
-            "MEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEM*"
-            "EMEMEMEME/*E/*E"
-        ),
-        extra_checkpoint_metadata={"hf_model_id": _NEMOTRON_3_SUPER_HF_MODEL_ID},
-    )
-    cfg.train.train_iters = 100
+    cfg = nemotron_3_super_pretrain_16gpu_h100_bf16_config()
+    cfg.model.seq_length = 4096
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 1
+    transformer.sequence_parallel = False
+    transformer.pipeline_model_parallel_size = 2
+    transformer.expert_model_parallel_size = 32
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    # At this shape, 1.1x capacity gives each expert 10% headroom over the balanced load.
+    transformer.moe_expert_capacity_factor = 1.1
+    transformer.moe_pad_expert_input_to_capacity = True
+    transformer.apply_rope_fusion = True
+    transformer.cuda_graph_impl = "none"
+    transformer.cuda_graph_modules = []
+    transformer.recompute_granularity = "selective"
+    # Fixed-capacity dispatch keeps MoE replay collectives shape-stable while full MoE
+    # recompute provides the measured H100 activation headroom.
+    transformer.recompute_modules = ["layernorm", "moe_act", "moe", "core_attn"]
     cfg.train.global_batch_size = 1280
-    cfg.train.micro_batch_size = 1
-    cfg.train.manual_gc = False
-    cfg.train.manual_gc_interval = 0
-    cfg.validation.eval_interval = 1000
-    cfg.optimizer.lr = 4.5e-4
-    cfg.optimizer.min_lr = 4.5e-6
-    cfg.optimizer.use_precision_aware_optimizer = True
     cfg.optimizer.main_grads_dtype = torch.bfloat16
-    cfg.optimizer.main_params_dtype = torch.float16
-    cfg.optimizer.exp_avg_dtype = torch.bfloat16
-    cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
-    cfg.optimizer.overlap_param_gather = False
-    cfg.scheduler.lr_warmup_iters = 40
-    cfg.scheduler.lr_decay_iters = 100
-    cfg.scheduler.lr_decay_style = "WSD"
-    cfg.ddp.grad_reduce_in_fp32 = False
-    cfg.ddp.overlap_grad_reduce = False
-    cfg.ddp.average_in_collective = False
-    cfg.data.dataset.mmap_bin_files = False
-    cfg.data.dataloader.num_workers = 1
-    # Bridge's default Super tokenizer: the shared Nemotron 3 tokenizer of the Nano repository.
-    cfg.tokenizer.tokenizer_model = _NEMOTRON_3_NANO_HF_MODEL_ID
+    cfg.data.dataset.sequence_length = 4096
     cfg.dist.distributed_timeout_minutes = 15
-    cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.async_save = True
-    # Asynchronous saves need the persistent checkpoint worker.
-    cfg.checkpoint.use_persistent_ckpt_worker = True
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     return cfg
 
 
@@ -850,79 +474,28 @@ def nemotron_3_super_pretrain_64gpu_gb200_bf16_config() -> PretrainConfigContain
     Returns:
         GB200 BF16 pretraining configuration.
     """
-    transformer = TransformerConfig(
-        num_layers=88,
-        hidden_size=4096,
-        ffn_hidden_size=2688,
-        num_attention_heads=32,
-        num_query_groups=2,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=128,
-        mamba_head_dim=64,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        num_moe_experts=512,
-        moe_ffn_hidden_size=2688,
-        moe_shared_expert_intermediate_size=5376,
-        moe_latent_size=1024,
-        moe_router_topk=22,
-        moe_router_num_groups=1,
-        moe_router_group_topk=1,
-        moe_router_topk_scaling_factor=5.0,
-        moe_router_score_function="sigmoid",
-        moe_router_enable_expert_bias=True,
-        moe_router_dtype="fp32",
-        moe_router_load_balancing_type="seq_aux_loss",
-        moe_aux_loss_coeff=1e-4,
-        init_method_std=0.014,
-        mtp_num_layers=2,
-        mtp_use_repeated_layer=True,
-        mtp_loss_scaling_factor=0.3,
-        calculate_per_token_loss=True,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        tensor_model_parallel_size=2,
-        sequence_parallel=True,
-        deallocate_pipeline_outputs=True,
-        expert_model_parallel_size=64,
-        expert_tensor_parallel_size=1,
-        moe_token_dispatcher_type="flex",
-        moe_flex_dispatcher_backend="ncclep",
-        moe_flex_dispatcher_num_sms=32,
-        moe_use_grouped_tensor=True,
-        moe_permute_fusion=True,
-        use_fused_weighted_squared_relu=True,
-        attention_backend=AttnBackend.fused,
-        apply_rope_fusion=True,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-        cross_entropy_fusion_impl="te",
-        cuda_graph_impl="transformer_engine",
-        cuda_graph_modules=["attn", "mamba", "moe_router", "moe_preprocess"],
-    )
     cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        vocab_size=131072,
-        # The decoder pattern, then two depths of the shared "*E" MTP block.
-        hybrid_layer_pattern=(
-            "MEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEM*"
-            "EMEMEMEME/*E/*E"
-        ),
-        extra_checkpoint_metadata={"hf_model_id": _NEMOTRON_3_SUPER_HF_MODEL_ID},
-    )
+    cfg.model = AutoBridge.from_hf_pretrained(_NEMOTRON_3_SUPER_HF_MODEL_ID).get_model_config()
+    cfg.model.seq_length = 8192
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 2
+    transformer.sequence_parallel = True
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.expert_tensor_parallel_size = 1
+    transformer.expert_model_parallel_size = 64
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "ncclep"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    transformer.moe_use_grouped_tensor = True
+    transformer.use_fused_weighted_squared_relu = True
+    transformer.init_method_std = 0.014
+    transformer.attention_backend = AttnBackend.fused
+    transformer.cross_entropy_fusion_impl = "te"
+    transformer.calculate_per_token_loss = True
+    # The Hugging Face config has one shared MTP block; it runs for two prediction depths.
+    transformer.mtp_num_layers = 2
+    transformer.cuda_graph_impl = "transformer_engine"
+    transformer.cuda_graph_modules = ["attn", "mamba", "moe_router", "moe_preprocess"]
     cfg.train.train_iters = 39735
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
@@ -958,74 +531,25 @@ def nemotron_3_ultra_pretrain_24gpu_h100_bf16_config() -> PretrainConfigContaine
     Returns:
         Pre-training configuration for Nemotron 3 Ultra.
     """
-    transformer = TransformerConfig(
-        num_layers=108,
-        hidden_size=8192,
-        ffn_hidden_size=5120,
-        num_attention_heads=64,
-        num_query_groups=2,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=256,
-        mamba_head_dim=64,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        num_moe_experts=512,
-        moe_ffn_hidden_size=5120,
-        moe_shared_expert_intermediate_size=10240,
-        moe_latent_size=2048,
-        moe_router_topk=22,
-        moe_router_num_groups=1,
-        moe_router_group_topk=1,
-        moe_router_topk_scaling_factor=5.0,
-        moe_router_score_function="sigmoid",
-        moe_router_enable_expert_bias=True,
-        moe_router_dtype="fp32",
-        moe_router_load_balancing_type="seq_aux_loss",
-        moe_aux_loss_coeff=1e-4,
-        init_method_std=0.014,
-        mtp_num_layers=2,
-        mtp_use_repeated_layer=True,
-        mtp_loss_scaling_factor=0.3,
-        calculate_per_token_loss=True,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        sequence_parallel=True,
-        pipeline_model_parallel_size=3,
-        deallocate_pipeline_outputs=True,
-        expert_model_parallel_size=8,
-        expert_tensor_parallel_size=1,
-        moe_token_dispatcher_type="flex",
-        moe_flex_dispatcher_backend="hybridep",
-        moe_permute_fusion=True,
-        use_fused_weighted_squared_relu=True,
-        attention_backend=AttnBackend.fused,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-        cross_entropy_fusion_impl="te",
-    )
     cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        vocab_size=131072,
-        # The decoder pattern, then two depths of the shared "*E" MTP block.
-        hybrid_layer_pattern=(
-            "MEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*"
-            "EMEMEM*EMEMEMEM*EMEMEMEME/*E/*E"
-        ),
-        extra_checkpoint_metadata={"hf_model_id": _NEMOTRON_3_ULTRA_HF_MODEL_ID},
-    )
+    cfg.model = AutoBridge.from_hf_pretrained(_NEMOTRON_3_ULTRA_HF_MODEL_ID).get_model_config()
+    cfg.model.seq_length = 8192
+    transformer = cfg.model.transformer
+    transformer.pipeline_model_parallel_size = 3
+    transformer.sequence_parallel = True
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.expert_tensor_parallel_size = 1
+    transformer.expert_model_parallel_size = 8
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.use_fused_weighted_squared_relu = True
+    transformer.init_method_std = 0.014
+    transformer.apply_rope_fusion = False
+    transformer.attention_backend = AttnBackend.fused
+    transformer.cross_entropy_fusion_impl = "te"
+    transformer.calculate_per_token_loss = True
+    # The Hugging Face config has one shared MTP block; it runs for two prediction depths.
+    transformer.mtp_num_layers = 2
     cfg.train.train_iters = 39735
     cfg.train.global_batch_size = 3072
     cfg.train.micro_batch_size = 1
@@ -1067,121 +591,44 @@ def nemotron_3_ultra_pretrain_256gpu_h100_bf16_fsdp_config() -> PretrainConfigCo
     Returns:
         H100 BF16 Megatron-FSDP pretraining configuration.
     """
-    transformer = TransformerConfig(
-        num_layers=108,
-        hidden_size=8192,
-        ffn_hidden_size=5120,
-        num_attention_heads=64,
-        num_query_groups=2,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=256,
-        mamba_head_dim=64,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        num_moe_experts=512,
-        moe_ffn_hidden_size=5120,
-        moe_shared_expert_intermediate_size=10240,
-        moe_latent_size=2048,
-        moe_router_topk=22,
-        moe_router_num_groups=1,
-        moe_router_group_topk=1,
-        moe_router_topk_scaling_factor=5.0,
-        moe_router_score_function="sigmoid",
-        moe_router_enable_expert_bias=True,
-        moe_router_dtype="fp32",
-        moe_router_load_balancing_type="seq_aux_loss",
-        moe_aux_loss_coeff=1e-4,
-        init_method_std=0.014,
-        mtp_num_layers=2,
-        mtp_use_repeated_layer=True,
-        mtp_loss_scaling_factor=0.3,
-        calculate_per_token_loss=True,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        # FP8 stays off. Like Bridge's value, "tensorwise" keeps the FP32 main params and grads in
-        # the distributed optimizer rather than in TE's FusedAdam.
-        fp8_recipe="tensorwise",
-        tensor_model_parallel_size=4,
-        sequence_parallel=True,
-        deallocate_pipeline_outputs=True,
-        expert_model_parallel_size=64,
-        expert_tensor_parallel_size=1,
-        moe_flex_dispatcher_backend=None,
-        moe_permute_fusion=True,
-        moe_router_fusion=True,
-        use_fused_weighted_squared_relu=True,
-        attention_backend=AttnBackend.fused,
-        apply_rope_fusion=True,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-        recompute_granularity="full",
-        recompute_method="block",
-        recompute_num_layers=108,
-        mlp_chunks_for_training=64,
-        init_model_with_meta_device=True,
-    )
-    cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        vocab_size=131072,
-        # The decoder pattern, then two depths of the shared "*E" MTP block.
-        hybrid_layer_pattern=(
-            "MEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*"
-            "EMEMEM*EMEMEMEM*EMEMEMEME/*E/*E"
-        ),
-        # The Mamba scan chunk; HybridModelConfig has no field for it.
-        hybrid_stack_spec=configure_mamba_chunk_size(hybrid_stack_spec, 256),
-        extra_checkpoint_metadata={"hf_model_id": _NEMOTRON_3_ULTRA_HF_MODEL_ID},
-    )
-    cfg.train.train_iters = 39735
+    cfg = nemotron_3_ultra_pretrain_24gpu_h100_bf16_config()
+    cfg.model.mamba_chunk_size = 256
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 4
+    transformer.pipeline_model_parallel_size = 1
+    transformer.expert_model_parallel_size = 64
+    # Stateful DeepEP/HybridEP dispatch cannot be replayed by the full-layer activation
+    # checkpoint used to fit Ultra on H100; use the stateless all-to-all dispatcher.
+    transformer.moe_token_dispatcher_type = "alltoall"
+    transformer.moe_flex_dispatcher_backend = None
+    transformer.moe_router_fusion = True
+    transformer.apply_rope_fusion = True
+    transformer.cross_entropy_fusion_impl = "native"
+    transformer.recompute_granularity = "full"
+    transformer.recompute_method = "block"
+    # Recompute every model layer: the 64-layer performance setting leaves too little
+    # headroom for naturally routed real-data batches on 80-GB H100s.
+    transformer.recompute_num_layers = 108
+    transformer.mlp_chunks_for_training = 64
+    transformer.init_model_with_meta_device = True
     cfg.train.global_batch_size = 512
-    cfg.train.micro_batch_size = 1
-    cfg.validation.eval_interval = 1000
-    cfg.optimizer.lr = 2.5e-4
-    cfg.optimizer.min_lr = 2.5e-4
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
     cfg.optimizer.use_precision_aware_optimizer = True
     cfg.optimizer.exp_avg_dtype = torch.bfloat16
     cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
-    cfg.scheduler.lr_warmup_iters = 0
-    cfg.scheduler.lr_decay_style = "constant"
-    cfg.ddp.check_for_large_grads = True
-    cfg.ddp.average_in_collective = False
     cfg.ddp.use_megatron_fsdp = True
-    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
-    cfg.ddp.suggested_communication_unit_size = 1
-    cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
-    cfg.ddp.megatron_fsdp_grad_comm_dtype = torch.float32
-    cfg.ddp.megatron_fsdp_use_decoupled_grad = True
+    cfg.ddp.check_for_large_grads = True
     cfg.ddp.megatron_fsdp_enable_fine_grained_param_gather = True
-    cfg.data.dataset.sequence_length = 8192
-    cfg.data.dataset.mmap_bin_files = False
-    cfg.data.dataloader.num_workers = 1
-    cfg.tokenizer.tokenizer_model = _NEMOTRON_3_ULTRA_HF_MODEL_ID
-    cfg.rng.te_rng_tracker = True
+    cfg.ddp.megatron_fsdp_grad_comm_dtype = torch.float32
+    cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
+    cfg.ddp.megatron_fsdp_use_decoupled_grad = True
+    cfg.ddp.suggested_communication_unit_size = 1
     cfg.dist.distributed_timeout_minutes = 30
     cfg.dist.high_priority_stream_groups = ["ep"]
     cfg.logger.log_interval = 1
     cfg.logger.log_throughput = True
-    cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.async_save = True
-    # Asynchronous saves need the persistent checkpoint worker.
-    cfg.checkpoint.use_persistent_ckpt_worker = True
     cfg.checkpoint.ckpt_format = "fsdp_dtensor"
-    cfg.checkpoint.async_write_results_mp_mode = "spawn"
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     return cfg
 
 
@@ -1205,116 +652,39 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config() -> PretrainConfigC
     Returns:
         GB200 BF16 distributed-optimizer pretraining configuration.
     """
-    transformer = TransformerConfig(
-        num_layers=108,
-        hidden_size=8192,
-        ffn_hidden_size=5120,
-        num_attention_heads=64,
-        num_query_groups=2,
-        kv_channels=128,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=squared_relu,
-        add_bias_linear=False,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-        attention_softmax_in_fp32=False,
-        is_hybrid_model=True,
-        mamba_num_heads=256,
-        mamba_head_dim=64,
-        mamba_num_groups=8,
-        mamba_state_dim=128,
-        num_moe_experts=512,
-        moe_ffn_hidden_size=5120,
-        moe_shared_expert_intermediate_size=10240,
-        moe_latent_size=2048,
-        moe_router_topk=22,
-        moe_router_num_groups=1,
-        moe_router_group_topk=1,
-        moe_router_topk_scaling_factor=5.0,
-        moe_router_score_function="sigmoid",
-        moe_router_enable_expert_bias=True,
-        moe_router_dtype="fp32",
-        moe_router_load_balancing_type="seq_aux_loss",
-        moe_aux_loss_coeff=1e-4,
-        init_method_std=0.014,
-        mtp_num_layers=2,
-        mtp_use_repeated_layer=True,
-        mtp_loss_scaling_factor=0.3,
-        calculate_per_token_loss=True,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        pipeline_dtype=torch.bfloat16,
-        # FP8 stays off. Like Bridge's value, "tensorwise" keeps the FP32 main params and grads in
-        # the distributed optimizer rather than in TE's FusedAdam.
-        fp8_recipe="tensorwise",
-        tensor_model_parallel_size=4,
-        sequence_parallel=True,
-        pipeline_model_parallel_size=4,
-        deallocate_pipeline_outputs=True,
-        expert_model_parallel_size=16,
-        expert_tensor_parallel_size=1,
-        moe_token_dispatcher_type="flex",
-        moe_flex_dispatcher_backend="ncclep",
-        moe_flex_dispatcher_num_sms=32,
-        moe_hybridep_pad_uneven_dispatch_inputs=True,
-        moe_permute_fusion=True,
-        moe_router_fusion=True,
-        use_fused_weighted_squared_relu=True,
-        attention_backend=AttnBackend.fused,
-        apply_rope_fusion=True,
-        masked_softmax_fusion=True,
-        persist_layer_norm=True,
-        bias_dropout_fusion=True,
-        gradient_accumulation_fusion=True,
-        cross_entropy_loss_fusion=True,
-        use_transformer_engine_op_fuser=True,
-        recompute_granularity="selective",
-        recompute_modules=["core_attn", "layernorm"],
-        fine_grained_activation_offloading=True,
-        offload_modules=["fused_group_mlp"],
-        min_offloaded_tensor_size=350_000_000,
-        fine_grained_offloading_max_inflight_offloads=1,
-    )
-    cfg = _pretrain_common()
-    cfg.model = HybridModelConfig(
-        transformer=transformer,
-        vocab_size=131072,
-        # The decoder pattern, then two depths of the shared "*E" MTP block.
-        hybrid_layer_pattern=(
-            "MEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*"
-            "EMEMEM*EMEMEMEM*EMEMEMEME/*E/*E"
-        ),
-        extra_checkpoint_metadata={"hf_model_id": _NEMOTRON_3_ULTRA_HF_MODEL_ID},
-    )
-    cfg.train.train_iters = 39735
+    cfg = nemotron_3_ultra_pretrain_24gpu_h100_bf16_config()
+    transformer = cfg.model.transformer
+    # TP4/PP4/EP16 fits naturally routed real-data batches while keeping each NCCL EP group
+    # inside one NVLink domain.
+    transformer.tensor_model_parallel_size = 4
+    transformer.pipeline_model_parallel_size = 4
+    transformer.expert_model_parallel_size = 16
+    transformer.moe_flex_dispatcher_backend = "ncclep"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
+    transformer.moe_router_fusion = True
+    transformer.use_transformer_engine_op_fuser = True
+    transformer.apply_rope_fusion = True
+    transformer.cross_entropy_fusion_impl = "native"
+    transformer.fine_grained_activation_offloading = True
+    transformer.min_offloaded_tensor_size = 350_000_000
+    transformer.offload_modules = ["fused_group_mlp"]
+    transformer.fine_grained_offloading_max_inflight_offloads = 1
+    # Flash Attention recomputes its largest intermediates. Layernorm recompute adds enough
+    # headroom for natural-routing expert hotspots; weighted-SReLU cannot use Transformer
+    # Engine's BF16 moe_act recompute.
+    transformer.recompute_granularity = "selective"
+    transformer.recompute_modules = ["core_attn", "layernorm"]
     cfg.train.global_batch_size = 256
-    cfg.train.micro_batch_size = 1
-    cfg.validation.eval_interval = 1000
-    cfg.optimizer.lr = 2.5e-4
-    cfg.optimizer.min_lr = 2.5e-4
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
     cfg.optimizer.use_precision_aware_optimizer = True
-    cfg.scheduler.lr_warmup_iters = 0
-    cfg.scheduler.lr_decay_style = "constant"
     cfg.ddp.check_for_large_grads = True
     cfg.ddp.num_buckets = 48
-    cfg.ddp.average_in_collective = False
-    cfg.data.dataset.sequence_length = 8192
-    cfg.data.dataset.mmap_bin_files = False
-    cfg.data.dataloader.num_workers = 1
-    cfg.tokenizer.tokenizer_model = _NEMOTRON_3_ULTRA_HF_MODEL_ID
-    cfg.rng.te_rng_tracker = True
     cfg.dist.distributed_timeout_minutes = 30
     cfg.dist.high_priority_stream_groups = ["ep"]
     cfg.logger.log_interval = 1
     cfg.logger.log_throughput = True
-    cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.async_save = True
-    # Asynchronous saves need the persistent checkpoint worker.
-    cfg.checkpoint.use_persistent_ckpt_worker = True
-    cfg.checkpoint.async_write_results_mp_mode = "spawn"
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     return cfg
 
 
@@ -1329,8 +699,9 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config() -> (
     determinism environment.
     """
     cfg = nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config()
-    cfg.model.transformer.deterministic_mode = True
-    cfg.model.transformer.cross_entropy_loss_fusion = False
+    transformer = cfg.model.transformer
+    transformer.deterministic_mode = True
+    transformer.cross_entropy_loss_fusion = False
     # Only the MoE aux-loss fusion is non-deterministic; fused TopK routing stays on.
-    cfg.model.transformer.moe_router_aux_loss_fusion = False
+    transformer.moe_router_aux_loss_fusion = False
     return cfg
