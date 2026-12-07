@@ -353,6 +353,11 @@ class FsdpParameterGroup:
         if self.model_weight.can_redistribute_locally(unsharded_placements):
             self._unsharded_model_weight = self.model_weight.view(unsharded_placements)
         else:
+            # We don't need _symmetric_memory_context here because this allocation
+            # only sets up parameter views. We free it before the first all-gather
+            # and allocate from the symmetric pool when all-gather needs it.
+            # Skipping the pool here saves memory because it can't split blocks:
+            # a small, long-lived shard could reuse this entire block after we free it.
             if isinstance(self.model_weight, DBuffer):
                 self._unsharded_model_weight = DBuffer(
                     mesh=self.mesh,
