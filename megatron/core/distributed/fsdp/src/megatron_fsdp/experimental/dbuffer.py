@@ -18,15 +18,14 @@ import dataclasses
 from collections.abc import Iterable
 
 import torch
-import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.distributed.tensor.placement_types import Placement
 
-from . import layout_builder
+from . import comm_utils, layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
-from .placement import BlockAtomic, ShardLayout, TensorAtomic
+from .placement import BlockAtomic, ShardLayout, TensorAtomic, validate_placements
 from .range import Range, intersect_ranges
 
 
@@ -35,37 +34,6 @@ class _OwnedRange:
     numel: int
     tensor_relative_offset: int
     buffer_relative_offset: int
-
-
-def _validate_placements(placements: Iterable[Placement]) -> None:
-    """Validate DBuffer placements form a supported contiguous local layout."""
-    seen_shard = False
-    for placement in placements:
-        if not isinstance(placement, (Replicate, Partial, Shard)):
-            raise TypeError(f"Unsupported DBuffer placement: {placement!r}.")
-
-        if isinstance(placement, TensorAtomic) and len(placements) > 1:
-            raise NotImplementedError(
-                f"TensorAtomic requires a 1-D device mesh, got ndim={len(placements)}."
-            )
-
-        if isinstance(placement, Shard):
-            if placement.dim != 0:
-                raise NotImplementedError(
-                    f"DBuffer supports only dim-0 Shard placements, got {placement!r}."
-                )
-            seen_shard = True
-        elif seen_shard:
-            raise ValueError(
-                "Shard placements must be a suffix of the placement list so each "
-                "local buffer is a contiguous global-buffer range."
-            )
-
-
-def _get_reduce_op(partial_placement: Partial) -> dist.ReduceOp.RedOpType:
-    """Convert a DTensor Partial reduction name to a torch.distributed op."""
-    reduce_ops = {"sum": dist.ReduceOp.SUM, "avg": dist.ReduceOp.AVG}
-    return reduce_ops[partial_placement.reduce_op]
 
 
 def _validate_layout(layout: GlobalLayout, placements: Iterable[Placement]) -> None:
@@ -118,7 +86,7 @@ class DBuffer:
             raise ValueError(
                 f"Expected {mesh.ndim} placements for device mesh, got {len(placements)}."
             )
-        _validate_placements(placements)
+        validate_placements(placements)
         _validate_layout(layout, placements)
         self.mesh = mesh
         self.placements = placements
@@ -209,37 +177,6 @@ class DBuffer:
     def _resize_storage(self, numel: int) -> None:
         self.local_buffer.untyped_storage().resize_(numel * self.local_buffer.element_size())
 
-    def _peer_chunks(
-        self, buffer: "DBuffer", placements: Iterable[Placement], mesh_axis: int
-    ) -> list[torch.Tensor]:
-        """Slice ``buffer`` into each peer's range under ``placements`` along ``mesh_axis``.
-
-        Peers are the ranks of this rank's ``mesh_axis`` process group, in group-rank order.
-        """
-        placements = tuple(placements)
-        ranges = [
-            self.layout.get_rank_range(self.mesh, placements, peer)
-            for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis))
-        ]
-        local_buffer = buffer.local_buffer
-        start = buffer.offset
-        end = start + local_buffer.numel()
-
-        def _is_ranges_contiguous(parts: list[Range]) -> bool:
-            """Whether ``parts``, in order, cover ``[start, end)`` back to back."""
-            offset = start
-            for part in parts:
-                if part.start != offset:
-                    return False
-                offset += part.numel
-            return offset == end
-
-        # Peer ranges tile the buffer in process-group order, so one split replaces per-peer
-        # narrow calls. Behavior-preserving; see https://github.com/NVIDIA/Megatron-LM/pull/10146.
-        if _is_ranges_contiguous(ranges):
-            return list(local_buffer.split([part.numel for part in ranges]))
-        return [local_buffer.narrow(0, part.start - start, part.numel) for part in ranges]
-
     def _get_owned_range(self, tensor_index: int) -> _OwnedRange | None:
         """Return this buffer's owned range for logical tensor ``tensor_index``."""
         tensor_range = self.layout.get_tensor_range(tensor_index)
@@ -279,7 +216,7 @@ class DBuffer:
             raise ValueError(
                 f"Expected {mesh.ndim} placements for device mesh, got {len(placements)}."
             )
-        _validate_placements(placements)
+        validate_placements(placements)
         _validate_layout(layout, placements)
 
         if local_buffer.dim() != 1:
@@ -326,7 +263,7 @@ class DBuffer:
                 f"Expected {self.mesh.ndim} placements for device mesh, got {len(placements)}."
             )
 
-        _validate_placements(placements)
+        validate_placements(placements)
         if self.placements == placements:
             return self
         local_range = self.layout.get_local_range(self.mesh, placements)
@@ -511,124 +448,18 @@ class DBuffer:
     def allgather(
         self, mesh_axis: int | Iterable[int], *, out: "DBuffer | None" = None
     ) -> "DBuffer":
-        """Gather one or more sharded axes into Replicate placements.
-
-        Gather outer-to-inner, writing each intermediate into a view of the final
-        output. This reuses existing mesh groups without allocating scratch storage.
-        """
-        axes = (mesh_axis,) if isinstance(mesh_axis, int) else tuple(sorted(mesh_axis))
-        assert axes, "allgather() requires at least one mesh axis."
-        if len(set(axes)) != len(axes):
-            raise ValueError(f"All-gather axes must be distinct, got {axes}.")
-        placements = list(self.placements)
-        for axis in axes:
-            if not isinstance(placements[axis], Shard):
-                raise ValueError(f"allgather() requires a Shard placement on axis {axis}.")
-            placements[axis] = Replicate()
-        out = self._create_or_validate_out(out, placements=placements)
-        inp: DBuffer = self
-        placements = list(self.placements)
-        # DBuffer requires sharded axes to form a suffix (see _validate_placements).
-        # GlobalLayout.get_local_range() partitions the global buffer from the last
-        # mesh axis to the first. For a (2, 2) (outer, inner) mesh with both axes
-        # sharded, this assigns:
-        #             inner 0   inner 1
-        #   outer 0    [0, 1]    [4, 5]
-        #   outer 1    [2, 3]    [6, 7]
-        # Gather in the opposite order, outer before inner, so each intermediate
-        # remains a contiguous global range: [0, 1, 2, 3] and [4, 5, 6, 7].
-        # The inner gather then concatenates them in order. Inner first would give
-        # [0, 1, 4, 5] and [2, 3, 6, 7], requiring rearrangement afterward.
-
-        # A single all-gather over a flattened mesh may be faster. For now, reuse
-        # existing axis groups for simplicity until we have a clear owner for
-        # the combined process group's lifetime and cleanup. Revisit this as a
-        # potential performance optimization.
-        for axis in axes:
-            input_placements = tuple(placements)
-            placements[axis] = Replicate()
-            view = out.view(placements)
-            group = self.mesh.get_group(axis)
-            if self.layout.has_equal_shard_sizes:
-                # Symmetric-memory registration is scoped to the collective's process
-                # group, so rendezvous both buffers on the all-gather's mesh axis.
-                if out.is_symmetric_memory:
-                    out.rendezvous(axis)
-                if inp.is_symmetric_memory:
-                    inp.rendezvous(axis)
-                dist.all_gather_into_tensor(
-                    output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
-                )
-            else:
-                # Uneven all_gather uses grouped NCCL broadcasts, which cannot use
-                # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
-                if out.is_symmetric_memory:
-                    raise NotImplementedError(
-                        "Symmetric-memory allgather() requires equal shard sizes."
-                    )
-                chunks = self._peer_chunks(view, input_placements, axis)
-                dist.all_gather(chunks, inp.local_buffer, group=group)
-            inp = view
-        return out
+        """Gather one or more sharded axes into Replicate placements."""
+        return comm_utils.allgather(self, mesh_axis, out=out)
 
     def allreduce(self, mesh_axis: int, *, out: "DBuffer | None" = None) -> "DBuffer":
         """All-reduce a Partial axis into Replicate placement."""
-        axis = mesh_axis
-        partial_placement = self.placements[axis]
-        if not isinstance(partial_placement, Partial):
-            raise ValueError(f"allreduce() requires Partial placement on axis {mesh_axis!r}.")
-
-        placements = list(self.placements)
-        placements[axis] = Replicate()
-        out = self._create_or_validate_out(out, placements=placements)
-        out.local_buffer.copy_(self.local_buffer)
-        dist.all_reduce(
-            out.local_buffer, op=_get_reduce_op(partial_placement), group=self.mesh.get_group(axis)
-        )
-        return out
+        return comm_utils.allreduce(self, mesh_axis, out=out)
 
     def reduce_scatter(
         self, mesh_axis: int, new_placement: Placement, *, out: "DBuffer | None" = None
     ) -> "DBuffer":
         """Reduce-scatter a Partial axis into ``new_placement``."""
-        axis = mesh_axis
-        if not isinstance(new_placement, Shard):
-            raise NotImplementedError("DBuffer currently supports reduce_scatter() to Shard only.")
-        partial_placement = self.placements[axis]
-        if not isinstance(partial_placement, Partial):
-            raise ValueError(f"reduce_scatter() requires Partial placement on axis {mesh_axis!r}.")
-
-        placements = list(self.placements)
-        placements[axis] = new_placement
-        _validate_placements(placements)
-        out = self._create_or_validate_out(out, placements=placements)
-        reduce_op = _get_reduce_op(partial_placement)
-        group = self.mesh.get_group(axis)
-        if self.is_symmetric_memory:
-            # Uneven reduce_scatter uses grouped NCCL reduces, which cannot use
-            # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
-            if not self.layout.has_equal_shard_sizes:
-                raise NotImplementedError(
-                    "Symmetric-memory reduce_scatter() requires equal shard sizes."
-                )
-            self.rendezvous(axis)
-            # NCCL symmetric-memory reduce-scatter selects its symmetric kernel
-            # for SUM. Preserve the placement's AVG semantics by scaling the
-            # SUM result after the collective.
-            if reduce_op == dist.ReduceOp.AVG:
-                reduce_op = dist.ReduceOp.SUM
-
-        if self.layout.has_equal_shard_sizes:
-            dist.reduce_scatter_tensor(
-                output=out.local_buffer, input=self.local_buffer, op=reduce_op, group=group
-            )
-        else:
-            chunks = self._peer_chunks(self, placements, axis)
-            dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
-
-        if self.is_symmetric_memory and partial_placement.reduce_op == "avg":
-            out.local_buffer.div_(self.mesh.size(axis))
-        return out
+        return comm_utils.reduce_scatter(self, mesh_axis, new_placement, out=out)
 
     def get_tensor_view(self, index: int) -> torch.Tensor:
         """Return this rank's local view for logical tensor ``index``.

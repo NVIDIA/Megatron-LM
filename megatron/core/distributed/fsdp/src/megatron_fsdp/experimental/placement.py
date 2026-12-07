@@ -34,10 +34,17 @@ sharded        ``Replicate``  ``allgather()``
 import enum
 from collections.abc import Iterable
 
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import Partial, Replicate, Shard
 from torch.distributed.tensor.placement_types import Placement
 
-__all__ = ["BlockAtomic", "RowAtomic", "ShardLayout", "TensorAtomic", "changed_mesh_axis"]
+__all__ = [
+    "BlockAtomic",
+    "RowAtomic",
+    "ShardLayout",
+    "TensorAtomic",
+    "changed_mesh_axis",
+    "validate_placements",
+]
 
 
 class ShardLayout(enum.Enum):
@@ -126,3 +133,28 @@ def changed_mesh_axis(
             )
         changed_axis = axis
     return changed_axis
+
+
+def validate_placements(placements: Iterable[Placement]) -> None:
+    """Validate DBuffer placements form a supported contiguous local layout."""
+    seen_shard = False
+    for placement in placements:
+        if not isinstance(placement, (Replicate, Partial, Shard)):
+            raise TypeError(f"Unsupported DBuffer placement: {placement!r}.")
+
+        if isinstance(placement, TensorAtomic) and len(placements) > 1:
+            raise NotImplementedError(
+                f"TensorAtomic requires a 1-D device mesh, got ndim={len(placements)}."
+            )
+
+        if isinstance(placement, Shard):
+            if placement.dim != 0:
+                raise NotImplementedError(
+                    f"DBuffer supports only dim-0 Shard placements, got {placement!r}."
+                )
+            seen_shard = True
+        elif seen_shard:
+            raise ValueError(
+                "Shard placements must be a suffix of the placement list so each "
+                "local buffer is a contiguous global-buffer range."
+            )
