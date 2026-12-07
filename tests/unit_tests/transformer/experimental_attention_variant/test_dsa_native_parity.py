@@ -2136,11 +2136,33 @@ def test_cudnn_split_topk_with_loss_returns_precomputed_indexer_grads(monkeypatc
         seen["loss_topk"], torch.tensor([[[1, 0], [2, -1]]], dtype=torch.int32)
     )
 
-    indexer_loss.backward()
+    grad_loss = torch.tensor(1.0 + 2**-10, dtype=torch.float32)
+    expected_weights_grad = torch.full_like(weights, 3.0) * grad_loss
 
-    torch.testing.assert_close(q.grad, torch.ones_like(q))
-    torch.testing.assert_close(k.grad, torch.full_like(k, 2.0))
-    torch.testing.assert_close(weights.grad, torch.full_like(weights, 3.0))
+    indexer_loss.backward(grad_loss, retain_graph=True)
+
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(q.grad, torch.ones_like(q), rtol=0, atol=0)
+    torch.testing.assert_close(k.grad, torch.full_like(k, 2.0), rtol=0, atol=0)
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
+    if weights_dtype == torch.float32:
+        assert not torch.equal(weights.grad, torch.full_like(weights, 3.0))
+
+    # Re-running backward verifies saved BF16 grad_weights is not mutated in-place.
+    q.grad = k.grad = weights.grad = None
+    indexer_loss.backward(grad_loss)
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
+
+    # Also verify the helper does not mutate an already-FP32 saved gradient tensor.
+    saved_fp32 = torch.full((2, 1, 1), 3.0, dtype=torch.float32)
+    scaled_fp32 = dsa_cudnn_kernels._scale_precomputed_grad_weights(
+        saved_fp32, grad_loss, torch.float32
+    )
+    torch.testing.assert_close(
+        saved_fp32, torch.full((2, 1, 1), 3.0, dtype=torch.float32), rtol=0, atol=0
+    )
+    torch.testing.assert_close(scaled_fp32, saved_fp32 * grad_loss, rtol=0, atol=0)
 
 
 def test_cudnn_split_topk_with_loss_declines_unsupported_flashmla_value_dim(monkeypatch):
@@ -2488,8 +2510,18 @@ def test_cudnn_sparse_loss_uses_selected_topk_scores(monkeypatch, weights_dtype)
     torch.testing.assert_close(seen["index_score"][0, 0, :3], expected, rtol=1e-6, atol=0)
     torch.testing.assert_close(seen["index_score"][0, 0, 3:], torch.zeros(125))
     torch.testing.assert_close(indexer_loss, -0.01 * selected_scores.log_softmax(dim=0)[0])
-    indexer_loss.backward()
-    torch.testing.assert_close(weights.grad, torch.ones_like(weights), rtol=0, atol=0)
+    grad_loss = torch.tensor(1.0 + 2**-10, dtype=torch.float32)
+    expected_weights_grad = torch.ones_like(weights) * grad_loss
+    indexer_loss.backward(grad_loss, retain_graph=True)
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
+    if weights_dtype == torch.float32:
+        assert not torch.equal(weights.grad, torch.ones_like(weights))
+
+    weights.grad = None
+    indexer_loss.backward(grad_loss)
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
 
 
 def test_cudnn_sparse_loss_masks_invalid_query_rows_for_backward(monkeypatch):
@@ -3613,8 +3645,18 @@ def test_cudnn_dense_loss_recomputes_full_kv_lse(monkeypatch, weights_dtype):
     target = torch.tensor([0.25, 0.75])
     expected_loss = (target * (target.log() - index_scores[0, 1, :2].log_softmax(dim=0))).sum() / 2
     torch.testing.assert_close(indexer_loss, expected_loss, rtol=1e-5, atol=1e-8)
-    indexer_loss.backward()
-    torch.testing.assert_close(weights.grad, torch.ones_like(weights), rtol=0, atol=0)
+    grad_loss = torch.tensor(1.0 + 2**-10, dtype=torch.float32)
+    expected_weights_grad = torch.ones_like(weights) * grad_loss
+    indexer_loss.backward(grad_loss, retain_graph=True)
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
+    if weights_dtype == torch.float32:
+        assert not torch.equal(weights.grad, torch.ones_like(weights))
+
+    weights.grad = None
+    indexer_loss.backward(grad_loss)
+    assert weights.grad.dtype == weights_dtype
+    torch.testing.assert_close(weights.grad, expected_weights_grad, rtol=0, atol=0)
 
 
 def test_cudnn_full_fusion_declines_absorbed_mla_without_up_v_weight(monkeypatch):

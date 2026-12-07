@@ -2620,6 +2620,18 @@ def _run_sparse_attention_backward(
     return grad_query, grad_kv_full
 
 
+def _scale_precomputed_grad_weights(
+    precomputed_grad_weights: Tensor, grad_loss: Tensor, weights_dtype: torch.dtype
+) -> Tensor:
+    """Scale saved indexer-weight gradients in the input dtype without mutating ctx state."""
+    if weights_dtype == torch.float32 and precomputed_grad_weights.dtype != torch.float32:
+        return precomputed_grad_weights.to(dtype=torch.float32).mul_(grad_loss)
+    grad_weights = precomputed_grad_weights * grad_loss
+    if grad_weights.dtype != weights_dtype:
+        grad_weights = grad_weights.to(dtype=weights_dtype)
+    return grad_weights
+
+
 class FusedIndexerSparseAttnFunc(torch.autograd.Function):
     """Fused DSv3.2 indexer, sparse attention, and indexer-loss autograd.
 
@@ -2821,6 +2833,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             precomputed_grad_weights,
         )
         ctx.has_precomputed_indexer_grads = need_indexer_loss
+        ctx.weights_dtype = weights.dtype
         ctx.softmax_scale = softmax_scale
         ctx.topk_length = topk_length_flat
         ctx.sq = sq
@@ -2872,7 +2885,9 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
         if ctx.has_precomputed_indexer_grads and grad_loss is not None:
             grad_q_indexer = precomputed_grad_q_indexer * grad_loss
             grad_k_indexer = precomputed_grad_k_indexer * grad_loss
-            grad_weights = precomputed_grad_weights * grad_loss
+            grad_weights = _scale_precomputed_grad_weights(
+                precomputed_grad_weights, grad_loss, ctx.weights_dtype
+            )
         else:
             grad_q_indexer = None
             grad_k_indexer = None
@@ -3012,6 +3027,7 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         ctx.save_for_backward(
             precomputed_grad_q_indexer, precomputed_grad_k_indexer, precomputed_grad_weights
         )
+        ctx.weights_dtype = weights.dtype
         ctx.mark_non_differentiable(topk_indices_attn, topk_length_attn)
         return topk_indices_attn, topk_length_attn, indexer_loss
 
@@ -3025,7 +3041,9 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         if grad_loss is not None:
             grad_q_indexer = precomputed_grad_q_indexer * grad_loss
             grad_k_indexer = precomputed_grad_k_indexer * grad_loss
-            grad_weights = precomputed_grad_weights * grad_loss
+            grad_weights = _scale_precomputed_grad_weights(
+                precomputed_grad_weights, grad_loss, ctx.weights_dtype
+            )
         else:
             grad_q_indexer = None
             grad_k_indexer = None
