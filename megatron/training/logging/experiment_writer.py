@@ -22,6 +22,9 @@ from megatron.training.config.container import serialize_config_for_logging
 
 logger = logging.getLogger(__name__)
 
+# MLflow's server-side limit on metrics per log_batch call.
+_MLFLOW_MAX_METRICS_PER_BATCH = 1000
+
 
 def _flatten_config(config: dict, prefix: str = "") -> dict:
     """Flatten serialized config into bounded MLflow parameter strings."""
@@ -48,6 +51,7 @@ class ExperimentWriter:
     def __init__(self, cfg) -> None:
         self.wandb = None
         self.mlflow = None
+        self._mlflow_module = None
         self.comet = None
         self._owns_mlflow_run = False
         self._mlflow_run_id = None
@@ -102,6 +106,7 @@ class ExperimentWriter:
                 # but in-process restart finalization can run on a different thread.
                 if logger_cfg.mlflow_tracking_uri:
                     mlflow.set_tracking_uri(logger_cfg.mlflow_tracking_uri)
+                self._mlflow_module = mlflow
                 self.mlflow = mlflow.tracking.MlflowClient()
                 self._mlflow_entities = mlflow.entities
                 active_run = mlflow.active_run()
@@ -218,16 +223,19 @@ class ExperimentWriter:
                 re.sub(r"[^\w. /:\-]", "_", name): value for name, value in scalars.items()
             }
             timestamp = int(time.time() * 1000)
-            self.mlflow.log_batch(
-                self._mlflow_run_id,
-                metrics=[
-                    self._mlflow_entities.Metric(name, value, timestamp, step)
-                    for name, value in sanitized.items()
-                ],
-                # Per-step metrics must not block training on a tracking-server round trip.
-                # set_terminated() flushes queued batches when the run closes.
-                synchronous=False,
-            )
+            entities = [
+                self._mlflow_entities.Metric(name, value, timestamp, step)
+                for name, value in sanitized.items()
+            ]
+            # MLflow rejects batches of more than 1000 metrics.
+            for start in range(0, len(entities), _MLFLOW_MAX_METRICS_PER_BATCH):
+                self.mlflow.log_batch(
+                    self._mlflow_run_id,
+                    metrics=entities[start : start + _MLFLOW_MAX_METRICS_PER_BATCH],
+                    # Per-step metrics must not block training on a tracking-server round
+                    # trip. finish() flushes the queued batches when the writer closes.
+                    synchronous=False,
+                )
         if self.comet is not None:
             self.comet.log_metrics(scalars, step=step)
 
@@ -373,6 +381,13 @@ class ExperimentWriter:
                 self.wandb.finish(exit_code=0 if status == "FINISHED" else 1)
             except Exception:
                 logger.warning("Failed to finish W&B run", exc_info=True)
+        if self.mlflow is not None:
+            # Queued metric batches are otherwise lost if the process exits first, including
+            # for externally managed runs, whose termination is not ours to perform.
+            try:
+                self._mlflow_module.flush_async_logging()
+            except Exception:
+                logger.warning("Failed to flush queued MLflow metrics", exc_info=True)
         if self._owns_mlflow_run:
             try:
                 self.mlflow.set_terminated(self._mlflow_run_id, status=status)

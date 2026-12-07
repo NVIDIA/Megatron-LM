@@ -207,6 +207,19 @@ def test_wandb_environment_alone_enables_tracking_and_beats_generated_defaults(
     assert kwargs["config"]["logger"]["wandb_project"] == "launcher-project"
 
 
+def test_mlflow_metrics_are_chunked_and_flushed(run_config, tracking_sdks):
+    run_config.logger = LoggerConfig(mlflow_experiment="experiment", mlflow_run_name="run")
+    mlflow, _ = tracking_sdks
+    client = mlflow.tracking.MlflowClient.return_value
+    writer = ExperimentWriter(run_config)
+    writer.log({f"metric{i}": float(i) for i in range(2500)}, 3)
+    sizes = [len(call.kwargs["metrics"]) for call in client.log_batch.call_args_list]
+    assert sizes == [1000, 1000, 500]
+    assert all(call.kwargs["synchronous"] is False for call in client.log_batch.call_args_list)
+    writer.finish()
+    mlflow.flush_async_logging.assert_called_once_with()
+
+
 def test_wandb_requires_an_experiment_name(monkeypatch, run_config):
     monkeypatch.delenv("WANDB_NAME", raising=False)
     logger_config = LoggerConfig(wandb_project="project")
