@@ -137,6 +137,34 @@ def test_recorded_execution_order(distributed_setup):
     model(inputs).sum().backward()
 
 
+@pytest.mark.parametrize("prefetch_order", [PrefetchOrder.REGISTRATION, PrefetchOrder.RECORDED])
+def test_repeated_evaluation_between_training_steps(distributed_setup, prefetch_order):
+    """Repeated evaluation must leave the training execution order ready for backward."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = MultiChildModel(dim=16, num_children=2).to(device)
+    with fully_shard_context(
+        FsdpContext(device=device, runtime_policy=RuntimePolicy(prefetch_order=prefetch_order))
+    ):
+        for layer in model.layers:
+            fully_shard(layer, mesh, _default_placements())
+        fully_shard(model, mesh, _default_placements())
+
+    inputs = torch.ones(2, 16, device=device)
+    model(inputs).sum().backward()
+
+    model.eval()
+    # Evaluation must leave the trace untouched with or without autograd enabled.
+    with torch.no_grad():
+        model(inputs)
+    model(inputs)
+
+    model.train()
+    model.zero_grad(set_to_none=True)
+    model(inputs).sum().backward()
+    assert all(parameter.grad is not None for parameter in model.parameters())
+
+
 def test_registration_order_rejects_reordered_execution(distributed_setup):
     """Execution must follow registration order when recording is disabled."""
 
@@ -281,7 +309,7 @@ def test_sibling_roots_finish_grad_sync_once_after_last_microbatch(
     finish_grad_sync = Mock(wraps=context.finish_grad_sync)
     monkeypatch.setattr(context, "finish_grad_sync", finish_grad_sync)
 
-    with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(torch.ones(2, 4, device=device)).sum().backward()
     finish_grad_sync.assert_not_called()
 
@@ -425,7 +453,7 @@ def test_fully_shard_rejects_child_from_another_context(distributed_setup):
 
 
 @pytest.mark.parametrize(
-    "mode", [GradientFinalizationMode.SKIP_OUTER, GradientFinalizationMode.REDUCE_OUTER]
+    "mode", [GradientFinalizationMode.REDUCE_INNER_ONLY, GradientFinalizationMode.REDUCE_OUTER]
 )
 @pytest.mark.parametrize("initial_mode", list(GradientFinalizationMode))
 def test_finalize_gradients_scopes_context(distributed_setup, mode, initial_mode):
