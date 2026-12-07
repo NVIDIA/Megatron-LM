@@ -783,10 +783,18 @@ def _run_gpt_to_hybrid_optimizer_load(
                 for name, param in hybrid_module.named_parameters()
             ), 'model parameters do not appear to have been loaded'
             # The optimizer state was actually loaded (GPT-sourced moments
-            # overwrite the freshly seeded ones).
+            # overwrite the freshly seeded ones). Layers without a GPT counterpart
+            # keep their optimizer state, so a DP rank whose optimizer shard holds
+            # only such layers sees no change: check the largest change of any rank.
             moments_after = _optimizer_moment_fingerprint(hybrid_optimizer)
+            moments_change = torch.tensor(
+                abs(moments_after - moments_before),
+                dtype=torch.float64,
+                device=torch.cuda.current_device(),
+            )
+            torch.distributed.all_reduce(moments_change, op=torch.distributed.ReduceOp.MAX)
             assert (
-                abs(moments_after - moments_before) > 1e-6
+                moments_change.item() > 1e-6
             ), 'optimizer state does not appear to have been loaded'
             # Layers without a GPT counterpart keep their fresh weights.
             _assert_fresh_layers_untouched(hybrid_module, layer_maps, fresh_snapshot)
