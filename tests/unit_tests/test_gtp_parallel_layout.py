@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from megatron.core.datasets.data_schedule import DpBalancedScheduler
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.tensor_parallel.gtp_parallel_layout import (
     GTPParallelLayout,
@@ -157,6 +158,51 @@ class TestGTPParallelLayout:
             for start in range(0, len(group), cp_size)
         )
         assert blocks_are_cp_groups is consecutive
+
+    @pytest.mark.parametrize(
+        "tp,configured_cp,total_sequence_shards", [(1, 1, 4), (1, 2, 8), (2, 2, 8)]
+    )
+    def test_dp_balanced_sample_assignments(self, tp, configured_cp, total_sequence_shards):
+        # With TP2 + SP, eight total sequence shards use four ranks inside GTP-remat.
+        config = ModelParallelConfig(
+            tensor_model_parallel_size=tp,
+            sequence_parallel=tp > 1,
+            tensor_parallel_num_weight_shards=8,
+            tensor_parallel_num_sequence_shards=total_sequence_shards,
+            context_parallel_size=configured_cp * (total_sequence_shards // tp),
+            sequence_packing_scheduler="dp_balanced",
+            max_seqlen_per_dp_cp_rank=16,
+        )
+        layout = GTPParallelLayout(
+            2 * configured_cp * 8,
+            tp,
+            1,
+            configured_cp,
+            config.gtp_weight_remat_size,
+            config.gtp_remat_num_sequence_shards,
+        )
+        scheduler = DpBalancedScheduler(
+            config.max_seqlen_per_dp_cp_rank,
+            config.context_parallel_size,
+            layout.batch_parallel_size,
+            None,
+        )
+        # Pack two samples per independent CP group in each of two microbatches.
+        sample_count = 4 * layout.batch_parallel_size
+        samples = list(enumerate([8 * config.context_parallel_size] * sample_count))
+        batches = scheduler.get_groups_and_subsamples(samples)
+        assert len(batches) == 2
+
+        for ranks in layout.data.get_ranks("dp-cp-gtp_remat"):
+            seen = []
+            for batch in batches:
+                assigned = dict(zip(ranks, batch, strict=True))
+                for peers in layout.data.get_ranks("cp"):
+                    if peers[0] in assigned:
+                        sample_ids = assigned[peers[0]]
+                        assert all(assigned[rank] == sample_ids for rank in peers)
+                        seen.extend(sample_ids)
+            assert sorted(seen) == list(range(sample_count))
 
     def test_packing_scheduler_needs_consecutive_cp_ranks(self):
         common = dict(

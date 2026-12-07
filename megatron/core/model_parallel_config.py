@@ -721,19 +721,17 @@ class ModelParallelConfig:
                     "sequence_packing_scheduler, got "
                     f"{self.sequence_packing_scheduler!r}"
                 )
-            num_batch_shards = self.gtp_weight_remat_size // self.gtp_remat_num_sequence_shards
+            gtp_remat_num_batch_shards = (
+                self.gtp_weight_remat_size // self.gtp_remat_num_sequence_shards
+            )
             if (
                 self.context_parallel_size != self.gtp_remat_num_sequence_shards
-                and num_batch_shards != 1
+                and gtp_remat_num_batch_shards != 1
             ):
                 raise ValueError(
-                    "GTP sequence sharding supports sequence_packing_scheduler with configured "
-                    "context parallelism on top of the sequence shards only when the shards "
-                    "span the whole GTP_remat group: runtime context_parallel_size "
-                    f"({self.context_parallel_size}) exceeds the number of sequence shards "
-                    f"({self.gtp_remat_num_sequence_shards}) while {num_batch_shards} batch "
-                    "shards remain in the group. Raise tensor_parallel_num_sequence_shards "
-                    "before adding context parallelism"
+                    "dp_balanced does not support additional context parallelism when GTP batch "
+                    "shards remain. Increase tensor_parallel_num_sequence_shards to eliminate "
+                    "GTP batch sharding, or remove the additional context parallelism."
                 )
 
         if self.sequence_packing_scheduler is not None:
