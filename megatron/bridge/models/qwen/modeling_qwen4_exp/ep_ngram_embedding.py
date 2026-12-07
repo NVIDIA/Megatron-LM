@@ -34,6 +34,8 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor, Shard
 
 if TYPE_CHECKING:
     from megatron.core.dist_checkpointing.mapping import ShardedStateDict
@@ -87,15 +89,26 @@ class FrozenEPNgramEmbedding(nn.Module):
             if config.use_cpu_initialization
             else torch.device("cuda", torch.cuda.current_device())
         )
-        self.weight = nn.Parameter(
-            torch.empty(
-                (self.local_num_embeddings, embedding_dim), dtype=config.params_dtype, device=device
-            ),
-            requires_grad=False,
+        self._weight_mesh = None
+        use_buffer = getattr(config, "qwen4_long_context", False)
+        if (
+            use_buffer
+            and getattr(config, "init_model_with_meta_device", False)
+            and torch.cuda.is_available()
+        ):
+            # FSDP v2 only materializes modules that own direct parameters. This
+            # frozen, already EP-sharded table needs real storage for DCP to load.
+            device = torch.device("cuda", torch.cuda.current_device())
+        rows = torch.empty(
+            (self.local_num_embeddings, embedding_dim), dtype=config.params_dtype, device=device
         )
-        # DDP broadcasts frozen parameters too: only expert-DP peers share this shard.
-        self.weight.allreduce = False
-        self.weight.is_embedding_or_output_parameter = True
+        if use_buffer:
+            self.register_buffer("weight", rows)
+        else:
+            self.weight = nn.Parameter(rows, requires_grad=False)
+            # DDP broadcasts frozen parameters too: only expert-DP peers share this shard.
+            self.weight.allreduce = False
+            self.weight.is_embedding_or_output_parameter = True
         if config.perform_initialization:
             self._initialize_weight(init_method)
 
@@ -109,6 +122,32 @@ class FrozenEPNgramEmbedding(nn.Module):
                 with torch.cuda.device(self.weight.device):
                     torch.cuda.manual_seed(seed)
             init_method(self.weight)
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if "weight" in self._buffers:
+            # A plain buffer would be treated as replicated by DCP, writing just
+            # one EP owner's rows. Expose the logical table with its real placement.
+            if self._weight_mesh is None:
+                self._weight_mesh = DeviceMesh.from_group(self.ep_group, self.weight.device.type)
+            destination[prefix + "weight"] = DTensor.from_local(
+                self.weight, self._weight_mesh, (Shard(0),), run_check=False
+            )
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        key = prefix + "weight"
+        if "weight" in self._buffers and key in state_dict:
+            value = state_dict[key]
+            if isinstance(value, DTensor):
+                value = value.to_local()
+            elif value.shape == (self.global_num_embeddings, self.embedding_dim):
+                value = value[self.row_start : self.row_end]
+            state_dict = {**state_dict, key: value}
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     @torch.no_grad()
     def forward(self, row_ids: Tensor) -> Tensor:

@@ -22,10 +22,12 @@ the ``run_config.yaml`` of a VL checkpoint it saves names them here. They live i
 ``qwen4_exp_config`` and ``qwen4_exp_builder``; this module re-exports both under those names.
 """
 
+from copy import copy
 from types import SimpleNamespace
 
 import torch
 
+from megatron.bridge.models.qwen.modeling_qwen4_exp.context_parallel import ContextParallelLayout
 from megatron.bridge.models.qwen.qwen4_exp_config import Qwen4ExpVLModelConfig
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.rope import get_rope_index
@@ -48,6 +50,39 @@ from megatron.core.models.vision.vit_layer_specs import get_vit_layer_with_trans
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
+
+
+def _supervised_token_loss(
+    *,
+    hidden_states,
+    output_layer,
+    output_weight,
+    labels,
+    loss_mask,
+    compute_language_model_loss,
+    scale_logits,
+    runtime_gather_output,
+    **kwargs,
+):
+    """Project the locally supervised tokens, then restore the per-token loss shape."""
+    # At CP8 the full local 131K SFT logit tensor alone is ~7.6 GiB in BF16.
+    # The LM head is token-wise, so masking prompt and image rows before the
+    # projection gives the same masked loss and gradients.
+    mask = loss_mask.transpose(0, 1).reshape(-1)
+    rows = mask.nonzero(as_tuple=True)[0]
+    if rows.numel() == 0:
+        # Execute the head on every FSDP rank, with an exactly zero contribution.
+        rows = mask.new_zeros((1,), dtype=torch.long)
+    selected = hidden_states.flatten(0, 1).index_select(0, rows).unsqueeze(1)
+    targets = labels.transpose(0, 1).reshape(-1).index_select(0, rows)
+    targets = targets.masked_fill(mask.index_select(0, rows) == 0, 0)
+    logits, _ = output_layer(
+        selected, weight=output_weight, runtime_gather_output=runtime_gather_output
+    )
+    losses = compute_language_model_loss(targets.unsqueeze(0), scale_logits(logits)).reshape(-1)
+    losses = losses.masked_fill(mask.index_select(0, rows) == 0, 0)
+    result = losses.new_zeros(mask.shape).index_copy_(0, rows, losses)
+    return result.view(hidden_states.shape[:2]).transpose(0, 1).contiguous()
 
 
 class Qwen4ExpVLModel(MegatronModule):
@@ -78,6 +113,12 @@ class Qwen4ExpVLModel(MegatronModule):
         vision_config.perform_initialization = config.perform_initialization
         spec = get_vit_layer_with_transformer_engine_spec()
         spec.submodules.self_attention.module = Qwen3VLSelfAttention
+        vision_groups = pg_collection
+        if getattr(config.transformer, "qwen4_long_context", False):
+            # TP1 already supplies a real singleton on every rank. Only the tower's
+            # compute groups change; the owning MFSDP mesh spans all DP/CP ranks.
+            vision_groups = copy(pg_collection)
+            vision_groups.cp = vision_groups.tp_cp = pg_collection.tp
         self.vision_model = Qwen3VLVisionModel(
             transformer_config=vision_config,
             transformer_layer_spec=spec,
@@ -86,8 +127,11 @@ class Qwen4ExpVLModel(MegatronModule):
             ),
             pre_process=True,
             post_process=True,
-            pg_collection=pg_collection,
+            pg_collection=vision_groups,
         )
+
+        if getattr(config.transformer, "qwen4_long_context", False):
+            self.vision_model.requires_grad_(False)
 
     def set_input_tensor(self, input_tensor: torch.Tensor | list[torch.Tensor] | None) -> None:
         """Delegate pipeline schedule input setup to the language model."""
@@ -115,13 +159,12 @@ class Qwen4ExpVLModel(MegatronModule):
         runtime_gather_output: bool | None = None,
         inference_context: BaseInferenceContext | None = None,
         padding_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Merge image/video features before running the hybrid language decoder.
 
         Packed inputs use flattened THD token rows. Padding masks and cached
         inference retain the language model's explicit unsupported guards.
         """
-        # CP=1 leaves the caller's loss mask unchanged; the loss function applies it.
         config = self.model_config
         merge_size = config.vision_config["spatial_merge_size"]
         vision_data, grid_thw, vision_mask = reorganize_inputs(
@@ -136,14 +179,54 @@ class Qwen4ExpVLModel(MegatronModule):
             video_token_id=config.video_token_id,
             square_merge_size=merge_size**2,
         )
-        embeddings = self.language_model.embedding(input_ids=input_ids, position_ids=None)
+        long_context = getattr(config.transformer, "qwen4_long_context", False)
+        layout = None
+        if long_context:
+            if attention_mask is not None:
+                raise ValueError("Use document offsets for causal Qwen4-Exp SFT.")
+            if input_ids.size(1) % self.pg_collection.cp.size():
+                raise ValueError("CP must evenly partition the physical token count.")
+            layout = ContextParallelLayout.from_local(
+                input_ids.size(1) // self.pg_collection.cp.size(),
+                packed_seq_params,
+                self.pg_collection.cp,
+                input_ids.device,
+            )
+            ids_to_embed = input_ids.index_select(1, layout.indices)
+        else:
+            ids_to_embed = input_ids
+        embeddings = self.language_model.embedding(input_ids=ids_to_embed, position_ids=None)
+        if long_context and vision_mask is not None:
+            expected = (input_ids == config.image_token_id) | (input_ids == config.video_token_id)
+            if not torch.equal(expected, vision_mask.bool()):
+                raise ValueError("Every visual placeholder needs matching processor media.")
         if vision_data is not None and vision_data.numel():
-            vision_embeddings, _ = self.vision_model(hidden_states=vision_data, grid_thw=grid_thw)
+            with torch.set_grad_enabled(torch.is_grad_enabled() and not long_context):
+                vision_embeddings, _ = self.vision_model(
+                    hidden_states=vision_data, grid_thw=grid_thw
+                )
             if int(vision_mask.sum().item()) != vision_embeddings.shape[0]:
                 raise ValueError("Visual token count does not match the vision encoder output.")
+            if layout is not None:
+                # Feature ordinals are global even when a single image spans CP shards.
+                ordinals = vision_mask.flatten().long().cumsum(0).view_as(vision_mask) - 1
+                vision_mask = vision_mask.index_select(1, layout.indices)
+                ordinals = ordinals.index_select(1, layout.indices)
+                vision_embeddings = vision_embeddings.index_select(0, ordinals[vision_mask])
             embeddings = embeddings.transpose(0, 1).clone()
             embeddings[vision_mask] = vision_embeddings.to(embeddings.dtype)
             embeddings = embeddings.transpose(0, 1).contiguous()
+        elif long_context:
+            # Frozen vision weights still participate in MFSDP all-gathers. Text-only
+            # data replicas must enter the same tower units as replicas containing media.
+            if ((input_ids == config.image_token_id) | (input_ids == config.video_token_id)).any():
+                raise ValueError("Visual tokens require processor pixels and grid metadata.")
+            tower = self.vision_model.config
+            patch_width = tower.in_channels * tower.temporal_patch_size * tower.patch_size**2
+            dummy = embeddings.new_zeros((merge_size**2, patch_width))
+            dummy_grid = input_ids.new_tensor([[1, merge_size, merge_size]])
+            with torch.no_grad():
+                self.vision_model(hidden_states=dummy, grid_thw=dummy_grid)
         if config.sequence_parallel:
             embeddings = tensor_parallel.scatter_to_sequence_parallel_region(
                 embeddings, group=self.pg_collection.tp
@@ -159,7 +242,16 @@ class Qwen4ExpVLModel(MegatronModule):
                 video_grid_thw=video_grid_thw,
                 packed_seq_params=packed_seq_params,
             )
-        return self.language_model(
+        if layout is not None:
+            position_ids = position_ids.index_select(-1, layout.indices)
+            if labels is not None:
+                labels = labels.index_select(1, layout.indices)
+            if loss_mask is not None:
+                loss_mask = loss_mask.index_select(1, layout.indices)
+        output_kwargs = {}
+        if layout is not None and labels is not None and loss_mask is not None:
+            output_kwargs = {"loss_mask": loss_mask, "output_processor": _supervised_token_loss}
+        output = self.language_model(
             input_ids,
             position_ids,
             attention_mask,
@@ -169,7 +261,11 @@ class Qwen4ExpVLModel(MegatronModule):
             runtime_gather_output=runtime_gather_output,
             inference_context=inference_context,
             padding_mask=padding_mask,
+            **output_kwargs,
         )
+        if layout is not None and loss_mask is not None:
+            return output, loss_mask
+        return output
 
 
 def __getattr__(name: str) -> type:

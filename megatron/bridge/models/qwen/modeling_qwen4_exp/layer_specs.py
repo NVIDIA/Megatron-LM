@@ -62,16 +62,16 @@ def get_qwen4_exp_block_spec(
 ) -> TransformerBlockSubmodules:
     """Replace family-specific slots in Core's GDN/MoE decoder spec.
 
-    The provider restricts this first migration to PP=CP=1. Tensor parallelism
-    and sequence parallelism retain Core's usual attention/MLP implementations.
+    The release provider uses CP1. The long-context VL config supplies CP-aware
+    inputs and layer implementations for the same checkpoint layout.
     """
     if (
         config.pipeline_model_parallel_size != 1
-        or config.context_parallel_size != 1
+        or (config.context_parallel_size != 1 and not getattr(config, "qwen4_long_context", False))
         or vp_stage is not None
     ):
         raise NotImplementedError(
-            "Qwen4-Exp currently requires PP=CP=1 without virtual pipeline stages."
+            "Qwen4-Exp requires PP1, no virtual stages, and its long-context config for CP."
         )
     backend = get_backend_from_config(config)
     layer_specs = deepcopy(

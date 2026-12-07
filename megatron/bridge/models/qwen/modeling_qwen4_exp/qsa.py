@@ -51,6 +51,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from megatron.bridge.models.qwen.modeling_qwen4_exp.context_parallel import ContextParallelLayout
 from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa_selection import select_document_blocks
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.rope import apply_rotary_pos_emb_absolute
@@ -67,7 +68,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_pg_size
 
 try:
-    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
 
     HAVE_FLEX_ATTENTION = True
 except ImportError:  # pragma: no cover
@@ -78,19 +79,20 @@ except ImportError:  # pragma: no cover
 class QSASelection:
     """Per-query block selection produced by :class:`QSAIndexer`.
 
-    All tensors are indexed by the flattened token position of the (full, gathered) sequence.
+    Document metadata covers global keys. The bitset has one row per rank-local query.
     Positions and block ids are relative to the start of the token's own sequence (document).
 
     Attributes:
         doc_ids: [b, s] int32 document id of every token (packed sequences) or the batch row.
         positions: [b, s] int32 position of every token inside its document.
-        selected_bits: Flat uint8 bitset ``[b * s * nbytes]`` over document-relative block ids:
-            for query ``(b, q)`` bit ``j`` of byte ``(b * s + q) * nbytes + i`` is set when block
+        selected_bits: Flat uint8 bitset with one row per local query. For query
+            ``(b, q)`` bit ``j`` of byte ``(b * local_s + q) * nbytes + i`` is set when block
             ``8 * i + j`` is selected. Flat so that the FlexAttention mask kernel indexes a 1-D
             buffer (its row stride is passed as a tensor scalar to avoid recompiling per shape).
         bits_per_row: ``nbytes`` (python int).
         bits_per_row_t: ``nbytes`` as a 0-dim int64 tensor for the mask kernel.
         compress_ratio: Tokens per block.
+        cp_layout: Token mapping for a CP shard, or None for CP1.
         all_selected: True when every query selected all of its visible complete blocks, i.e.
             the attention pattern is plain causal attention.
     """
@@ -102,6 +104,14 @@ class QSASelection:
     bits_per_row_t: Tensor
     compress_ratio: int
     all_selected: bool
+    cp_layout: ContextParallelLayout | None = None
+
+    def query_metadata(self) -> tuple[Tensor, Tensor]:
+        """Return documents and in-document positions in local query order."""
+        if self.cp_layout is None:
+            return self.doc_ids, self.positions
+        indices = self.cp_layout.indices
+        return self.doc_ids.index_select(1, indices), self.positions.index_select(1, indices)
 
 
 @dataclass(frozen=True)
@@ -166,8 +176,7 @@ class QSAIndexer(MegatronModule):
     """Weight-light MQA indexer selecting the key blocks every query attends to.
 
     Parameters are duplicated across tensor-parallel ranks (the projection is tiny); the indexer
-    operates on the full, sequence-parallel-gathered sequence because the selection needs every
-    key of the sequence.
+    scores queries on their owning CP rank against globally ordered, pooled keys.
     """
 
     def __init__(
@@ -190,7 +199,6 @@ class QSAIndexer(MegatronModule):
         if pg_collection is None:
             raise ValueError("QSA requires an explicit process-group collection.")
         self.pg_collection = pg_collection
-        assert get_pg_size(pg_collection.cp) == 1, "QSA does not support context parallelism."
 
         self.index_qk_proj = build_module(
             submodules.linear_qk,
@@ -313,6 +321,55 @@ class QSAIndexer(MegatronModule):
             unpacked_sequence_length=unpacked_sequence_length,
         )
 
+    @torch.no_grad()
+    def _select_packed_cp_blocks(
+        self, queries, keys, rotary, query_positions, cu_seqlens, cp_size, max_doc_len
+    ):
+        """Pool one sparse document at a time and keep the original padded top-k width."""
+        ratio = self.compress_ratio
+        padded_blocks = max_doc_len // ratio
+        nbytes = (padded_blocks + 8) // 8
+        bits = torch.zeros(queries.shape[0], nbytes, device=queries.device, dtype=torch.uint8)
+
+        # A short document selects the prefix of fully visible blocks. Express its bytes
+        # directly. For longer documents these initial rows are replaced by exact top-k below.
+        prefix_bytes = (min(self.block_topk, padded_blocks) + 7) // 8
+        if prefix_bytes:
+            starts = 8 * torch.arange(prefix_bytes, device=queries.device)
+            rows_per_chunk = max(1, (1 << 19) // prefix_bytes)
+            for start in range(0, queries.shape[0], rows_per_chunk):
+                rows = slice(start, start + rows_per_chunk)
+                visible = ((query_positions[rows] + 1) // ratio).unsqueeze(1)
+                count = (visible - starts).clamp(0, 8)
+                bits[rows, :prefix_bytes] = ((1 << count) - 1).to(torch.uint8)
+
+        boundaries = cu_seqlens.tolist()
+        for first, end in zip(boundaries, boundaries[1:]):
+            blocks = (end - first) // ratio
+            if blocks <= self.block_topk:
+                continue
+            # Preserve the reference FP32 reduction order before normalization/rotation.
+            pos = torch.arange(end - first, device=keys.device)
+            pooled, block_positions, valid = self._pool_keys(
+                keys[first:end], torch.zeros_like(pos), pos, end - first, num_docs=1
+            )
+            pooled = self.k_layernorm(pooled.squeeze(0))
+            frequencies = rotary[first:end] if self.config.qwen4_mrope else rotary
+            pooled = self._rope_at_positions(pooled, frequencies, block_positions.flatten())
+            # torch.topk tie order depends on score row width. Mask padding after scoring
+            # exactly as in CP1, while allocating at most one padded key table at a time.
+            pooled = pooled.unsqueeze(0)
+            if blocks < padded_blocks:
+                pooled = F.pad(pooled, (0, 0, 0, padded_blocks - blocks))
+                valid = F.pad(valid, (0, padded_blocks - blocks), value=False)
+            rows = slice(first // cp_size, end // cp_size)
+            relative_pos = query_positions[rows]
+            doc_bits, _ = self._select_blocks(
+                queries[rows], pooled, valid, torch.zeros_like(relative_pos), relative_pos
+            )
+            bits[rows] = doc_bits
+        return bits
+
     # ------------------------------------------------------------------ forward
     def forward(
         self,
@@ -328,7 +385,7 @@ class QSAIndexer(MegatronModule):
             packed_seq_params: THD packing parameters.
 
         Returns:
-            :class:`QSASelection` over the full (gathered) sequence.
+            :class:`QSASelection` with one row per rank-local query and global key metadata.
         """
         assert rotary_pos_emb is not None, "QSA requires rotary position embeddings"
         if isinstance(rotary_pos_emb, tuple):
@@ -339,9 +396,16 @@ class QSAIndexer(MegatronModule):
             )
         is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
         s, b, _ = hidden_states.shape
+        cp_size = getattr(self.config, "context_parallel_size", 1)
+        global_s = s * cp_size
+        layout = None
+        if cp_size > 1:
+            layout = ContextParallelLayout.from_local(
+                s, packed_seq_params, self.pg_collection.cp, hidden_states.device
+            )
         with torch.no_grad():
             doc_ids, positions, max_doc_len = _sequence_layout(
-                b, s, packed_seq_params, hidden_states.device
+                b, global_s, packed_seq_params, hidden_states.device
             )
         qk, _ = self.index_qk_proj(hidden_states)  # [s, b, (H+1)*D]
         q, raw_keys = torch.split(
@@ -380,41 +444,78 @@ class QSAIndexer(MegatronModule):
             )
         # Flatten [s, b] -> [b*s] token order (batch-major) to match doc_ids/positions [b, s].
         q_flat = q.transpose(0, 1).reshape(b * s, self.n_heads, self.head_dim)
-        keys_flat = raw_keys.transpose(0, 1).reshape(b * s, self.head_dim)
+        if layout is not None:
+            # A complete pooling block can span two ranks. Pool the ordered raw keys before
+            # normalization or rotation; the frozen indexer communicates only its one key head.
+            raw_keys = layout.gather(raw_keys.detach())
+            if self.config.qwen4_mrope or not is_thd:
+                rotary_pos_emb = layout.gather(rotary_pos_emb)
+        keys_flat = raw_keys.transpose(0, 1).reshape(b * global_s, self.head_dim)
         doc_flat = doc_ids.reshape(-1)
         pos_flat = positions.reshape(-1)
 
         with torch.no_grad():
-            pooled, block_positions, block_valid = self._pool_keys(
-                keys_flat.detach(), doc_flat, pos_flat, max_doc_len, num_docs=None if is_thd else b
-            )
-            n_docs, n_blocks_max, D = pooled.shape
-            if n_blocks_max > 0:
-                pooled = self.k_layernorm(pooled.reshape(-1, D))
-                if self.config.qwen4_mrope:
-                    # MRoPE frequencies are per token and batch, not a shared
-                    # position table. A pooled key uses its document's actual
-                    # block-start token, including THD document offsets.
-                    token_freqs = rotary_pos_emb.squeeze(2).transpose(0, 1).reshape(b * s, -1)
-                    doc_starts = torch.nonzero(pos_flat == 0, as_tuple=False).flatten()
-                    block_indices = (doc_starts[:, None] + block_positions).clamp_max(b * s - 1)
-                    block_freqs = token_freqs[block_indices.reshape(-1)].unsqueeze(1).unsqueeze(1)
-                    pooled = self._rope_at_positions(
-                        pooled, block_freqs, torch.arange(pooled.shape[0], device=pooled.device)
-                    )
-                else:
-                    pooled = self._rope_at_positions(
-                        pooled, rotary_pos_emb, block_positions.reshape(-1)
-                    )
-                pooled = pooled.view(n_docs, n_blocks_max, D)
-            selected_bits, all_selected = self._select_blocks(
-                q_flat.detach(),
-                pooled,
-                block_valid,
-                doc_flat,
-                pos_flat,
-                unpacked_sequence_length=None if is_thd else s,
-            )
+            if layout is not None and is_thd and cu_seqlens_q.numel() > 2:
+                query_positions = positions[0].index_select(0, layout.indices)
+                selected_bits = self._select_packed_cp_blocks(
+                    q_flat,
+                    keys_flat,
+                    rotary_pos_emb,
+                    query_positions,
+                    cu_seqlens_q,
+                    cp_size,
+                    max_doc_len,
+                )
+                all_selected = max_doc_len // self.compress_ratio <= self.block_topk
+            else:
+                pooled, block_positions, block_valid = self._pool_keys(
+                    keys_flat.detach(),
+                    doc_flat,
+                    pos_flat,
+                    max_doc_len,
+                    num_docs=None if is_thd else b,
+                )
+                n_docs, n_blocks_max, D = pooled.shape
+                if n_blocks_max > 0:
+                    pooled = self.k_layernorm(pooled.reshape(-1, D))
+                    if self.config.qwen4_mrope:
+                        # MRoPE frequencies are per token and batch, not a shared
+                        # position table. A pooled key uses its document's actual
+                        # block-start token, including THD document offsets.
+                        token_freqs = (
+                            rotary_pos_emb.squeeze(2).transpose(0, 1).reshape(b * global_s, -1)
+                        )
+                        doc_starts = torch.nonzero(pos_flat == 0, as_tuple=False).flatten()
+                        block_indices = (doc_starts[:, None] + block_positions).clamp_max(
+                            b * global_s - 1
+                        )
+                        block_freqs = (
+                            token_freqs[block_indices.reshape(-1)].unsqueeze(1).unsqueeze(1)
+                        )
+                        pooled = self._rope_at_positions(
+                            pooled, block_freqs, torch.arange(pooled.shape[0], device=pooled.device)
+                        )
+                    else:
+                        pooled = self._rope_at_positions(
+                            pooled, rotary_pos_emb, block_positions.reshape(-1)
+                        )
+                    pooled = pooled.view(n_docs, n_blocks_max, D)
+                selected_bits, all_selected = self._select_blocks(
+                    q_flat.detach(),
+                    pooled,
+                    block_valid,
+                    (
+                        doc_flat
+                        if layout is None
+                        else doc_ids.index_select(1, layout.indices).reshape(-1)
+                    ),
+                    (
+                        pos_flat
+                        if layout is None
+                        else positions.index_select(1, layout.indices).reshape(-1)
+                    ),
+                    unpacked_sequence_length=s if not is_thd and layout is None else None,
+                )
         nbytes = selected_bits.shape[1]
         return QSASelection(
             doc_ids=doc_ids,
@@ -423,7 +524,13 @@ class QSAIndexer(MegatronModule):
             bits_per_row=nbytes,
             bits_per_row_t=torch.tensor(nbytes, device=selected_bits.device, dtype=torch.int64),
             compress_ratio=self.compress_ratio,
-            all_selected=all_selected,
+            # Every CP rank must choose the same dense/sparse collective path.
+            all_selected=(
+                all_selected
+                if layout is None
+                else max_doc_len // self.compress_ratio <= self.block_topk
+            ),
+            cp_layout=layout,
         )
 
 
@@ -435,17 +542,22 @@ def _qsa_mask_mod_factory(
 ) -> Callable[[Tensor, Tensor, Tensor, Tensor], Tensor]:
     """Build the FlexAttention ``mask_mod`` for a :class:`QSASelection`."""
     doc_ids, positions = selection.doc_ids, selection.positions
+    query_docs, query_positions = selection.query_metadata()
     selected_bits, nbytes_t, ratio = (
         selection.selected_bits,
         selection.bits_per_row_t,
         selection.compress_ratio,
     )
     # Tensor scalar (not a python int) so a new sequence length does not trigger a recompile.
-    seq_len = torch.tensor(positions.shape[1], device=positions.device, dtype=torch.int64)
+    seq_len = torch.tensor(query_positions.shape[1], device=positions.device, dtype=torch.int64)
 
     def mask_mod(b: Tensor, h: Tensor, q_idx: Tensor, kv_idx: Tensor) -> Tensor:
-        same_doc = doc_ids[b, q_idx] == doc_ids[b, kv_idx]
-        qp = positions[b, q_idx].to(torch.int64)
+        valid = (q_idx < query_positions.shape[1]) & (kv_idx < positions.shape[1])
+        # FlexAttention can probe padded lanes at the ends of physical tiles.
+        q_idx = q_idx.clamp_max(query_positions.shape[1] - 1)
+        kv_idx = kv_idx.clamp_max(positions.shape[1] - 1)
+        same_doc = query_docs[b, q_idx] == doc_ids[b, kv_idx]
+        qp = query_positions[b, q_idx].to(torch.int64)
         kp = positions[b, kv_idx].to(torch.int64)
         causal = kp <= qp
         tail_start = ((qp + 1) // ratio) * ratio
@@ -453,9 +565,63 @@ def _qsa_mask_mod_factory(
         blk = kp // ratio
         byte = selected_bits[(b * seq_len + q_idx) * nbytes_t + (blk >> 3)].to(torch.int64)
         is_selected = ((byte >> (blk & 7)) & 1) == 1
-        return same_doc & causal & (is_tail | is_selected)
+        return valid & same_doc & causal & (is_tail | is_selected)
 
     return mask_mod
+
+
+def _qsa_block_mask(selection: QSASelection, batch: int, query_len: int, kv_len: int) -> BlockMask:
+    """Build partial FlexAttention tiles directly from selected bytes and the causal tails.
+
+    A nonzero byte covers at most eight adjacent compression blocks. Its physical
+    token interval and each query's incomplete block nominate key tiles. The
+    per-token mask checks exact membership within those tiles, including when a
+    compression block, document or CP shard starts partway through a tile.
+    """
+    mask_mod = _qsa_mask_mod_factory(selection)
+    device = selection.positions.device
+    if selection.cp_layout is None and kv_len <= 4096:
+        return create_block_mask(
+            mask_mod, batch, None, query_len, kv_len, device=device, _compile=True
+        )
+
+    tile = 128
+    key_tiles = math.ceil(kv_len / tile)
+    query_tiles = math.ceil(query_len / tile)
+    tiles = torch.zeros(batch, 1, query_tiles, key_tiles, dtype=torch.bool, device=device)
+    bits = selection.selected_bits.view(batch, query_len, selection.bits_per_row)
+    relative_query = torch.arange(query_len, device=device)
+    physical_query = relative_query if selection.cp_layout is None else selection.cp_layout.indices
+    doc_start = physical_query - selection.positions.index_select(1, physical_query).long()
+    ratio = selection.compress_ratio
+
+    def mark_tiles(row, left, right, max_tokens):
+        # Each interval can straddle a physical tile boundary. Clamp at the last
+        # tile for a trailing partial byte and merge repeated candidates.
+        first = (left // tile).clamp_max(key_tiles - 1)
+        last = (right // tile).clamp_max(key_tiles - 1)
+        for step in range(1 + math.ceil((max_tokens - 1) / tile)):
+            index = row * key_tiles + torch.minimum(first + step, last)
+            tiles.view(-1).index_fill_(0, index, True)
+
+    # Bound temporary nonzero indices, even for a 131K document with dense early bytes.
+    rows_per_chunk = max(1, (1 << 19) // selection.bits_per_row)
+    for b in range(batch):
+        tile_row_offset = b * query_tiles
+        tail_start = physical_query - (physical_query - doc_start[b]) % ratio
+        mark_tiles(tile_row_offset + relative_query // tile, tail_start, physical_query, ratio)
+        for start in range(0, query_len, rows_per_chunk):
+            row, byte = bits[b, start : start + rows_per_chunk].nonzero(as_tuple=True)
+            row = row + start
+            left = doc_start[b, row] + byte * (8 * ratio)
+            right = torch.minimum(left + (8 * ratio - 1), physical_query[row])
+            mark_tiles(tile_row_offset + row // tile, left, right, 8 * ratio)
+
+    counts = tiles.sum(-1, dtype=torch.int32)
+    columns = torch.argsort(tiles.to(torch.int32), dim=-1, descending=True, stable=True).int()
+    return BlockMask.from_kv_blocks(
+        counts, columns, BLOCK_SIZE=tile, mask_mod=mask_mod, seq_lengths=(query_len, kv_len)
+    )
 
 
 @functools.lru_cache(maxsize=1)
@@ -473,6 +639,8 @@ class QSACoreAttention(torch.nn.Module):
     backend class used for the dense path. The selection is handed over by the owning
     :class:`QwenSparseSelfAttention` through :meth:`set_selection` right before the call.
     """
+
+    sparse_forward_count: int = 0
 
     def __init__(
         self,
@@ -528,8 +696,7 @@ class QSACoreAttention(torch.nn.Module):
             k = key.permute(1, 2, 0, 3)
             v = value.permute(1, 2, 0, 3)
         b, hq, s, d = q.shape
-        mask_mod = _qsa_mask_mod_factory(selection)
-        block_mask = create_block_mask(mask_mod, b, None, s, s, device=q.device, _compile=True)
+        block_mask = _qsa_block_mask(selection, b, s, k.size(2))
         try:
             out = _compiled_flex_attention()(
                 q.contiguous(),
@@ -542,13 +709,14 @@ class QSACoreAttention(torch.nn.Module):
         except torch._dynamo.exc.TorchDynamoException as error:  # pragma: no cover
             # Inductor occasionally finds no valid kernel template for tiny, single-block
             # sequences after a dynamic recompile. Those shapes are cheap to run densely.
-            if s > 4096:
+            if k.size(2) > 4096:
                 raise
             warnings.warn(
                 f"FlexAttention compilation failed for QSA (b={b}, s={s}); falling back to the "
                 f"dense masked path for this call: {type(error).__name__}"
             )
             return self._dense_masked_forward(query, key, value, selection, is_thd)
+        self.sparse_forward_count += 1
         if is_thd:
             return out.transpose(1, 2).squeeze(0).reshape(s, hq * d)
         return out.permute(2, 0, 1, 3).reshape(s, b, hq * d)
@@ -566,7 +734,7 @@ class QSACoreAttention(torch.nn.Module):
             k = key.permute(1, 2, 0, 3)
             v = value.permute(1, 2, 0, 3)
         b, hq, s, d = q.shape
-        mask = build_qsa_dense_mask(selection, s)  # [b, s, s] bool
+        mask = build_qsa_dense_mask(selection, s)  # [b, local queries, global keys]
         rep = hq // k.shape[1]
         if rep > 1:
             k = k.repeat_interleave(rep, dim=1)
@@ -620,18 +788,27 @@ class QSACoreAttention(torch.nn.Module):
             )
         assert attention_bias is None, "QSA does not support attention bias"
         is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+        if selection.cp_layout is not None:
+            # The gather backward sums dK/dV from all ranks before returning each owner's rows.
+            key = selection.cp_layout.gather(key)
+            value = selection.cp_layout.gather(value)
         if self.sparse_backend == "dense_masked":
+            if selection.cp_layout is not None and key.size(0) > 4096:
+                raise ValueError(
+                    "Dense masked QSA is a short-sequence reference (up to 4096 tokens)."
+                )
             return self._dense_masked_forward(query, key, value, selection, is_thd)
         return self._flex_forward(query, key, value, selection, is_thd)
 
 
 def build_qsa_dense_mask(selection: QSASelection, seq_len: int) -> Tensor:
-    """Materialize the ``[b, s, s]`` boolean attention mask of a selection (tests/reference)."""
+    """Materialize the reference attention mask over local queries and global keys."""
     doc, pos, R = selection.doc_ids, selection.positions, selection.compress_ratio
-    bits = selection.selected_bits.view(doc.shape[0], doc.shape[1], selection.bits_per_row)
-    qp = pos.long().unsqueeze(-1)  # [b, s, 1]
+    query_docs, query_positions = selection.query_metadata()
+    bits = selection.selected_bits.view(doc.shape[0], seq_len, selection.bits_per_row)
+    qp = query_positions.long().unsqueeze(-1)  # [b, s, 1]
     kp = pos.long().unsqueeze(1)  # [b, 1, s]
-    same_doc = doc.unsqueeze(-1) == doc.unsqueeze(1)
+    same_doc = query_docs.unsqueeze(-1) == doc.unsqueeze(1)
     causal = kp <= qp
     tail_start = ((qp + 1) // R) * R
     is_tail = kp >= tail_start
@@ -689,7 +866,7 @@ class QwenSparseSelfAttention(Qwen3VLSelfAttention):
         """
         if self.config.qsa_force_sparse:
             return False
-        sequence_length = hidden_states.shape[0]
+        sequence_length = hidden_states.shape[0] * getattr(self.config, "context_parallel_size", 1)
         if self.config.sequence_parallel:
             sequence_length *= get_pg_size(self.pg_collection.tp)
         limit = (

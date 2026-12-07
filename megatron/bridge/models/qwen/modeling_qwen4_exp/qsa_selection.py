@@ -51,7 +51,7 @@ def select_document_blocks(
     tokens, heads, dim = q.shape
     blocks = pooled_keys.shape[1]
     nbytes = (blocks + 1 + 7) // 8
-    bits = torch.zeros(tokens, nbytes, dtype=torch.int32, device=q.device)
+    bits = torch.zeros(tokens, nbytes, dtype=torch.uint8, device=q.device)
     visible = ((positions.long() + 1) // compress_ratio).clamp_max(blocks)
     if unpacked_sequence_length is None:
         all_selected = bool((visible <= block_topk).all().item())
@@ -65,16 +65,21 @@ def select_document_blocks(
             raise ValueError("Unpacked QSA metadata does not match the query and pooled-key shapes")
         all_selected = blocks <= block_topk
     if blocks == 0:
-        return bits.to(torch.uint8), True
+        return bits, True
     block_ids = torch.arange(blocks, device=q.device)
-    if all_selected:
-        mask = block_ids.unsqueeze(0) < visible.unsqueeze(1)
-        mask &= block_valid[doc_ids.long()]
-        weights = (torch.ones_like(block_ids) << (block_ids & 7)).unsqueeze(0)
-        byte_ids = (block_ids >> 3).unsqueeze(0).expand(tokens, -1)
-        bits.scatter_add_(1, byte_ids, (mask * weights).to(torch.int32))
-        return bits.to(torch.uint8), True
     chunk = max(1, workspace_bytes // max(1, heads * blocks * 4))
+    if all_selected:
+        # A rank with early queries can see every eligible block even when a later
+        # rank runs top-k. Bound this path's temporary mask as well.
+        weights = (torch.ones_like(block_ids) << (block_ids & 7)).unsqueeze(0)
+        byte_ids = (block_ids >> 3).unsqueeze(0)
+        for start in range(0, tokens, chunk):
+            rows = slice(start, start + chunk)
+            mask = (block_ids < visible[rows, None]) & block_valid[doc_ids[rows].long()]
+            row_bits = torch.zeros_like(bits[rows], dtype=torch.int32)
+            row_bits.scatter_add_(1, byte_ids.expand_as(mask), (mask * weights).to(torch.int32))
+            bits[rows] = row_bits.to(torch.uint8)
+        return bits, True
     documents = (
         range(pooled_keys.shape[0])
         if unpacked_sequence_length is not None
@@ -109,5 +114,5 @@ def select_document_blocks(
                 selected_rows.numel(), nbytes, dtype=torch.int32, device=q.device
             )
             row_bits.scatter_add_(1, selected >> 3, bit_values)
-            bits[selected_rows] = row_bits
-    return bits.to(torch.uint8), False
+            bits[selected_rows] = row_bits.to(torch.uint8)
+    return bits, False
