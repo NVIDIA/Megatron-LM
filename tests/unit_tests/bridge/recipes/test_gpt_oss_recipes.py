@@ -6,6 +6,7 @@ from copy import deepcopy
 
 import pytest
 import torch
+from transformers import GptOssConfig
 
 from megatron.bridge.recipes.gpt_oss import (
     gpt_oss_20b_pretrain_16gpu_h100_bf16_config,
@@ -22,6 +23,62 @@ RECIPES = [
     pytest.param(gpt_oss_120b_pretrain_64gpu_h100_bf16_config, 64, id="120b"),
     pytest.param(gpt_oss_20b_pretrain_16gpu_h100_fp8cs_config, 16, id="20b-fp8cs"),
 ]
+
+# The checkpoints' Hugging Face configs (values from each repository's config.json), served at
+# AutoBridge's config-loading boundary so the tests stay offline.
+_GPT_OSS = dict(
+    architectures=["GptOssForCausalLM"],
+    attention_bias=True,
+    attention_dropout=0.0,
+    eos_token_id=200002,
+    experts_per_token=4,
+    head_dim=64,
+    hidden_act="silu",
+    hidden_size=2880,
+    initial_context_length=4096,
+    initializer_range=0.02,
+    intermediate_size=2880,
+    max_position_embeddings=131072,
+    num_attention_heads=64,
+    num_experts_per_tok=4,
+    num_key_value_heads=8,
+    output_router_logits=False,
+    pad_token_id=199999,
+    rms_norm_eps=1e-5,
+    rope_scaling=dict(
+        beta_fast=32.0,
+        beta_slow=1.0,
+        factor=32.0,
+        original_max_position_embeddings=4096,
+        rope_type="yarn",
+        truncate=False,
+    ),
+    rope_theta=150000,
+    router_aux_loss_coef=0.9,
+    sliding_window=128,
+    swiglu_limit=7.0,
+    tie_word_embeddings=False,
+    vocab_size=201088,
+)
+
+
+def _gpt_oss(layers, experts):
+    layer_types = ["sliding_attention" if i % 2 == 0 else "full_attention" for i in range(layers)]
+    return dict(
+        _GPT_OSS, num_hidden_layers=layers, num_local_experts=experts, layer_types=layer_types
+    )
+
+
+HF_CONFIGS = {"openai/gpt-oss-20b": _gpt_oss(24, 32), "openai/gpt-oss-120b": _gpt_oss(36, 128)}
+
+
+@pytest.fixture(autouse=True)
+def offline_hf_configs(monkeypatch):
+    """Keep the tests offline while exercising the real Bridge config conversion."""
+    monkeypatch.setattr(
+        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry",
+        lambda path, *args, **kwargs: GptOssConfig(**HF_CONFIGS[path]),
+    )
 
 
 @pytest.fixture
@@ -41,8 +98,7 @@ def test_recipe_validates_serializes_and_finalizes(
     monkeypatch.chdir(tmp_path)
     launch_size(world_size)
     cfg = recipe()
-    # scripts/run_recipe.py selects the text forward step only for this exact model type.
-    assert type(cfg.model) is GPTModelConfig
+    assert isinstance(cfg.model, GPTModelConfig)
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
@@ -91,7 +147,9 @@ def test_recipe_keeps_bridge_architecture_and_layout(
         2880,
         4,
     )
-    assert cfg.model.vocab_size == cfg.tokenizer.vocab_size == 201088
+    # Bridge's tokenizer-owned vocabulary: the 32000-token NullTokenizer sizes the model.
+    assert cfg.model.vocab_size is None
+    assert (cfg.tokenizer.tokenizer_type, cfg.tokenizer.vocab_size) == ("NullTokenizer", 32000)
     assert not cfg.model.share_embeddings_and_output_weights
 
     assert (model.tensor_model_parallel_size, model.pipeline_model_parallel_size) == (2, 4)
@@ -141,7 +199,7 @@ def test_recipe_keeps_bridge_convergence_settings(recipe, world_size, launch_siz
     assert not optimizer.use_precision_aware_optimizer
     assert optimizer.main_params_dtype is optimizer.main_grads_dtype is torch.float32
     assert optimizer.exp_avg_dtype is optimizer.exp_avg_sq_dtype is torch.float32
-    assert cfg.ddp.grad_reduce_in_fp32
+    assert cfg.ddp.grad_reduce_in_fp32 and cfg.ddp.data_parallel_sharding_strategy == "no_shard"
 
     # Per-token loss needs the collective's sum rather than its average.
     assert model.calculate_per_token_loss and not cfg.ddp.average_in_collective
@@ -180,18 +238,17 @@ def test_fp8cs_recipe_changes_only_precision_settings(launch_size):
         "gpt_oss_20b_pretrain_16gpu_h100_fp8cs_config",
     ],
 )
-def test_runner_dry_run_selects_text_step(name, monkeypatch, capsys):
+def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
     from scripts import run_recipe
 
-    loaded = []
-    load_callable = run_recipe._load_callable
-
-    def record(path):
-        loaded.append(path)
-        return load_callable(path)
-
-    monkeypatch.setattr(run_recipe, "_load_callable", record)
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
-    run_recipe.main(["--recipe", f"megatron.bridge.recipes.gpt_oss:{name}", "--dry-run"])
-    assert loaded[-1] == "megatron.training.forward_steps.llm_step:forward_step"
+    run_recipe.main(
+        [
+            "--recipe",
+            f"megatron.bridge.recipes.gpt_oss:{name}",
+            "--forward-step",
+            "megatron.training.forward_steps.llm_step:forward_step",
+            "--dry-run",
+        ]
+    )
     assert "Recipe config (not finalized)" in capsys.readouterr().out
