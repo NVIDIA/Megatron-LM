@@ -2497,9 +2497,10 @@ def test_explicit_ckpt_step_base_checkpoint_selection(
     )
     find_non_persistent.assert_not_called()
 
-    assert _load_base_checkpoint(
-        None, create_args, rank0=True, checkpoint=run_config.checkpoint
-    ) == (None, "", False, None)
+    for empty_load_dir in (None, ""):
+        assert _load_base_checkpoint(
+            empty_load_dir, create_args, rank0=True, checkpoint=run_config.checkpoint
+        ) == (None, "", False, None)
 
     run_config.checkpoint.ckpt_step = None
     assert (
@@ -2512,7 +2513,7 @@ def test_explicit_ckpt_step_base_checkpoint_selection(
 @pytest.mark.parametrize("ckpt_step", [None, 0, 7])
 def test_resolve_checkpoint_load_dir_respects_explicit_ckpt_step(tmp_path, ckpt_step):
     """A missing tracker under --load must not redirect an explicit --ckpt-step to
-    --pretrained-checkpoint, while load_dir=None still falls back."""
+    --pretrained-checkpoint, while empty/None load_dir still falls back."""
     run_dir = tmp_path / "run"
     pretrained_dir = tmp_path / "pretrained"
     pretrained_dir.mkdir()
@@ -2524,3 +2525,54 @@ def test_resolve_checkpoint_load_dir_respects_explicit_ckpt_step(tmp_path, ckpt_
     expected = str(pretrained_dir) if ckpt_step is None else str(run_dir)
     assert resolve_checkpoint_load_dir(checkpoint) == (expected, ckpt_step is None)
     assert resolve_checkpoint_load_dir(checkpoint, load_dir=None) == (str(pretrained_dir), True)
+    assert resolve_checkpoint_load_dir(checkpoint, load_dir="") == (str(pretrained_dir), True)
+
+
+def test_explicit_ckpt_step_does_not_leak_into_auxiliary_pretrained_reads(
+    tmp_path, create_args, run_config, monkeypatch
+):
+    """With a numbered resume checkpoint and a release-only pretrained checkpoint, auxiliary
+    pretrained reads (--use-checkpoint-args and RL reference loading) do not inherit ckpt_step."""
+    from megatron.rl import training_setup as rl_training_setup
+
+    pretrained_dir = tmp_path / "pretrained"
+    (pretrained_dir / "release" / "mp_rank_00").mkdir(parents=True)
+    (pretrained_dir / "latest_checkpointed_iteration.txt").write_text("release")
+    torch.save(
+        {"args": SimpleNamespace(hidden_size=128), "iteration": 0},
+        pretrained_dir / "release" / "mp_rank_00" / "model_optim_rng.pt",
+    )
+
+    run_dir = tmp_path / "run"
+    (run_dir / "iter_0000007" / "mp_rank_00").mkdir(parents=True)
+    torch.save(
+        {"args": SimpleNamespace(hidden_size=256), "iteration": 7},
+        run_dir / "iter_0000007" / "mp_rank_00" / "model_optim_rng.pt",
+    )
+
+    create_args.load = str(run_dir)
+    create_args.pretrained_checkpoint = str(pretrained_dir)
+    create_args.ckpt_step = 7
+    create_args.ckpt_format = "torch"
+    _, pretrained_ckpt_args = load_args_from_checkpoint(
+        create_args, load_arg="pretrained_checkpoint"
+    )
+    assert pretrained_ckpt_args.hidden_size == 128
+    _, resumed_ckpt_args = load_args_from_checkpoint(create_args)
+    assert resumed_ckpt_args.hidden_size == 256
+
+    # RL reference loading clears load_dir=None and must also clear ckpt_step=None for pretrained,
+    # then reload the resumed step with the run's policy.
+    run_config.checkpoint.load = str(run_dir)
+    run_config.checkpoint.pretrained_checkpoint = str(pretrained_dir)
+    run_config.checkpoint.ckpt_step = 7
+    calls = []
+    monkeypatch.setattr(rl_training_setup, "load_checkpoint", lambda *a, **kw: calls.append(kw))
+    monkeypatch.setattr(rl_training_setup, "update_num_microbatches", mock.Mock())
+    monkeypatch.setattr(rl_training_setup, "get_train_state", lambda: TrainState())
+
+    model = [SimpleNamespace(state_dict=lambda: {"w": torch.zeros(1)})]
+    rl_training_setup.load_reference_state_dict(model, {}, create_args, rollout_only=False)
+    assert len(calls) == 2
+    assert calls[0]["load_dir"] is None and calls[0]["ckpt_step"] is None
+    assert "ckpt_step" not in calls[1]

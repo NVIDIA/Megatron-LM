@@ -261,7 +261,7 @@ def resolve_checkpoint_load_dir(
     if load_dir is _UNSET:
         load_dir = checkpoint.load
     pretrained_dir = checkpoint.pretrained_checkpoint
-    allow_pretrained_fallback = load_dir is None or checkpoint.ckpt_step is None
+    allow_pretrained_fallback = not load_dir or checkpoint.ckpt_step is None
     if pretrained_dir is not None and allow_pretrained_fallback and not checkpoint_exists(load_dir):
         if not checkpoint_exists(pretrained_dir):
             raise FileNotFoundError('No checkpoint found in load directory or pretrained directory')
@@ -278,7 +278,7 @@ def _resolve_load_iteration(
     ``latest_checkpointed_iteration.txt`` otherwise; ``(-1, False, ...)`` when ``load_dir`` is
     ``None`` or no tracker exists. The third item names the legacy tracker, for the message of a
     missing checkpoint."""
-    if load_dir is None:
+    if not load_dir:
         return -1, False, 'because load directory is not defined'
     tracker_filename = get_checkpoint_tracker_filename(load_dir)
     if ckpt_step is not None:
@@ -540,7 +540,7 @@ def get_checkpoint_tracker_filename(checkpoints_path):
 
 def checkpoint_exists(checkpoints_path):
     """Return whether a persistent root has a train-state or legacy text tracker."""
-    if checkpoints_path is None:
+    if not checkpoints_path:
         return False
     return file_exists(
         get_checkpoint_train_state_filename(checkpoints_path, prefix="latest")
@@ -2435,7 +2435,7 @@ def _load_base_checkpoint(
     # Try to load non-persistent checkpoint first
     non_persistent_global_dir = (
         checkpoint.non_persistent_global_ckpt_dir
-        if checkpoint.non_persistent_global_ckpt_dir or load_dir is None
+        if checkpoint.non_persistent_global_ckpt_dir or not load_dir
         else os.path.join(load_dir, _NON_PERSISTENT_CKPT_SUBDIR)
     )
     # Explicit --ckpt-step targets a persistent iteration; skip non-persistent discovery.
@@ -2691,12 +2691,14 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
     """
     load_dir = getattr(args, load_arg)
 
-    if load_dir is None:
+    if not load_dir:
         print_rank_0('No load directory specified, using provided arguments.')
         return args
 
     # Parse time: no run config is registered yet, the load policy comes from the arguments.
     checkpoint = checkpoint_config_from_args(args)
+    if load_arg == 'pretrained_checkpoint' and getattr(args, 'load', None):
+        checkpoint = replace(checkpoint, ckpt_step=None)
     state_dict, checkpoint_name, release, ckpt_type = _load_base_checkpoint(
         load_dir, args, rank0=True, checkpointing_context=checkpointing_context,
         checkpoint=checkpoint,
