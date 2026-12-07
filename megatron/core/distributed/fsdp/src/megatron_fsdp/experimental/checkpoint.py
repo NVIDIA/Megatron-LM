@@ -52,11 +52,10 @@ def wrap_checkpoint_state(
     for key, parameter in model_state_dict.items():
         if not isinstance(parameter, torch.Tensor):
             continue
-        local_tensor = parameter.detach()
-        model_state_dict[key] = local_tensor
         if get_containing_parameter_group(parameter) is None:
+            model_state_dict[key] = parameter.detach()
             continue
-        model_state_dict[key] = as_dtensor(parameter, local_tensor)
+        model_state_dict[key] = as_dtensor(parameter)
         if optimizer_state_dict is not None and key in optimizer_state_dict["state"]:
             optimizer_state_dict["state"][key] = tree_map(
                 lambda value: (
