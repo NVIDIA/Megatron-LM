@@ -2791,7 +2791,13 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
 
 
 def _maybe_setup_gpt_to_hybrid_load(
-    args, ckpt_args, model, *, load_optim: bool, saved_save_optim: bool, checkpoint_model=None
+    model_config,
+    ckpt_args,
+    model,
+    *,
+    load_optim: bool,
+    saved_save_optim: bool,
+    checkpoint_model=None,
 ):
     """Detect a GPT (pure transformer) checkpoint being loaded into a HybridModel run.
 
@@ -2806,31 +2812,18 @@ def _maybe_setup_gpt_to_hybrid_load(
     RuntimeError for combinations that cannot be loaded.
     """
     from megatron.core.dist_checkpointing.gpt_checkpoint_interop import gpt_compatible_layer_maps
-    from megatron.core.models.mimo.model.base import MimoModel
+    from megatron.training.models.hybrid import get_hybrid_decoder, is_hybrid_encoder_stage
 
-    def _contains_hybrid_model(module):
-        # Megatron-FSDP and Float16Module both retain the wrapped module under
-        # ``module`` but are intentionally not handled by the regular
-        # ``unwrap_model`` helper. Multimodal wrappers (e.g. LLaVAModel) attach
-        # the language model under ``language_model`` instead.
-        while module is not None:
-            if isinstance(module, HybridModel):
-                return True
-            if isinstance(module, MimoModel):
-                language_module = module.mimo_config.language_model_spec.module
-                if isinstance(language_module, type) and issubclass(language_module, HybridModel):
-                    return True
-            inner = getattr(module, 'language_model', None)
-            if inner is not None and isinstance(inner, HybridModel):
-                return True
-            module = getattr(module, 'module', None)
-        return False
-
-    runtime_is_hybrid = any(_contains_hybrid_model(m) for m in model)
     if (ckpt_args is None or not vars(ckpt_args)) and not checkpoint_model:
         # Checkpoints imported by Megatron Bridge may omit training args entirely.
         # Without explicit source-model metadata, keep the regular loading path.
         return None, False
+    decoders = map(get_hybrid_decoder, model)
+    decoder = next((chunk for chunk in decoders if chunk is not None), None)
+    # On a dedicated encoder stage the language model lives on another pipeline rank.
+    runtime_is_hybrid = decoder is not None or any(
+        is_hybrid_encoder_stage(chunk, model_config) for chunk in model
+    )
     ckpt_pattern = _checkpoint_model_arg(checkpoint_model, 'hybrid_layer_pattern')
     if ckpt_pattern is _MISSING_CONFIG_VALUE or ckpt_pattern is None:
         ckpt_pattern = _checkpoint_model_arg(checkpoint_model, 'hybrid_override_pattern')
@@ -2854,9 +2847,9 @@ def _maybe_setup_gpt_to_hybrid_load(
     # GPT checkpoint feeding a HybridModel run: translate the sharded state
     # dict at load time instead of converting the checkpoint on disk.
     runtime_pattern = (
-        model[0].hybrid_layer_pattern
-        if isinstance(model[0], HybridModel)
-        else getattr(get_run_config().model, 'hybrid_layer_pattern', None)
+        decoder.hybrid_layer_pattern
+        if decoder is not None
+        else getattr(model_config, 'hybrid_layer_pattern', None)
     )
     if not runtime_pattern:
         raise RuntimeError(
@@ -3127,7 +3120,11 @@ def load_checkpoint(
     # optimizer state that can be retargeted from GPTModel to HybridModel.
     gpt_compat_layer_maps, gpt_compat_load_optim = (
         _maybe_setup_gpt_to_hybrid_load(
-            args, ckpt_args, model, load_optim=load_optim, saved_save_optim=saved.save_optim,
+            cfg.model,
+            ckpt_args,
+            model,
+            load_optim=load_optim,
+            saved_save_optim=saved.save_optim,
             checkpoint_model=checkpoint_model,
         )
         if ckpt_format in ('torch_dist', 'fsdp_dtensor') and state_dict is not None

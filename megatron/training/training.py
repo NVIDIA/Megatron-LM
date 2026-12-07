@@ -18,7 +18,6 @@ import logging
 import math
 import os
 import sys
-import warnings
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -172,7 +171,13 @@ from megatron.training.logging.packed_sequence_stats import (
     consume_packed_sequence_stats_in_iteration,
     update_packed_sequence_stats,
 )
-from megatron.training.models import HybridModelConfig, LLaVAModelConfig, ModelConfig, T5ModelConfig
+from megatron.training.models import ModelConfig, T5ModelConfig
+from megatron.training.models.hybrid import (
+    get_hybrid_decoder,
+    hybrid_configured,
+    hybrid_metrics_group,
+    is_hybrid_encoder_stage,
+)
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
 # Local.
@@ -822,50 +827,34 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
     return total_real_tokens / dedup, seqlen_squared_sum / dedup
 
 
-def _hybrid_model_flops(hybrid_models, pp_group, **kwargs):
-    """Combine PP estimates; NaN means an estimator is not implemented.
-
-    Reduce a separate error flag so an unsupported layer on one stage cannot
-    hide a broken estimator on another. All stages enter the same collective.
-    """
+def _hybrid_model_flops(hybrid_models, pp_group, *, contribute=True, **kwargs):
+    """Validate every local estimator and sum contributing ranks' FLOPs."""
     error = None
+    flops = 0.0
     try:
-        flops = float(
-            sum(model.estimate_flops(include_backward=True, **kwargs) for model in hybrid_models)
-        )
-        if not math.isfinite(flops) or flops < 0:
-            raise ValueError("The local model returned an invalid FLOP estimate.")
-    except NotImplementedError:
-        flops = float("nan")
+        for model in hybrid_models:
+            estimate = model.estimate_flops(include_backward=True, **kwargs)
+            if not math.isfinite(estimate) or estimate < 0:
+                raise ValueError("The local model returned an invalid FLOP estimate.")
+            flops += float(estimate)
     except Exception as exc:
-        # Every PP rank must enter the collective even if a local layer cannot estimate.
+        # All ranks must reach the collective before a local error can propagate.
         error = exc
-        flops = float("nan")
+    if not contribute:
+        flops = 0.0
     if pp_group is not None and torch.distributed.get_world_size(pp_group) > 1:
-        device = (
-            torch.cuda.current_device()
-            if torch.distributed.get_backend(pp_group) == "nccl"
-            else "cpu"
-        )
+        device = "cpu"
+        if torch.cuda.is_available() and torch.distributed.get_backend(pp_group) != "gloo":
+            device = torch.cuda.current_device()
         total = torch.tensor([flops, error is not None], dtype=torch.float64, device=device)
         torch.distributed.all_reduce(total, group=pp_group)
-        flops, failed_stages = total.tolist()
-    else:
-        failed_stages = int(error is not None)
+        flops, failed = total.tolist()
+        if failed and error is None:
+            raise ValueError("A peer rank returned an invalid FLOP estimate or could not estimate.")
     if error is not None:
         raise error
-    if failed_stages:
-        raise ValueError("A pipeline stage returned an invalid FLOP estimate or could not estimate.")
-    if math.isnan(flops):
-        warnings.warn(
-            "FLOPs are unavailable because a model layer has no estimate_flops implementation. "
-            "Training will continue without FLOPs-derived metrics.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        return flops
-    if not math.isfinite(flops) or flops < 0:
-        raise ValueError("A pipeline stage returned an invalid FLOP estimate or could not estimate.")
+    if not math.isfinite(flops):
+        raise ValueError("The total FLOP estimate is not finite.")
     return flops
 
 
@@ -905,10 +894,8 @@ def num_floating_point_operations(
             padding shows up in the reported FLOPs.
         hybrid_models: All local, unwrapped model chunks for a hybrid language backbone.
 
-    Returns:
-        Batch FLOPs, or NaN when a Hybrid layer has not implemented its estimator.
-        Other estimator errors remain fatal. NaN also marks cumulative compute as
-        unavailable, so checkpoints cannot turn a partial count into a valid total.
+    Raises:
+        NotImplementedError: A local Hybrid layer does not implement its FLOP estimator.
     """
     llm_seq_length = sequence_length
     if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
@@ -923,26 +910,20 @@ def num_floating_point_operations(
         total_real_tokens_in_batch = batch_size * llm_seq_length
 
     if hybrid_models:
-        pp_group = hybrid_models[0].pg_collection.pp
-        # Keep the outer chunk's PP group: encoder-only stages have no local decoder
-        # but must still join the reduction. Resolve each virtual chunk independently.
-        hybrid_models = (
-            chunk if isinstance(chunk, HybridModel) else chunk.language_model
+        group, contribute = hybrid_metrics_group(hybrid_models[0])
+        decoders = (
+            get_hybrid_decoder(chunk)
             for chunk in hybrid_models
-            if isinstance(chunk, HybridModel) or getattr(chunk, "add_decoder", True)
+            if not is_hybrid_encoder_stage(chunk, model_config)
         )
         return _hybrid_model_flops(
-            hybrid_models,
-            pp_group,
+            decoders,
+            group,
+            contribute=contribute,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
         )
-    if (
-        hybrid_models is not None
-        or isinstance(model_config, HybridModelConfig)
-        or is_hybrid_model(model_config)
-        or getattr(model_config, "hybrid_layer_config_list", None) is not None
-    ):
+    if hybrid_models is not None or hybrid_configured(model_config):
         raise ValueError("Hybrid layer FLOP accounting requires constructed HybridModel chunks.")
 
     from megatron.core.transformer.attention import self_attention_flops
@@ -3432,45 +3413,50 @@ def _moe_loss_metric_names(*moe_configs) -> list[str]:
     return track_names
 
 
-def _hybrid_config_list_moe_logging_metadata(model):
-    """Count built-in routers across the full config-list architecture on every PP rank."""
-    if not isinstance(model, HybridModel) or model.hybrid_layer_config_list is None:
-        return None
-
+def _hybrid_config_list_moe_logging_metadata(chunks):
+    """Resolve the full decoder's router metrics once, including on encoder-only ranks."""
     from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 
-    moe_configs = [
-        entry for entry in model.hybrid_layer_config_list if type(entry) is MoELayerConfig
-    ]
-    num_moe_layers = len(moe_configs)
-    if model.config.mtp_use_repeated_layer and model.mtp_num_depths > 1:
-        # The source list includes every depth, but shared routers contribute only once.
-        routers_per_depth = sum(
-            type(entry) is MoELayerConfig for entry in model.mtp_layer_config_list
-        )
-        num_moe_layers -= (model.mtp_num_depths - 1) * routers_per_depth
-    layers = model.config.num_layers + model.mtp_num_depths
-    num_hash_layers = max(model.config.moe_num_hash_layers, 0)
-    return _moe_loss_metric_names(*moe_configs), layers, num_moe_layers, num_hash_layers
+    if not chunks:
+        return None
+
+    decoders = map(get_hybrid_decoder, chunks)
+    decoder = next((decoder for decoder in decoders if decoder is not None), None)
+    entries = getattr(decoder, "hybrid_layer_config_list", None)
+    metadata = None
+    if entries is not None:
+        moe_configs = [entry for entry in entries if type(entry) is MoELayerConfig]
+        num_moe_layers = len(moe_configs)
+        if decoder.config.mtp_use_repeated_layer and decoder.mtp_num_depths > 1:
+            # The source list includes every depth, but shared routers contribute only once.
+            routers_per_depth = sum(
+                type(entry) is MoELayerConfig for entry in decoder.mtp_layer_config_list
+            )
+            num_moe_layers -= (decoder.mtp_num_depths - 1) * routers_per_depth
+        layers = decoder.config.num_layers + decoder.mtp_num_depths
+        num_hash_layers = max(decoder.config.moe_num_hash_layers, 0)
+        metadata = _moe_loss_metric_names(*moe_configs), layers, num_moe_layers, num_hash_layers
+
+    # All stages must agree on which tracker collectives to enter, even when only a
+    # remote decoder knows the config list supplied by the provider.
+    group, _ = hybrid_metrics_group(chunks[0])
+    if group is not None and (size := torch.distributed.get_world_size(group)) > 1:
+        by_rank = [None] * size
+        torch.distributed.all_gather_object(by_rank, metadata, group=group)
+        metadata = next((item for item in by_rank if item is not None), None)
+    return metadata
 
 
 def _hybrid_model_chunks_for_runtime_metrics(model, model_config):
     """Return the local chunks when training a hybrid language backbone."""
-    hybrid_config = isinstance(model_config, HybridModelConfig) or is_hybrid_model(model_config)
     if model:
         chunks = unwrap_model(model)
         if all(
-            isinstance(chunk, HybridModel)
-            or isinstance(getattr(chunk, "language_model", None), HybridModel)
-            or (
-                hybrid_config
-                and hasattr(chunk, "language_model")
-                and getattr(chunk, "add_decoder", None) is False
-            )
+            get_hybrid_decoder(chunk) is not None or is_hybrid_encoder_stage(chunk, model_config)
             for chunk in chunks
         ):
             return chunks
-    if hybrid_config:
+    if hybrid_configured(model_config):
         raise ValueError("Hybrid training requires constructed HybridModel chunks to estimate FLOPs.")
     return None
 
@@ -3700,8 +3686,6 @@ def training_log(
     # Log MoE metrics.
     moe_log_string = ""
     num_moe_layers = 0
-    if moe_logging_metadata is None and model:
-        moe_logging_metadata = _hybrid_config_list_moe_logging_metadata(unwrap_model(model[0]))
     if moe_logging_metadata is not None:
         track_names, layers, num_moe_layers, num_hash_layers = moe_logging_metadata
     elif cfg.model.transformer.num_moe_experts is not None:
@@ -3830,8 +3814,7 @@ def training_log(
             elapsed_time_per_iteration * 10**12 * llm_world_size
         )
 
-        log_throughput = cfg.logger.log_throughput and math.isfinite(throughput)
-        one_logger_utils.track_e2e_metrics(log_throughput, throughput if log_throughput else None)
+        one_logger_utils.track_e2e_metrics(cfg.logger.log_throughput, throughput)
 
         # We log to stdout after the first iteration (controlled by `is_first_iteration`)
         # to document initialization overhead. Log statistics to TensorBoard and
@@ -3856,7 +3839,7 @@ def training_log(
         log_string += ' elapsed time per iteration (ms): {:.1f} |'.format(
             elapsed_time_per_iteration * 1000.0
         )
-        if log_throughput:
+        if cfg.logger.log_throughput:
             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
             if cfg.logger.log_timers_to_tensorboard:
                 if writer:
@@ -3943,7 +3926,9 @@ def training_log(
         callback_manager.callback_context.timers_to_log = timers_to_log
         callback_manager.callback_context.batch_size = batch_size
         callback_manager.callback_context.elapsed_time_per_iteration = elapsed_time_per_iteration
-        callback_manager.callback_context.throughput = throughput if log_throughput else None
+        callback_manager.callback_context.throughput = (
+            throughput if cfg.logger.log_throughput else None
+        )
         callback_manager.trigger("on_log")
         log_string += "".join(log_fragments)
         print_rank_last(log_string)
@@ -3963,7 +3948,7 @@ def training_log(
                 meter=_otel_telemetry_log.meter,
                 step_duration_ms=elapsed_time_per_iteration * 1000.0,
                 loss=_avg_loss,
-                throughput_tflops=throughput if log_throughput else None,
+                throughput_tflops=throughput if cfg.logger.log_throughput else None,
                 grad_norm=grad_norm,
                 learning_rate=learning_rate,
                 skipped_iters=_otel_skipped_iters_snapshot,
@@ -4581,9 +4566,14 @@ def train(
     timers = get_timers()
     train_state = get_train_state()
     hybrid_models = _hybrid_model_chunks_for_runtime_metrics(model, cfg.model)
-    moe_logging_metadata = _hybrid_config_list_moe_logging_metadata(
-        hybrid_models[0] if hybrid_models else None
-    )
+    moe_logging_metadata = _hybrid_config_list_moe_logging_metadata(hybrid_models)
+    if (
+        moe_logging_metadata is not None
+        and isinstance(pg_collection, MultiModuleProcessGroupCollection)
+        and not pg_collection.has_language_model()
+    ):
+        # The independent encoder grid has no language routers to report.
+        moe_logging_metadata = ([], 0, 0, 0)
 
     fault_injector_config = cfg.fault_tolerance.fault_injector
 

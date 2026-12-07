@@ -2,7 +2,6 @@
 
 """Runtime integration for layers implemented outside Megatron Core."""
 
-import math
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid import MTPSplit, PipelineSplit
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.utils import create_layer_config
@@ -98,7 +98,7 @@ def test_training_forwards_packed_sequence_counts_to_external_estimator(monkeypa
 
 
 @pytest.mark.parametrize("pattern", ["-", None], ids=["pattern", "config-list"])
-def test_training_continues_without_a_layer_estimator(pattern):
+def test_training_propagates_missing_layer_estimator(pattern):
     config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=2)
     layer_config = create_layer_config(config, "-")
     model_config = HybridModelConfig(
@@ -112,8 +112,8 @@ def test_training_continues_without_a_layer_estimator(pattern):
     model.hybrid_layer_config_list = model_config.hybrid_layer_config_list
     chunks = _hybrid_model_chunks_for_runtime_metrics([model], model_config)
 
-    with pytest.warns(RuntimeWarning, match="FLOPs are unavailable"):
-        assert math.isnan(_flops(*chunks, model_config=model_config))
+    with pytest.raises(NotImplementedError, match="MegatronModule must implement estimate_flops"):
+        _flops(*chunks, model_config=model_config)
 
 
 @pytest.mark.parametrize("pattern", ["---", None], ids=["pattern", "config-list"])
@@ -250,11 +250,9 @@ def test_estimation_failures_propagate_across_pipeline_ranks(monkeypatch, local_
 
     def reduce_failure(value, *, group):
         assert group is pp_group
-        if local_estimate is not None:
-            assert torch.isnan(value[0]).item()
+        assert value[1].item() == (local_estimate is not None)
         reductions.append(value[0].item())
-        value[0] = float("nan")
-        value[1] = 1  # A remote stage has a real estimator error.
+        value[1].add_(1)  # A remote stage also failed to estimate.
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce_failure)
     config = _config()
@@ -277,7 +275,7 @@ def _moe_metadata(root, entries, *, mtp_template=None, mtp_depths=0):
         mtp_layer_config_list=mtp_template,
         mtp_num_depths=mtp_depths,
     )
-    return _hybrid_config_list_moe_logging_metadata(model)
+    return _hybrid_config_list_moe_logging_metadata([model])
 
 
 @pytest.mark.parametrize("repeated_mtp", [False, True])
@@ -351,7 +349,7 @@ def test_saved_hybrid_family_preserves_checkpoint_policy_and_runtime_args(run_co
     assert state["model"] == {"weight": 1}
     # A Python provider can supply the model even when the saved launcher config describes GPT.
     assert checkpointing._maybe_setup_gpt_to_hybrid_load(
-        args,
+        run_config.model,
         saved_args,
         [model],
         load_optim=True,
@@ -362,13 +360,17 @@ def test_saved_hybrid_family_preserves_checkpoint_policy_and_runtime_args(run_co
 
 def test_checkpoint_layer_list_selects_native_load_without_saved_args():
     config = _config()
-    saved = HybridModelConfig(transformer=config, hybrid_layer_config_list=[config] * 3).as_dict()
-    options = dict(load_optim=False, saved_save_optim=False, checkpoint_model=saved)
+    model_config = HybridModelConfig(transformer=config, hybrid_layer_config_list=[config] * 3)
+    options = dict(
+        load_optim=False, saved_save_optim=False, checkpoint_model=model_config.as_dict()
+    )
     assert checkpointing._maybe_setup_gpt_to_hybrid_load(
-        Namespace(), None, [Mock(spec=HybridModel)], **options
+        model_config, None, [Mock(spec=HybridModel)], **options
     ) == (None, False)
+    # A concrete GPT decoder takes precedence over a stale Hybrid run config.
+    gpt = _bare(LLaVAModel, config, add_decoder=True, language_model=Mock(spec=GPTModel))
     with pytest.raises(RuntimeError, match="non-hybrid model"):
-        checkpointing._maybe_setup_gpt_to_hybrid_load(Namespace(), None, [object()], **options)
+        checkpointing._maybe_setup_gpt_to_hybrid_load(model_config, None, [gpt], **options)
 
 
 def test_pattern_checkpoint_can_be_loaded_after_conversion_to_gpt(run_config):
@@ -379,7 +381,7 @@ def test_pattern_checkpoint_can_be_loaded_after_conversion_to_gpt(run_config):
     # The offline converter clears the pattern when it writes the target GPT checkpoint.
     state["args"].hybrid_layer_pattern = None
     assert checkpointing._maybe_setup_gpt_to_hybrid_load(
-        args, state["args"], [object()], load_optim=False, saved_save_optim=False
+        run_config.model, state["args"], [object()], load_optim=False, saved_save_optim=False
     ) == (None, False)
 
 
@@ -391,7 +393,7 @@ def test_external_layer_keeps_config_list_gpt_conversion_restriction(run_config)
     model.hybrid_layer_config_list = [config] * config.num_layers
     with pytest.raises(RuntimeError, match="requires --hybrid-layer-pattern"):
         checkpointing._maybe_setup_gpt_to_hybrid_load(
-            Namespace(),
+            run_config.model,
             Namespace(hybrid_layer_pattern=None),
             [model],
             load_optim=False,

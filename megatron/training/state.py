@@ -20,8 +20,7 @@ class TrainState(Stateful):
     consumed_train_samples: int = 0
     skipped_train_samples: int = 0
     consumed_valid_samples: int = 0
-    # NaN records that some training steps have no FLOP estimate. Preserve it on
-    # resume rather than presenting a partial total as the full run's compute.
+    # Older checkpoints can contain NaN when a previous step had no FLOP estimate.
     num_floating_point_operations_so_far: float = 0.0
     # FLOPs at the start of this run; derived on resume, not checkpointed.
     resume_num_floating_point_operations: float = 0.0

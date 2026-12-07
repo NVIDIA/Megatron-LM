@@ -30,10 +30,10 @@ def _assert_equal(actual, expected):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA GPUs")
 def test_hybrid_native_training_and_resume(tmp_path):
-    """Missing FLOPs must affect neither training nor checkpoint continuation."""
+    """Training requires a working estimator and preserves its FLOPs across resume."""
     root = Path(__file__).resolve().parents[5]
 
-    def run(name, *arguments):
+    def run(name, *arguments, expected_error=None):
         log = tmp_path / f"{name}-{'resume' if '--resume' in arguments else 'train'}.log"
         command = [
             sys.executable,
@@ -58,40 +58,44 @@ def test_hybrid_native_training_and_resume(tmp_path):
                 timeout=300,
                 check=False,
             )
-        assert result.returncode == 0, log.read_text()[-16000:]
-        assert "common state dict differs" not in log.read_text()
+        output = log.read_text()
+        if expected_error is not None:
+            assert result.returncode != 0
+            assert expected_error in output, output[-16000:]
+            return
+        assert result.returncode == 0, output[-16000:]
+        assert "common state dict differs" not in output
         return [
             torch.load(tmp_path / name / f"result-{rank}.pt", map_location="cpu", weights_only=True)
             for rank in range(2)
         ]
 
-    supported = run("supported")
-    uninterrupted = run("unavailable", "--missing-estimator")
-    first = run("resume", "--missing-estimator", "--iterations", "4")
-    resumed = run("resume", "--missing-estimator", "--resume")
+    run(
+        "missing",
+        "--missing-estimator",
+        expected_error="UncountedGainLayer must implement estimate_flops",
+    )
+    uninterrupted = run("uninterrupted")
+    first = run("resume", "--iterations", "4")
+    resumed = run("resume", "--resume")
     for rank in range(2):
         assert first[rank]["iteration"] == 4
         assert resumed[rank]["iteration"] == uninterrupted[rank]["iteration"] == 8
-        assert math.isnan(resumed[rank]["flops"])
-        assert math.isnan(uninterrupted[rank]["flops"])
-        assert math.isfinite(supported[rank]["flops"]) and supported[rank]["flops"] > 0
+        assert 0 < first[rank]["flops"] < resumed[rank]["flops"]
+        assert resumed[rank]["flops"] == uninterrupted[rank]["flops"]
         _assert_equal(
             first[rank]["losses"] + resumed[rank]["losses"], uninterrupted[rank]["losses"]
         )
-        _assert_equal(supported[rank]["losses"], uninterrupted[rank]["losses"])
         for key in ("weights", "optimizer", "scheduler"):
             _assert_equal(resumed[rank][key], uninterrupted[rank][key])
-            _assert_equal(supported[rank][key], uninterrupted[rank][key])
         _assert_equal(resumed[rank]["weights"], resumed[0]["weights"])
 
-    for name in ("supported", "unavailable", "resume"):
+    for name in ("uninterrupted", "resume"):
         events = EventAccumulator(str(tmp_path / name / "tensorboard"))
         events.Reload()
         tags = events.Tags()["scalars"]
         assert "lm loss" in tags
-        assert ("throughput" in tags) == (name == "supported")
-        if name == "supported":
-            assert all(
-                math.isfinite(event.value) and event.value > 0
-                for event in events.Scalars("throughput")
-            )
+        assert "throughput" in tags
+        assert all(
+            math.isfinite(event.value) and event.value > 0 for event in events.Scalars("throughput")
+        )

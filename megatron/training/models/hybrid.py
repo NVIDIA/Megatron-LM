@@ -19,12 +19,15 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
     with_norm_backend,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY, ModuleLayout
+from megatron.core.models.mimo.model.base import MimoModel
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.post_training.modelopt.hybrid.model_specs import get_hybrid_stack_modelopt_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.utils import unwrap_model
 from megatron.training.models.base import ModelBuilder, ModelConfig, compose_hooks
 from megatron.training.models.dist_utils import unimodal_build_distributed_models
 from megatron.training.models.transforms import ModelTransformConfig
@@ -141,6 +144,55 @@ class HybridModelConfig(ModelConfig):
 
         if hasattr(self.transformer, "finalize") and callable(self.transformer.finalize):
             self.transformer.finalize()
+
+
+def hybrid_configured(model_config) -> bool:
+    """Whether the run config identifies its language backbone as Hybrid."""
+    from megatron.training.utils import is_hybrid_model
+
+    return (
+        isinstance(model_config, HybridModelConfig)
+        or is_hybrid_model(model_config)
+        or getattr(model_config, "hybrid_layer_config_list", None) is not None
+    )
+
+
+def get_hybrid_decoder(chunk) -> HybridModel | None:
+    """Return the built Hybrid decoder, including one wrapped independently by MiMo."""
+    chunk = unwrap_model(chunk)
+    if isinstance(chunk, HybridModel):
+        return chunk
+    decoder = unwrap_model(getattr(chunk, "language_model", None))
+    return decoder if isinstance(decoder, HybridModel) else None
+
+
+def is_hybrid_encoder_stage(chunk, model_config) -> bool:
+    """Identify an explicitly encoder-only stage of a Hybrid language backbone."""
+    chunk = unwrap_model(chunk)
+    if not hasattr(chunk, "language_model") or chunk.language_model is not None:
+        return False
+    if isinstance(chunk, MimoModel):
+        language_type = chunk.mimo_config.language_model_spec.module
+        return (
+            not chunk.role.has_language_module
+            and isinstance(language_type, type)
+            and issubclass(language_type, HybridModel)
+        )
+    return getattr(chunk, "add_decoder", None) is False and hybrid_configured(model_config)
+
+
+def hybrid_metrics_group(chunk) -> tuple[torch.distributed.ProcessGroup | None, bool]:
+    """Return the reduction group and whether this rank contributes decoder FLOPs."""
+    pp_group = getattr(getattr(chunk, "pg_collection", None), "pp", None)
+    if isinstance(chunk, MimoModel) and chunk.role.mode is ModuleLayout.NON_COLOCATED:
+        # The encoder and language pipelines have disjoint groups. Sum one complete
+        # language pipeline so every rank sees the same total without counting replicas.
+        grid = chunk.mimo_config.module_to_grid_map[MIMO_LANGUAGE_MODULE_KEY]
+        contributes = chunk.role.has_language_module and (
+            torch.distributed.get_global_rank(pp_group, 0) == grid.rank_offset
+        )
+        return torch.distributed.group.WORLD, contributes
+    return pp_group, True
 
 
 def _check_modelopt_spec_supported(use_wide_residual: bool) -> None:
