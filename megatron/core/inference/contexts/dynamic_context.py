@@ -1958,6 +1958,18 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self._allocate_memory_buffer()
             self._allocate_mamba_states()
 
+        if isinstance(self.dsa_metadata, FlashInferDSAMetadata):
+            from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
+
+            # Compile the union core's kernels now rather than at the first prefill step (or
+            # the first eager step past 256 union-core groups).
+            dsa_gqa_flashinfer.warm_up_union_core(
+                self.dsa_metadata,
+                self.memory_buffer[0, 0],
+                self.memory_buffer[1, 0],
+                index_topk=self.dsa_index_topk,
+            )
+
         # Allocate Mamba prefix cache if configured
         self.mamba_slot_allocator: Optional[MambaSlotAllocator] = None
         if (
@@ -3227,15 +3239,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             else:
                 # Only prefill requests can take the FlashInfer plan's prefill tiles, so size them
                 # by the graph's padded prefill count (the step's own when eager), not every request.
-                # A graph's union core also serves any context length; an eager step's, its own.
-                graphed = self.using_cuda_graph_this_step()
                 extra["padded_prefill_requests"] = (
                     self.padded_batch_dimensions.prefill_req_count
-                    if graphed
+                    if self.using_cuda_graph_this_step()
                     else attn_dimensions.prefill_req_count
                 )
-                if not graphed and real_bs:
-                    extra["union_keys"] = int(self._cpu_mha_kv_seq_lengths[:real_bs].max())
             self.dsa_metadata.update(
                 self._cpu_mha_query_lengths[:real_bs].tolist(),
                 self._cpu_mha_kv_seq_lengths[:real_bs].tolist(),
