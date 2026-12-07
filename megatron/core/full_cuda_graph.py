@@ -277,15 +277,21 @@ class FullCudaGraphWrapper:
         else:
             assert isinstance(data_iterator, list) and len(data_iterator) == len(model)
             data_list = []
+            # All chunks are drained before the schedule runs, so each chunk with an
+            # iterator needs its own run of static buffer slots.
+            slot_offset = 0
             for i in range(len(model)):
                 if data_iterator[i] is not None:
                     data_list_i = []
                     for b in range(num_microbatches):
                         data_list_i.append(
                             self.static_loader(
-                                next(data_iterator[i]), 'training' if training else 'validation', b
+                                next(data_iterator[i]),
+                                'training' if training else 'validation',
+                                slot_offset + b,
                             )
                         )
+                    slot_offset += num_microbatches
                     data_list.append(iter(data_list_i))
                 else:
                     data_list.append(None)
@@ -397,6 +403,7 @@ class FullCudaGraphWrapper:
                 cls.cuda_graph[graph_stage] = None
             cls.result[graph_stage] = None
             cls.curr_iteration[graph_stage] = 0
+            StaticBufferLoader.static_buffers[graph_stage] = []
             get_rerun_state_machine().clear_deferred_validations(graph_stage)
         if captured:
             symmetric_wgrad_pool.reset_completed_reuse_events()
@@ -417,6 +424,7 @@ def _release_full_cuda_graphs() -> None:
     for stage in FullCudaGraphWrapper.cuda_graph:
         FullCudaGraphWrapper.result[stage] = None
         FullCudaGraphWrapper.curr_iteration[stage] = 0
+        StaticBufferLoader.static_buffers[stage] = []
 
 
 register_model_parallel_teardown(TeardownStage.RELEASE_CUDA_GRAPHS, _release_full_cuda_graphs)
