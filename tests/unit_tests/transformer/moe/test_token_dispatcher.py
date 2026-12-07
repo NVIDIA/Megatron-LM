@@ -28,6 +28,7 @@ from megatron.core.transformer.moe.fused_a2a import (
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.moe_utils import get_capacity, pad_routing_map
 from megatron.core.transformer.moe.token_dispatcher import (
+    MoEAllGatherTokenDispatcher,
     MoEAlltoAllTokenDispatcher,
     MoEFlexTokenDispatcher,
     _DeepepManager,
@@ -1093,6 +1094,46 @@ def test_alltoall_combine_postprocess_releases_router_probs():
     torch.testing.assert_close(output, expected)
     assert dispatcher.probs is None
     assert probs_ref() is None, "the router probs (and their graph) are still referenced"
+
+
+def test_allgather_combine_postprocess_releases_routing_tensors():
+    """combine_postprocess drops the allgather dispatcher's references to local_probs,
+    local_map, and reversed_local_input_permutation_mapping so the router's autograd graph
+    is not kept alive until the next forward (under full recompute, through the rest of
+    backward), while preserving cached shape tuples for partial CUDA graph replay.
+    """
+    dispatcher = object.__new__(MoEAllGatherTokenDispatcher)
+    num_tokens, hidden, num_experts = 3, 4, 2
+    expected_shape = torch.Size([num_tokens, 1, hidden])
+    expected_pre_shape = torch.Size([num_tokens, hidden])
+    dispatcher.hidden_shape = expected_shape
+    dispatcher.hidden_shape_before_permute = expected_pre_shape
+
+    logits = torch.randn(num_tokens, num_experts, requires_grad=True)
+    probs = torch.softmax(logits, dim=-1)
+    local_map = torch.ones(num_tokens, num_experts, dtype=torch.bool)
+    local_probs = probs.T.contiguous().masked_select(local_map.T.contiguous())
+    rev_map = torch.tensor([0, 1, 2, 0, 1, 2])
+    local_probs_ref = weakref.ref(local_probs)
+    local_map_ref = weakref.ref(local_map)
+    rev_map_ref = weakref.ref(rev_map)
+    dispatcher.local_probs = local_probs
+    dispatcher.local_map = local_map
+    dispatcher.reversed_local_input_permutation_mapping = rev_map
+    del probs, local_probs, local_map, rev_map
+
+    combined = torch.arange(num_tokens * hidden, dtype=torch.float32).view(num_tokens, hidden)
+    output = dispatcher.combine_postprocess(combined)
+
+    torch.testing.assert_close(output, combined.view(expected_shape))
+    assert dispatcher.local_probs is None
+    assert dispatcher.local_map is None
+    assert dispatcher.reversed_local_input_permutation_mapping is None
+    assert local_probs_ref() is None, "local_probs (and its autograd graph) is still referenced"
+    assert local_map_ref() is None, "local_map is still referenced"
+    assert rev_map_ref() is None, "reversed_local_input_permutation_mapping is still referenced"
+    assert dispatcher.hidden_shape == expected_shape
+    assert dispatcher.hidden_shape_before_permute == expected_pre_shape
 
 
 def test_hybridep_dropless_excludes_padding_rows(monkeypatch):
