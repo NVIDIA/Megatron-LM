@@ -834,8 +834,8 @@ class RequestIntakeMixin:
 
         Walks the captured-CG list (sorted descending by token_count) and returns the largest chunk
         that falls within budget and produces an applicable batch_dim under the engine's matching
-        mode (strict for hybrid models). Callers must explicitly handle the None case rather than
-        scheduling eagerly.
+        mode (strict for hybrid models and speculative decoding). Callers must explicitly handle
+        the None case rather than scheduling eagerly.
         """
         active_tok = self.context.active_token_count
         active_p = self.context.num_prefill_requests
@@ -852,7 +852,9 @@ class RequestIntakeMixin:
                 prefill_req_count=active_p + 1,
                 decode_req_count=active_d,
             )
-            if cg.is_applicable_for_batch_dim(candidate, strict=strict):
+            if cg.is_applicable_for_batch_dim(
+                candidate, strict=strict, num_speculative_tokens=self.context.num_speculative_tokens
+            ):
                 if chunk == max_chunk_tokens:
                     return chunk
                 best_chunk = max(best_chunk or 0, chunk)
@@ -939,6 +941,7 @@ class RequestIntakeMixin:
             cuda_graph_batch_dimensions_list=self.context.cuda_graph_batch_dimensions_list,
             strict=self.context.is_hybrid_model,
             match_ep_token_counts=False,
+            num_speculative_tokens=self.context.num_speculative_tokens,
         )
         return matched is not None
 

@@ -3104,6 +3104,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             ep_group=self.expert_model_parallel_group,
             match_ep_token_counts=self._nccl_ep_dispatcher or self._training_ep_dispatcher,
             ep_zmq_communicator=self._ep_zmq_communicator,
+            num_speculative_tokens=self.num_speculative_tokens,
         )
         if self._sync_ep_decode_only:
             self._ep_decode_only = (

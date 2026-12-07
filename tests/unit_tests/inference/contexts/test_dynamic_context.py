@@ -5175,6 +5175,52 @@ class TestDynamicContext:
 
     @pytest.mark.internal
     @rounder_override(64)
+    def test_mixed_cuda_graph_step_keeps_every_speculative_verify_row(self):
+        """A graphed mixed step returns a logit row for every position it verifies.
+
+        7 decode requests with 3 speculative tokens and 1 prefill request need
+        7 * 4 + 1 = 29 rows. The [128]: 2 P + 6 D graph has enough request slots but
+        returns 6 * 4 + 2 = 26 rows, so the step must take the graph with 7 decode slots.
+        """
+        num_spec, num_decode, prefill_length = 3, 7, 40
+        ctx = DynamicInferenceContext(
+            model_config=TransformerConfig(
+                params_dtype=torch.float32, num_layers=2, kv_channels=8, num_attention_heads=2
+            ),
+            inference_config=InferenceConfig(
+                max_sequence_length=512,
+                buffer_size_gb=0.05,
+                block_size_tokens=256,
+                num_speculative_tokens=num_spec,
+                max_requests=8,
+                num_cuda_graphs=4,
+                use_cuda_graphs_for_non_decode_steps=True,
+                unified_memory_level=0,
+            ),
+        )
+        self._add_and_step_decode_requests(ctx, num_decode)
+        ctx.add_request(
+            DynamicInferenceRequest(
+                request_id=100,
+                prompt_tokens=torch.arange(0, prefill_length, device='cuda'),
+                sampling_params=SamplingParams(num_tokens_to_generate=50),
+            )
+        )
+        ctx.cuda_graph_batch_dimensions_list = [
+            InferenceBatchDimensions(token_count=128, prefill_req_count=2, decode_req_count=6),
+            InferenceBatchDimensions(token_count=256, prefill_req_count=1, decode_req_count=7),
+        ]
+
+        ctx.initialize_attention_state()
+
+        assert ctx.using_cuda_graph_this_step()
+        decode_rows = num_decode * (num_spec + 1)
+        assert ctx.num_last_token_logits == decode_rows + 1
+        expected_idxs = list(range(decode_rows)) + [decode_rows + prefill_length - 1]
+        assert ctx.speculative_required_logit_indices().tolist() == expected_idxs
+
+    @pytest.mark.internal
+    @rounder_override(64)
     def test_pad_active_slices_speculative_all_prefill(self):
         """Verify active_logit_idxs with only prefill requests (no decode) and speculative tokens."""
         num_spec = 2

@@ -19,6 +19,7 @@ def _create_engine(
     is_hybrid=False,
     warn_after=100,
     chunked_prefill_request_id=-1,
+    num_speculative_tokens=0,
 ):
     """Mock engine instance."""
     engine = types.SimpleNamespace()
@@ -28,6 +29,7 @@ def _create_engine(
         num_prefill_requests=num_prefill,
         num_decode_requests=num_decode,
         is_hybrid_model=is_hybrid,
+        num_speculative_tokens=num_speculative_tokens,
         use_cuda_graphs_for_non_decode_steps=True,
         chunked_prefill_request_id=chunked_prefill_request_id,
     )
@@ -226,6 +228,20 @@ class TestCgAdmissionCheck:
         # Non-strict: total=128 >= 71 ✓ on either CG; both match. Admit.
         non_strict_engine = _create_engine(cg_list, is_hybrid=False)
         assert non_strict_engine._cg_admission_check(_make_request(), candidate) is True
+
+    def test_speculative_decode_does_not_spill_into_prefill_slots(self):
+        # With 3 speculative tokens, 7 D + 1 P verifies 7 * 4 + 1 = 29 logit rows. The
+        # (128, 2, 6) graph has 8 request slots but returns only 6 * 4 + 2 = 26 rows.
+        cg_list = [_get_cudagraph(128, 2, 6)]
+        candidate = InferenceBatchDimensions(
+            token_count=68, prefill_req_count=1, decode_req_count=7
+        )
+
+        no_spec_engine = _create_engine(cg_list)
+        assert no_spec_engine._cg_admission_check(_make_request(), candidate) is True
+
+        spec_engine = _create_engine(cg_list, num_speculative_tokens=3)
+        assert spec_engine._cg_admission_check(_make_request(), candidate) is False
 
 
 class TestFindChunkSizeStrictBoundary:
