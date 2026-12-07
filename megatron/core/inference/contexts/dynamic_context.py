@@ -466,6 +466,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self._request_to_image_embeddings: Dict[int, Optional[Tensor]] = {}
         self._request_to_image_token_mask: Dict[int, Optional[Tensor]] = {}
         self._request_to_image_token_count: Dict[int, int] = {}
+        self._request_to_mrope_position_ids: Dict[int, Tensor] = {}
+        self._request_to_mrope_position_delta: Dict[int, int] = {}
 
         self.cache_mla_latent = (
             isinstance(model_config, MLATransformerConfig) and model_config.cache_mla_latents
@@ -3654,6 +3656,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         getattr(self, "_request_to_image_embeddings", {}).clear()
         getattr(self, "_request_to_image_token_mask", {}).clear()
         getattr(self, "_request_to_image_token_count", {}).clear()
+        getattr(self, "_request_to_mrope_position_ids", {}).clear()
+        getattr(self, "_request_to_mrope_position_delta", {}).clear()
 
     def reset(
         self, preserve_prefix_cache: bool = False, *, preserve_counters: bool = False
@@ -5947,8 +5951,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         request_id: int,
         image_embeddings: Optional[Tensor] = None,
         image_token_mask: Optional[Tensor] = None,
+        mrope_position_ids: Optional[Tensor] = None,
+        mrope_position_delta: Optional[int] = None,
     ) -> None:
-        """Attach per-request image data to the context.
+        """Attach per-request image and optional MRoPE data to the context.
 
         Called at add_request time when a multimodal request has images.
         No-op overhead for text-only requests that never call this.
@@ -5958,6 +5964,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             image_embeddings: Tensor of shape [seq_img, 1, hidden] or None.
             image_token_mask: 1-D tensor with -1 for text positions and
                 non-negative indices for image embedding positions; or None.
+            mrope_position_ids: Optional [3, prompt_len] 3D MRoPE coordinates.
+            mrope_position_delta: Optional scalar offset for decode positions past prompt_len.
         """
         self._request_to_image_embeddings[request_id] = image_embeddings
         self._request_to_image_token_mask[request_id] = image_token_mask
@@ -5967,12 +5975,81 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             )
         else:
             self._request_to_image_token_count[request_id] = 0
+        if mrope_position_ids is not None:
+            self._request_to_mrope_position_ids[request_id] = mrope_position_ids
+            self._request_to_mrope_position_delta[request_id] = (
+                0 if mrope_position_delta is None else int(mrope_position_delta)
+            )
 
     def remove_vlm_request_data(self, request_id: int) -> None:
-        """Remove image data for a finished request."""
+        """Remove image and MRoPE data for a finished request."""
         self._request_to_image_embeddings.pop(request_id, None)
         self._request_to_image_token_mask.pop(request_id, None)
         self._request_to_image_token_count.pop(request_id, None)
+        self._request_to_mrope_position_ids.pop(request_id, None)
+        self._request_to_mrope_position_delta.pop(request_id, None)
+
+    def current_mrope_position_ids(self) -> Optional[Tensor]:
+        """Build [3, 1, padded_active_token_count] MRoPE position IDs for active tokens.
+
+        Returns None when no active request registered 3D MRoPE positions, so
+        text-only and non-MRoPE workloads incur zero overhead.
+        """
+        if not self._request_to_mrope_position_ids:
+            return None
+        if self.padded_active_token_count is None or self.padded_active_token_count == 0:
+            return None
+
+        active_slice = slice(self.paused_request_count, self.total_request_count)
+        sync_batch = torch.stack(
+            [
+                self.request_ids[active_slice],
+                self.request_query_lengths[active_slice],
+                self.request_kv_length_offsets[active_slice],
+            ],
+            dim=0,
+        ).tolist()
+        active_request_ids, active_query_lengths, active_kv_offsets = (
+            sync_batch[0],
+            sync_batch[1],
+            sync_batch[2],
+        )
+
+        device = torch.cuda.current_device()
+        segments: List[Tensor] = []
+        for request_id, query_len, kv_offset in zip(
+            active_request_ids, active_query_lengths, active_kv_offsets
+        ):
+            prompt_pos = self._request_to_mrope_position_ids.get(request_id)
+            if prompt_pos is None:
+                pos_1d = torch.arange(
+                    kv_offset, kv_offset + query_len, dtype=torch.long, device=device
+                )
+                segments.append(pos_1d.unsqueeze(0).expand(3, -1))
+                continue
+
+            prompt_len = prompt_pos.shape[1]
+            delta = self._request_to_mrope_position_delta.get(request_id, 0)
+            end = kv_offset + query_len
+            if end <= prompt_len:
+                segments.append(prompt_pos[:, kv_offset:end].to(device=device, dtype=torch.long))
+            elif kv_offset >= prompt_len:
+                pos_1d = torch.arange(kv_offset, end, dtype=torch.long, device=device) + delta
+                segments.append(pos_1d.unsqueeze(0).expand(3, -1))
+            else:
+                prefix = prompt_pos[:, kv_offset:prompt_len].to(device=device, dtype=torch.long)
+                tail_1d = torch.arange(prompt_len, end, dtype=torch.long, device=device) + delta
+                segments.append(torch.cat([prefix, tail_1d.unsqueeze(0).expand(3, -1)], dim=1))
+
+        if not segments:
+            return None
+
+        positions = torch.cat(segments, dim=1)
+        padded = int(self.padded_active_token_count)
+        if positions.shape[1] < padded:
+            pad = torch.zeros((3, padded - positions.shape[1]), dtype=torch.long, device=device)
+            positions = torch.cat([positions, pad], dim=1)
+        return positions.unsqueeze(1)
 
     @property
     def has_vlm_data(self) -> bool:

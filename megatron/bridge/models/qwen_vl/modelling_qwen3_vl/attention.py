@@ -23,6 +23,7 @@ from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.rope import apply_rotary_
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
 from megatron.core.transformer.attention import (
     HAVE_FA3,
+    HAVE_FA4,
     BaseInferenceContext,
     PackedSeqParams,
     SelfAttention,
@@ -137,8 +138,8 @@ class Qwen3VLSelfAttention(SelfAttention):
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
         if inference_context and inference_context.is_dynamic_batching():
-            assert HAVE_FA3 or is_fa_min_version(
-                "2.7.3"
+            assert (
+                HAVE_FA4 or HAVE_FA3 or is_fa_min_version("2.7.3")
             ), "flash attn verion v2.7.3 and above is required for dynamic batching."
 
         # hidden_states: [sq, b, h]
@@ -210,6 +211,24 @@ class Qwen3VLSelfAttention(SelfAttention):
         ):
             raise ValueError("CUDA graphs must use flash decode with static batching!")
 
+        is_dynamic_batching = (
+            inference_context is not None and inference_context.is_dynamic_batching()
+        )
+        if is_dynamic_batching and rotary_pos_emb is not None and not self.config.flash_decode:
+            # Qwen3-VL / Qwen3.5-VL builds per-token absolute MRoPE frequencies aligned
+            # with the active dynamic-batch tokens. Apply them directly before caching KV
+            # so DynamicInferenceContext does not re-index them with 1D token_to_pos_ids.
+            q_pos_emb, k_pos_emb = rotary_pos_emb
+            if q_pos_emb is not None:
+                query = apply_rotary_pos_emb_absolute(
+                    query, q_pos_emb, config=self.config, cu_seqlens=None
+                )
+            if k_pos_emb is not None:
+                key = apply_rotary_pos_emb_absolute(
+                    key, k_pos_emb, config=self.config, cu_seqlens=None
+                )
+            rotary_pos_emb = None
+
         query, key, value, rotary_pos_emb, attn_mask_type, block_table = (
             self._adjust_key_value_for_inference(
                 inference_context,
@@ -217,9 +236,10 @@ class Qwen3VLSelfAttention(SelfAttention):
                 key,
                 value,
                 rotary_pos_emb,
-                rotary_pos_cos,
-                rotary_pos_sin,
-                sequence_len_offset,
+                rotary_pos_cos=rotary_pos_cos,
+                rotary_pos_sin=rotary_pos_sin,
+                rotary_pos_cos_sin=rotary_pos_cos_sin,
+                sequence_len_offset=sequence_len_offset,
             )
         )
 
@@ -312,9 +332,7 @@ class Qwen3VLSelfAttention(SelfAttention):
                 # Dynamic batching attention kernel.
                 q, k, v = (query, key, value)
                 cu_query_lengths, max_seqlen_q = inference_context.cu_query_lengths()
-                cu_kv_lengths, kv_lengths, kv_lengths_decode_only, max_seqlen_k = (
-                    inference_context.cu_kv_lengths()
-                )
+                cu_kv_lengths, kv_lengths, max_seqlen_k = inference_context.cu_kv_lengths()
 
                 core_attn_out = self.flash_decode_and_prefill(
                     q,
@@ -325,8 +343,9 @@ class Qwen3VLSelfAttention(SelfAttention):
                     cu_query_lengths,
                     cu_kv_lengths,
                     kv_lengths,
-                    kv_lengths_decode_only,
                     block_table,
+                    inference_context.is_decode_only(),
+                    softmax_offset=self._get_inference_softmax_offset(),
                 )
                 core_attn_out = rearrange(core_attn_out, "s b h d -> s b (h d)")
 

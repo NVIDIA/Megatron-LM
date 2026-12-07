@@ -83,7 +83,9 @@ class MambaInferenceStateConfig:
         from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
         from megatron.core.ssm.ssm_inference import ssm_chunking
 
-        decoder = get_attr_wrapped_model(model, "decoder")
+        language_model = get_attr_wrapped_model(model, "language_model", allow_none=True)
+        target_model = language_model if language_model is not None else model
+        decoder = get_attr_wrapped_model(target_model, "decoder")
         layer_type_list = getattr(decoder, "layer_type_list", None)
         recurrent_symbols = Symbols.RECURRENT_STATE_LAYERS
         if layer_type_list is not None and any(
@@ -100,15 +102,15 @@ class MambaInferenceStateConfig:
                 )
             if (
                 Symbols.GDN in present_recurrent_symbols
-                and model.config.experimental_attention_variant == "gdn2"
+                and target_model.config.experimental_attention_variant == "gdn2"
             ):
                 raise NotImplementedError("GDN2 does not support dynamic inference.")
             mamba_conv_states_shape, mamba_ssm_states_shape = (
                 decoder.mamba_state_shapes_per_request()
             )
             if conv_states_dtype is None:
-                conv_states_dtype = model.config.params_dtype
-            if model.config.batch_invariant_mode:
+                conv_states_dtype = target_model.config.params_dtype
+            if target_model.config.batch_invariant_mode:
                 if ssm_states_dtype not in (None, torch.float32):
                     raise ValueError(
                         "batch_invariant_mode requires FP32 Mamba SSM states; "
@@ -118,7 +120,7 @@ class MambaInferenceStateConfig:
                 # chunks. Rounding the cache to BF16 changes the next transition.
                 ssm_states_dtype = torch.float32
             elif ssm_states_dtype is None:
-                ssm_states_dtype = model.config.params_dtype
+                ssm_states_dtype = target_model.config.params_dtype
             # `decoder.layers` is pipeline-local, so a stage holding no SSM
             # layer falls back to the Mamba defaults while a stage holding GDP
             # layers reports 64. Safe today because every consumer of a
