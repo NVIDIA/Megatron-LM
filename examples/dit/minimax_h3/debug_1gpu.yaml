@@ -1,0 +1,85 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Random-init one-GPU proxy with real ultraVideo data; no activation recomputation.
+# Keys are CLI option names with underscores. Paths are supplied by the shell.
+model:
+  spec: [megatron.core.models.dit.minimax_h3_spec, get_minimax_h3_spec]
+  num_layers: 2
+  hidden_size: 128
+  num_attention_heads: 2
+  kv_channels: 64
+  ffn_hidden_size: 256
+  dit_num_refiner_layers: 1
+  dit_in_channels: 24
+  dit_audio_in_channels: 32
+  dit_patch_size: [1, 2, 2]
+  dit_text_dim: 5120
+  # Sinusoidal timestep input width; independent of attention head width.
+  dit_freq_dim: 16
+  # Timestep MLP output width; its hidden width defaults to hidden_size.
+  dit_time_embed_dim: 64
+  # Rotating channels per temporal/height/width axis, not head dimensions.
+  dit_rope_dims: [4, 4, 4]
+  rotary_base: 10000
+  normalization: RMSNorm
+  norm_epsilon: 1.0e-5
+  swiglu: true
+  attention_dropout: 0.0
+  hidden_dropout: 0.0
+  transformer_impl: transformer_engine
+  attention_backend: fused
+  seq_length: 38144
+  max_position_embeddings: 38144
+  init_model_with_meta_device: true
+  bf16: true
+  cuda_graph_impl: none
+
+data:
+  dataloader_type: single
+  num_workers: 0
+
+noise:
+  dit_timestep_distribution: uniform
+  # For logit-normal, dit_logit_mean/std default to 0/1.
+  dit_video_shift: 12.0
+  dit_audio_shift: 3.0
+
+training:
+  micro_batch_size: 1
+  global_batch_size: 1
+  train_iters: 2
+  lr_warmup_iters: 0
+  lr_decay_iters: 2
+  lr: 1.0e-6
+  min_lr: 1.0e-7
+  lr_decay_style: cosine
+  weight_decay: 0.01
+  clip_grad: 1.0
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  seed: 1234
+  eval_iters: 0
+  no_gradient_accumulation_fusion: true
+  enable_experimental: true
+
+parallel:
+  tensor_model_parallel_size: 1
+  pipeline_model_parallel_size: 1
+  context_parallel_size: 1
+  expert_model_parallel_size: 1
+  expert_tensor_parallel_size: 1
+  use_megatron_fsdp: true
+  megatron_fsdp_version: 2
+  data_parallel_sharding_strategy: optim_grads_params
+  outer_dp_sharding_strategy: no_shard
+  num_distributed_optimizer_instances: 1
+  megatron_fsdp_main_params_dtype: fp32
+  megatron_fsdp_main_grads_dtype: fp32
+  megatron_fsdp_grad_comm_dtype: fp32
+
+checkpoint:
+  ckpt_format: fsdp_dtensor
+  save_interval: 2
+
+logging:
+  log_interval: 1
+  log_memory_interval: 1

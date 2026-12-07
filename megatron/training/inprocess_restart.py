@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import importlib
 import os
@@ -10,9 +10,7 @@ import torch
 
 from megatron.core import rerun_state_machine
 from megatron.training import get_args
-from megatron.training.async_utils import (
-    reset_persistent_async_worker,
-)
+from megatron.training.async_utils import reset_persistent_async_worker
 
 from . import arguments
 
@@ -26,8 +24,10 @@ def _get_inprocess_module():
 
 def destroy_state():
     from . import training
+
     training.destroy_global_state()
     rerun_state_machine.destroy_rerun_state_machine()
+
 
 def inprocess_restart(train, args):
     inprocess = _get_inprocess_module()
@@ -107,9 +107,7 @@ def inprocess_restart(train, args):
     )
 
     class AbortCheckpoint(inprocess.abort.Abort):
-        def __call__(
-            self, state: inprocess.state.FrozenState
-        ) -> inprocess.state.FrozenState:
+        def __call__(self, state: inprocess.state.FrozenState) -> inprocess.state.FrozenState:
             reset_persistent_async_worker()
             return state
 
@@ -150,16 +148,17 @@ def inprocess_restart(train, args):
     return train
 
 
-def maybe_wrap_for_inprocess_restart(pretrain):
-
-    args = arguments.parse_args(ignore_unknown_args=True)
+def maybe_wrap_for_inprocess_restart(pretrain, *, args=None):
+    """Wrap training for restart, reusing parsed arguments when supplied."""
+    if args is None:
+        args = arguments.parse_args(ignore_unknown_args=True)
 
     if args.inprocess_restart:
         pretrain = inprocess_restart(pretrain, args)
 
         store = torch.distributed.TCPStore(
             host_name=os.environ['MASTER_ADDR'],
-            port=int(os.environ['MASTER_PORT'])+1,
+            port=int(os.environ['MASTER_PORT']) + 1,
             world_size=int(os.getenv('WORLD_SIZE', '1')),
             is_master=(int(os.getenv('RANK', '0')) == 0),
             timeout=timedelta(seconds=300),

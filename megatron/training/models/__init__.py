@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from megatron.training.models.base import ModelBuilder, ModelConfig, Serializable, compose_hooks
 from megatron.training.models.bert import BertModelConfig
@@ -7,6 +7,7 @@ from megatron.training.models.dist_utils import (
     unimodal_build_distributed_models,
 )
 from megatron.training.models.distillation import DistillationConfig
+from megatron.training.models.dit import DiTModelBuilder, DiTModelConfig
 from megatron.training.models.gpt import GPTModelBuilder, GPTModelConfig
 from megatron.training.models.hybrid import HybridModelBuilder, HybridModelConfig
 from megatron.training.models.llava import LLaVAModelConfig
@@ -36,4 +37,6 @@ __all__ = [
     "MambaModelBuilder",
     "GPTModelConfig",
     "GPTModelBuilder",
+    "DiTModelConfig",
+    "DiTModelBuilder",
 ]

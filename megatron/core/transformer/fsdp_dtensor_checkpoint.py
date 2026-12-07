@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -184,7 +184,38 @@ def handle_experts_in_state_dict(state_dict, num_experts: int | None = None):
 
     # Process model state dict
     state_dict = state_dict.copy()
+    ep_size = parallel_state.get_expert_model_parallel_world_size()
+    ep_edp_mesh = None
     for key in list(state_dict.keys()):
+        val = state_dict[key]
+        if (
+            ep_size > 1
+            and isinstance(val, DTensor)
+            and re.search(r"\.moe_mlp\.(gate_proj|up_proj|down_proj)\.weight($|\.)", key)
+            and val.device_mesh.ndim == 1
+            and val.ndim >= 1
+        ):
+            if ep_edp_mesh is None:
+                ep_group = parallel_state.get_expert_model_parallel_group()
+                edp_group = parallel_state.get_expert_data_parallel_group()
+                rank = dist.get_rank()
+                ep_ranks = dist.get_process_group_ranks(ep_group)
+                edp_ranks = dist.get_process_group_ranks(edp_group)
+                layout = (
+                    rank
+                    + (torch.tensor(edp_ranks) - rank)[:, None]
+                    + (torch.tensor(ep_ranks) - rank)[None, :]
+                )
+                ep_edp_mesh = DeviceMesh.from_group(
+                    [edp_group, ep_group],
+                    device_type=val.device_mesh.device_type,
+                    mesh=layout,
+                    mesh_dim_names=("expert_dp", "ep"),
+                )
+            state_dict[key] = DTensor.from_local(
+                val.to_local(), ep_edp_mesh, [val.placements[0], Shard(0)], run_check=False
+            )
+            continue
         expert_index = get_expert_index_from_key(key)
         if not should_keep_expert_key(expert_index):
             replace_expert_index_in_key(key, expert_index, state_dict)

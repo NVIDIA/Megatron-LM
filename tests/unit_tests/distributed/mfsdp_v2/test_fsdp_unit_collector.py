@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Default FSDP unit selection for real MCore layers."""
 
@@ -285,3 +285,93 @@ def test_marks_units_partially_recomputed_by_inner_checkpoints(
 
     collector = FsdpUnitCollector(fsdp_unit_modules)
     assert _partially_recomputed_unit_names(model, collector) == expected_units
+
+
+@pytest.mark.parametrize("full_recompute", [False, True])
+def test_h3_blocks_own_parameters_and_reenter_units(full_recompute):
+    """H3's external block checkpoints preserve each refiner/main unit boundary."""
+    from megatron.core.models.dit.minimax_h3_spec import (
+        build_minimax_h3_model,
+        get_minimax_h3_config,
+    )
+
+    h3_config = get_minimax_h3_config(
+        num_refiner_layers=1,
+        text_dim=16,
+        freq_dim=8,
+        time_embed_hidden_dim=32,
+        time_embed_dim=16,
+        rope_dims=(4, 4, 4),
+    )
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=2,
+        kv_channels=32,
+        ffn_hidden_size=64,
+        transformer_impl="local",
+        normalization="RMSNorm",
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        gradient_accumulation_fusion=False,
+        **(_FULL if full_recompute else {}),
+    )
+    model = build_minimax_h3_model(config, h3_config)
+    blocks = [*model.token_refiner.refiner_blocks, *model.transformer_blocks]
+    collector = FsdpUnitCollector()
+    units = collector.collect(model)
+    assert units == [*blocks, model]
+    assert all(not collector.is_partially_recomputed(unit) for unit in units)
+    root_parameters = collector._collect_owned_parameters(model)
+    block_parameters = {parameter for block in blocks for parameter in block.parameters()}
+    assert root_parameters
+    assert root_parameters.isdisjoint(block_parameters)
+    assert root_parameters | block_parameters == set(model.parameters())
+
+    # An explicit empty list still replaces defaults; custom collectors remain supported.
+    assert FsdpUnitCollector([]).collect(model) == [model]
+
+
+def test_generic_dit_spec_owns_a_unit_without_h3_components():
+    """Default units follow the generic layer type, including arbitrary specs."""
+    from tests.unit_tests.models.dit.test_transformer_layer import build_diagonal_layer
+
+    layer = build_diagonal_layer()
+    projection = nn.Linear(4, 4)
+    model = nn.Sequential(layer, projection)
+    collector = FsdpUnitCollector()
+    assert collector.collect(model) == [layer, model]
+    assert collector._collect_owned_parameters(layer) == set(layer.parameters())
+    assert collector._collect_owned_parameters(model) == set(projection.parameters())
+    assert not collector.is_partially_recomputed(layer)
+    assert FsdpUnitCollector([]).collect(model) == [model]
+
+
+def test_grouped_expert_projections_are_independent_units():
+    """Projection-owned weights leave the containing layer's all-gather/reduction unit."""
+    from megatron.core.models.dit.magi2_preview_spec import build_magi2_preview_model
+    from tests.unit_tests.models.dit.test_magi2_preview import preview_extras, preview_runtime
+
+    model = build_magi2_preview_model(preview_runtime(), preview_extras())
+    collector = FsdpUnitCollector()
+    units = collector.collect(model)
+    layer = model.block.layers[2]
+    moe = layer.mlp.moe_mlp
+    projections = [moe.gate_proj, moe.up_proj, moe.down_proj]
+    assert units == [
+        model.block.layers[0],
+        model.block.layers[1],
+        *projections,
+        layer,
+        model.block.layers[3],
+        model.block.layers[4],
+        model,
+    ]
+    assert all(collector._collect_owned_parameters(proj) == {proj.weight} for proj in projections)
+    layer_parameters = collector._collect_owned_parameters(layer)
+    assert moe.gate in layer_parameters
+    assert all(proj.weight not in layer_parameters for proj in projections)
+    owners = [collector._collect_owned_parameters(unit) for unit in units]
+    assert sum(map(len, owners)) == len(set(model.parameters()))
+    assert set().union(*owners) == set(model.parameters())
+    assert all(not collector.is_partially_recomputed(unit) for unit in units)

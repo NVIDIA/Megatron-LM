@@ -1,0 +1,99 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# MAGI-2 Preview DiT: full released dimensions on 48 GPUs (HP=12 x inner_EP=1, EDP=4 sharded experts).
+# Requires a schema-v2 native checkpoint (expert_projection_units_v2).
+# Full-model free-routing numerical parity remains open; this is a bounded bringup recipe.
+# Supply real wan22_preview data and checkpoint/output paths on the command line.
+model:
+  spec: [megatron.core.models.dit.magi2_preview_spec, get_magi2_preview_spec]
+  num_layers: 40
+  hidden_size: 3072
+  num_attention_heads: 24
+  group_query_attention: true
+  num_query_groups: 24
+  kv_channels: 128
+  ffn_hidden_size: 8192
+  dit_in_channels: 48
+  dit_audio_in_channels: 64
+  dit_text_dim: 5120
+  dit_patch_size: [1, 1, 1]
+  normalization: RMSNorm
+  norm_epsilon: 1.0e-6
+  swiglu: true
+  attention_dropout: 0.0
+  hidden_dropout: 0.0
+  transformer_impl: transformer_engine
+  attention_backend: fused
+  # Capacity only: actual token counts come from each cached sample.
+  seq_length: 65536
+  max_position_embeddings: 65536
+  init_model_with_meta_device: true
+  bf16: true
+  cuda_graph_impl: none
+  num_experts: 256
+  moe_router_topk: 6
+  moe_ffn_hidden_size: 1280
+  dit_moe_head_parallel_size: 12
+  moe_permute_fusion: true
+  moe_router_fusion: true
+  moe_shared_expert_overlap: true
+  # The released per-head sigmoid router has no native auxiliary-loss policy.
+  moe_router_load_balancing_type: [none]
+  recompute_granularity: full
+  recompute_method: uniform
+  recompute_num_layers: 1
+
+data:
+  dataloader_type: single
+  num_workers: 2
+
+noise:
+  # Explicit flow-matching fine-tuning baseline, not the released inference scheduler.
+  dit_timestep_distribution: uniform
+  dit_video_shift: 1.0
+  dit_audio_shift: 1.0
+
+training:
+  micro_batch_size: 1
+  global_batch_size: 48
+  train_iters: 30
+  lr_warmup_iters: 10
+  lr_decay_iters: 200
+  lr: 1.0e-6
+  min_lr: 1.0e-7
+  lr_decay_style: cosine
+  weight_decay: 0.01
+  clip_grad: 1.0
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  seed: 1234
+  eval_iters: 0
+  no_gradient_accumulation_fusion: true
+  enable_experimental: true
+
+parallel:
+  tensor_model_parallel_size: 1
+  pipeline_model_parallel_size: 1
+  context_parallel_size: 1
+  expert_model_parallel_size: 12
+  expert_tensor_parallel_size: 1
+  use_megatron_fsdp: true
+  megatron_fsdp_version: 2
+  data_parallel_sharding_strategy: optim_grads_params
+  expert_data_parallel_sharding_strategy: optim_grads_params
+  outer_dp_sharding_strategy: no_shard
+  num_distributed_optimizer_instances: 1
+  megatron_fsdp_main_params_dtype: fp32
+  megatron_fsdp_main_grads_dtype: fp32
+  megatron_fsdp_grad_comm_dtype: fp32
+  overlap_param_gather: true
+  overlap_grad_reduce: true
+
+checkpoint:
+  ckpt_format: fsdp_dtensor
+  use_checkpoint_opt_param_scheduler: true
+  save_interval: 100
+
+logging:
+  log_interval: 1
+  log_throughput: true
+  log_memory_interval: 1

@@ -221,3 +221,30 @@ def test_vlm_and_t5_forward_steps_accept_loss_callbacks(monkeypatch, module_name
     assert loss.item() == expected * (3 if custom else 1)
     assert tokens.item() == 1
     torch.testing.assert_close(report['lm loss'], torch.stack([loss.detach(), tokens]))
+
+
+def test_shared_validation_respects_configured_spiky_loss_factor(monkeypatch):
+    checks = _config().rerun_state_machine
+    checks.check_for_spiky_loss = True
+    checks.spiky_loss_factor = 3.0
+    rejected = []
+
+    def validate_result(*, result, rejection_func, fatal, **kwargs):
+        rejected.append(bool(rejection_func(result)))
+        assert not fatal
+
+    monkeypatch.setattr(
+        losses,
+        "get_rerun_state_machine",
+        lambda: SimpleNamespace(
+            validate_result=validate_result,
+            is_unexpectedly_large=lambda result, threshold, context: result > threshold,
+        ),
+    )
+    # A pre-reduced non-LM objective uses the same policy without a token mask.
+    for value in (2.0, 4.0):
+        loss = torch.tensor(value, requires_grad=True)
+        losses.validate_loss(loss, checks)
+        loss.backward()
+        assert loss.grad.item() == 1.0
+    assert rejected == [False, True]

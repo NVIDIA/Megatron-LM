@@ -110,6 +110,37 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="magi2_preview_multistream_moe",
+        sources=(
+            "megatron/core/models/dit/grouped_layers.py",
+            "megatron/core/models/dit/multi_head_moe.py",
+            "megatron/core/models/dit/multistream_model.py",
+        ),
+        tests=(K + "test_grouped_gemm.py",),
+        kind="dispatch",
+        notes="TE general_grouped_gemm_for_grouped_tensor, TE/Megatron MoE permute/unpermute "
+        "and top-k router, Megatron fused mHC stream kernels, and compiled SwiGLU7/RMSNorm.",
+    ),
+    KernelEntry(
+        name="minimax_h3_packed_dit",
+        sources=(
+            "megatron/core/models/dit/layers.py",
+            "megatron/core/models/dit/model.py",
+            "megatron/core/models/dit/transformer_block.py",
+            "megatron/core/models/dit/transformer_layer.py",
+            "megatron/core/models/dit/minimax_h3_spec.py",
+            "megatron/core/models/dit/context_parallel.py",
+        ),
+        tests=(K + "test_minimax_h3.py",),
+        kind="dispatch",
+        notes="Native TE column/row GEMM and noncausal packed attention, FP32 boundary "
+        "projections, affine RMSNorm, and per-row AdaLN/index-select backward. "
+        "Strict deterministic settings pin TE algorithms; four packed documents with "
+        "4096 rows exercise repeated timestep/modality accumulation under contention. "
+        "CP2 replays native noncausal p2p attention with a replicated text refiner. "
+        "Both stacks instantiate the generic DiTTransformerLayer through H3 ModuleSpecs.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),

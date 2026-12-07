@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -61,7 +61,14 @@ class FsdpUnitCollector:
 
     def __init__(self, fsdp_unit_module_types: Sequence[type[nn.Module]] | None = None) -> None:
         if fsdp_unit_module_types is None:
+            # Keep model imports lazy: model construction can import the distributed
+            # wrapper before all of its optimizer/checkpoint dependencies are loaded.
+            from megatron.core.models.dit.multi_head_moe import GroupedExpertLinear
+            from megatron.core.models.dit.transformer_layer import DiTTransformerLayer
+
             fsdp_unit_module_types = (
+                DiTTransformerLayer,
+                GroupedExpertLinear,
                 TransformerLayer,
                 MambaLayer,
                 ShortcutMoEBlock,

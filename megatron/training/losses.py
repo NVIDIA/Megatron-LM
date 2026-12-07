@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Loss selection and shared validation for GPT and Hybrid training entry points."""
+"""Loss selection and shared validation for Megatron training entry points."""
 
 from functools import partial
 from typing import TYPE_CHECKING, Callable
@@ -31,16 +31,8 @@ def language_model_loss(
     return loss, num_tokens, report
 
 
-def _checked_loss(
-    loss_mask: torch.Tensor,
-    output_tensor: torch.Tensor,
-    *,
-    model=None,
-    loss_func: LossFunction,
-    checks: "RerunStateMachineConfig",
-) -> LossResult:
-    """Apply the run's rerun checks to the selected algorithm's loss."""
-    loss, num_tokens, report = loss_func(loss_mask, output_tensor, model=model)
+def validate_loss(loss: torch.Tensor, checks: "RerunStateMachineConfig") -> None:
+    """Apply common rerun checks without imposing an objective or return convention."""
     # Check individual rank losses are not NaN prior to DP all-reduce.
     rerun_state_machine = get_rerun_state_machine()
     if checks.check_for_nan_in_loss:
@@ -72,6 +64,18 @@ def _checked_loss(
             fatal=False,
         )
 
+
+def _checked_loss(
+    loss_mask: torch.Tensor,
+    output_tensor: torch.Tensor,
+    *,
+    model=None,
+    loss_func: LossFunction,
+    checks: "RerunStateMachineConfig",
+) -> LossResult:
+    """Apply the run's rerun checks to the selected algorithm's loss."""
+    loss, num_tokens, report = loss_func(loss_mask, output_tensor, model=model)
+    validate_loss(loss, checks)
     return loss, num_tokens, report
 
 

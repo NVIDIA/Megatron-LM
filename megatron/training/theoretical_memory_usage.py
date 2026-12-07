@@ -1,7 +1,6 @@
-# Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Computes theoretical memory footprint for model training."""
-
 
 import math
 
@@ -24,7 +23,9 @@ def compute_weight_and_optimizer_memory(
         make_vocab_size_divisible_by=model_config.make_vocab_size_divisible_by,
         tensor_model_parallel_size=transformer.tensor_model_parallel_size,
     )
-    swiglu = transformer.gated_linear_unit and transformer.activation_func is torch.nn.functional.silu
+    swiglu = (
+        transformer.gated_linear_unit and transformer.activation_func is torch.nn.functional.silu
+    )
     # Attention projection size.
     query_projection_size = transformer.kv_channels * transformer.num_attention_heads
     query_projection_to_hidden_size_ratio = query_projection_size / transformer.hidden_size
@@ -41,7 +42,8 @@ def compute_weight_and_optimizer_memory(
     if transformer.num_moe_experts is not None:
         if isinstance(transformer.moe_layer_freq, int):
             moe_layer_pattern = [
-                1 if (i % transformer.moe_layer_freq == 0) else 0 for i in range(transformer.num_layers)
+                1 if (i % transformer.moe_layer_freq == 0) else 0
+                for i in range(transformer.num_layers)
             ]
         elif isinstance(transformer.moe_layer_freq, list):
             moe_layer_pattern = transformer.moe_layer_freq
@@ -74,19 +76,31 @@ def compute_weight_and_optimizer_memory(
     if transformer.multi_latent_attention:
         assert transformer.num_query_groups == transformer.num_attention_heads
         if transformer.q_lora_rank is None:
-            q_term = transformer.hidden_size * transformer.num_attention_heads * (transformer.qk_head_dim + transformer.qk_pos_emb_head_dim)
+            q_term = (
+                transformer.hidden_size
+                * transformer.num_attention_heads
+                * (transformer.qk_head_dim + transformer.qk_pos_emb_head_dim)
+            )
         else:
             ## q lora + rope + q norm
-            q_term = transformer.q_lora_rank * (transformer.hidden_size + transformer.num_attention_heads * (transformer.qk_head_dim + transformer.qk_pos_emb_head_dim) + norm_size)
-        
+            q_term = transformer.q_lora_rank * (
+                transformer.hidden_size
+                + transformer.num_attention_heads
+                * (transformer.qk_head_dim + transformer.qk_pos_emb_head_dim)
+                + norm_size
+            )
+
         self_attn_term = (
             q_term
-
             ## kv lora + rope + kv norm
             + transformer.kv_lora_rank
-            * (transformer.hidden_size + transformer.num_attention_heads * (transformer.qk_head_dim + transformer.v_head_dim) + norm_size)
+            * (
+                transformer.hidden_size
+                + transformer.num_attention_heads
+                * (transformer.qk_head_dim + transformer.v_head_dim)
+                + norm_size
+            )
             + transformer.hidden_size * transformer.qk_pos_emb_head_dim
-
             ## o proj
             + (transformer.num_attention_heads * transformer.v_head_dim) * transformer.hidden_size
         )
@@ -106,18 +120,24 @@ def compute_weight_and_optimizer_memory(
 
     embedding_size = transformer.hidden_size * vocab_size
     final_layernorm = norm_size * transformer.hidden_size
-    if (not model_config.share_embeddings_and_output_weights):
+    if not model_config.share_embeddings_and_output_weights:
         num_parameters_in_embedding_layers = 2 * embedding_size
     else:
         num_parameters_in_embedding_layers = embedding_size
 
     attention_params = self_attn_term
-    dense_mlp_params = 2 * transformer.hidden_size * transformer.ffn_hidden_size * gated_linear_multiplier
-    shared_expert_params = 2 * transformer.hidden_size * shared_expert_ffn_hidden_size * gated_linear_multiplier
+    dense_mlp_params = (
+        2 * transformer.hidden_size * transformer.ffn_hidden_size * gated_linear_multiplier
+    )
+    shared_expert_params = (
+        2 * transformer.hidden_size * shared_expert_ffn_hidden_size * gated_linear_multiplier
+    )
     # Latent MoE projects tokens down before routed experts and projects them back after
     # combine. Shared experts still operate on the full hidden dimension.
     routed_expert_hidden_size = (
-        transformer.moe_latent_size if transformer.moe_latent_size is not None else transformer.hidden_size
+        transformer.moe_latent_size
+        if transformer.moe_latent_size is not None
+        else transformer.hidden_size
     )
     routed_expert_params = (
         2 * routed_expert_hidden_size * moe_ffn_hidden_size * num_experts * gated_linear_multiplier
@@ -138,13 +158,15 @@ def compute_weight_and_optimizer_memory(
     )
     layernorm_params = 2 * transformer.hidden_size * norm_size
     router_params = (
-        (transformer.hidden_size * num_experts) + (num_experts if transformer.add_bias_linear else 0)
+        (transformer.hidden_size * num_experts)
+        + (num_experts if transformer.add_bias_linear else 0)
         if transformer.num_moe_experts is not None
         else 0
     )
     shared_expert_gate_params = (
         transformer.hidden_size
-        if shared_expert_ffn_hidden_size > 0 and getattr(transformer, "moe_shared_expert_gate", False)
+        if shared_expert_ffn_hidden_size > 0
+        and getattr(transformer, "moe_shared_expert_gate", False)
         else 0
     )
 
@@ -225,33 +247,21 @@ def compute_weight_and_optimizer_memory(
 
     # Split params by how they are held on each rank: regular TP, replicated, or EP/ETP.
     tp_sharded_params_in_transformer_block = (
-        (attention_params + dense_mlp_params) * num_dense_layers
-        + (attention_params + shared_expert_params) * num_moe_layers
-    )
+        attention_params + dense_mlp_params
+    ) * num_dense_layers + (attention_params + shared_expert_params) * num_moe_layers
     replicated_params_in_transformer_block = (
         layernorm_params * num_dense_layers
-        + (
-            layernorm_params
-            + latent_projection_params
-            + router_params
-            + shared_expert_gate_params
-        )
+        + (layernorm_params + latent_projection_params + router_params + shared_expert_gate_params)
         * num_moe_layers
         + final_layernorm
     )
     expert_sharded_params_in_transformer_block = routed_expert_params * num_moe_layers
     tp_sharded_params_in_mtp_block = (
-        (attention_params + dense_mlp_params) * mtp_num_dense_layers
-        + (attention_params + shared_expert_params) * mtp_num_moe_layers
-    )
+        attention_params + dense_mlp_params
+    ) * mtp_num_dense_layers + (attention_params + shared_expert_params) * mtp_num_moe_layers
     replicated_params_in_mtp_block = (
         layernorm_params * mtp_num_dense_layers
-        + (
-            layernorm_params
-            + latent_projection_params
-            + router_params
-            + shared_expert_gate_params
-        )
+        + (layernorm_params + latent_projection_params + router_params + shared_expert_gate_params)
         * mtp_num_moe_layers
     )
     expert_sharded_params_in_mtp_block = routed_expert_params * mtp_num_moe_layers
@@ -274,9 +284,15 @@ def compute_weight_and_optimizer_memory(
         + replicated_params_on_most_loaded_shard
         + expert_sharded_params_on_most_loaded_shard
     )
-    if (not model_config.share_embeddings_and_output_weights) and transformer.pipeline_model_parallel_size == 1:
-        tp_sharded_params_on_most_loaded_shard += embedding_size / transformer.tensor_model_parallel_size
-        num_parameters_on_most_loaded_model_shard += embedding_size / transformer.tensor_model_parallel_size
+    if (
+        not model_config.share_embeddings_and_output_weights
+    ) and transformer.pipeline_model_parallel_size == 1:
+        tp_sharded_params_on_most_loaded_shard += (
+            embedding_size / transformer.tensor_model_parallel_size
+        )
+        num_parameters_on_most_loaded_model_shard += (
+            embedding_size / transformer.tensor_model_parallel_size
+        )
     if verbose:
         print(
             f"Number of parameters in most loaded shard in billions: "
@@ -308,10 +324,11 @@ def compute_weight_and_optimizer_memory(
         return 18 if not optimizer.use_distributed_optimizer else 6 + (12 / data_parallel_size)
 
     weight_and_optimizer_memory = (
-        (tp_sharded_params_on_most_loaded_shard + replicated_params_on_most_loaded_shard)
-        * num_bytes_per_parameter(data_parallel_size)
-        + expert_sharded_params_on_most_loaded_shard
-        * num_bytes_per_parameter(expert_data_parallel_size)
+        tp_sharded_params_on_most_loaded_shard + replicated_params_on_most_loaded_shard
+    ) * num_bytes_per_parameter(
+        data_parallel_size
+    ) + expert_sharded_params_on_most_loaded_shard * num_bytes_per_parameter(
+        expert_data_parallel_size
     )
 
     return weight_and_optimizer_memory
@@ -363,7 +380,10 @@ def compute_activation_memory(
     if transformer.virtual_pipeline_model_parallel_size is not None:
         interleaved_schedule_memory_penalty = 1 + (
             (transformer.pipeline_model_parallel_size - 1)
-            / (transformer.pipeline_model_parallel_size * transformer.virtual_pipeline_model_parallel_size)
+            / (
+                transformer.pipeline_model_parallel_size
+                * transformer.virtual_pipeline_model_parallel_size
+            )
         )
         in_flight_microbatches = math.ceil(
             interleaved_schedule_memory_penalty * transformer.pipeline_model_parallel_size
@@ -377,7 +397,10 @@ def compute_activation_memory(
 
     # If using non-interleaved schedule, number of microbatches in pipeline can be less than pp_size,
     # so discount accordingly.
-    if transformer.virtual_pipeline_model_parallel_size is None and transformer.pipeline_model_parallel_size > 1:
+    if (
+        transformer.virtual_pipeline_model_parallel_size is None
+        and transformer.pipeline_model_parallel_size > 1
+    ):
         if num_microbatches is not None:
             activation_memory *= min(1, num_microbatches / transformer.pipeline_model_parallel_size)
             in_flight_microbatches = min(num_microbatches, transformer.pipeline_model_parallel_size)
@@ -413,7 +436,12 @@ def compute_activation_memory_without_sp(
     """Compute activation memory without sequence parallelism"""
 
     # 4. Compute per-layer memory
-    per_layer_memory = sequence_length * micro_batch_size * transformer.hidden_size * (10 + (24 / transformer.tensor_model_parallel_size))
+    per_layer_memory = (
+        sequence_length
+        * micro_batch_size
+        * transformer.hidden_size
+        * (10 + (24 / transformer.tensor_model_parallel_size))
+    )
 
     if verbose:
         print(
@@ -442,7 +470,10 @@ def compute_activation_memory_without_sp(
     if transformer.virtual_pipeline_model_parallel_size is not None:
         interleaved_schedule_memory_penalty = 1 + (
             (transformer.pipeline_model_parallel_size - 1)
-            / (transformer.pipeline_model_parallel_size * transformer.virtual_pipeline_model_parallel_size)
+            / (
+                transformer.pipeline_model_parallel_size
+                * transformer.virtual_pipeline_model_parallel_size
+            )
         )
         in_flight_microbatches = math.ceil(
             interleaved_schedule_memory_penalty * transformer.pipeline_model_parallel_size
@@ -455,9 +486,14 @@ def compute_activation_memory_without_sp(
         total_activation_memory *= interleaved_schedule_memory_penalty
 
     # If using non-interleaved schedule, number of microbatches in pipeline can be less than pp_size
-    if transformer.virtual_pipeline_model_parallel_size is None and transformer.pipeline_model_parallel_size > 1:
+    if (
+        transformer.virtual_pipeline_model_parallel_size is None
+        and transformer.pipeline_model_parallel_size > 1
+    ):
         if num_microbatches is not None:
-            total_activation_memory *= min(1, num_microbatches / transformer.pipeline_model_parallel_size)
+            total_activation_memory *= min(
+                1, num_microbatches / transformer.pipeline_model_parallel_size
+            )
             in_flight_microbatches = min(num_microbatches, transformer.pipeline_model_parallel_size)
         else:
             in_flight_microbatches = transformer.pipeline_model_parallel_size
@@ -484,27 +520,54 @@ def compute_activation_memory_without_sp(
 
 
 def report_theoretical_memory(
-    cfg, *, sequence_length: int, micro_batch_size: int, data_parallel_size: int,
-    world_size: int, num_microbatches=None, verbose=False
+    cfg,
+    *,
+    sequence_length: int,
+    micro_batch_size: int,
+    data_parallel_size: int,
+    world_size: int,
+    num_microbatches=None,
+    verbose=False,
 ):
+    from megatron.training.models.dit import DiTModelConfig
+
+    if isinstance(cfg.model, DiTModelConfig):
+        print(
+            "Theoretical activation memory is not yet modeled for DiT; "
+            "use the measured CUDA memory report."
+        )
+        return
+
     if is_hybrid_model(cfg.model):
-        print("Theoretical memory footprints not yet supported for hybrid Mamba-Transformer models.")
+        print(
+            "Theoretical memory footprints not yet supported for hybrid Mamba-Transformer models."
+        )
         return
 
     weight_and_optimizer_memory = (
         compute_weight_and_optimizer_memory(
-            cfg.model, cfg.optimizer, data_parallel_size=data_parallel_size,
-            world_size=world_size, verbose=verbose
-        ) / NUM_BYTES_IN_MEGABYTE
+            cfg.model,
+            cfg.optimizer,
+            data_parallel_size=data_parallel_size,
+            world_size=world_size,
+            verbose=verbose,
+        )
+        / NUM_BYTES_IN_MEGABYTE
     )
 
     # Choose the appropriate activation memory calculation based on parallelism strategy
-    if cfg.model.transformer.sequence_parallel and cfg.model.transformer.recompute_granularity == 'selective':
+    if (
+        cfg.model.transformer.sequence_parallel
+        and cfg.model.transformer.recompute_granularity == 'selective'
+    ):
         print_rank_0("compute_activation_memory with SP")
         activation_memory = (
             compute_activation_memory(
-                cfg.model, num_microbatches=num_microbatches, sequence_length=sequence_length,
-                micro_batch_size=micro_batch_size, verbose=verbose
+                cfg.model,
+                num_microbatches=num_microbatches,
+                sequence_length=sequence_length,
+                micro_batch_size=micro_batch_size,
+                verbose=verbose,
             )
             / NUM_BYTES_IN_MEGABYTE
         )
@@ -512,8 +575,11 @@ def report_theoretical_memory(
         print_rank_0("compute_activation_memory_without_sp")
         activation_memory = (
             compute_activation_memory_without_sp(
-                cfg.model, num_microbatches=num_microbatches, sequence_length=sequence_length,
-                micro_batch_size=micro_batch_size, verbose=verbose
+                cfg.model,
+                num_microbatches=num_microbatches,
+                sequence_length=sequence_length,
+                micro_batch_size=micro_batch_size,
+                verbose=verbose,
             )
             / NUM_BYTES_IN_MEGABYTE
         )
