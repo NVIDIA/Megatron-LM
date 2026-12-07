@@ -5,6 +5,7 @@
 import os
 import signal
 import sys
+import warnings
 from argparse import Namespace
 from datetime import timedelta
 
@@ -84,6 +85,21 @@ def get_one_logger():
 def get_experiment_writer():
     """Return the third-party experiment writer (W&B, Comet, MLflow), or None."""
     return _GLOBAL_EXPERIMENT_WRITER
+
+
+def get_wandb_writer():
+    """Deprecated: return the W&B module of the experiment writer, or None.
+
+    Kept so that existing imports keep working. Use ``get_experiment_writer()``, which
+    also covers MLflow and Comet, instead.
+    """
+    warnings.warn(
+        "get_wandb_writer() is deprecated and will be removed in a future release; "
+        "use get_experiment_writer() instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return getattr(_GLOBAL_EXPERIMENT_WRITER, "wandb", None)
 
 
 def finish_experiment_logging(status="FINISHED"):

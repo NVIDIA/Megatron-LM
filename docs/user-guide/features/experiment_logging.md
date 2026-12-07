@@ -122,7 +122,9 @@ It runs on the rank owning the experiment writer regardless of TensorBoard;
 `on_tensorboard_log` remains restricted to ranks owning a TensorBoard writer.
 Tables and plots use its `table`, `histogram`, and `log_media` methods and currently
 require W&B. Check `supports_media` before preparing media. The separate
-`get_wandb_writer()` accessor is removed; migrate existing callbacks to the shared writer.
+`get_wandb_writer()` accessor is deprecated and emits a `DeprecationWarning`; it returns the
+W&B module when W&B is enabled and `None` otherwise. Migrate existing callbacks to the
+shared writer.
 
 Direct dynamic-engine callers supply an `InferenceMetricsWriter` through
 `InferenceConfig.metrics_writer`. This interface provides
