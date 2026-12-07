@@ -1449,7 +1449,7 @@ def pretrain(
         skip_random_seed = isinstance(pg_collection, MultiModuleProcessGroupCollection)
 
         # Initalize and get arguments, timers, and TensorBoard writer.
-        initialize_megatron(
+        initialized_pg_collection = initialize_megatron(
             training=True,
             build_tokenizer=build_tokenizer,
             get_embedding_ranks=get_embedding_ranks,
@@ -1463,33 +1463,6 @@ def pretrain(
             seed_ep_group=getattr(pg_collection, "ep", None),
             seed_etp_group=getattr(pg_collection, "expt_tp", None),
         )
-    # Early fault tolerance setup - must be done before initialize_megatron
-    # to enable monitoring of the initialization process
-    ft_integration.setup(
-        cfg_container.fault_tolerance,
-        checkpoint_dir=cfg_container.checkpoint.save,
-        async_save=cfg_container.checkpoint.async_save,
-    )
-    timestamp_after_in_job_setup = time.time()
-
-    # Multimodal MiMo seeds each module's RNG in its builder; a plain collection seeds stock here.
-    skip_random_seed = isinstance(pg_collection, MultiModuleProcessGroupCollection)
-
-    # Initalize and get arguments, timers, and Tensorboard writer.
-    initialized_pg_collection = initialize_megatron(
-        training=True,
-        build_tokenizer=build_tokenizer,
-        get_embedding_ranks=get_embedding_ranks,
-        get_position_embedding_ranks=get_position_embedding_ranks,
-        store=store,
-        skip_model_parallel_init=skip_model_parallel_init,
-        skip_random_seed=skip_random_seed,
-        seed_pp_group=getattr(pg_collection, "pp", None),
-        seed_dp_group=getattr(pg_collection, "dp", None),
-        seed_tp_group=getattr(pg_collection, "tp", None),
-        seed_ep_group=getattr(pg_collection, "ep", None),
-        seed_etp_group=getattr(pg_collection, "expt_tp", None),
-    )
 
         timestamp_after_initialize_megatron = time.time()
 
@@ -1513,74 +1486,17 @@ def pretrain(
             from megatron.core.pipeline_parallel.utils import set_ideal_affinity_for_current_gpu
             set_ideal_affinity_for_current_gpu()
 
+
         if cfg_container.logger.log_progress:
             append_to_progress_log(cfg_container.checkpoint.save, "Starting job")
 
-    sequence_length = cfg_container.model.transformer.max_seq_length_per_sample
-    set_jit_fusion_options(
-        cfg_container.model.transformer,
-        sequence_length=sequence_length,
-        micro_batch_size=cfg_container.train.micro_batch_size,
-        tp_size=cfg_container.model.transformer.tensor_model_parallel_size,
-    )
-
+        sequence_length = cfg_container.model.transformer.max_seq_length_per_sample
         set_jit_fusion_options(
             cfg_container.model.transformer,
-            sequence_length=args.seq_length,
+            sequence_length=sequence_length,
             micro_batch_size=cfg_container.train.micro_batch_size,
             tp_size=cfg_container.model.transformer.tensor_model_parallel_size,
         )
-        warmup_tp_group = warmup_pg_collection.tp
-    elif pg_collection is not None:
-        warmup_tp_group = pg_collection.tp
-    else:
-        warmup_tp_group = mpu.get_tensor_model_parallel_group()
-    warmup_training_kernels(
-        cfg_container.model,
-        warmup_tp_group,
-        seq_length=sequence_length,
-        micro_batch_size=cfg_container.train.micro_batch_size,
-    )
-    print_rank_0("Finished training-kernel warmup.")
-
-    timestamp_after_set_jit_fusion_options = time.time()
-
-    # Adjust the startup time so it reflects the global minimum.
-    # This will be closer to what scheduler will see (outside of
-    # image ... launches).
-    program_start = _STARTUP_TIMESTAMPS.get('program_start')
-    main_entry = _STARTUP_TIMESTAMPS.get('main_entry')
-    pretrain_entry = _STARTUP_TIMESTAMPS.get('pretrain_entry')
-
-    # OTel: emit the backdated pre_startup span and open this incarnation's
-    # megatron.startup trace (its own trace_id -- there are no run-long umbrella spans;
-    # see _start_otel_job_spans()'s docstring and the module comment above it for the
-    # full picture and why these use the explicit span API and backdating instead of
-    # managed_span). The megatron.startup.* spans below then nest inside that trace.
-    # The per-interval megatron.train blocks are separate traces again, chained by
-    # Links -- see _end_otel_startup_span(), called right before train()'s loop.
-    _start_otel_job_spans(model_type, program_start)
-
-    _backdated_otel_span('megatron.startup.imports', program_start, main_entry)
-    _backdated_otel_span('megatron.startup.arg_parse', main_entry, pretrain_entry)
-    _backdated_otel_span(
-        'megatron.startup.inprocess_setup', pretrain_entry, timestamp_after_inprocess_setup
-    )
-    _backdated_otel_span(
-        'megatron.startup.in_job_setup',
-        timestamp_after_inprocess_setup,
-        timestamp_after_in_job_setup,
-    )
-    _backdated_otel_span(
-        'megatron.startup.initialize_megatron',
-        timestamp_after_in_job_setup,
-        timestamp_after_initialize_megatron,
-    )
-    _backdated_otel_span(
-        'megatron.startup.jit_fusion_options',
-        timestamp_after_initialize_megatron,
-        timestamp_after_set_jit_fusion_options,
-    )
 
         # MIMO hands a per-module collection, which holds one ProcessGroupCollection
         # per module and has no tp of its own. The cross-entropy warmup is vocab
@@ -1600,7 +1516,7 @@ def pretrain(
         warmup_training_kernels(
             cfg_container.model,
             warmup_tp_group,
-            seq_length=args.seq_length,
+            seq_length=sequence_length,
             micro_batch_size=cfg_container.train.micro_batch_size,
         )
         print_rank_0("Finished training-kernel warmup.")
@@ -1812,11 +1728,21 @@ def pretrain(
         callback_manager.callback_context.checkpointing_context = checkpointing_context
         callback_manager.trigger("on_setup_start")
 
-        if args.train_full_dataset:
+        if getattr(args, 'train_full_dataset', False):
             # The scheduler must know the training horizon before model and optimizer setup.
             cfg_container.train.train_samples = _get_train_full_dataset_sample_count(
                 args, train_valid_test_dataset_provider
             )
+
+        # Retain bootstrap groups for model setup without changing the schedule's
+        # caller-provided pg_collection/p2p_communicator pair.
+        model_pg_collection = pg_collection
+        if isinstance(initialized_pg_collection, ProcessGroupCollection):
+            if model_pg_collection is None:
+                model_pg_collection = initialized_pg_collection
+            elif cfg_container.dist.create_separate_param_all_gather_groups:
+                model_pg_collection.dp_cp_ag = initialized_pg_collection.dp_cp_ag
+                model_pg_collection.expt_dp_ag = initialized_pg_collection.expt_dp_ag
 
         # Model, optimizer, and learning rate.
         timers('model-and-optimizer-setup', log_level=0).start(barrier=True)
@@ -1826,13 +1752,11 @@ def pretrain(
                 model_provider_func=model_provider,
                 checkpointing_context=checkpointing_context,
                 cfg_container=cfg_container,
-                # TODO (@maanug): temporary until initialize.py builds a pgcollection as bridge does.
                 pg_collection=(
-                    pg_collection
-                    if pg_collection is not None
+                    model_pg_collection
+                    if model_pg_collection is not None
                     else ProcessGroupCollection.use_mpu_process_groups()
                 ),
-                run_train_loop_without_updates=run_train_loop_without_updates,
             )
         timers('model-and-optimizer-setup').stop()
         print_datetime('after model, optimizer, and learning rate ' 'scheduler are built')
@@ -1931,141 +1855,12 @@ def pretrain(
             train_state.do_train,
             train_state.do_valid,
             train_state.do_test,
-            args.dataloader_type,
+            cfg_container.data.dataloader.dataloader_type or 'single',
         )
 
         # Print setup timing.
         print_rank_0('done with setup ...')
         timers.log(['model-and-optimizer-setup', 'train/valid/test-data-iterators-setup'], barrier=True)
-    if getattr(args, 'train_full_dataset', False):
-        # The scheduler must know the training horizon before model and optimizer setup.
-        cfg_container.train.train_samples = _get_train_full_dataset_sample_count(
-            args, train_valid_test_dataset_provider
-        )
-
-    # Retain bootstrap groups for model setup without changing the schedule's
-    # caller-provided pg_collection/p2p_communicator pair.
-    model_pg_collection = pg_collection
-    if isinstance(initialized_pg_collection, ProcessGroupCollection):
-        if model_pg_collection is None:
-            model_pg_collection = initialized_pg_collection
-        elif cfg_container.dist.create_separate_param_all_gather_groups:
-            model_pg_collection.dp_cp_ag = initialized_pg_collection.dp_cp_ag
-            model_pg_collection.expt_dp_ag = initialized_pg_collection.expt_dp_ag
-
-    # Model, optimizer, and learning rate.
-    timers('model-and-optimizer-setup', log_level=0).start(barrier=True)
-    with _otel_managed_span('model_init', 'megatron.startup.model_init', is_goodput_span=True):
-        model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
-            model_type,
-            model_provider_func=model_provider,
-            checkpointing_context=checkpointing_context,
-            cfg_container=cfg_container,
-            pg_collection=(
-                model_pg_collection
-                if model_pg_collection is not None
-                else ProcessGroupCollection.use_mpu_process_groups()
-            ),
-        )
-    timers('model-and-optimizer-setup').stop()
-    print_datetime('after model, optimizer, and learning rate ' 'scheduler are built')
-    model_cfg = get_model_config(model[0])
-
-    callback_manager.callback_context.model = model
-    callback_manager.callback_context.optimizer = optimizer
-    callback_manager.callback_context.scheduler = opt_param_scheduler
-    callback_manager.trigger("on_data_init_start")
-
-    # Data stuff. Dataset index / dataloader construction (GPTDataset/BlendedDataset
-    # index building or loading from the cache) can be a multi-second chunk of
-    # startup on its own -- the 'data_loading' span group exists exactly for this.
-    # This shares scope with the existing perfetto-native trace_region; the two
-    # tracing systems are independent.
-    app_metrics['app_build_dataiters_start_time'] = one_logger_utils.get_timestamp_in_ms()
-    timers('train/valid/test-data-iterators-setup', log_level=0).start(barrier=True)
-    if next_train_iterator is None or train_valid_test_dataset_provider is not None:
-        with _otel_managed_span(
-            'data_loading', 'megatron.startup.dataloader', is_goodput_span=True
-        ):
-            # A caller-provided next_train_iterator owns the training data;
-            # the provider's validation/test data (and the default run_eval over it) still works.
-            build_train = next_train_iterator is None
-            if cfg_container.model.transformer.virtual_pipeline_model_parallel_size is not None:
-                train_data_iterator = []
-                valid_data_iterator = []
-                test_data_iterator = []
-                for vp_stage in range(len(model)):
-                    dataset_provider_parameters = inspect.signature(train_valid_test_dataset_provider).parameters
-                    assert "vp_stage" in dataset_provider_parameters, \
-                        "vp_stage must be a kwarg in train_valid_test_dataset_provider when using virtual pipeline parallelism"
-                    vp_stage_train_valid_test_dataset_provider = \
-                        functools.partial(train_valid_test_dataset_provider, vp_stage=vp_stage)
-                    if getattr(train_valid_test_dataset_provider, 'is_distributed', False):
-                        vp_stage_train_valid_test_dataset_provider.is_distributed = True
-                    iterators = build_train_valid_test_data_iterators(
-                        vp_stage_train_valid_test_dataset_provider,
-                        build_train_dataloader=build_train,
-                    )
-                    train_data_iterator.append(iterators[0])
-                    valid_data_iterator.append(iterators[1])
-                    test_data_iterator.append(iterators[2])
-            else:
-                train_data_iterator, valid_data_iterator, test_data_iterator = (
-                    build_train_valid_test_data_iterators(
-                        train_valid_test_dataset_provider, build_train_dataloader=build_train
-                    )
-                )
-            if not build_train:
-                train_data_iterator = None
-    else:
-        # Caller-managed training data with no datasets at all (e.g. RL rollouts).
-        # The flags follow the hooks: train when there are iterations, validate only when
-        # the caller supplied run_eval (no data exists for the default one), never test.
-        backfill_consumed_samples_from_iteration()
-        train_data_iterator = valid_data_iterator = test_data_iterator = None
-        broadcast_data_flags(
-            do_train=(cfg_container.train.train_iters or 0) > 0,
-            do_valid=run_eval is not None
-            and (
-                cfg_container.validation.full_validation or cfg_container.validation.eval_iters > 0
-            ),
-            do_test=False,
-        )
-    timers('train/valid/test-data-iterators-setup').stop()
-    print_datetime('after dataloaders are built')
-    app_metrics['app_build_dataiters_finish_time'] = one_logger_utils.get_timestamp_in_ms()
-
-    # The dataloader path's hooks:
-    # keep the iterator the loop started with and validate with evaluate_and_print_results.
-    if next_train_iterator is None:
-
-        def next_train_iterator(iteration, current_iterator):
-            return current_iterator
-
-    if run_eval is None:
-        run_eval = functools.partial(
-            evaluate_and_print_results,
-            forward_step_func=forward_step_func,
-            data_iterator=valid_data_iterator,
-            model=model,
-            process_non_loss_data_func=process_non_loss_data_func,
-            config=model_cfg,
-            non_loss_data_func=non_loss_data_func,
-            pg_collection=pg_collection,
-            p2p_communicator=p2p_communicator,
-            callback_manager=callback_manager,
-            is_test=False,
-        )
-
-    # Track if training is enabled. Can only be done once train_state.do_train is assigned after dataloader is built.
-    one_logger_utils.track_config_flags(
-        cfg_container.train.train_iters,
-        cfg_container.validation.skip_train,
-        train_state.do_train,
-        train_state.do_valid,
-        train_state.do_test,
-        cfg_container.data.dataloader.dataloader_type or 'single',
-    )
 
         one_logger = get_one_logger()
         one_logger and one_logger.log_metrics(app_metrics)
@@ -2089,7 +1884,6 @@ def pretrain(
                 print_rank_0('training ...')
 
             iteration = 0
-            args.curr_iteration = iteration
             # Mirrors train()'s own loop-entry condition, so the "misaligned save_interval"
             # fallback below can skip when there was nothing left to train this invocation
             # (e.g. resubmitting an already-finished job) instead of redoing a redundant save.
@@ -2141,15 +1935,6 @@ def pretrain(
             ):
                 save_checkpoint_and_time(
                     iteration,
-        iteration = 0
-        # Mirrors train()'s own loop-entry condition, so the "misaligned save_interval"
-        # fallback below can skip when there was nothing left to train this invocation
-        # (e.g. resubmitting an already-finished job) instead of redoing a redundant save.
-        has_iterations_remaining = train_state.iteration < (cfg_container.train.train_iters or 0)
-        if train_state.do_train and (cfg_container.train.train_iters or 0) > 0:
-            try:
-                iteration, num_floating_point_operations_so_far = train(
-                    forward_step_func,
                     model,
                     optimizer,
                     opt_param_scheduler,

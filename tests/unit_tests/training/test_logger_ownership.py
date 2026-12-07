@@ -233,7 +233,6 @@ def test_tensorboard_metadata_uses_run_config(monkeypatch, run_config):
     monkeypatch.setattr(
         initialize, 'get_args', Mock(side_effect=AssertionError('legacy args read'))
     )
-    monkeypatch.setattr(global_vars, '_GLOBAL_ARGS', args)
     monkeypatch.setattr(initialize, 'get_train_state', lambda: train_state)
     monkeypatch.setattr(initialize, 'get_tensorboard_writer', lambda: writer)
     write_config_to_tensorboard()
@@ -444,7 +443,7 @@ def test_moe_metric_names_match_load_balancing_type(
     monkeypatch.setattr(training, 'reduce_max_stat_across_model_parallel_group', lambda x, **kw: x)
     for getter in (
         'get_tensorboard_writer',
-        'get_wandb_writer',
+        'get_experiment_writer',
         'get_one_logger',
         'get_energy_monitor',
         'get_telemetry',

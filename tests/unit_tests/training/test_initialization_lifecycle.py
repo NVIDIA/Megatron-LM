@@ -387,7 +387,7 @@ def test_pretrain_keeps_bootstrap_groups_out_of_default_pipeline_schedule(
     monkeypatch.setattr(training, "one_logger_utils", Mock())
     monkeypatch.setattr(training, "get_timers", Mock(return_value=Mock()))
     monkeypatch.setattr(training, "get_one_logger", lambda: None)
-    monkeypatch.setattr(training, "get_wandb_writer", lambda: None)
+    monkeypatch.setattr(training, "get_experiment_writer", lambda: None)
     monkeypatch.setattr(training, "_otel_telemetry_active", lambda: False)
     monkeypatch.setattr(training, "_otel_managed_span", lambda *a, **k: nullcontext())
     for name in (
