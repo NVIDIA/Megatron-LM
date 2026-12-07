@@ -5783,10 +5783,14 @@ def evaluate_and_print_results(
                         '{} validation{} ppl vs samples'.format(key, suffix), ppl, train_state.consumed_train_samples
                     )
             if experiment_writer and is_last_rank():
+                standalone = cfg.validation.skip_train or not train_state.do_train
+                # Standalone evaluation logs validation and test at the same checkpoint
+                # iteration, so keep their keys distinct.
+                split = "test" if is_test and standalone else "validation"
                 experiment_writer.log_evaluation(
-                    {f"{key} validation{suffix}": total_loss_dict[key].item()},
+                    {f"{key} {split}{suffix}": total_loss_dict[key].item()},
                     iteration,
-                    standalone=cfg.validation.skip_train or not train_state.do_train,
+                    standalone=standalone,
                 )
 
         if process_non_loss_data_func is not None and tensorboard_writer and is_last_rank():
