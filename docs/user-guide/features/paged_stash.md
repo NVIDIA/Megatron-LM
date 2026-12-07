@@ -71,6 +71,16 @@ The stash copy/pop kernels are memory-bound; with 1024/2048, wide activations (t
 elements per token) do not saturate DRAM bandwidth. For example, on VR200 with DeepSeek-V3
 (hidden size 7168), using 4096/8192 makes the stash kernels ~2.3x faster.
 
+### CUDA graph capture memory
+
+With paged stashing and CUDA graphs, PyTorch's experimental
+`graph_capture_record_stream_reuse` option can reduce peak GPU memory during capture
+by allowing its native CUDA allocator to reuse storage recorded on the copy streams.
+It is disabled by default. To opt in, set
+`PYTORCH_CUDA_ALLOC_CONF=graph_capture_record_stream_reuse:True` before launching
+training, or append `graph_capture_record_stream_reuse:True` to your existing allocator
+options. See [PyTorch CUDA memory management](https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-alloc-conf).
+
 ## What `moe_expert_rank_capacity_factor` and `moe_paged_stash_buffer_size_factor_cuda` mean
 
 Both are **multipliers on buffer size relative to the perfectly balanced case**—the space you would need if routed tokens were evenly distributed across expert ranks. A larger factor adds headroom for real-world **skew**.

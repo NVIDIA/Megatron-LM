@@ -375,6 +375,7 @@ def test_paged_stash_round_trip_across_graph_replays(
         assert not paged_stash.check_paged_stash_host_spill().item()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("offload_tokens", [0, 256], ids=["gpu", "host-prefix"])
 def test_joined_stash_source_is_reused_while_copy_streams_are_busy(offload_tokens):
     """Joining a stash batch on the compute stream lets it reuse the source immediately.
@@ -436,3 +437,103 @@ def test_joined_stash_source_is_reused_while_copy_streams_are_busy(offload_token
     torch.cuda.synchronize()
     assert overflow.item() == 0
     assert torch.equal(paged._tensor, reference)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("offload_tokens", [0, 256], ids=["gpu", "host-prefix"])
+@pytest.mark.parametrize("use_graph", [False, True], ids=["eager", "graph"])
+def test_stash_source_on_another_stream(offload_tokens, use_graph):
+    """The allocation stream must not reuse a stash source before the copy joins compute."""
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    if torch.cuda.memory.get_allocator_backend() != "native":
+        pytest.skip("requires native CUDA allocator stream reuse")
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    compute_stream, source_stream = torch.cuda.Stream(), torch.cuda.Stream()
+    # A 16 MiB allocation has a dedicated segment in the native allocator.
+    page_size, tokens, width = 64, 4096, 2048
+    reference = torch.full((tokens, width), 1, device=device, dtype=torch.bfloat16)
+    output = torch.empty_like(reference)
+    num_tokens = torch.tensor([tokens], device=device)
+    overflow = torch.zeros(1, dtype=torch.int64, device=device)
+    buffer = paged_stash.PagedStashBuffer(
+        tokens, width, page_size, device, overflow, torch.zeros_like(overflow), reference.dtype
+    )
+    manager = paged_stash.PagedStashManager()
+    manager.status = 'captured'
+    manager._groups_with_backward = {1}
+    manager.stash_buffers = {reference.dtype: {width: buffer}}
+    pinned = None
+    if offload_tokens:
+        manager._offload_stream = torch.cuda.Stream()
+        pinned = torch.empty((offload_tokens, width), dtype=reference.dtype, pin_memory=True)
+
+    def round_trip(check_reuse):
+        buffer.reset()
+        source_stream.wait_stream(compute_stream)
+        with torch.cuda.stream(source_stream):
+            source = reference.clone()
+        compute_stream.wait_stream(source_stream)
+        source_address = source.data_ptr()
+        state = paged_stash.PagedTensor(
+            source,
+            num_tokens_tensor=num_tokens,
+            max_num_tokens=tokens,
+            hidden_size=width,
+            page_size=page_size,
+            offload_tokens=offload_tokens,
+            pinned_offload_buffer=pinned,
+        )
+        del source
+        if check_reuse:
+            # Give the allocation-stream overwrite a chance to run before either copy.
+            manager._wait_for_compute()
+            for stream in manager._copy_streams():
+                with torch.cuda.stream(stream):
+                    torch.cuda._sleep(100_000_000)
+        manager.add_paged_tensor_to_stash(state)
+        manager.stash_paged_tensors(1)
+        stash_events = manager.paged_tensors_stash_in_progress[0].events
+        manager.wait_for_stash_to_complete()
+
+        # The source stream has no explicit dependency on the stash completing.
+        with torch.cuda.stream(source_stream):
+            replacement = torch.empty_like(reference)
+            reused_too_early = (
+                check_reuse
+                and replacement.data_ptr() == source_address
+                and (
+                    torch.cuda.is_current_stream_capturing()
+                    or not all(event.query() for event in stash_events)
+                )
+            )
+            replacement.zero_()
+        manager.reload_paged_tensors(1)
+        manager.wait_for_reload_to_complete(1)
+        output.copy_(manager.on_get_saved_tensor(state))
+        compute_stream.wait_stream(source_stream)
+        manager.assert_copy_schedule_drained()
+        return reused_too_early
+
+    torch.cuda.synchronize()
+    with torch.cuda.stream(compute_stream):
+        round_trip(check_reuse=False)  # Warm up Triton before measuring allocator reuse.
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    if use_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=compute_stream):
+            reused_too_early = round_trip(check_reuse=True)
+        assert not reused_too_early, "the graph reused the source block on its allocation stream"
+        for value in (2, 3):
+            reference.fill_(value)
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(output, reference)
+    else:
+        with torch.cuda.stream(compute_stream):
+            reused_too_early = round_trip(check_reuse=True)
+        torch.cuda.synchronize()
+        assert not reused_too_early, "the source block was reused before its stash copies finished"
+        assert torch.equal(output, reference)
+    assert overflow.item() == 0
