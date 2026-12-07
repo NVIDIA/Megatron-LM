@@ -450,6 +450,11 @@ class DeepSeekV4Bridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = DeepSeekV4ModelConfig
+    # Sidecars end in ".scale"; learned hc_*_scale parameters must remain required.
+    PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES = (
+        *MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES,
+        ".scale",
+    )
 
     # ------------------------------------------------------------------
     # Model configuration

@@ -24,6 +24,7 @@ import logging
 import os
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import cached_property, partial
 from pathlib import Path
 from typing import (
@@ -1142,6 +1143,8 @@ class AutoBridge(Generic[MegatronModelT]):
         distributed_save: bool = False,
         save_every_n_ranks: int = 1,
         weight_dtype: Optional[torch.dtype] = None,
+        *,
+        preserve_parameter_dtype: bool = False,
     ) -> None:
         """
         Save a Megatron model in HuggingFace format.
@@ -1174,6 +1177,8 @@ class AutoBridge(Generic[MegatronModelT]):
                 This is useful for reducing I/O pressure when dealing with large-scale distributed
                 training. Only effective when distributed_save=True. Default is 1 (all ranks save).
             weight_dtype: Plain export dtype; skips quantized *.scale companions when set.
+            preserve_parameter_dtype: Keep live tensor dtypes and skip source-format
+                requantization. Cannot be combined with ``weight_dtype``.
 
         Example:
             >>> # Save model after training
@@ -1188,6 +1193,8 @@ class AutoBridge(Generic[MegatronModelT]):
             saves the configuration files, while weight saving is coordinated
             across all ranks.
         """
+        if preserve_parameter_dtype and weight_dtype is not None:
+            raise ValueError("preserve_parameter_dtype and weight_dtype are mutually exclusive")
         model_bridge = self._save_hf_artifacts(path, source_path)
 
         self.save_hf_weights(
@@ -1198,6 +1205,7 @@ class AutoBridge(Generic[MegatronModelT]):
             distributed_save=distributed_save,
             save_every_n_ranks=save_every_n_ranks,
             weight_dtype=weight_dtype,
+            **({"preserve_parameter_dtype": True} if preserve_parameter_dtype else {}),
         )
         if model_bridge is not None and (not dist.is_initialized() or dist.get_rank() == 0):
             weight_postprocessor = getattr(
@@ -1419,6 +1427,38 @@ class AutoBridge(Generic[MegatronModelT]):
             _save_artifacts()
         return model_bridge
 
+    def _dtype_preserving_export_tasks(
+        self, model: list[MegatronModelT]
+    ) -> list[WeightConversionTask]:
+        """Record live tensor dtypes on all tasks, including remote pipeline tasks."""
+        bridge = self._model_bridge
+        unwrapped_model = model_bridge.unwrap_model(model)
+        tasks = bridge.build_conversion_tasks(self.hf_pretrained, unwrapped_model)
+        local_dtypes = {
+            task.global_param_name: task.param_weight.dtype
+            for task in tasks
+            if task.param_weight is not None
+        }
+        rank_dtypes: list[dict[str, torch.dtype] | None] = [local_dtypes]
+        if dist.is_initialized():
+            pp_group = model_bridge._get_pp_group(model)
+            pp_size = dist.get_world_size(pp_group)
+            if pp_size > 1:
+                rank_dtypes = [None] * pp_size
+                dist.all_gather_object(rank_dtypes, local_dtypes, group=pp_group)
+        dtypes: dict[str, torch.dtype] = {}
+        for stage in rank_dtypes:
+            if stage is None:
+                raise ValueError("Missing pipeline parameter dtype metadata")
+            for name, dtype in stage.items():
+                if name in dtypes and dtypes[name] != dtype:
+                    raise ValueError(f"Inconsistent live parameter dtypes for {name}")
+                dtypes[name] = dtype
+        missing = [task.global_param_name for task in tasks if task.global_param_name not in dtypes]
+        if missing:
+            raise ValueError(f"Missing live parameter dtypes for conversion tasks: {missing[:4]}")
+        return [replace(task, weight_dtype=dtypes[task.global_param_name]) for task in tasks]
+
     def save_hf_weights(
         self,
         model: list[MegatronModelT],
@@ -1428,6 +1468,8 @@ class AutoBridge(Generic[MegatronModelT]):
         distributed_save: bool = False,
         save_every_n_ranks: int = 1,
         weight_dtype: Optional[torch.dtype] = None,
+        *,
+        preserve_parameter_dtype: bool = False,
     ) -> None:
         """
         Save Megatron model weights in HuggingFace safetensors format.
@@ -1449,6 +1491,8 @@ class AutoBridge(Generic[MegatronModelT]):
             save_every_n_ranks: Interval for saving weights across ranks in distributed mode.
                 For example, if set to 2, only ranks 0, 2, 4, ... will save weights.
             weight_dtype: Plain export dtype; skips quantized *.scale companions when set.
+            preserve_parameter_dtype: Keep live tensor dtypes and skip source-format
+                requantization. Cannot be combined with ``weight_dtype``.
 
         Raises:
             ValueError: If the state source doesn't support streaming save
@@ -1466,6 +1510,8 @@ class AutoBridge(Generic[MegatronModelT]):
             - Automatically handles model sharding for large models
             - The saved weights can be loaded with HuggingFace's from_pretrained
         """
+        if preserve_parameter_dtype and weight_dtype is not None:
+            raise ValueError("preserve_parameter_dtype and weight_dtype are mutually exclusive")
         is_distributed = dist.is_initialized()
         rank = dist.get_rank() if is_distributed else 0
         output_path = Path(path).resolve()
@@ -1474,12 +1520,16 @@ class AutoBridge(Generic[MegatronModelT]):
         if is_distributed:
             dist.barrier()
         bridge = self._model_bridge
+        conversion_tasks = (
+            self._dtype_preserving_export_tasks(model) if preserve_parameter_dtype else None
+        )
         generator = bridge.stream_weights_megatron_to_hf(
             model,
             self.hf_pretrained,
             cpu=True,
             show_progress=show_progress,
             weight_dtype=weight_dtype,
+            **({"conversion_tasks": conversion_tasks} if preserve_parameter_dtype else {}),
         )
         model_instance = self._get_model_instance(model)
         quant_tensors = None
@@ -1553,7 +1603,11 @@ class AutoBridge(Generic[MegatronModelT]):
                 )
             ignored_source_key_suffixes = tuple(
                 dict.fromkeys(
-                    (plain_export_suffixes if weight_dtype is not None else ())
+                    (
+                        plain_export_suffixes
+                        if weight_dtype is not None or preserve_parameter_dtype
+                        else ()
+                    )
                     + tuple(getattr(type(bridge), "DEQUANTIZED_SOURCE_KEY_SUFFIXES", ()))
                 )
             )

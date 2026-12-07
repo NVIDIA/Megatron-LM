@@ -908,7 +908,8 @@ class TestDeepSeekV4MhcNormalization:
 
 
 class TestDeepSeekV4ExportWeightDtype:
-    def test_weight_dtype_set_skips_requantization(self, monkeypatch):
+    @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32, torch.int64])
+    def test_weight_dtype_set_skips_requantization(self, monkeypatch, weight_dtype):
         from dataclasses import replace
         from unittest.mock import MagicMock
 
@@ -916,19 +917,68 @@ class TestDeepSeekV4ExportWeightDtype:
 
         bridge = DeepSeekV4Bridge.__new__(DeepSeekV4Bridge)
         task = WeightConversionTask(param_name="w", global_param_name="w", mapping=MagicMock())
-        task = replace(task, weight_dtype=torch.bfloat16)  # frozen: must be settable via replace
+        task = replace(task, weight_dtype=weight_dtype)  # frozen: must be settable via replace
 
         def fail_requantize(*args, **kwargs):
             raise AssertionError("requantize must be skipped when weight_dtype is set")
 
         monkeypatch.setattr(quantization_utils, "requantize_hf_weight_scale_pairs", fail_requantize)
-        weight = torch.randn(4, 4, dtype=torch.float32)
+        weight = torch.arange(16).reshape(4, 4).to(weight_dtype)
         converted = {"model.layers.0.mlp.weight": weight}
         hf_state = {"model.layers.0.mlp.weight": weight, "model.layers.0.mlp.scale": torch.ones(1)}
 
         out = bridge.maybe_modify_converted_hf_weight(task, converted, hf_state)
 
         assert out is converted  # returned unchanged; generic path casts the dtype
+
+    @pytest.mark.parametrize("omit_hc_scale", [False, True])
+    def test_plain_export_omits_source_scales_but_requires_learned_hc_scale(
+        self, tmp_path, omit_hc_scale
+    ):
+        source = tmp_path / "source"
+        source.mkdir()
+        weight_name = "layers.0.ffn.experts.0.w1.weight"
+        hc_name = "layers.0.hc_attn_scale"
+        router_name = "layers.0.ffn.gate.hash_map"
+        weights = {
+            weight_name: torch.arange(32, dtype=torch.bfloat16).reshape(1, 32),
+            hc_name: torch.tensor([1.234567, 2.345678, 3.456789], dtype=torch.float32),
+            router_name: torch.tensor([2**40 + 1], dtype=torch.int64),
+        }
+        source_weights = {
+            **weights,
+            "layers.0.ffn.experts.0.w1.scale": torch.ones(1),
+            "layers.0.attn.wq_a.weight_scale_inv": torch.ones(1),
+        }
+        save_file(source_weights, source / "model.safetensors")
+        (source / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {name: "model.safetensors" for name in source_weights}})
+        )
+        state = SafeTensorsStateSource(source)
+        output = tmp_path / "plain"
+        emitted = {
+            name: tensor for name, tensor in weights.items() if not omit_hc_scale or name != hc_name
+        }
+        if omit_hc_scale:
+            with pytest.raises(
+                RuntimeError, match="tensors from the original checkpoint were not written"
+            ):
+                state.save_generator(
+                    iter(emitted.items()),
+                    output,
+                    ignored_source_key_suffixes=DeepSeekV4Bridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES,
+                )
+            return
+        state.save_generator(
+            iter(emitted.items()),
+            output,
+            ignored_source_key_suffixes=DeepSeekV4Bridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES,
+        )
+        restored = SafeTensorsStateSource(output).load_tensors(list(weights))
+        assert set(restored) == set(weights)
+        for name, expected in weights.items():
+            assert restored[name].dtype == expected.dtype
+            assert torch.equal(restored[name].view(torch.uint8), expected.view(torch.uint8))
 
     def test_generic_export_cast_applies_plain_dtype(self):
         weights = {
