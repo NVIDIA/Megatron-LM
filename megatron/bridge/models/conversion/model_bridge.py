@@ -565,6 +565,11 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
     # these source keys instead of reporting them as missing.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES: ClassVar[tuple[str, ...]] = ()
 
+    # Source checkpoint key suffixes that only a plain export (an explicit ``weight_dtype``) leaves out:
+    # the scale companions of quantized source weights. A bridge that quantizes such weights back on its
+    # default export writes these keys there, so strict saving ignores them for plain exports only.
+    PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES: ClassVar[tuple[str, ...]] = ("_scale_inv",)
+
     def postprocess_hf_export_artifacts(self, path: Path) -> None:
         """Apply model-specific fixes after Hugging Face artifacts are saved.
 

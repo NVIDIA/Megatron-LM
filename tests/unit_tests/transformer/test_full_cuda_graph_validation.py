@@ -15,6 +15,8 @@ from megatron.core.rerun_state_machine import (
 )
 from tests.unit_tests.test_utilities import Utils
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.parametrize(
     "bad_value,rejection", [(float("nan"), torch.isnan), (float("inf"), torch.isinf)]
