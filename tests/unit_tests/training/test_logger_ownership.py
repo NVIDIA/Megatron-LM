@@ -240,7 +240,9 @@ def test_tensorboard_metadata_uses_run_config(monkeypatch, run_config):
     call = writer.add_text.call_args
     assert call.args[0] == 'config'
     assert call.kwargs == {'global_step': 13}
-    metadata = json.loads(call.args[1])
+    text = call.args[1]
+    assert text.startswith('```json\n') and text.endswith('\n```')
+    metadata = json.loads(text[len('```json\n') : -len('\n```')])
     assert metadata['logger']['log_interval'] == 17
     assert metadata['profiling']['run_workload_inspector_server'] is True
     assert 'log_interval' not in metadata

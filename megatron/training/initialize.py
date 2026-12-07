@@ -675,7 +675,9 @@ def write_config_to_tensorboard():
     writer = get_tensorboard_writer()
     if writer:
         config = serialize_config_for_logging(get_run_config())
-        writer.add_text("config", json.dumps(config, indent=2), global_step=get_train_state().iteration)
+        # TensorBoard renders text as Markdown; a fenced block preserves the JSON layout.
+        text = f"```json\n{json.dumps(config, indent=2)}\n```"
+        writer.add_text("config", text, global_step=get_train_state().iteration)
 
 
 def set_jit_fusion_options(
