@@ -30,8 +30,10 @@ def _wait_for_marker(marker):
         time.sleep(0.1)
 
 
-@pytest.mark.parametrize("fully_parallel", [False, True])
-def test_independent_checkpoint_domains(tmp_path_dist_ckpt, fully_parallel):
+@pytest.mark.parametrize(
+    ('fully_parallel', 'validate_access_integrity'), [(False, True), (True, True), (True, False)]
+)
+def test_independent_checkpoint_domains(tmp_path_dist_ckpt, fully_parallel, validate_access_integrity):
     """Two rank groups write complete checkpoints with the same tensor keys."""
     Utils.initialize_distributed()
     if Utils.world_size < 4 or Utils.world_size % 2:
@@ -94,7 +96,6 @@ def test_independent_checkpoint_domains(tmp_path_dist_ckpt, fully_parallel):
         checkpoint_dir,
         save_strategy,
         process_group=group,
-        preferred_writer_ranks=[domain_id * group_size],
         verify_integrity=True,
     )
 
@@ -121,9 +122,11 @@ def test_independent_checkpoint_domains(tmp_path_dist_ckpt, fully_parallel):
         checkpoint_dir,
         load_strategy,
         process_group=group,
-        preferred_reader_ranks=[domain_id * group_size],
+        validate_access_integrity=validate_access_integrity,
         verify_integrity=True,
     )
+    if not fully_parallel:
+        assert load_state_dict["replicated"].replica_id == Utils.rank
     assert restored["domain"] == domain_id
     assert restored["rank_state"] == {"domain": domain_id, "rank": local_rank}
     assert restored["shared_object"] == {"domain": domain_id}

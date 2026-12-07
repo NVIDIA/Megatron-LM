@@ -12,7 +12,7 @@ import io
 import logging
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Sequence, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Set, Tuple, Union
 
 import torch
 
@@ -20,7 +20,7 @@ from megatron.core.msc_utils import maybe_msc
 
 from . import ShardedTensor
 from .core import CheckpointingConfig, save_config
-from .dict_utils import merge
+from .dict_utils import merge, nested_values
 from .mapping import (
     CommonStateDict,
     ShardedObject,
@@ -28,7 +28,13 @@ from .mapping import (
     StateDict,
     apply_factory_merges,
 )
-from .state_dict_utils import elect_checkpoint_replicas, load_preprocess, save_preprocess
+from .state_dict_utils import (
+    _elect_checkpoint_replicas,
+    _is_checkpoint_subgroup,
+    _set_checkpoint_replicas,
+    load_preprocess,
+    save_preprocess,
+)
 from .strategies.common import COMMON_STATE_FNAME, load_common
 from .strategies.torch import (
     TorchDistLoadShardedStrategy,
@@ -93,7 +99,6 @@ def load(
     strict: Union[str, StrictHandling] = StrictHandling.ASSUME_OK_UNEXPECTED,
     verify_integrity: bool = False,
     process_group: Optional[torch.distributed.ProcessGroup] = None,
-    preferred_reader_ranks: Optional[Sequence[int]] = None,
 ) -> Union[StateDict, Tuple[StateDict, Set[str], Set[str]]]:
     """Loading entrypoint.
 
@@ -131,11 +136,6 @@ def load(
             `verify_integrity=True`.
         process_group (ProcessGroup, optional): ranks that collectively describe
             one complete sharded state dict. Defaults to the global process group.
-        preferred_reader_ranks (Sequence[int], optional): global ranks preferred
-            for each shard's main replica within the checkpoint group. If none
-            holds a shard, another rank in the group reads it. When omitted,
-            the state dict's existing replica IDs are used. A fully parallel
-            load wrapper may rebalance tensor reads within its own group.
 
     Returns:
         StateDict or Tuple[StateDict, Set[str], Set[str]]: in most cases only
@@ -206,14 +206,6 @@ def load(
     ckpt_sharded_metadata = None
     local_metadata, global_metadata = None, None
     strict = parse_strict_flag(strict)
-    if preferred_reader_ranks is not None:
-        _, global_metadata = determine_global_metadata(
-            sharded_state_dict, process_group=process_group
-        )
-        elect_checkpoint_replicas(
-            sharded_state_dict, global_metadata, process_group, preferred_reader_ranks
-        )
-        local_metadata = global_metadata[torch.distributed.get_rank(group=process_group)]
     if StrictHandling.requires_explicit_ckpt_mismatch_check(strict):
         ckpt_sharded_metadata = load_sharded_metadata(str(checkpoint_dir), sharded_strategy)
         # common_state is an internal format key loaded separately by load_common_state_dict();
@@ -221,12 +213,28 @@ def load(
         ckpt_sharded_metadata = {
             k: v for k, v in ckpt_sharded_metadata.items() if v.key != 'common_state'
         }
-    if global_metadata is None and (
-        validate_access_integrity or StrictHandling.requires_global_app_metadata(strict)
+    subgroup = _is_checkpoint_subgroup(process_group)
+    parallel_domain_load = subgroup and isinstance(
+        sharded_strategy, FullyParallelLoadStrategyWrapper
+    )
+    if (
+        validate_access_integrity
+        or parallel_domain_load
+        or StrictHandling.requires_global_app_metadata(strict)
     ):
         local_metadata, global_metadata = determine_global_metadata(
             sharded_state_dict, process_group=process_group
         )
+        if subgroup and (validate_access_integrity or parallel_domain_load):
+            readers = _elect_checkpoint_replicas(global_metadata)
+            if parallel_domain_load:
+                # The wrapper reassigns tensors but uses these replica IDs to
+                # select which ranks read and exchange sharded objects.
+                _set_checkpoint_replicas(
+                    nested_values(sharded_state_dict),
+                    readers,
+                    torch.distributed.get_rank(process_group),
+                )
 
     sharded_state_dict, missing_keys, unexpected_keys = validate_integrity_and_strict_load(
         sharded_state_dict,
@@ -418,7 +426,6 @@ def save(
     content_metadata: Optional[dict] = None,
     verify_integrity: bool = False,
     process_group: Optional[torch.distributed.ProcessGroup] = None,
-    preferred_writer_ranks: Optional[Sequence[int]] = None,
 ) -> Optional[AsyncRequest]:
     """Saving entrypoint.
 
@@ -470,11 +477,7 @@ def save(
             read pass over all files on rank 0).
         process_group (ProcessGroup, optional): ranks that collectively write one
             complete checkpoint. Defaults to the global process group.
-        preferred_writer_ranks (Sequence[int], optional): global ranks preferred
-            for each shard's writer within the checkpoint group. If none holds
-            a shard, another rank in the group writes it. When omitted, the
-            state dict's existing replica IDs select writers. A fully parallel
-            save wrapper may rebalance tensor writes within its own group.
+            A subgroup elects one writer per shard from its own members.
 
     Returns:
         AsyncRequest (optional): if `async_sharded_save` is True, returns
@@ -510,12 +513,7 @@ def save(
     # NVRx passes the subgroup through planning, but AsyncRequest finalization
     # still synchronizes on WORLD. Avoid a hang when checkpoint domains advance
     # independently until NVRx supports subgroup-scoped async requests.
-    if (
-        async_sharded_save
-        and process_group is not None
-        and torch.distributed.get_world_size(group=process_group)
-        != torch.distributed.get_world_size()
-    ):
+    if async_sharded_save and _is_checkpoint_subgroup(process_group):
         raise NotImplementedError(
             'Asynchronous torch_dist checkpointing with a subgroup is unsupported: '
             'NVRx AsyncRequest finalization uses WORLD collectives.'
@@ -536,7 +534,6 @@ def save(
         validate_access_integrity,
         preprocess_common_before_consistancy_check,
         process_group=process_group,
-        preferred_writer_ranks=preferred_writer_ranks,
     )
 
     sharded_state_dict["common_state"] = ShardedObject(
