@@ -836,6 +836,13 @@ class TestGPTToHybridOptimizerLoad:
 
 
 class TestGPTToHybridFSDPLoad:
+    # Keep each case's NCCL groups alive for the rest of the class (tests/unit_tests/conftest.py).
+    # Every case builds equal device meshes, and DTensor caches meshes by value, so a later case's
+    # FSDP DTensors can resolve an earlier case's mesh groups. With those destroyed when the
+    # earlier case ended, the later cases failed on some ranks with "Could not resolve the process
+    # group registered under the name ...".
+    keep_nccl_process_groups = True
+
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
