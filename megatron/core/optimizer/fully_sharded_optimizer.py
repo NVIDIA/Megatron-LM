@@ -357,7 +357,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
           Older Apex L2 kernels lack BF16 support.
         - It is on the accumulator's CUDA device, so the batch uses one device.
         - It is contiguous, so the kernel can read the existing storage directly.
-        - Its element count fits in a signed 32-bit integer for older TE and Apex kernels.
+        - Its element count fits in a signed 32-bit integer for TE versions before 2.17
+          and older Apex builds. See the TE overflow fix at
+          https://github.com/NVIDIA/TransformerEngine/commit/5d1dddfe23971a776d8cde9c1e942040b9171cb2
 
         Other nonempty shards use the per-shard FP32 square-and-sum with replica weighting.
         Both paths contribute to the same scalar SUM before the final square root.
