@@ -704,11 +704,11 @@ def _indexer_topk_from_score_chunks(
         dtype=torch.float32, 
         device=q_bshd.device,
     )
-    reusable_out_buffer_sub = torch.empty(
-        (b, chunk_rows//2, sk), 
-            dtype=torch.float32, 
-            device=q_bshd.device,
-    )
+    max_sub_rows = (chunk_rows + 1) // 2
+    sub_out_buffers = [
+        torch.empty(b * max_sub_rows * sk, dtype=torch.float32, device=q_bshd.device)
+        for _ in range(2)
+    ]
 
     seq_lens_b = seq_lens.view(b, sq)
     indices_chunks = []
@@ -769,7 +769,7 @@ def _indexer_topk_from_score_chunks(
             else:
                 sub_scores_list = []
                 chunk_mid = q_chunk.size(1) // 2
-                for sub_start, sub_end in ((0, chunk_mid), (chunk_mid, q_chunk.size(1))):
+                for sub_idx, (sub_start, sub_end) in enumerate(((0, chunk_mid), (chunk_mid, q_chunk.size(1)))):
                     if sub_start == sub_end:
                         continue
                     q_sub_chunk = q_chunk[:, sub_start:sub_end].contiguous()
@@ -780,7 +780,8 @@ def _indexer_topk_from_score_chunks(
                     )
                     # Keep each result alive until concatenation; sharing an out
                     # buffer would overwrite the preceding segment's scores.
-                    
+                    sub_rows = sub_end - sub_start
+                    sub_out = sub_out_buffers[sub_idx][: b * sub_rows * sk].view(b, sub_rows, sk)
                     sub_scores = _cudnn_dsa.indexer_forward_wrapper(
                         q_sub_chunk,
                         k_bshd,
@@ -788,7 +789,7 @@ def _indexer_topk_from_score_chunks(
                         ratio=indexer_ratio,
                         sm_scale=_INDEXER_SOFTMAX_SCALE,
                         q_causal_offsets=current_offsets,
-                        out=reusable_out_buffer_sub,
+                        out=sub_out,
                     )["scores"]
                     sub_scores_list.append(sub_scores)
                 scores_chunk = torch.cat(sub_scores_list, dim=1)
