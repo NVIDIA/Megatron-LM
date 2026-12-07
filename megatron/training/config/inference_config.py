@@ -311,6 +311,11 @@ class InferenceSetupConfig:
     """Check that inference ranks are bound to GPU-local CPUs. None enables it on Grace
     (aarch64) hosts only. Disable with --no-require-gpu-local-cpu-affinity."""
 
+    inference_shortcut_moe_schedule: Literal["main_stream", "unconstrained", "ordered"] = (
+        "main_stream"
+    )
+    """Experimental Shortcut MoE inference schedule for comparison with main_stream."""
+
     inference_shortcut_moe_overlap: bool = False
     """Overlap Shortcut MoE routing, experts and communication during dynamic inference."""
 
@@ -431,6 +436,7 @@ class InferenceSetupConfig:
 
         return InferenceConfig(
             inference_shortcut_moe_overlap=self.inference_shortcut_moe_overlap,
+            inference_shortcut_moe_schedule=self.inference_shortcut_moe_schedule,
             verbose=verbose,
             block_size_tokens=self.inference_dynamic_batching_block_size,
             buffer_size_gb=self.inference_dynamic_batching_buffer_size_gb,

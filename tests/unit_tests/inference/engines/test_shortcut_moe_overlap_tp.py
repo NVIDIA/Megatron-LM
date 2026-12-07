@@ -159,7 +159,7 @@ class TestShortcutMoEOverlapTP:
         model.eval()
         return model
 
-    def _build_engine(self, model, num_cuda_graphs, overlap):
+    def _build_engine(self, model, num_cuda_graphs, overlap, schedule="main_stream"):
         _GDPGraphTest._reset_cuda_graph_state(model)
         context = DynamicInferenceContext(
             model_config=model.config,
@@ -173,6 +173,7 @@ class TestShortcutMoEOverlapTP:
                 use_cuda_graphs_for_non_decode_steps=True,
                 sampling_backend="torch",
                 inference_shortcut_moe_overlap=overlap,
+                inference_shortcut_moe_schedule=schedule,
             ),
         )
         wrapper = GPTInferenceWrapper(model, context)
@@ -244,6 +245,7 @@ class TestShortcutMoEOverlapTP:
         if tp_comm == "nccl":
             monkeypatch.setattr(inference_layers, "are_tensors_nvls_eligible", lambda *t: False)
         overlap_calls = []
+        swapped_mixers = []
         overlap_forward = ShortcutMoEBlock._forward_inference_overlap
 
         def counting_overlap_forward(block, *args, **kwargs):
@@ -253,6 +255,15 @@ class TestShortcutMoEOverlapTP:
         monkeypatch.setattr(
             ShortcutMoEBlock, "_forward_inference_overlap", counting_overlap_forward
         )
+
+        mixer_forward = ShortcutMoEBlock._forward_compute_atomic
+
+        def track_mixer_stream(block, *args, **kwargs):
+            if torch.cuda.current_stream() == block._get_moe_overlap_stream():
+                swapped_mixers.append(block.layer_number)
+            return mixer_forward(block, *args, **kwargs)
+
+        monkeypatch.setattr(ShortcutMoEBlock, "_forward_compute_atomic", track_mixer_stream)
 
         model = self._model = self._create_model(expert_tp, ep, pattern)
         device = torch.cuda.current_device()
@@ -266,16 +277,23 @@ class TestShortcutMoEOverlapTP:
                 self._build_engine(model, num_cuda_graphs, overlap=False), prompts
             )
             assert not overlap_calls
-            overlapped, overlap_graphed = self._run(
-                self._build_engine(model, num_cuda_graphs, overlap=True), prompts
-            )
-            assert overlap_calls, "the overlap schedule never ran"
-            overlap_calls.clear()
+            schedules = ["main_stream"]
+            if "M" in pattern:
+                schedules.extend(["ordered", "unconstrained"])
+            for schedule in schedules:
+                overlapped, overlap_graphed = self._run(
+                    self._build_engine(model, num_cuda_graphs, overlap=True, schedule=schedule),
+                    prompts,
+                )
+                assert overlap_calls, "the overlap schedule never ran"
+                overlap_calls.clear()
+                assert bool(swapped_mixers) == (schedule != "main_stream"), schedule
+                swapped_mixers.clear()
 
-            assert sorted(serial) == list(range(len(prompts)))
-            for req_id, (tokens, log_probs) in serial.items():
-                assert overlapped[req_id][0] == tokens, f"request {req_id}: tokens differ"
-                # Bitwise: both schedules run the same kernels on the same inputs.
-                assert overlapped[req_id][1] == log_probs, f"request {req_id}: log-probs differ"
-            assert any(overlap_graphed) == (num_cuda_graphs is not None), overlap_graphed
-            assert serial_graphed == overlap_graphed
+                assert sorted(serial) == list(range(len(prompts)))
+                for req_id, (tokens, log_probs) in serial.items():
+                    assert overlapped[req_id][0] == tokens, f"request {req_id}: tokens differ"
+                    # Bitwise: both schedules run the same kernels on the same inputs.
+                    assert overlapped[req_id][1] == log_probs, f"request {req_id}: log-probs differ"
+                assert any(overlap_graphed) == (num_cuda_graphs is not None), overlap_graphed
+                assert serial_graphed == overlap_graphed

@@ -18,6 +18,7 @@ from megatron.core.inference.communication.torch_symm_triton import (
 )
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 from megatron.core.inference.quantization.utils import mm_mxfp8
+from megatron.core.inference.shortcut_moe_order import run_tp_collective
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.ops.collectives.ordered_reduce import (
@@ -238,7 +239,8 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
         if can_use_nvls:
             # do multimem all gather; barrier before reusing the buffer only when this
             # all-gather follows another all-gather on it (see barrier_before_all_gather).
-            multimem_all_gather(
+            run_tp_collective(
+                multimem_all_gather,
                 symm_mem_buffer["tensor"],
                 x,
                 symm_mem_buffer["handle"],
@@ -247,7 +249,7 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
             return symm_mem_buffer["tensor"]
         else:
             # revert to torch dist (NCCL) all gather
-            x, _ = gather_along_first_dim(x, process_group=self.tp_group)
+            x, _ = run_tp_collective(gather_along_first_dim, x, process_group=self.tp_group)
             return x
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, None]:
@@ -385,7 +387,8 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
         if can_use_nvls:
             # Barrier before reusing the buffer only when this all-gather follows
             # another all-gather on it (see barrier_before_all_gather).
-            multimem_all_gather(
+            run_tp_collective(
+                multimem_all_gather,
                 symm_mem_buffer["tensor"],
                 x,
                 symm_mem_buffer["handle"],
@@ -393,7 +396,7 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
             )
             return symm_mem_buffer["tensor"]
         else:
-            x, _ = gather_along_first_dim(x, process_group=self.tp_group)
+            x, _ = run_tp_collective(gather_along_first_dim, x, process_group=self.tp_group)
             return x
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, None]:
@@ -512,7 +515,7 @@ class InferenceRowParallelLinear(TERowParallelLinear):
                 output_dims = list(x.size())
                 output_dims[0] = x.size(0) // self.tp_size
                 output = torch.empty(output_dims, dtype=x.dtype, device=x.device)
-                multimem_reduce_scatter(output, x, symm_mem_buffer["handle"])
+                run_tp_collective(multimem_reduce_scatter, output, x, symm_mem_buffer["handle"])
                 return output
             else:
                 assert hasattr(self, "residual"), (
@@ -520,7 +523,8 @@ class InferenceRowParallelLinear(TERowParallelLinear):
                     "residual must be set via _set_residual()"
                 )
                 residual = self.residual
-                fused_multimem_rs_add_norm_ag(
+                run_tp_collective(
+                    fused_multimem_rs_add_norm_ag,
                     residual,
                     symm_mem_buffer["tensor"],
                     symm_mem_buffer["handle"],
@@ -537,7 +541,7 @@ class InferenceRowParallelLinear(TERowParallelLinear):
         else:
             # revert to torch dist (NCCL) reduce-scatter
             x = _apply_linear(x, self.weight, self.config)
-            x, _ = reduce_scatter_along_first_dim(x, tp_group=self.tp_group)
+            x, _ = run_tp_collective(reduce_scatter_along_first_dim, x, tp_group=self.tp_group)
         return x
 
     def _matmul_shards_reduce(self, x, use_mxfp8):
@@ -649,7 +653,8 @@ def inference_all_gather_from_tensor_model_parallel_region(
         symm_mem_buffer = buf.maybe_get_tensor(ag_buffer_dims, dtype=x.dtype)
 
         if are_tensors_nvls_eligible(x) and symm_mem_buffer["handle"] is not None:
-            multimem_all_gather(
+            run_tp_collective(
+                multimem_all_gather,
                 symm_mem_buffer["tensor"],
                 x,
                 symm_mem_buffer["handle"],
@@ -658,7 +663,7 @@ def inference_all_gather_from_tensor_model_parallel_region(
             tensor_list = symm_mem_buffer["tensor"].chunk(tp_size, dim=0)
             return torch.cat(tensor_list, dim=-1).contiguous()
 
-    return gather_from_tensor_model_parallel_region(x, group=tp_group)
+    return run_tp_collective(gather_from_tensor_model_parallel_region, x, group=tp_group)
 
 
 def inference_reduce_scatter_to_sequence_parallel_region(
@@ -693,8 +698,8 @@ def inference_reduce_scatter_to_sequence_parallel_region(
                 return symm_ordered_reduce_scatter(
                     symm_mem_buffer["tensor"], symm_mem_buffer["handle"]
                 )
-        return reduce_scatter_to_sequence_parallel_region(
-            x.contiguous(), group=tp_group, ordered=True
+        return run_tp_collective(
+            reduce_scatter_to_sequence_parallel_region, x.contiguous(), group=tp_group, ordered=True
         )
 
     # TP sequence-parallel RS: use NCCL in batch-invariant mode to match
@@ -716,7 +721,14 @@ def inference_reduce_scatter_to_sequence_parallel_region(
             output_dims = list(x.size())
             output_dims[0] = x.size(0) // tp_size
             output = torch.empty(output_dims, dtype=x.dtype, device=x.device)
-            multimem_reduce_scatter(output, symm_mem_buffer["tensor"], symm_mem_buffer["handle"])
+            run_tp_collective(
+                multimem_reduce_scatter,
+                output,
+                symm_mem_buffer["tensor"],
+                symm_mem_buffer["handle"],
+            )
             return output
 
-    return reduce_scatter_to_sequence_parallel_region(x.contiguous(), group=tp_group)
+    return run_tp_collective(
+        reduce_scatter_to_sequence_parallel_region, x.contiguous(), group=tp_group
+    )

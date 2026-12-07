@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+from megatron.core.inference.shortcut_moe_order import run_tp_collective, start_dsa_dispatch
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
     YarnRotaryEmbedding,
@@ -455,9 +456,10 @@ class SimplifiedDSGQAIndexer(MegatronModule):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Project the indexer's Q and its separately learned K from the layer input."""
         if self.config.sequence_parallel and self.pg_collection.tp.size() > 1:
-            hidden_states = gather_from_sequence_parallel_region(
-                hidden_states, group=self.pg_collection.tp
+            hidden_states = run_tp_collective(
+                gather_from_sequence_parallel_region, hidden_states, group=self.pg_collection.tp
             )
+        start_dsa_dispatch()
         seqlen, batch_size, _ = hidden_states.shape
         # Matches the construction context above: high-precision parameters would still be
         # multiplied in FP8 inside an enclosing autocast.

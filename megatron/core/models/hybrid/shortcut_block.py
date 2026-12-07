@@ -17,16 +17,19 @@ device-memory pressure from enabling Shortcut-MoE.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Sequence
 
 import torch
 
 from megatron.core.extensions.transformer_engine import TENorm
+from megatron.core.inference.shortcut_moe_order import ShortcutMoECollectiveOrder
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
+from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutput
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
@@ -239,6 +242,7 @@ class ShortcutMoEBlock(MegatronModule):
             else IdentityOp()
         )
         self.route_ready_event = torch.cuda.Event() if self.overlap_mode else None
+        self.dispatch_done_event = None
 
     def setup_inference_overlap(self) -> None:
         """Create synchronization state and check stream ownership before graph capture.
@@ -486,7 +490,7 @@ class ShortcutMoEBlock(MegatronModule):
     ):
         """Run the routed experts on a side stream while the mixer runs on the main stream.
 
-        Every collective stays on the main stream, in the same program order on every rank:
+        In the default schedule, every collective stays on the main stream, in the same program order on every rank:
         the predecessor's and the shared expert's TP / sequence-parallel collectives, and the
         NVLS dispatcher's metadata exchange, AllGather-V and ReduceScatter-V. These kernels
         spin-wait on their peers, so if two streams could each have one in flight, two GPUs
@@ -517,6 +521,25 @@ class ShortcutMoEBlock(MegatronModule):
 
         main_stream = torch.cuda.current_stream()
         shortcut_stream = self._get_moe_overlap_stream()
+        schedule = inference_context.config.inference_shortcut_moe_schedule
+        tp = get_pg_size(self.tp_group)
+        swap = (
+            schedule != "main_stream"
+            and not self.moe_layer.config.fp8
+            and not self.compute_layer.config.fp8
+            and isinstance(self.moe_layer.mlp.experts, InferenceGroupedMLP)
+        )
+        if swap and tp > 1:
+            from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+                DSGroupedSelfAttention,
+            )
+
+            swap = isinstance(
+                getattr(self.compute_layer, "mixer", None), SSMDynamicInferenceMixin
+            ) or isinstance(
+                getattr(self.compute_layer, "self_attention", None), DSGroupedSelfAttention
+            )
+        ordered = swap and tp > 1 and schedule == "ordered"
         with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
             shortcut_hidden = self._read_shortcut_hidden(shortcut_hidden, recompute_context=None)
             route_input, route_probs = self._moe_router_preprocess(
@@ -525,44 +548,86 @@ class ShortcutMoEBlock(MegatronModule):
                 packed_seq_params=packed_seq_params,
                 recompute_context=None,
             )
-            # Dispatch runs on the calling (main) stream, like every other collective.
-            dispatched_input, dispatched_probs = self.moe_layer.mlp.dispatch(
-                route_input, route_probs
-            )
 
-        # Fork after the dispatch: only the experts' local compute runs on the shortcut stream.
-        self.route_ready_event.record(main_stream)
-        shortcut_stream.wait_event(self.route_ready_event)
-        dispatched_input.record_stream(shortcut_stream)
-        dispatched_probs.record_stream(shortcut_stream)
-        with torch.cuda.stream(shortcut_stream):
+        def dispatch():
+            with torch.cuda.stream(main_stream):
+                with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
+                    return self.moe_layer.mlp.dispatch(route_input, route_probs)
+
+        def compute_experts(dispatched_input, dispatched_probs):
             with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
                 routed_output, _ = self.moe_layer.mlp.routed_experts_compute(
                     dispatched_input, dispatched_probs
                 )
+                return routed_output
 
-        with quant_context_factory(self.compute_layer.config, self.attn_layer_idx):
-            compute_output = self._forward_compute_atomic(
-                hidden_states,
-                attention_mask=attention_mask,
-                inference_context=inference_context,
-                rotary_pos_emb=rotary_pos_emb,
-                sequence_len_offset=sequence_len_offset,
-                packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
-            )
+        def compute_mixer_and_shared():
+            with quant_context_factory(self.compute_layer.config, self.attn_layer_idx):
+                compute_output = self._forward_compute_atomic(
+                    hidden_states,
+                    attention_mask=attention_mask,
+                    inference_context=inference_context,
+                    rotary_pos_emb=rotary_pos_emb,
+                    sequence_len_offset=sequence_len_offset,
+                    packed_seq_params=packed_seq_params,
+                    padding_mask=padding_mask,
+                )
+            with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
+                return self._moe_shared_experts(
+                    hidden_states=compute_output,
+                    padding_mask=padding_mask,
+                    packed_seq_params=packed_seq_params,
+                    recompute_context=None,
+                )
 
-        with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
-            shared_expert_output, moe_unflatten_mbs, residual, mlp_state = self._moe_shared_experts(
-                hidden_states=compute_output,
-                padding_mask=padding_mask,
-                packed_seq_params=packed_seq_params,
-                recompute_context=None,
+        if swap:
+            # Keep pair input and mixer outputs alive through the join. The next fork
+            # follows the current main-stream consumers of shortcut-stream outputs.
+            self.route_ready_event.record(main_stream)
+            shortcut_stream.wait_event(self.route_ready_event)
+            if ordered:
+                if self.dispatch_done_event is None:
+                    self.dispatch_done_event = torch.cuda.Event()
+                order = ShortcutMoECollectiveOrder(
+                    main_stream, shortcut_stream, self.dispatch_done_event, dispatch
+                )
+            else:
+                order = None
+            with order or nullcontext(), torch.cuda.stream(shortcut_stream):
+                shared_expert_output, moe_unflatten_mbs, residual, mlp_state = (
+                    compute_mixer_and_shared()
+                )
+            if order is None:
+                dispatched = dispatch()
+            elif order.dispatched is None:
+                raise RuntimeError("Missing Shortcut MoE mixer input boundary")
+            else:
+                dispatched = order.dispatched
+
+            routed_output = compute_experts(*dispatched)
+            if ordered:
+                main_stream.wait_stream(shortcut_stream)
+            with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
+                combined_output = self.moe_layer.mlp.combine(routed_output)
+            if not ordered:
+                main_stream.wait_stream(shortcut_stream)
+        else:
+            dispatched_input, dispatched_probs = dispatch()
+            self.route_ready_event.record(main_stream)
+            shortcut_stream.wait_event(self.route_ready_event)
+            dispatched_input.record_stream(shortcut_stream)
+            dispatched_probs.record_stream(shortcut_stream)
+            with torch.cuda.stream(shortcut_stream):
+                routed_output = compute_experts(dispatched_input, dispatched_probs)
+            shared_expert_output, moe_unflatten_mbs, residual, mlp_state = (
+                compute_mixer_and_shared()
             )
-            # Join the routed experts' compute back onto the main stream, then combine there.
             main_stream.wait_stream(shortcut_stream)
             routed_output.record_stream(main_stream)
-            combined_output = self.moe_layer.mlp.combine(routed_output)
+            with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
+                combined_output = self.moe_layer.mlp.combine(routed_output)
+
+        with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
             return self._postprocess(
                 residual=residual,
                 combined_output=combined_output,
