@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """One optimizer owner for a contiguous, twice-visited pipeline core."""
 
+from datetime import timedelta
 import hashlib
 from contextlib import nullcontext
 from functools import partial
@@ -51,7 +52,7 @@ class CorePipelineReplica:
         self.secondary = stage == 2
         backend = dist.get_backend(pp_group)
         self.groups = [
-            dist.new_group(pair, backend=backend, use_local_synchronization=True)
+            dist.new_group(pair, backend=backend, timeout=timedelta(minutes=30), use_local_synchronization=True)
             for _ in range(2)
         ]
         self.params = []

@@ -224,6 +224,32 @@ def prepare_existing_model_chunks_for_distributed_training(
     if correct_amax_history_if_needed is not None:
         correct_amax_history_if_needed(model_list)
 
+    if getattr(transformer_config, "loop_schedule", None) == "contiguous":
+        from megatron.core.transformer.loop.core_replica import CorePipelineReplica
+        from megatron.core.utils import get_attr_wrapped_model
+
+        if ddp_config is not None and (
+            ddp_config.overlap_grad_reduce
+            or ddp_config.overlap_param_gather
+            or ddp_config.param_name_patterns_for_fp32_local_accumulation
+        ):
+            raise ValueError(
+                "Contiguous tied PP requires synchronous DP gradient/parameter sync "
+                "and a uniform local gradient dtype."
+            )
+        for chunk in model_list:
+            decoder = get_attr_wrapped_model(chunk, "decoder")
+            layers = decoder.loop_shared_core_layers
+            decoder.loop_core_replica = (
+                CorePipelineReplica(
+                    layers,
+                    pg_collection.pp,
+                    grad_reduce_in_fp32=bool(ddp_config and ddp_config.grad_reduce_in_fp32),
+                )
+                if layers
+                else None
+            )
+
     if wrap_with_ddp:
         model_list = _ddp_wrap(
             model_list,
@@ -479,7 +505,7 @@ def _ddp_wrap(
                 # Pre-compute parameter layouts for the distributed optimizer.
                 # Only pass to DDP; FSDP variants don't accept full_param_layout.
                 if compute_layout is not None:
-                    all_params = [p for p in model_chunk.parameters() if p.requires_grad]
+                    all_params = [p for p in model_chunk.parameters() if p.requires_grad and not getattr(p, "loop_core_replica", False)]
                     pp_rank = pg_collection.pp.rank()
                     effective_bucket_size = (
                         None if disable_bucketing or pp_rank > 0 else ddp_config.bucket_size
