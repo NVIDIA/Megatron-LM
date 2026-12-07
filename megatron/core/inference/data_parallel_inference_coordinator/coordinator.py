@@ -5,7 +5,6 @@ import faulthandler
 import json
 import logging
 import signal
-import socket
 import time
 import uuid
 from collections import OrderedDict, deque
@@ -15,6 +14,7 @@ from multiprocessing.connection import Connection
 import numpy as np
 import torch
 
+from megatron.core.inference.bind_address import advertised_endpoint, resolve_bind_host
 from megatron.core.inference.config import (
     MediaCacheCoordinatorPolicy,
     PrefixCachingCoordinatorPolicy,
@@ -140,6 +140,9 @@ class DataParallelInferenceCoordinator:
                 expected to connect.
             tokenizer: The tokenizer to use for prompt tokenization and detokenization.
             inference_coordinator_port (Optional[int]): The TCP port number to bind the server to.
+            hostname (str | None): Address to bind the ROUTER socket to. Defaults to loopback;
+                see `megatron.core.inference.bind_address`. The address reported to the parent
+                is one a peer can connect to, even when this is a wildcard like ``0.0.0.0``.
             prefix_cache_ttl_seconds (float): How long a routed block is assumed to
                 still be held by the engine it was routed to.
             prefix_caching_routing_alpha (float): How hard to penalise load when
@@ -180,8 +183,7 @@ class DataParallelInferenceCoordinator:
         # 3. data parallel ranks return completed requests to this socket. We route them back to
         #    the user that had submitted the request originally.
 
-        # Get local IP.
-        local_ip = hostname or socket.gethostname()
+        local_ip = resolve_bind_host(hostname)
 
         self.router_socket = self.context.socket(zmq.ROUTER)
         # Raise error if the other side of the connection has dropped.
@@ -204,7 +206,9 @@ class DataParallelInferenceCoordinator:
                 )
         if not is_bound:
             self.router_socket.bind_to_random_port(f"tcp://{local_ip}")
-        self.addr = self.router_socket.getsockopt_string(zmq.LAST_ENDPOINT)
+        self.addr = advertised_endpoint(
+            self.router_socket.getsockopt_string(zmq.LAST_ENDPOINT), local_ip
+        )
 
         # Send the address to the parent process.
         self.pipe_connection.send(self.addr)
