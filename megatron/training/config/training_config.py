@@ -620,6 +620,10 @@ class LoggerConfig:
             assert self.log_memory_interval % self.log_interval == 0
         if settings["wandb_resume"] not in (None, "allow", "must", "never", "auto"):
             raise ValueError("logger.wandb_resume / WANDB_RESUME must be allow, must, never, or auto.")
+        if settings["wandb_project"] and not settings["wandb_exp_name"]:
+            raise ValueError(
+                "Set logger.wandb_exp_name (or WANDB_NAME) when enabling W&B logging."
+            )
         if mlflow_enabled and not settings["mlflow_run_name"]:
             raise ValueError("Set logger.mlflow_run_name when enabling MLflow logging.")
         if self.comet_project and not self.comet_experiment_name:

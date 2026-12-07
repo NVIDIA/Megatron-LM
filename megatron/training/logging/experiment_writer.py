@@ -64,7 +64,7 @@ class ExperimentWriter:
         )
         try:
             if logger_cfg.wandb_project:
-                if logger_cfg.wandb_exp_name == "":
+                if not logger_cfg.wandb_exp_name:
                     raise ValueError("Please specify the wandb experiment name!")
                 try:
                     import wandb

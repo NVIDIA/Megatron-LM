@@ -207,6 +207,18 @@ def test_wandb_environment_alone_enables_tracking_and_beats_generated_defaults(
     assert kwargs["config"]["logger"]["wandb_project"] == "launcher-project"
 
 
+def test_wandb_requires_an_experiment_name(monkeypatch, run_config):
+    monkeypatch.delenv("WANDB_NAME", raising=False)
+    logger_config = LoggerConfig(wandb_project="project")
+    with pytest.raises(ValueError, match="wandb_exp_name"):
+        logger_config.validate()
+    run_config.logger = logger_config
+    with pytest.raises(ValueError, match="experiment name"):
+        ExperimentWriter(run_config)
+    monkeypatch.setenv("WANDB_NAME", "launcher-run")
+    logger_config.validate()
+
+
 def test_explicit_wandb_settings_override_environment(monkeypatch, initialize_logging, tmp_path):
     for variable in ("WANDB_PROJECT", "WANDB_NAME", "WANDB_ENTITY", "WANDB_RUN_ID", "WANDB_DIR"):
         monkeypatch.setenv(variable, "ignored-environment")
@@ -397,6 +409,7 @@ def test_initialization_failure_closes_started_backends(
 ):
     run_config.logger = LoggerConfig(
         wandb_project="project",
+        wandb_exp_name="run",
         wandb_save_dir=str(tmp_path),
         mlflow_experiment="experiment",
         comet_project="project",
@@ -425,6 +438,7 @@ def test_backends_log_structured_config(monkeypatch, run_config, tracking_sdks, 
 
     run_config.logger = LoggerConfig(
         wandb_project="project",
+        wandb_exp_name="run",
         wandb_save_dir=str(tmp_path),
         mlflow_experiment="experiment",
         comet_project="project",
