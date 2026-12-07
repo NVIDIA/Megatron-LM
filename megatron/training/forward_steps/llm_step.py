@@ -31,6 +31,7 @@ import torch
 
 from megatron.core import tensor_parallel
 from megatron.core.context_parallel import ContextParallelBatch, get_batches_on_this_cp_rank
+from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.datasets.data_schedule import get_batch_on_this_rank_for_sequence_packing
 from megatron.core.pipeline_parallel.utils import (
     is_pp_first_stage,
@@ -75,6 +76,7 @@ def get_batch(
     """Read on TP rank zero, broadcast required fields, and prepare Core's CP views."""
     cfg = get_run_config()
     config = cfg.model.transformer
+    boundary_layout = get_cp_boundary_layout(config)
     use_mtp = mtp_on_this_rank(
         layout=config.pipeline_model_parallel_layout,
         mtp_num_layers=config.mtp_num_layers,
@@ -102,7 +104,7 @@ def get_batch(
     has_cu_seqlens = cfg.data.has_cu_seqlens()
     if not is_first and not is_last and not use_mtp and not has_cu_seqlens:
         return ContextParallelBatch.from_single_layout(
-            config.linear_cp_layout, dict.fromkeys(_BATCH_KEYS), None
+            boundary_layout, dict.fromkeys(_BATCH_KEYS), None
         )
 
     cp_size = pg_collection.cp.size()
@@ -139,11 +141,12 @@ def get_batch(
     # needs the full positions; omit them from the generic sequence-dimension sharder.
     full_positions = batch.pop("position_ids", None) if keep_full_positions else None
     additional_layouts = set()
-    if cp_size > 1 and config.linear_cp_layout != config.attention_cp_layout:
-        additional_layouts.add(config.attention_cp_layout)
+    if cp_size > 1:
+        additional_layouts.update((config.linear_attention_cp_layout, config.attention_cp_layout))
+        additional_layouts.discard(boundary_layout)
     cp_batch = get_batches_on_this_cp_rank(
         batch,
-        boundary_layout=config.linear_cp_layout,
+        boundary_layout=boundary_layout,
         dynamic_cp=False,
         cp_group=pg_collection.cp,
         additional_layouts=additional_layouts,
@@ -156,7 +159,7 @@ def get_batch(
     if full_positions is not None:
         for view in cp_batch.batches_by_layout.values():
             view["position_ids"] = full_positions
-    return cp_batch
+    return cp_batch.prepare_module_layouts()
 
 
 def masked_next_token_loss(
