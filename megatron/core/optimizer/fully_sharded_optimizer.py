@@ -344,7 +344,23 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         return self._get_grad_norm(indexer_params), self._get_grad_norm(non_indexer_params)
 
     def _get_grad_norm(self, parameters: List[torch.nn.Parameter]) -> torch.Tensor:
-        """Global gradient L2 norm of ``parameters``; see ``get_grad_norm``."""
+        """Compute the global gradient L2 norm of ``parameters``.
+
+        Empty local shards contribute zero and are skipped. A shard enters the fused batch
+        only when all of these conditions hold.
+
+        - A native TE or Apex multi-tensor L2 kernel is available.
+        - Its replica factor is one, since the fused kernel returns one unweighted norm
+          for the batch and cannot divide each shard's squared contribution separately.
+        - Its dtype is FP32. The kernel dispatches on the first tensor's dtype, so the
+          entire batch must have the same dtype.
+        - It is on the accumulator's CUDA device, so the batch uses one device.
+        - It is contiguous, so the kernel can read the existing storage directly.
+        - Its element count fits in a signed 32-bit integer for older TE and Apex kernels.
+
+        Other nonempty shards use the per-shard FP32 square-and-sum with replica weighting.
+        Both paths contribute to the same scalar SUM before the final square root.
+        """
         total_norm_squared = torch.zeros(
             (), dtype=torch.float32, device=torch.cuda.current_device()
         )
@@ -361,8 +377,6 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             numel = local_grad.numel()
             if not numel:
                 continue
-            # A single fused L2 norm can combine shards with no replica weighting.
-            # Apex uses 32-bit indexing, so large tensors use the regular path.
             if (
                 use_fused_norm
                 and replication == 1
