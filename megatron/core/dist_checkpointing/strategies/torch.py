@@ -60,6 +60,7 @@ from ..mapping import (
     StateDict,
     is_main_replica,
 )
+from .checkpoint_directory import configure_checkpoint_writer
 from .checkpointable import CheckpointableShardedTensor, LocalShardsContainer
 from .global_plan_validation import validate_global_plan
 from .nvrx import has_nvrx_async_support, make_nvrx_async_request
@@ -886,6 +887,7 @@ class TorchDistSaveShardedStrategy:
         pyt_state_dict = mcore_to_pyt_state_dict(sharded_state_dict, False)
 
         writer = _get_filesystem_writer(checkpoint_dir, thread_count=self.thread_count)
+        configure_checkpoint_writer(writer)
 
         checkpoint.save(
             pyt_state_dict,
@@ -955,6 +957,8 @@ class TorchDistSaveShardedStrategy:
                 use_msc=MultiStorageClientFeature.is_enabled(),
                 **async_writer_kwargs,
             )
+
+            configure_checkpoint_writer(writer)
 
             # This should be set differently if we run in a smaller process group than the default
             coordinator = 0

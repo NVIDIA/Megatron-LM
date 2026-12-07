@@ -728,6 +728,9 @@ class CheckpointConfig:
     "ep_dp": Expert data parallel process group.
     """
 
+    ckpt_shared_directory: bool = False
+    """Only rank zero prepares the native torch_dist checkpoint directory on a shared mount."""
+
     ckpt_assume_constant_structure: bool = False
     """Assume the checkpoint structure is constant across saves to enable optimizations."""
 
