@@ -7,6 +7,8 @@ from contextvars import ContextVar
 from dataclasses import replace
 from types import SimpleNamespace
 
+import torch.distributed as dist
+
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.layers.utils import Symbols
 from megatron.core.transformer.experimental_attention_variant.dsa import (
@@ -57,8 +59,19 @@ class GLMDSALoopStack(GLMRingStack):
         if any(n is None or n % 2 for n in splits):
             raise ValueError("GLM loop splits must be specified in complete DSA/FFN pairs")
         super().__init__(config, **kwargs)
+        if (
+            getattr(config, "loop_ring_mtp_split_depth", 0)
+            and self.loop_ring is not None
+            and self.loop_ring.role == "prelude"
+            and dist.is_initialized()
+        ):
+            # The first decoder is built before PP0 synchronizes its token embedding
+            # with the MTP stages, which may only reach that collective in their coda.
+            from megatron.core.transformer.loop.ring_selector_p2p import initialize_ring_pairs
+
+            initialize_ring_pairs(self.pg_collection.pp)
         pattern = self.layer_type_list
-        offset = self.loop_ring.offset if self.loop_ring is not None else 0
+        offset = self.pp_layer_offset
         for i, symbol in enumerate(pattern, offset):
             allowed = (Symbols.DS_ATTENTION,) if i % 2 == 0 else (Symbols.MOE, Symbols.MLP)
             if symbol not in allowed:
@@ -72,9 +85,22 @@ class GLMDSALoopStack(GLMRingStack):
         if "glm_index_holder" not in chunk_carriers:
             chunk_carriers["glm_index_holder"] = SimpleNamespace(cp_layout={})
         token = _INDEX_SHARE.set(chunk_carriers["glm_index_holder"])
+        link = None
         try:
-            yield
+            if (
+                getattr(self.config, "loop_ring_mtp_split_depth", 0)
+                and self.loop_ring is not None and self.loop_ring.role in ("core", "coda")
+            ):
+                from megatron.core.transformer.loop.ring_selector_p2p import prewarm_selector_link
+
+                if "glm_selector_link" not in chunk_carriers:
+                    chunk_carriers["glm_selector_link"] = prewarm_selector_link(self)
+                link = chunk_carriers["glm_selector_link"]
+            with link.bind() if link is not None else nullcontext():
+                yield
         finally:
+            if link is not None:
+                link.finish_send()
             _INDEX_SHARE.reset(token)
 
     def _run_range(self, x, start, end, ctx, label):
@@ -122,9 +148,7 @@ class GLMDSALoopStack(GLMRingStack):
         body, _, replay = next(terms)
         tokens = sequence * batch
         reuse_first = 1 < lap <= self.config.loop_iterations and self._cross_loop_attention_layers
-        yield from self._dsa_body_terms(
-            body, 0, len(self.layers), tokens, sequence, replay, reuse_first
-        )
+        yield from self._dsa_body_terms(body, 0, len(self.layers), tokens, sequence, replay, reuse_first)
         yield from terms
 
     def _dsa_body_terms(self, body, start, end, tokens, sequence, replay, reuse_first):
@@ -160,27 +184,12 @@ class GLMDSALoopStack(GLMRingStack):
                 yield select, 2 if train else 0, compute_replay
 
     def _record_range(
-        self,
-        start,
-        end,
-        tokens,
-        squared_lengths,
-        sequence,
-        *,
-        backward=True,
-        recompute=False,
-        extra=0,
-        arbitrary_mask=False,
-        cross_loop_pass=None,
+        self, start, end, tokens, squared_lengths, sequence, *, backward=True,
+        recompute=False, extra=0, arbitrary_mask=False, cross_loop_pass=None,
     ):
         body = self.range_forward_flops(
-            start,
-            end,
-            tokens,
-            squared_lengths,
-            sequence,
-            arbitrary_mask=arbitrary_mask,
-            cross_loop_pass=cross_loop_pass,
+            start, end, tokens, squared_lengths, sequence,
+            arbitrary_mask=arbitrary_mask, cross_loop_pass=cross_loop_pass,
         )
         reuse = cross_loop_pass is not None and not cross_loop_pass.is_source
         for value, factor, replay in self._dsa_body_terms(
@@ -188,9 +197,7 @@ class GLMDSALoopStack(GLMRingStack):
         ):
             self._add_work(value, backward=backward, backward_factor=factor, recompute=replay)
         # Under full/uniform the residual gate lives outside the sublayer groups.
-        separate = (
-            self.config.recompute_granularity == "full" or self.config.loop_recompute_ring_gates
-        )
+        separate = self.config.recompute_granularity == "full" or self.config.loop_recompute_ring_gates
         gate_replay = self.config.loop_recompute_ring_gates if separate else recompute
         self._add_work(extra, backward=backward, recompute=gate_replay)
 
@@ -222,9 +229,14 @@ def loop_hybrid_glm_dsa_stack_spec(config):
     core = replace(attention.submodules.core_attention, module=GLMLoopDSAttention)
     attention = replace(attention, submodules=replace(attention.submodules, core_attention=core))
     layer = replace(layer, submodules=replace(layer.submodules, self_attention=attention))
+    module = GLMDSALoopStack
+    if getattr(config, "loop_schedule", None) == "contiguous":
+        from megatron.core.transformer.loop.glm_contiguous_stack import GLMContiguousStack
+
+        module = GLMContiguousStack
     return replace(
         hybrid_stack_spec,
-        module=GLMDSALoopStack,
+        module=module,
         # Repeated MTP has its own native layer numbers, index carrier, and latent-KV scope.
         submodules=replace(submodules, dsa_layer=layer, mtp_stack_submodules=submodules),
     )

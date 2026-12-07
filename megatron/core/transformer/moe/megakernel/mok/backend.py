@@ -16,6 +16,9 @@ from torch import nn
 from torch.distributed import ProcessGroup
 
 from megatron.core.activations import situlu
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.megakernel.factory import split_megakernel_backend_config
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
@@ -41,7 +44,6 @@ class MoKMegakernel(MegakernelBackend):
 
     virtual_layout: MoKVirtualLayout | None = None
     checkpoint_forward_context: bool = False
-    fsdp_sharded_weights: bool = False
 
     def __init__(
         self,
@@ -86,8 +88,15 @@ class MoKMegakernel(MegakernelBackend):
                 f"size, got routed={self.intermediate_size}, "
                 f"shared={shared_intermediate_size}"
             )
-        self.checkpoint_forward_context = getattr(
-            config, "moe_mok_checkpoint_forward_context", False
+        offload_modules = set(getattr(config, "offload_modules", None) or ())
+        self.offload_moe_act = bool(
+            getattr(config, "fine_grained_activation_offloading", False)
+            and bool(offload_modules & {"moe_act", "expert_fc1"})
+        )
+        # Pack MoK schedule & forward_context into ctx.save_for_backward when offloading
+        # so PyTorch saved_tensors_hooks intercept and offload them asynchronously to CPU.
+        self.checkpoint_forward_context = (
+            getattr(config, "moe_mok_checkpoint_forward_context", False) or self.offload_moe_act
         )
         self.topk = config.moe_router_topk
         self.swiglu_limit = config.activation_func_clamp_value
@@ -170,7 +179,7 @@ class MoKMegakernel(MegakernelBackend):
             else None
         )
 
-    def bind_fsdp_weight_owners(self, routed, shared, *, sharded_weights=False):
+    def bind_fsdp_weight_owners(self, routed, shared):
         """Resolve canonical parameters through their owner after FSDP swaps optimizer views.
 
         DDP uses direct registered aliases to drive its prefetch hook. FSDP gathers an
@@ -180,7 +189,6 @@ class MoKMegakernel(MegakernelBackend):
         owners = {
             id(param): (module, name)
             for tree in (routed, shared)
-            if tree is not None
             for module in tree.modules()
             for name, param in module.named_parameters(recurse=False)
         }
@@ -188,12 +196,6 @@ class MoKMegakernel(MegakernelBackend):
         for name in aliases:
             del self._parameters[name]
         self._fsdp_weight_owners = aliases
-        self.fsdp_sharded_weights = sharded_weights
-        if sharded_weights:
-            # MoK may replay FC1 during its own backward. Its split descriptor
-            # addresses both native TE orientations. Gather both on each live visit.
-            for param in (*self.routed_fc1_parameters, *self.routed_fc2_parameters):
-                param._fsdp_gather_both_orientations = True
         if self.virtual_layout is not None:
             self.virtual_layout.transport.sharded_owner_grads = True
 
@@ -270,6 +272,8 @@ class MoKMegakernel(MegakernelBackend):
         i, h = self.intermediate_size, self.hidden_size
         if not isinstance(fc1_ref, nn.Parameter) or not isinstance(fc2_ref, nn.Parameter):
             raise RuntimeError("MOK shared FC1 and FC2 must be MCore-owned Parameters")
+        if any(getattr(p, "is_gtp_weight_remat", False) for p in (fc1_ref, fc2_ref)):
+            raise RuntimeError("Fused MOK shared FC1/FC2 require replicated BF16 weights")
         if tuple(fc1_ref.shape) != (2 * i, h) or tuple(fc2_ref.shape) != (h, i):
             raise RuntimeError(
                 "MOK requires native combined shared FC1/FC2 shapes "
@@ -319,23 +323,6 @@ class MoKMegakernel(MegakernelBackend):
         Scale conversion still needs to run after each optimizer update, in place
         so descriptors keep their addresses. It does not requantize the weights.
         """
-        if self.fsdp_sharded_weights:
-            # A bucket may be rebound between any two uses, even within one
-            # microbatch. Do not retain any pointer table or payload past the call.
-            return (
-                self._routed_weight_view(
-                    self.routed_fc1_parameters,
-                    rows=2 * self.intermediate_size,
-                    columns=self.hidden_size,
-                    cached_view=None,
-                ),
-                self._routed_weight_view(
-                    self.routed_fc2_parameters,
-                    rows=self.hidden_size,
-                    columns=self.intermediate_size,
-                    cached_view=None,
-                ),
-            )
         needs_weight_view_update = self._routed_weight_view_cache is None or (
             self.use_mxfp8_weights and self.is_first_microbatch
         )
@@ -468,7 +455,11 @@ class MoKMegakernel(MegakernelBackend):
         # representation. Missing routes are encoded as expert -1 with zero weight.
         router_weights, top_experts = routing_map_to_mok_inputs(probs, routing_map, self.topk)
 
-        return self._apply_compact(x, router_weights, top_experts).view(original_shape)
+        mok_offload_manager = off_interface(self.offload_moe_act and self.training, x, "moe_act")
+        with mok_offload_manager as x:
+            out = self._apply_compact(x, router_weights, top_experts)
+        out = mok_offload_manager.group_offload(out, forced_released_tensors=[])
+        return out.view(original_shape)
 
     def forward_null(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Serve peer tokens on the local experts without routing any local token.

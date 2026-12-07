@@ -8,7 +8,7 @@ from torch.utils.checkpoint import checkpoint
 
 from megatron.core.transformer.forward_replay import forward_statistics_round
 from megatron.core.transformer.loop import flops
-from megatron.core.transformer.loop.guards import validate_hybrid_loop_inputs
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads, validate_hybrid_loop_inputs
 from megatron.core.transformer.loop.hybrid_stack import LoopHybridStack
 from megatron.core.transformer.loop.ring_pp import (
     LoopRingCall,
@@ -23,7 +23,6 @@ from megatron.core.utils import make_viewless_tensor
 
 def _publish_gate_input(value, bank, key):
     """Retain the full pass input on its owning PP rank while a distinct tensor is sent."""
-
     entry = RingInjection(bank, key, value)
     outgoing = ring_injection_source(value, entry)
     # In forward-only mode the entry holds value itself. The scheduler may replace
@@ -70,8 +69,10 @@ class GLMRingStack(LoopHybridStack):
                 getattr(self.config, "loop_recompute_ring_gates", False),
             )
         if lap == self.config.loop_iterations + 1:
-            if getattr(self.config, "loop_ring_shifted_heads", False):
-                if len(self.layers) == 0:
+            if uses_split_mtp_heads(self.config):
+                # The normalized trunk decoder (with or without local coda layers)
+                # produces the MTP states. Only the terminal view projects them.
+                if self.post_process or self.loop_ring.round_end:
                     yield from self._shifted_head_work(tokens, sequence)
             elif self.loop_ring.round_end:
                 yield from flops.head_schedule_work(self, tokens, tokens * sequence, sequence)
@@ -81,16 +82,19 @@ class GLMRingStack(LoopHybridStack):
         # head_work_terms orders the LM projection, optional TV teacher projection,
         # MTP block work, and the aggregate draft projections. Preserve the serial
         # schedule's backward and recompute coefficients.
-        terms = tuple(flops.head_schedule_work(self, tokens, tokens * sequence, sequence))
+        split = getattr(self.config, "loop_ring_mtp_split_depth", 0)
+        depths = None
+        if split:
+            depths = range(split, self.config.mtp_num_layers) if self.loop_ring.round_end else range(split)
+        terms = tuple(flops.head_schedule_work(self, tokens, tokens * sequence, sequence, mtp_depth_range=depths))
         projections = {0, len(terms) - 1}
         if self.config.mtp_loss_type == "e2e_tv":
             projections.add(1)
         for i, term in enumerate(terms):
-            if (i in projections) == self.loop_ring.round_end:
+            if (i in projections and self.loop_ring.round_end) or (i not in projections and (split or not self.loop_ring.round_end)):
                 yield term
 
     def ring_microbatch_work(self, sequence, batch, codes, *, depth=None):
-        """Return the work attributed to this chunk at the requested loop depth."""
         if not getattr(self.config, "loop_ring_separate_edges", False):
             return super().ring_microbatch_work(sequence, batch, codes)
         rounds = self.config.loop_iterations
@@ -123,11 +127,11 @@ class GLMRingStack(LoopHybridStack):
         if chunk.role != role:
             raise ValueError(f"GLM lap {lap} cannot run the physical {chunk.role} chunk")
         valid_mtp_role = not call.mtp_process or call.post_process
-        if getattr(self.config, "loop_ring_shifted_heads", False):
+        if uses_split_mtp_heads(self.config):
             owns_mtp = (
                 role == "coda"
-                and len(self.layers) == 0
-                and self.pg_collection.pp.rank() == self.config.pipeline_model_parallel_size - 2
+                and (self.pg_collection.pp.rank() == self.config.pipeline_model_parallel_size - 2
+                     or (getattr(self.config, "loop_ring_mtp_split_depth", 0) and chunk.round_end))
             )
             valid_mtp_role = call.mtp_process == owns_mtp
         if (
@@ -150,8 +154,7 @@ class GLMRingStack(LoopHybridStack):
             expected = self.config.max_seqlen_per_dp_cp_rank
             if hidden_states.shape[:2] != (expected, 1):
                 raise ValueError(
-                    f"Packed ring input has shape {tuple(hidden_states.shape[:2])}, "
-                    f"expected ({expected}, 1)"
+                    f"Packed ring input has shape {tuple(hidden_states.shape[:2])}, expected ({expected}, 1)"
                 )
         self.loop_losses, self.loop_metrics, self.loop_metric_populations = {}, {}, {}
         ctx.grouped_tail_to_skip = None
@@ -239,30 +242,18 @@ class GLMRingStack(LoopHybridStack):
             # send. Keep backward's received leaf intact on a pass-through stage.
             return make_viewless_tensor(state.view_as(state), state.requires_grad, keep_graph=True)
         full = getattr(self.config, "recompute_granularity", None) == "full"
-        if (
-            recompute
-            and torch.is_grad_enabled()
-            and (full or self.config.loop_recompute_block_stride)
-        ):
+        if recompute and torch.is_grad_enabled() and (full or self.config.loop_recompute_block_stride):
             if full:
                 sizes = getattr(self.config, "loop_ring_recompute_group_sizes", None)
                 # Bind the stride while the visit is active. Backward can run
                 # after another lap or microbatch has used this physical chunk.
                 stride = (
-                    self.config.recompute_num_layers
-                    if sizes is None
-                    else sizes[self.call_roles.lap]
+                    self.config.recompute_num_layers if sizes is None else sizes[self.call_roles.lap]
                 )
             else:
                 stride = self.config.loop_recompute_block_stride
             return self._checkpointed_blocks(
-                state,
-                None,
-                0,
-                len(self.layers),
-                ctx,
-                label,
-                cross_loop_pass=scope,
+                state, None, 0, len(self.layers), ctx, label, cross_loop_pass=scope,
                 block_stride=stride,
             )
 

@@ -56,7 +56,12 @@ from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     symmetric_wgrad_pool,
     uses_gtp_symm_pool,
 )
-from megatron.core.utils import ensure_params_ready, log_single_rank, resolve_gtp_pad_for_alignment
+from megatron.core.utils import (
+    ensure_params_ready,
+    is_te_min_version,
+    log_single_rank,
+    resolve_gtp_pad_for_alignment,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -715,8 +720,16 @@ def update_gtp_config(**kwargs):
         setattr(GTP_CONFIG, key, value)
 
 
-def _num_microbatches_can_change() -> bool:
-    """True when num_microbatches can change mid-run (--step-batch-size-schedule)."""
+def _num_microbatches_can_change(model=None) -> bool:
+    """Whether the number of executed microbatches can change between steps."""
+    # Packing changes execution rounds even with a constant global batch size.
+    # The output-head accumulation window learns its length from the previous
+    # step, so it must not predict the final backward from that count here.
+    while model is not None:
+        config = getattr(model, "config", None)
+        if getattr(config, "sequence_packing_scheduler", None) is not None:
+            return True
+        model = getattr(model, "module", None)
     # Lazy: a module-scope import here can silently flip HAVE_GTP to False.
     from megatron.core import num_microbatches_calculator as nmb
 
@@ -733,7 +746,7 @@ def tag_gtp_params_with_names(model):
     """
     # Off under a stepped batch schedule: a rising consume count double-fires grad-ready and
     # drops a contribution (see _is_last_expected_consume).
-    accum_ok = not _num_microbatches_can_change()
+    accum_ok = not _num_microbatches_can_change(model)
     for name, param in model.named_parameters():
         if is_gtp_param(param):
             param._debug_name = name
@@ -1156,7 +1169,8 @@ def _gtp_native_fp8_subclass(base_cls: type) -> type:
     """Cached ``base_cls`` subclass + GTPShardedParam's methods (isinstance(base_cls) kept True).
 
     CRITICAL: skip names already in the FP8 MRO — a GTPShardedParam method shadowing one TE needs
-    (e.g. get_data_tensors) silently freezes optimizer updates.
+    (e.g. get_data_tensors) silently freezes optimizer updates. The explicit detach
+    adapter below retains TE's storage behavior and adds only a GTP owner reference.
     """
     sub = _GTP_NATIVE_FP8_SUBCLASSES.get(base_cls)
     if sub is None:
@@ -1168,6 +1182,16 @@ def _gtp_native_fp8_subclass(base_cls: type) -> type:
             for k, v in vars(GTPShardedParam).items()
             if k not in _GTP_SUBCLASS_SKIP and k not in base_mro_names
         }
+
+        def detach(self):
+            # Autograd detaches tensors returned by saved-tensor hooks. TE's detach keeps
+            # the FP8 storage and this subclass, but not GTP's mutable runtime state.
+            # Point the copy at the live weight instead of copying handles/chain links.
+            alias = base_cls.detach(self)
+            alias._gtp_saved_weight_owner = getattr(self, "_gtp_saved_weight_owner", self)
+            return alias
+
+        ns["detach"] = detach
         # Share the (class-level) prefetch chain-state dicts with GTPShardedParam.
         ns["_chain_state"] = GTPShardedParam._chain_state
         ns["_recompute_chain_state"] = GTPShardedParam._recompute_chain_state
@@ -1182,12 +1206,12 @@ def is_gtp_param(param) -> bool:
 
 
 def dequantize_gtp_native_fp8(param):
-    """Dequantize a native-FP8 GTP param to a plain BF16 tensor (used at the checkpoint boundary).
-
-    TE's ``tex.dequantize`` dispatches on the *exact* FP8 class and rejects our dynamic
-    ``GTP_<Fp8TensorClass>`` subclass, so restore the base FP8 class for the call and reclass after.
-    """
+    """Dequantize a native-FP8 GTP shard, retaining compatibility with older TE dispatch."""
     from megatron.core.fp8_utils import dequantize_fp8_tensor
+
+    # TE #3393 enables subclass dispatch in 2.20; prerelease builds may lack the fix.
+    if is_te_min_version("2.20"):
+        return dequantize_fp8_tensor(param)
 
     sub_cls = type(param)
     base_cls = sub_cls.__mro__[1]  # _gtp_native_fp8_subclass builds type("GTP_X", (base_cls,), ...)
@@ -1200,13 +1224,15 @@ def dequantize_gtp_native_fp8(param):
 
 @contextmanager
 def gtp_native_fp8_load_context(module):
-    """Restore the base FP8 class on native-FP8 GTP params under ``module`` for a load copy.
+    """Allow checkpoint copies into native-FP8 GTP shards on older TE.
 
-    ``load_state_dict`` does ``param.copy_(bf16)`` -> TE ``convert_and_update_tensor``, whose
-    ``IsMXFP8Tensor`` C++ check rejects our dynamic subclass (the load-side twin of
-    :func:`dequantize_gtp_native_fp8`). Presenting the base class lets TE re-quantize into the FP8
-    storage; instance attrs live in ``__dict__`` and survive the swap, so the GTP surface persists.
+    TE >= 2.20 accepts GTP subclasses directly. Earlier versions temporarily need
+    the base FP8 class, as in :func:`dequantize_gtp_native_fp8`.
     """
+    if is_te_min_version("2.20"):
+        yield
+        return
+
     from megatron.core.fp8_utils import is_float8tensor
 
     swapped = []
@@ -2966,11 +2992,13 @@ class GTPShardedParam(torch.nn.Parameter):
     # ------------------------------------------------------------------
     def materialize_group_for_forward(self):
         """Protocol: all-gather the group's shard(s) for the forward GEMM."""
-        return self.all_gather_and_prefetch(fwd=True)
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.all_gather_and_prefetch(fwd=True)
 
     def materialize_group_for_backward(self, nvtx_label=None):
         """Protocol: re-materialize the group's weight(s) for the backward GEMMs."""
-        return self.all_gather_and_prefetch_bwd(nvtx_label=nvtx_label)
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.all_gather_and_prefetch_bwd(nvtx_label=nvtx_label)
 
     def peek_group_for_forward(self):
         """Read the group's gathered forward weight(s) without consuming them in the chain.
@@ -2987,7 +3015,8 @@ class GTPShardedParam(torch.nn.Parameter):
 
     def finalize_group_grads(self, wgrads, nvtx_label=None):
         """Protocol: reduce-scatter the group's freshly computed weight grad(s)."""
-        return self.wgrad_reduce_scatter(wgrads, nvtx_label=nvtx_label)
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.wgrad_reduce_scatter(wgrads, nvtx_label=nvtx_label)
 
     def _can_accumulate_wgrad(self) -> bool:
         """Eligibility, not state: opted in, and not on a graphed or ring-slot path.
@@ -3042,7 +3071,8 @@ class GTPShardedParam(torch.nn.Parameter):
 
     def grad_buffer(self):
         """Protocol: the wgrad accumulation scratch buffer for this weight."""
-        return self.get_wgrad_tensor()
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.get_wgrad_tensor()
 
     def get_data_tensors(self):
         """Expose self as the lone data tensor for TE's offload-marking interface.

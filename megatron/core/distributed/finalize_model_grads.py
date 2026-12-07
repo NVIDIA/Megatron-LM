@@ -1,4 +1,3 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
@@ -639,6 +638,7 @@ def _update_router_expert_bias(
                 and module.training
                 and module.expert_bias is not None
                 and not getattr(module, 'frozen_expert_bias', False)
+                and not getattr(module, 'loop_core_replica_router', False)
             ):
                 tokens_per_expert_list.append(module.local_tokens_per_expert)
                 expert_bias_list.append(module.expert_bias)
@@ -973,6 +973,12 @@ def finalize_model_grads(
 
         wait_for_gtp_grad_reduction_on_current_stream()
 
+    if getattr(config, "loop_schedule", None) == "contiguous":
+        for chunk in model:
+            replica = get_attr_wrapped_model(chunk, "decoder").loop_core_replica
+            if replica is not None:
+                replica.finish_gradients()
+
     # All-reduce / reduce-scatter across DP replicas.
     if config.timers is not None:
         config.timers('all-grads-sync', log_level=1).start(barrier=config.barrier_with_L1_time)
@@ -980,6 +986,15 @@ def finalize_model_grads(
         model_chunk.finish_grad_sync(force_all_reduce=force_all_reduce)
     if config.timers is not None:
         config.timers('all-grads-sync').stop()
+
+    if getattr(config, "loop_ring_mtp_split_depth", 0):
+        # Reduce across stages last, after each DP group has formed its contribution.
+        # Reversing these two sums permits independent BF16 DP collectives on the
+        # stages to round differently before their Muon optimizers see the gradients.
+        for model_chunk in model:
+            module = get_attr_wrapped_model(model_chunk, "decoder", return_model_obj=True)
+            if module.mtp_process:
+                module.mtp_pipeline_replica.sum_gradients(module.mtp)
 
     # All-reduce t_embedder grads (for pp & vpp of DiT).
     if config.timers is not None:

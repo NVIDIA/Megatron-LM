@@ -64,6 +64,20 @@ def _te_do_not_offload(tensor):
     )
 
 
+def _allocator_tracks_storage(tensor: torch.Tensor) -> bool:
+    """Return whether ``record_stream`` protects the memory behind ``tensor``.
+
+    The CUDA caching allocator only tracks stream uses of memory it allocated; it silently
+    ignores ``record_stream`` for any other storage, such as the ``from_blob`` views that
+    Transformer Engine's ``bulk_allocate`` carves out of one buffer (grouped GEMM split offsets,
+    grouped MXFP8 data). Such storages are not resizable, while allocator-owned ones are.
+    """
+    try:
+        return tensor.untyped_storage().resizable()
+    except (RuntimeError, NotImplementedError):
+        return False
+
+
 def _covers_whole_storage(tensor: torch.Tensor) -> bool:
     """Return whether a contiguous tensor spans every byte of its underlying storage."""
     return (
@@ -496,6 +510,10 @@ class OffloadTensorGroup:
         # Warmup-only bookkeeping for redundant copies within this group.
         self.duplicate_storage_tensor_count = 0
         self.duplicate_storage_bytes = 0
+        # Offloaded sources whose memory record_stream cannot protect (see
+        # ChunkOffloadHandler.bulk_offload_group). The first offload hook of any chunk after their
+        # D2H copies have finished drops them; the group's reload drops whatever is left.
+        self._unrecorded_sources = []
         # Using memory pool is for the compatibility with cuda graph.
         # Variable MoE shapes bypass the shape/dtype cache. ChunkOffloadHandler
         # overrides this when the pool has fixed byte storage for cross-shape reuse.
@@ -519,6 +537,27 @@ class OffloadTensorGroup:
     def wait_offload_event(self, stream):
         """Wait for the offload event."""
         stream.wait_event(self._offload_event)
+
+    def hold_offload_source(self, tensor):
+        """Keep the source of a pending D2H copy alive until release_offload_sources."""
+        self._unrecorded_sources.append(tensor)
+
+    def release_offload_sources(self, wait_stream=None, force=False):
+        """Drop the held offload sources once their D2H copies can no longer be overtaken.
+
+        With ``wait_stream``, that stream first waits for the offload event, so memory the
+        allocator returns to it is only reused after the copies. With ``force``, the caller
+        guarantees the ordering. Otherwise the sources are dropped only if the offload event
+        has completed. Returns whether no source is held anymore.
+        """
+        if not self._unrecorded_sources:
+            return True
+        if wait_stream is not None:
+            wait_stream.wait_event(self._offload_event)
+        elif not force and not self._offload_event.query():
+            return False
+        self._unrecorded_sources.clear()
+        return True
 
     def record_reload_event(self, stream):
         """Record the reload event."""
@@ -594,6 +633,9 @@ class PipelineOffloadManager:
         # Sometimes we need to delay the offloading and launch it later.
         # The delayed offload groups are stored in a queue.
         self._delayed_offload_groups = []
+        # Groups of any chunk that hold offload sources record_stream cannot protect; every
+        # offload hook polls them, so a source is freed soon after its copy, not at its reload.
+        self._groups_holding_sources = []
         self.reset()
 
         # Keep the hook context object around so each offload scope can enter/exit
@@ -632,6 +674,20 @@ class PipelineOffloadManager:
         for group_hook, name, forced_released_tensors in self._delayed_offload_groups:
             group_hook(name, forced_released_tensors)
         self._delayed_offload_groups = []
+
+    def track_held_offload_sources(self, group):
+        """Poll ``group`` from every later offload hook until its held sources are dropped."""
+        if group not in self._groups_holding_sources:
+            self._groups_holding_sources.append(group)
+
+    def release_copied_offload_sources(self):
+        """Drop the held sources of groups, in any chunk, whose D2H copies have finished."""
+        if is_graph_capturing() or torch.cuda.is_current_stream_capturing():
+            # Events cannot be queried during capture; the group's reload releases them.
+            return
+        self._groups_holding_sources = [
+            group for group in self._groups_holding_sources if not group.release_offload_sources()
+        ]
 
     def reset(self, process_group: Optional[torch.distributed.ProcessGroup] = None):
         """Reset manager state for a new training iteration."""
@@ -1202,10 +1258,25 @@ class ChunkOffloadHandler:
             return tensor_tag
         debug_rank(f"--------tensor_pop {tensor_tag}")
         group_id, idx = tensor_tag
-        tensor = self.offload_groups[group_id - 1].pop_tensor(tensor_tag)
+        group = self.offload_groups[group_id - 1]
+        tensor = group.pop_tensor(tensor_tag)
+        # Resolve intra-group deduplicated alias if bulk_reload_group did not run first.
+        if isinstance(tensor, tuple) and len(tensor) == 2 and tensor[0] == "alias":
+            first_tag = tensor[1]
+            shared = getattr(group, "_shared_reloaded", None)
+            if shared is not None and first_tag in shared:
+                tensor = shared[first_tag]
+            else:
+                target = group._tensors.get(first_tag)
+                if isinstance(target, tuple):
+                    target = self.reload(target)
+                    group.push_tensor(first_tag, target)
+                tensor = target
         # If tensor is offloaded (stored as tuple), reload it
-        if isinstance(tensor, tuple):
+        elif isinstance(tensor, tuple):
             tensor = self.reload(tensor)
+            if tensor_tag in getattr(group, "_alias_targets", ()):
+                group._shared_reloaded[tensor_tag] = tensor
         debug_rank(f"--------tensor_pop {tensor.shape}")
         return tensor
 
@@ -1239,8 +1310,26 @@ class ChunkOffloadHandler:
         with torch.cuda.stream(self.d2h_stream):
             if self.is_warmup:
                 self._collect_offload_info(group_to_offload)
-            for tensor_tag, tensor_on_device in group_to_offload._tensors.items():
+            dedup_first_tag = {}
+            group_to_offload._alias_targets = set()
+            group_to_offload._shared_reloaded = {}
+            for tensor_tag, tensor_on_device in list(group_to_offload._tensors.items()):
                 if self.tensor_need_offloading_checker(tensor_on_device):
+                    storage = tensor_on_device.untyped_storage()
+                    dedup_key = (
+                        tensor_on_device.device,
+                        storage.data_ptr(),
+                        storage.nbytes(),
+                        tensor_on_device.dtype,
+                        tuple(tensor_on_device.shape),
+                        tuple(tensor_on_device.stride()),
+                        tensor_on_device.storage_offset(),
+                    )
+                    first_tag = dedup_first_tag.get(dedup_key)
+                    if first_tag is not None:
+                        group_to_offload._alias_targets.add(first_tag)
+                        group_to_offload.push_tensor(tensor_tag, ("alias", first_tag))
+                        continue
                     state = self.offload(
                         tensor_on_device,
                         use_cpu_pool=group_to_offload.use_cpu_pool,
@@ -1249,8 +1338,19 @@ class ChunkOffloadHandler:
                     # record_stream on the view marks the shared storage
                     # allocation, so this also covers base-storage offloads.
                     tensor_on_device.record_stream(self.d2h_stream)
+                    if not _allocator_tracks_storage(tensor_on_device):
+                        # record_stream was a no-op: once the last reference is dropped, the
+                        # producer's stream may reuse the memory before this copy reads it.
+                        group_to_offload.hold_offload_source(tensor_on_device)
                     group_to_offload.push_tensor(tensor_tag, state)
+                    dedup_first_tag[dedup_key] = tensor_tag
             group_to_offload.record_offload_event(self.d2h_stream)
+        if group_to_offload._unrecorded_sources and not (
+            is_graph_capturing() or torch.cuda.is_current_stream_capturing()
+        ):
+            # A hold made during capture is dropped by the reload in the backward capture; its
+            # event cannot be queried from an eager hook.
+            PipelineOffloadManager.get_instance().track_held_offload_sources(group_to_offload)
         nvtx_range_pop(nvtx_msg)
         # Under full-iteration CG capture, the main stream may not wait on d2h
         # events; optional max-inflight enqueues each group's offload event and
@@ -1341,16 +1441,20 @@ class ChunkOffloadHandler:
         nvtx_msg = "activation reloading " + group_to_reload._name
         nvtx_range_push(nvtx_msg)
         consumer_stream = torch.cuda.current_stream()
-        staged = [
-            (tensor_tag, state, self._allocate_reload_buffer(state))
-            for tensor_tag, state in group_to_reload._tensors.items()
-            if isinstance(state, tuple)  # only tensors that were offloaded
-        ]
+        aliases = []
+        staged = []
+        for tensor_tag, state in list(group_to_reload._tensors.items()):
+            if isinstance(state, tuple):
+                if len(state) == 2 and state[0] == "alias":
+                    aliases.append((tensor_tag, state[1]))
+                else:
+                    staged.append((tensor_tag, state, self._allocate_reload_buffer(state)))
         self.h2d_stream.wait_stream(consumer_stream)
         if not is_graph_capturing():
             # The offload event is recorded outside the graph; under capture the H2D stream is
             # already ordered behind the capturing stream (on_group_start_backward).
             group_to_reload.wait_offload_event(self.h2d_stream)
+        reloaded = {}
         with torch.cuda.stream(self.h2d_stream):
             for tensor_tag, state, gpu_tensor in staged:
                 recovered_tensor = self.reload(
@@ -1358,7 +1462,17 @@ class ChunkOffloadHandler:
                 )
                 debug_rank(f"----recovered_tensor {recovered_tensor.shape}")
                 group_to_reload.push_tensor(tensor_tag, recovered_tensor)
+                reloaded[tensor_tag] = recovered_tensor
+            for alias_tag, first_tag in aliases:
+                group_to_reload.push_tensor(alias_tag, reloaded[first_tag])
             group_to_reload.record_reload_event(self.h2d_stream)
+        # The copies are complete before the consumer can see the reloaded tensors. Outside
+        # capture, the consumer stream waits for them before the held sources are dropped;
+        # under capture the reload is ordered behind the forward's copies, as for the H2D wait.
+        if is_graph_capturing():
+            group_to_reload.release_offload_sources(force=True)
+        else:
+            group_to_reload.release_offload_sources(wait_stream=consumer_stream)
         group_to_reload._reload_graph_task_id = _capturing_graph_task_id()
         self._groups_to_reload.pop()
         # Add the group to the reloading group to wait for the reload event.
@@ -1452,9 +1566,15 @@ class ChunkOffloadHandler:
         if not self.do_offload:
             return
         debug_rank(f"--on_group_commit_forward {name}")
+        self._release_copied_offload_sources()
         # Wait for compute to finish before starting offload
         self.d2h_stream.wait_stream(torch.cuda.current_stream())
         self.bulk_offload(name, forced_released_tensors)
+
+    @staticmethod
+    def _release_copied_offload_sources():
+        """Drop the held offload sources of every chunk whose D2H copies have finished."""
+        PipelineOffloadManager.get_instance().release_copied_offload_sources()
 
     def bulk_reload(self):
         """Reload the next group of tensors from CPU to GPU."""
@@ -1481,6 +1601,7 @@ class ChunkOffloadHandler:
         if not self.do_offload:
             return
         debug_rank("--on_group_commit_backward")
+        self._release_copied_offload_sources()
         cur_backward_chunk = PipelineOffloadManager.get_instance().cur_backward_chunk()
         # Switch to this chunk if it's not already current
         if cur_backward_chunk is not self:
@@ -1514,6 +1635,7 @@ class ChunkOffloadHandler:
         if not self.do_offload:
             return
         debug_rank(f"--on_group_start_forward {name}")
+        self._release_copied_offload_sources()
         self._offloaded_group_index = self._offloaded_group_index + 1
         if self.is_warmup:
             self.offload_groups.append(OffloadTensorGroup(name))
@@ -1538,6 +1660,7 @@ class ChunkOffloadHandler:
         if not self.do_offload:
             return
         debug_rank(f"--on_group_start_backward {self}")
+        self._release_copied_offload_sources()
         self.h2d_stream.wait_stream(torch.cuda.current_stream())
         # The forward-start marker runs after this group's internal backward.
         # At backward entry, a GPU-resident final group may still have its slot

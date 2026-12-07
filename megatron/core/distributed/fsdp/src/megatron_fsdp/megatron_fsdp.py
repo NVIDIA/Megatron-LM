@@ -785,9 +785,6 @@ class MegatronFSDP(torch.nn.Module):
                     # Non-unit modules should only unshard the direct parameters they need.
                     return list(module.parameters(recurse=False))
 
-        def dual_orientation_params(params):
-            return [p for p in params if getattr(p, "_fsdp_gather_both_orientations", False)]
-
         def release_module_parameters(module, bwd, lazy=False, *unused):
             """
             Release the parameters of a given module after completing the forward
@@ -963,9 +960,6 @@ class MegatronFSDP(torch.nn.Module):
                 prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
                 recompute=input_training_state == TrainingState.PRE_BACKWARD,
             )
-            dual = dual_orientation_params(param_list)
-            if dual:
-                self.all_gather_and_wait_parameters_ready(dual, prefetch=False, bwd=True)
             return None
 
         @torch.compiler.disable
@@ -1086,9 +1080,6 @@ class MegatronFSDP(torch.nn.Module):
             param_list = _param_list_for_submodule_unshard(module, "backward")
 
             # All-gather / unshard the module parameters before the backward pass.
-            dual = dual_orientation_params(param_list)
-            if dual and not self.prefetch_recompute_forward_weights:
-                self.all_gather_and_wait_parameters_ready(dual, prefetch=False, bwd=False)
             if self.prefetch_recompute_forward_weights:
                 self.all_gather_and_wait_parameters_ready(
                     param_list,
@@ -1184,9 +1175,6 @@ class MegatronFSDP(torch.nn.Module):
 
             # Release the module parameters after the forward pass to save memory.
             release_module_parameters(module, bwd=False, lazy=lazy_release)
-            for param in dual_orientation_params(module.parameters()):
-                bucket_id = self.param_and_grad_buffer.param_to_param_group[param]
-                self.all_gather_pipeline.release_bucket(bucket_id, bwd=True, lazy=lazy_release)
 
             return output
 
@@ -1327,22 +1315,9 @@ class MegatronFSDP(torch.nn.Module):
                     )
                 grad_acc_param_list = [p for p in module.parameters() if p.requires_grad]
             else:
-                direct_params = tuple(module.parameters(recurse=False))
-                grad_acc_param_list = [p for p in direct_params if p.requires_grad]
-                if not self.enable_fine_grained_param_gather_backward_hook:
-                    # A projection outside a unit, such as hybrid MTP's eh_proj,
-                    # gets its row-wise weights from its own forward hook. Its
-                    # independently sharded MXFP8 columns also need a backward
-                    # gather before TE computes the input gradient.
-                    buffers = self.param_and_grad_buffer
-                    for param in direct_params:
-                        group = buffers.parameter_groups[buffers.param_to_param_group[param]]
-                        if (
-                            group.has_sharded_model_weights()
-                            and group.transpose_weight_buffer is not None
-                        ):
-                            _register_pre_backward_param_unshard_hook(module)
-                            break
+                grad_acc_param_list = [
+                    p for p in module.parameters(recurse=False) if p.requires_grad
+                ]
 
             for param in grad_acc_param_list:
                 # Only register grad acc hook for parameters that require gradients.

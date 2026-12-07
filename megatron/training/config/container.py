@@ -571,17 +571,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             if transformer is not None and transformer.moe_shortcut_connection:
                 raise ValueError("FSDP does not support MoE shortcut connections.")
             if transformer is not None and transformer.moe_megakernel_backend == "mok":
-                from megatron.core.transformer.loop.guards import (
-                    fixed_glm_mok_zero3,
-                    lockstep_rsbf_mok_zero2,
-                )
-
-                if isinstance(self.ddp, TorchFullyShardedDataParallelConfig) or not (
-                    fixed_glm_mok_zero3(transformer, self.ddp)
-                    or lockstep_rsbf_mok_zero2(transformer, self.ddp)
-                ):
-                    raise ValueError("MoK requires fixed-depth BF16 RSBF ZeRO-2 or fixed two-pass "
-                                     "standard GLM owner-only MXFP8 ZeRO-3")
+                raise ValueError("MOK has not been validated with FSDP.")
         if transformer is not None:
             if self.ddp.fp8_param_gather and not transformer.fp8:
                 raise ValueError("FP8 parameter gathering requires FP8 compute.")
@@ -731,7 +721,8 @@ class PretrainConfigContainer(ConfigContainerBase):
         if dataset is not None:
             # The world size is known here: data_parallel_size gets the agreement check the other
             # fields got at validation, before anything is written.
-            data_parallel_size = self.get_data_parallel_size()
+            # Dataset alignment follows independent sample owners, not weight replicas.
+            data_parallel_size = self.get_batch_parallel_size()
             if dataset.data_parallel_size not in (1, data_parallel_size):
                 raise ValueError(
                     f"data.dataset.data_parallel_size={dataset.data_parallel_size} disagrees with "

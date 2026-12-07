@@ -36,7 +36,6 @@ class CrossLoopPass:
 
     @contextmanager
     def activate(self) -> Iterator[None]:
-        """Make this visit the active source or consumer until the context exits."""
         token = _CURRENT_PASS.set(self)
         try:
             yield

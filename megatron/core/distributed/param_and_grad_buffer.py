@@ -310,6 +310,9 @@ class _ParamAndGradBucketGroup:
                 self.param_to_bucket[param] = bucket
                 self.params.add(param)
 
+        # PP copies of a recurrent block can have different optimizer shard layouts.
+        # Keep its full DP-reduced gradient for the subsequent cross-pipeline SUM.
+        self.has_pipeline_shared_mtp = any(getattr(p, "pipeline_shared_mtp", False) for p in self.params)
         self.next_param_gather_bucket_group = None
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
         # points to the bucket group whose grad-reduce was dispatched immediately before mine in
@@ -634,15 +637,10 @@ class _ParamAndGradBucketGroup:
                             main_param = getattr(param, "main_param", None)
                             if host_masters_ready and main_param is not None and main_param.is_cpu:
                                 if not main_param.is_pinned() or async_op:
-                                    raise RuntimeError(
-                                        "Host master gathering requires synchronous "
-                                        "pinned CPU input."
-                                    )
+                                    raise RuntimeError("Host master gathering requires synchronous pinned CPU input.")
                                 # The update window waited for D2H. Keep the identical GPU
                                 # FP32-to-BF16 cast, staging at most one owner tensor.
-                                device_master = main_param.detach().to(
-                                    destination.device, non_blocking=True
-                                )
+                                device_master = main_param.detach().to(destination.device, non_blocking=True)
                                 destination.copy_(device_master.view(-1))
                                 del device_master
                             elif main_param is not None and main_param.device == destination.device:
@@ -799,6 +797,7 @@ class _ParamAndGradBucketGroup:
         communication call. When ddp_config.overlap_grad_reduce is set to False, makes
         synchronous call.
         """
+        force_all_reduce = force_all_reduce or self.has_pipeline_shared_mtp
         if self.is_first_batch and self.grad_reduce_handle is not None:
             # Make this start_grad_sync call a no-op if in first batch and collective has
             # already been dispatched.

@@ -15,7 +15,6 @@ from packaging.version import Version as PkgVersion
 
 from megatron.core.activations import situlu, squared_relu
 from megatron.core.config import set_experimental_flag
-from megatron.core.datasets.utils import packed_document_padding_divisor
 from megatron.core.dist_checkpointing.validation import StrictHandling
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.model_parallel_config import (
@@ -1604,13 +1603,11 @@ def validate_args(args, defaults={}):
         raise ValueError("MXFP8 with inference optimized layers requires FlashInfer >= 0.6.4")
 
     if args.moe_megakernel_backend == "mok" and (args.use_megatron_fsdp or args.use_torch_fsdp2):
-        from megatron.core.transformer.loop.guards import fixed_glm_mok_zero3, lockstep_rsbf_mok_zero2
+        from megatron.core.transformer.loop.guards import lockstep_rsbf_mok_zero2
 
-        if args.use_torch_fsdp2 or not (
-            lockstep_rsbf_mok_zero2(args, args) or fixed_glm_mok_zero3(args, args)
-        ):
-            raise ValueError("MoK with sharded DP requires fixed-depth BF16 RSBF ZeRO-2 "
-                             "or fixed two-pass standard GLM owner-only MXFP8 ZeRO-3")
+        if args.use_torch_fsdp2 or not lockstep_rsbf_mok_zero2(args, args):
+            raise ValueError("MoK with sharded DP requires fixed-depth RSBF, BF16, and "
+                             "Megatron-FSDP v1 optim_grads for both dense and expert weights")
 
     if args.use_megatron_fsdp:
         # NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
@@ -1991,10 +1988,10 @@ def validate_args(args, defaults={}):
                 'Dynamic context parallelism requires '
                 'sequence_packing_scheduler=default_dynamic_cp'
             )
-
-        dp_cp_size = args.data_parallel_size * args.context_parallel_size
-        # main (ea99fdfce) tightened this from `min <= dp_cp_size` to exact membership in
-        # the creatable dynamic CP group sizes, matching create_dynamic_dp_cp_groups().
+        # DCP schedules all independent sample owners and context partitions.
+        # data_parallel_size excludes GTP weight shards; batch_parallel_size
+        # includes the GTP ranks that own distinct samples.
+        dp_cp_size = args.batch_parallel_size * args.context_parallel_size
         from megatron.core.parallel_state import get_valid_dynamic_context_parallel_group_sizes
 
         valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(dp_cp_size)
@@ -2008,12 +2005,12 @@ def validate_args(args, defaults={}):
         import warnings
 
         warnings.warn(
-            f"Dynamic CP enabled: dp_size * context_parallel_size="
-            f"{args.data_parallel_size * args.context_parallel_size} "
+            f"Dynamic CP enabled: sample-owner count * context_parallel_size="
+            f"{dp_cp_size} "
             f"will be used as the maximum dynamic CP group size. "
             f"Dynamic CP groups will range from "
             f"min_dynamic_context_parallel_size={args.min_dynamic_context_parallel_size} "
-            f"to {args.data_parallel_size * args.context_parallel_size}."
+            f"to {dp_cp_size}."
         )
 
     if getattr(args, 'pad_packed_seq_alignment', None) is not None:
@@ -2360,15 +2357,16 @@ def validate_args(args, defaults={}):
         if args.sequence_packing_scheduler == 'dp_balanced':
             total_cp_ranks = args.context_parallel_size
         else:
-            total_cp_ranks = args.data_parallel_size * args.context_parallel_size
+            total_cp_ranks = args.batch_parallel_size * args.context_parallel_size
         # Match SFTDataset's CP/SP alignment: schedulers pack padded lengths,
         # which can exceed seq_length even for a single truncated sample.
-        padding_divisor = packed_document_padding_divisor(
-            args.context_parallel_size,
-            args.tensor_model_parallel_size if args.sequence_parallel else 1,
-            args.data_parallel_size if args.dynamic_context_parallel else None,
-            getattr(args, "packed_document_padding_multiple", 1),
+        cp_divisor = (
+            args.batch_parallel_size * args.context_parallel_size * 2
+            if args.dynamic_context_parallel
+            else (args.context_parallel_size * 2 if args.context_parallel_size > 1 else 1)
         )
+        sp_divisor = args.tensor_model_parallel_size if args.sequence_parallel else 1
+        padding_divisor = cp_divisor * sp_divisor
         max_padded_length = (
             (args.seq_length + padding_divisor - 1) // padding_divisor * padding_divisor
         )
@@ -6329,13 +6327,6 @@ def _add_varlen_dataset_args(parser):
         'be compared against the THD path to validate correctness. '
         'Incompatible with --dynamic-context-parallel and '
         '--sequence-packing-scheduler.',
-    )
-    group.add_argument(
-        '--packed-document-padding-multiple',
-        type=int,
-        default=1,
-        help='Align each SFT/varlen document before THD packing to this token multiple '
-        'in addition to the layout required by CP and sequence parallelism.',
     )
     group.add_argument(
         '--varlen-mock-dataset-config-json',

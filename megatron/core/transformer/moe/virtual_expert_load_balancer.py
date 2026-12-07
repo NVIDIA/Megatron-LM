@@ -1,4 +1,4 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 
 """Virtual-expert load balancing, virtual-expert planning, and runtime weight movement.
@@ -173,8 +173,7 @@ class _VirtualExpertStorage:
             self.grad_handle = symm_mem.rendezvous(self.grad_arena, group)
         except RuntimeError as exc:
             raise RuntimeError(
-                f"Virtual-expert weights could not allocate {config.symm_backend} "
-                "symmetric memory for the EP group; "
+                f"Virtual-expert weights could not allocate {config.symm_backend} symmetric memory for the EP group; "
                 "the EP group must lie within one NVLink domain."
             ) from exc
         # The fast TMA reduction uses a descriptor with a constant positive peer stride.
@@ -182,8 +181,9 @@ class _VirtualExpertStorage:
         # direct peer reads through the window pointer table.
         bases = self.grad_handle.buffer_ptrs
         stride = bases[1] - bases[0] if len(bases) > 1 else 0
-        self.uniform_grad_stride = 0 < stride < 2**40 and all(
-            base == bases[0] + peer * stride for peer, base in enumerate(bases)
+        self.uniform_grad_stride = (
+            0 < stride < 2**40
+            and all(base == bases[0] + peer * stride for peer, base in enumerate(bases))
         )
         if config.symm_backend == "NCCL" and not self.uniform_grad_stride:
             raise RuntimeError(

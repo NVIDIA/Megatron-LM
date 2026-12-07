@@ -511,11 +511,9 @@ class _DeferredCpKvGather:
         """Queue the all-gathers on NCCL; a no-op once launched."""
         if self._handles is None:
             self._handles = tuple(
-                (
-                    None
-                    if local is None
-                    else async_gather_from_sequence_parallel_region(local, group=self._cp_group)
-                )
+                None
+                if local is None
+                else async_gather_from_sequence_parallel_region(local, group=self._cp_group)
                 for local in self._inputs
             )
 
@@ -4105,13 +4103,12 @@ def current_dsa_checkpoint_phase() -> CheckpointPhase:
     return CheckpointPhase.NONE if call is None else call.phase
 
 
-def dsa_checkpoint_phase_wrapper(function, *, nonreentrant=False):
-    """Mark the original checkpoint call and its backward replay.
+def dsa_checkpoint_phase_wrapper(function):
+    """Mark a reentrant checkpoint function's original call and its backward replay.
 
     A reentrant checkpoint runs its original call without grad, so a replay can follow only
     when the wrapper is built with grad enabled (outside the checkpoint), the call itself runs
-    without grad, and an argument requires grad. An explicitly non-reentrant checkpoint
-    keeps grad enabled during the original call. Every later call is a replay.
+    without grad, and an argument requires grad. Every later call is a replay.
     """
     replay_expected = torch.is_grad_enabled()
     called = False
@@ -4125,7 +4122,7 @@ def dsa_checkpoint_phase_wrapper(function, *, nonreentrant=False):
             phase = CheckpointPhase.REPLAY
         elif (
             replay_expected
-            and (nonreentrant or not torch.is_grad_enabled())
+            and not torch.is_grad_enabled()
             and any(isinstance(arg, torch.Tensor) and arg.requires_grad for arg in args)
         ):
             phase = CheckpointPhase.FIRST_FORWARD
@@ -5088,11 +5085,14 @@ class DSAttention(MegatronModule):
             else:
                 payload.topk_length_by_layer.pop(self.layer_number, None)
 
-    def release_mtp_checkpoint_latent(self, packed_seq_params, attention_mask):
-        """Drop the repeated layer's temporary graph reference after replay."""
+    def seed_remote_mtp_sharing(self, key, indices, lengths, packed_seq_params, attention_mask):
+        """Bind a graph-connected pipeline KV and the matching asynchronous indices."""
+        self.set_mtp_checkpoint_tensors(
+            (key, indices, lengths), packed_seq_params, attention_mask
+        )
         payload = self._get_mtp_sharing_payload(packed_seq_params, attention_mask, create=False)
-        if payload is not None:
-            payload.latent_kv_by_layer.pop(self.layer_number, None)
+        # The remote producer's host-side row certificate does not travel on the wire.
+        payload.topk_rows_nonempty_by_layer[self.layer_number] = False
 
     def should_reuse_mtp_latent_kv(
         self,
@@ -5233,8 +5233,7 @@ class DSAttention(MegatronModule):
             or key.size(0) != sq
         ):
             raise ValueError(
-                "Cross-loop DSA requires causal SBHD or packed THD "
-                "absorbed MLA with TP1 and allgather CP"
+                "Cross-loop DSA requires causal SBHD or packed THD absorbed MLA with TP1 and allgather CP"
             )
         sequence_parallel_tp = self.config.sequence_parallel and tp_size > 1
         sequence_parallel_tp_row_start = 0
@@ -5535,10 +5534,7 @@ class DSAttention(MegatronModule):
                     layout_cache,
                     ("sbhd_kv_reorder", local_len, cp_size, query.device),
                     lambda: dsa_layout.build_zigzag_allgather_cp_key_reorder(
-                        sq=local_len,
-                        cp_size=cp_size,
-                        device=query.device,
-                        return_inverse_key_reorder=True,
+                        sq=local_len, cp_size=cp_size, device=query.device, return_inverse_key_reorder=True
                     ),
                 )
 
@@ -5665,9 +5661,7 @@ class DSAttention(MegatronModule):
                 canonical_rows = varlen_ends - 1
                 document = torch.searchsorted(padded_cu[1:], canonical_rows, right=True)
                 real_lengths = real_cu[1:] - real_cu[:-1]
-                query_valid_rows = (canonical_rows - varlen_starts < real_lengths[document])[
-                    None, :
-                ]
+                query_valid_rows = (canonical_rows - varlen_starts < real_lengths[document])[None, :]
         if loop_pass is not None and not loop_pass.is_source:
             # The saved bank stays in global order. Current-window indices address
             # either the compact local+halo bank or the complete gathered bank.
@@ -5689,12 +5683,8 @@ class DSAttention(MegatronModule):
                 bank_positions, window_ends = self._memoized(
                     layout_cache,
                     (
-                        "packed_window_positions",
-                        packed_window_offsets,
-                        cp_size,
-                        cp_rank,
-                        window,
-                        query.device,
+                        "packed_window_positions", packed_window_offsets, cp_size, cp_rank,
+                        window, query.device,
                     ),
                     lambda: packed_window_positions(
                         packed_window_offsets, cp_size, cp_rank, window, query.device
@@ -5907,6 +5897,24 @@ class DSAttention(MegatronModule):
             )
         elif self.skip_topk:
             assert index_payload is not None
+            if (
+                getattr(self.config, "loop_ring_mtp_split_depth", 0)
+                and self.source_layer not in index_payload.topk_by_layer
+            ):
+                from megatron.core.transformer.loop.ring_selector_p2p import (
+                    current_ring_selector_link,
+                )
+
+                link = current_ring_selector_link()
+                if link is not None and self.source_layer == link.ends.incoming:
+                    if link.prewarm:
+                        link.prepost(b, sq, query.device)
+                    indices, lengths = link.consume()
+                    index_payload.topk_by_layer[self.source_layer] = indices
+                    index_payload.topk_length_by_layer[self.source_layer] = lengths
+                    # The later consumer derives validity from the transmitted indices;
+                    # only the producer can certify the originating packed geometry.
+                    index_payload.topk_rows_nonempty_by_layer[self.source_layer] = False
             if self.source_layer not in index_payload.topk_by_layer:
                 raise RuntimeError(
                     "DSA index-share skip layer "
@@ -6562,6 +6570,17 @@ class DSAttention(MegatronModule):
         publish_mtp_topk = bool(
             self.mtp_sparse_attention_index_share and mtp_payload is not None and is_mtp_source
         )
+        if getattr(self.config, "loop_ring_mtp_split_depth", 0) and (
+            publish_ordinary_topk or publish_mtp_topk
+        ):
+            from megatron.core.transformer.loop.ring_selector_p2p import current_ring_selector_link
+
+            link = current_ring_selector_link()
+            if link is not None and (
+                (publish_mtp_topk and link.ends.mtp_out)
+                or (publish_ordinary_topk and self.layer_number == link.ends.outgoing)
+            ):
+                link.publish(topk_indices, topk_length, skv=skv, fused=use_fused_kernels)
         # Every publication writes the certificate, False included, so a stale True can
         # never describe newer indices.
         if publish_ordinary_topk:
@@ -6608,29 +6627,15 @@ class DSAttention(MegatronModule):
                 # These are the inputs to build_dsattention_forward_mask's packed branch
                 # and the packed real-token mask. Include CP ownership and document bounds.
                 packed_layout = (
-                    packed_seq_params,
-                    packed_seq_params.cu_seqlens_q,
-                    packed_seq_params.cu_seqlens_q_padded,
-                    packed_seq_params.cu_seqlens_kv,
+                    packed_seq_params, packed_seq_params.cu_seqlens_q,
+                    packed_seq_params.cu_seqlens_q_padded, packed_seq_params.cu_seqlens_kv,
                     packed_seq_params.cu_seqlens_kv_padded,
-                    getattr(packed_seq_params, "real_token_mask_q", None),
-                    packed_query_positions,
-                    attention_mask,
-                    cp_group,
-                    self.cp_comm_type,
-                    cp_size,
-                    cp_rank,
-                    b,
-                    sq,
-                    skv,
+                    getattr(packed_seq_params, "real_token_mask_q", None), packed_query_positions,
+                    attention_mask, cp_group, self.cp_comm_type, cp_size, cp_rank, b, sq, skv,
                 )
             shared_indices, shared_lengths = compact_loop_source_topk(
-                loop_pass,
-                topk_indices,
-                topk_length,
-                causal_ends=varlen_ends,
-                causal_starts=varlen_starts if packed_thd else None,
-                valid_rows=query_valid_rows,
+                loop_pass, topk_indices, topk_length, causal_ends=varlen_ends,
+                causal_starts=varlen_starts if packed_thd else None, valid_rows=query_valid_rows,
                 packed_layout=packed_layout,
             )
             loop_pass.publish(

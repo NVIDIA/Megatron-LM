@@ -274,8 +274,8 @@ def fixed_glm_standard(config: Any) -> bool:
 
 
 def fixed_glm_loop(config: Any) -> bool:
-    """Return whether this is a fixed-depth native GLM standard or ring stack."""
-    return fixed_glm_ring(config) or fixed_glm_standard(config)
+    return (fixed_glm_ring(config) or fixed_glm_standard(config)
+            or getattr(config, "loop_schedule", None) == "contiguous")
 
 
 def has_dsv4_attention(layer_symbols: Sequence[str]) -> bool:
@@ -406,7 +406,7 @@ def validate_hybrid_loop_config(config: "TransformerConfig") -> None:
             config.pipeline_model_parallel_size != 1
             or bool(config.virtual_pipeline_model_parallel_size)
         )
-        and not is_ring_loop_config(config),
+        and not (is_ring_loop_config(config) or getattr(config, "loop_schedule", None) == "contiguous"),
         # Native GLM DSA gathers token latents and indexer keys over the CP group.
         # The other loop attention implementations still assume local sequence ownership.
         CONTEXT_PARALLELISM: (config.dynamic_context_parallel and not fixed_glm_loop(config))
@@ -420,7 +420,8 @@ def validate_hybrid_loop_config(config: "TransformerConfig") -> None:
         # A loop_recompute round's recompute must route as its forward (the routing tape).
         UNTAPED_RECOMPUTE_ROUTING: bool(untaped_recompute_routing(config)),
         FP4: bool(config.fp4),
-        ACTIVATION_OFFLOAD: config.cpu_offloading or config.fine_grained_activation_offloading,
+        ACTIVATION_OFFLOAD: config.cpu_offloading
+        or (config.fine_grained_activation_offloading and not fixed_glm_loop(config)),
         # Standard recompute hooks would re-enter once per round and nest inside the
         # loop_recompute checkpoints. mhc / residual_stream have their own rules above.
         OTHER_RECOMPUTE: (
@@ -762,8 +763,7 @@ def validate_loop_fsdp_config(config: Any, ddp_config: Any) -> None:
     could run different numbers of rounds, i.e. different gather sequences, while the round
     count is agreed over TP x EP only; per-row depths are refused at runtime by
     ``validate_loop_row_depths``), MoR and the attention-residual carrier, HSDP without a fixed
-    depth, and checkpointing except a model-only load (Megatron-FSDP saves and loads
-    ``fsdp_dtensor``,
+    depth, and checkpointing except a model-only load (Megatron-FSDP saves and loads ``fsdp_dtensor``,
     untested with the loop; a ``--load`` with ``--finetune --no-load-optim`` loads a torch_dist
     checkpoint's weights into the built model before the Megatron-FSDP wrap, in training's
     ``_build_loop_megatron_fsdp_models``, which needs materialized weights: no
@@ -798,7 +798,6 @@ def validate_loop_fsdp_config(config: Any, ddp_config: Any) -> None:
     ) or (
         getattr(config, "fp8_recipe", None) == "mxfp8"
         and bool(getattr(ddp_config, "fp8_param_gather", False))
-        and not fixed_glm_mok_zero3(config, ddp_config)
     )
     unsupported = {
         FSDP_GPT_LOOP: not is_hybrid_loop_config(config),
@@ -911,10 +910,7 @@ RSBF_CODA_RETAIN_RANGE = "loop_rsbf_coda_retain_sublayers outside the coda"
 RSBF_CODA_RETAIN_WITHOUT_EDGES = "loop_rsbf_coda_retain_sublayers needs loop_recompute_edges"
 RSBF_CODA_RECOMPUTE_WITHOUT_DSV4 = "coda mla_up_proj recompute without DSv4 attention"
 RSBF_UNTIED_CORE = "loop_untie_core (a non-loop baseline; eager only)"
-RSBF_CARRIER = (
-    "RSBF needs the injection carrier or known-depth native DSA gated_residual "
-    "without a parameter store"
-)
+RSBF_CARRIER = "RSBF needs the injection carrier or known-depth native DSA gated_residual without a parameter store"
 
 # The CORE item forms: the whole round as one block (stage 3), the block-checkpoint item with
 # stride ``loop_rsbf_block_stride`` (block inputs stashed by the sweep) and the nested item
@@ -988,10 +984,8 @@ def _lockstep_moe_options(config: Any) -> List[str]:
     # The executor checks equal per-depth home counts before dispatch or replay.
     home_lockstep_mok = (
         getattr(config, "moe_megakernel_backend", None) == "mok"
-        and (
-            getattr(config, "loop_exit_criterion", None) in ("fixed", "stratified")
-            or getattr(config, "loop_rsbf_fill", "drain") == "refill"
-        )
+        and (getattr(config, "loop_exit_criterion", None) in ("fixed", "stratified")
+             or getattr(config, "loop_rsbf_fill", "drain") == "refill")
         and not getattr(config, "loop_sample_depth", False)
     )
     options = {
@@ -1045,7 +1039,6 @@ def validate_rsbf_config(config: "TransformerConfig") -> None:
     balancing = _load_balancing_types(config)
     sampled = config.loop_exit_criterion == "sampled"
     retained = getattr(config, "loop_rsbf_coda_retain_sublayers", 0)
-    refill = getattr(config, "loop_rsbf_fill", "drain") == "refill"
     item_form_rules = rsbf_item_form_violations(
         getattr(config, "loop_rsbf_item_form", "whole_round"),
         getattr(config, "loop_rsbf_block_stride", None),
@@ -1053,14 +1046,12 @@ def validate_rsbf_config(config: "TransformerConfig") -> None:
     )
     unsupported = {
         # The executor drives LoopHybridStack cells: a hybrid Huginn loop with role fields.
-        "refill requires one optimizer-wide wave": refill and config.loop_rsbf_waves != 1,
-        "refill with MoonEP replica planning": refill
+        "refill requires one optimizer-wide wave": getattr(config, "loop_rsbf_fill", "drain") == "refill"
+        and config.loop_rsbf_waves != 1,
+        "refill with MoonEP replica planning": getattr(config, "loop_rsbf_fill", "drain") == "refill"
         and bool(getattr(config, "moe_virtual_expert_load_balance", False)),
-        "refill with a sharded parameter store or Megatron-FSDP": refill
-        and (
-            getattr(config, "loop_param_store_shard_size", 1) > 1
-            or getattr(config, "use_megatron_fsdp", False)
-        ),
+        "refill with a sharded parameter store or Megatron-FSDP": getattr(config, "loop_rsbf_fill", "drain") == "refill"
+        and (getattr(config, "loop_param_store_shard_size", 1) > 1 or getattr(config, "use_megatron_fsdp", False)),
         RSBF_WITHOUT_HYBRID_ROLES: not is_hybrid_loop_config(config),
         # MoR (token-level exit) stays on the eager path.
         RSBF_MOR: config.loop_architecture == "mor",
@@ -1070,10 +1061,8 @@ def validate_rsbf_config(config: "TransformerConfig") -> None:
         and not (
             config.loop_carrier == "gated_residual"
             and getattr(config, "experimental_attention_variant", None) == "dsa"
-            and (
-                config.loop_exit_criterion in ("fixed", "stratified")
-                or getattr(config, "loop_rsbf_fill", "drain") == "refill"
-            )
+            and (config.loop_exit_criterion in ("fixed", "stratified")
+                 or getattr(config, "loop_rsbf_fill", "drain") == "refill")
         ),
         # The cells run one tied core with one adapter.
         RSBF_UNTIED_CORE: bool(getattr(config, "loop_untie_core", False)),
@@ -1233,34 +1222,6 @@ def validate_param_store_config(
         raise ValueError("Loop parameter store does not support: " + ", ".join(violations))
 
 
-def fixed_glm_mok_zero3(config, ddp_config):
-    """The eager owner-only MoK layout with whole-layer gather and native split MXFP8."""
-    dense = getattr(ddp_config, "data_parallel_sharding_strategy", None)
-    expert = getattr(ddp_config, "expert_data_parallel_sharding_strategy", None) or dense
-    return (
-        fixed_glm_standard(config)
-        and getattr(config, "loop_iterations", 0) == 2
-        and not getattr(config, "loop_untie_core", False)
-        and getattr(config, "gtp_weight_remat_size", 1) == 1
-        and getattr(config, "expert_gtp_weight_remat_size", 1) == 1
-        and getattr(config, "tensor_model_parallel_size", 1) == 1
-        and getattr(config, "expert_tensor_parallel_size", 1) in (None, 1)
-        and not getattr(config, "dynamic_context_parallel", False)
-        and getattr(config, "moe_megakernel_backend", None) == "mok"
-        and not getattr(config, "moe_virtual_expert_load_balance", False)
-        and not getattr(config, "moe_single_grouped_weight", False)
-        and getattr(config, "fp8_recipe", None) == "mxfp8"
-        and getattr(config, "fp8", None) == "e4m3"
-        and getattr(config, "bf16", False)
-        and getattr(ddp_config, "fp8_param_gather", False)
-        and getattr(ddp_config, "megatron_fsdp_version", 1) == 1
-        and dense == expert == "optim_grads_params"
-        and getattr(ddp_config, "num_distributed_optimizer_instances", 1) == 1
-        and not getattr(ddp_config, "megatron_fsdp_reduce_scatter_per_use", False)
-        and not getattr(config, "overlap_moe_expert_parallel_comm", False)
-    )
-
-
 def lockstep_rsbf_mok_zero2(config, ddp_config):
     """The fixed, equal-size RSBF plan supported by the Megatron-FSDP v1 adapter."""
     dense = getattr(ddp_config, "data_parallel_sharding_strategy", None)
@@ -1412,6 +1373,13 @@ class LoopRingChunk:
     role: Optional[str] = None
 
 
+def uses_split_mtp_heads(config: Any) -> bool:
+    """Both ring layouts place MTP on the penultimate rank and loss on the last."""
+    return getattr(config, "loop_ring_split_heads", False) or getattr(
+        config, "loop_ring_shifted_heads", False
+    )
+
+
 def ring_virtual_pipeline_size(config: Any) -> int:
     """k: the core slices per pipeline stage of a ring loop (the virtual pipeline size, 1
     without one)."""
@@ -1479,14 +1447,12 @@ def validate_loop_ring_config(config: "TransformerConfig") -> None:
         RING_MOR: config.loop_architecture == "mor",
         RING_CARRIER: not separate_edges
         and getattr(config, "loop_carrier", "injection") != "injection",
-        "separate edge laps require native GLM gated-residual DSA and three physical chunks": (
-            separate_edges
-            and not (
-                config.experimental_attention_variant == "dsa"
-                and config.loop_carrier == "gated_residual"
-                and ring_virtual_pipeline_size(config) == 3
-                and config.loop_iterations >= 1
-            )
+        "separate edge laps require native GLM gated-residual DSA and three physical chunks": separate_edges
+        and not (
+            config.experimental_attention_variant == "dsa"
+            and config.loop_carrier == "gated_residual"
+            and ring_virtual_pipeline_size(config) == 3
+            and config.loop_iterations >= 1
         ),
         RING_UNTIED_CORE: bool(getattr(config, "loop_untie_core", False)),
         "online stopping requires separate GLM edge laps": (
@@ -1543,7 +1509,7 @@ def _ring_chunk(
 
 
 def _separate_ring_chunk(config, roles, offset, length, rank):
-    """Identify a physical GLM slice and keep each cross-layer selector group local."""
+    """Identify a physical GLM slice and validate the selector sources for its boundaries."""
     stages = config.pipeline_model_parallel_size
     if rank is None or not 0 <= rank < stages:
         raise ValueError("Separate ring chunks require their physical pipeline rank")
@@ -1577,9 +1543,13 @@ def _separate_ring_chunk(config, roles, offset, length, rank):
         if 2 * (first_dsa - 1) < end and is_dsa_skip_topk_layer(
             first_dsa, selector_offset, config.dsa_indexer_topk_freq
         ):
-            raise ValueError(
-                f"{role} chunk starts inside a DSA top-k sharing group at layer {first_dsa}"
-            )
+            crosses_with_reuse = role == "core" and getattr(config, "loop_reuse_sparse_kv", False)
+            if not (role == "coda" or crosses_with_reuse) or not getattr(
+                config, "loop_ring_mtp_split_depth", 0
+            ):
+                raise ValueError(
+                    f"{role} chunk starts inside a DSA top-k sharing group at layer {first_dsa}"
+                )
     local = LoopRoles(
         length if role == "prelude" else 0,
         length if role == "core" else 0,
@@ -1654,11 +1624,31 @@ def validate_ring_layout(
                 raise ValueError(
                     "Separate ring patterns must contain P prelude, P core and P coda chunks"
                 )
+            elif (
+                getattr(config, "loop_ring_split_heads", False)
+                and section == 2
+                and rank == config.pipeline_model_parallel_size - 1
+                and segment
+            ):
+                raise ValueError("The loss rank needs an empty final decoder chunk for split heads")
         else:
             chunk, broken = _ring_chunk(roles, offset, len(segment))
             violations += broken
         chunks.append(chunk)
         offset += len(segment)
+    if getattr(config, "loop_ring_mtp_split_depth", 0):
+        from megatron.core.transformer.loop.ring_selector_p2p import selector_edges
+
+        stages = config.pipeline_model_parallel_size
+        for role, section in (("core", chunks[stages:2 * stages]), ("coda", chunks[2 * stages:])):
+            previous = None
+            for chunk in section:
+                incoming, previous_out = selector_edges(
+                    config, chunk.offset, getattr(chunk.local, role), role
+                )
+                if incoming != previous:
+                    raise ValueError(f"A {role} selector must come from the adjacent pipeline stage")
+                previous = previous_out
     refuse_ring(*dict.fromkeys(violations))
     return chunks
 

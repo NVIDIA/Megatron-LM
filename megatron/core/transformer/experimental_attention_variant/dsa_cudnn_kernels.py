@@ -318,8 +318,7 @@ class IndexerScorerOptions:
             for ``'mxfp8'``, :func:`_selected_scores_for_indexer_loss`) whichever ran.
         topk_scratch_bytes: Budget for a DeepGEMM BF16 score slab and, separately, a cuDNN
             top-k scratch allocation. DeepSelect reads the slab in place. The budget in bytes
-            comes from ``dsa_cudnn_topk_scratch_gib``. None uses
-            ``_TOPK_WRAPPER_MAX_SCRATCH_BYTES``.
+            comes from ``dsa_cudnn_topk_scratch_gib``; None uses ``_TOPK_WRAPPER_MAX_SCRATCH_BYTES``.
     """
 
     skip_masked_score_fill: bool = False
@@ -2140,7 +2139,11 @@ def _deepgemm_packed_thd_logits(
 
 
 def _deepgemm_row_chunks(
-    n_rows: int, num_heads: int, *, score_width: int = 0, scratch_bytes: Optional[int] = None
+    n_rows: int,
+    num_heads: int,
+    *,
+    score_width: int = 0,
+    scratch_bytes: Optional[int] = None,
 ) -> list[tuple[int, int]]:
     """Partition independent queries by kernel limits and physical BF16 score bytes.
 
@@ -3245,7 +3248,8 @@ def _indexer_topk_bshd(
         ).mul_(sk)
         packed_max_seqlen_q = packed_max_seqlen_k = sk
         scoring_plan = IndexerScoringDecision(
-            IndexerScoringPlan.PACKED_THD_GENERAL, "one SBHD sequence in canonical zigzag CP order"
+            IndexerScoringPlan.PACKED_THD_GENERAL,
+            "one SBHD sequence in canonical zigzag CP order",
         )
     elif (
         packed_scorer
@@ -3263,8 +3267,7 @@ def _indexer_topk_bshd(
     ):
         scoring_plan = IndexerScoringDecision(
             IndexerScoringPlan.UNFUSED_BOUNDS,
-            "cuDNN indexer_forward_wrapper lacks q_causal_offsets "
-            "required for causal query segments",
+            "cuDNN indexer_forward_wrapper lacks q_causal_offsets required for causal query segments",
         )
     plan = scoring_plan.plan
     report_unfused_scoring_once(scoring_plan, "indexer scoring")
@@ -3903,9 +3906,7 @@ def run_kpool_pool_topk(
             deterministic=deterministic,
             options=options,
         )
-    runs = (
-        [] if packed_cu_seqlens is not None else _normalize_kpool_query_runs(query_runs, num_pools)
-    )
+    runs = [] if packed_cu_seqlens is not None else _normalize_kpool_query_runs(query_runs, num_pools)
     for run_start, run_end, run_position, key_start, key_count in runs:
         if run_end == run_start:
             continue

@@ -1,4 +1,3 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -104,7 +103,6 @@ def add_empty_shard_state(param_to_fqn, state_by_fqn):
                     )
                     for key, dtype in mesh_keys[fqn].items()
                 }
-
 
 def _strip_wrapper_prefixes(path):
     """Strip DDP/FSDP wrapper prefixes (module., model.) from a module or state dict path."""

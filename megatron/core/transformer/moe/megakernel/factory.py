@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from copy import copy
 from typing import TYPE_CHECKING
 
 from torch import nn
@@ -12,6 +13,7 @@ from torch.distributed import ProcessGroup
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 
 if TYPE_CHECKING:
+    from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.transformer.transformer_config import TransformerConfig
 
 
@@ -86,6 +88,20 @@ def prepare_megakernel_shared_expert_config(config: TransformerConfig) -> Transf
 
         return prepare_shared_expert_config(config)
     raise ValueError(f"Unsupported MoE megakernel backend: {backend!r}")
+
+
+def megakernel_shared_expert_groups(
+    config: TransformerConfig, groups: ProcessGroupCollection
+) -> ProcessGroupCollection:
+    """Keep fused MoK shared FC weights replicated across the dense GTP axis."""
+    if config.moe_megakernel_backend != "mok" or config.gtp_weight_remat_size == 1:
+        return groups
+
+    # MoK consumes the BF16 parameters and writes their main_grads directly. Leave
+    # the layer's groups untouched so other dense linears keep their usual shards.
+    shared_groups = copy(groups)
+    shared_groups.gtp_remat = None
+    return shared_groups
 
 
 def megakernel_shared_expert_init_context(config: TransformerConfig):

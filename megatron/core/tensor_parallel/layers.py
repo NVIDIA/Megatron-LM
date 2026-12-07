@@ -1,4 +1,3 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 # Parts of the code here are adapted from PyTorch
@@ -461,8 +460,12 @@ class VocabParallelEmbedding(torch.nn.Module):
         """Whether the backward adds the weight gradient into ``main_grad`` itself.
 
         With ``gradient_accumulation_fusion``, for a weight whose ``main_grad`` is owned by
-        Megatron's DDP (not Megatron-FSDP, GTP or ``zero_out_wgrad``, which mixes the gradients
-        of a weight shared on one stage through ``param.grad``).
+        Megatron's DDP (not Megatron-FSDP or a materialized GTP weight).
+        Shared weights may retain ``zero_out_wgrad``: this backward returns a zero
+        placeholder, so DDP can still add real ``param.grad`` contributions from
+        other consumers without adding the fused embedding gradient twice. Each
+        embedding use accumulates directly in ``main_grad`` rather than first
+        summing shared-use gradients in the parameter dtype.
         """
         return (
             self.config.gradient_accumulation_fusion
@@ -471,7 +474,6 @@ class VocabParallelEmbedding(torch.nn.Module):
             and torch.is_grad_enabled()
             and hasattr(weight, "main_grad")
             and hasattr(weight, "grad_added_to_main_grad")
-            and not getattr(weight, "zero_out_wgrad", False)
             and not hasattr(weight, "__fsdp_param__")
         )
 
@@ -1394,6 +1396,8 @@ class ColumnParallelLinear(torch.nn.Module):
             - bias
 
         """
+        gtp_remat_size = self.gtp_remat_size
+        gradient_accumulation_fusion = self.gradient_accumulation_fusion
         if weight is None:
             if self.weight is None:
                 raise RuntimeError(
@@ -1408,6 +1412,12 @@ class ColumnParallelLinear(torch.nn.Module):
             # generalized_tensor_parallelism -> tensor_parallel/__init__ -> layers).
             from megatron.core.tensor_parallel.gtp_api import is_gtp_param
 
+            if gtp_remat_size > 1 and not is_gtp_param(weight):
+                # A materialized override already owns the full TP-local slice.
+                # Its autograd edge sends wgrad to the GTP owner.
+                gtp_remat_size = 1
+                if not hasattr(weight, "main_grad"):
+                    gradient_accumulation_fusion = False
             if weight.shape != expected_shape and not is_gtp_param(weight):
                 raise RuntimeError(
                     f"supplied weight's shape is {tuple(weight.shape)}, "
@@ -1449,7 +1459,7 @@ class ColumnParallelLinear(torch.nn.Module):
             input=input_parallel,
             weight=weight,
             bias=bias,
-            gradient_accumulation_fusion=self.gradient_accumulation_fusion,
+            gradient_accumulation_fusion=gradient_accumulation_fusion,
             allreduce_dgrad=allreduce_dgrad,
             sequence_parallel=False if self.explicit_expert_comm else self.sequence_parallel,
             grad_output_buffer=(
@@ -1461,7 +1471,7 @@ class ColumnParallelLinear(torch.nn.Module):
                 else None
             ),
             tp_group=self.tp_group,
-            gtp_remat_size=self.gtp_remat_size,
+            gtp_remat_size=gtp_remat_size,
             output_dtype=self.output_dtype if output_dtype is None else output_dtype,
         )
 

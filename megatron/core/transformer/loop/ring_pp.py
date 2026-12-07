@@ -81,6 +81,7 @@ from torch import Tensor, nn
 
 from megatron.core.models.hybrid.hybrid_block import HybridStackCallRoles
 from megatron.core.transformer.loop.cross_loop_kv import CrossLoopPass
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.loop.ring_online import RingOnlineCommunicator, RingOnlineExit
 from megatron.core.utils import get_attr_wrapped_model, get_model_config
 
@@ -134,7 +135,6 @@ class RingCrossLoopPass(CrossLoopPass):
     """
 
     def publish(self, module: nn.Module, name: str, value: Tensor) -> None:
-        """Save the first-visit tensor and attach its accumulated consumer gradient."""
         if not self.is_source:
             raise RuntimeError("Only the first ring round can publish attention tensors")
         if self._saved is None:
@@ -303,6 +303,7 @@ class LoopRingRoundView(nn.Module):
         depths: Optional[Sequence[int]] = None,
         work_by_depth: Optional[dict] = None,
         online_exit: Optional[RingOnlineExit] = None,
+        selector_communicator=None,
     ):
         super().__init__()
         object.__setattr__(self, "module", module)
@@ -335,6 +336,7 @@ class LoopRingRoundView(nn.Module):
         self.depths = depths
         self.work_by_depth = work_by_depth
         self.online_exit = online_exit
+        self.selector_communicator = selector_communicator
         self.checkpoint = bool(checkpoint)
         self.sparse_banks = sparse_banks
         self._float16 = _wraps_float16_module(module)
@@ -371,7 +373,6 @@ class LoopRingRoundView(nn.Module):
         )
 
     def set_input_tensor(self, input_tensor):
-        """Strip online exit metadata before passing activations to the physical chunk."""
         if self.online_exit is not None and input_tensor[0] is not None:
             value = self.online_exit.receive(self.calls, self.lap, input_tensor[0])
             input_tensor = [value]
@@ -390,7 +391,11 @@ class LoopRingRoundView(nn.Module):
         roles = self.roles_for(microbatch)
         if self._float16:
             kwargs["fp32_output"] = roles.post_process and self.view_index == self.views - 1
-        with loop_ring_call(decoder, roles):
+        selector_context = (
+            self.selector_communicator.for_microbatch(self.view_index, microbatch)
+            if self.selector_communicator is not None else contextlib.nullcontext()
+        )
+        with selector_context, loop_ring_call(decoder, roles):
             output = self.module(*args, **kwargs)
         if self.online_exit is not None and not roles.post_process:
             output = self.online_exit.send(microbatch, output)
@@ -792,8 +797,7 @@ class LoopRingSchedule:
         every rank asks at the same step)."""
         layout = _ring_view_layout(states[0].decoder.config, pp_group.rank())
         cache = self._model_work.setdefault(states[0].model, {})
-        issued_sequence = getattr(states[0].decoder, "ring_issued_sequence", None)
-        key = (int(sequence), int(batch), depth, issued_sequence)
+        key = (int(sequence), int(batch), depth, getattr(states[0].decoder, "ring_issued_sequence", None))
         if key not in cache:
             local = [0.0, 0.0, 0.0]
             for index, state in enumerate(states):
@@ -970,14 +974,20 @@ class LoopRingSchedule:
         ring_config.finalize_model_grads_func = (
             finalize if model_config.finalize_model_grads_func is not None else None
         )
-        if getattr(ring_config, "loop_ring_shifted_heads", False):
+        selector_communicator = None
+        if getattr(ring_config, "loop_ring_mtp_split_depth", 0):
+            from megatron.core.transformer.loop.ring_selector_p2p import RingSelectorCommunicator
+
+            selector_communicator = RingSelectorCommunicator(
+                pp_group, ring_config, num_microbatches, core=states[1].decoder, coda=states[-1].decoder
+            )
+            communicator = selector_communicator
+        elif uses_split_mtp_heads(ring_config):
             from megatron.core.transformer.loop.shifted_heads_p2p import ShiftedHeadsCommunicator
 
             communicator = ShiftedHeadsCommunicator(pp_group, ring_config, num_microbatches)
         else:
-            communicator_type = (
-                RingOnlineCommunicator if online_exit is not None else P2PCommunicator
-            )
+            communicator_type = RingOnlineCommunicator if online_exit is not None else P2PCommunicator
             communicator = communicator_type(pp_group=pp_group, config=ring_config)
 
         # No cache survives an abandoned schedule invocation. Checkpoint replays capture
@@ -1001,6 +1011,7 @@ class LoopRingSchedule:
                 depths=depths,
                 work_by_depth=work_by_depth,
                 online_exit=online_exit,
+                selector_communicator=selector_communicator,
             )
             for view, chunk, round_index in scheduled_laps
         ]
@@ -1037,6 +1048,8 @@ class LoopRingSchedule:
             force_all_reduce=force_all_reduce,
         )
 
+        if selector_communicator is not None:
+            selector_communicator.finish()
         if online_exit is not None:
             depths = online_exit.finish(num_microbatches, owner=stage == stages - 1)
         if depths is not None:
@@ -1067,15 +1080,20 @@ class LoopRingSchedule:
         )
         counts = [state.decoder.take_ring_counts() for state in states]
         _check_chunk_counts(states, counts, num_microbatches, depths)
+        if selector_communicator is not None and stage == stages - 2:
+            # Both physical halves ran once. Only the last one completes the logical chain.
+            counts = [
+                {mb: (*row[:3], 0) for mb, row in by_mb.items()} if state.built[2] else by_mb
+                for state, by_mb in zip(states, counts)
+            ]
         # The fixed graph captures the same checked Python calls on every replay. The
         # eager warmup has already reduced their counts over all ranks for this model
         # and geometry. Reading a NCCL result on the host inside capture is illegal.
         full_graph = getattr(model_config, "cuda_graph_impl", "none") == "full_iteration"
-        records = self._eager_fixed_records.setdefault(states[0].model, {}) if full_graph else None
-        signature = (
-            (num_microbatches, views, forward_only, tuple(model_work)) if full_graph else None
-        )
-        if records is not None and torch.cuda.is_current_stream_capturing():
+        if full_graph:
+            records = self._eager_fixed_records.setdefault(states[0].model, {})
+            signature = (num_microbatches, views, forward_only, tuple(model_work))
+        if full_graph and torch.cuda.is_current_stream_capturing():
             if signature not in records:
                 raise RuntimeError("Warm up the fixed ring schedule before capturing this geometry")
             self.last_step = records[signature]
@@ -1092,7 +1110,7 @@ class LoopRingSchedule:
                 max_depth=model_config.loop_iterations if depths is not None else None,
                 online_decisions=online_exit.records() if online_exit is not None else (),
             )
-            if records is not None:
+            if full_graph:
                 records[signature] = self.last_step
         return output
 

@@ -1,4 +1,3 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -172,24 +171,16 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
 
             validate_loop_fsdp_config(config, ddp_config)
 
-        standard_mok_zero3 = False
         if getattr(config, "moe_megakernel_backend", None) == "mok":
-            from megatron.core.transformer.loop.guards import (
-                fixed_glm_mok_zero3,
-                lockstep_rsbf_mok_zero2,
-            )
+            from megatron.core.transformer.loop.guards import lockstep_rsbf_mok_zero2
             from megatron.core.transformer.moe.moe_layer import MoELayer
 
-            standard_mok_zero3 = fixed_glm_mok_zero3(config, ddp_config)
-            if not (standard_mok_zero3 or lockstep_rsbf_mok_zero2(config, ddp_config)):
-                raise ValueError(
-                    "MoK requires fixed-depth BF16 RSBF ZeRO-2 or fixed two-pass "
-                    "standard GLM owner-only MXFP8 ZeRO-3"
-                )
+            if not lockstep_rsbf_mok_zero2(config, ddp_config):
+                raise ValueError("MoK requires fixed-depth BF16 RSBF and ZeRO-2 gradient sharding")
             for layer in module.modules():
                 if isinstance(layer, MoELayer):
                     layer.megakernel_experts.bind_fsdp_weight_owners(
-                        layer.experts, layer.shared_experts, sharded_weights=standard_mok_zero3
+                        layer.experts, layer.shared_experts
                     )
 
         if has_config_logger_enabled(config):
@@ -292,11 +283,7 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                 # also maintain per-module training-state bookkeeping that the
                 # gradient-reduction pipeline relies on.
                 enable_fine_grained_param_gather_hook=(
-                    (
-                        config.fp8_recipe == "mxfp8"
-                        and ddp_config.fp8_param_gather
-                        and not standard_mok_zero3
-                    )
+                    (config.fp8_recipe == "mxfp8" and ddp_config.fp8_param_gather)
                     or config.overlap_moe_expert_parallel_comm
                     or self.ddp_config.megatron_fsdp_enable_fine_grained_param_gather
                 ),

@@ -354,7 +354,7 @@ def _get_param_groups(
 
     for model_chunk in model_chunks:
         for name, param in model_chunk.named_parameters():
-            if not param.requires_grad:
+            if not param.requires_grad or getattr(param, "loop_core_replica", False):
                 continue
 
             uses_default_config = False
@@ -890,7 +890,7 @@ def _get_megatron_emerging_optimizer(
     # Tag parameters with optimizer-specific attributes (expert_tp, is_qkv).
     for model_chunk in model_chunks:
         for name, param in model_chunk.named_parameters():
-            if not param.requires_grad:
+            if not param.requires_grad or getattr(param, "loop_core_replica", False):
                 continue
             if 'experts' in name and 'shared' not in name:
                 param.expert_tp = True

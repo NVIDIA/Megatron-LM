@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Real MoK entrypoints with MCore DDP and an independent EP1 PyTorch oracle."""
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -90,9 +91,12 @@ class _MoKExperts(torch.nn.Module):
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.parametrize("gated", [False, True])
-@pytest.mark.parametrize("main_grad_dtype", [torch.float32, torch.bfloat16])
-def test_real_mok_ddp_numerics(gated, main_grad_dtype):
+@pytest.mark.parametrize(
+    ("gated", "main_grad_dtype", "dense_gtp"),
+    [(gate, dtype, 1) for gate in (False, True) for dtype in (torch.float32, torch.bfloat16)]
+    + [pytest.param(False, torch.float32, 2, id="dense-gtp2")],
+)
+def test_real_mok_ddp_numerics(gated, main_grad_dtype, dense_gtp):
     """Two microbatches, all weight buffers, no parameter mutation, and SGD refresh."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
         (10, 0),
@@ -113,7 +117,9 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype):
     from megatron.core.transformer.transformer_config import TransformerConfig
     from tests.unit_tests.test_utilities import Utils
 
-    Utils.initialize_model_parallel()
+    if int(os.environ.get("WORLD_SIZE", 1)) % dense_gtp:
+        pytest.skip("dense GTP requires groups of two ranks")
+    Utils.initialize_model_parallel(gtp_remat_size=dense_gtp, expert_gtp_remat_size=1)
     old_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
@@ -133,6 +139,8 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype):
             activation_func=F.silu,
             gradient_accumulation_fusion=True,
             moe_megakernel_backend="mok",
+            tensor_parallel_num_weight_shards=dense_gtp,
+            calculate_per_token_loss=dense_gtp > 1,
             moe_shared_expert_gate=gated,
             add_bias_linear=False,
             bf16=True,
@@ -156,13 +164,21 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype):
         )
         layer = MoELayer(config, submodules, layer_number=1, pg_collection=groups).cuda()
         model = _MoKExperts(layer)
-        # Identical per-rank inputs/weights make DDP's average a no-op numerically.
+        # Begin with identical native expert weights on every replica.
         generator = torch.Generator(device="cuda").manual_seed(9123)
         with torch.no_grad():
             for parameter in model.parameters():
                 parameter.copy_(
                     torch.randn(parameter.shape, generator=generator, device="cuda") / 16
                 )
+        if dense_gtp > 1:
+            assert groups.gtp_remat.size() == dense_gtp
+            for linear in (model.shared_experts.linear_fc1, model.shared_experts.linear_fc2):
+                assert linear.weight.shape in ((512, 256), (256, 256))
+                assert not getattr(linear.weight, "is_gtp_weight_remat", False)
+            assert model.megakernel_experts.shared_fc1_weight is model.shared_experts.linear_fc1.weight
+            assert model.megakernel_experts.shared_fc2_weight is model.shared_experts.linear_fc2.weight
+            generator.manual_seed(12001 + torch.distributed.get_rank())
         ddp = DistributedDataParallel(
             config,
             DistributedDataParallelConfig(
@@ -213,6 +229,18 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype):
             _check_main_grads(parameters, expected)
             batches.append((x.detach(), probs.detach(), upstream))
         ddp.finish_grad_sync()
+        if dense_gtp > 1:
+            from megatron.core.distributed.finalize_model_grads import (
+                _allreduce_replicated_grads_over_gtp_remat_group,
+            )
+
+            # The normal per-token finalizer SUMs the remaining dense GTP axis.
+            # EP1 routed experts have already reduced across their full replica group.
+            _allreduce_replicated_grads_over_gtp_remat_group(
+                [ddp], groups.gtp_remat, groups.expt_gtp_remat, calculate_per_token_loss=True
+            )
+            for value in expected.values():
+                torch.distributed.all_reduce(value)
         _check_main_grads(parameters, expected)
 
         # Use a real optimizer over deduplicated native parameters. This checks

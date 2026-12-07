@@ -154,7 +154,6 @@ import hashlib
 import json
 import logging
 import math
-import sys
 import weakref
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Literal, Optional, Sequence, Union
@@ -197,6 +196,7 @@ from megatron.core.transformer.loop.program import (
 )
 from megatron.core.transformer.loop.reporting import loop_range
 from megatron.core.transformer.loop.rsbf_kv_offload import SparseKVOffload
+from megatron.core.transformer.loop.rsbf_refill import RefillPlanner
 from megatron.core.transformer.loop.rsbf_plan import (
     BATCH_SLOTS,
     BLOCK_ENTRY,
@@ -223,7 +223,6 @@ from megatron.core.transformer.loop.rsbf_plan import (
     trace_slot,
     validate_home_lockstep_depths,
 )
-from megatron.core.transformer.loop.rsbf_refill import RefillPlanner
 from megatron.core.transformer.loop.state_store import LoopStateStore, StoreKey
 from megatron.core.transformer.loop_transformer_block import recompute_context
 from megatron.core.utils import get_attr_wrapped_model, get_model_config, nvtx_profiling_enabled
@@ -403,12 +402,8 @@ class ExecutorStats:
     """Host-side record of one step (tests and logging). Plan-derived fields (moves,
     sub-rounds, depths) are identical on every EU; item and work records are this EU's."""
 
-    refill_scores: dict = field(
-        default_factory=dict
-    )  # (home sample ID, round) -> detached scalar on device
-    refill_ticks: list = field(
-        default_factory=list
-    )  # actual typed ticks, global sample ids and rounds
+    refill_scores: dict = field(default_factory=dict)  # (home sample ID, round) -> detached scalar on device
+    refill_ticks: list = field(default_factory=list)  # actual typed ticks, global sample ids and rounds
     refill_peak_live: int = 0  # admitted unfinished samples per home
     sparse_kv_offload: dict = field(default_factory=dict)  # rank-local bytes and rank-0 CUDA times
     host_syncs: int = 0  # every executor host sync of the step
@@ -562,7 +557,6 @@ class _RSBFAttentionPass(CrossLoopPass):
         self.slot = slot
 
     def publish(self, module: nn.Module, name: str, value: Tensor) -> None:
-        """Store a sweep tensor or attach its consumer gradient during source replay."""
         if self.offload is not None and name == "dsa_latent":
             key = (self.slot, module)
             if self.phase == LoopPhase.SWEEP:
@@ -578,11 +572,8 @@ class _RSBFAttentionPass(CrossLoopPass):
                 value.register_hook(lambda grad: grad + extra_grad)
 
     def read(self, module: nn.Module, name: str) -> Tensor:
-        """Restore the first-pass tensor for the active sweep or backward recomputation."""
         if self.offload is not None and name == "dsa_latent":
-            return self.offload.read(
-                (self.slot, module), backward=self.phase == LoopPhase.RECOMPUTE
-            )
+            return self.offload.read((self.slot, module), backward=self.phase == LoopPhase.RECOMPUTE)
         tensor = super().read(module, name)
         if self.phase == LoopPhase.RECOMPUTE and tensor.is_floating_point():
             return tensor.requires_grad_()
@@ -920,7 +911,6 @@ class LoopRSBFExecutor:
                 if store is not None:
                     store.begin_step()
                     stepping = True
-
                 def read_batch():
                     nonlocal microbatch, batch_rows
                     batch = batch_func(data_iterator, model)
@@ -947,11 +937,7 @@ class LoopRSBFExecutor:
                         fsdp.pre_backward()  # one root transaction for the wave's partial backwards
                     with forward_statistics_weight(1.0 / batch_rows):
                         reports += self._run_wave(
-                            wave,
-                            samples,
-                            batches,
-                            iteration=iteration,
-                            rows=batch_rows,
+                            wave, samples, batches, iteration=iteration, rows=batch_rows,
                             num_home=per_wave * batch_rows,
                             read_batch=read_batch if self.fill == "refill" else None,
                         )
@@ -966,9 +952,7 @@ class LoopRSBFExecutor:
             if self._kv_offload is not None:
                 self._kv_offload.join()
             self.stats.status_exchanges = dispatcher.stats.status_exchanges - status_before
-            self.stats.exit_counts = exit_depth_counts(
-                self.stats.depths.values(), program.max_rounds
-            )
+            self.stats.exit_counts = exit_depth_counts(self.stats.depths.values(), program.max_rounds)
             step_loss = self._end_of_step(dispatcher)
         except BaseException:
             if self._kv_offload is not None:
@@ -985,11 +969,8 @@ class LoopRSBFExecutor:
                 self.stats.sparse_kv_offload = self._kv_offload.close()
                 self._kv_offload = None
                 if log_rank:
-                    # Write this opt-in measurement even if the root logger is disabled.
-                    sys.stdout.write(
-                        f"RSBF sparse KV offload {json.dumps(self.stats.sparse_kv_offload)}\n"
-                    )
-                    sys.stdout.flush()
+                    # This opt-in measurement must survive applications that configure the root logger.
+                    print(f"RSBF sparse KV offload {json.dumps(self.stats.sparse_kv_offload)}", flush=True)
         if validate_loss is not None:
             # The mean per-microbatch sum: NaN / Inf survive the division, and the spiky-loss
             # history compares like values whatever the microbatch count (batch-size schedules).
@@ -1199,15 +1180,8 @@ class LoopRSBFExecutor:
             ) from error
 
     def _run_wave(
-        self,
-        wave: int,
-        home_samples: Sequence[SampleInputs],
-        batches: list,
-        *,
-        iteration,
-        rows,
-        num_home: int,
-        read_batch=None,
+        self, wave: int, home_samples: Sequence[SampleInputs], batches: list, *, iteration, rows,
+        num_home: int, read_batch=None,
     ) -> list:
         program, store, device = self.program, self.store, self.device
         dispatcher = self.dispatcher
@@ -1243,9 +1217,7 @@ class LoopRSBFExecutor:
                 + f" over {num_eus} EUs without an RSBF status group (RSBFGroups.status)"
             )
         if self.fill == "refill":
-            planner = RefillPlanner(
-                home, num_eus, program.max_rounds, self.config.loop_rsbf_refill_window
-            )
+            planner = RefillPlanner(home, num_eus, program.max_rounds, self.config.loop_rsbf_refill_window)
         else:
             planner = WavePlanner(
                 num_eus=num_eus,
@@ -1291,13 +1263,10 @@ class LoopRSBFExecutor:
         self._exit_buf = torch.zeros(num + 1, dtype=torch.int32, device=device) if online else None
         self._host_exit_round = [0] * num
         self._online_exit_bits = (
-            {}
-            if self.fill == "refill" and isinstance(program.criterion, OnlineExitCriterion)
-            else None
+            {} if self.fill == "refill" and isinstance(program.criterion, OnlineExitCriterion) else None
         )
 
         if self.fill == "refill":
-
             def admit(g):
                 if g in samples:
                     return
@@ -1345,7 +1314,9 @@ class LoopRSBFExecutor:
         bits = self._host_sync(self._exit_reader.wait)
         self._wave_syncs += 1
         local_violations = bits[num]
-        bitmap = torch.tensor(bits[:num] + [1 if local_violations else 0], dtype=torch.uint8)
+        bitmap = torch.tensor(
+            bits[:num] + [1 if local_violations else 0], dtype=torch.uint8
+        )
         bitmap = dispatcher.exchange_status(bitmap)
         if bitmap[num]:
             if num_eus == 1 or local_violations:
@@ -1364,7 +1335,6 @@ class LoopRSBFExecutor:
             self._execute([tick])
             if tick.type != SubRoundType.CORE_F:
                 continue
-            bitmap = None
             if depths is None:
                 self._exit_buf[-1:].copy_(self.program.after_exit_violations.reshape(1))
                 self._exit_reader.start(self._exit_buf)
@@ -1374,8 +1344,7 @@ class LoopRSBFExecutor:
                 if item is None:
                     continue
                 g, r = item.sample, item.round
-                stopped = bool(bitmap[g]) if bitmap is not None else depths[g] == r
-                if stopped:
+                if (bool(bitmap[g]) if depths is None else depths[g] == r):
                     exited.extend(self._retire([g], r))
             planner.observe_exits(exited)
         self.stats.refill_ticks = planner.ticks
@@ -1486,9 +1455,7 @@ class LoopRSBFExecutor:
                         self._run_item(step, item)
             elif isinstance(step, MovePhase):
                 if home_lockstep:
-                    raise RuntimeError(
-                        "RSBF home lockstep cannot migrate an active sample or its backward chain"
-                    )
+                    raise RuntimeError("RSBF home lockstep cannot migrate an active sample or its backward chain")
                 self._run_move_phase(step)
             elif isinstance(step, FreeInjection):
                 if step.eu == eu:
@@ -1833,9 +1800,7 @@ class LoopRSBFExecutor:
     def _attention_pass(self, g: int, r: int, phase: LoopPhase):
         if self._attention_banks is None:
             return contextlib.nullcontext()
-        return _RSBFAttentionPass(
-            r, self._attention_banks[g], phase, self._kv_offload, g
-        ).activate()
+        return _RSBFAttentionPass(r, self._attention_banks[g], phase, self._kv_offload, g).activate()
 
     def _core_sweep(self, g: int, r: int) -> None:
         """CORE-F of sample ``g``, round ``r`` (sweep mode), plus the device exit bookkeeping."""
@@ -1987,9 +1952,7 @@ class LoopRSBFExecutor:
         plan = item.plan
         label = self._log_item(item)
         check = self.check_recompute
-        observed_exit = (
-            None if self._online_exit_bits is None else self._online_exit_bits.pop((g, r))
-        )
+        observed_exit = None if self._online_exit_bits is None else self._online_exit_bits.pop((g, r))
         previous = None
         if r > 1:
             previous = store.take_state(g, r - 1) if check else store.get_state(g, r - 1)
@@ -2053,12 +2016,7 @@ class LoopRSBFExecutor:
                 if block.with_epilogue:
                     if check:
                         if observed_exit is not None:
-                            pending.append(
-                                (
-                                    f"exit[{g}, round {r}]",
-                                    self._device_difference(out.exit, observed_exit),
-                                )
-                            )
+                            pending.append((f"exit[{g}, round {r}]", self._device_difference(out.exit, observed_exit)))
                         self._check_equal(out.state, record.expected_state, f"s[{g}, round {r}]")
                     if grad is not None:
                         outputs.append(out.state)
@@ -2250,9 +2208,7 @@ class LoopRSBFExecutor:
         with loop_range(label), torch.enable_grad():
             if sample.checkpointed_prelude is None:
                 with recompute_context(label + "/phase=recompute"):
-                    prelude = self.program.prelude(
-                        sample, phase=LoopPhase.RECOMPUTE, segments=segments
-                    )
+                    prelude = self.program.prelude(sample, phase=LoopPhase.RECOMPUTE, segments=segments)
             else:
                 prelude = sample.checkpointed_prelude
                 sample.checkpointed_prelude = None

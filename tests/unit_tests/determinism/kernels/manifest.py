@@ -132,9 +132,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(K + "test_dsv4_dev_replay.py",),
         kind="triton",
-        notes="Real CuTe compaction forward/unique-store backward and Triton/compiled integer "
-        "routing metadata replay. Stock sparse-attention backward is not certified here; "
-        "numerical CP/indexer parity remains in the dev CSA tests.",
+        notes="Real CuTe compaction forward/unique-store backward, Triton/compiled integer "
+        "routing metadata, and the cuDNN ``sparse_attn_score_recompute_wrapper`` indexer-loss "
+        "target on strided SBHD->BSHD views (64 heads, no head padding; THD not covered) "
+        "replay. Stock sparse-attention backward is not certified here; numerical "
+        "CP/indexer parity remains in the dev CSA tests.",
     ),
     KernelEntry(
         name="aligned_hca_backward",
@@ -337,7 +339,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/extensions/transformer_engine.py",),
         tests=(K + "test_te_wrappers.py",),
         kind="external-lib",
-        notes="Replays TE's overwrite_input path when supported.",
+        notes="Replays TE's overwrite_input path when supported, and the MXFP8 gradient "
+        "output (cross_entropy_mxfp8_grad) when TE supports grad_quantizer.",
     ),
     KernelEntry(
         name="jit_fuser",
@@ -1163,6 +1166,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="TE gather_along_first_dim / reduce_scatter_along_first_dim of weights and "
         "wgrads in generalized tensor parallelism; multi-rank NCCL collectives pinned by "
         "NCCL_ALGO=Ring under --deterministic-mode, not exercised by the determinism model tests.",
+    ),
+    KernelEntry(
+        name="gtp_fp8_checkpoint_casts",
+        sources=("megatron/core/tensor_parallel/generalized_tensor_parallelism.py",),
+        tests=("tests/unit_tests/generalized_tensor_parallel/test_gtp_dcp.py",),
+        kind="dispatch",
+        notes="Native-FP8 checkpoint copy/dequantization, with legacy TE class compatibility.",
     ),
     KernelEntry(
         name="te_thd_partitioned_indices",

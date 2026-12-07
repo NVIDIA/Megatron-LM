@@ -10,12 +10,10 @@ always process real samples. No activation or KV bank leaves its home.
 import hashlib
 from collections import deque
 
-from .rsbf_plan import SUBROUND_TYPE_OF, PlanItem, PlanStats, SubRound, _encode
+from .rsbf_plan import PlanItem, PlanStats, SUBROUND_TYPE_OF, SubRound, _encode
 
 
 class RefillPlanner:
-    """Schedule new home samples as slots become available between loop rounds."""
-
     def __init__(self, home, num_eus, max_rounds, window):
         self.home = tuple(home)
         self.max_rounds = max_rounds
@@ -24,9 +22,7 @@ class RefillPlanner:
         for g, eu in enumerate(home):
             self.waiting[eu].append(g)
         if window < 1 or max_rounds < 1 or len({len(q) for q in self.waiting}) != 1:
-            raise ValueError(
-                "RSBF refill needs equal home sample counts and a positive window and depth"
-            )
+            raise ValueError("RSBF refill needs equal home sample counts and a positive window and depth")
         self.forward = [deque() for _ in range(num_eus)]
         self.coda = [deque() for _ in range(num_eus)]
         self.backward = [deque() for _ in range(num_eus)]
@@ -40,15 +36,12 @@ class RefillPlanner:
         self.ticks = []
 
     def digest(self):
-        """Return the digest of the issued schedule for cross-rank validation."""
         return self._hash.digest()
 
     def exit_round(self, g):
-        """Return the round in which the sample stopped."""
         return self._depths[g]
 
     def eu_of_round(self, g, r):
-        """Return the home execution unit that handles the sample at this round."""
         return self.home[g]
 
     def _issue(self, kind, visits):

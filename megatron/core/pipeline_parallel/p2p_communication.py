@@ -308,6 +308,10 @@ class P2PCommunicator:
 
         """
 
+        contiguous_cache = getattr(self, "contiguous_core_cache", None)
+        if contiguous_cache is not None:
+            contiguous_cache.before_p2p(recv_prev, recv_next)
+
         config = self.config
         tensor_recv_prev_func = None
         tensor_recv_next_func = None

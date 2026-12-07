@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 
 from megatron.core import mpu
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
 
 
@@ -83,7 +84,7 @@ def is_dataset_built_on_rank(
         sequence_packing_scheduler=config.sequence_packing_scheduler,
         pipeline_model_parallel_layout=config.pipeline_model_parallel_layout,
         mtp_num_layers=config.mtp_num_layers,
-        shifted_heads=getattr(config, "loop_ring_shifted_heads", False),
+        shifted_heads=uses_split_mtp_heads(config),
     )
 
 

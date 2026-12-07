@@ -30,6 +30,7 @@ from megatron.core.package_info import __version__ as mcore_version
 from megatron.core.parallel_state import get_context_parallel_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.rerun_state_machine import get_rerun_state_machine
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.loop.reporting import loop_metric_report
 from megatron.core.transformer.loop.rsbf_executor import (
     RSBF_BATCH_FUNC_ATTR,
@@ -131,7 +132,7 @@ def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroup
             mtp_on_this_rank=mtp_on_this_rank_func(
                 layout=cfg.model.transformer.pipeline_model_parallel_layout,
                 mtp_num_layers=cfg.model.transformer.mtp_num_layers,
-                shifted_heads=getattr(cfg.model.transformer, "loop_ring_shifted_heads", False),
+                shifted_heads=uses_split_mtp_heads(cfg.model.transformer),
                 include_loss_stage=True,
                 ignore_virtual=False,
                 vp_stage=vp_stage,
@@ -177,7 +178,7 @@ def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroup
     mtp_on_this_rank = mtp_on_this_rank_func(
         layout=cfg.model.transformer.pipeline_model_parallel_layout,
         mtp_num_layers=cfg.model.transformer.mtp_num_layers,
-        shifted_heads=getattr(cfg.model.transformer, "loop_ring_shifted_heads", False),
+        shifted_heads=uses_split_mtp_heads(cfg.model.transformer),
         include_loss_stage=True,
         ignore_virtual=False,
         vp_stage=vp_stage,
@@ -712,7 +713,7 @@ if __name__ == "__main__":
     )
     set_run_config(full_config)
     get_embedding_ranks = None
-    if full_config.model.transformer.loop_ring_shifted_heads:
+    if uses_split_mtp_heads(full_config.model.transformer):
         # Include the embedding and recurrent MTP stages. Include the output
         # stage only when its projection shares the input embedding weight.
         from pretrain_gpt import get_embedding_ranks

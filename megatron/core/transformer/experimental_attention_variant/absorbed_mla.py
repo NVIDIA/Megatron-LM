@@ -33,6 +33,9 @@ from megatron.core.models.common.embeddings import (
     should_use_fused_mla_rope,
 )
 from megatron.core.packed_seq_params import resolve_cp_group
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
@@ -478,6 +481,16 @@ class AbsorbedMLASelfAttention(Attention):
         kv_up_proj_config = copy.copy(self.config)
         kv_up_proj_config.delay_wgrad_compute = False
 
+        # Both K absorption and V expansion read weight views directly. They never enter
+        # Linear.forward, where GTP gathers its shards and registers the gradient reduction.
+        # Keep these TP-local parameters replicated over dense GTP. finalize_model_grads
+        # reduces their ordinary parameter gradients over the GTP group.
+        kv_up_group_kwargs = {}
+        if self.config.gtp_weight_remat_size > 1:
+            kv_up_groups = copy.copy(pg_collection)
+            kv_up_groups.gtp_remat = None
+            kv_up_group_kwargs["pg_collection"] = kv_up_groups
+
         self._uses_combined_kv_up_projection = submodules.linear_kv_up_proj is not None
         if submodules.linear_kv_up_proj is not None and (
             submodules.linear_k_up_proj is not None or submodules.linear_v_up_proj is not None
@@ -504,6 +517,7 @@ class AbsorbedMLASelfAttention(Attention):
                     tp_comm_buffer_name='kv_up_proj',
                     tp_group=pg_collection.tp,
                     name=(name + ".linear_kv_up_proj") if name is not None else None,
+                    **kv_up_group_kwargs,
                 )
             else:
                 self.linear_k_up_proj = build_module(
@@ -519,6 +533,7 @@ class AbsorbedMLASelfAttention(Attention):
                     tp_comm_buffer_name='k_up_proj',
                     tp_group=pg_collection.tp,
                     name=(name + ".linear_k_up_proj") if name is not None else None,
+                    **kv_up_group_kwargs,
                 )
                 self.linear_v_up_proj = build_module(
                     submodules.linear_v_up_proj,
@@ -533,6 +548,7 @@ class AbsorbedMLASelfAttention(Attention):
                     tp_comm_buffer_name='v_up_proj',
                     tp_group=pg_collection.tp,
                     name=(name + ".linear_v_up_proj") if name is not None else None,
+                    **kv_up_group_kwargs,
                 )
 
         q_up_proj = self.linear_q_proj if self.config.q_lora_rank is None else self.linear_q_up_proj
@@ -1175,13 +1191,19 @@ class AbsorbedMLASelfAttention(Attention):
         mtp_latent_kv_kwargs = {}
         if reuse_mtp_latent_kv:
             mtp_latent_kv_kwargs["reuse_mtp_latent_kv"] = True
-        q_absorbed, kv_compressed, q_compressed = self.get_query_key_value_tensors(
-            hidden_states,
-            key_value_states,
-            packed_seq_params,
-            inference_context=inference_context,
-            **mtp_latent_kv_kwargs,
+        qkv_linear_manager = off_interface(
+            self.offload_qkv_linear and self.training, hidden_states, "qkv_linear"
         )
+        with qkv_linear_manager as hidden_states:
+            q_absorbed, kv_compressed, q_compressed = self.get_query_key_value_tensors(
+                hidden_states,
+                key_value_states,
+                packed_seq_params,
+                inference_context=inference_context,
+                **mtp_latent_kv_kwargs,
+            )
+        # hidden_states is still consumed by core_attention (x=hidden_states) and optional gate.
+        q_absorbed = qkv_linear_manager.group_offload(q_absorbed, forced_released_tensors=[])
 
         assert q_absorbed.is_contiguous()
         assert q_compressed.is_contiguous()
@@ -1191,6 +1213,9 @@ class AbsorbedMLASelfAttention(Attention):
         # ==================================
         # Core attention computation
         # ==================================
+        core_attn_manager = off_interface(
+            self.offload_core_attention and self.training, q_absorbed, "core_attn"
+        )
         if self.checkpoint_core_attention and self.training:
             core_attn_out = self._checkpointed_attention_forward(
                 q_absorbed,
@@ -1203,33 +1228,55 @@ class AbsorbedMLASelfAttention(Attention):
                 packed_seq_params=packed_seq_params,
             )
         else:
-            core_attn_out = self.core_attention(
-                q_absorbed,
-                kv_compressed,
-                value=None,
-                attention_mask=attention_mask,
-                x=hidden_states,
-                qr=q_compressed,
-                up_v_weight=v_up_weight,
-                position_ids=position_ids,
-                packed_seq_params=packed_seq_params,
-                attn_mask_type=self.attn_mask_type,
+            with core_attn_manager as q_absorbed:
+                core_attn_out = self.core_attention(
+                    q_absorbed,
+                    kv_compressed,
+                    value=None,
+                    attention_mask=attention_mask,
+                    x=hidden_states,
+                    qr=q_compressed,
+                    up_v_weight=v_up_weight,
+                    position_ids=position_ids,
+                    packed_seq_params=packed_seq_params,
+                    attn_mask_type=self.attn_mask_type,
+                )
+
+                # ==================================
+                # Apply V up projection
+                # ==================================
+                core_consumed_v_up_projection = getattr(
+                    self.core_attention, "consumes_absorbed_v_up_projection", False
+                )
+                core_attn_out = _apply_absorbed_v_up_projection(
+                    core_attn_out,
+                    v_up_weight,
+                    self.num_attention_heads_per_partition,
+                    self.config.kv_lora_rank,
+                    self.config.v_head_dim,
+                    core_consumed_v_up_projection,
+                )
+            # Do not force-release kv_compressed or q_compressed: kv_compressed may be shared
+            # across loop visits or MTP depths, and q_compressed may have an inflight D2H copy
+            # from qkv_linear. Dropping local refs releases unshared GPU storages safely.
+            core_attn_out = core_attn_manager.group_offload(
+                core_attn_out, forced_released_tensors=[]
             )
 
-        # ==================================
-        # Apply V up projection
-        # ==================================
-        core_consumed_v_up_projection = getattr(
-            self.core_attention, "consumes_absorbed_v_up_projection", False
-        )
-        core_attn_out = _apply_absorbed_v_up_projection(
-            core_attn_out,
-            v_up_weight,
-            self.num_attention_heads_per_partition,
-            self.config.kv_lora_rank,
-            self.config.v_head_dim,
-            core_consumed_v_up_projection,
-        )
+        if self.checkpoint_core_attention and self.training:
+            core_consumed_v_up_projection = getattr(
+                self.core_attention, "consumes_absorbed_v_up_projection", False
+            )
+            core_attn_out = _apply_absorbed_v_up_projection(
+                core_attn_out,
+                v_up_weight,
+                self.num_attention_heads_per_partition,
+                self.config.kv_lora_rank,
+                self.config.v_head_dim,
+                core_consumed_v_up_projection,
+            )
+
+        del q_absorbed, q_compressed
 
         core_attn_out = _restore_packed_thd_batch_dim(
             core_attn_out, hidden_states, packed_seq_params
@@ -1259,8 +1306,13 @@ class AbsorbedMLASelfAttention(Attention):
         # =================
         # Output. [sq, b, h]
         # =================
-        with self._mla_projection_context():
-            output, bias = self.linear_proj(core_attn_out)
+        attn_proj_manager = off_interface(
+            self.offload_attn_proj and self.training, core_attn_out, "attn_proj"
+        )
+        with attn_proj_manager as core_attn_out:
+            with self._mla_projection_context():
+                output, bias = self.linear_proj(core_attn_out)
+        output = attn_proj_manager.group_offload(output, forced_released_tensors=[core_attn_out])
 
         self.pg_collection.cp = _orig_cp_group
         return output, bias

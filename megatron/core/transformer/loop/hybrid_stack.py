@@ -281,9 +281,6 @@ class LoopHybridStack(HybridStack):
             layer_config_list=layer_config_list,
             boundary_layout=boundary_layout,
         )
-        from megatron.core.transformer.loop.recompute_plan import visit_spans
-
-        self._standard_recompute_spans = visit_spans(config)
         self._online_exit_records = []
         # Without Shortcut MoE (guarded) self.layers is indexed by the physical sublayer.
         assert self._execution_layer_indices == list(range(len(self.layers)))
@@ -301,7 +298,17 @@ class LoopHybridStack(HybridStack):
         # numbers i + 1 + pp_layer_offset; loop_roles are the model's (from the global counts)
         # and loop_ring this chunk's own prelude / core / coda and round flags.
         self.loop_ring: Optional[LoopRingChunk] = None
-        if ring:
+        if config.loop_schedule == "contiguous":
+            from megatron.core.transformer.loop.contiguous_layout import contiguous_stages
+
+            self.contiguous_stage = contiguous_stages(config)[self.pg_collection.pp.rank()]
+            stage = self.contiguous_stage
+            if (pp_layer_offset, len(self.layers)) != (stage.offset, stage.size):
+                raise ValueError("Constructed local GLM layers do not match the contiguous stage")
+            self.loop_roles = LoopRoles(config.loop_prelude_sublayers,
+                config.num_layers - config.loop_prelude_sublayers - config.loop_coda_sublayers,
+                config.loop_coda_sublayers)
+        elif ring:
             self.loop_roles, self.loop_ring = resolve_hybrid_loop_ring_roles(
                 config,
                 self.layer_type_list,
@@ -343,7 +350,12 @@ class LoopHybridStack(HybridStack):
         self._loop_device = loop_device
         loop_dtype = config.params_dtype
         hidden = config.hidden_size
-        if config.loop_carrier == "gated_residual":
+        if config.loop_schedule == "contiguous":
+            ordinal = self.contiguous_stage.core_pass
+            self.loop_gates = nn.ModuleDict({} if ordinal is None else {
+                str(ordinal): LoopResidualGate(config, self.loop_num_streams, loop_device)
+            })
+        elif config.loop_carrier == "gated_residual":
             # Only the last physical rank of the shared core mixes the two full-pass outputs.
             # Its two gates are distinct and keep the same checkpoint names as the PP1 model.
             owns_gates = not getattr(config, "loop_ring_separate_edges", False) or (
@@ -514,9 +526,9 @@ class LoopHybridStack(HybridStack):
         bitwise.
 
         Raises ``ValueError`` on an untied core (``loop_untie_core``: a fixed-depth baseline),
-        on a ring chunk, on a stack wrapped by Megatron-FSDP (``guards.FSDP_ROW_DEPTHS``:
-        data-parallel ranks would issue different parameter gathers) and on a stack holding
-        module-GTP shards (``guards.GTP_ROW_DEPTHS``: the per-use grad-ready count would change).
+        on a ring chunk, on a stack wrapped by Megatron-FSDP (``guards.FSDP_ROW_DEPTHS``: data-parallel ranks
+        would issue different parameter gathers) and on a stack holding module-GTP shards
+        (``guards.GTP_ROW_DEPTHS``: their per-use grad-ready count would change per step).
         """
         if depths is not None and self.config.loop_untie_core:
             raise ValueError("Untied loop baseline requires fixed-depth Huginn (set_loop_depths)")
@@ -591,15 +603,13 @@ class LoopHybridStack(HybridStack):
         tokens = sequence * hidden_states.shape[1]
         squared_lengths = tokens * sequence
         with loop_range(label):
-            self._record_standard_visit(
-                0,
+            self._record_range(
                 0,
                 roles.core_start,
                 tokens,
                 squared_lengths,
                 sequence,
-                recompute=self.config.loop_recompute_edges
-                or _local_glm_full_recompute(self.config),
+                recompute=self.config.loop_recompute_edges or _local_glm_full_recompute(self.config),
             )
             embedding = self._run_edge(hidden_states, 0, roles.core_start, ctx, label + "/prelude")
             if self._diagnostics_active():
@@ -609,7 +619,8 @@ class LoopHybridStack(HybridStack):
             )
             for phase, value in zip(("forward", "backward", "recompute"), self._work):
                 self.loop_metrics[f"loop {phase} flops per token"] = (
-                    _metric_scalar(value, hidden_states.device) / tokens
+                    _metric_scalar(value, hidden_states.device)
+                    / tokens
                 )
             # Carrier diagnostics (enable_carrier_diagnostics): merged, never rebound. Every
             # round 1..loop_iterations has its metric (the loss-dict reduction needs one key set
@@ -642,8 +653,7 @@ class LoopHybridStack(HybridStack):
             state = self._huginn(embedding, ctx, label, depths)
         else:
             state = self._mor(embedding, ctx, label)
-        self._record_standard_visit(
-            self.config.loop_iterations + 1,
+        self._record_range(
             roles.core_end,
             len(self.layers),
             tokens,
@@ -669,8 +679,7 @@ class LoopHybridStack(HybridStack):
           ``e`` goes to the injection store; then the round body on ``(zeros, e)``;
         * a later round on the round-start chunk: the round body on ``(received state, e)``;
         * any other chunk: the round body on the received state;
-        * round R on the round-end chunk: after the round body the coda
-          (block-checkpointed with edge recompute),
+        * round R on the round-end chunk: after the round body the coda (block-checkpointed with edge recompute),
           then the loop metrics (``_ring_head_metrics``).
 
         The round body is the Huginn round ``loop_norm(core(adapter([state, e])))`` cut to this
@@ -932,9 +941,7 @@ class LoopHybridStack(HybridStack):
         # from a Python scalar can copy via pageable host memory during capture.
         self.loop_metrics = {
             "loop depth": torch.full((), float(depth), dtype=torch.float32, device=device),
-            "loop active token layers": torch.full(
-                (), rows * core, dtype=torch.float32, device=device
-            ),
+            "loop active token layers": torch.full((), rows * core, dtype=torch.float32, device=device),
             "loop backward token layers": torch.full(
                 (), rows * core if grad else 0.0, dtype=torch.float32, device=device
             ),
@@ -1151,49 +1158,12 @@ class LoopHybridStack(HybridStack):
                 ), f"sublayer {index} replayed a grouped CUDA graph inside the hybrid loop"
         return x
 
-    def _record_standard_visit(self, visit, start, end, *args, recompute, extra=0, **kwargs):
-        if self._standard_recompute_spans is None:
-            self._record_range(start, end, *args, recompute=recompute, extra=extra, **kwargs)
-            return
-        for first, last, replay in self._standard_recompute_spans[visit]:
-            self._record_range(first, last, *args, recompute=replay, **kwargs)
-        self._add_work(
-            extra,
-            backward=kwargs.get("backward", True),
-            recompute=self.config.loop_recompute_ring_gates,
-        )
-
-    def _run_standard_visit(self, x, ctx, label, visit, cross_loop_pass=None):
-        """Re-enter the same visit and its original index holder on each selected replay."""
-        stride = self.config.loop_recompute_block_stride or 2
-        if _local_glm_full_recompute(self.config):
-            stride = _local_glm_visit_stride(self.config, visit)
-        with cross_loop_pass.activate() if cross_loop_pass is not None else nullcontext():
-            for first, last, replay in self._standard_recompute_spans[visit]:
-                if replay and torch.is_grad_enabled():
-                    x = self._checkpointed_blocks(
-                        x,
-                        None,
-                        first,
-                        last,
-                        ctx,
-                        label,
-                        cross_loop_pass=cross_loop_pass,
-                        block_stride=stride,
-                    )
-                else:
-                    x = self._run_range(x, first, last, ctx, label)
-        return x
-
     def _run_edge(self, x, start, end, ctx, label, *, retain_sublayers=0):
         """The prelude or the coda (sublayers ``[start, end)``): block checkpoints with
         ``loop_recompute_edges`` in grad mode (``_checkpointed_blocks``), else ``_run_range``.
         A retained suffix executes with its ordinary autograd graph until this item's backward.
         Inside the profiler / NVTX range ``label`` (``loop_range``)."""
         with loop_range(label):
-            if self._standard_recompute_spans is not None:
-                visit = 0 if label.endswith("/prelude") else self.config.loop_iterations + 1
-                return self._run_standard_visit(x, ctx, label, visit)
             full = _local_glm_full_recompute(self.config)
             checkpoint_edges = (
                 self.config.loop_recompute or self.config.loop_schedule == "rsbf"
@@ -1206,7 +1176,8 @@ class LoopHybridStack(HybridStack):
                         lap = 0 if start == 0 else self.config.loop_iterations + 1
                         stride = _local_glm_visit_stride(self.config, lap)
                     x = self._checkpointed_blocks(
-                        x, None, start, split, ctx, label, block_stride=stride
+                        x, None, start, split, ctx, label,
+                        block_stride=stride,
                     )
                 if retain_sublayers:
                     x = self._run_range(x, split, end, ctx, label)
@@ -1445,11 +1416,9 @@ class LoopHybridStack(HybridStack):
 
     def _ring_global_sequence(self, local_sequence):
         """Issued document extent for fixed-shape work counters, including packed subgroups."""
-        return getattr(
-            self, "ring_issued_sequence", local_sequence * self.config.context_parallel_size
-        )
+        return getattr(self, "ring_issued_sequence", local_sequence * self.config.context_parallel_size)
 
-    def head_work_terms(self, tokens, squared_lengths, sequence):
+    def head_work_terms(self, tokens, squared_lengths, sequence, mtp_depth_range=None):
         """``(forward work, backward factor)`` of the output layer and the MTP depths, in the
         order the FLOP sums add them: the logits, the MTP depth sublayers, the MTP logits
         (backward factor 1 under ``mtp_detach_heads``: no wgrad, the training FLOP
@@ -1457,6 +1426,7 @@ class LoopHybridStack(HybridStack):
         if self._loop_head is None:
             return []
         vocab_size, mtp_symbols, mtp_depths = self._loop_head
+        owned_depths = range(mtp_depths) if mtp_depth_range is None else mtp_depth_range
         hidden = self.config.hidden_size
         logits = flops.logits_forward_flops(tokens, hidden, vocab_size)
         terms = [(logits, 2)]
@@ -1474,7 +1444,7 @@ class LoopHybridStack(HybridStack):
                 )
                 continue
             shared = set(self.config.mtp_repeated_layer_shared_components or ())
-            for depth in range(mtp_depths):
+            for depth in owned_depths:
                 attention, indexer = flops.native_dsa_forward_work(
                     self.config,
                     tokens,
@@ -1485,7 +1455,7 @@ class LoopHybridStack(HybridStack):
                 terms.append((attention, 2))
                 if indexer:
                     terms.append((indexer, 2 if self.config.dsa_indexer_loss_coeff else 0))
-        terms.append((mtp_depths * depth_work, 2))
+        terms.append((len(owned_depths) * depth_work, 2))
         terms.append((mtp_depths * logits, 1 if self.config.mtp_detach_heads else 2))
         return terms
 
@@ -1589,9 +1559,7 @@ class LoopHybridStack(HybridStack):
         sequence, batch = embedding.shape[:2]
         full = _local_glm_full_recompute(self.config)
         separate_gate = fixed_glm_standard(self.config) and (
-            self._standard_recompute_spans is not None
-            or full
-            or getattr(self.config, "loop_recompute_ring_gates", False)
+            full or getattr(self.config, "loop_recompute_ring_gates", False)
         )
         online = getattr(self.config, "loop_exit_criterion", None) == "online"
         if online and (batch != 1 or depths is not None):
@@ -1626,7 +1594,6 @@ class LoopHybridStack(HybridStack):
                                 state, None, core_start, core_end, ctx, round_label, null_owner=True
                             )
                         else:
-
                             def null_round(h, start=core_start, end=core_end):
                                 return self._run_null_experts(h, start, end)
 
@@ -1640,8 +1607,7 @@ class LoopHybridStack(HybridStack):
                     break
                 continue
             pass_scope = CrossLoopPass(step, saved_attention) if reuse_attention else None
-            self._record_standard_visit(
-                step + 1,
+            self._record_range(
                 core_start,
                 core_end,
                 tokens,
@@ -1706,17 +1672,7 @@ class LoopHybridStack(HybridStack):
             rounds = self.config.loop_iterations
             binned = forward_statistics_round(step + 1, rounds) if step < rounds else nullcontext()
             with context, binned:
-                if self._standard_recompute_spans is not None:
-                    round_label = f"{label}/loop={step + 1}"
-                    with loop_range(round_label):
-                        updated = self._run_standard_visit(
-                            state, round_ctx, round_label, step + 1, pass_scope
-                        )
-                    if self._diagnostics_active():
-                        self._note_state_rms(
-                            f"loop state rms r{step + 1}", updated, round_ctx.padding_mask
-                        )
-                elif (
+                if (
                     full or (self.config.loop_recompute and self.config.loop_recompute_block_stride)
                 ) and torch.is_grad_enabled():
                     # Block checkpoints: the round body cut into blocks of the stride.
@@ -1744,9 +1700,7 @@ class LoopHybridStack(HybridStack):
                         state,
                         embedding,
                         label=f"{label}/loop={step + 1}",
-                        round_ends_in_layer=online
-                        or separate_gate
-                        or not (injection_carrier or gated),
+                        round_ends_in_layer=online or separate_gate or not (injection_carrier or gated),
                     )
                 else:
                     updated = recurrence(state, embedding)
@@ -1766,12 +1720,9 @@ class LoopHybridStack(HybridStack):
                 realized = step + 1
                 if realized < depth:
                     stop, score = online_exit_decision(
-                        self.config,
-                        state,
-                        realized,
+                        self.config, state, realized,
                         valid=None if ctx.padding_mask is None else ~ctx.padding_mask,
-                        cp_group=self.pg_collection.cp,
-                        return_score=True,
+                        cp_group=self.pg_collection.cp, return_score=True,
                     )
                     scores.append(score[0])
                     # Copy the home flag and the EP maximum together after the collective.

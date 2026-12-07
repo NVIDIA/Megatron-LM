@@ -1,4 +1,3 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Copyright (c) 2025 NVIDIA CORPORATION.  All rights reserved.
 
 import enum
@@ -27,6 +26,7 @@ from megatron.core.datasets.data_schedule_utils import (
 from megatron.core.full_cuda_graph import FULL_CUDA_GRAPH_STATIC_METADATA_KEY
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_thd_tail_padding_policy
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.multi_token_prediction import (
     mtp_on_this_rank as mtp_on_this_pipeline_rank,
 )
@@ -754,7 +754,7 @@ class DpBalancedScheduler(BasePackingScheduler):
             mtp_num_layers=getattr(config, 'mtp_num_layers', None),
             pp_group=pp_group,
             vp_size=vpp_size,
-            shifted_heads=getattr(config, 'loop_ring_shifted_heads', False),
+            shifted_heads=uses_split_mtp_heads(config),
             include_loss_stage=True,
         )
         mtp_on_this_pp = needs_mtp_data(ignore_virtual=True)
@@ -1013,6 +1013,9 @@ def wrap_data_iterator(
         pg_collection: Caller-owned process groups; must define dp_cp, dp, tp, and pp.
     """
 
+    has_gtp = getattr(config, 'gtp_weight_remat_size', 1) > 1
+    if has_gtp and config.gtp_remat_num_sequence_shards != 1:
+        raise ValueError("Sequence packing does not support GTP sequence sharding")
     # GTP_remat peers consume distinct samples, so packing must span them like the rest of DP.
     dp_cp_group = pg_collection.dp_cp_gtp_remat or pg_collection.dp_cp
     dp_group = pg_collection.dp_gtp_remat or pg_collection.dp
@@ -1194,12 +1197,8 @@ def get_batch_on_this_rank_for_sequence_packing(
                 raise ValueError("Static packed hybrid batches require one physical CP layout")
             tokens, labels, loss_mask, attention_mask, positions, packed, padding_mask = values
             batch = dict(
-                tokens=tokens,
-                labels=labels,
-                loss_mask=loss_mask,
-                attention_mask=attention_mask,
-                position_ids=positions,
-                padding_mask=padding_mask,
+                tokens=tokens, labels=labels, loss_mask=loss_mask,
+                attention_mask=attention_mask, position_ids=positions, padding_mask=padding_mask,
                 cu_seqlens=packed.cu_seqlens_q.unsqueeze(0),
                 cu_seqlens_padded=packed.cu_seqlens_q_padded.unsqueeze(0),
             )
@@ -1450,9 +1449,7 @@ def get_batch_on_this_rank_for_sequence_packing(
     if return_context_parallel_batch:
         if config is None:
             raise ValueError("config is required when returning ContextParallelBatch")
-        runtime_cp_group = (
-            dynamic_cp_group_func(group_size=local_cp_size) if dynamic_cp else cp_group
-        )
+        runtime_cp_group = dynamic_cp_group_func(group_size=local_cp_size) if dynamic_cp else cp_group
         batch['dynamic_cp_group'] = runtime_cp_group if dynamic_cp else None
         # The CP batch sharders expect (1, num_seqs + 1) cu_seqlens, as returned by
         # flatten_batch_for_packed_sequences; the per-document sharder reads row 0.

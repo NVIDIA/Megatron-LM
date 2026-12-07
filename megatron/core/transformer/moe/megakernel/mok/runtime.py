@@ -87,7 +87,6 @@ class _MoKCallSpec(NamedTuple):
 
     @classmethod
     def pack(cls, schedule, activation):
-        """Flatten the native records and retain their tree specification."""
         # MoK exposes tensor-valued dataclasses. MXFP8 activation fields can be
         # (payload, scale) pairs. Preserve field order, views and the native record types.
         records = tuple(
@@ -98,7 +97,6 @@ class _MoKCallSpec(NamedTuple):
         return cls(type(schedule), type(activation), structure), tensors
 
     def unpack(self, tensors):
-        """Restore both native record types from the saved tensors."""
         schedule, activation = _pytree.tree_unflatten(tensors, self.structure)
         return self.schedule_type(*schedule), self.activation_type(*activation)
 
@@ -191,22 +189,24 @@ class _MoKAutograd(torch.autograd.Function):
         else:
             ctx.schedule = schedule
             ctx.forward_context = forward_context
-        if module.fsdp_sharded_weights:
-            # Autograd inputs already describe every weight edge. Resolve the actual
-            # values after the unit's backward gather, without pinning the forward bucket.
-            ctx.routed_weight_views = None
-            ctx.save_for_backward(x, router_weights, *call_tensors)
-        else:
-            ctx.routed_weight_views = native_views
-            ctx.save_for_backward(
-                x,
-                router_weights,
+        ctx.routed_weight_views = native_views
+        if getattr(module, "offload_moe_act", False):
+            from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+                FineGrainedActivationOffloadingInterface as off_interface,
+            )
+
+            for param_tensor in (
                 shared_output_gate_weight,
                 *routed_parameters,
                 shared_fc1,
                 shared_fc2,
-                *call_tensors,
-            )
+            ):
+                if param_tensor is not None:
+                    off_interface.mark_not_offload(param_tensor)
+        ctx.save_for_backward(
+            x, router_weights, shared_output_gate_weight, *routed_parameters, shared_fc1, shared_fc2,
+            *call_tensors,
+        )
         return output
 
     @staticmethod
@@ -218,17 +218,10 @@ class _MoKAutograd(torch.autograd.Function):
         num_routed_parameters = len(ctx.module.autograd_routed_parameters)
         # Three inputs, all routed weights and both shared weights precede the
         # optional MoK schedule and activation records.
-        if ctx.module.fsdp_sharded_weights:
-            call_start = 2
-            x, router_weights = saved[:call_start]
-            shared_output_gate_weight = ctx.module.shared_output_gate_weight
-            shared_fc1, shared_fc2 = ctx.module.shared_fc1_weight, ctx.module.shared_fc2_weight
-            fc1_weight_view, fc2_weight_view = ctx.module.quantized_routed_weights()
-        else:
-            call_start = num_routed_parameters + 5
-            x, router_weights, shared_output_gate_weight, *parameters = saved[:call_start]
-            shared_fc1, shared_fc2 = parameters[num_routed_parameters:]
-            fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
+        call_start = num_routed_parameters + 5
+        x, router_weights, shared_output_gate_weight, *parameters = saved[:call_start]
+        shared_fc1, shared_fc2 = parameters[num_routed_parameters:]
+        fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
         layout = ctx.module.virtual_layout
         owner_grads = None
         if layout is not None:
