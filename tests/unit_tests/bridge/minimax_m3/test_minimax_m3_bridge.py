@@ -385,6 +385,7 @@ class TestMiniMaxM3Bridge:
     def test_router_hook_preserves_float32_during_native_state_reload(self):
         router = TopKRouter.__new__(TopKRouter)
         torch.nn.Module.__init__(router)
+        router.qb_bias_space = "score"
         router.weight = torch.nn.Parameter(torch.empty(8, 64, dtype=torch.bfloat16))
         model = torch.nn.Module()
         model.router = router
@@ -399,6 +400,7 @@ class TestMiniMaxM3Bridge:
     def test_router_weight_survives_mixed_precision_wrapper(self):
         router = TopKRouter.__new__(TopKRouter)
         torch.nn.Module.__init__(router)
+        router.qb_bias_space = "score"
         router.weight = torch.nn.Parameter(torch.empty(8, 64, dtype=torch.bfloat16))
         model = torch.nn.Module()
         model.router = router

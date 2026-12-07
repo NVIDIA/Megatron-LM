@@ -18,6 +18,8 @@ from megatron.bridge.models.conversion.param_mapping import (
 from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
 from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
 from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
+from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
+from megatron.bridge.models.exaone.exaone_moe.exaone_moe_bridge import ExaoneMoeBridge
 from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge
 from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge
@@ -36,6 +38,7 @@ from megatron.bridge.models.nemotron_3.nemotron_3_bridge import Nemotron3Bridge
 from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLBridge
 from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
 from megatron.bridge.models.qwen.qwen3_bridge import Qwen3Bridge
+from megatron.bridge.models.qwen.qwen4_exp_bridge import Qwen4ExpBridge, Qwen4ExpTextBridge
 from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
 from megatron.bridge.models.sarvam import SarvamMLABridge, SarvamMoEBridge

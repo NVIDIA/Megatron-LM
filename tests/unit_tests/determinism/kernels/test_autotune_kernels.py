@@ -16,7 +16,10 @@ triton = pytest.importorskip("triton")
 import triton.language as tl
 from triton.runtime.autotuner import Autotuner
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU and Triton")
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU and Triton"),
+    pytest.mark.single_rank,
+]
 
 
 @pytest.fixture

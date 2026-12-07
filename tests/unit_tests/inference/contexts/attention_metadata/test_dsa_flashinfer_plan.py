@@ -504,7 +504,11 @@ def test_metadata_uses_one_group_and_key_bound_for_every_step(heads):
     for query_lengths, kv_lengths, decode_only in steps + [([1, 1], [5, context], True)]:
         rows = 4 if decode_only else 256
         metadata.update(
-            query_lengths, kv_lengths, padded_tokens=rows, padded_requests=4, decode_only=decode_only
+            query_lengths,
+            kv_lengths,
+            padded_tokens=rows,
+            padded_requests=4,
+            decode_only=decode_only,
         )
         metadata.transfer(block_table, non_blocking=False)
         plan = metadata.plan()

@@ -1551,7 +1551,9 @@ def test_eager_and_graphed_steps_use_the_same_union_core():
             inference_config=_inference_config(
                 dsa_backend="flashinfer",
                 block_size_tokens=256,
+                # A step can hold a whole prompt, as required without chunked prefill.
                 max_sequence_length=8192,
+                max_tokens=8192,
                 num_cuda_graphs=4,
                 cuda_graph_max_tokens=256,
             ),
