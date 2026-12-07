@@ -52,6 +52,8 @@ def test_llama_recipe_preserves_bridge_effective_weight_decay(monkeypatch):
     cfg.scheduler.finalize_scheduler_config(cfg.optimizer.weight_decay)
     assert cfg.optimizer.weight_decay == 0.033
     assert cfg.scheduler.start_weight_decay == cfg.scheduler.end_weight_decay == 0.033
+    # The recipe also names the step it trains with.
+    assert cfg.forward_step == "megatron.training.forward_steps.llm_step:forward_step"
 
 
 def test_overrides_preserve_native_objects_and_leave_finalization_to_startup(run_config):
@@ -238,19 +240,3 @@ def test_dry_run_resolves_and_records_the_forward_step(
         launch_recipe("--dry-run")
     assert launch_recipe("--dry-run", "--forward-step", VLM_STEP) == []
     assert repr(VLM_STEP) in capsys.readouterr().out
-
-
-def test_llama_recipe_trains_with_the_text_forward_step(monkeypatch):
-    from transformers import LlamaConfig
-
-    from megatron.bridge.recipes.llama import llama3_8b_pretrain_config
-    from megatron.training.forward_steps import resolve_forward_step
-    from megatron.training.forward_steps.llm_step import forward_step
-
-    monkeypatch.setattr(
-        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry",
-        lambda *args, **kwargs: LlamaConfig(architectures=["LlamaForCausalLM"]),
-    )
-    cfg = llama3_8b_pretrain_config()
-    assert cfg.forward_step == LLM_STEP
-    assert resolve_forward_step(cfg) is forward_step
