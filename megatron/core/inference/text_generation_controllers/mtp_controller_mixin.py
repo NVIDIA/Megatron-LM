@@ -96,6 +96,10 @@ def moe_runs_before_attention(module: torch.nn.Module) -> bool:
 class MTPControllerMixin:
     """MTP speculative-decoding paths for `TextGenerationController`."""
 
+    # MTP phases (serial MTP passes, real or dummy) issued since construction. Each phase runs
+    # the MTP layers' expert-parallel collectives, so EP peers must issue the same sequence.
+    _ep_mtp_passes: int = 0
+
     def _moe_dispatch_spans_ranks(self) -> bool:
         """Whether MoE token dispatch spans other ranks, which must then issue matching forwards.
 
@@ -714,6 +718,7 @@ class MTPControllerMixin:
     ) -> None:
         """Run the MTP phase with the main forward's execution state held across it."""
         context = self.inference_wrapped_model.inference_context
+        self._ep_mtp_passes += 1
         with context._mtp_forward_phase():
             self._compute_serial_mtp_and_sample_impl(base_position, token_row_indices)
 
@@ -1027,6 +1032,7 @@ class MTPControllerMixin:
             return
         if not self._moe_dispatch_spans_ranks():
             return
+        self._ep_mtp_passes += 1
 
         context = self.inference_wrapped_model.inference_context
         unwrapped_model = self._language_model

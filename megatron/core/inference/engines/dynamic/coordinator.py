@@ -134,6 +134,12 @@ class CoordinatorMixin:
     # Set only on the rank that spawns the coordinator process.
     inference_coordinator_process: Optional[multiprocessing.process.BaseProcess] = None
 
+    # Debug check (MCORE_INFERENCE_VALIDATE_EP_STEPS=1): every EP consensus round also compares the
+    # base forwards and MTP phases each peer issued since its engine loop started. They must match,
+    # because peers run one step's collectives per loop iteration. Set at engine loop start.
+    _validate_ep_steps: bool = False
+    _ep_passes_at_loop_start: tuple[int, int] = (0, 0)
+
     @internal_api
     async def start_listening_to_data_parallel_coordinator(
         self,
@@ -1118,20 +1124,40 @@ class CoordinatorMixin:
         # When all ranks receive the signal, global consensus will be -1 and we can process.
 
         if self.tp_ep_world_size > 1:
+            values = [local_work, consensus_val]
+            if self._validate_ep_steps:
+                base, mtp = self._ep_passes_since_loop_start()
+                # Max of the negated counts gives the minimum across peers.
+                values += [base, -base, mtp, -mtp]
             # Note that it is important to use a non-blocking asyncio-friendly all-reduce here.
             # The user may have other tasks running in the event loop that need to be serviced.
             # Do not using a torch.distributed blocking all-reduce here using nccl/gloo.
             # We have tried that and it blocks the event loop in megatron-rl.
-            global_work, global_consensus = (
-                await self.expert_parallel_zmq_communicator.all_reduce_max(
-                    local_work, consensus_val, async_op=(not self.use_synchronous_zmq_collectives)
-                )
+            reduced = await self.expert_parallel_zmq_communicator.all_reduce_max(
+                *values, async_op=(not self.use_synchronous_zmq_collectives)
             )
+            global_work, global_consensus = reduced[0], reduced[1]
+            if self._validate_ep_steps:
+                max_base, neg_min_base, max_mtp, neg_min_mtp = reduced[2:]
+                if max_base != -neg_min_base or max_mtp != -neg_min_mtp:
+                    raise RuntimeError(
+                        "Expert-parallel peers issued different forward passes since their "
+                        f"engine loops started: base forwards {-neg_min_base}..{max_base}, "
+                        f"MTP phases {-neg_min_mtp}..{max_mtp} (this rank: {base}, {mtp})"
+                    )
         else:
             global_work, global_consensus = local_work, consensus_val
 
         nvtx_range_pop("_ep_establish_consensus")
         return global_work, global_consensus == -1
+
+    def _ep_passes_since_loop_start(self) -> tuple[int, int]:
+        """Base forwards and MTP phases issued since the engine loop started."""
+        base_start, mtp_start = self._ep_passes_at_loop_start
+        return (
+            self.controller._ep_base_passes - base_start,
+            self.controller._ep_mtp_passes - mtp_start,
+        )
 
     async def _world_barrier(self):
         """World-wide ZMQ all-reduce barrier for global rank consensus.

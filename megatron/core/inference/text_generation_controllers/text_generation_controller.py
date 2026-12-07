@@ -294,6 +294,10 @@ class TextGenerationController(MTPControllerMixin):
     # it) for batched `torch.isin`. Empty => the model declares a single eos.
     extra_eos_token_id_set: frozenset = frozenset()
 
+    # Base forwards (real or dummy) issued since construction. Each runs the base model's
+    # expert-parallel collectives, so EP peers must issue the same sequence.
+    _ep_base_passes: int = 0
+
     # Inference consumes logits in fp32, so they are held and broadcast in fp32.
     # The LM head emits them in fp32 when it can; otherwise they are upcast out of the model.
     _logits_dtype: torch.dtype = torch.float32
@@ -955,6 +959,7 @@ class TextGenerationController(MTPControllerMixin):
             input_ids (Tensor): The input token IDs.
             position_ids (Tensor): The position IDs.
         """
+        self._ep_base_passes += 1
         context = self.inference_wrapped_model.inference_context
         token_capacity = self.model_config.inference_flashinfer_mxfp8_token_capacity
         decode_token_upper_bound = (
@@ -3238,14 +3243,13 @@ class TextGenerationController(MTPControllerMixin):
                     assert primer_launched, "Initial no-overlap step must launch a forward primer."
                     launched_decode_only = context.is_decode_only()
                     self._synchronize_async_sched_event(bookkeeping_done_event)
-            elif had_pending_forward and self._moe_dispatch_spans_ranks():
-                self._run_dummy_async_sched_base_step()
 
         decode_only = DecodeOnly(consumed=consumed_decode_only, launched=launched_decode_only)
         if not had_pending_forward:
             if active_request_count == 0:
                 # An admission callback may resolve queued work without adding
-                # anything that requires a model forward.
+                # anything that requires a model forward. The caller issues the
+                # step's expert-parallel dummy passes.
                 return DynamicBatchControllerStepResult(decode_only=decode_only)
             return DynamicBatchControllerStepResult(decode_only=decode_only, primer_only=True)
 
@@ -3640,6 +3644,10 @@ class TextGenerationController(MTPControllerMixin):
     ) -> DynamicBatchControllerStepResult:
         """Forward step the model and update the inference context.
 
+        Under expert parallelism, every call issues exactly one step's EP collectives (the MTP
+        phase, when enabled, and the base forward), whichever path the step takes. The engine
+        counts each call as one step on every EP peer, and idle peers run `dummy_forward` for it.
+
         Args:
             skip_bookkeeping (Optional[bool]): If true, skip context bookkeeping
                 on the legacy path.
@@ -3651,6 +3659,52 @@ class TextGenerationController(MTPControllerMixin):
         Returns:
             DynamicBatchControllerStepResult: One controller-step result.
         """
+        base_passes, mtp_passes = self._ep_base_passes, self._ep_mtp_passes
+        result = await self._generate_output_tokens_dynamic_batch_step(
+            skip_bookkeeping,
+            run_async_overlap=run_async_overlap,
+            schedule_waiting_requests=schedule_waiting_requests,
+            finalize_requests=finalize_requests,
+        )
+        self._complete_expert_parallel_step(
+            ran_base=self._ep_base_passes > base_passes, ran_mtp=self._ep_mtp_passes > mtp_passes
+        )
+        return result
+
+    def _complete_expert_parallel_step(self, *, ran_base: bool, ran_mtp: bool) -> None:
+        """Issue the dummy passes of a step that ended without its base forward.
+
+        A step can end with no live row before its forward: when it starts with no active
+        request, or when admission resolves its only work without adding a row (an imported
+        handoff that its transferred token already finishes, or a cancelled or failed import).
+        Its EP peers still run this step's collectives, so it must issue them too; otherwise
+        it falls one collective step behind, and the peers deadlock at the next consensus.
+
+        Args:
+            ran_base (bool): Whether the step issued its base forward.
+            ran_mtp (bool): Whether the step issued its MTP phase.
+        """
+        if ran_base or not self._moe_dispatch_spans_ranks():
+            return
+        context = self.inference_wrapped_model.inference_context
+        mtp_expected = self.num_speculative_tokens > 0 and self.num_mtp_depths > 0
+        if context.config.async_sched_mode == AsyncScheduleMode.ASYNC and (
+            ran_mtp or not mtp_expected
+        ):
+            # Async steps run the MTP phase before the base forward; only the latter is missing.
+            self._run_dummy_async_sched_base_step()
+        else:
+            self.dummy_forward()
+
+    async def _generate_output_tokens_dynamic_batch_step(
+        self,
+        skip_bookkeeping: Optional[bool] = False,
+        *,
+        run_async_overlap: bool = True,
+        schedule_waiting_requests: Optional[Callable[[], None]] = None,
+        finalize_requests: Optional[Callable[..., None]] = None,
+    ) -> DynamicBatchControllerStepResult:
+        """Run one controller step; see `async_generate_output_tokens_dynamic_batch`."""
         context = self.inference_wrapped_model.inference_context
         mode = context.config.async_sched_mode
 

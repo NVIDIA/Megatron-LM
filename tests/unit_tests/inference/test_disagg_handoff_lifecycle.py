@@ -2314,3 +2314,26 @@ def test_idle_expert_parallel_rank_keeps_amortized_consensus_dummy_forward(hando
     assert engine.step_calls == 1
     assert dummy_forward.call_count == 3
     assert engine.context.step_count == 3
+
+
+@pytest.mark.parametrize("peer_passes, error", [((5, 3), None), ((6, 3), "base forwards 5..6")])
+def test_ep_consensus_validates_peer_pass_counts(handoff_loop, peer_passes, error):
+    """With MCORE_INFERENCE_VALIDATE_EP_STEPS, consensus compares the peers' issued EP passes."""
+    engine = _CoordinatorLoopPrefillEngine(
+        ep_world_size=2, peer_work=0, iterations=0, dummy_forward=mock.Mock()
+    )
+    engine.controller = SimpleNamespace(_ep_base_passes=7, _ep_mtp_passes=4)
+    engine._validate_ep_steps = True
+    engine._ep_passes_at_loop_start = (2, 1)  # This rank issued 5 base forwards, 3 MTP phases.
+
+    async def all_reduce_max(*values, async_op):
+        peer = (1, 0, peer_passes[0], -peer_passes[0], peer_passes[1], -peer_passes[1])
+        return tuple(max(mine, theirs) for mine, theirs in zip(values, peer))
+
+    engine.expert_parallel_zmq_communicator = SimpleNamespace(all_reduce_max=all_reduce_max)
+    consensus = engine._ep_establish_consensus(0, signal_consensus=False)
+    if error is None:
+        assert handoff_loop.run_until_complete(consensus) == (1, False)
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            handoff_loop.run_until_complete(consensus)

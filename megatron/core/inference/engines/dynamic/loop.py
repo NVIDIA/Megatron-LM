@@ -5,6 +5,7 @@ import concurrent.futures
 import functools
 import gc
 import logging
+import os
 import warnings
 from datetime import datetime
 from enum import Enum, auto
@@ -749,6 +750,12 @@ class EngineLoopMixin:
         """
         self._loop = get_asyncio_loop(loop)
         self.use_coordinator = True
+        self._validate_ep_steps = os.environ.get("MCORE_INFERENCE_VALIDATE_EP_STEPS", "0") == "1"
+        if self._validate_ep_steps:
+            self._ep_passes_at_loop_start = (
+                self.controller._ep_base_passes,
+                self.controller._ep_mtp_passes,
+            )
 
         try:
             while True:

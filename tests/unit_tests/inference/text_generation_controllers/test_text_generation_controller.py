@@ -2044,17 +2044,85 @@ def test_async_sched_no_overlap_updates_before_admission(
     context.commit_sampled_tokens.assert_not_called()
 
 
-def test_async_sched_no_overlap_finishes_with_matching_ep_base_forward():
-    """A rank that resolves its last request still matches the peer base collective."""
-    context = _make_async_sched_context(total_request_count=1)
-    context.num_prefill_requests = 1
+def _make_ep2_step_controller(context, num_speculative_tokens=0):
+    """Async-scheduling controller whose MoE dispatch spans two EP ranks, dummy passes mocked."""
     model_config = SimpleNamespace(
         params_dtype=torch.float32,
         expert_model_parallel_size=2,
         num_moe_experts=4,
         moe_enable_routing_replay=False,
+        moe_pad_experts_for_cuda_graph_inference=False,
     )
     controller = _make_async_sched_controller(context, model_config)
+    controller.num_speculative_tokens = num_speculative_tokens
+    controller.num_mtp_depths = num_speculative_tokens
+    controller.dummy_forward = mock.Mock()
+    controller._run_dummy_async_sched_base_step = mock.Mock()
+    controller._run_async_sched_forward = mock.Mock()
+    return controller
+
+
+@pytest.mark.parametrize("num_speculative_tokens", [0, 2])
+@pytest.mark.parametrize(
+    "mode, run_async_overlap",
+    [
+        # No live row: admission resolves the step's only work (an imported handoff finished
+        # by its transferred token, or a cancelled or failed import) without adding a row.
+        (AsyncScheduleMode.ASYNC, False),
+        # No live row and the overlap ordering requested: the step returns before admission.
+        (AsyncScheduleMode.ASYNC, True),
+        (AsyncScheduleMode.LEGACY, None),
+    ],
+)
+def test_ep_step_without_a_live_row_issues_the_peer_step_passes(
+    mode, run_async_overlap, num_speculative_tokens
+):
+    """EP peers count every step call as one collective step, so a step that ends with no live
+    row before its forward runs the dummy passes; otherwise the rank falls one EP step behind
+    and the peers deadlock at the next consensus."""
+    context = _make_async_sched_context(total_request_count=0)
+    context.config.async_sched_mode = mode
+    controller = _make_ep2_step_controller(context, num_speculative_tokens)
+    controller._async_sched_forward = AsyncScheduleForwardState()
+    admit = mock.Mock()
+    kwargs = (
+        {}
+        if run_async_overlap is None
+        else {"run_async_overlap": run_async_overlap, "schedule_waiting_requests": admit}
+    )
+
+    asyncio.run(controller.async_generate_output_tokens_dynamic_batch(**kwargs))
+
+    assert admit.call_count == int(run_async_overlap is False)
+    controller._run_async_sched_forward.assert_not_called()
+    # Async steps run the MTP phase before the base forward; without MTP only the base one is
+    # missing. Legacy steps and MTP async steps miss both.
+    base_only = mode == AsyncScheduleMode.ASYNC and num_speculative_tokens == 0
+    assert controller._run_dummy_async_sched_base_step.call_count == int(base_only)
+    assert controller.dummy_forward.call_count == int(not base_only)
+
+
+def test_ep_step_without_expert_parallel_peers_issues_no_dummy_passes():
+    context = _make_async_sched_context(total_request_count=0)
+    controller = _make_ep2_step_controller(context, num_speculative_tokens=2)
+    controller.model_config.expert_model_parallel_size = 1
+    controller._async_sched_forward = AsyncScheduleForwardState()
+
+    asyncio.run(
+        controller.async_generate_output_tokens_dynamic_batch(
+            run_async_overlap=False, schedule_waiting_requests=mock.Mock()
+        )
+    )
+
+    controller.dummy_forward.assert_not_called()
+    controller._run_dummy_async_sched_base_step.assert_not_called()
+
+
+def test_async_sched_no_overlap_finishes_with_matching_ep_base_forward():
+    """A rank that resolves its last request still matches the peer base collective."""
+    context = _make_async_sched_context(total_request_count=1)
+    context.num_prefill_requests = 1
+    controller = _make_ep2_step_controller(context)
     controller._async_sched_forward = AsyncScheduleForwardState(is_valid=True)
     sampled_tokens = torch.tensor([1])
     sample_result = SimpleNamespace(
@@ -2088,15 +2156,16 @@ def test_async_sched_no_overlap_finishes_with_matching_ep_base_forward():
         return request_result
 
     controller._run_async_sched_update_requests = mock.Mock(side_effect=update_last_request)
-    controller._run_dummy_async_sched_base_step = mock.Mock()
-    controller._run_async_sched_forward = mock.Mock()
 
     result = asyncio.run(
-        controller._run_async_sched_step_no_overlap(schedule_waiting_requests=None)
+        controller.async_generate_output_tokens_dynamic_batch(
+            run_async_overlap=False, schedule_waiting_requests=None
+        )
     )
 
     assert result.output["finished_request_ids"].tolist() == [10]
     controller._run_dummy_async_sched_base_step.assert_called_once_with()
+    controller.dummy_forward.assert_not_called()
     controller._run_async_sched_forward.assert_not_called()
 
 
