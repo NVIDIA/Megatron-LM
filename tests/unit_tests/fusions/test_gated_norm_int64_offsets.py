@@ -41,7 +41,7 @@ CHECK_TOKENS = 64
 class RMSNorm(torch.nn.Module):
     """Stand-in for the GDN output norm: validate_gated_norm checks the class name and weight."""
 
-    def __init__(self, weight):
+    def __init__(self, weight) -> None:
         super().__init__()
         self.weight = torch.nn.Parameter(weight, requires_grad=False)
         self.eps = EPS
