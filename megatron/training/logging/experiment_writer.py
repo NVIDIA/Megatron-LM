@@ -9,6 +9,7 @@ and utils/{mlflow,comet}_utils.py (Apache-2.0). Independently implemented here.
 """
 
 import atexit
+import functools
 import logging
 import os
 import re
@@ -54,6 +55,7 @@ class ExperimentWriter:
         self._closed = False
         self._previous_excepthook = None
         self._failure_hook = None
+        self._atexit_finish = None
         # Environment defaults are resolved here, on a copy, instead of being stored in cfg.
         logger_cfg = cfg.logger.resolved()
         config = serialize_config_for_logging(cfg)
@@ -183,8 +185,11 @@ class ExperimentWriter:
         self._previous_excepthook = previous
         self._failure_hook = on_exception
         sys.excepthook = on_exception
-        # Only the training lifecycle can confirm successful completion.
-        atexit.register(self.finish, "KILLED")
+        # Only the training lifecycle can confirm successful completion. atexit runs
+        # handlers last-in-first-out, so this runs before W&B's own exit handler.
+        # Leave the W&B run to that handler so it is not marked failed here.
+        self._atexit_finish = functools.partial(self.finish, "KILLED", close_wandb=False)
+        atexit.register(self._atexit_finish)
 
     def log(self, metrics: dict[str, Any], step: int) -> None:
         """Log scalars to every enabled backend at the supplied training step."""
@@ -347,16 +352,20 @@ class ExperimentWriter:
             except Exception:
                 logger.warning("Failed to record loaded checkpoint in Comet", exc_info=True)
 
-    def finish(self, status: str = "FINISHED") -> None:
-        """Close owned runs once; leave externally managed MLflow runs open."""
+    def finish(self, status: str = "FINISHED", close_wandb: bool = True) -> None:
+        """Close owned runs once; leave externally managed MLflow runs open.
+
+        With ``close_wandb=False`` the W&B run is left to W&B's own exit handling.
+        """
         with self._finish_lock:
             if self._closed:
                 return
             self._closed = True
         if self._failure_hook is not None and sys.excepthook is self._failure_hook:
             sys.excepthook = self._previous_excepthook
-        atexit.unregister(self.finish)
-        if self.wandb is not None:
+        if self._atexit_finish is not None:
+            atexit.unregister(self._atexit_finish)
+        if self.wandb is not None and close_wandb:
             try:
                 self.wandb.finish(exit_code=0 if status == "FINISHED" else 1)
             except Exception:
