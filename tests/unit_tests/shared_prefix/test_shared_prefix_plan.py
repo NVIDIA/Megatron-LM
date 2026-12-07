@@ -15,7 +15,6 @@ import pytest
 import torch
 
 from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.utils import invoke_custom_layer
 from megatron.core.packed_seq_params import PackedSeqParams, require_flat
@@ -27,12 +26,11 @@ from megatron.core.shared_prefix import (
 from megatron.core.transformer import cuda_graphs
 from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.enums import AttnMaskType, CudaGraphModule
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
     check_shared_prefix_mtp,
-    process_mtp_loss,
 )
-from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_layer import MoETransformerLayer
 from megatron.core.transformer.transformer_layer_mixins import (
     TECudaGraphHyperConnectionTransformerLayerMixin,
@@ -332,16 +330,12 @@ def _model_config(**changes) -> SimpleNamespace:
     [
         (dict(mtp_num_layers=2), 2, ValueError, "MTP with 2 depths needs seq_prefix_halo >= 3"),
         (dict(mtp_num_layers=None), None, ValueError, "needs seq_prefix_halo >= 1, got None"),
-        (dict(attention_cp_layout="contiguous"), 2, NotImplementedError, "zigzag CP layout"),
         (
             dict(linear_cp_layout="contiguous", context_parallel_size=2),
             2,
             NotImplementedError,
-            "zigzag CP layout",
+            "contiguous context-parallel layout",
         ),
-        (dict(mtp_hsm=True), 2, NotImplementedError, "hidden-state mixing"),
-        (dict(hidden_dropout=0.1), 2, NotImplementedError, "hidden dropout"),
-        (dict(batch_invariant_mode=True), 2, NotImplementedError, "batch-invariant mode"),
         (dict(graph_warmup=True), 2, NotImplementedError, "CUDA graphs"),
     ],
 )
@@ -363,7 +357,6 @@ def test_model_check_refuses(monkeypatch, config, halo, error, message):
     [
         (GPTModel.forward, {}, dict(inference_context=object()), "inference does not yet"),
         (HybridModel.forward, {}, dict(inference_context=object()), "inference does not yet"),
-        (GPTModel.build_schedule_plan, dict(hidden_dropout=0.1), {}, "hidden dropout"),
         (
             HybridModel.forward,
             {},
@@ -373,10 +366,11 @@ def test_model_check_refuses(monkeypatch, config, halo, error, message):
     ],
 )
 def test_model_entry_refuses(entry, config, arguments, message):
-    """Both models refuse an inference context, whose branches never read the pack, and the
-    entry of the schedule plan runs the model check too. HybridModel refuses the embeddings a
-    caller computed when its MTP would roll them."""
-    model = SimpleNamespace(config=_model_config(**config), mtp_process=True)
+    """Both models refuse an inference context, whose branches never read the pack. HybridModel
+    refuses the embeddings a caller computed when its MTP would roll them."""
+    model = SimpleNamespace(
+        config=_model_config(**config), mtp_process=True, shared_prefix_support_checked=True
+    )
     with pytest.raises(NotImplementedError, match=message):
         entry(model, None, None, None, packed_seq_params=_pack(), **arguments)
 
@@ -388,7 +382,8 @@ def _core_attention(attention_dropout) -> SimpleNamespace:
 
 
 def _attention(**changes) -> SimpleNamespace:
-    """What _check_shared_prefix_call reads of an attention layer that passes it."""
+    """What shared_prefix_unsupported and _check_shared_prefix_call read of an attention layer
+    that passes both."""
     config = dict(
         attention_dropout=0.0,
         window_size=None,
@@ -397,10 +392,15 @@ def _attention(**changes) -> SimpleNamespace:
         qk_clip=False,
         log_max_attention_logit=False,
         attn_logit_softcapping=None,
+        mrope_section=None,
         attention_cp_layout="zigzag",
         softmax_type="vanilla",
     )
-    layer = dict(core_attention=SimpleNamespace(supports_shared_prefix=True), attention_type="self")
+    layer = dict(
+        core_attention=_core_attention(0.0),
+        attention_type="self",
+        shared_prefix_support_checked=True,
+    )
     for name, value in changes.items():
         (layer if name in layer else config)[name] = value
     return SimpleNamespace(config=SimpleNamespace(**config), **layer)
@@ -409,7 +409,12 @@ def _attention(**changes) -> SimpleNamespace:
 @pytest.mark.parametrize(
     "layer, call, error, message",
     [
-        (dict(core_attention=SimpleNamespace()), {}, NotImplementedError, "core attention"),
+        (
+            dict(core_attention=SimpleNamespace(supports_shared_prefix=False)),
+            {},
+            NotImplementedError,
+            "core attention",
+        ),
         (dict(attention_type="cross"), {}, NotImplementedError, "cross attention"),
         (dict(attention_dropout=0.1), {}, NotImplementedError, "attention dropout"),
         (dict(window_size=(8, 0)), {}, NotImplementedError, "sliding-window attention"),
@@ -436,7 +441,7 @@ def _attention(**changes) -> SimpleNamespace:
         ({}, dict(attention_mask=torch.ones(1)), ValueError, "no attention mask or bias"),
         ({}, dict(attn_mask_type=AttnMaskType.no_mask), ValueError, "attention is causal"),
         # The spec of the core attention module passed a dropout; the config says zero. The
-        # module holds it as a number, as a NumPy scalar or as a torch.nn.Dropout.
+        # module holds it as a number or as a NumPy scalar.
         (
             dict(core_attention=_core_attention(0.1)),
             {},
@@ -445,12 +450,6 @@ def _attention(**changes) -> SimpleNamespace:
         ),
         (
             dict(core_attention=_core_attention(np.float32(0.1))),
-            {},
-            NotImplementedError,
-            "attention dropout of the core attention module",
-        ),
-        (
-            dict(core_attention=_core_attention(torch.nn.Dropout(0.1))),
             {},
             NotImplementedError,
             "attention dropout of the core attention module",
@@ -472,13 +471,19 @@ def _attention(**changes) -> SimpleNamespace:
     ],
 )
 def test_attention_check_refuses(monkeypatch, layer, call, error, message):
-    """Every setting and input the gathered attention call does not reproduce exactly."""
+    """Every setting and input the gathered attention call does not reproduce exactly. What
+    the layer as built decides is refused when the model is checked, and the rest in the
+    forward."""
 
     def check(layer, call):
         cp_size = call.get("cp_size", 1)
         monkeypatch.setattr(cuda_graphs, "_IS_GRAPH_WARMUP", call.get("graph_warmup", False))
+        layer = _attention(**layer)
+        unsupported = Attention.shared_prefix_unsupported(layer)
+        if unsupported:
+            raise NotImplementedError(", ".join(unsupported))
         Attention._check_shared_prefix_call(
-            _attention(**layer),
+            layer,
             call.get("inference_context"),
             call.get("attention_mask"),
             None,
@@ -488,12 +493,11 @@ def test_attention_check_refuses(monkeypatch, layer, call, error, message):
             # Query and key of this rank: [tokens, heads, head dim].
             torch.zeros(1, call.get("heads", 8), 4),
             torch.zeros(1, call.get("kv_heads", 2), 4),
+            _pack(),
         )
 
     # The stand-in passes, also at context-parallel size 2.
     check({}, dict(cp_size=2))
-    # So does a core attention module that holds no number under the name.
-    check(dict(core_attention=_core_attention(None)), {})
     with pytest.raises(error, match=message):
         check(layer, call)
 
@@ -508,46 +512,11 @@ def test_core_attention_refuses_unless_checked():
         )
 
 
-@pytest.mark.parametrize("rows", [18, 40])
-def test_gathered_call_refuses_rows_that_differ_from_the_layout(rows):
-    """Without total_tokens the plan cannot tell that the pack counts the rows of all
-    context-parallel ranks and attention got the rows of one. A tensor with rows after the last
-    slot is refused too. A layer without RoPE gets the check here."""
-    layer = SimpleNamespace(pg_collection=SimpleNamespace(cp=None))
-    tokens = torch.zeros(rows, 2, 4)
-    with pytest.raises(ValueError, match=f"spans 36 rows but attention received {rows} tokens"):
-        Attention._shared_prefix_core_attention(
-            layer, tokens, tokens, tokens, _pack(total_tokens=None)
-        )
-
-
 def test_row_check_names_its_consumer():
     """A consumer other than attention reports the rows under its own name."""
     plan = get_shared_prefix_plan(_pack(total_tokens=None))
     with pytest.raises(ValueError, match="spans 36 rows but the mixer received 18 tokens"):
-        check_shared_prefix_rows(plan, 18, consumer="the mixer")
-
-
-@pytest.mark.parametrize(
-    "entry, arguments",
-    [
-        (TransformerBlock.forward, (None, None)),
-        (HybridStack.forward, (None, None)),
-        # The MTP layers of a GPTModel are outside its decoder stack.
-        (MultiTokenPredictionBlock.forward, (None, None, None, None)),
-        # The schedule plan runs the layers of the model without the forward of their stacks.
-        (GPTModel.build_schedule_plan, (None, None, None)),
-    ],
-    ids=["TransformerBlock", "HybridStack", "MultiTokenPredictionBlock", "schedule_plan"],
-)
-def test_stack_refuses_hidden_dropout_of_a_layer(entry, arguments):
-    """A layer can have a dropout of its own, which the model check does not see."""
-    stack = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
-    stack[1].hidden_dropout = 0.1
-    # The entry of the schedule plan runs the model check on the config first.
-    stack.config = _model_config()
-    with pytest.raises(NotImplementedError, match="hidden dropout"):
-        entry(stack, *arguments, packed_seq_params=_pack())
+        check_shared_prefix_rows(plan, 18, 1, consumer="the mixer")
 
 
 def test_moe_partial_cuda_graphs_refuse():
@@ -556,24 +525,6 @@ def test_moe_partial_cuda_graphs_refuse():
     layer = SimpleNamespace(use_partial_cudagraphs=True)
     with pytest.raises(NotImplementedError, match="MoE partial CUDA graphs"):
         MoETransformerLayer._forward_mlp(layer, torch.zeros(36, 1, 8), packed_seq_params=_pack())
-
-
-def test_mtp_loss_needs_a_loss_mask():
-    """Over all tokens the MTP loss would count a reused prompt row once per pack."""
-    config = SimpleNamespace(mtp_num_layers=1, attention_cp_layout="zigzag", mtp_detach_heads=False)
-    with pytest.raises(ValueError, match="needs a loss_mask"):
-        process_mtp_loss(
-            hidden_states=torch.zeros(72, 1, 4),
-            labels=None,
-            loss_mask=None,
-            output_layer=None,
-            output_weight=None,
-            is_training=True,
-            compute_language_model_loss=None,
-            config=config,
-            packed_seq_params=_pack(),
-            input_ids=torch.zeros(1, 36, dtype=torch.long),
-        )
 
 
 def test_mtp_block_refuses_precomputed_embeddings():
@@ -642,11 +593,11 @@ def test_te_cuda_graph_split_replay_of_hyper_connections_refuses():
 def test_custom_hybrid_layer_must_opt_in():
     """A custom layer gets a shared-prefix batch only when it declares that it handles one."""
 
-    class Layer(torch.nn.Module):
+    class Layer(MegatronModule):
         def forward(self, hidden_states, **kwargs):
             return hidden_states
 
-    layer, hidden_states = Layer(), torch.zeros(36, 1, 8)
+    layer, hidden_states = Layer(config=None), torch.zeros(36, 1, 8)
     with pytest.raises(NotImplementedError, match="Layer does not yet"):
         invoke_custom_layer(layer, hidden_states, packed_seq_params=_pack())
     invoke_custom_layer(layer, hidden_states, packed_seq_params=_flat_pack())

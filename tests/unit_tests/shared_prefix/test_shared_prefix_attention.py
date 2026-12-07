@@ -26,7 +26,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.shared_prefix import get_shared_prefix_plan, held_dropout
+from megatron.core.shared_prefix import get_shared_prefix_plan
 from megatron.core.transformer.attention import (
     Attention,
     CrossAttention,
@@ -479,7 +479,7 @@ def test_model_refuses_dropout_of_a_spec(edit_specs, holder, name, message):
         handle = build_model("gpt_mtp2", edit_specs=edit_specs)
         config = handle.model.config
         assert config.attention_dropout == 0 and config.hidden_dropout == 0
-        assert held_dropout(handle.model.get_submodule(holder), name) == 0.1
+        assert getattr(handle.model.get_submodule(holder), name) == 0.1
         _, _, shared_pack = build_batch("two_prompts", handle.vocab_size, handle.halo)
         with pytest.raises(NotImplementedError, match=message):
             run_pack(handle, shared_pack, backward=False)
