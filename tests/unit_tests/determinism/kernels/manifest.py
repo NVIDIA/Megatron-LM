@@ -1510,7 +1510,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     # ---------------------------------------------------------------- Qwen4-Exp (megatron.bridge)
     KernelEntry(
         name="qwen4_exp_grouped_rmsnorm",
-        sources=("megatron/bridge/models/qwen/modeling_qwen4_exp/norms.py",),
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/norms.py",),
         tests=(K + "test_qwen4_exp_kernels.py",),
         kind="triton",
         notes="Zero-centered RMSNorm of each residual stream, adapted from Megatron-LM PR #7553: "
@@ -1521,8 +1521,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="qwen4_exp_sparse_attention",
         sources=(
-            "megatron/bridge/models/qwen/modeling_qwen4_exp/qsa.py",
-            "megatron/bridge/models/qwen/modeling_qwen4_exp/qsa_selection.py",
+            "megatron/bridge/models/qwen/qwen4_exp/modeling/qsa.py",
+            "megatron/bridge/models/qwen/qwen4_exp/modeling/qsa_selection.py",
         ),
         tests=(K + "test_qwen4_exp_kernels.py",),
         kind="torch.compile",
@@ -1534,7 +1534,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="qwen4_exp_frozen_ep_ngram_lookup",
-        sources=("megatron/bridge/models/qwen/modeling_qwen4_exp/ep_ngram_embedding.py",),
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/ep_ngram_embedding.py",),
         kind="torch-op",
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",

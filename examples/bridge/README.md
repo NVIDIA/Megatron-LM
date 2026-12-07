@@ -3,12 +3,6 @@
 This directory provides Hugging Face import/export examples backed by
 `megatron.bridge` inside Megatron-LM. It does not include a second training loop.
 
-Relocated modules remain importable through their previous paths. For example,
-`megatron.bridge.models.nemotron_omni.nemotron_omni_bridge` and
-`megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge` resolve to the
-same module. New code should use the family layout. Legacy config targets and
-patches continue to refer to the same classes and module state.
-
 ## Supported models and scope
 
 The registered families are DeepSeek-V3 (including checkpoints that declare its architecture,
@@ -28,10 +22,8 @@ with that floor removed, the next-token predictions match.
 Super VL can also import/export its text-only projection with `--text-only`;
 Qwen VL does not support that projection.
 
-Nemotron text and Super VL implementations live under
-`megatron.bridge.models.nemotron.nemotron_3` and
-`megatron.bridge.models.nemotron.nemotron_3_5_super_vl`, respectively.
-The text conversion class is `Nemotron3Bridge`;
+Nemotron text and Super VL implementations live together under
+`megatron.bridge.models.nemotron.nemotron_3`. The text conversion class is `Nemotron3Bridge`;
 HF architecture/config identifiers retain their original names for compatibility.
 
 Native I/O supports builder-backed `torch_dist` model weights and MLM

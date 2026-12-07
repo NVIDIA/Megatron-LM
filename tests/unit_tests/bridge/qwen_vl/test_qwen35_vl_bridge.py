@@ -23,12 +23,12 @@ import torch
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import WeightConversionTask
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.qwen.qwen_vl.qwen35_vl_bridge import (
+from megatron.bridge.models.qwen.qwen35.qwen35_vl_bridge import (
     Qwen35VLBridge,
     Qwen35VLMoEBridge,
     _get_vision_mappings,
 )
-from megatron.bridge.models.qwen.qwen_vl.qwen35_vl_config import (
+from megatron.bridge.models.qwen.qwen35.qwen35_vl_config import (
     Qwen35VLModelConfig,
     Qwen35VLTransformerConfig,
 )

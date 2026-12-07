@@ -70,7 +70,7 @@ def _quantize_fp8_blocks(weight, block_size):
 
 
 def test_bridge_import_applies_scales_without_rescaling_custom_hook_results(monkeypatch):
-    from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge
+    from megatron.bridge.models.qwen.qwen35.qwen35_bridge import Qwen35Bridge
 
     bridge = Qwen35Bridge()
     bridge.hf_config = SimpleNamespace(quantization_config={"weight_block_size": [2, 2]})

@@ -39,10 +39,13 @@ from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_bridge impor
     Nemotron35SuperVLBridge,
 )
 from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
-from megatron.bridge.models.qwen.qwen3_bridge import Qwen3Bridge
-from megatron.bridge.models.qwen.qwen4_exp_bridge import Qwen4ExpBridge, Qwen4ExpTextBridge
-from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
-from megatron.bridge.models.qwen.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
+from megatron.bridge.models.qwen.qwen3.qwen3_bridge import Qwen3Bridge
+from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import (
+    Qwen4ExpBridge,
+    Qwen4ExpTextBridge,
+)
+from megatron.bridge.models.qwen.qwen35.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
+from megatron.bridge.models.qwen.qwen35.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
 from megatron.bridge.models.sarvam import SarvamMLABridge, SarvamMoEBridge
 
 # isort: split

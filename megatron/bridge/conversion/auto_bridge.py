@@ -65,16 +65,10 @@ from megatron.bridge.conversion.model_bridge import (
 )
 from megatron.bridge.conversion.model_builder import build_distributed_models
 from megatron.bridge.conversion.utils import get_causal_lm_class_name_via_auto_map
-from megatron.bridge.hf_pretrained.causal_lm import (
-    PreTrainedCausalLM,
-    _ConfigOnlyPretrainedShim,
-)
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM, _ConfigOnlyPretrainedShim
 from megatron.bridge.hf_pretrained.masked_lm import PreTrainedMaskedLM
 from megatron.bridge.hf_pretrained.safe_config_loader import safe_load_config_with_retry
-from megatron.bridge.hf_pretrained.state import (
-    SafeTensorsStateSource,
-    _existing_safetensors_files,
-)
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, _existing_safetensors_files
 from megatron.bridge.hf_pretrained.token_classification import PreTrainedTokenClassification
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
@@ -2445,7 +2439,7 @@ class AutoBridge(Generic[MegatronModelT]):
                         f"          ...\n\n"
                         f"For reference implementations, see:\n"
                         f"  • megatron/bridge/models/nemotron/nemotron_3/nemotron_3_bridge.py\n"
-                        f"  • megatron/bridge/models/qwen/qwen35_bridge.py"
+                        f"  • megatron/bridge/models/qwen/qwen35/qwen35_bridge.py"
                     ) from None
 
     def _get_model_instance(self, model: list[MegatronModelT]) -> MegatronModelT:

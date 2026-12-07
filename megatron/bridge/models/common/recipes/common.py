@@ -19,7 +19,7 @@
 
 import os
 
-from megatron.bridge.utils.recipe_utils import (
+from megatron.bridge.models.common.recipes.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
 )
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig

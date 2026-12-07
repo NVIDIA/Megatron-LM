@@ -31,7 +31,7 @@ from megatron.bridge.conversion.transformers_compat import rope_theta_from_hf
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
-from megatron.bridge.models.qwen.qwen3_bridge import Qwen3Bridge
+from megatron.bridge.models.qwen.qwen3.qwen3_bridge import Qwen3Bridge
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
