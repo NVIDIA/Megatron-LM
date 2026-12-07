@@ -145,6 +145,12 @@ MASTER_PORT=${MASTER_PORT:-29500}
 NUM_NODES=${NUM_NODES:-${SLURM_NNODES:-1}}
 GPUS_PER_NODE=${GPUS_PER_NODE:-8}
 NODE_RANK=${SLURM_NODEID:-${SLURM_NODEID:-0}}
+# Nodes can share the checkout. Keep their coverage inputs and combined files
+# separate so one node cannot consume or overwrite another node's results.
+export COVERAGE_FILE=${COVERAGE_FILE:-.coverage}
+if [[ "$NUM_NODES" -gt 1 ]]; then
+    COVERAGE_FILE="${COVERAGE_FILE}.node${NODE_RANK}"
+fi
 DISTRIBUTED_ARGS=(
     --nproc_per_node $GPUS_PER_NODE
     --nnodes $NUM_NODES
@@ -182,7 +188,7 @@ run_full_tests() {
         echo "Running prod test suite."
         CMD=$(echo uv run --no-sync python -m torch.distributed.run ${DISTRIBUTED_ARGS[@]} \
             -m coverage run \
-            --data-file=.coverage.unit_tests \
+            --data-file=${COVERAGE_FILE}.unit_tests \
             --source=megatron/core \
             -m pytest \
             -vs \
@@ -252,10 +258,17 @@ run_baseline_tests() {
     rm -f -- "$cache_root/summary.md"
     mkdir -p "$cache_root"
 
+    # Testmon pauses an outer `coverage run` tracer, so collect production
+    # coverage through pytest-cov, which Testmon forwards recorded lines to.
     run_testmon_phase baseline prod \
+        --cov=megatron/core --cov-config=pyproject.toml --cov-report= \
         -vs "${IGNORE_ARGS[@]}" -m "not experimental and ${MARKER_ARG}" "$target"
     run_testmon_phase baseline experimental \
         -vs --experimental "${IGNORE_ARGS[@]}" -m "experimental and ${MARKER_ARG}" "$target"
+    # Platforms may collect no production tests for a bucket.
+    if compgen -G '.coverage.unit_tests*' > /dev/null; then
+        coverage combine -q
+    fi
     write_testmon_summary "baseline produced"
 }
 
@@ -305,7 +318,7 @@ run_selected_phase() {
     if [[ "$phase" == "prod" ]]; then
         command+=(
             -m coverage run
-            --data-file=.coverage.unit_tests
+            --data-file=${COVERAGE_FILE}.unit_tests
             --source=megatron/core
             -m pytest
             -vs
@@ -369,14 +382,15 @@ run_enforced_tests() {
         run_selected_phase prod
         run_selected_phase experimental
     done
-    if ! compgen -G '.coverage.unit_tests*' > /dev/null; then
+    if ! compgen -G "${COVERAGE_FILE}.unit_tests*" > /dev/null; then
         # Keep the downstream coverage aggregation valid when Testmon selects
         # only experimental tests (or no tests) for this bucket.
         uv run --no-sync python -c '
+import os
 from pathlib import Path
 from coverage import CoverageData
 
-data = CoverageData(basename=".coverage.unit_tests")
+data = CoverageData(basename=os.environ["COVERAGE_FILE"] + ".unit_tests")
 data.add_lines({str(Path("megatron/core/__init__.py").resolve()): []})
 data.write()
 '

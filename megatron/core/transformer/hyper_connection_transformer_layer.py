@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -18,11 +19,23 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.cuda_graphs import is_graph_capturing
 from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.hyper_connection import (
+    HyperConnectionExecutionContext,
+    HyperConnectionResidualConnection,
+)
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.module import GraphableMegatronModule
+from megatron.core.transformer.residual_connection import (
+    ResidualBranchOutput,
+    ResidualConnection,
+    ResidualConnectionState,
+)
+from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
+from megatron.core.transformer.transformer_layer_mixins import (
+    TECudaGraphHyperConnectionTransformerLayerMixin,
+)
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import (
     deprecate_inference_params,
@@ -35,12 +48,18 @@ if TYPE_CHECKING:
     from megatron.core.tensor_parallel.random import MHCCheckpointManager
 
 
-class HyperConnectionTransformerLayer(TransformerLayer):
+class HyperConnectionTransformerLayer(
+    TECudaGraphHyperConnectionTransformerLayerMixin, TransformerLayer
+):
     """A transformer layer with Manifold-Constrained Hyper-Connections (mHC).
 
-    Extends TransformerLayer by adding hyper connection modules around self-attention
-    and MLP. The n-stream hidden states are aggregated before each sub-layer and
-    expanded back afterwards using learned mappings (H_pre, H_post, H_res).
+    Extends TransformerLayer by adding hyper connection modules around each active
+    self-attention or MLP branch. The n-stream hidden states are aggregated before each
+    branch and expanded back afterwards using learned mappings (H_pre, H_post, H_res).
+
+    Replay uses the shared residual-stream recompute contract, accepting
+    ``ResidualStreamRecomputeContext`` via ``residual_stream_recompute_context``.
+    The deprecated ``mhc_recompute_manager`` keyword is still converted to a context.
 
     Cross-attention hyper connection is not supported.
     """
@@ -58,7 +77,7 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         pp_layer_offset: Optional[int] = None,
         is_mtp_layer: bool = False,
         name: str | None = None,
-    ):
+    ) -> None:
         super().__init__(
             config=config,
             submodules=submodules,
@@ -77,26 +96,66 @@ class HyperConnectionTransformerLayer(TransformerLayer):
                 "hyper connections. Use IdentityOp for cross_attention_hyper_connection."
             )
 
-        assert submodules.self_attention_hyper_connection is not IdentityOp, (
-            "HyperConnectionTransformerLayer requires self_attention_hyper_connection. "
-            "Use TransformerLayer instead if hyper connections are not needed."
-        )
-        assert submodules.mlp_hyper_connection is not IdentityOp, (
-            "HyperConnectionTransformerLayer requires mlp_hyper_connection. "
-            "Use TransformerLayer instead if hyper connections are not needed."
-        )
+        has_attention, has_mlp = self._validate_residual_branch_layout()
+        if not has_attention and not has_mlp:
+            raise ValueError("HyperConnectionTransformerLayer requires an attention or MLP branch.")
 
-        self.self_attention_hyper_connection = build_module(
-            submodules.self_attention_hyper_connection,
-            config=self.config,
-            layer_number=self.layer_number,
-        )
+        for active, owner_spec, stage in (
+            (has_attention, submodules.self_attention_hyper_connection, "self-attention"),
+            (has_mlp, submodules.mlp_hyper_connection, "MLP"),
+        ):
+            if active and owner_spec is IdentityOp:
+                raise ValueError(f"The active {stage} branch requires a hyper connection module.")
+            if not active and owner_spec is not IdentityOp:
+                raise ValueError(
+                    f"The inactive {stage} branch requires an identity hyper connection."
+                )
 
-        self.mlp_hyper_connection = build_module(
-            submodules.mlp_hyper_connection, config=self.config, layer_number=self.layer_number
-        )
+        self.self_attention_hyper_connection = None
+        self.residual_read_self_attn = None
+        self.residual_write_self_attn = None
+        if has_attention:
+            self.self_attention_hyper_connection = build_module(
+                submodules.self_attention_hyper_connection,
+                config=self.config,
+                layer_number=self.layer_number,
+            )
+            self.residual_read_self_attn = HyperConnectionResidualConnection(
+                self.config, operation="read", use_input_residual=True
+            )
+            self.residual_write_self_attn = HyperConnectionResidualConnection(
+                self.config, operation="write"
+            )
 
-        self._mhc_recompute_manager = None
+        self.mlp_hyper_connection = None
+        self.residual_read_mlp = None
+        self.residual_write_mlp = None
+        if has_mlp:
+            self.mlp_hyper_connection = build_module(
+                submodules.mlp_hyper_connection, config=self.config, layer_number=self.layer_number
+            )
+            self.residual_read_mlp = HyperConnectionResidualConnection(
+                self.config, operation="read", use_input_residual=True
+            )
+            self.residual_write_mlp = HyperConnectionResidualConnection(
+                self.config, operation="write"
+            )
+
+        # The shared TransformerLayer schedule carries each read's input as its residual.
+        # The dedicated two-stage forward reads through the same adapters but carries the
+        # owner's residual view, as its split CUDA Graph replay does, so eager and replayed
+        # stages share the same BroadcastTensorFused residual gradient.
+
+        # mHC has always bypassed this legacy hook, which cannot carry residual state.
+        self._legacy_forward_post_mlp = None
+
+        # Replay state for the current public call only (set and cleared in __call__). Deferred
+        # local CUDA-graph capture bypasses __call__ after the block was finalized, so it sees
+        # None and runs mHC eagerly, like TE capture.
+        self._mhc_recompute_context: ResidualStreamRecomputeContext | None = None
+        # The mHC split and EP-overlap replay paths read the manager rather than the context.
+        # __call__ keeps it in sync; schedule-driven callers that bypass __call__ install it.
+        self._mhc_recompute_manager: Optional[MHCCheckpointManager] = None
         self._validate_mhc_recompute_attn_cuda_graph_split()
         if self.config.cuda_graph_impl == "local":
             if self.is_moe_layer and {
@@ -160,29 +219,85 @@ class HyperConnectionTransformerLayer(TransformerLayer):
                 "output arity."
             )
 
-    def get_layer_static_inputs(self, seq_length, micro_batch_size):
-        """Override to produce n-stream hidden_states of shape [s, b, n*C].
+    def __call__(self, *args, **kwargs):
+        # Remove the context from kwargs because CUDA graphs cannot accept its live manager.
+        # The residual and norm hooks read it from the layer while this call runs.
+        context = kwargs.pop("residual_stream_recompute_context", None)
+        legacy_manager = kwargs.pop("mhc_recompute_manager", None)
+        if legacy_manager is not None:
+            # Deprecated entry point: snapshot the manager's mutable block-end flag.
+            if context is not None:
+                raise ValueError(
+                    "Pass residual_stream_recompute_context or the deprecated "
+                    "mhc_recompute_manager, not both."
+                )
+            warnings.warn(
+                "HyperConnectionTransformerLayer's mhc_recompute_manager keyword is deprecated "
+                "and will be removed in a future release. Pass "
+                "residual_stream_recompute_context=ResidualStreamRecomputeContext(manager, "
+                "is_block_end) instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            context = ResidualStreamRecomputeContext(
+                legacy_manager, is_block_end=legacy_manager.is_last_layer_in_recompute_block
+            )
+        self._mhc_recompute_context = context
+        self._mhc_recompute_manager = context.manager if context is not None else None
+        try:
+            return super().__call__(*args, **kwargs)
+        finally:
+            self._mhc_recompute_context = None
+            self._mhc_recompute_manager = None
 
-        CUDA graph capture creates static buffers whose shapes are determined by
-        this method. The base class returns [s, b, C], but mHC layers operate on
-        n-stream hidden states of shape [s, b, n*C].
+    def _residual_recompute_context(
+        self, *, is_mlp: bool = False
+    ) -> ResidualStreamRecomputeContext | None:
+        """Only the last configured residual write preserves the layer's block-end flag."""
+        context = self._mhc_recompute_context
+        if context is None and self._mhc_recompute_manager is not None:
+            # Schedule-driven callers install the manager directly and bypass __call__.
+            manager = self._mhc_recompute_manager
+            context = ResidualStreamRecomputeContext(
+                manager, is_block_end=getattr(manager, "is_last_layer_in_recompute_block", False)
+            )
+        if context is None or self._is_last_residual_write(is_mlp=is_mlp):
+            return context
+        return ResidualStreamRecomputeContext(context.manager, is_block_end=False)
+
+    @property
+    def _is_single_stage(self) -> bool:
+        """Whether only one of the attention and MLP stages has a hyper connection."""
+        return self.self_attention_hyper_connection is None or self.mlp_hyper_connection is None
+
+    def _uses_residual_adapters(self, mhc_recompute_manager) -> bool:
+        """Whether a two-stage eager stage routes through the residual read/write adapters.
+
+        The adapters derive replay state from the manager installed for this layer call.
+        Schedule-driven callers that pass a different manager keep the direct owner calls.
         """
-        static_inputs = super().get_layer_static_inputs(seq_length, micro_batch_size)
+        return mhc_recompute_manager is getattr(self, "_mhc_recompute_manager", None)
+
+    def supports_two_stage_attention(self) -> bool:
+        """mHC layers run only through ``__call__``, where their replay state enters.
+
+        The split two-stage entry points bypass it, so attention-only mHC layers must not
+        advertise them (for example, to Shortcut MoE grouping).
+        """
+        return False
+
+    def get_layer_static_inputs(self, seq_length, micro_batch_size):
+        """Use hidden-size graph inputs for the attention-only mHC split.
+
+        The mixin produces n-stream hidden_states of shape [s, b, n*C]. The split's captured
+        callable begins at the attention consumer, after the eager mHC producer has reduced
+        the n streams to one hidden-size tensor, so it keeps the base layer's static inputs.
+        """
         if self._uses_mhc_recompute_attn_cuda_graph_split():
-            # The captured callable begins at the attention consumer, after the
-            # eager mHC producer has reduced n streams to one hidden-size tensor.
-            return static_inputs
-
-        hs = static_inputs["hidden_states"]
-        n = self.config.num_residual_streams
-        static_inputs["hidden_states"] = torch.ones(
-            (hs.shape[0], hs.shape[1], n * self.config.hidden_size),
-            dtype=hs.dtype,
-            requires_grad=hs.requires_grad,
-            device=hs.device,
-        )
-
-        return static_inputs
+            return super(
+                TECudaGraphHyperConnectionTransformerLayerMixin, self
+            ).get_layer_static_inputs(seq_length, micro_batch_size)
+        return super().get_layer_static_inputs(seq_length, micro_batch_size)
 
     def create_mcore_cudagraph_manager(self, config):
         """Create only CUDA graph managers compatible with this mHC layer."""
@@ -194,21 +309,25 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         if self.is_moe_layer:
             # Whole-layer and MLP-scope graphs would capture dynamic MoE dispatch. Mixed
             # models may still request MLP graphs globally, so leave only this MoE layer eager.
-            if not config.cuda_graph_modules or (
-                CudaGraphModule.mlp in config.cuda_graph_modules
-                and CudaGraphModule.attn not in config.cuda_graph_modules
+            # An MLP-only MoE layer has no attention branch for an attn scope to graph, and
+            # the base MLP branch would reject it.
+            if (
+                not config.cuda_graph_modules
+                or (
+                    CudaGraphModule.mlp in config.cuda_graph_modules
+                    and CudaGraphModule.attn not in config.cuda_graph_modules
+                )
+                or isinstance(self.self_attention, IdentityOp)
             ):
                 return
 
         super().create_mcore_cudagraph_manager(config)
 
     def _get_submodules_under_cudagraphs(self):
-        """Override to include hyper connection modules.
+        """Add the mHC split and MoE-scope hooks to the mixin's hyper connection modules.
 
-        The base TransformerLayer._get_submodules_under_cudagraphs does not include
-        self_attention_hyper_connection / mlp_hyper_connection. Their learnable
-        parameters (mapping_proj, alpha_*, bias) need manual pre-forward hooks
-        during CUDA graph replay so that parameter all-gathers are triggered.
+        Hyper connection parameters (mapping_proj, alpha_*, bias) need manual pre-forward
+        hooks during CUDA graph replay so that parameter all-gathers are triggered.
         """
         if self._uses_mhc_recompute_attn_cuda_graph_split():
             # mHC pre/post run eagerly and therefore receive ordinary hooks.
@@ -217,17 +336,12 @@ class HyperConnectionTransformerLayer(TransformerLayer):
             return [self.input_layernorm, self.self_attention]
 
         submodules = super()._get_submodules_under_cudagraphs()
-
-        if not self.config.cuda_graph_modules:
-            return submodules
-
-        if CudaGraphModule.attn in self.config.cuda_graph_modules:
-            submodules.append(self.self_attention_hyper_connection)
-        if (not self.is_moe_layer and CudaGraphModule.mlp in self.config.cuda_graph_modules) or (
+        # The moe and moe_router graphs also capture the MLP hyper connection.
+        if (
             self.is_moe_layer
-            and (
-                CudaGraphModule.moe in self.config.cuda_graph_modules
-                or CudaGraphModule.moe_router in self.config.cuda_graph_modules
+            and self.mlp_hyper_connection is not None
+            and {CudaGraphModule.moe, CudaGraphModule.moe_router}.intersection(
+                self.config.cuda_graph_modules
             )
         ):
             submodules.append(self.mlp_hyper_connection)
@@ -237,6 +351,12 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         """Forward pass with MHC recompute manager support."""
         kwargs.pop("dynamic_inference_decode_only", None)
         kwargs.pop("_called_from_hybrid_mhc_wrapper", None)
+
+        if self._is_single_stage:
+            # A single-stage layer has no fused attention+MLP mHC path. Run the inherited
+            # forward: its residual read/write hooks apply the active stage's hyper
+            # connection and leave the inactive identity stage untouched.
+            return super().forward(*args, _called_from_hybrid_mhc_wrapper=True, **kwargs)
 
         mhc_recompute_manager = getattr(self, '_mhc_recompute_manager', None)
 
@@ -316,7 +436,7 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         if not self._uses_mhc_recompute_attn_cuda_graph_split():
             return super()._te_cuda_graph_capture(*args, **kwargs)
 
-        self._reconstruct_packed_seq_params_from_kwargs(kwargs)
+        self._reconstruct_packed_graph_inputs(kwargs)
         return self._forward_mhc_attention_cuda_graph_consumer(*args, **kwargs)
 
     def _forward_mhc_attention_post_cuda_graph(
@@ -387,13 +507,43 @@ class HyperConnectionTransformerLayer(TransformerLayer):
     ):
         """Forward attention with hyper connection pre/post processing on self-attention."""
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        if self._is_single_stage:
+            # The inherited forward dispatches here; keep it on the inherited schedule.
+            return super()._forward_attention(
+                hidden_states,
+                attention_mask=attention_mask,
+                context=context,
+                context_mask=context_mask,
+                rotary_pos_emb=rotary_pos_emb,
+                rotary_pos_cos=rotary_pos_cos,
+                rotary_pos_sin=rotary_pos_sin,
+                rotary_pos_cos_sin=rotary_pos_cos_sin,
+                attention_bias=attention_bias,
+                inference_context=inference_context,
+                packed_seq_params=packed_seq_params,
+                sequence_len_offset=sequence_len_offset,
+                padding_mask=padding_mask,
+                input_ids=input_ids,
+            )
 
         nvtx_range_push(suffix="self_attention_hyper_connection")
-        hidden_states, self_attn_h_res, self_attn_hc_h_post, residual = (
-            self.self_attention_hyper_connection(
-                hidden_states, mhc_recompute_manager=mhc_recompute_manager, return_residual=True
+        use_residual_adapters = self._uses_residual_adapters(mhc_recompute_manager)
+        if use_residual_adapters:
+            hidden_states, (residual, self_attn_h_res, self_attn_hc_h_post) = (
+                self._read_residual_connection(
+                    self.residual_read_self_attn,
+                    hidden_states,
+                    is_mlp=False,
+                    recompute_context=None,
+                    owner_residual_view=True,
+                )
             )
-        )
+        else:
+            hidden_states, self_attn_h_res, self_attn_hc_h_post, residual = (
+                self.self_attention_hyper_connection(
+                    hidden_states, mhc_recompute_manager=mhc_recompute_manager, return_residual=True
+                )
+            )
         nvtx_range_pop(suffix="self_attention_hyper_connection")
 
         # Optional Input Layer norm
@@ -440,16 +590,25 @@ class HyperConnectionTransformerLayer(TransformerLayer):
 
         nvtx_range_push(suffix="self_attention_fused_h_res_h_post_bda")
         with self.bias_dropout_add_exec_handler():
-            hidden_states = self.self_attention_hyper_connection.fused_h_res_h_post_bda(
-                self_attn_h_res,
-                residual,
-                self_attn_hc_h_post,
-                attention_output_with_bias,
-                self.hidden_dropout,
-                self.training,
-                self.config.bias_dropout_fusion,
-                mhc_recompute_manager,
-            )
+            if use_residual_adapters:
+                hidden_states = self._write_residual_connection(
+                    self.residual_write_self_attn,
+                    attention_output_with_bias,
+                    (residual, self_attn_h_res, self_attn_hc_h_post),
+                    is_mlp=False,
+                    recompute_context=None,
+                )
+            else:
+                hidden_states = self.self_attention_hyper_connection.fused_h_res_h_post_bda(
+                    self_attn_h_res,
+                    residual,
+                    self_attn_hc_h_post,
+                    attention_output_with_bias,
+                    self.hidden_dropout,
+                    self.training,
+                    self.config.bias_dropout_fusion,
+                    mhc_recompute_manager,
+                )
         nvtx_range_pop(suffix="self_attention_fused_h_res_h_post_bda")
 
         hidden_states = attn_norm_manager.group_offload(hidden_states)
@@ -485,16 +644,42 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         mhc_recompute_manager: Optional['MHCCheckpointManager'] = None,
     ):
         """Forward MLP with hyper connection pre/post processing."""
-        is_last_in_recompute_block = bool(
-            mhc_recompute_manager is not None
-            and getattr(mhc_recompute_manager, "is_last_layer_in_recompute_block", False)
-        )
+        if self._is_single_stage:
+            # The inherited forward dispatches here; keep it on the inherited schedule.
+            return super()._forward_mlp(
+                hidden_states,
+                inference_context,
+                padding_mask=padding_mask,
+                packed_seq_params=packed_seq_params,
+                input_ids=input_ids,
+            )
+        recompute_context = getattr(self, "_mhc_recompute_context", None)
+        if recompute_context is not None and recompute_context.manager is mhc_recompute_manager:
+            # TransformerBlock carries the block-end flag on the residual-stream recompute
+            # context and no longer sets it on the shared manager.
+            is_last_in_recompute_block = recompute_context.is_block_end
+        else:
+            # Schedule-driven callers bypass __call__ and set the manager's flag directly.
+            is_last_in_recompute_block = bool(
+                mhc_recompute_manager is not None
+                and getattr(mhc_recompute_manager, "is_last_layer_in_recompute_block", False)
+            )
         mhc_mlp_bda_manager = None if is_last_in_recompute_block else mhc_recompute_manager
 
         nvtx_range_push(suffix="mlp_hyper_connection")
-        hidden_states, mlp_h_res, mlp_hc_h_post, residual = self.mlp_hyper_connection(
-            hidden_states, mhc_recompute_manager=mhc_recompute_manager, return_residual=True
-        )
+        use_residual_adapters = self._uses_residual_adapters(mhc_recompute_manager)
+        if use_residual_adapters:
+            hidden_states, (residual, mlp_h_res, mlp_hc_h_post) = self._read_residual_connection(
+                self.residual_read_mlp,
+                hidden_states,
+                is_mlp=True,
+                recompute_context=None,
+                owner_residual_view=True,
+            )
+        else:
+            hidden_states, mlp_h_res, mlp_hc_h_post, residual = self.mlp_hyper_connection(
+                hidden_states, mhc_recompute_manager=mhc_recompute_manager, return_residual=True
+            )
         nvtx_range_pop(suffix="mlp_hyper_connection")
         # mHC aggregation upcasts the single-stream MLP input to fp32 for numerical
         # stability of the mixing weights, and that fp32 propagates through the residual
@@ -560,7 +745,12 @@ class HyperConnectionTransformerLayer(TransformerLayer):
             return list(mlp_output_with_bias) + [mlp_hc_h_post, mlp_h_res, residual]
 
         return self._forward_post_mlp_with_fused_hyper_connection(
-            mlp_output_with_bias, mlp_h_res, residual, mlp_hc_h_post, mhc_mlp_bda_manager
+            mlp_output_with_bias,
+            mlp_h_res,
+            residual,
+            mlp_hc_h_post,
+            mhc_mlp_bda_manager,
+            use_residual_adapter=use_residual_adapters,
         )
 
     def _forward_mhc_mlp_post_core(
@@ -607,6 +797,8 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         residual,
         mlp_hc_h_post,
         mhc_mlp_bda_recompute_manager: Optional['MHCCheckpointManager'] = None,
+        *,
+        use_residual_adapter: bool = False,
     ):
         """
         Perform operations after the MLP computation with fused hyper connection kernel.
@@ -619,6 +811,8 @@ class HyperConnectionTransformerLayer(TransformerLayer):
             residual (Tensor): [s, b, n*C] - original residual (n-stream hidden states).
             mlp_hc_h_post (Tensor): [s, b, n] - expansion weights from hyper connection.
             mhc_recompute_manager: Optional MHCCheckpointManager for checkpoint management.
+            use_residual_adapter (bool): Write through ``residual_write_mlp`` so the shared
+                residual-stream replay contract observes this stage.
 
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
@@ -630,9 +824,25 @@ class HyperConnectionTransformerLayer(TransformerLayer):
                 mlp_output_with_bias[0]
             )
 
-        hidden_states = self._forward_mhc_mlp_post_core(
-            mlp_output_with_bias, mlp_h_res, residual, mlp_hc_h_post, mhc_mlp_bda_recompute_manager
-        )
+        if use_residual_adapter:
+            nvtx_range_push(suffix="mlp_fused_h_res_h_post_bda")
+            with self.bias_dropout_add_exec_handler():
+                hidden_states = self._write_residual_connection(
+                    self.residual_write_mlp,
+                    mlp_output_with_bias,
+                    (residual, mlp_h_res, mlp_hc_h_post),
+                    is_mlp=True,
+                    recompute_context=None,
+                )
+            nvtx_range_pop(suffix="mlp_fused_h_res_h_post_bda")
+        else:
+            hidden_states = self._forward_mhc_mlp_post_core(
+                mlp_output_with_bias,
+                mlp_h_res,
+                residual,
+                mlp_hc_h_post,
+                mhc_mlp_bda_recompute_manager,
+            )
 
         hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
 
@@ -653,14 +863,18 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         assert (
             kwargs.get("inference_context") is None
         ), "mHC attention-only TE CUDA Graphs do not support inference_context"
-        if self.config.delay_offload_until_cuda_graph:
-            self.off_interface.enter_replay()
+        off_interface = self.get_offload_interface()
+        delay_offload_until_cuda_graph = (
+            off_interface is not None and self.config.delay_offload_until_cuda_graph
+        )
+        if delay_offload_until_cuda_graph:
+            off_interface.enter_replay()
         try:
             return self._te_cuda_graph_replay_impl(args, kwargs, None)
         finally:
             self._te_cuda_graph_route_replay_state = None
-            if self.config.delay_offload_until_cuda_graph:
-                self.off_interface.exit_replay()
+            if delay_offload_until_cuda_graph:
+                off_interface.exit_replay()
 
     def _replay_mhc_attention_consumer(self, args, kwargs, context):
         """Eager mHC aggregate -> captured attention replay -> eager post-BDA.
@@ -732,18 +946,17 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         )
         nvtx_range_pop(suffix="self_attention_hyper_connection")
 
-        cuda_graph_output = GraphableMegatronModule._te_cuda_graph_replay(
-            self, aggregated, **graph_kwargs
-        )
+        cuda_graph_output = self._te_cuda_graph_replay_graph(aggregated, **graph_kwargs)
 
         # Flush delayed offload groups from previous layers after graph replay, as
-        # TransformerLayer._te_cuda_graph_replay_impl does. The split returns out of
+        # TECudaGraphMixin._te_cuda_graph_replay does. The split returns out of
         # that method before reaching its flush and exit_replay() only clears the
         # _in_replay flag, so without this the queued groups never run and reset()
         # drops them at the end of the iteration. This is the shared head of both
         # split variants, so one call covers them.
-        if self.config.delay_offload_until_cuda_graph:
-            self.off_interface.flush_delayed_groups()
+        off_interface = self.get_offload_interface()
+        if off_interface is not None and self.config.delay_offload_until_cuda_graph:
+            off_interface.flush_delayed_groups()
 
         if isinstance(cuda_graph_output, torch.Tensor):
             cuda_graph_output = (cuda_graph_output,)
@@ -853,37 +1066,39 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         return (residual, local_tokens, probs, shared_expert_output, mlp_h_res, mlp_hc_h_post)
 
     def _te_cuda_graph_replay_impl(self, args, kwargs, context):
-        """Implementation of _te_cuda_graph_replay with hyper connection support.
+        """Replay the attention-only mHC split between eager mHC pre/post operations.
 
         The caller owns the delay_offload_until_cuda_graph lifecycle
-        (enter_replay/exit_replay), including on the attention-only split path.
+        (enter_replay/exit_replay). Other scopes replay through the mixin's prepare/finish
+        steps, with this layer's mHC continuation in ``_te_cuda_graph_finish_replay``.
+        """
+        if not self._uses_mhc_recompute_attn_cuda_graph_split():
+            raise RuntimeError(
+                "_te_cuda_graph_replay_impl replays only the mHC attention-only graph split."
+            )
+        if self.config.overlap_moe_expert_parallel_comm:
+            return self._te_cuda_graph_replay_mhc_attention_split_overlap(args, kwargs, context)
+        return self._te_cuda_graph_replay_mhc_attention_split(args, kwargs, context)
+
+    def _te_cuda_graph_finish_replay(
+        self,
+        cuda_graph_output,
+        *,
+        context: Optional[Tensor] = None,
+        graph_has_context: bool = False,
+        padding_mask: Optional[Tensor] = None,
+        input_ids: Optional[Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ):
+        """Finish the eager layer stages after replay, with hyper connection support.
 
         During MoE partial CUDA graph capture, the graph outputs include HC state
         (mlp_hc_h_post, mlp_h_res) in addition to the base class outputs. This method
         extracts the HC state and uses it for post-processing after resuming the MoE forward.
+        TECudaGraphMixin._te_cuda_graph_replay has already flushed delayed offload groups.
         """
-        if self._uses_mhc_recompute_attn_cuda_graph_split():
-            if self.config.overlap_moe_expert_parallel_comm:
-                return self._te_cuda_graph_replay_mhc_attention_split_overlap(args, kwargs, context)
-            return self._te_cuda_graph_replay_mhc_attention_split(args, kwargs, context)
-
-        # Read, do not pop: on THD, padding_mask IS a capture-time kwarg
-        # (get_layer_static_inputs adds it whenever _is_thd_cuda_graph()), and
-        # TE's replay raises TypeError for any captured kwarg that is missing.
-        # On SBHD it is simply not in the graph's kwargs_keys, and TE reads only
-        # the keys it captured -- extra kwargs are ignored, so leaving it in
-        # kwargs is safe on both layouts. The routing tail below consumes it.
-        padding_mask = kwargs.get("padding_mask", None)
-
-        cuda_graph_output = list(
-            GraphableMegatronModule._te_cuda_graph_replay(self, *args, **kwargs)
-        )
-
-        # Flush delayed offload groups from previous layers after graph replay.
-        if self.config.delay_offload_until_cuda_graph:
-            self.off_interface.flush_delayed_groups()
-
-        if kwargs.get('context') is not None:
+        cuda_graph_output = list(cuda_graph_output)
+        if graph_has_context:
             context = cuda_graph_output.pop()
 
         if (
@@ -901,62 +1116,12 @@ class HyperConnectionTransformerLayer(TransformerLayer):
             mlp_h_res = cuda_graph_output.pop()
             mlp_hc_h_post = cuda_graph_output.pop()
 
-            shared_expert_output, routing_map = None, None
-            if (
-                self.config.moe_shared_expert_intermediate_size is not None
-                and not self.config.moe_shared_expert_overlap
-            ):
-                shared_expert_output = cuda_graph_output.pop()
-
-            if CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules:
-                (hidden_states, probs), attr_outputs = (
-                    cuda_graph_output[:2],
-                    cuda_graph_output[2:],
-                )
-                valid_cudagraph_attrs = self.mlp.token_dispatcher.valid_cudagraph_attrs
-                assert len(attr_outputs) == len(
-                    valid_cudagraph_attrs
-                ), f"attr_outputs: {len(attr_outputs)} != {len(valid_cudagraph_attrs)}"
-                for i, attr_name in enumerate(valid_cudagraph_attrs):
-                    self.mlp.token_dispatcher.set_cudagraph_attr(attr_name, attr_outputs[i])
-            else:
-                assert len(cuda_graph_output) == 3, (
-                    "CUDA graph output should be [hidden_states, probs, routing_map], "
-                    f"but got {len(cuda_graph_output)} elements"
-                )
-                hidden_states, probs, routing_map = cuda_graph_output
-
-            # Resume the MoELayer forward pass from the end of the CUDA graph scope.
-            nvtx_range_push(suffix="mlp")
-            self.mlp.cudagraph_tensor_store.set(
-                hidden_states=hidden_states,
-                probs=probs,
-                routing_map=routing_map,
-                shared_expert_output=shared_expert_output,
+            mlp_output_with_bias = self.mlp._te_cuda_graph_resume(
+                cuda_graph_output, padding_mask, packed_seq_params=packed_seq_params
             )
-            # If EP overlap is enabled, remaining of mlp will be called as fine_grained_callables
-            # and should be skipped here.
             if self.config.overlap_moe_expert_parallel_comm:
-                probs, routing_map = self.mlp.route(hidden_states, padding_mask=padding_mask)
-                hidden_states, probs = self.mlp.preprocess(
-                    hidden_states,
-                    probs,
-                    routing_map,
-                    padding_mask,
-                    packed_seq_params=kwargs.get("packed_seq_params"),
-                )
-                nvtx_range_pop(suffix="mlp")
-                return (
-                    residual,
-                    hidden_states,
-                    probs,
-                    shared_expert_output,
-                    mlp_h_res,
-                    mlp_hc_h_post,
-                )
-            mlp_output_with_bias = self.mlp(hidden_states)
-            self.mlp.cudagraph_tensor_store.clear()
-            nvtx_range_pop(suffix="mlp")
+                # The EP-overlap schedule owns the remaining MoE work and the mHC tail.
+                return (residual, *mlp_output_with_bias, mlp_h_res, mlp_hc_h_post)
 
             # HC post-processing with fused h_res, h_post and BDA.
             recompute_pre_mlp_layernorm = self.recompute_pre_mlp_layernorm
@@ -1020,7 +1185,7 @@ class HyperConnectionTransformerLayer(TransformerLayer):
                     probs,
                     routing_map,
                     padding_mask,
-                    packed_seq_params=kwargs.get("packed_seq_params"),
+                    packed_seq_params=packed_seq_params,
                 )
                 return (
                     residual,
@@ -1034,64 +1199,21 @@ class HyperConnectionTransformerLayer(TransformerLayer):
             # Same threading as the dense split tail: the whole-attention capture
             # keeps the MLP-side mHC group eager, so it registers against the
             # manager __call__ stashed on the layer, and the router needs the
-            # padding_mask read above.
+            # replay padding_mask.
             output = self._forward_mlp(
                 *cuda_graph_output,
                 padding_mask=padding_mask,
-                input_ids=kwargs.get("input_ids", None),
-                packed_seq_params=kwargs.get("packed_seq_params", None),
+                input_ids=input_ids,
+                packed_seq_params=packed_seq_params,
                 mhc_recompute_manager=getattr(self, '_mhc_recompute_manager', None),
             )
         return output, context
 
     def _run_input_layernorm(self, hidden_states):
-        """HC input layernorm: hyper-connection pre-wrap + mHC-aware checkpoint.
-
-        Threads ``h_res`` and ``h_post`` (produced by the hyper-connection
-        pre-wrap) to ``_apply_self_attn_bda_step`` via the ``attn_state`` slot
-        in the return tuple. Also sets
-        ``self._input_layernorm_checkpoint_active`` for the post-self-attn
-        discard hook.
-
-        Returns ``(input_layernorm_output, residual, (h_res, h_post))`` where
-        ``residual`` is the n-stream hidden state captured before
-        aggregation — it flows to ``_apply_self_attn_bda_step`` via the base
-        skeleton's ``residual`` argument, and ``(h_res, h_post)`` flows via
-        ``attn_state``.
-        """
-        # Capture the n-stream residual BEFORE self_attention_hyper_connection
-        # aggregates n-stream -> single-stream. The fused bda kernel needs the
-        # original n-stream tensor.
-        residual = hidden_states
-
-        nvtx_range_push(suffix="self_attention_hyper_connection")
-        hidden_states, h_res, h_post, residual = self.self_attention_hyper_connection(
-            hidden_states, mhc_recompute_manager=self._mhc_recompute_manager, return_residual=True
+        """Use the shared attention schedule with the call's mHC norm manager."""
+        return super()._run_input_layernorm(
+            hidden_states, mhc_recompute_manager=self._mhc_recompute_manager
         )
-        nvtx_range_pop(suffix="self_attention_hyper_connection")
-
-        self.attn_norm_manager = self.off_interface(
-            self.offload_attn_norm, hidden_states, "attn_norm"
-        )
-        self._input_layernorm_checkpoint_active = self.recompute_input_layernorm or (
-            self._mhc_recompute_manager is not None and self.mhc_checkpoint_input_layernorm
-        )
-        if self._input_layernorm_checkpoint_active:
-            self.input_layernorm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
-                ckpt_manager=self._mhc_recompute_manager
-            )
-            with self.attn_norm_manager as hidden_states:
-                input_layernorm_output = self.input_layernorm_checkpoint.checkpoint(
-                    self.input_layernorm, hidden_states
-                )
-        else:
-            with self.attn_norm_manager as hidden_states:
-                input_layernorm_output = self.input_layernorm(hidden_states)
-
-        input_layernorm_output = self._reject_residual_returning_norm(
-            input_layernorm_output, "input_layernorm"
-        )
-        return input_layernorm_output, residual, (h_res, h_post)
 
     @staticmethod
     def _reject_residual_returning_norm(layernorm_output, norm_name):
@@ -1113,152 +1235,59 @@ class HyperConnectionTransformerLayer(TransformerLayer):
             )
         return layernorm_output
 
-    def _apply_self_attn_bda_step(self, attention_output_with_bias, residual, attn_state=()):
-        """HC fused bias-dropout-add: combines apply_h_res + apply_h_post + bda.
-
-        Unpacks ``h_res`` and ``h_post`` from ``attn_state`` (threaded by
-        ``_run_input_layernorm`` via the base skeleton). Keeps the base class's
-        default so base-class call sites that pass only two arguments fail with a
-        readable message rather than a TypeError.
-        """
-        if not attn_state:
-            raise ValueError(
-                "HyperConnectionTransformerLayer._apply_self_attn_bda_step requires the "
-                "(h_res, h_post) attn_state produced by _run_input_layernorm. It was called "
-                "through a base-class path that does not thread mHC intermediates."
-            )
-        h_res, h_post = attn_state
-        nvtx_range_push(suffix="self_attention_fused_h_res_h_post_bda")
-        with self.bias_dropout_add_exec_handler():
-            hidden_states = self.self_attention_hyper_connection.fused_h_res_h_post_bda(
-                h_res,
-                residual,
-                h_post,
-                attention_output_with_bias,
-                self.hidden_dropout,
-                self.training,
-                self.config.bias_dropout_fusion,
-                self._mhc_recompute_manager,
-            )
-        nvtx_range_pop(suffix="self_attention_fused_h_res_h_post_bda")
-        # HC omits forced_released_tensors — the n-stream residual is consumed
-        # by the fused kernel above, so the base class's "release residual after
-        # commit" trick doesn't apply.
-        hidden_states = self.attn_norm_manager.group_offload(hidden_states)
-        self.attn_norm_manager = None
-        return hidden_states
-
     def _pre_mlp_layernorm_and_residual(self, hidden_states):
-        """HC pre-mlp layernorm: hyper-connection pre-wrap + mHC-aware checkpoint.
-
-        Threads ``mlp_h_res`` and ``mlp_hc_h_post`` (produced by the
-        hyper-connection pre-wrap) to ``_apply_mlp_bda_step`` via the
-        ``mlp_state`` slot in the return tuple.
-
-        Returns ``(pre_mlp_layernorm_output, residual, (mlp_h_res, mlp_hc_h_post))``
-        where ``residual`` is the n-stream hidden state captured before
-        aggregation — it flows to ``_apply_mlp_bda_step`` via the base
-        skeleton's ``residual`` argument, and ``(mlp_h_res, mlp_hc_h_post)``
-        flows via ``mlp_state``.
-        """
-        # Capture the n-stream residual BEFORE mlp_hyper_connection
-        # aggregates n-stream -> single-stream. The fused bda kernel needs the
-        # original n-stream tensor.
-        residual = hidden_states
-
-        nvtx_range_push(suffix="mlp_hyper_connection")
-        hidden_states, mlp_h_res, mlp_hc_h_post, residual = self.mlp_hyper_connection(
-            hidden_states, mhc_recompute_manager=self._mhc_recompute_manager, return_residual=True
+        """Use the shared MLP schedule with the call's mHC norm manager."""
+        return super()._pre_mlp_layernorm_and_residual(
+            hidden_states, mhc_recompute_manager=self._mhc_recompute_manager
         )
-        nvtx_range_pop(suffix="mlp_hyper_connection")
 
-        self.mlp_norm_manager = self.off_interface(self.offload_mlp_norm, hidden_states, "mlp_norm")
-        checkpoint_pre_mlp_layernorm = self.recompute_pre_mlp_layernorm or (
-            self._mhc_recompute_manager is not None and self.mhc_checkpoint_pre_mlp_layernorm
-        )
-        if checkpoint_pre_mlp_layernorm:
-            self.pre_mlp_norm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
-                ckpt_manager=self._mhc_recompute_manager
-            )
-            with self.mlp_norm_manager as hidden_states:
-                pre_mlp_layernorm_output = self.pre_mlp_norm_checkpoint.checkpoint(
-                    self.pre_mlp_layernorm, hidden_states
-                )
-        else:
-            with self.mlp_norm_manager as hidden_states:
-                pre_mlp_layernorm_output = self.pre_mlp_layernorm(hidden_states)
-
-        pre_mlp_layernorm_output = self._reject_residual_returning_norm(
-            pre_mlp_layernorm_output, "pre_mlp_layernorm"
-        )
-        return pre_mlp_layernorm_output, residual, (mlp_h_res, mlp_hc_h_post)
-
-    def _apply_mlp_bda_step(self, mlp_output_with_bias, residual, mlp_state=()):
-        """HC fused bias-dropout-add for MLP: combines apply_h_res + apply_h_post + bda.
-
-        Unpacks ``mlp_h_res`` and ``mlp_hc_h_post`` from ``mlp_state`` (threaded
-        by ``_pre_mlp_layernorm_and_residual`` via the base skeleton). Computes the
-        per-call ``mhc_mlp_bda_manager`` from ``self._mhc_recompute_manager``:
-        the last layer of a recompute block does NOT pass the manager into the
-        fused-bda checkpoint — the block-end finalize hook handles its output
-        discard.
-
-        Keeps the base class's ``mlp_state`` default so base-class call sites that
-        pass only two arguments (``_te_cuda_graph_replay_impl``,
-        ``MoETransformerLayer._forward_mlp_postprocess``) fail with a readable
-        message rather than a TypeError.
-        """
-        if not mlp_state:
+    def _read_residual_connection(
+        self,
+        connection: ResidualConnection,
+        hidden_states: Tensor,
+        *,
+        is_mlp: bool,
+        recompute_context: ResidualStreamRecomputeContext | None,
+        owner_residual_view: bool = False,
+    ) -> tuple[Tensor, ResidualConnectionState]:
+        """Read through the current owner, preserving its activation dtype."""
+        if recompute_context is not None:
             raise ValueError(
-                "HyperConnectionTransformerLayer._apply_mlp_bda_step requires the "
-                "(h_res, h_post) mlp_state produced by _pre_mlp_layernorm_and_residual. It "
-                "was called through a base-class path that does not thread mHC intermediates."
+                "Pass the mHC recompute context through the layer call, not the base schedule."
             )
-        mlp_h_res, mlp_hc_h_post = mlp_state
-
-        is_last_in_recompute_block = bool(
-            self._mhc_recompute_manager is not None
-            and getattr(self._mhc_recompute_manager, "is_last_layer_in_recompute_block", False)
+        owner = self.mlp_hyper_connection if is_mlp else self.self_attention_hyper_connection
+        # Pass replay state to the adapter while preserving the shared schedule's
+        # existing mHC norm and offload behavior.
+        return apply_module(connection)(
+            hidden_states,
+            execution_context=HyperConnectionExecutionContext(
+                owner, owner_residual_view=owner_residual_view
+            ),
+            recompute_context=self._residual_recompute_context(is_mlp=is_mlp),
         )
-        mhc_mlp_bda_manager = None if is_last_in_recompute_block else self._mhc_recompute_manager
 
-        if self.recompute_pre_mlp_layernorm or (
-            mhc_mlp_bda_manager is not None and self.mhc_checkpoint_pre_mlp_layernorm
-        ):
-            self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(
-                mlp_output_with_bias[0]
+    def _write_residual_connection(
+        self,
+        connection: ResidualConnection,
+        branch_output: ResidualBranchOutput,
+        state: ResidualConnectionState,
+        *,
+        is_mlp: bool,
+        recompute_context: ResidualStreamRecomputeContext | None,
+    ) -> Tensor:
+        """Write through the current owner within the base BDA gradient scope."""
+        if recompute_context is not None:
+            raise ValueError(
+                "Pass the mHC recompute context through the layer call, not the base schedule."
             )
-
-        nvtx_range_push(suffix="mlp_fused_h_res_h_post_bda")
-        with self.bias_dropout_add_exec_handler():
-            hidden_states = self.mlp_hyper_connection.fused_h_res_h_post_bda(
-                mlp_h_res,
-                residual,
-                mlp_hc_h_post,
-                mlp_output_with_bias,
-                self.hidden_dropout,
-                self.training,
-                self.config.bias_dropout_fusion,
-                mhc_mlp_bda_manager,
-            )
-        nvtx_range_pop(suffix="mlp_fused_h_res_h_post_bda")
-
-        # HC omits forced_released_tensors — the n-stream residual is consumed
-        # by the fused kernel above, so the base class's "release residual after
-        # commit" trick doesn't apply.
-        if self.mlp_norm_manager is not None:
-            hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
-            self.mlp_norm_manager = None
-
-        output = make_viewless_tensor(
-            inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True
-        )
-        return output
-
-    def supports_two_stage_attention(self) -> bool:
-        """Expose the incoming split interface on its supported mHC configurations."""
-        return (
-            not self.config.fp32_residual_connection
-            and not self._uses_mhc_recompute_attn_cuda_graph_split()
-            and super().supports_two_stage_attention()
+        owner = self.mlp_hyper_connection if is_mlp else self.self_attention_hyper_connection
+        return apply_module(connection)(
+            branch_output,
+            state=state,
+            dropout_probability=self.hidden_dropout,
+            training=self.training,
+            execution_context=HyperConnectionExecutionContext(
+                owner, self.config.bias_dropout_fusion
+            ),
+            recompute_context=self._residual_recompute_context(is_mlp=is_mlp),
         )

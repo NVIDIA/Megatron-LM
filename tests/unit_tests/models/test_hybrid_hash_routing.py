@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from types import SimpleNamespace
+from contextlib import nullcontext
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -44,7 +45,7 @@ class RecordingTransformerLayer(TransformerLayer):
         if cuda_graph_impl == "local":
             self.cudagraph_manager = self._run_local_cuda_graph
         if cuda_graph_impl == "transformer_engine":
-            self.cuda_graphs = [object()]
+            self.te_cuda_graphs = [object()]
 
     def forward(self, hidden_states, **kwargs):
         self.calls.append(kwargs)
@@ -181,6 +182,7 @@ def make_stack(layers, **config_overrides):
         use_cpu_initialization=True,
         **config_overrides,
     )
+    submodules = HybridStackSubmodules(attention_layer=IdentityOp, mamba_layer=IdentityOp)
     pattern = ''.join(
         LayerSymbols.ATTENTION if isinstance(layer, TransformerLayer) else LayerSymbols.MAMBA
         for layer in layers
@@ -189,7 +191,7 @@ def make_stack(layers, **config_overrides):
     with mock.patch("megatron.core.models.hybrid.hybrid_block.build_module", side_effect=layers):
         return HybridStack(
             config=config,
-            submodules=HybridStackSubmodules(),
+            submodules=submodules,
             layer_config_list=validate_segment_layers(pattern, config),
             post_process=False,
             post_layer_norm=False,
@@ -229,7 +231,14 @@ def test_hybrid_stack_omits_input_ids_keyword_when_not_provided():
     assert 'input_ids' not in transformer_layer.calls[0]
 
 
-def test_hybrid_stack_full_recompute_preserves_ids_and_non_transformer_signature(monkeypatch):
+@pytest.mark.parametrize("recompute_method", ["uniform", "block"])
+@pytest.mark.parametrize(
+    "frequency, expected_validation",
+    [("always", [True, True]), ("once_per_microbatch", [True, False]), ("never", [False, False])],
+)
+def test_hybrid_stack_full_recompute_preserves_ids_and_non_transformer_signature(
+    monkeypatch, recompute_method, frequency, expected_validation
+):
     monkeypatch.setattr(
         tensor_parallel,
         "checkpoint",
@@ -238,12 +247,18 @@ def test_hybrid_stack_full_recompute_preserves_ids_and_non_transformer_signature
     transformer_layer = RecordingTransformerLayer()
     learned_transformer_layer = RecordingTransformerLayer(layer_number=2, is_hash_layer=False)
     non_transformer_layer = RecordingNonTransformerLayer()
-    stack = make_stack(
-        [transformer_layer, learned_transformer_layer, non_transformer_layer],
-        recompute_granularity="full",
-        recompute_method="uniform",
-        recompute_num_layers=3,
-    )
+    with (
+        pytest.warns(UserWarning, match="Strict runtime validation is disabled")
+        if frequency == "never"
+        else nullcontext()
+    ):
+        stack = make_stack(
+            [transformer_layer, learned_transformer_layer, non_transformer_layer],
+            recompute_granularity="full",
+            recompute_method=recompute_method,
+            recompute_num_layers=3,
+            strict_runtime_validation_frequency=frequency,
+        )
     input_ids = torch.arange(8).reshape(2, 4)
 
     run_stack(stack, input_ids)
@@ -251,6 +266,10 @@ def test_hybrid_stack_full_recompute_preserves_ids_and_non_transformer_signature
     assert transformer_layer.calls[0]['input_ids'] is input_ids
     assert 'input_ids' not in learned_transformer_layer.calls[0]
     assert non_transformer_layer.num_calls == 1
+    assert [
+        layer.calls[0]["strict_runtime_validation"]
+        for layer in (transformer_layer, learned_transformer_layer)
+    ] == expected_validation
 
 
 @pytest.mark.parametrize("full_recompute", [False, True])
@@ -360,6 +379,7 @@ def test_hybrid_model_passes_ids_to_decoder_only_for_hash_routing(
     model = SimpleNamespace(
         config=config,
         hybrid_layer_config_list=None,
+        _has_custom_layers=False,
         decoder=decoder,
         position_embedding_type='none',
         pre_process=True,
@@ -403,6 +423,7 @@ def test_hybrid_model_sequence_shards_hash_ids_with_decoder_input(monkeypatch, p
     )
     model = SimpleNamespace(
         hybrid_layer_config_list=None,
+        _has_custom_layers=False,
         config=SimpleNamespace(
             fine_grained_activation_offloading=False,
             moe_paged_stash=False,
@@ -487,6 +508,7 @@ def test_hybrid_model_scatters_embedding_for_sequence_parallel(monkeypatch):
         decoder=decoder,
         embedding=embedding,
         hybrid_layer_config_list=None,
+        _has_custom_layers=False,
         position_embedding_type="none",
         pre_process=True,
         post_process=False,
@@ -555,6 +577,7 @@ def test_hybrid_model_shards_each_layout_padding_mask(
         ),
         decoder=decoder,
         hybrid_layer_config_list=None,
+        _has_custom_layers=False,
         position_embedding_type="none",
         pre_process=pre_process,
         post_process=False,
@@ -595,6 +618,7 @@ def test_chunked_hash_moe_keeps_ids_and_padding_aligned():
         is_moe_layer=True,
         recompute_mlp=False,
     )
+    layer._run_mlp_in_chunks = MethodType(TransformerLayer._run_mlp_in_chunks, layer)
     hidden_states = torch.randn(4, 2, 8)
     input_ids = torch.arange(8).reshape(2, 4)
     padding_mask = torch.tensor(

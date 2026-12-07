@@ -1,4 +1,4 @@
-# Copyright (c) 2024-2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import dataclasses
 import functools
@@ -36,6 +36,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel, _hybrid_logging_pg_kwargs
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
 from megatron.core.tensor_observation import capture_tensor_observations
@@ -50,6 +51,7 @@ from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config 
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import divide, is_fa_min_version, is_torch_min_version
 from megatron.training.utils import get_device_arch_version
 from tests.unit_tests.test_utilities import Utils
@@ -121,6 +123,8 @@ def _assert_equal_with_partial_contents(left, right, path="root"):
 class _DummyHybridLayer(MegatronModule):
     """Minimal same-shape layer used to test HybridModel/mHC plumbing."""
 
+    supports_strict_runtime_validation = True
+
     def __init__(self, config: TransformerConfig, layer_number: int, **_kwargs):
         super().__init__(config=config)
         self.layer_number = layer_number
@@ -128,6 +132,7 @@ class _DummyHybridLayer(MegatronModule):
             config.hidden_size, config.hidden_size, bias=False, dtype=config.params_dtype
         )
         self.seen_hidden_shapes = []
+        self.seen_strict_runtime_validation = []
 
     def forward(
         self,
@@ -138,6 +143,9 @@ class _DummyHybridLayer(MegatronModule):
         **_kwargs,
     ):
         self.seen_hidden_shapes.append(tuple(hidden_states.shape))
+        if "strict_runtime_validation" in _kwargs:
+            self.seen_strict_runtime_validation.append(_kwargs["strict_runtime_validation"])
+
         return hidden_states + 0.125 * self.proj(hidden_states)
 
 
@@ -150,6 +158,7 @@ def _get_dummy_hybrid_stack_spec() -> ModuleSpec:
         submodules=HybridStackSubmodules(
             mamba_layer=dummy_layer_spec,
             gdn_layer=dummy_layer_spec,
+            kda_layer=dummy_layer_spec,
             attention_layer=dummy_layer_spec,
             dsa_layer=dummy_layer_spec,
             mlp_layer=dummy_layer_spec,
@@ -1080,6 +1089,78 @@ class TestHybridModel:
         assert captured_loss_args["mtp_input_mask"] is mtp_input_mask
         assert captured_loss_args["metric_avg_group"] is self.model.pg_collection.dp_cp
 
+    @pytest.mark.parametrize(
+        "frequency, expected",
+        [
+            ("always", [True, True, True, True]),
+            ("once_per_microbatch", [True, False, True, False]),
+            ("never", [False, False, False, False]),
+        ],
+    )
+    def test_hybrid_runtime_validation_frequency(self, frequency, expected):
+        config_kwargs = dict(
+            num_layers=4,
+            hidden_size=32,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            strict_runtime_validation_frequency=frequency,
+        )
+        if frequency == "never":
+            with pytest.warns(UserWarning, match="Strict runtime validation is disabled"):
+                model_config = TransformerConfig(**config_kwargs)
+        else:
+            model_config = TransformerConfig(**config_kwargs)
+
+        model = HybridModel(
+            config=model_config,
+            hybrid_stack_spec=_get_dummy_hybrid_stack_spec(),
+            vocab_size=64,
+            max_sequence_length=8,
+            hybrid_layer_pattern="GGKK",
+            parallel_output=False,
+        )
+        decoder = model.decoder.cuda()
+        hidden_states = torch.randn(8, 2, model_config.hidden_size, device="cuda")
+
+        decoder(hidden_states, attention_mask=None)
+        decoder(hidden_states, attention_mask=None)
+
+        assert [layer.seen_strict_runtime_validation[0] for layer in decoder.layers] == expected
+        assert [layer.seen_strict_runtime_validation[1] for layer in decoder.layers] == expected
+
+    def test_hybrid_runtime_validation_is_not_repeated_during_recompute(self):
+        model_config = TransformerConfig(
+            num_layers=4,
+            hidden_size=32,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            strict_runtime_validation_frequency="once_per_microbatch",
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=4,
+        )
+        model = HybridModel(
+            config=model_config,
+            hybrid_stack_spec=_get_dummy_hybrid_stack_spec(),
+            vocab_size=64,
+            max_sequence_length=8,
+            hybrid_layer_pattern="GGKK",
+            parallel_output=False,
+        )
+        decoder = model.decoder.cuda()
+        hidden_states = torch.randn(
+            8, 2, model_config.hidden_size, device="cuda", requires_grad=True
+        )
+
+        decoder(hidden_states, attention_mask=None).sum().backward()
+
+        assert [layer.seen_strict_runtime_validation for layer in decoder.layers] == [
+            [True, False],
+            [False, False],
+            [True, False],
+            [False, False],
+        ]
+
     def test_set_input_tensor(self):
         config: TransformerConfig = self.model.config
         sequence_length = self.model.max_sequence_length
@@ -1120,10 +1201,23 @@ class TestHybridModel:
             layout_manager.build_forward_state = lambda *args, **kwargs: layout_state
             monkeypatch.setattr(decoder, "_cp_layout_manager", layout_manager)
 
+        backward_layers = []
+
+        def check_activation_gradient(layer, grad_input, _grad_output):
+            assert grad_input and grad_input[0] is not None
+            backward_layers.append(layer)
+
+        boundary_layers = [
+            layer for layer in decoder.layers if isinstance(layer, (TransformerLayer, MambaLayer))
+        ]
+        backward_hooks = [
+            layer.register_full_backward_hook(check_activation_gradient)
+            for layer in boundary_layers
+        ]
         expected_residuals = {}
 
         def record_layer_residuals(layer, args, kwargs, output):
-            accumulator = kwargs["hidden_states"].detach().clone()
+            accumulator = args[0].detach().clone()
             output = output[0] if isinstance(output, tuple) else output
             # Keep the original forward values; backward recomputation must not be observed.
             expected_residuals.setdefault((layer, "residual_accumulator"), accumulator)
@@ -1153,8 +1247,9 @@ class TestHybridModel:
             )
             logits.sum().backward()
 
-        for hook in hooks:
+        for hook in hooks + backward_hooks:
             hook.remove()
+        assert set(backward_layers) == set(boundary_layers)
 
         assert logits.shape[0] == micro_batch_size
         assert logits.shape[1] == sequence_length
@@ -1356,7 +1451,7 @@ class TestHybridQKLayernorm:
 
     def test_qk_l2_norm_from_config(self):
         """config.qk_l2_norm=True creates L2Norm q/k layernorm."""
-        from megatron.core.transformer.torch_norm import L2Norm
+        from megatron.core.ops.norm.torch_norm import L2Norm
 
         model = self._build_model(qk_l2_norm=True)
         attn = self._get_attention_layer(model)

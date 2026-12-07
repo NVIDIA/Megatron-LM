@@ -25,7 +25,7 @@ from megatron.core.utils import (
     log_single_rank,
 )
 
-from .optimizer_config import ParamKey, ParamPredicate
+from .optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
 
 try:
     from emerging_optimizers import registry
@@ -34,11 +34,20 @@ try:
         OrthogonalizedOptimizer,
         get_muon_scale_factor,
     )
+    from emerging_optimizers.orthogonalized_optimizers.muon import Muon
     from emerging_optimizers.orthogonalized_optimizers.muon_utils import NSCoeffT, newton_schulz_tp
 
     # It is necessary to import optimizers for the registry to work.
     from emerging_optimizers.scalar_optimizers import Lion  # pylint: disable=unused-import
-    from emerging_optimizers.soap import SOAP  # pylint: disable=unused-import
+
+    try:
+        from emerging_optimizers.legacy_soap import SOAP  # pylint: disable=unused-import
+    except ModuleNotFoundError as exc:
+        if exc.name != "emerging_optimizers.legacy_soap":
+            raise
+        from emerging_optimizers.soap import SOAP  # pylint: disable=unused-import
+
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.muon import FsdpMuon
 
     HAVE_EMERGING_OPTIMIZERS = True
 except ImportError:
@@ -54,6 +63,12 @@ logger = logging.getLogger(__name__)
 # ".dev0" so pre-release builds of that line are accepted too, matching how the TE minimums
 # elsewhere in the tree are written.
 _SYRK_MIN_EO_VERSION = "0.4.0.dev0"
+# newton_schulz() accepts a batched (3-D) input from this release on (PR #170); 0.2.0 fails
+# inside torch.addmm ("mat1 must be a matrix") on the first step.
+_BATCHED_NS_MIN_EO_VERSION = "0.3.0"
+# newton_schulz() dispatches 3-D inputs to the batched SYRK step (batched_tsyrk_ex, PR #276)
+# from this release on; older releases raise TypeError on a 3-D input with use_syrk.
+_BATCHED_SYRK_MIN_EO_VERSION = "0.5.0a0"
 
 
 def get_supported_coefficient_types() -> tuple[str, ...]:
@@ -139,6 +154,15 @@ def _create_emerging_optimizer(config, param_groups, eopt_name, model_chunks, pg
     return optimizer, entry.init_state_fn
 
 
+def _create_fsdp_emerging_optimizer(
+    config: OptimizerConfig, param_groups: list[dict[str, Any]]
+) -> torch.optim.Optimizer:
+    """Build FsdpMuon."""
+    kwargs = _kwargs_from_config(Muon, "muon", config)
+    kwargs["weight_decay_method"] = "decoupled" if config.decoupled_weight_decay else "l2"
+    return FsdpMuon(param_groups, **kwargs)
+
+
 # ===========================================================================
 # Shared helpers
 # ===========================================================================
@@ -151,6 +175,10 @@ def _is_nonlinear_or_embedding(param):
 
 def _is_muon_excluded(param):
     """True for parameters that should use the scalar optimizer instead of Muon."""
+    if getattr(param, "muon_matrix_shape", None) is not None:
+        return not getattr(param, "use_muon", True) or getattr(
+            param, "is_embedding_or_output_parameter", False
+        )
     return not getattr(param, 'use_muon', True) or _is_nonlinear_or_embedding(param)
 
 
@@ -891,6 +919,17 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         partition_dim = None if self.tp_mode == "blockwise" else getattr(p, "partition_dim", None)
         if partition_dim == -1:
             partition_dim = None
+
+        matrix_shape = getattr(p, "muon_matrix_shape", None)
+        if matrix_shape is not None:
+            # Grouped DSv4 projections are TP-replicated. Flattening only for NS
+            # preserves their original matrix update, while TE and checkpoints
+            # retain their respective 3D runtime and 2D checkpoint layouts.
+            if partition_dim is not None or getattr(p, "is_gtp_weight_remat", False):
+                raise ValueError("muon_matrix_shape requires an unsharded parameter")
+            return self.scaled_orthogonalize_fn(
+                grad.reshape(matrix_shape), tp_group, None
+            ).reshape_as(grad)
 
         if self.split_qkv and self.is_qkv_fn(p):  # type: ignore[misc]
             # Preserve dev's explicit split-QKV contract for every TP mode. GTP shards

@@ -32,9 +32,9 @@ class RNGConfig:
         transformer = getattr(model_config, "transformer", model_config)
         if not isinstance(transformer, TransformerConfig):
             return
-        if transformer.cuda_graph_impl != "none" and "transformer_engine" in (
-            transformer.transformer_impl,
-            transformer.cuda_graph_impl,
+        if transformer.cuda_graph_impl != "none" and (
+            "transformer_engine" in (transformer.transformer_impl, transformer.cuda_graph_impl)
+            or transformer.cuda_graph_impl == "chunk_wise"
         ):
             self.te_rng_tracker = True
         # Core retains these fields for standalone use; within a run they are derived.
@@ -109,6 +109,9 @@ class ProfilingConfig:
 class DistributedInitConfig:
     """Configuration settings for distributed training initialization."""
 
+    external_gpu_device_mapping: bool = False
+    """Use device zero when an external launcher exposes exactly one GPU per process."""
+
     distributed_backend: Literal["nccl", "gloo"] = "nccl"
     """Which backend to use for distributed training."""
 
@@ -131,11 +134,6 @@ class DistributedInitConfig:
     lazy_mpu_init: bool = False
     """If set to True, initialize_megatron() skips DDP initialization and returns function to complete it instead.
     Also turns on --use-cpu-initialization flag. This is for external DDP manager."""
-
-    use_torch_fsdp2: bool = False
-    """Use the torch FSDP2 implementation. FSDP2 is not currently working with Pipeline Parallel.
-    It is still not in a stable release stage, and may therefore contain bugs or other
-    potential issues."""
 
     nccl_communicator_config_path: str | None = None
     """Path to the yaml file with NCCL communicator configurations. The number of min/max thread

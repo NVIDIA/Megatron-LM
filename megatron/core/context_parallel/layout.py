@@ -761,6 +761,9 @@ class ContextParallelLayoutState:
     thd_plan: THDCPLayoutPlan | None
     contiguous_packed_seq_params: PackedSeqParams | None
     zigzag_packed_seq_params: PackedSeqParams | None
+    _input_ids_by_layout: dict[CPLayout, torch.Tensor] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def prepare_layer(
         self, layer_index: int, hidden_states: torch.Tensor
@@ -774,14 +777,44 @@ class ContextParallelLayoutState:
         )
         return hidden_states, packed_seq_params
 
+    def get_layer_input_ids(
+        self, layer_index: int, input_ids: torch.Tensor | None
+    ) -> torch.Tensor | None:
+        """Align batch-first boundary token IDs with a layer's activations.
+
+        Unlike activations, the supplied IDs always start in the boundary layout.
+        Cache converted IDs for this forward, including activation recomputation.
+        """
+        target_layout = self.manager.layer_layouts[layer_index]
+        if input_ids is None or target_layout == self.manager.boundary_layout:
+            return input_ids
+        if target_layout not in self._input_ids_by_layout:
+            self._input_ids_by_layout[target_layout] = (
+                self.manager._convert_cp_layout(
+                    input_ids.transpose(0, 1),
+                    self.manager.boundary_layout,
+                    target_layout,
+                    self.thd_plan,
+                )
+                .transpose(0, 1)
+                .contiguous()
+            )
+        return self._input_ids_by_layout[target_layout]
+
     def get_layer_padding_mask(
         self,
         layer_index: int,
         default: torch.Tensor | None,
         padding_masks_by_layout: dict[CPLayout, torch.Tensor | None] | None,
     ) -> torch.Tensor | None:
-        """Return the token mask whose ordering matches this layer's input."""
-        if padding_masks_by_layout is None:
+        """Return the token mask whose ordering matches this layer's input.
+
+        Pipeline stages that carry no padding mask may build a batch for the boundary layout
+        only; the boundary ``default`` applies to every layer in that case.
+        """
+        if padding_masks_by_layout is None or all(
+            mask is None for mask in padding_masks_by_layout.values()
+        ):
             return default
         return padding_masks_by_layout[self.manager.layer_layouts[layer_index]]
 
@@ -790,21 +823,24 @@ class ContextParallelLayoutState:
         return self.manager.finalize_layer_output(layer_index, hidden_states, self.thd_plan)
 
     def convert_sequence_metadata(
-        self, tensor: torch.Tensor, target_layout: CPLayout
+        self, tensor: torch.Tensor, target_layout: CPLayout, *, sequence_parallel_local=False
     ) -> torch.Tensor:
         """Convert batch-first token metadata using the activation route's TP ownership.
 
         Token IDs and padding masks are replicated across TP, while a packed activation
         route may describe SP shards. Enter that same shard frame before the conversion,
         then gather back so downstream routers can select their own local token slice.
+        Metadata that the caller already scattered into the SP frame
+        (``sequence_parallel_local=True``) is converted as-is and stays SP-local.
         """
         source_layout = self.manager.boundary_layout
         if source_layout == target_layout:
             return tensor
+        reshard = self.manager.sequence_parallel and not sequence_parallel_local
         value = tensor.transpose(0, 1).contiguous()
-        if self.manager.sequence_parallel:
+        if reshard:
             value = scatter_to_sequence_parallel_region(value, group=self.manager.tp_group)
         value = self.manager._convert_cp_layout(value, source_layout, target_layout, self.thd_plan)
-        if self.manager.sequence_parallel:
+        if reshard:
             value = gather_from_sequence_parallel_region(value, group=self.manager.tp_group)
         return value.transpose(0, 1).contiguous()

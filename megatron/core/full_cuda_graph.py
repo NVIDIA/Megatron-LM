@@ -5,6 +5,7 @@
 import gc
 import logging
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import contextmanager
 from typing import Optional
 
 import torch
@@ -16,6 +17,7 @@ from megatron.core.tensor_parallel.random import (
     get_all_rng_states,
     prime_cuda_rng_states_for_graph_capture,
 )
+from megatron.core.transformer.cuda_graphs import capture_constants
 from megatron.core.transformer.experimental_attention_variant import dsa_logging
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,27 @@ def get_shared_capture_stream():
     return _shared_capture_stream
 
 
+@contextmanager
+def capture_te_graphs_on_shared_stream():
+    """Run Transformer Engine's graph captures inside this context on the shared capture stream.
+
+    ``torch.cuda.graph`` (and therefore TE's ``make_graphed_callables``, which does not take a
+    stream) captures on its class-level ``default_capture_stream``. The caching allocator keys a
+    pool's free blocks by the stream that allocated them, so for the chunk-wise graphs to share
+    one pool with the optimizer-step graph (``get_shared_graph_pool``) both captures have to run
+    on the same stream. The context points torch's default capture stream at the shared stream
+    and puts the previous one back on exit, so captures of other graphs in the process (and the
+    full-iteration path, which passes the stream explicitly) are unaffected.
+    """
+    graph_cls = torch.cuda.graphs.graph
+    previous_stream = graph_cls.default_capture_stream
+    graph_cls.default_capture_stream = get_shared_capture_stream()
+    try:
+        yield
+    finally:
+        graph_cls.default_capture_stream = previous_stream
+
+
 def get_shared_graph_pool():
     """Return a process-wide handle so all call sites share one graph memory pool.
 
@@ -48,6 +71,26 @@ def get_shared_graph_pool():
     if _shared_graph_pool is None:
         _shared_graph_pool = torch.cuda.graph_pool_handle()
     return _shared_graph_pool
+
+
+def release_shared_graph_pool():
+    """Forget the shared pool handle once the graphs captured into it are destroyed.
+
+    A destroyed graph releases its pool on both the device allocator and the pinned-host
+    allocator (``CUDAGraph::reset``), but PyTorch keeps a pool whose ``use_count`` dropped to
+    zero registered under its id until an ``empty_cache`` of that allocator finds every block
+    of the pool free; a new capture into the same id then fails the allocator's
+    ``use_count > 0`` assert (``CachingHostAllocator.h`` for the host side). The pinned-host
+    pool is not reclaimable in practice: the fine-grained offload capture allocates its host
+    buffers inside the graphs (``_block_capture_host_buffers``), their blocks stay registered
+    even after the manager is reset and ``torch._C._host_emptyCache()`` ran, and nothing in
+    training empties the host cache anyway. So a capture round that follows a deletion gets a
+    fresh handle, as ``delete_cuda_graphs`` does for ``CudaGraphManager.global_mempool``.
+    Graphs still alive in the old pool (e.g. an optimizer-step graph) keep it by their own
+    count.
+    """
+    global _shared_graph_pool
+    _shared_graph_pool = None
 
 
 def get_graph_pool(use_single_mempool):
@@ -351,6 +394,7 @@ class FullCudaGraphWrapper:
             symmetric_wgrad_pool.reset_completed_reuse_events()
             rerun_state_machine = get_rerun_state_machine()
             with (
+                capture_constants(FullCudaGraphWrapper.cuda_graph[training_str]),
                 torch.cuda.graph(
                     FullCudaGraphWrapper.cuda_graph[training_str],
                     stream=capture_stream,
@@ -368,7 +412,16 @@ class FullCudaGraphWrapper:
             torch.distributed.barrier()
             logger.info(f'CUDA graph capture done for {training_str}!!!')
         if FullCudaGraphWrapper.cuda_graph[training_str] is None:
-            FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(*args, **kwargs)
+            # Keep autograd nodes retained during warmup on the eventual capture stream.
+            # Leaves receiving None gradients can bypass PyTorch's stale-stream override.
+            caller_stream = torch.cuda.current_stream()
+            warmup_stream = get_shared_capture_stream()
+            warmup_stream.wait_stream(caller_stream)
+            with torch.cuda.stream(warmup_stream):
+                FullCudaGraphWrapper.result[training_str] = self.forward_backward_func(
+                    *args, **kwargs
+                )
+            caller_stream.wait_stream(warmup_stream)
         else:
             FullCudaGraphWrapper.cuda_graph[training_str].replay()
         self.next_iter(training_str)
@@ -387,6 +440,8 @@ class FullCudaGraphWrapper:
     def reset_cuda_graph(self, stage=None):
         """Reset CUDA graph."""
         captured = any(graph is not None for graph in FullCudaGraphWrapper.cuda_graph.values())
+        if captured:
+            torch.cuda.synchronize()
         if stage is None or stage == 'training':
             if FullCudaGraphWrapper.cuda_graph['training'] is not None:
                 del FullCudaGraphWrapper.cuda_graph['training']

@@ -29,11 +29,15 @@ from megatron.core.models.common.embeddings import (
     apply_rotary_pos_emb,
     should_use_fused_mla_rope,
 )
+from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import resolve_cp_group
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    warn_global_process_group_fallback,
+)
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
@@ -41,11 +45,13 @@ from megatron.core.tensor_parallel.mappings import (
     scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.attention import Attention, LinearProjBuilder, QKVLayout
-from megatron.core.transformer.attention_output_gate import apply_attention_output_gate
+from megatron.core.transformer.attention_output_gate import (
+    apply_attention_output_gate,
+    apply_elementwise_attention_output_gate_before_cast,
+)
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.torch_norm import LayerNormBuilder
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import (
@@ -186,17 +192,35 @@ class _FusedKVRoPEQuantForFusedAttn(torch.autograd.Function):
         return d_kv, d_emb, None, None, None, None, None
 
 
+# Transformer Engine's DotProductAttention reads these once, when it is imported; mirror that.
+_DPA_FP8_RECIPE = os.getenv("NVTE_DPA_FP8_RECIPE", "")
+_DPA_FP8_FORMAT = os.getenv("NVTE_DPA_FP8_FORMAT", "HYBRID")
+
+
 def _is_mxfp8_attention_active() -> bool:
     """Whether attention runs in MXFP8 here: in an FP8 autocast with an MXFP8 recipe and FP8 DPA
-    (layers kept in BF16 run outside it), with an FP8 backward. With NVTE_FP8_DPA_BWD=0, attention
-    keeps the BF16 q/k/v for its backward, which pre-quantized inputs would replace by their
-    dequantized values."""
+    (layers kept in BF16 run outside it), or in an NVFP4 autocast with FP8 DPA that Transformer
+    Engine runs in MXFP8 (NVTE_DPA_FP8_RECIPE=MXFP8BlockScaling), with an FP8 backward. With
+    NVTE_FP8_DPA_BWD=0, attention keeps the BF16 q/k/v for its backward, which pre-quantized
+    inputs would replace by their dequantized values."""
     if not FP8GlobalStateManager.is_fp8_enabled():
         return False
     if int(os.getenv("NVTE_FP8_DPA_BWD", "1")) == 0:
         return False
     recipe = FP8GlobalStateManager.get_fp8_recipe()
-    return recipe.mxfp8() and recipe.fp8_dpa
+    if recipe.custom():
+        # Custom recipes take their attention quantizers from their factory, not the env.
+        return False
+    if recipe.nvfp4() and recipe.fp8_dpa:
+        # TE builds the MXFP8 attention recipe in NVTE_DPA_FP8_FORMAT; the fused kernel writes
+        # E4M3, the forward format of HYBRID and E4M3.
+        return _DPA_FP8_RECIPE == "MXFP8BlockScaling" and _DPA_FP8_FORMAT in ("HYBRID", "E4M3")
+    # TE switches MXFP8 attention to BF16 or to a delayed/current-scaling recipe for these.
+    return (
+        recipe.mxfp8()
+        and recipe.fp8_dpa
+        and _DPA_FP8_RECIPE not in ("F16", "DelayedScaling", "Float8CurrentScaling")
+    )
 
 
 def _prepare_mla_core_attention_value(parallel_attention, query, value, packed_seq_params):
@@ -277,6 +301,8 @@ class MultiLatentAttention(Attention):
         is_mtp_layer: bool = False,
         name: str | None = None,
     ) -> None:
+        if config.context_parallel_size > 1 and config.attention_cp_layout == "contiguous":
+            raise ValueError("MultiLatentAttention does not support contiguous attention CP.")
         # TODO(nschank): Restructure so that the Attention initializer knows which specific
         # submodules it will construct, so that MLASelfAttentionSubmodules honors that interface.
         super().__init__(
@@ -310,11 +336,18 @@ class MultiLatentAttention(Attention):
         )
         self.qkv_up_checkpoint = None
 
+        self.use_rope = (
+            not bool(self.config.no_rope_freq[self.layer_number - 1])
+            if self.config.no_rope_freq
+            else True
+        )
+
         # Fused MLA Q up-proj+rope+quant via cuDNN gemm_proj_rope_mxfp8.
         # The q_layernorm is absorbed into the fusion so that MXFP8 is produced in one step
         # from the norm's FP32 accumulator, as TELayerNormColumnParallelLinear does; that
         # requires the norm to exist and to be an RMSNorm (because currently it is only
-        # tested with DSv3 which uses RMSNorm)
+        # tested with DSv3 which uses RMSNorm). The kernel also applies RoPE, so NoPE
+        # layers never take it.
         self._use_fused_q_uproj = (
             getattr(self.config, "use_fused_mla_q_uproj", False)
             and FusedMLAQUpProjRopeQuant is not None
@@ -322,10 +355,11 @@ class MultiLatentAttention(Attention):
             and get_pg_size(self.tp_group) == 1
             and self.config.qk_layernorm
             and self.config.normalization == "RMSNorm"
+            and self.use_rope
         )
         # Key/value split, key RoPE and MXFP8 quantization in one TE kernel, for the head
         # dimensions it supports; q, k and v then reach the attention pre-quantized, as on the
-        # fused Q up-projection path.
+        # fused Q up-projection path. The kernel applies RoPE, so NoPE layers never take it.
         self._use_fused_kv_rope_quant = (
             getattr(self.config, "use_fused_mla_kv_rope_quant", False)
             and fused_mla_kv_rope_mxfp8 is not None
@@ -337,6 +371,7 @@ class MultiLatentAttention(Attention):
             and self.config.qk_head_dim == 128
             and self.config.qk_pos_emb_head_dim == 64
             and self.config.v_head_dim == 128
+            and self.use_rope
         )
 
         mscale = _yarn_get_mscale(self.config.rotary_scaling_factor, self.config.mscale_all_dim)
@@ -350,8 +385,13 @@ class MultiLatentAttention(Attention):
             )
         )
         self.cache_mla_latents = self.config.cache_mla_latents
+        assert (
+            self.use_rope or not self.cache_mla_latents
+        ), "Caching MLA latents is not supported for layers without RoPE."
 
-        if self.config.rope_type == "rope":
+        if not self.use_rope:
+            self.rotary_pos_emb = None
+        elif self.config.rope_type == "rope":
             self.rotary_pos_emb = RotaryEmbedding(
                 self.config.qk_pos_emb_head_dim,
                 rotary_percent=self.config.rotary_percent,
@@ -731,8 +771,14 @@ class MultiLatentAttention(Attention):
             return self._apply_mla_headwise_output_gate(core_attn_out, gate)
         # Keep the FP32 sigmoid followed by native-dtype multiplication used by the
         # released model. Do not jit-fuse this elementwise path: preserve its eager
-        # cast/multiply rounding and VJP.
-        return apply_attention_output_gate(core_attn_out, gate, granularity, cast_mode='before')
+        # cast/multiply rounding and VJP. Eagerly, autograd keeps the FP32 sigmoid output
+        # and the cast scale alive until backward (384 MiB per MLA layer and microbatch at
+        # 32K tokens x 3072 local channels, for every in-flight pipeline microbatch);
+        # attention_output_gate_fusion runs the same math as one Triton kernel per
+        # direction and saves only the two inputs.
+        return apply_elementwise_attention_output_gate_before_cast(
+            core_attn_out, gate, fusion=self.config.attention_output_gate_fusion
+        )
 
     @staticmethod
     @jit_fuser
@@ -750,6 +796,54 @@ class MLASelfAttention(MultiLatentAttention):
     and returns output of the same size.
     """
 
+    @classmethod
+    def estimate_flops(
+        cls,
+        config: MLATransformerConfig,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+    ) -> float:
+        """Estimate forward MLA projections and attention, excluding any DSA indexer."""
+        from megatron.core.transformer.experimental_attention_variant.dsa_layer_config import (
+            DSALayerConfig,
+        )
+        from megatron.core.transformer.mla_layer_config import MLALayerConfig
+
+        if isinstance(config, DSALayerConfig) or (
+            not isinstance(config, MLALayerConfig)
+            and config.experimental_attention_variant == "dsa"
+        ):
+            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+
+            return DSAttention.estimate_flops(
+                config,
+                total_real_tokens_in_batch=total_real_tokens_in_batch,
+                seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+                absorbed_mla=False,
+            )
+        q_dim = config.qk_head_dim + config.qk_pos_emb_head_dim
+        q_term = (
+            config.hidden_size * config.num_attention_heads * q_dim
+            if config.q_lora_rank is None
+            else config.q_lora_rank * (config.hidden_size + config.num_attention_heads * q_dim + 1)
+        )
+        projections = 2 * (
+            q_term
+            + config.kv_lora_rank
+            * (
+                config.hidden_size
+                + config.num_attention_heads * (config.qk_head_dim + config.v_head_dim)
+                + 1
+            )
+            + config.hidden_size * config.qk_pos_emb_head_dim
+            + config.num_attention_heads * config.v_head_dim * config.hidden_size
+        )
+        return (
+            total_real_tokens_in_batch * projections
+            + seqlen_squared_sum_in_batch * config.num_attention_heads * (q_dim + config.v_head_dim)
+        )
+
     def __init__(
         self,
         config: MLATransformerConfig,
@@ -763,6 +857,7 @@ class MLASelfAttention(MultiLatentAttention):
         name: str | None = None,
     ):
         if pg_collection is None:
+            warn_global_process_group_fallback(type(self).__name__)
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
         super().__init__(
@@ -969,21 +1064,30 @@ class MLASelfAttention(MultiLatentAttention):
         ), f"hidden_states should be 3D, [s, b, n*h], got {hidden_states.ndim}D"
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        runtime_cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        assert runtime_cp_group is not None, "MLA requires a context-parallel group"
 
         # =========================================
         # Prepare RoPE and seqlen related params
         # =========================================
-        rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
-            inference_context, None, hidden_states, self.config, packed_seq_params
-        )
+        if not self.use_rope and inference_context is not None:
+            raise NotImplementedError("MLA no_rope_freq currently supports training only.")
+        rotary_seq_len = None
+        if self.use_rope:
+            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
+                inference_context, None, hidden_states, self.config, packed_seq_params
+            )
 
         # rotary_pos_emb:[s, b, 1, 64]
         mscale = 1.0
         rotary_pos_cos = None
         rotary_pos_sin = None
         thd_packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
-        use_fused_rope = should_use_fused_mla_rope(self.config)
-        if use_fused_rope:
+        use_fused_rope = self.use_rope and should_use_fused_mla_rope(self.config)
+        if not self.use_rope:
+            rotary_pos_emb = None
+        elif use_fused_rope:
+            assert rotary_seq_len is not None
             rotary_pos_cos, rotary_pos_sin = self.rotary_pos_emb.get_cached_cos_sin(
                 rotary_seq_len, dtype=hidden_states.dtype, packed_seq=thd_packed_seq
             )
@@ -993,8 +1097,10 @@ class MLASelfAttention(MultiLatentAttention):
                 fused_apply_mla_rope_for_q is not None and fused_apply_mla_rope_for_kv is not None
             ), "Fused MLA RoPE apply is not imported successfully"
         elif self.config.rope_type == "rope":
+            assert rotary_seq_len is not None
             rotary_pos_emb = self.rotary_pos_emb(rotary_seq_len, packed_seq=thd_packed_seq)
         else:
+            assert rotary_seq_len is not None
             rotary_pos_emb, mscale = self.rotary_pos_emb(rotary_seq_len, packed_seq=thd_packed_seq)
 
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
@@ -1084,13 +1190,13 @@ class MLASelfAttention(MultiLatentAttention):
                 q, [self.config.qk_head_dim, self.config.qk_pos_emb_head_dim], dim=-1
             )
 
-            # Dynamic batching: use inference context methods
+            # Cached MLA latents require RoPE; use the dynamic batching inference context methods.
             q_pos_emb = inference_context.apply_rotary_emb_query(
                 q_pos_emb,
                 rotary_pos_emb,
                 config=self.config,
                 cu_seqlens_q=cu_seqlens_q,
-                cp_group=self.pg_collection.cp,
+                cp_group=runtime_cp_group,
                 mscale=mscale,
             )
             # k_pos_emb:[num_tokens, 1, qk_pos_emb_head_dim]
@@ -1098,7 +1204,7 @@ class MLASelfAttention(MultiLatentAttention):
                 k_pos_emb,
                 rotary_pos_emb,
                 config=self.config,
-                cp_group=self.pg_collection.cp,
+                cp_group=runtime_cp_group,
                 mscale=mscale,
             )
 
@@ -1142,7 +1248,7 @@ class MLASelfAttention(MultiLatentAttention):
                 and use_fused_rope
                 and self.config.q_lora_rank is not None
                 and q_compressed.ndim == 3
-                and self.pg_collection.cp.size() == 1
+                and runtime_cp_group.size() == 1
             )
 
             if use_fused_q_uproj:
@@ -1212,7 +1318,7 @@ class MLASelfAttention(MultiLatentAttention):
                 and not self.checkpoint_core_attention
                 and kv.ndim == 4
                 and cu_seqlens_kv is None
-                and self.pg_collection.cp.size() == 1
+                and runtime_cp_group.size() == 1
                 and kv.shape[0] % 128 == 0
                 and kv.dtype == torch.bfloat16
                 and k_pos_emb.dtype == torch.bfloat16
@@ -1246,9 +1352,18 @@ class MLASelfAttention(MultiLatentAttention):
                 return quantized_query, key, value
 
             # todo add assert about fusions and caching
-            if use_fused_rope:
-                cp_rank = self.pg_collection.cp.rank()
-                cp_size = self.pg_collection.cp.size()
+            if not self.use_rope:
+                # K3 keeps the positional projection channels (and the original
+                # attention scale), but does not rotate them. Dropping those
+                # channels would change the architecture and checkpoint shapes.
+                query = q
+                k_no_pe, value = torch.split(
+                    kv, [self.config.qk_head_dim, self.config.v_head_dim], dim=-1
+                )
+                key = torch.cat([k_no_pe, k_pos_emb.expand(*k_no_pe.shape[:-1], -1)], dim=-1)
+            elif use_fused_rope:
+                cp_rank = runtime_cp_group.rank()
+                cp_size = runtime_cp_group.size()
                 if not use_fused_q_uproj:
                     query = fused_apply_mla_rope_for_q(
                         q,
@@ -1277,13 +1392,14 @@ class MLASelfAttention(MultiLatentAttention):
                     key, value = _QuantizeKVForFusedAttn.apply(key, value)
                     mxfp8_transpose_swizzle([query, key, value], "sbhd")
             else:
+                # Apply unfused rope.
                 q_len = q.size()[0]
                 if inference_context is not None:
                     # add offset to the sequence start for inference
                     sequence_start = inference_context.sequence_len_offset
                     sequence_end = sequence_start + q_len
                     rotary_pos_emb = rotary_pos_emb[sequence_start:sequence_end]
-                elif not thd_packed_seq or self.config.context_parallel_size == 1:
+                elif not thd_packed_seq or runtime_cp_group.size() == 1:
                     # Shorten rotary_pos_emb to the sequence length when inference_params
                     # is not provided. This makes sure we can run forward directly with
                     # any sequence length. During training, the sequence length is always
@@ -1313,7 +1429,7 @@ class MLASelfAttention(MultiLatentAttention):
                     config=self.config,
                     cu_seqlens=cu_seqlens_q,
                     mscale=mscale,
-                    cp_group=self.pg_collection.cp,
+                    cp_group=runtime_cp_group,
                     mla_rotary_interleaved=True,
                     max_seqlen=rope_freqs_max_seqlen,
                 )
@@ -1324,7 +1440,7 @@ class MLASelfAttention(MultiLatentAttention):
                     config=self.config,
                     cu_seqlens=cu_seqlens_kv,
                     mscale=mscale,
-                    cp_group=self.pg_collection.cp,
+                    cp_group=runtime_cp_group,
                     mla_rotary_interleaved=True,
                     max_seqlen=rope_freqs_max_seqlen,
                 )
@@ -1630,6 +1746,7 @@ class FusedMLASelfAttention(MLASelfAttention):
         name: str | None = None,
     ):
         if pg_collection is None:
+            warn_global_process_group_fallback(type(self).__name__)
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
         MultiLatentAttention.__init__(

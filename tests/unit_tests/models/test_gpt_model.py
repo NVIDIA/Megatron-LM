@@ -451,7 +451,7 @@ def test_get_mlp_module_spec_interface():
     expected_defaults = {
         "use_te": True,
         "num_experts": None,
-        "moe_grouped_gemm": False,
+        "moe_grouped_gemm": True,
         "fp8": None,
         "use_te_op_fuser": False,
     }
@@ -943,7 +943,7 @@ def test_get_transformer_layer_spec_forwards_use_te_activation_func():
         ), "use_te_activation_func must be forwarded from config"
 
 
-def test_gpt_builder_forwards_rope_scaling_factor():
+def test_gpt_builder_forwards_rope_scaling_factor(run_config):
     """Test that gpt_builder forwards rope_scaling_factor to GPTModel.
 
     Regression test for https://github.com/NVIDIA/Megatron-LM/issues/6305
@@ -951,6 +951,7 @@ def test_gpt_builder_forwards_rope_scaling_factor():
     passed rope_scaling but not rope_scaling_factor, so GPTModel always fell
     back to its default factor of 8.0.
     """
+    run_config.tokenizer.padded_vocab_size = 512
     mock_config = MagicMock()
 
     mock_args = MagicMock()
@@ -973,6 +974,7 @@ def test_gpt_builder_forwards_rope_scaling_factor():
 
         mock_gpt_model.assert_called_once()
         _, call_kwargs = mock_gpt_model.call_args
+        assert call_kwargs["vocab_size"] == 512
         assert (
             call_kwargs.get('rope_scaling_factor') == 32.0
         ), "rope_scaling_factor must be forwarded from args"
@@ -1053,3 +1055,73 @@ def test_tied_embedding_copies_match_across_pipeline_stages(
     assert torch.equal(weight, reference)
 
     Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("share_embeddings_and_output_weights", [True, False])
+def test_word_embedding_marker_reaches_tied_copies_only(share_embeddings_and_output_weights):
+    """Input-embedding transforms reach a tied output copy, but not an untied output head."""
+    Utils.initialize_model_parallel(pipeline_model_parallel_size=2)
+    model_parallel_cuda_manual_seed(123)
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.float32,
+    )
+    model = GPTModel(
+        config=config,
+        transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+        vocab_size=128,
+        max_sequence_length=8,
+        pre_process=parallel_state.is_pipeline_first_stage(),
+        post_process=parallel_state.is_pipeline_last_stage(),
+        share_embeddings_and_output_weights=share_embeddings_and_output_weights,
+    )
+
+    if parallel_state.is_pipeline_first_stage():
+        assert model.embedding.word_embeddings.weight.is_word_embedding_parameter
+    if parallel_state.is_pipeline_last_stage():
+        marked = getattr(model.output_layer.weight, "is_word_embedding_parameter", False)
+        assert marked == share_embeddings_and_output_weights
+
+    Utils.destroy_model_parallel()
+
+
+def test_gpt_builder_uses_experimental_mtp_spec_for_empty_decoder_stage():
+    """An MTP-only PP stage must not fall back to standard attention."""
+    args = MagicMock()
+    args.yaml_cfg = None
+    args.spec = None
+    args.transformer_impl = "transformer_engine"
+    args.experimental_attention_variant = "dsa"
+    args.mtp_num_layers = 7
+    config = MagicMock()
+    config.transformer_impl = "transformer_engine"
+
+    empty_block = MagicMock()
+    empty_block.layer_specs = []
+    expected_spec = MagicMock()
+
+    with (
+        patch('gpt_builders.core_transformer_config_from_args', return_value=config),
+        patch(
+            'gpt_builders.get_transformer_block_with_experimental_attention_variant_spec',
+            return_value=empty_block,
+        ),
+        patch(
+            'gpt_builders.get_transformer_layer_with_experimental_attention_variant_spec',
+            return_value=[MagicMock(), expected_spec],
+        ) as mock_experimental_specs,
+        patch('gpt_builders._get_transformer_layer_spec') as mock_generic_spec,
+        patch('gpt_builders.get_gpt_mtp_block_spec', return_value=MagicMock()) as mock_get_mtp,
+        patch('gpt_builders.GPTModel', return_value=MagicMock()),
+        patch('gpt_builders.get_run_config', return_value=MagicMock()),
+    ):
+        from gpt_builders import gpt_builder
+
+        gpt_builder(args, pre_process=False, post_process=True, vp_stage=None)
+
+    mock_experimental_specs.assert_called_once_with(config=config)
+    mock_generic_spec.assert_not_called()
+    assert mock_get_mtp.call_args.args[1] is expected_spec

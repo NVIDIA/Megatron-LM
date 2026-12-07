@@ -30,8 +30,9 @@ def _masked_update_rows_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Copy contiguous rows, skipping entries whose destination index is -1."""
-    src_row = tl.program_id(0)
-    dst_row = tl.load(indices_ptr + src_row)
+    # int64: row * row stride can exceed 2^31 elements on large state pools.
+    src_row = tl.program_id(0).to(tl.int64)
+    dst_row = tl.load(indices_ptr + src_row).to(tl.int64)
     if dst_row < 0:
         return
 
@@ -125,6 +126,10 @@ def _decode_step_prep_kernel(
         values = tl.load(C_ptr + e * stride_C + o + offs, mask=mask)
         tl.store(C_buf_ptr + row * BC_SIZE + o + offs, values, mask=mask)
     crossed = write_pos + 1 == CHUNK_SIZE
+    # Every thread of the program loads num_buffered[slot] above and one thread stores its
+    # next value below. Wait here until all of them have loaded it: a thread that got to the
+    # load after the store would copy its part of the token into the next buffer row.
+    tl.debug_barrier()
     tl.store(target_rows_ptr + e, write_pos)
     tl.store(chunk_flags_ptr + e, crossed.to(tl.int32))
     tl.store(num_buffered_ptr + slot, tl.where(crossed, 0, write_pos + 1))
@@ -474,11 +479,15 @@ class MambaBatchInvariantDecode:
         B = B.view(batch, 1, mixer.ngroups_local_tp, -1)
         C = C.view(batch, 1, mixer.ngroups_local_tp, -1)
 
-        A = -torch.exp(mixer.cp.get_A_log().float())
+        cached = mixer._get_batch_invariant_decode_params()
+        if cached is not None:
+            A, dt_bias = cached.A_neg_exp, cached.dt_bias
+        else:
+            A = -torch.exp(mixer.cp.get_A_log().float())
+            dt_bias = mixer.cp.get_dt_bias().float()
         D = mixer.cp.get_D()
         if mixer.D_has_hdim:
             D = D.float().view(-1, mixer.headdim)
-        dt_bias = mixer.cp.get_dt_bias().float()
 
         buffers = self._get_buffers(ssm_state.shape[0], x, B)
 

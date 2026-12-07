@@ -31,29 +31,53 @@ on:
       unit_test_pr_files_artifact_id:
         type: string
         default: ""
+      unit_testmon_checkout_artifact_id:
+        description: Optional PR checkout prepared on a shared Testmon baseline.
+        type: string
+        default: ""
 
 permissions:
+  # Read artifact baselines published by dev's producer runs.
+  actions: read
   contents: read
   id-token: write
 
 jobs:
   select:
     name: unit tests selection
-    # Only main has a supported Testmon baseline. Other targets run full buckets.
-    if: inputs.unit_testmon_mode == 'enforce' && inputs.unit_testmon_target_branch == 'main'
+    # Only main and dev publish trusted Testmon baselines. Other targets run full buckets.
+    if: inputs.unit_testmon_mode == 'enforce' && (inputs.unit_testmon_target_branch == 'main' || inputs.unit_testmon_target_branch == 'dev')
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       has_tests: ${{ steps.plan.outputs.has_tests }}
     steps:
-      # All selection runs here. GPU jobs only execute the resulting plan.
+      # CPU planning skips empty buckets; GPU jobs select individual tests.
       - name: Checkout
         id: checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.sha }}
+
+      # Keep the CPU planner and the PR recipe when CI checks out an older baseline,
+      # so the per-bucket Testmon opt-out still applies to that checkout.
+      - name: Save CPU planner
+        env:
+          RECIPE_PLATFORM: ${{ inputs.platform }}
+        run: |
+          cp .github/scripts/select_unit_tests.py "$RUNNER_TEMP/select_unit_tests.py"
+          cp "tests/test_utils/recipes/${RECIPE_PLATFORM#dgx_}/unit-tests.yaml" "$RUNNER_TEMP/unit-tests.yaml"
+
+      - name: Restore prepared unit-test checkout
+        id: testmon-checkout
+        if: inputs.unit_testmon_checkout_artifact_id != ''
+        uses: ./.github/actions/testmon-checkout
+        with:
+          artifact-id: ${{ inputs.unit_testmon_checkout_artifact_id }}
+          original-sha: ${{ inputs.sha }}
 
       - name: Setup Python
         id: python
@@ -103,10 +127,14 @@ jobs:
         env:
           BUCKETS: ${{ inputs.buckets }}
           RECIPE_PLATFORM: ${{ inputs.platform }}
-          SOURCE_SHA: ${{ inputs.sha }}
+          SOURCE_SHA: ${{ steps.testmon-checkout.outputs.sha || inputs.sha }}
+          TESTMON_GENERATION: ${{ steps.testmon-checkout.outputs.generation }}
+          TESTMON_BASE_SHA: ${{ steps.testmon-checkout.outputs.baseline_sha }}
           TARGET_BRANCH: ${{ inputs.unit_testmon_target_branch }}
           PR_FILES_DIR: ${{ steps.pr-files-directory.outputs.path }}
           PATH: ${{ steps.cache-compression.outputs.path }}
+          # Lists and downloads dev producer artifacts.
+          GH_TOKEN: ${{ github.token }}
         with:
           script: |
             // Only SDK transport lives here; Python owns selection and the matrix.
@@ -116,15 +144,26 @@ jobs:
                 const modules = process.env.RUNNER_TEMP + '/testmon/node_modules/';
                 if (operation === 'restore') {
                   const key = await require(modules + '@actions/cache').restoreCache(
-                    [args[0]], args[1], [args[2]]);
+                    [args[0]], args[1], args[2] ? [args[2]] : []);
                   require('node:fs').writeFileSync(args[3], key || '');
+                } else if (operation === 'download') {
+                  // A baseline artifact of another run, checked against its listed digest.
+                  const [id, path, runId, repository, digest] = args;
+                  const [repositoryOwner, repositoryName] = repository.split('/');
+                  const {DefaultArtifactClient} = require(modules + '@actions/artifact');
+                  const result = await new DefaultArtifactClient().downloadArtifact(Number(id), {
+                    path, expectedHash: digest || undefined,
+                    findBy: {token: process.env.GH_TOKEN, workflowRunId: Number(runId),
+                             repositoryOwner, repositoryName},
+                  });
+                  if (result.digestMismatch) throw new Error('Artifact ' + id + ' digest mismatch');
                 } else {
                   const {DefaultArtifactClient} = require(modules + '@actions/artifact');
                   await new DefaultArtifactClient().uploadArtifact(args[0], [args[1]], args[2]);
                 }
               })().catch(error => { console.error(error); process.exitCode = 1; });
             `;
-            await exec.exec('python', ['.github/scripts/select_unit_tests.py'], {
+            await exec.exec('python', [process.env.RUNNER_TEMP + '/select_unit_tests.py'], {
               env: {...process.env, TESTMON_NODE: process.execPath, TESTMON_ACTIONS: client},
             });
 
@@ -133,7 +172,7 @@ jobs:
     needs: select
     # CPU failures stop GPU dispatch; empty selections never allocate a GPU.
     # Full-suite requests and unsupported target branches bypass selective planning.
-    if: ${{ !cancelled() && (inputs.unit_testmon_mode != 'enforce' || inputs.unit_testmon_target_branch != 'main' || (needs.select.result == 'success' && needs.select.outputs.has_tests == 'true')) }}
+    if: ${{ !cancelled() && (inputs.unit_testmon_mode != 'enforce' || (inputs.unit_testmon_target_branch != 'main' && inputs.unit_testmon_target_branch != 'dev') || (needs.select.result == 'success' && needs.select.outputs.has_tests == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -162,7 +201,11 @@ jobs:
           container-image: ${{ inputs.container-image }}
           platform: ${{ inputs.platform }}
           sha: ${{ inputs.sha }}
-          unit_testmon_mode: ${{ matrix.mode || 'full' }}
+          unit_testmon_mode: ${{ matrix.mode != 'testmon-disabled' && inputs.unit_testmon_mode == 'enforce' && (inputs.unit_testmon_target_branch == 'main' || inputs.unit_testmon_target_branch == 'dev') && 'enforce' || 'full' }}
           unit_testmon_target_branch: ${{ inputs.unit_testmon_target_branch }}
-          unit_testmon_plan_artifact: ${{ matrix.plan_artifact }}
+          unit_testmon_baseline_run_id: ${{ matrix.baseline_run_id }}
+          unit_testmon_baseline_artifact_id: ${{ matrix.baseline_artifact_id }}
+          unit_testmon_baseline_key: ${{ matrix.baseline_key }}
+          unit_testmon_baseline_source_sha: ${{ matrix.baseline_source_sha }}
           unit_test_pr_files_artifact_id: ${{ inputs.unit_test_pr_files_artifact_id }}
+          unit_testmon_checkout_artifact_id: ${{ inputs.unit_testmon_checkout_artifact_id }}
