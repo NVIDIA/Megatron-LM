@@ -1644,9 +1644,15 @@ def validate_args(args, defaults={}):
         assert (
             args.num_experts is not None
         ), "num_experts must be non None to use expert model parallelism"
+        moe_head_parallel_size = getattr(args, "dit_moe_head_parallel_size", 1) or 1
         assert (
-            args.num_experts % args.expert_model_parallel_size == 0
-        ), "Number of experts should be a multiple of expert model parallel_size."
+            args.expert_model_parallel_size % moe_head_parallel_size == 0
+        ), "expert_model_parallel_size must be a multiple of dit_moe_head_parallel_size."
+        assert (
+            args.num_experts * moe_head_parallel_size
+        ) % args.expert_model_parallel_size == 0, (
+            "Number of experts should be a multiple of inner expert model parallel_size."
+        )
 
     # MoE router check
     if (

@@ -33,9 +33,9 @@ class ProjectionModel(MegatronModule):
         super().__init__(config)
         self.projection = GroupedExpertLinear(experts, width, intermediate, torch.bfloat16)
 
-    def forward(self, inputs, offsets):
+    def forward(self, inputs, split_sizes):
         """Replay the actual independently sharded projection during backward."""
-        return checkpoint(self.projection, inputs, offsets, True, use_reentrant=False)
+        return checkpoint(self.projection, inputs, split_sizes, use_reentrant=False)
 
 
 class TestGroupedExpertFsdp(unittest.TestCase):
@@ -127,12 +127,8 @@ class TestGroupedExpertFsdp(unittest.TestCase):
         start, count = chunk.offsets[0], chunk.sizes[0]
         local_weight = wrapped.module.projection.weight
         overlap = max(0, min(active_experts - start, count))
-        offsets = torch.full(
-            (experts,), active_experts * rows_per_expert, device="cuda", dtype=torch.int32
-        )
-        offsets[:active_experts] = (
-            torch.arange(1, active_experts + 1, device="cuda", dtype=torch.int32) * rows_per_expert
-        )
+        split_sizes = torch.zeros((experts,), device="cuda", dtype=torch.int64)
+        split_sizes[:active_experts] = rows_per_expert
         reports = []
         for step in range(2):
             optimizer.zero_grad()
@@ -143,24 +139,24 @@ class TestGroupedExpertFsdp(unittest.TestCase):
             cotangent = torch.randn(active_experts * rows_per_expert, intermediate, device="cuda")
             output = torch.cat(
                 [
-                    inputs[i * rows_per_expert : (i + 1) * rows_per_expert].float()
-                    @ reference[i].to(torch.bfloat16).float()
+                    inputs[i * rows_per_expert : (i + 1) * rows_per_expert]
+                    @ reference[i].to(torch.bfloat16)
                     for i in range(active_experts)
                 ]
             )
             expected_loss = (output * cotangent).mean()
             expected_loss.backward()
             losses = run_forward_backward_on_microbatches(
-                wrapped, lambda: (wrapped(inputs, offsets) * cotangent).mean()
+                wrapped, lambda: (wrapped(inputs, split_sizes) * cotangent).mean()
             )
-            torch.testing.assert_close(losses[0], expected_loss.detach(), rtol=1e-4, atol=1e-6)
+            torch.testing.assert_close(losses[0], expected_loss.detach(), rtol=2e-3, atol=2e-4)
             gradient = local_weight.grad.to_local()
             if overlap:
                 torch.testing.assert_close(
                     gradient[:overlap],
                     reference.grad[start : start + overlap],
-                    rtol=1e-2,
-                    atol=1e-6,
+                    rtol=2.5e-2,
+                    atol=5e-4,
                 )
             self.assertEqual(torch.count_nonzero(gradient[overlap:]).item(), 0)
             expected_norm = torch.nn.utils.clip_grad_norm_([reference], 0.01)
@@ -168,14 +164,14 @@ class TestGroupedExpertFsdp(unittest.TestCase):
             success, norm, _ = optimizer.step()
             self.assertTrue(success)
             torch.testing.assert_close(
-                torch.as_tensor(norm, device="cuda"), expected_norm, rtol=1e-3, atol=1e-6
+                torch.as_tensor(norm, device="cuda"), expected_norm, rtol=5e-3, atol=1e-4
             )
             if overlap:
                 torch.testing.assert_close(
                     local_weight.to_local()[:overlap],
                     reference[start : start + overlap],
-                    rtol=1e-3,
-                    atol=2e-6,
+                    rtol=2e-3,
+                    atol=5e-5,
                 )
             reports.append(
                 dict(

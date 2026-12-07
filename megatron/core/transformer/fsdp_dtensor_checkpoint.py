@@ -191,8 +191,9 @@ def handle_experts_in_state_dict(state_dict, num_experts: int | None = None):
         if (
             ep_size > 1
             and isinstance(val, DTensor)
-            and re.search(r"\.moe_mlp\.(gate_proj|up_proj|down_proj)\.weight$", key)
+            and re.search(r"\.moe_mlp\.(gate_proj|up_proj|down_proj)\.weight($|\.)", key)
             and val.device_mesh.ndim == 1
+            and val.ndim >= 1
         ):
             if ep_edp_mesh is None:
                 ep_group = parallel_state.get_expert_model_parallel_group()
@@ -212,7 +213,7 @@ def handle_experts_in_state_dict(state_dict, num_experts: int | None = None):
                     mesh_dim_names=("expert_dp", "ep"),
                 )
             state_dict[key] = DTensor.from_local(
-                val.to_local(), ep_edp_mesh, [Shard(0), Shard(0)], run_check=False
+                val.to_local(), ep_edp_mesh, [val.placements[0], Shard(0)], run_check=False
             )
             continue
         expert_index = get_expert_index_from_key(key)

@@ -110,12 +110,16 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
-        name="ragged_bf16_fp32_grouped_gemm",
-        sources=("megatron/core/fusions/fused_grouped_gemm.py",),
+        name="magi2_preview_multistream_moe",
+        sources=(
+            "megatron/core/models/dit/grouped_layers.py",
+            "megatron/core/models/dit/multi_head_moe.py",
+            "megatron/core/models/dit/multistream_model.py",
+        ),
         tests=(K + "test_grouped_gemm.py",),
-        kind="triton",
-        notes="BF16 expert products with FP32 outputs and tiled BF16x3 backward; "
-        "fixed per-expert reductions without atomics, including empty groups.",
+        kind="dispatch",
+        notes="TE general_grouped_gemm_for_grouped_tensor, TE/Megatron MoE permute/unpermute "
+        "and top-k router, Megatron fused mHC stream kernels, and compiled SwiGLU7/RMSNorm.",
     ),
     KernelEntry(
         name="minimax_h3_packed_dit",

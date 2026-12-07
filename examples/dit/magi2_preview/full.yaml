@@ -1,5 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# MAGI-2 Preview DiT: full released dimensions with EP=8 and Megatron-FSDP v2.
+# MAGI-2 Preview DiT: full released dimensions on 48 GPUs (HP=12 x inner_EP=1, EDP=4 sharded experts).
 # Requires a schema-v2 native checkpoint (expert_projection_units_v2).
 # Full-model free-routing numerical parity remains open; this is a bounded bringup recipe.
 # Supply real wan22_preview data and checkpoint/output paths on the command line.
@@ -32,6 +32,10 @@ model:
   num_experts: 256
   moe_router_topk: 6
   moe_ffn_hidden_size: 1280
+  dit_moe_head_parallel_size: 12
+  moe_permute_fusion: true
+  moe_router_fusion: true
+  moe_shared_expert_overlap: true
   # The released per-head sigmoid router has no native auxiliary-loss policy.
   moe_router_load_balancing_type: [none]
   recompute_granularity: full
@@ -50,7 +54,7 @@ noise:
 
 training:
   micro_batch_size: 1
-  global_batch_size: 64
+  global_batch_size: 48
   train_iters: 30
   lr_warmup_iters: 10
   lr_decay_iters: 200
@@ -70,19 +74,18 @@ parallel:
   tensor_model_parallel_size: 1
   pipeline_model_parallel_size: 1
   context_parallel_size: 1
-  expert_model_parallel_size: 8
+  expert_model_parallel_size: 12
   expert_tensor_parallel_size: 1
   use_megatron_fsdp: true
   megatron_fsdp_version: 2
   data_parallel_sharding_strategy: optim_grads_params
+  expert_data_parallel_sharding_strategy: optim_grads_params
   outer_dp_sharding_strategy: no_shard
   num_distributed_optimizer_instances: 1
   megatron_fsdp_main_params_dtype: fp32
   megatron_fsdp_main_grads_dtype: fp32
   megatron_fsdp_grad_comm_dtype: fp32
-  # Match the queued bounded-memory diagnostic; no look-ahead parameter prefetch.
-  suggested_communication_unit_size: 0
-  overlap_param_gather: false
+  overlap_param_gather: true
   overlap_grad_reduce: true
 
 checkpoint:

@@ -115,7 +115,7 @@ class DiTModelBuilder(ModelBuilder):
         mixed_precision_wrapper=Float16Module,
         model_type=ModelType.encoder_or_decoder,
         use_layer_wise_distributed_optimizer=False,
-        use_layer_wise_param_layout=True,
+        layer_wise_param_layout="padded",
         device=None,
     ):
         """Apply native placement, precision and supported FSDP wrapping to DiT."""
@@ -139,7 +139,7 @@ class DiTModelBuilder(ModelBuilder):
             pre_wrap_hook=compose_hooks(self._model_config.pre_wrap_hooks),
             model_type=model_type,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-            use_layer_wise_param_layout=use_layer_wise_param_layout,
+            layer_wise_param_layout=layer_wise_param_layout,
             device=device,
         )
         updated = compose_hooks(self._model_config.post_wrap_hooks)(models)

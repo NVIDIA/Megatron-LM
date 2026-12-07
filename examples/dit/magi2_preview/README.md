@@ -15,8 +15,11 @@ and [released weights](https://huggingface.co/sand-ai/MAGI-2-preview)
   bounded CPU tests, native DCP read/write, streaming CPU conversion
   (`113,934,732,336` parameters across `1,370` native state entries), and
   full-model TE meta-device inventory pass.
-- **Full-model distributed training bringup**: `full.yaml` (`TP=PP=CP=1`, `EP=8`,
-  MFSDPv2 `optim_grads_params`, `MBS=1`, `GBS=64`, full layer recomputation)
+- **Full-model distributed training bringup**: `full.yaml` (`TP=PP=CP=1`,
+  `EP=12` with `dit_moe_head_parallel_size: 12` (`HP=12 x inner_EP=1`, `EDP=4`),
+  MFSDPv2 `optim_grads_params` on both dense and expert parameters, fused MoE
+  router/permute with shared-expert A2A overlap, `MBS=1`, `GBS=48`, full layer
+  recomputation)
   strictly loads all `113.93B` pretrained weights and runs multi-step updates on
   cached `wan22_preview` samples (`512x896`, 17 frames) with finite gradients and
   monotonically decreasing video/audio flow-matching losses.
@@ -34,7 +37,7 @@ names written with underscores; list-valued options use YAML lists.
 
 | Configuration | Architecture | Intended placement |
 | --- | --- | --- |
-| `full.yaml` | 40 layers, width 3072, 24 attention heads, 256 experts per each of 12 MoE heads, top-6, four mHC streams | Multi-node (`EP=8`, `CP=1`, `GBS=64`, MFSDPv2) |
+| `full.yaml` | 40 layers, width 3072, 24 attention heads, 256 experts per each of 12 MoE heads, top-6, four mHC streams | Multi-node 48 GPUs (`EP=12`, `HP=12`, `CP=1`, `GBS=48`, MFSDPv2) |
 | `debug_1gpu.yaml` | Proxy: 6 layers, width 192, `3 x 64` attention heads, 4 experts per each of 12 MoE heads, top-2, four mHC streams | Single GPU, random initialization |
 
 Each YAML sets a `65,536`-token capacity; actual cache geometry and prompt
@@ -94,9 +97,18 @@ populates effective `expert_bias` (`--router-bias-source main` selects raw bias)
 
 ## Launching training
 
-### Full 113.93B model (8 nodes x 8 GPUs)
+### Full 113.93B model (6 nodes x 8 GPUs or 12 nodes x 4 GPUs = 48 GPUs)
 
-Run from the Megatron-LM repository root on 8 nodes (`NODE_RANK=0..7`):
+`--dit-moe-head-parallel-size 12` decomposes `--expert-model-parallel-size` into
+`HP = 12` Ulysses head-parallel groups (exchanging `[T, 12, 256]` latent heads
+before top-6 expansion so each rank executes a single 256-expert MoE head) times
+contiguous intra-node `inner_EP = EP // HP`. By default, `full.yaml` sets
+`EP=12, HP=12` (`inner_EP=1`, avoiding a second expert all-to-all while sharding
+experts across `EDP=4` via `optim_grads_params`); `EP=24` (`inner_EP=2`) and
+`EP=48` (`inner_EP=4` with `expert_data_parallel_sharding_strategy: no_shard`)
+are also supported.
+
+Run from the Megatron-LM repository root on 6 nodes (`NODE_RANK=0..5`, 8 GPUs/node):
 
 ```bash
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
@@ -107,7 +119,7 @@ export MASTER_ADDR=node0.example.org MASTER_PORT=29500 NODE_RANK=0
 export NVTE_FUSED_ATTN=1 NVTE_FLASH_ATTN=0 NVTE_UNFUSED_ATTN=0
 export CUDA_DEVICE_MAX_CONNECTIONS=8
 
-python -m torch.distributed.run --nnodes=8 --nproc-per-node=8 \
+python -m torch.distributed.run --nnodes=6 --nproc-per-node=8 \
     --node-rank="$NODE_RANK" --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
     pretrain_dit.py --yaml-cfg examples/dit/magi2_preview/full.yaml \
     --data-path "$DATA_PATH" --pretrained-checkpoint "$PRETRAINED_CHECKPOINT" \

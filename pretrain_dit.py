@@ -84,6 +84,15 @@ def _add_dit_arguments(parser):
     )
     group.add_argument("--dit-time-embed-dim", type=int, default=None)
     group.add_argument(
+        "--dit-moe-head-parallel-size",
+        type=int,
+        default=1,
+        help=(
+            "Ulysses-style head-parallel size across latent MoE heads; divides "
+            "--expert-model-parallel-size into (head_parallel, inner_expert_parallel)."
+        ),
+    )
+    group.add_argument(
         "--dit-rope-dims",
         type=int,
         nargs=3,

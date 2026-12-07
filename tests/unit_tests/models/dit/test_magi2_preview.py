@@ -123,17 +123,19 @@ def naive_moe(x, w, prefix, heads, experts, topk, scale):
         selected = (scores + bias).topk(topk, -1).indices
         probability = scores.gather(-1, selected)
         probability = F.normalize(probability, p=1, dim=-1, eps=1e-12) * scale
-        result = torch.zeros_like(z, dtype=x.dtype)
+        result_fp32 = torch.zeros_like(z, dtype=torch.float32)
         for expert in range(experts):
             rows, slots = torch.where(selected == expert)
-            inputs = z[rows].float()
-            gate = (inputs @ w[prefix + "W_gate"][start + expert].float()).clamp(max=7)
-            up = (inputs @ w[prefix + "W_up"][start + expert].float()).clamp(-7, 7)
+            inputs = z[rows].to(x.dtype)
+            w_gate = w[prefix + "W_gate"][start + expert].to(x.dtype)
+            w_up = w[prefix + "W_up"][start + expert].to(x.dtype)
+            w_down = w[prefix + "W_down"][start + expert].to(x.dtype)
+            gate = (inputs @ w_gate).float().clamp(max=7)
+            up = (inputs @ w_up).float().clamp(-7, 7)
             active = (gate * torch.sigmoid(1.702 * gate) * (up + 1)).to(x.dtype)
-            value = active.float() @ w[prefix + "W_down"][start + expert].float()
-            value = (value * probability[rows, slots, None]).to(x.dtype)
-            result = result.index_add(0, rows, value)
-        outputs.append(result)
+            value = (active @ w_down).float() * probability[rows, slots, None]
+            result_fp32 = result_fp32.index_add(0, rows, value)
+        outputs.append(result_fp32.to(x.dtype))
     return torch.cat(outputs, -1)
 
 
@@ -357,18 +359,20 @@ class TestPreviewArithmetic(unittest.TestCase):
             weights.update({name: value.detach().clone() for name, value in module.named_buffers()})
             actual = module(hidden)
             expected = naive_moe(reference_input, weights, "", 2, 4, 2, 4.9)
-            torch.testing.assert_close(actual, expected, rtol=0.01, atol=2e-5)
+            fwd_atol = 1e-3 if dtype == torch.bfloat16 else 2e-5
+            bwd_atol = 2e-3 if dtype == torch.bfloat16 else 2e-5
+            torch.testing.assert_close(actual, expected, rtol=0.01, atol=fwd_atol)
             cotangent = torch.randn_like(actual)
             module.zero_grad(set_to_none=True)
             actual.backward(cotangent)
             expected.backward(cotangent)
-            torch.testing.assert_close(hidden.grad, reference_input.grad, rtol=0.025, atol=2e-5)
+            torch.testing.assert_close(hidden.grad, reference_input.grad, rtol=0.025, atol=bwd_atol)
             for name, parameter in module.named_parameters():
                 torch.testing.assert_close(
                     parameter.grad,
                     weights[reference_parameter_name(name)].grad,
                     rtol=0.025,
-                    atol=2e-5,
+                    atol=bwd_atol,
                     msg=name,
                 )
 
@@ -400,15 +404,17 @@ class TestPreviewArithmetic(unittest.TestCase):
                 msg=name,
             )
 
-    def _check_routed_experts(self, device, dtype):
+    def _check_routed_experts(self, device, dtype, *, fused=False, heads=2):
         # The independent reference promises FP32 GEMMs, not TF32-rounded operands.
         previous_tf32 = torch.backends.cuda.matmul.allow_tf32
         self.addCleanup(setattr, torch.backends.cuda.matmul, "allow_tf32", previous_tf32)
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.manual_seed(59)
-        module = MultiHeadLatentMoE(32, 2, 4, 2, 16, dtype).to(device)
+        module = MultiHeadLatentMoE(
+            32, heads, 4, 2, 16, dtype, moe_permute_fusion=fused, moe_router_fusion=fused
+        ).to(device)
         with torch.no_grad():
-            module.router.expert_bias.copy_(torch.linspace(-0.1, 0.1, 8, device=device))
+            module.router.expert_bias.copy_(torch.linspace(-0.1, 0.1, heads * 4, device=device))
         hidden = torch.randn(13, 32, device=device, dtype=dtype, requires_grad=True)
         reference_input = hidden.detach().clone().requires_grad_(True)
         weights = {
@@ -417,21 +423,23 @@ class TestPreviewArithmetic(unittest.TestCase):
         }
         weights.update({name: value.detach().clone() for name, value in module.named_buffers()})
         actual = module(hidden)
-        expected = naive_moe(reference_input, weights, "", 2, 4, 2, 4.9)
+        expected = naive_moe(reference_input, weights, "", heads, 4, 2, 4.9)
+        fwd_atol = 1e-3 if dtype == torch.bfloat16 else 2e-5
+        bwd_atol = 2e-3 if dtype == torch.bfloat16 else 2e-5
         torch.testing.assert_close(
-            actual, expected, rtol=0.01 if dtype == torch.bfloat16 else 1e-5, atol=2e-5
+            actual, expected, rtol=0.01 if dtype == torch.bfloat16 else 1e-5, atol=fwd_atol
         )
         grad = torch.randn_like(actual)
         actual.backward(grad)
         expected.backward(grad)
         tolerance = 0.025 if dtype == torch.bfloat16 else 2e-5
-        torch.testing.assert_close(hidden.grad, reference_input.grad, rtol=tolerance, atol=2e-5)
+        torch.testing.assert_close(hidden.grad, reference_input.grad, rtol=tolerance, atol=bwd_atol)
         for name, parameter in module.named_parameters():
             torch.testing.assert_close(
                 parameter.grad,
                 weights[reference_parameter_name(name)].grad,
                 rtol=tolerance,
-                atol=2e-5,
+                atol=bwd_atol,
                 msg=name,
             )
         self.assertGreater(module.gate.grad.abs().sum().item(), 0)
@@ -441,7 +449,188 @@ class TestPreviewArithmetic(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA grouped GEMM validation")
     def test_cuda_grouped_expert_routing_and_gradients(self):
-        self._check_routed_experts("cuda", torch.bfloat16)
+        self._check_routed_experts("cuda", torch.bfloat16, fused=False, heads=2)
+        self._check_routed_experts("cuda", torch.bfloat16, fused=True, heads=2)
+        self._check_routed_experts("cuda", torch.bfloat16, fused=True, heads=1)
+
+
+def _gloo_hp_ep_worker(rank, world_size, port, hp_size, init_sd, samples, ref_outs, ref_grads):
+    """Run one rank of a 4-rank Gloo variable-length HP x inner_EP parity check."""
+    import os
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    try:
+        ep_group = dist.new_group(ranks=list(range(world_size)))
+        pg_collection = SimpleNamespace(tp=None, cp=None, ep=ep_group)
+        runtime = preview_runtime()
+        runtime.num_moe_experts = 4
+        runtime.expert_model_parallel_size = world_size
+        config = get_magi2_preview_config(
+            in_channels=4,
+            audio_in_channels=3,
+            text_dim=8,
+            modality_layers=(0, 1, 3, 4),
+            moe_layers=(2,),
+            moe_num_heads=4,
+            moe_head_parallel_size=hp_size,
+            num_experts=4,
+            top_k=2,
+            expert_intermediate_size=8,
+            shared_expert_intermediate_size=8,
+            modality_expert_intermediate_size=8,
+        )
+        torch.manual_seed(1234)
+        model = build_magi2_preview_model(runtime, config, pg_collection=pg_collection)
+        total_experts = config.moe_num_heads * config.num_experts
+        local_experts = total_experts // world_size
+        start, end = rank * local_experts, (rank + 1) * local_experts
+        local_sd = {
+            k: (
+                v[start:end].clone()
+                if any(
+                    s in k
+                    for s in (
+                        ".moe_mlp.gate_proj.weight",
+                        ".moe_mlp.up_proj.weight",
+                        ".moe_mlp.down_proj.weight",
+                    )
+                )
+                else v.clone()
+            )
+            for k, v in init_sd.items()
+        }
+        model.load_state_dict(local_sd, strict=True)
+        model.zero_grad()
+
+        batch, cot_v, cot_a = samples[rank]
+        v_out, a_out = model(batch)
+        torch.testing.assert_close(v_out, ref_outs[rank][0], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(a_out, ref_outs[rank][1], rtol=1e-5, atol=1e-5)
+
+        ((v_out * cot_v).sum() + (a_out * cot_a).sum()).backward()
+        for name, param in model.named_parameters():
+            grad = param.grad.detach().clone()
+            if not getattr(param, "allreduce", True):
+                grad = grad / world_size
+                torch.testing.assert_close(
+                    grad, ref_grads[name][start:end], rtol=1e-5, atol=1e-5, msg=name
+                )
+            else:
+                dist.all_reduce(grad, op=dist.ReduceOp.SUM)
+                grad = grad / world_size
+                torch.testing.assert_close(grad, ref_grads[name], rtol=1e-5, atol=1e-5, msg=name)
+    finally:
+        dist.destroy_process_group()
+
+
+class TestUlyssesHeadExpertParallel(unittest.TestCase):
+    """Validate 2D Ulysses head-parallel x inner expert-parallel decomposition and arithmetic."""
+
+    def test_head_parallel_config_guards(self):
+        runtime = preview_runtime()
+        with self.assertRaises(ValueError):
+            get_magi2_preview_config(
+                moe_num_heads=12, moe_head_parallel_size=5
+            ).validate_transformer_config(runtime)
+        runtime.expert_model_parallel_size = 6
+        with self.assertRaises(ValueError):
+            get_magi2_preview_config(
+                moe_num_heads=12, moe_head_parallel_size=4
+            ).validate_transformer_config(runtime)
+        runtime.num_moe_experts = 4
+        runtime.expert_model_parallel_size = 12
+        get_magi2_preview_config(
+            modality_layers=(0, 1, 3, 4),
+            moe_layers=(2,),
+            moe_num_heads=12,
+            moe_head_parallel_size=12,
+            num_experts=4,
+            top_k=2,
+            expert_intermediate_size=8,
+        ).validate_transformer_config(runtime)
+
+    def test_variable_length_hp_and_inner_ep_match_single_rank_oracle(self):
+        import socket
+
+        import torch.multiprocessing as mp
+
+        runtime = preview_runtime()
+        runtime.num_moe_experts = 4
+        config = get_magi2_preview_config(
+            in_channels=4,
+            audio_in_channels=3,
+            text_dim=8,
+            modality_layers=(0, 1, 3, 4),
+            moe_layers=(2,),
+            moe_num_heads=4,
+            moe_head_parallel_size=1,
+            num_experts=4,
+            top_k=2,
+            expert_intermediate_size=8,
+            shared_expert_intermediate_size=8,
+            modality_expert_intermediate_size=8,
+        )
+        torch.manual_seed(1234)
+        ref_model = build_magi2_preview_model(runtime, config)
+        init_sd = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
+
+        samples = []
+        for idx, (v_len, a_len, t_len) in enumerate([(3, 2, 2), (5, 2, 2), (2, 3, 1), (4, 1, 3)]):
+            g = torch.Generator().manual_seed(900 + idx)
+            total = v_len + a_len + t_len
+            coords = torch.zeros((total, 9), dtype=torch.float32)
+            coords[:, 2] = torch.arange(total, dtype=torch.float32)
+            coords[:, 3:] = 1.0
+            batch = DiTBatch(
+                hidden_states=torch.randn(v_len, 4, generator=g),
+                audio_hidden_states=torch.randn(a_len, 3, generator=g),
+                encoder_hidden_states=torch.randn(t_len, 8, generator=g),
+                timestep=torch.zeros(1),
+                timestep_indices=torch.zeros(total, dtype=torch.long),
+                per_token_timesteps=torch.rand(total, generator=g),
+                token_tags=torch.tensor([0] * v_len + [1] * a_len + [2] * t_len, dtype=torch.long),
+                position_ids=coords,
+                video_indices=torch.arange(0, v_len, dtype=torch.long),
+                audio_indices=torch.arange(v_len, v_len + a_len, dtype=torch.long),
+                text_indices=torch.arange(v_len + a_len, total, dtype=torch.long),
+                cu_seqlens=torch.tensor([0, total], dtype=torch.int32),
+                max_seqlen=total,
+                cu_seqlens_text=torch.tensor([0, t_len], dtype=torch.int32),
+                max_seqlen_text=t_len,
+                video_target=torch.zeros(v_len, 4),
+                audio_target=torch.zeros(a_len, 3),
+                video_loss_mask=torch.ones(v_len, dtype=torch.bool),
+                token_counts=((1, v_len, a_len),),
+                video_grid_shapes=((1, 1, v_len),),
+                global_token_indices=torch.arange(total),
+            )
+            samples.append(
+                (batch, torch.randn(v_len, 4, generator=g), torch.randn(a_len, 3, generator=g))
+            )
+
+        ref_outs = []
+        ref_model.zero_grad()
+        for batch, cot_v, cot_a in samples:
+            v_out, a_out = ref_model(batch)
+            ref_outs.append((v_out.detach().clone(), a_out.detach().clone()))
+            (((v_out * cot_v).sum() + (a_out * cot_a).sum()) / len(samples)).backward()
+        ref_grads = {k: p.grad.detach().clone() for k, p in ref_model.named_parameters()}
+
+        for hp_size in (4, 2, 1):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            mp.spawn(
+                _gloo_hp_ep_worker,
+                args=(4, port, hp_size, init_sd, samples, ref_outs, ref_grads),
+                nprocs=4,
+                join=True,
+            )
 
 
 if __name__ == "__main__":

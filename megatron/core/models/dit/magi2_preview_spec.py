@@ -26,6 +26,7 @@ def _config_from_args(args, transformer):
         text_dim=args.dit_text_dim,
         patch_size=tuple(args.dit_patch_size),
         modality_layers=(0, 1, transformer.num_layers - 2, transformer.num_layers - 1),
+        moe_head_parallel_size=getattr(args, "dit_moe_head_parallel_size", 1),
         moe_layers=tuple(range(2, transformer.num_layers - 2)),
         num_experts=transformer.num_moe_experts,
         top_k=transformer.moe_router_topk,
