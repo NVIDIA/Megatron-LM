@@ -25,9 +25,11 @@ from megatron.core.ssm.gated_delta_net.common import (
     a2a_cp_to_hp,
     causal_conv1d,
     chunk_gated_delta_rule,
+    gdn_flops,
     get_parameter_local_cp,
     l2norm,
 )
+from megatron.core.ssm.gdn_kernel_backend import check_deterministic_gdn_backend
 from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
 from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
     causal_conv1d_varlen_carry_states,
@@ -77,6 +79,17 @@ def get_parameter_local_cp_headwise(
 
 class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
     # pylint: disable=missing-class-docstring
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Estimate projection, convolution, and gated-delta-rule FLOPs."""
+        forward = gdn_flops(self.config, total_real_tokens_in_batch, use_gdn2=False)
+        return (3 if include_backward else 1) * forward
+
     def _setup_variant_attrs(self):
         """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
         self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
@@ -111,10 +124,8 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         self.num_householder = 1
 
         backend = self.config.gdn_kernel_backend
-        if self.config.deterministic_mode and backend != "torch":
-            raise ValueError(
-                "deterministic_mode=True requires gdn_kernel_backend='torch' for " "Gated DeltaNet."
-            )
+        # Checked again here: deterministic_mode may be set after TransformerConfig.__post_init__.
+        check_deterministic_gdn_backend(self.config, check_installed=True)
 
         if backend == "torch":
             self.gdn_backend = "torch"
