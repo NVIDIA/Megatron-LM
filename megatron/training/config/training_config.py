@@ -22,6 +22,9 @@ class TrainingConfig:
     vision_pretraining_type: Literal["classify", "inpaint", "dino"] | None = None
     """Vision pretraining objective, or None when vision pretraining is disabled."""
 
+    freeze_all_layers: bool = False
+    """Freeze model parameters and run forward-only, for example when saving teacher logits."""
+
     micro_batch_size: int | None = None
     """Batch size per model instance (local batch size). Global batch size is local batch size times
     data parallel size times number of micro batches."""
@@ -51,7 +54,6 @@ class TrainingConfig:
         step_batch_size_schedule = "0:768 250B:1536 500B:3072 750B:6144"
     Cannot be used together with decrease_batch_size_if_needed.
     """
-
 
     decrease_batch_size_if_needed: bool = False
     """If set, decrease batch size if microbatch_size * dp_size does not 
@@ -83,6 +85,13 @@ class TrainingConfig:
     train_samples: int | None = None
     """Total number of samples to train over all training runs.
     Note that either train_iters or train_samples should be provided."""
+
+    phase_transition_iterations: list[int] | None = field(
+        default=None, metadata={"argparse_meta": {"type": str, "nargs": None}}
+    )
+    """Iterations where training phases end. Requires fixed global batch size across phases.
+    The CLI accepts a comma-separated list and resolves it to sorted iteration numbers.
+    """
 
     exit_interval: int | None = None
     """Exit the program after the iteration is divisible by this value."""
@@ -338,6 +347,9 @@ class SchedulerConfig:
 @dataclass(kw_only=True)
 class LoggerConfig:
     """Configuration settings for logging, including TensorBoard and WandB."""
+
+    dump_param_to_param_group_map: str | None = None
+    """Optional checkpoint path for dumping the parameter-to-optimizer-group mapping."""
 
     log_interval: int = 100
     """Report loss and timing interval."""

@@ -21,7 +21,7 @@ gh() {
 export -f gh
 
 pr='{"state":"OPEN","isDraft":false,"headRefOid":"latest","labels":{"nodes":[]},
-     "reviews":{"nodes":[]},"timelineItems":{"totalCount":0}}'
+     "reviews":{"nodes":[]},"timelineItems":{"totalCount":5,"nodes":[]}}'
 approved='.reviews.nodes = [{"state":"APPROVED","commit":{"oid":"latest"}}]'
 exempt='.labels.nodes = [{"name":"skip-bot-approval"}]'
 
@@ -38,7 +38,7 @@ check() {
 check opened draft "."
 check opened draft "$exempt"
 check opened ignore ".isDraft = true"
-check opened ignore ".timelineItems.totalCount = 1"
+check opened ignore '.timelineItems.nodes = [{"__typename":"ReadyForReviewEvent"}]'
 check ready_for_review draft "."
 check ready_for_review ready "$approved"
 check ready_for_review draft "$approved | .headRefOid = \"updated\""
