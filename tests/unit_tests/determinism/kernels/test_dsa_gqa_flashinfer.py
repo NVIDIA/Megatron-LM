@@ -61,7 +61,6 @@ def _plan(device, query_lengths, kv_lengths, padded_rows, padded_requests, decod
         max_context=bound,
         page_table=page_table,
         group=dsa_gqa_flashinfer.union_group(HEADS),
-        union_keys=bound,
         **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
     )
 
@@ -222,7 +221,6 @@ def test_flashinfer_batch_invariant_decode_row_is_bitwise_identical_across_batch
             max_context=bound,
             page_table=page_table,
             group=dsa_gqa_flashinfer.union_group(HEADS),
-            union_keys=bound,
             **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
         )
         return dsa_gqa_flashinfer.flashinfer_sparse_attention(
