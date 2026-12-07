@@ -29,8 +29,9 @@ def _default_forward_step(model_config: object) -> str:
     from megatron.training.models.gpt import GPTModelConfig
     from megatron.training.models.hybrid import HybridModelConfig
 
+    # Match a whole word of the field name, so that a field such as ``source_revision`` does not.
     declares_vision = dataclasses.is_dataclass(model_config) and any(
-        "vision" in field.name for field in dataclasses.fields(model_config)
+        "vision" in field.name.split("_") for field in dataclasses.fields(model_config)
     )
     if isinstance(model_config, (GPTModelConfig, HybridModelConfig)) and not declares_vision:
         return "megatron.training.forward_steps.llm_step:forward_step"

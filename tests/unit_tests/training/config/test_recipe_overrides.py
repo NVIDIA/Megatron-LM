@@ -2,6 +2,7 @@
 
 """Recipe overrides edit native config leaves without replacing Python objects."""
 
+import dataclasses
 import importlib
 
 import pytest
@@ -183,6 +184,20 @@ def test_default_forward_step_follows_the_model_config(config_class, fields, ste
     transformer = transformer_class(num_layers=2, hidden_size=32, num_attention_heads=4)
     model = cls(transformer=transformer, seq_length=16, **fields)
     expected = f"megatron.training.forward_steps.{step}:forward_step"
+    assert run_recipe._default_forward_step(model) == expected
+
+
+def test_vision_must_be_a_whole_word_of_a_field_name():
+    from megatron.training.models.gpt import GPTModelConfig
+    from scripts import run_recipe
+
+    @dataclasses.dataclass(kw_only=True)
+    class RevisionedConfig(GPTModelConfig):
+        source_revision: str = ""
+
+    transformer = TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4)
+    model = RevisionedConfig(transformer=transformer, seq_length=16)
+    expected = "megatron.training.forward_steps.llm_step:forward_step"
     assert run_recipe._default_forward_step(model) == expected
 
 
