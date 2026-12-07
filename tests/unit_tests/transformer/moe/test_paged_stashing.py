@@ -16,6 +16,7 @@ from megatron.core.tensor_parallel.random import (
     _mark_checkpoint_without_output_tensor,
     is_checkpoint_without_output_tensor,
 )
+from megatron.core.transformer.moe import paged_stash as paged_stash_module
 from megatron.core.transformer.moe.fused_a2a import is_nccl_ep_bootstrapped, reset_hybrid_ep_buffer
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.moe_utils import get_align_size_for_quantization
@@ -27,6 +28,7 @@ from megatron.core.transformer.moe.paged_stash import (
     PagedTensor,
     _page_copy_launch,
     _stash_buffer_dtype,
+    _use_page_copy,
     check_paged_stash_overflow,
     paged_stash_init_chunk_handler,
     paged_stash_reset,
@@ -317,7 +319,7 @@ def _stash_and_reload(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestPagedStashPageCopy:
-    """The page-contiguous kernels (moe_paged_stash_page_copy) replay the row kernels bit-exactly."""
+    """The page-contiguous kernels replay the row kernels bit-exactly."""
 
     @pytest.mark.parametrize(
         "dtype,hidden_size,columnwise",
@@ -367,6 +369,97 @@ class TestPagedStashPageCopy:
             assert (page_size * hidden_size) % chunk == 0
             assert chunk * element_size <= 16384
             assert grid[0] >= 1
+
+
+# (element size, row width, page kernels selected when page_copy=None)
+_AUTO_SELECTION_CASES = [
+    (4, 1, True),  # router probs
+    (4, 8, True),
+    (1, 224, True),  # rowwise MXFP8 scales of hidden size 7168
+    (1, 2048, True),
+    (2, 1024, True),
+    (1, 3840, True),  # 4.3 rows per 16 KiB chunk
+    (2, 1792, True),
+    (1, 4096, False),  # 4 rows per chunk
+    (2, 2048, False),
+    (2, 7168, False),
+    (1, 7168, False),
+    (1, 1000, False),  # 512-byte chunk
+    (4, 250, False),
+]
+
+
+@pytest.mark.parametrize("element_size,hidden_size,expected", _AUTO_SELECTION_CASES)
+def test_page_copy_auto_selection(element_size, hidden_size, expected):
+    assert _use_page_copy(None, _STASH_PAGE_SIZE, hidden_size, element_size) is expected
+    # An explicit setting overrides the selection.
+    assert _use_page_copy(True, _STASH_PAGE_SIZE, hidden_size, element_size) is True
+    assert _use_page_copy(False, _STASH_PAGE_SIZE, hidden_size, element_size) is False
+
+
+class _KernelSpy:
+    """Counts the launches of a Triton kernel and forwards them."""
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.launches = 0
+
+    def __getitem__(self, grid):
+        self.launches += 1
+        return self.kernel[grid]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "dtype,hidden_size,expect_page",
+    [
+        (torch.uint8, 3840, True),
+        (torch.uint8, 4096, False),
+        (torch.bfloat16, 1792, True),
+        (torch.bfloat16, 2048, False),
+        (torch.float32, 8, True),
+        (torch.uint8, 1000, False),
+    ],
+)
+def test_page_copy_auto_matches_both_paths(monkeypatch, dtype, hidden_size, expect_page):
+    """page_copy=None launches the selected kernels, and all three settings agree bit for bit."""
+    spies = {}
+    for name in (
+        "paged_stash_copy_kernel",
+        "paged_stash_pop_kernel",
+        "paged_stash_copy_page_kernel",
+        "paged_stash_pop_page_kernel",
+    ):
+        spies[name] = _KernelSpy(getattr(paged_stash_module, name))
+        monkeypatch.setattr(paged_stash_module, name, spies[name])
+    args = (dtype, hidden_size, False, [1, 4096, 2500], 40000, 0, 11)
+
+    auto, inputs = _stash_and_reload(None, *args)
+    page_launches = (
+        spies["paged_stash_copy_page_kernel"].launches,
+        spies["paged_stash_pop_page_kernel"].launches,
+    )
+    row_launches = (
+        spies["paged_stash_copy_kernel"].launches,
+        spies["paged_stash_pop_kernel"].launches,
+    )
+    if expect_page:
+        assert page_launches == (3, 3) and row_launches == (0, 0)
+    else:
+        assert page_launches == (0, 0) and row_launches == (3, 3)
+
+    for forced in (False, True):
+        ref, _ = _stash_and_reload(forced, *args)
+        assert ref.keys() == auto.keys()
+        for key, value in ref.items():
+            if isinstance(value, list):
+                assert all(torch.equal(a, b) for a, b in zip(value, auto[key])), key
+            elif value is None:
+                assert auto[key] is None, key
+            else:
+                assert torch.equal(value, auto[key]), key
+    for src, dst, n in zip(inputs, auto["outputs"], [1, 4096, 2500]):
+        assert torch.equal(dst[:n], src[:n])
 
 
 class MoEModelTestContainer:

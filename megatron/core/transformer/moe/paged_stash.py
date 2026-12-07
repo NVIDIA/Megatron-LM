@@ -2,7 +2,7 @@
 
 import logging
 from contextlib import nullcontext
-from typing import Any
+from typing import Any, Optional
 
 import torch
 
@@ -45,7 +45,7 @@ _STASH_NATIVE_DTYPES = (
 
 SCALE_INV_BLOCK_SIZE = 32
 
-# Launch sizes of the page-copy kernels (moe_paged_stash_page_copy): target bytes per chunk,
+# Launch sizes of the page-copy kernels (see _use_page_copy): target bytes per chunk,
 # maximum programs per launch and warps per program.
 PAGE_COPY_CHUNK_BYTES = 16384
 PAGE_COPY_MAX_PROGRAMS = 4096
@@ -62,6 +62,26 @@ def _page_copy_launch(page_size: int, hidden_size: int, element_size: int, max_r
     max_pages = (max_rows + page_size - 1) // page_size
     max_work = max_pages * (page_elems // chunk)
     return chunk, (max(1, min(max_work, PAGE_COPY_MAX_PROGRAMS)),)
+
+
+# Auto selection (moe_paged_stash_page_copy=None): use the page kernels only if one chunk holds
+# more than this many rows. Measured on VR200 (sm_107, row kernels at 4096/8192) for widths
+# 1..28672, FP32/BF16/uint8 and 4K..128K tokens: with more than 4 rows per chunk the page
+# kernels were never slower (1.0x to 9x faster, the most for the narrowest rows). Rows of 4 KiB
+# or more were up to 9% slower, and so were narrower rows whose width allows only a small
+# chunk (for example 1000 bytes: a 512-byte chunk, 2x slower).
+# Other GPUs were not measured; True/False in the config forces a kernel.
+PAGE_COPY_AUTO_MIN_ROWS_PER_CHUNK = 4
+
+
+def _use_page_copy(
+    page_copy: Optional[bool], page_size: int, hidden_size: int, element_size: int
+) -> bool:
+    """Resolve the kernel choice: True/False force it; None selects it by row width."""
+    if page_copy is not None:
+        return page_copy
+    chunk, _ = _page_copy_launch(page_size, hidden_size, element_size, page_size)
+    return chunk > PAGE_COPY_AUTO_MIN_ROWS_PER_CHUNK * hidden_size
 
 
 def _stash_buffer_dtype(dtype: torch.dtype) -> torch.dtype:
@@ -254,13 +274,14 @@ class PagedTensor:
         paged_stash_buffer: PagedStashBuffer,
         block_size: int = GLOBAL_BLOCK_SIZE,
         max_blocks: int = GLOBAL_MAX_BLOCKS,
-        page_copy: bool = False,
+        page_copy: Optional[bool] = None,
     ):
         """Offload the paged tensor to paged stash buffer (CUDA or host if CUDA full).
 
         ``block_size`` is the number of elements each program copies per inner-loop iteration
         (a power of two) and ``max_blocks`` the maximum number of programs per launch.
-        ``page_copy`` selects the page-contiguous copy kernel (bit-identical results).
+        ``page_copy`` selects the page-contiguous copy kernel (bit-identical results): True or
+        False forces it, None selects it by row width (see _use_page_copy).
         """
         # The copy kernels write every page_record slot that the pop kernels read and always
         # write spilled_to_host, so the metadata needs no zeroing beforehand.
@@ -300,12 +321,10 @@ class PagedTensor:
             new_free_list_head,
         )
 
-        if page_copy:
+        element_size = paged_stash_buffer.cuda_buffer.element_size()
+        if _use_page_copy(page_copy, self.page_size, self.hidden_size, element_size):
             chunk, grid = _page_copy_launch(
-                self.page_size,
-                self.hidden_size,
-                paged_stash_buffer.cuda_buffer.element_size(),
-                max_num_tokens,
+                self.page_size, self.hidden_size, element_size, max_num_tokens
             )
             paged_stash_copy_page_kernel[grid](
                 tensor_to_copy.view(paged_stash_buffer.cuda_buffer.dtype),
@@ -337,7 +356,7 @@ class PagedTensor:
         paged_stash_buffer: PagedStashBuffer,
         block_size: int = GLOBAL_BLOCK_SIZE,
         max_blocks: int = GLOBAL_MAX_BLOCKS,
-        page_copy: bool = False,
+        page_copy: Optional[bool] = None,
     ):
         """Reload the paged tensor from paged stash buffer (CUDA or host from spilled_to_host).
 
@@ -379,12 +398,10 @@ class PagedTensor:
             paged_stash_buffer.free_list_capacity,
             new_free_list_tail,
         )
-        if page_copy:
+        element_size = paged_stash_buffer.cuda_buffer.element_size()
+        if _use_page_copy(page_copy, self.page_size, self.hidden_size, element_size):
             chunk, grid = _page_copy_launch(
-                self.page_size,
-                self.hidden_size,
-                paged_stash_buffer.cuda_buffer.element_size(),
-                max_num_tokens,
+                self.page_size, self.hidden_size, element_size, max_num_tokens
             )
             paged_stash_pop_page_kernel[grid](
                 paged_stash_buffer.cuda_buffer,
@@ -560,8 +577,9 @@ class PagedStashManager:
         # paged_stash_reset)
         self.copy_block_size = GLOBAL_BLOCK_SIZE
         self.copy_max_blocks = GLOBAL_MAX_BLOCKS
-        # Kernel selection (default; overwritten from config in paged_stash_reset)
-        self.page_copy = False
+        # Kernel selection: None = by row width (default; overwritten from config in
+        # paged_stash_reset)
+        self.page_copy = None
 
     @property
     def pack_stream(self):
@@ -1028,7 +1046,7 @@ def paged_stash_reset(enabled=True, config=None):
 
     config: optional TransformerConfig; if provided, moe_paged_stash_buffer_size_factor_cuda/cpu,
     moe_paged_stash_page_size and moe_paged_stash_page_copy are read from it. Otherwise defaults
-    to 1.10 (CUDA), 0.0 (CPU).
+    to 1.10 (CUDA), 0.0 (CPU) and page_copy=None (kernels selected by row width).
     Copy launch sizes are fixed for the current device: 4096/8192 on Rubin (SM107),
     1024/2048 elsewhere.
     """

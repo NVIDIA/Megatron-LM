@@ -72,16 +72,23 @@ elements per token) do not saturate DRAM bandwidth. For example, on VR200 with D
 (hidden size 7168), using 4096/8192 makes the stash kernels ~2.3x faster.
 
 ```bash
-# Copy whole pages in contiguous chunks instead of row by row (bit-identical results)
+# Kernel selection (default: by row width). Force the page or the row kernels:
 --moe-paged-stash-page-copy
+--no-moe-paged-stash-page-copy
 ```
 
-`--moe-paged-stash-page-copy` switches the copy/pop kernels to page-contiguous kernels: a page
-holds consecutive rows in both the activation and the stash buffer, so each program copies a
-contiguous chunk of a page (16 KiB) instead of one row per inner-loop iteration. Narrow
-activations such as columnwise scales and router probabilities no longer pay a page lookup and a
-mostly masked vector load per row. The stash contents and reloaded activations are bit-identical
-to the row kernels.
+The stash has two kinds of copy/pop kernels with bit-identical results. The row kernels copy one
+row per inner-loop iteration. The page kernels use the fact that a page holds consecutive rows in
+both the activation and the stash buffer: each program copies a contiguous chunk of a page (up to
+16 KiB, the largest power of two that divides the page). Narrow activations, such as scales and
+router probabilities, then do not pay a page lookup and a mostly masked vector load per row.
+
+By default the stash selects the kernels for each activation by row width: it uses the page
+kernels when one chunk holds more than 4 rows. On VR200 the page kernels were then never slower
+and up to 9x faster (128K tokens of 1- to 32-element rows). For wider rows (4 KiB or more, for
+example BF16 hidden size 7168) the two kinds of kernels are within 10%, and the stash uses the
+row kernels. `--moe-paged-stash-page-copy` and `--no-moe-paged-stash-page-copy` override the
+selection.
 
 ## What `moe_expert_rank_capacity_factor` and `moe_paged_stash_buffer_size_factor_cuda` mean
 
