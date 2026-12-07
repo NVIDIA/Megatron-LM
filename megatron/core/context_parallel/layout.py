@@ -48,6 +48,7 @@ class _THDZigzagMetadata:
     rank_order_indices: torch.Tensor
     cu_seqlens_padded: torch.Tensor
     pad_between_seqs: bool
+    source_token_count: int
 
 
 @dataclass(frozen=True)
@@ -384,7 +385,9 @@ def _build_thd_zigzag_metadata(
     # CP attention needs two equal chunks per CP rank. Pad each sequence to that granularity,
     # then add only enough padding to the last sequence to split the batch evenly over TP.
     local_target_token_count = torch.div(target_lengths.sum(), cp_size, rounding_mode="floor")
-    tp_padding = torch.remainder(-local_target_token_count, tp_size)
+    # Keep the final sequence divisible into two CP chunks even for odd TP sizes.
+    local_alignment = 2 * tp_size if tp_size % 2 else tp_size
+    tp_padding = torch.remainder(-local_target_token_count, local_alignment)
     target_lengths = target_lengths.clone()
     target_lengths[-1] += tp_padding * cp_size
     target_cu_seqlens = torch.cat(
@@ -400,11 +403,12 @@ def _build_thd_zigzag_metadata(
         & torch.all(logical_lengths >= 0)
         & torch.all(source_lengths >= logical_lengths)
     )
-    target_token_count, pad_between_seqs, valid_boundaries = torch.stack(
+    target_token_count, pad_between_seqs, valid_boundaries, source_token_count = torch.stack(
         (
             target_cu_seqlens[-1].to(torch.int64),
             torch.any(cu_seqlens != target_cu_seqlens).to(torch.int64),
             valid_boundaries.to(torch.int64),
+            source_cu_seqlens[-1].to(torch.int64),
         )
     ).tolist()
     if not valid_boundaries:
@@ -446,6 +450,7 @@ def _build_thd_zigzag_metadata(
         rank_order_indices=rank_order_indices,
         cu_seqlens_padded=target_cu_seqlens,
         pad_between_seqs=bool(pad_between_seqs),
+        source_token_count=source_token_count,
     )
 
 
@@ -548,14 +553,11 @@ def _redistribute_thd_layout(
     sequence_parallel: bool,
     tp_group: torch.distributed.ProcessGroup | None,
     tp_cp_group: torch.distributed.ProcessGroup | None,
-    *,
-    forward: bool | None = None,
 ) -> torch.Tensor:
     """Apply a packed sequence layout plan with a differentiable all-to-all-v."""
-    if source_layout == target_layout and forward is None:
+    if source_layout == target_layout:
         return input_
-    if forward is None:
-        forward = source_layout == "contiguous"
+    forward = source_layout == "contiguous"
     context = _get_layout_parallel_context(cp_group, sequence_parallel, tp_group, tp_cp_group)
     expected_token_count = (
         plan.contiguous_local_token_count if forward else plan.zigzag_local_token_count
@@ -652,25 +654,10 @@ def convert_cp_layout(
     tp_group: torch.distributed.ProcessGroup | None = None,
     tp_cp_group: torch.distributed.ProcessGroup | None = None,
     thd_plan: THDCPLayoutPlan | None = None,
-    thd_plan_forward: bool | None = None,
 ) -> torch.Tensor:
     """Convert a tensor between physical CP layouts."""
     if cp_group.size() == 1:
         return input_
-    if thd_plan_forward is not None:
-        if thd_plan is None:
-            raise ValueError("An explicit packed route direction requires a THD plan")
-        return _redistribute_thd_layout(
-            input_,
-            cp_group,
-            thd_plan,
-            source_layout,
-            target_layout,
-            sequence_parallel,
-            tp_group,
-            tp_cp_group,
-            forward=thd_plan_forward,
-        )
     if source_layout == target_layout:
         return input_
     if source_layout == "contiguous" and target_layout == "zigzag":
@@ -695,7 +682,6 @@ def convert_cp_partition_mode(
     tp_group: torch.distributed.ProcessGroup | None = None,
     tp_cp_group: torch.distributed.ProcessGroup | None = None,
     thd_plan: THDCPLayoutPlan | None = None,
-    thd_plan_forward: bool | None = None,
 ) -> torch.Tensor:
     """Convert a tensor using the canonical CP or TP x CP redistribution plan.
 
@@ -708,11 +694,7 @@ def convert_cp_partition_mode(
     for mode in (source_partition_mode, target_partition_mode):
         if mode not in ("contiguous", "zigzag"):
             raise ValueError(f"Expected a concrete CP partition mode, got {mode!r}")
-    if (
-        cp_group is None
-        or cp_group.size() == 1
-        or (source_partition_mode == target_partition_mode and thd_plan_forward is None)
-    ):
+    if cp_group is None or cp_group.size() == 1 or source_partition_mode == target_partition_mode:
         return x
     moved = x.movedim(seq_dim, 0) if seq_dim != 0 else x
     converted = convert_cp_layout(
@@ -724,6 +706,5 @@ def convert_cp_partition_mode(
         tp_group,
         tp_cp_group,
         thd_plan,
-        thd_plan_forward,
     )
     return converted.movedim(0, seq_dim).contiguous() if seq_dim != 0 else converted

@@ -20,6 +20,37 @@ def get_cp_boundary_layout(config) -> CPLayout:
     return layout
 
 
+def validate_idm_cp_boundary(config, *, ordinary_idm: bool, micro_batch_size: int) -> None:
+    """Validate unscheduled IDM's physical boundary before model allocation.
+
+    A scheduler owns its capacity/shape contract separately. Auto layouts must already
+    be resolved. This does not infer a different policy from the layer pattern.
+    """
+    if (
+        not ordinary_idm
+        or config.sequence_packing_scheduler is not None
+        or config.dynamic_context_parallel
+        or config.context_parallel_size == 1
+    ):
+        return
+    layout = get_cp_boundary_layout(config)
+    if config.pipeline_model_parallel_size > 1:
+        if layout == "zigzag":
+            raise ValueError(
+                "Unscheduled IDM with CP and PP requires global_cp_layout='contiguous'; "
+                "per-sequence zigzag padding has no fixed-capacity PP contract."
+            )
+        if micro_batch_size != 1:
+            raise ValueError(
+                "Unscheduled IDM with CP and PP requires micro_batch_size=1; "
+                "flattened THD and fixed PP batch dimensions must agree."
+            )
+    if layout == "zigzag" and config.cuda_graph_impl != "none":
+        raise ValueError(
+            "Unscheduled IDM zigzag CP does not support CUDA graphs with variable padded shapes"
+        )
+
+
 @dataclass(frozen=True)
 class CPLayoutViews:
     """Batch-owned route and leaf metadata. Leaves never refer back to this object."""
@@ -27,7 +58,6 @@ class CPLayoutViews:
     contiguous: PackedSeqParams
     zigzag: PackedSeqParams
     plan: THDCPLayoutPlan
-    row_zigzag_plan: THDCPLayoutPlan | None = None
 
     def get(self, layout: CPLayout) -> PackedSeqParams:
         """Return the precomputed consumer metadata without copying or synchronizing."""
@@ -36,9 +66,7 @@ class CPLayoutViews:
         return self.contiguous if layout == "contiguous" else self.zigzag
 
 
-def attach_cp_layout_views(
-    params_by_layout, plan, *, compute_params_by_layout=None, row_zigzag_plan=None
-):
+def attach_cp_layout_views(params_by_layout, plan):
     """Attach an acyclic context once at the producer boundary.
 
     Public views have a context; its leaf views do not. Reuse tensor metadata and the
@@ -48,10 +76,10 @@ def attach_cp_layout_views(
         return params_by_layout
     leaves = {}
     for mode in ("contiguous", "zigzag"):
-        leaf = copy((compute_params_by_layout or params_by_layout)[mode])
+        leaf = copy(params_by_layout[mode])
         leaf.cp_layout_views = None
         leaves[mode] = leaf
-    views = CPLayoutViews(leaves["contiguous"], leaves["zigzag"], plan, row_zigzag_plan)
+    views = CPLayoutViews(leaves["contiguous"], leaves["zigzag"], plan)
     result = {}
     for mode, params in params_by_layout.items():
         params = copy(params)
@@ -71,7 +99,6 @@ class CPPartitionModeConverter:
     tp_cp_group: torch.distributed.ProcessGroup | None
     sequence_parallel: bool
     thd_plan: THDCPLayoutPlan | None
-    thd_plan_forward: bool | None = None
 
     def convert(self, value, *, seq_dim=0):
         """Restore a sequence tensor using the same plan as the entry edge."""
@@ -87,7 +114,6 @@ class CPPartitionModeConverter:
             tp_cp_group=self.tp_cp_group,
             sequence_parallel=self.sequence_parallel,
             thd_plan=self.thd_plan,
-            thd_plan_forward=self.thd_plan_forward,
         )
 
     def restore_output(self, output_with_bias):
@@ -129,8 +155,7 @@ def prepare_module_cp_input(
     source = getattr(packed_seq_params, "cp_partition_mode", None)
     if source is None:
         source = getattr(module, "cp_boundary_layout", None) or get_cp_boundary_layout(config)
-    row_zigzag = source == "zigzag" and getattr(packed_seq_params, "cp_sequence_balancing", False)
-    if source == target_layout and not row_zigzag:
+    if source == target_layout:
         return hidden_states, packed_seq_params, None
     groups = module.pg_collection
     cp_group = resolve_cp_group(groups.cp, packed_seq_params)
@@ -147,7 +172,6 @@ def prepare_module_cp_input(
         )
 
     plan = None
-    plan_forward = None
     target_params = packed_seq_params
     if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
         views = packed_seq_params.cp_layout_views
@@ -157,13 +181,6 @@ def prepare_module_cp_input(
                 "layouts through get_batches_on_this_cp_rank before model forward"
             )
         plan, target_params = views.plan, views.get(target_layout)
-        if row_zigzag:
-            plan = views.row_zigzag_plan if target_layout == "zigzag" else None
-            plan_forward = True if target_layout == "zigzag" else None
-            if target_layout == "zigzag" and plan is None:
-                raise ValueError(
-                    "Row-balanced packed input requires a producer-prebuilt module route"
-                )
     graph_impl = getattr(config, "cuda_graph_impl", "none")
     scopes = getattr(config, "cuda_graph_modules", ())
     scopes = (scopes,) if isinstance(scopes, str) else scopes
@@ -195,17 +212,9 @@ def prepare_module_cp_input(
         tp_cp_group=tp_cp_group,
         sequence_parallel=config.sequence_parallel,
         thd_plan=plan,
-        thd_plan_forward=plan_forward,
     )
     reverse = CPPartitionModeConverter(
-        target_layout,
-        source,
-        cp_group,
-        groups.tp,
-        tp_cp_group,
-        config.sequence_parallel,
-        plan,
-        None if plan_forward is None else not plan_forward,
+        target_layout, source, cp_group, groups.tp, tp_cp_group, config.sequence_parallel, plan
     )
     return converted, target_params, reverse
 
@@ -236,7 +245,7 @@ def finalize_packed_seq_params(
     if (
         packed_seq_params is None
         or packed_seq_params.qkv_format != "thd"
-        or (not needs_layout_conversion and not packed_seq_params.cp_sequence_balancing)
+        or not needs_layout_conversion
         or packed_seq_params.cp_layout_views is not None
     ):
         return packed_seq_params
@@ -276,12 +285,9 @@ def finalize_packed_seq_params(
         tp_group=tp_group,
         tp_cp_group=tp_cp_group,
         tokens_per_sample=params.tokens_per_sample,
-        use_per_sequence_balancing=params.cp_sequence_balancing,
     )
-    if (
-        mode == "zigzag"
-        and not params.cp_sequence_balancing
-        and (views.thd_plan.zigzag_local_token_count != views.thd_plan.contiguous_local_token_count)
+    if mode == "zigzag" and (
+        views.thd_plan.zigzag_local_token_count != views.thd_plan.contiguous_local_token_count
     ):
         raise ValueError(
             "An already-sharded zigzag input must include its physical padding metadata"

@@ -197,7 +197,6 @@ def get_batch(
             cfg.model.transformer.linear_attention_cp_layout,
         }
         - {boundary},
-        use_per_sequence_balancing=cfg.data.use_per_sequence_balancing(),
         sequence_parallel=cfg.model.transformer.sequence_parallel,
         tp_group=mpu.get_tensor_model_parallel_group(),
         tp_cp_group=(
@@ -307,17 +306,13 @@ def forward_step(
                     tokens_per_sample=get_dataset_input_length(cfg.data.dataset),
                 )
 
-        # Offline logits KD: record this microbatch's global (un-CP-sharded)
-        # document boundaries so the saver can persist them alongside the
-        # logits _forward_hook is about to capture -- required for
-        # document-aware CP reassembly of packed (--sft) sequences.
-        from megatron.training.distillation.logits_saver import get_logits_saver
+        from megatron.training.distillation.utils import prepare_cached_logits_batch
 
-        saver = get_logits_saver()
-        if saver is not None:
-            saver.set_current_cu_seqlens(
-                cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens
-            )
+        prepare_cached_logits_batch(
+            batch if isinstance(batch, ContextParallelBatch) else None,
+            cp_group=get_attr_wrapped_model(model, "pg_collection").cp,
+            packed_seq_params=packed_seq_params,
+        )
 
     timers('batch-generator').stop()
 

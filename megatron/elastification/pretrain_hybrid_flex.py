@@ -217,6 +217,11 @@ def get_batch(data_iterator, vp_stage=None):
     config = cfg.model.transformer
 
     cp_size = config.context_parallel_size
+    if cp_size > 1 and cfg.data.use_per_sequence_balancing():
+        raise ValueError(
+            "Packed IDM with CP requires the canonical pretrain_hybrid batch adapter; "
+            "the flex tuple interface does not carry its padded layout views."
+        )
     tp_rank = mpu.get_tensor_model_parallel_rank()
     has_cu_seqlens = cfg.data.has_cu_seqlens()
     dynamic_cp = config.dynamic_context_parallel

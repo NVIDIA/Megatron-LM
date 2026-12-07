@@ -29,6 +29,9 @@ class ContextParallelBatch:
     batches_by_layout: dict[CPLayout, Dict[str, Any]]
     packed_seq_params_by_layout: dict[CPLayout, PackedSeqParams | None]
     thd_plan: THDCPLayoutPlan | None = None
+    # CP-rank-major indices into the producer's unsharded packed input; -1 denotes padding.
+    # IO consumers reuse the producer's mapping rather than infer a second partition policy.
+    source_token_indices: dict[CPLayout, torch.Tensor] | None = None
 
     def __post_init__(self) -> None:
         """Attach concrete layouts without mutating caller-owned packed metadata."""
@@ -143,6 +146,7 @@ def _get_batch_on_this_cp_rank_padded_zigzag(
     cp_group: torch.distributed.ProcessGroup,
     rank_order_indices: torch.Tensor,
     target_cu_seqlens_padded: torch.Tensor,
+    source_token_count: int,
 ) -> Dict[str, Any]:
     """Build a packed zigzag shard padded for TE context-parallel attention."""
     cp_size = torch.distributed.get_world_size(cp_group)
@@ -169,16 +173,16 @@ def _get_batch_on_this_cp_rank_padded_zigzag(
     if cu_seqlens_padded is not None:
         cu_seqlens_padded = cu_seqlens_padded.squeeze(0)
     physical_cu_seqlens = cu_seqlens if cu_seqlens_padded is None else cu_seqlens_padded
+    source_positions = torch.arange(
+        source_token_count, dtype=physical_cu_seqlens.dtype, device=physical_cu_seqlens.device
+    )
+    sequence_ids = torch.searchsorted(physical_cu_seqlens[1:], source_positions, right=True)
+    valid_ends = physical_cu_seqlens[:-1] + cu_seqlens[1:] - cu_seqlens[:-1]
+    source_valid = source_positions < valid_ends.index_select(0, sequence_ids)
+    index = rank_order_indices.view(cp_size, -1)[cp_rank]
+    valid_index = index.clamp_min(0)
+    padding = (index < 0) | ~source_valid.index_select(0, valid_index)
     if sequence_tensor is not None:
-        source_positions = torch.arange(
-            sequence_tensor.size(1), dtype=physical_cu_seqlens.dtype, device=sequence_tensor.device
-        )
-        sequence_ids = torch.searchsorted(physical_cu_seqlens[1:], source_positions, right=True)
-        valid_ends = physical_cu_seqlens[:-1] + cu_seqlens[1:] - cu_seqlens[:-1]
-        source_valid = source_positions < valid_ends.index_select(0, sequence_ids)
-        index = rank_order_indices.view(cp_size, -1)[cp_rank]
-        valid_index = index.clamp_min(0)
-        padding = (index < 0) | ~source_valid.index_select(0, valid_index)
         for key in sequence_keys:
             tensor = batch.get(key)
             if tensor is not None:
@@ -186,6 +190,9 @@ def _get_batch_on_this_cp_rank_padded_zigzag(
                 padding_shape = (1, -1, *((1,) * (tensor.dim() - 2)))
                 fill_value = True if key == "padding_mask" else 0
                 batch[key] = local_tensor.masked_fill(padding.view(padding_shape), fill_value)
+    if batch.get("padding_mask") is None:
+        # Intermediate PP stages also need the physical padding mask for their consumers.
+        batch["padding_mask"] = padding.unsqueeze(0)
     batch['cu_seqlens_padded'] = target_cu_seqlens_padded.unsqueeze(0)
     if batch.get('max_seqlen') is not None:
         max_seqlen = (target_cu_seqlens_padded[1:] - target_cu_seqlens_padded[:-1]).max()
@@ -251,7 +258,6 @@ def get_batches_on_this_cp_rank(
     cp_group: torch.distributed.ProcessGroup | None,
     additional_layouts: Iterable[CPLayout] = (),
     dynamic_cp_group_func: Callable[[int], torch.distributed.ProcessGroup] | None = None,
-    use_per_sequence_balancing: bool = False,
     sequence_parallel: bool = False,
     tp_group: torch.distributed.ProcessGroup | None = None,
     tp_cp_group: torch.distributed.ProcessGroup | None = None,
@@ -263,9 +269,9 @@ def get_batches_on_this_cp_rank(
     may request additional physical views when different consumers need different layouts. The
     boundary view is always included and is the default returned by ``ContextParallelBatch``.
 
-    Packed CP batches need special handling when layout conversion requires a padded zigzag
-    view, when the standard sharder would balance the flattened sample instead of each sequence,
-    or under dynamic CP, whose runtime group is resolved from ``local_cp_size``. The same rank
+    Packed zigzag always partitions each independent sequence, including ordinary IDM.
+    SBHD retains the equivalent per-B-item sequence partition. Under dynamic CP the runtime
+    group is resolved from ``local_cp_size``. The same rank
     ordering is used to build the zigzag batch tensors and their
     ``PackedSeqParams``. When both layouts are requested, it also defines the
     activation-conversion plan. All other cases use the standard batch sharder.
@@ -284,15 +290,10 @@ def get_batches_on_this_cp_rank(
     requested_layouts = set(additional_layouts)
     requested_layouts.add(boundary_layout)
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
-    fixed_row = use_per_sequence_balancing and not dynamic_cp
-
     build_packed_zigzag_view = (
-        cp_size > 1
-        and batch.get('cu_seqlens') is not None
-        and "zigzag" in requested_layouts
-        and (dynamic_cp or fixed_row or "contiguous" in requested_layouts)
+        cp_size > 1 and batch.get('cu_seqlens') is not None and "zigzag" in requested_layouts
     )
-    build_thd_plan = build_packed_zigzag_view and ("contiguous" in requested_layouts or fixed_row)
+    build_thd_plan = build_packed_zigzag_view and "contiguous" in requested_layouts
 
     if build_packed_zigzag_view:
         # Build the padded zigzag ordering directly from the unsharded batch metadata.
@@ -307,23 +308,11 @@ def get_batches_on_this_cp_rank(
 
         batches_by_layout = {
             "zigzag": _get_batch_on_this_cp_rank_padded_zigzag(
-                (
-                    {
-                        key: batch.get(key)
-                        for key in (
-                            "cu_seqlens",
-                            "cu_seqlens_padded",
-                            "max_seqlen",
-                            "local_cp_size",
-                            "dynamic_cp_group",
-                        )
-                    }
-                    if fixed_row
-                    else dict(batch)
-                ),
+                dict(batch),
                 cp_group=cp_group,
                 rank_order_indices=zigzag_metadata.rank_order_indices,
                 target_cu_seqlens_padded=zigzag_metadata.cu_seqlens_padded,
+                source_token_count=zigzag_metadata.source_token_count,
             )
         }
         if "contiguous" in requested_layouts:
@@ -349,11 +338,6 @@ def get_batches_on_this_cp_rank(
 
         thd_plan = None
         if build_thd_plan:
-            if "contiguous" not in packed_seq_params_by_layout:
-                # Only metadata is needed for a zigzag-only fixed-row boundary.
-                packed_seq_params_by_layout["contiguous"] = _build_packed_seq_params(
-                    batch, "contiguous", cp_size, tokens_per_sample
-                )
             # The route is a separate artifact connecting the two completed layout views.
             contiguous_packed_seq_params = packed_seq_params_by_layout["contiguous"]
             assert contiguous_packed_seq_params is not None
@@ -366,52 +350,17 @@ def get_batches_on_this_cp_rank(
                 tp_group,
                 tp_cp_group,
             )
-        if fixed_row:
-            # Keep the PP/residual row fixed. THD compute consumers use the padded
-            # per-document view, even when their layout policy is also "zigzag".
-            compute_params = packed_seq_params_by_layout
-            row_batch = get_batch_on_this_cp_rank(
-                dict(batch), dynamic_cp=False, cp_group=cp_group, use_per_sequence_balancing=True
-            )
-            row_params = _build_packed_seq_params(row_batch, "zigzag", cp_size, tokens_per_sample)
-            row_params.cp_sequence_balancing = True
-            total_tokens = row_params.total_tokens
-            if total_tokens % (2 * cp_size):
-                raise ValueError("Fixed-row zigzag requires a token count divisible by 2 * CP")
-            chunks = torch.arange(total_tokens, device=cu_seqlens.device).view(2 * cp_size, -1)
-            cp_ranks = torch.arange(cp_size, device=cu_seqlens.device)
-            row_order = torch.stack((cp_ranks, 2 * cp_size - cp_ranks - 1), dim=1).flatten()
-            inverse_row_order = chunks.index_select(0, row_order).flatten().argsort()
-            indices = zigzag_metadata.rank_order_indices
-            row_indices = torch.where(
-                indices >= 0, inverse_row_order[indices.clamp_min(0)], indices
-            )
-            row_plan = build_thd_cp_layout_plan(
-                row_indices, total_tokens, cp_group, sequence_parallel, tp_group, tp_cp_group
-            )
-            public_params = {
-                layout: row_params if layout == "zigzag" else compute_params[layout]
-                for layout in requested_layouts
-            }
-            public_params = attach_cp_layout_views(
-                public_params,
-                thd_plan,
-                compute_params_by_layout=compute_params,
-                row_zigzag_plan=row_plan,
-            )
-            batches_by_layout["zigzag"] = row_batch
-            return ContextParallelBatch(
-                boundary_layout=boundary_layout,
-                batches_by_layout=batches_by_layout,
-                packed_seq_params_by_layout=public_params,
-                # Public views are whole-row C/Z and use the existing fixed-shape route.
-                thd_plan=None,
-            )
+        source_indices = {"zigzag": zigzag_metadata.rank_order_indices.view(cp_size, -1)}
+        if "contiguous" in requested_layouts:
+            source_indices["contiguous"] = torch.arange(
+                zigzag_metadata.source_token_count, device=cu_seqlens.device
+            ).view(cp_size, -1)
         return ContextParallelBatch(
             boundary_layout=boundary_layout,
             batches_by_layout=batches_by_layout,
             packed_seq_params_by_layout=packed_seq_params_by_layout,
             thd_plan=thd_plan,
+            source_token_indices=source_indices,
         )
 
     has_sequence_data = any(
@@ -435,7 +384,6 @@ def get_batches_on_this_cp_rank(
                 dynamic_cp=dynamic_cp,
                 cp_group=cp_group,
                 dynamic_cp_group_func=dynamic_cp_group_func,
-                use_per_sequence_balancing=use_per_sequence_balancing,
                 use_contiguous_cp=layout == "contiguous",
             )
             for layout in requested_layouts
@@ -457,8 +405,14 @@ def get_batches_on_this_cp_rank(
         for layout in requested_layouts
     }
 
+    source_indices = None
+    if batch.get("cu_seqlens") is not None:
+        params = packed_seq_params_by_layout[boundary_layout]
+        indices = torch.arange(params.total_tokens, device=batch["cu_seqlens"].device)
+        source_indices = {layout: indices.view(cp_size, -1) for layout in requested_layouts}
     return ContextParallelBatch(
         boundary_layout=boundary_layout,
         batches_by_layout=batches_by_layout,
         packed_seq_params_by_layout=packed_seq_params_by_layout,
+        source_token_indices=source_indices,
     )

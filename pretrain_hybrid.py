@@ -217,7 +217,6 @@ def get_batch(
         dynamic_cp=False,
         cp_group=get_context_parallel_group(),
         additional_layouts=additional_layouts,
-        use_per_sequence_balancing=cfg.data.use_per_sequence_balancing(),
         sequence_parallel=cfg.model.transformer.sequence_parallel,
         tp_group=mpu.get_tensor_model_parallel_group(),
         tp_cp_group=(
@@ -266,20 +265,11 @@ def forward_step(data_iterator, model: HybridModel, *, loss_func=language_model_
         if cu_seqlens is not None:
             update_seqlen_stats_from_cu_seqlens(cu_seqlens.squeeze(0))
 
-        # Offline logits KD: record this microbatch's global (un-CP-sharded)
-        # document boundaries so the saver can persist them alongside the
-        # logits _forward_hook is about to capture -- required for
-        # document-aware CP reassembly of packed (--sft) sequences. cu_seqlens
-        # (unpadded) is left in place of cu_seqlens_padded above cp_size == 1,
-        # where the batch dict never populates the padded variant.
-        from megatron.training.distillation.logits_saver import get_logits_saver
+        from megatron.training.distillation.utils import prepare_cached_logits_batch
 
-        saver = get_logits_saver()
-        if saver is not None:
-            cu_seqlens_padded = batch.get("cu_seqlens_padded")
-            saver.set_current_cu_seqlens(
-                cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens
-            )
+        prepare_cached_logits_batch(
+            cp_batch, cp_group=get_attr_wrapped_model(model, "pg_collection").cp
+        )
 
     timers('batch-generator').stop()
 
