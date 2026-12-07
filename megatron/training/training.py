@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import sys
+import traceback
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -2009,6 +2010,11 @@ def pretrain(
         status = "KILLED" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "FAILED"
         if isinstance(exc, SystemExit) and exc.code not in (None, 0):
             status = "FAILED"
+        if not isinstance(exc, SystemExit):
+            # The re-raise below prints the traceback only after the writers are closed, so
+            # emit it now for the writers' console capture to record why the run ended.
+            traceback.print_exception(exc, file=sys.stderr)
+            sys.stderr.flush()
         finish_experiment_logging(status)
         raise
 

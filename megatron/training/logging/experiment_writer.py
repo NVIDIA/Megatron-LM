@@ -179,8 +179,11 @@ class ExperimentWriter:
         previous = sys.excepthook
 
         def on_exception(exc_type, exc_value, traceback):
-            self.finish("FAILED")
-            previous(exc_type, exc_value, traceback)
+            # Print the traceback first so console capture records why the run crashed.
+            try:
+                previous(exc_type, exc_value, traceback)
+            finally:
+                self.finish("FAILED")
 
         self._previous_excepthook = previous
         self._failure_hook = on_exception
