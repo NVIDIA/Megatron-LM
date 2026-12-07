@@ -2,7 +2,7 @@
 
 """MCore optimizer wrapper for experimental Megatron-FSDP v2."""
 
-from typing import Any, Callable, List, Optional, override
+from typing import Any, Callable, List, Optional, Union, override
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -18,9 +18,44 @@ from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from ..transformer.module import MegatronModule
 from ..utils import is_te_min_version
 from .grad_scaler import MegatronGradScaler
-from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
+from .optimizer import (
+    ChainedOptimizer,
+    MixedPrecisionOptimizer,
+    _get_param_grad_norm_group,
+    _is_separate_grad_norm_group,
+)
 from .optimizer_config import OptimizerConfig
 from .param_norm_constraints import get_param_norm_recipe
+
+
+def clip_sharded_parameter_grads(
+    parameters: List[torch.nn.Parameter],
+    max_norm: float,
+    total_norm: Union[float, torch.Tensor],
+) -> None:
+    """Scale each local gradient shard by ``max_norm / (total_norm + eps)``.
+
+    A coefficient of at least one leaves the gradients unchanged. Zero-element local
+    shards are skipped: ZeRO-3 assigns those to ranks that do not own a small parameter,
+    and Transformer Engine's multi-tensor scale kernel rejects them. ``total_norm`` is
+    the already-reduced global norm, so each shard is scaled by the same coefficient
+    regardless of which device mesh it lives on.
+    """
+    if max_norm <= 0.0 or not parameters:
+        return
+    coefficient = max_norm / (float(total_norm) + 1.0e-6)
+    if coefficient >= 1.0:
+        return
+    for parameter in parameters:
+        grad = parameter.grad
+        if grad is None:
+            continue
+        # Reject a gradient that is still Partial; scaling it would clip an unreduced value.
+        count_replication(grad)
+        local_grad = grad.to_local()
+        if local_grad.numel() == 0:
+            continue
+        local_grad.mul_(coefficient)
 
 
 def count_replication(tensor: DTensor) -> int:
@@ -364,6 +399,48 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             group=self.get_grad_stats_parallel_group(),
         )
         return total_norm_squared.sqrt()
+
+    def norm_of_sharded_parameters(self, parameters: List[torch.nn.Parameter]) -> torch.Tensor:
+        """Gradient L2 norm of ``parameters`` from each gradient's own DTensor layout."""
+        return self._get_grad_norm(parameters)
+
+    @override
+    def _compute_grad_norms_by_group(self):
+        """Norm each separate grad-norm group from its own DTensor layouts.
+
+        The base path sends the group's gradients through ``get_grad_norm_fp32``, which
+        requires one shared mesh. A group can still mix dense and expert parameters.
+        """
+        self.grad_norms_by_group = {}
+        grouped_parameters: dict[str, List[torch.nn.Parameter]] = {}
+        for parameter in self.get_parameters():
+            grad_norm_group = _get_param_grad_norm_group(parameter)
+            if _is_separate_grad_norm_group(grad_norm_group):
+                grouped_parameters.setdefault(grad_norm_group, []).append(parameter)
+        for grad_norm_group, parameters in grouped_parameters.items():
+            self.grad_norms_by_group[grad_norm_group] = self._get_grad_norm(parameters)
+        return self.grad_norms_by_group
+
+    @override
+    def clip_parameters_by_total_norm(
+        self,
+        parameters: List[torch.nn.Parameter],
+        max_norm: float,
+        total_norm: Union[float, torch.Tensor],
+        use_decoupled_grad: bool = False,
+    ) -> None:
+        """Scale each local gradient shard by one already-reduced clip coefficient.
+
+        ``clip_grad_by_total_norm_fp32`` packs every local shard into one list for
+        Transformer Engine's multi-tensor scale kernel. A zero-element shard, which
+        ZeRO-3 leaves on ranks that do not own a small parameter, makes that kernel
+        return nothing. Dense and expert gradients also live on different meshes, so
+        the kernel's single-group bookkeeping does not describe them. The coefficient
+        comes from ``_get_grad_norm``, which already accounts for each mesh.
+        """
+        # MFSDP v2 reduces into parameter.grad, so a decoupled grad would be the wrong buffer.
+        assert not use_decoupled_grad
+        clip_sharded_parameter_grads(parameters, max_norm, total_norm)
 
     @override
     def count_zeros(self) -> float:
