@@ -52,8 +52,11 @@ except ImportError:  # pragma: no cover - torch built without distributed suppor
 
 from megatron.bridge.models.qwen.modeling_qwen4_exp.ep_ngram_embedding import FrozenEPNgramEmbedding
 from megatron.bridge.models.qwen.modeling_qwen4_exp.gated_residual import (
+    Qwen4ExpLinear,
+    ZeroWeight,
     gated_residual_group_rmsnorm,
 )
+from megatron.bridge.models.qwen.modeling_qwen4_exp.ple_halo import ConvolutionHalo
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
 from megatron.core.transformer.module import MegatronModule
@@ -346,20 +349,15 @@ class PerLayerEmbedding(MegatronModule):
         self.ple_embedding = NGramEmbedding(
             config, self.embed_dim, self.ple_layer_index, pg_collection=pg_collection
         )
-        self.key_proj = nn.Linear(self.embed_dim, hc_hidden_size, bias=False, dtype=dtype)
-        self.value_proj = nn.Linear(self.embed_dim, self.hidden_size, bias=False, dtype=dtype)
+        self.key_proj = Qwen4ExpLinear(self.embed_dim, hc_hidden_size, config)
+        self.value_proj = Qwen4ExpLinear(self.embed_dim, self.hidden_size, config)
         for name in ("norm_key", "norm_query", "norm_conv"):
-            norm = nn.Module()
-            norm.weight = nn.Parameter(torch.zeros(hc_hidden_size, dtype=dtype))
-            setattr(self, name, norm)
+            setattr(self, name, ZeroWeight(hc_hidden_size, dtype=dtype))
         self.conv_kernel_size = config.ple_conv_kernel_size
         self.conv_dilation = config.ple_ngram_size
         self.halo = (self.conv_kernel_size - 1) * self.conv_dilation
         # Depthwise conv weight in the nn.Conv1d layout [channels, 1, kernel].
-        self.conv1d = nn.Module()
-        self.conv1d.weight = nn.Parameter(
-            torch.zeros(hc_hidden_size, 1, self.conv_kernel_size, dtype=dtype)
-        )
+        self.conv1d = ZeroWeight(hc_hidden_size, 1, self.conv_kernel_size, dtype=dtype)
 
         if config.perform_initialization:
             nn.init.normal_(self.key_proj.weight, mean=0.0, std=config.init_method_std)
@@ -374,7 +372,7 @@ class PerLayerEmbedding(MegatronModule):
         self.tp_group = pg_collection.tp
         self.cp_group = pg_collection.cp
         self._ngram_ids: Optional[Tensor] = None
-        self._position_in_segment: Optional[Tensor] = None
+        self._cp_halo: Optional[ConvolutionHalo] = None
         self._position_in_sequence: Optional[Tensor] = None
 
     # ------------------------------------------------------------------ inputs
@@ -385,9 +383,15 @@ class PerLayerEmbedding(MegatronModule):
             token_ids: [b, s] raw token ids of the full (not sequence-parallel-sharded) batch.
             cu_seqlens: Packed-sequence boundaries for THD inputs (``[1, T]`` token ids).
         """
-        assert (
-            get_pg_size(self.cp_group) == 1
-        ), "PerLayerEmbedding does not support context parallelism."
+        cp_size = get_pg_size(self.cp_group)
+        if cp_size > 1:
+            assert getattr(
+                self.config, "qwen4_long_context", False
+            ), "PerLayerEmbedding does not support context parallelism without qwen4_long_context."
+            if self.config.sequence_parallel:
+                raise ValueError(
+                    "Qwen4-Exp long-context PLE requires sequence parallelism disabled"
+                )
         with torch.no_grad():
             self._ngram_ids = self.ple_embedding.compute_ngram_ids(token_ids, cu_seqlens)
             # Conv taps must not read across packed-sequence boundaries.
@@ -397,6 +401,21 @@ class PerLayerEmbedding(MegatronModule):
                 starts = cu_seqlens.to(device=token_ids.device, dtype=torch.long)[:-1]
                 doc_index = torch.searchsorted(starts, positions, right=True) - 1
                 positions = positions - starts[doc_index.clamp_min(0)]
+            self._cp_halo = None
+            if cp_size > 1:
+                from megatron.bridge.models.qwen.modeling_qwen4_exp.context_parallel import (
+                    ContextParallelLayout,
+                )
+
+                layout = ContextParallelLayout.from_global(
+                    seq_len, cu_seqlens, self.cp_group, token_ids.device
+                )
+                self._ngram_ids = self._ngram_ids.index_select(1, layout.indices)
+                if self.halo:
+                    self._cp_halo = ConvolutionHalo.build(
+                        layout, positions, self.conv_kernel_size, self.conv_dilation
+                    )
+                positions = positions.index_select(0, layout.indices)
             self._position_in_sequence = positions.unsqueeze(0).expand(batch_size, -1).contiguous()
 
     def _local_positions(self, seq_len_local: int) -> Tensor:
@@ -422,7 +441,9 @@ class PerLayerEmbedding(MegatronModule):
         tensor-parallel rank.
         """
         s_local = x.shape[0]
-        if self.halo > 0 and self.config.sequence_parallel and self.tp_group.size() > 1:
+        if self._cp_halo is not None:
+            x_ext = self._cp_halo.extend(x, self.cp_group)
+        elif self.halo > 0 and self.config.sequence_parallel and self.tp_group.size() > 1:
             assert (
                 s_local >= self.halo
             ), f"sequence-parallel chunk ({s_local} tokens) shorter than the PLE conv receptive field ({self.halo})"
@@ -445,7 +466,10 @@ class PerLayerEmbedding(MegatronModule):
         out = torch.zeros_like(x, dtype=torch.float32)
         for tap in range(kernel_size):
             offset = (kernel_size - 1 - tap) * dilation  # tap k reads x[t - offset]
-            src = x_ext[self.halo - offset : self.halo - offset + s_local]
+            if self._cp_halo is not None:
+                src = x_ext.index_select(0, self._cp_halo.tap_sources[tap])
+            else:
+                src = x_ext[self.halo - offset : self.halo - offset + s_local]
             valid = (positions >= offset).unsqueeze(-1)
             out = out + torch.where(valid, src.float(), 0.0) * weight[:, tap].float()
         return out.to(x.dtype)

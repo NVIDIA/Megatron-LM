@@ -160,6 +160,8 @@ class Qwen4ExpHybridModel(HybridModel):
                 cp_group=self.pg_collection.cp,
             )
             self.rotary_pos_emb.mrope_section = mrope_section
+            # The outer VL model already assigned explicit positions to CP ranks.
+            self.rotary_pos_emb.is_thd_format = getattr(config, "qwen4_long_context", False)
 
     def forward(
         self,

@@ -34,6 +34,35 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import nvtx_decorator
 
 
+class ZeroWeight(nn.Module):
+    """Weight-only norm or convolution with a zero initializer, including after meta init."""
+
+    def __init__(self, *shape: int, dtype: torch.dtype):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(*shape, dtype=dtype))
+
+    def reset_parameters(self):
+        nn.init.zeros_(self.weight)
+
+
+class Qwen4ExpLinear(nn.Linear):
+    """Projection that retains Qwen's normal initialization when FSDP materializes it."""
+
+    def __init__(self, inputs: int, outputs: int, config: TransformerConfig):
+        # Keep the original construction-time RNG order. The owning module then
+        # initializes its projections in order; FSDP resets individual leaves.
+        self._reset_std = None
+        super().__init__(inputs, outputs, bias=False, dtype=config.params_dtype)
+        if config.perform_initialization:
+            self._reset_std = config.init_method_std
+
+    def reset_parameters(self):
+        if self._reset_std is None:
+            super().reset_parameters()
+        else:
+            nn.init.normal_(self.weight, std=self._reset_std)
+
+
 def gated_residual_group_rmsnorm(x: Tensor, weight: Tensor, n: int, eps: float) -> Tensor:
     """Zero-centered RMSNorm applied independently to each of the ``n`` residual streams.
 
@@ -85,13 +114,12 @@ class GatedResidualHyperConnection(MegatronModule):
         hc_hidden_size = self.n * self.hidden_size
         dtype = config.params_dtype
 
-        self.hc_norm = nn.Module()
-        self.hc_norm.weight = nn.Parameter(torch.zeros(hc_hidden_size, dtype=dtype))
-        self.input_mix_weight_down = nn.Linear(hc_hidden_size, self.rank, bias=False, dtype=dtype)
-        self.input_mix_weight_up = nn.Linear(self.rank, hc_hidden_size, bias=False, dtype=dtype)
+        self.hc_norm = ZeroWeight(hc_hidden_size, dtype=dtype)
+        self.input_mix_weight_down = Qwen4ExpLinear(hc_hidden_size, self.rank, config)
+        self.input_mix_weight_up = Qwen4ExpLinear(self.rank, hc_hidden_size, config)
         self.block_inject_weight: nn.Linear | None
         if use_combine:
-            self.block_inject_weight = nn.Linear(hc_hidden_size, self.n, bias=False, dtype=dtype)
+            self.block_inject_weight = Qwen4ExpLinear(hc_hidden_size, self.n, config)
         else:
             self.block_inject_weight = None
 
