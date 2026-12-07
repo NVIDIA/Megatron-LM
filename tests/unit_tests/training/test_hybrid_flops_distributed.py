@@ -2,6 +2,8 @@
 
 """Real collectives for missing and invalid Hybrid FLOP estimates."""
 
+import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import ClassVar
@@ -57,7 +59,7 @@ def test_pipeline_flops_status_reaches_every_rank(pipeline_group, case):
         chunks = (
             []
             if case == "encoder-only"
-            else [_chunk(config, [MegatronModule(config)], post_process=False)]
+            else [_chunk(config, [_bare(UncountedGainLayer, config)], post_process=False)]
         )
     elif rank == 1 and case == "unsupported-and-error":
         # A malformed estimator is an error even when another stage is unsupported.
@@ -66,14 +68,14 @@ def test_pipeline_flops_status_reaches_every_rank(pipeline_group, case):
     kwargs = dict(total_real_tokens_in_batch=7, seqlen_squared_sum_in_batch=49)
     if case == "encoder-only":
         assert _hybrid_model_flops(chunks, pipeline_group, **kwargs) == 86_016 * (size - 1)
-    elif rank == 0:
-        with pytest.raises(
-            NotImplementedError, match="MegatronModule must implement estimate_flops"
-        ):
-            _hybrid_model_flops(chunks, pipeline_group, **kwargs)
-    else:
-        with pytest.raises(ValueError, match="invalid FLOP estimate"):
-            _hybrid_model_flops(chunks, pipeline_group, **kwargs)
+        return
+    warning = pytest.warns(RuntimeWarning, match="UncountedGainLayer.*estimate_flops")
+    with warning if rank == 0 else nullcontext():
+        if case == "unsupported":
+            assert math.isnan(_hybrid_model_flops(chunks, pipeline_group, **kwargs))
+        else:
+            with pytest.raises(ValueError, match="invalid FLOP estimate"):
+                _hybrid_model_flops(chunks, pipeline_group, **kwargs)
 
 
 def test_wrapped_router_metadata_reaches_encoder_ranks(pipeline_group):
@@ -109,7 +111,7 @@ def test_wrapped_router_metadata_reaches_encoder_ranks(pipeline_group):
     )
 
 
-def test_mimo_counts_one_language_pipeline_and_propagates_estimator_errors(pipeline_group):
+def test_mimo_counts_one_language_pipeline_and_propagates_missing_estimates(pipeline_group):
     size = torch.distributed.get_world_size(pipeline_group)
     rank = torch.distributed.get_rank()
     encoder_size = size // 2
@@ -146,9 +148,10 @@ def test_mimo_counts_one_language_pipeline_and_propagates_estimator_errors(pipel
         assert num_floating_point_operations(config, **kwargs) == 86_016 * pp_size
 
         if rank == size - 1:
-            hybrid.decoder.layers[0] = MegatronModule(config)
-        with pytest.raises(NotImplementedError if rank == size - 1 else ValueError):
-            num_floating_point_operations(config, **kwargs)
+            hybrid.decoder.layers[0] = _bare(UncountedGainLayer, config)
+        warning = pytest.warns(RuntimeWarning, match="UncountedGainLayer.*estimate_flops")
+        with warning if rank == size - 1 else nullcontext():
+            assert math.isnan(num_floating_point_operations(config, **kwargs))
     finally:
         language.destroy()
 

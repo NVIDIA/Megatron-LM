@@ -2,6 +2,7 @@
 
 """Runtime integration for layers implemented outside Megatron Core."""
 
+import math
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -98,7 +99,10 @@ def test_training_forwards_packed_sequence_counts_to_external_estimator(monkeypa
 
 
 @pytest.mark.parametrize("pattern", ["-", None], ids=["pattern", "config-list"])
-def test_training_propagates_missing_layer_estimator(pattern):
+def test_training_warns_about_layer_without_estimator(pattern):
+    class ExternalLayerWithoutEstimator(MegatronModule):
+        pass
+
     config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=2)
     layer_config = create_layer_config(config, "-")
     model_config = HybridModelConfig(
@@ -107,13 +111,13 @@ def test_training_propagates_missing_layer_estimator(pattern):
         hybrid_layer_pattern=pattern,
         hybrid_layer_config_list=[layer_config] if pattern is None else None,
     )
-    model = _model(config, [MegatronModule(layer_config)])
+    model = _model(config, [ExternalLayerWithoutEstimator(layer_config)])
     model.hybrid_layer_pattern = pattern
     model.hybrid_layer_config_list = model_config.hybrid_layer_config_list
     chunks = _hybrid_model_chunks_for_runtime_metrics([model], model_config)
 
-    with pytest.raises(NotImplementedError, match="MegatronModule must implement estimate_flops"):
-        _flops(*chunks, model_config=model_config)
+    with pytest.warns(RuntimeWarning, match="ExternalLayerWithoutEstimator.*estimate_flops"):
+        assert math.isnan(_flops(*chunks, model_config=model_config))
 
 
 @pytest.mark.parametrize("pattern", ["---", None], ids=["pattern", "config-list"])
@@ -241,6 +245,19 @@ def test_virtual_chunks_are_summed_before_reducing_only_the_pipeline_group(
     ]
     assert _flops(*chunks) == expected_local + 1000
     assert reductions == [expected_local]
+
+
+def test_missing_estimator_does_not_hide_a_broken_virtual_chunk():
+    config = _config()
+    unsupported = _model(config, [MegatronModule(config)], post_process=False)
+    broken = _model(config, [], post_process=False)
+    broken.estimate_flops = Mock(side_effect=ValueError("broken FLOP estimator"))
+
+    with (
+        pytest.warns(RuntimeWarning, match="MegatronModule.*estimate_flops"),
+        pytest.raises(ValueError, match="broken FLOP estimator"),
+    ):
+        _flops(unsupported, broken)
 
 
 @pytest.mark.parametrize("local_estimate", [None, float("nan"), -1, 1j])

@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import sys
+import warnings
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -828,12 +829,19 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
 
 
 def _hybrid_model_flops(hybrid_models, pp_group, *, contribute=True, **kwargs):
-    """Validate every local estimator and sum contributing ranks' FLOPs."""
+    """Sum contributing ranks' FLOPs, or return NaN if any rank lacks an estimator."""
     error = None
+    unavailable = False
     flops = 0.0
     try:
         for model in hybrid_models:
-            estimate = model.estimate_flops(include_backward=True, **kwargs)
+            try:
+                estimate = model.estimate_flops(include_backward=True, **kwargs)
+            except NotImplementedError as exc:
+                # Core names the missing layer even when it is nested inside the decoder.
+                warnings.warn(f"FLOPs are unavailable. {exc}", RuntimeWarning, stacklevel=2)
+                unavailable = True
+                continue
             if not math.isfinite(estimate) or estimate < 0:
                 raise ValueError("The local model returned an invalid FLOP estimate.")
             flops += float(estimate)
@@ -846,16 +854,18 @@ def _hybrid_model_flops(hybrid_models, pp_group, *, contribute=True, **kwargs):
         device = "cpu"
         if torch.cuda.is_available() and torch.distributed.get_backend(pp_group) != "gloo":
             device = torch.cuda.current_device()
-        total = torch.tensor([flops, error is not None], dtype=torch.float64, device=device)
+        total = torch.tensor(
+            [flops, error is not None, unavailable], dtype=torch.float64, device=device
+        )
         torch.distributed.all_reduce(total, group=pp_group)
-        flops, failed = total.tolist()
+        flops, failed, unavailable = total.tolist()
         if failed and error is None:
             raise ValueError("A peer rank returned an invalid FLOP estimate or could not estimate.")
     if error is not None:
         raise error
     if not math.isfinite(flops):
         raise ValueError("The total FLOP estimate is not finite.")
-    return flops
+    return float("nan") if unavailable else flops
 
 
 def num_floating_point_operations(
@@ -894,8 +904,8 @@ def num_floating_point_operations(
             padding shows up in the reported FLOPs.
         hybrid_models: All local, unwrapped model chunks for a hybrid language backbone.
 
-    Raises:
-        NotImplementedError: A local Hybrid layer does not implement its FLOP estimator.
+    Returns:
+        Batch FLOPs, or NaN if a Hybrid layer has not implemented its estimator.
     """
     llm_seq_length = sequence_length
     if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
@@ -3814,7 +3824,8 @@ def training_log(
             elapsed_time_per_iteration * 10**12 * llm_world_size
         )
 
-        one_logger_utils.track_e2e_metrics(cfg.logger.log_throughput, throughput)
+        log_throughput = cfg.logger.log_throughput and math.isfinite(throughput)
+        one_logger_utils.track_e2e_metrics(log_throughput, throughput if log_throughput else None)
 
         # We log to stdout after the first iteration (controlled by `is_first_iteration`)
         # to document initialization overhead. Log statistics to TensorBoard and
@@ -3839,7 +3850,7 @@ def training_log(
         log_string += ' elapsed time per iteration (ms): {:.1f} |'.format(
             elapsed_time_per_iteration * 1000.0
         )
-        if cfg.logger.log_throughput:
+        if log_throughput:
             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
             if cfg.logger.log_timers_to_tensorboard:
                 if writer:
@@ -3926,9 +3937,7 @@ def training_log(
         callback_manager.callback_context.timers_to_log = timers_to_log
         callback_manager.callback_context.batch_size = batch_size
         callback_manager.callback_context.elapsed_time_per_iteration = elapsed_time_per_iteration
-        callback_manager.callback_context.throughput = (
-            throughput if cfg.logger.log_throughput else None
-        )
+        callback_manager.callback_context.throughput = throughput if log_throughput else None
         callback_manager.trigger("on_log")
         log_string += "".join(log_fragments)
         print_rank_last(log_string)
@@ -3948,7 +3957,7 @@ def training_log(
                 meter=_otel_telemetry_log.meter,
                 step_duration_ms=elapsed_time_per_iteration * 1000.0,
                 loss=_avg_loss,
-                throughput_tflops=throughput if cfg.logger.log_throughput else None,
+                throughput_tflops=throughput if log_throughput else None,
                 grad_norm=grad_norm,
                 learning_rate=learning_rate,
                 skipped_iters=_otel_skipped_iters_snapshot,

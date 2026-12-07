@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Small GPU training/resume check for Hybrid wrappers and their FLOP estimators.
+"""Small GPU training/resume check for Hybrid wrappers and optional FLOP estimates.
 
 Run with torchrun -m tests.functional_tests.test_cases.hybrid.hybrid_bridge_runtime.train
 --output DIR [--missing-estimator] [--wrapped] [--resume] [--iterations 4].
@@ -71,8 +71,9 @@ class LanguageWrapper(MegatronModule):
 class CheckTraining(Callback):
     """Check real optimizer updates and record restart-comparable results."""
 
-    def __init__(self, output):
+    def __init__(self, output, missing):
         self.output = output
+        self.missing = missing
         self.losses = []
 
     def on_train_start(self, context):
@@ -89,7 +90,10 @@ class CheckTraining(Callback):
         self.losses.append((context.train_state.iteration, loss))
 
     def on_log(self, context):
-        assert context.throughput is not None and context.throughput > 0
+        if self.missing:
+            assert context.throughput is None
+        else:
+            assert context.throughput is not None and context.throughput > 0
 
     def on_train_end(self, context):
         weights = {
@@ -99,7 +103,7 @@ class CheckTraining(Callback):
         assert all(torch.isfinite(value).all() for value in weights.values())
         assert any(not torch.equal(value, self.initial[key]) for key, value in weights.items())
         flops = context.train_state.num_floating_point_operations_so_far
-        assert math.isfinite(flops) and flops > 0
+        assert math.isnan(flops) if self.missing else math.isfinite(flops) and flops > 0
         rank = torch.distributed.get_rank()
         torch.save(
             {
@@ -189,7 +193,7 @@ def main():
             ModelType.encoder_or_decoder,
             forward_step,
             model_provider=provider,
-            callbacks=[CheckTraining(options.output)],
+            callbacks=[CheckTraining(options.output, options.missing_estimator)],
         )
     finally:
         target_allowlist.remove_prefix("tests.")

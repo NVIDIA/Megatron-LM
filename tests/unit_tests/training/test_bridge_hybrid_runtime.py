@@ -6,6 +6,7 @@ Parameter-free instances retain the real class hierarchy and estimator methods.
 GPU construction and forward/backward belong to the model integration tests.
 """
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -79,7 +80,7 @@ def test_bridge_vl_training_metrics(vl_types, add_decoder, monkeypatch):
 
 
 @pytest.mark.parametrize("family", ["kimi_k3", "inkling2"])
-def test_bridge_custom_layers_require_flop_estimators(family):
+def test_bridge_custom_layers_without_estimators_warn_with_the_layer_name(family):
     if family == "kimi_k3":
         from megatron.bridge.models.kimi.kimi_k3_config import KimiK3ModelConfig
         from megatron.bridge.models.kimi.modeling_kimi_k3.stack import KimiK3Layer, KimiK3Stack
@@ -114,8 +115,11 @@ def test_bridge_custom_layers_require_flop_estimators(family):
     if family == "kimi_k3":
         model.decoder = _bare(KimiK3Stack, config.transformer, layers=torch.nn.ModuleList([layer]))
     chunks = _hybrid_model_chunks_for_runtime_metrics([model], config)
-    with pytest.raises(NotImplementedError, match="estimate_flops"):
-        num_floating_point_operations(config, batch_size=1, sequence_length=7, hybrid_models=chunks)
+    with pytest.warns(RuntimeWarning, match=rf"\b{layer_type.__name__}\b.*estimate_flops"):
+        result = num_floating_point_operations(
+            config, batch_size=1, sequence_length=7, hybrid_models=chunks
+        )
+    assert math.isnan(result)
 
 
 def test_stock_hybrid_training_metrics():
