@@ -88,12 +88,7 @@ def _run(handle, halo: int) -> RunResult:
     model, mask = _Fp32Model(handle.model), loss_mask[:, 1:].to(on)
     reset_run_state(handle)
     logprobs = rl_utils.get_logprobs(
-        model,
-        tokens.to(on),
-        position_ids.to(on),
-        sequence_packing=True,
-        packed_seq_params=params,
-        loss_mask=mask,
+        model, tokens.to(on), position_ids.to(on), sequence_packing=True, packed_seq_params=params
     )
     loss = -(logprobs.double() * mask).sum() / mask.sum()
     loss.backward()

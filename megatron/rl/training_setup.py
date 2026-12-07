@@ -15,6 +15,7 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     update_num_microbatches,
 )
+from megatron.core.shared_prefix import check_shared_prefix_support
 from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.utils import get_model_config, log_single_rank
@@ -190,20 +191,29 @@ def _global_aux_loss_coeff(config: Any) -> float:
     return next((coeff for name, coeff in zip(types, coeffs) if name == "global_aux_loss"), 0.0)
 
 
-def check_share_prefixes_model(config: Any, model: Any = ()) -> None:
-    """At launch, refuse the settings of the model chunks in ``model`` that bins with shared
-    prefixes do not support: their first forward comes after the first rollouts."""
+def check_share_prefixes_model(config: Any, model: Any) -> None:
+    """At launch, refuse what bins with shared prefixes do not support: their first forward
+    comes after the first rollouts. megatron/core checks the model chunks in ``model``. The
+    entries below are what that check does not cover. One error gives every reason."""
+    option = "--rl-sequence-packing-share-prefixes"
+    # Chunks with the same settings give the same message.
+    core_errors: dict[str, NotImplementedError] = {}
+    for chunk in model:
+        try:
+            check_shared_prefix_support(chunk)
+        except NotImplementedError as error:
+            core_errors.setdefault(str(error), error)
+    messages = [f"{option}: {message}." for message in core_errors]
     partial_moe_graphs = {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess}
-    # cuDNN is the default backend, also in the config of a model without such a mixer.
+    # The Mamba and gated delta product mixers refuse their cuDNN backends in the forward only.
+    # cuDNN is the default gated delta product backend, also in the config of a model without
+    # such a mixer.
     cudnn_gdp = config.gdp_backend != "fla" and any(
         isinstance(module, GatedDeltaProductMixer) for chunk in model for module in chunk.modules()
     )
     unsupported = [
         reason
         for hit, reason in (
-            (config.hidden_dropout > 0, "hidden dropout"),
-            (config.attention_dropout > 0, "attention dropout"),
-            (config.batch_invariant_mode, "batch-invariant mode"),
             (config.mamba_kernel_backend == "cudnn", "the cuDNN Mamba backend"),
             (cudnn_gdp, "the cuDNN gated delta product backend"),
             # An MoE layer built with these graphs calls its router without packed_seq_params.
@@ -219,9 +229,9 @@ def check_share_prefixes_model(config: Any, model: Any = ()) -> None:
         if hit
     ]
     if unsupported:
-        raise ValueError(
-            "--rl-sequence-packing-share-prefixes does not support " + ", ".join(unsupported) + "."
-        )
+        messages.append(f"{option} does not support " + ", ".join(unsupported) + ".")
+    if messages:
+        raise ValueError(" ".join(messages)) from next(iter(core_errors.values()), None)
 
 
 def describe_run_mode(rl_config: Any, *, skip_train: bool, optimizer_built: bool) -> str:

@@ -326,6 +326,9 @@ def find_shared_prefixes(
     tokens: Tensor, prefix_lengths: Tensor, halo: int
 ) -> tuple[list[int], list[int]]:
     """Per row: the first row with its prefix, and the tokens it may leave to a row holding it."""
+    # A column at or past the longest prefix is -1 in every row and tells no two rows apart.
+    width = int(prefix_lengths.max()) if prefix_lengths.numel() else 0
+    tokens = tokens[:, : max(width, 1)]
     columns = torch.arange(tokens.shape[1], device=tokens.device)
     prefixes = tokens.masked_fill(columns >= prefix_lengths[:, None], -1)
     groups = torch.unique(prefixes, dim=0, return_inverse=True)[1].tolist()

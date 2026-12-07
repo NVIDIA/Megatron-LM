@@ -135,12 +135,11 @@ class RLConfig:
     rl_sequence_packing_share_prefixes: bool = field(default=False, metadata=_BOOL_OPTIONAL)
     """Store a prompt once per bin for the sequences that start with it. The first such sequence
     is stored whole; the others keep their last prompt tokens (one more than the MTP depth) and
-    read the rest from it (PackedSeqParams.seq_prefix). With this option the MTP loss counts
-    generated tokens only; without it the MTP loss counts every token of a bin, so the two
-    settings train different MTP objectives. Requires rl_use_sequence_packing; not supported with
-    CUDA graphs in training, local CUDA graphs of the MoE router, dropout, batch-invariant mode,
-    the cuDNN Mamba backend, the cuDNN gated delta product backend (the default; set
-    gdp_backend to "fla") or global_aux_loss."""
+    read the rest from it (PackedSeqParams.seq_prefix). Requires rl_use_sequence_packing; not
+    supported with CUDA graphs in training, local CUDA graphs of the MoE router, global_aux_loss,
+    or a model setting that shared-prefix batches do not support, such as dropout,
+    batch-invariant mode, the cuDNN Mamba backend and the cuDNN gated delta product backend
+    (the default; set gdp_backend to "fla")."""
 
     rl_training_cuda_graphs: bool = field(default=False, metadata=_BOOL_OPTIONAL)
     """If set, do not toggle CUDA graphs on/off between inference and training phases."""

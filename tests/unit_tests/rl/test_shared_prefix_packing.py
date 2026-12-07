@@ -2,21 +2,22 @@
 
 """Shared-prefix mode of the RL sequence packer: layout of the bins, the logprobs, loss and
 gradients they give through get_logprobs against the bins of the packer without the mode, and
-what the RL loop passes and refuses with the mode."""
+what the RL loop refuses with the mode."""
 
 import dataclasses
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from megatron.core.shared_prefix import get_shared_prefix_plan
+from megatron.core.shared_prefix import find_shared_prefixes, get_shared_prefix_plan
 from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_token_prediction import (
     MTPLossAutoScaler,
     process_mtp_loss,
@@ -33,6 +34,8 @@ from megatron.training.config import RLConfig
 
 VOCAB, HIDDEN, WIDTH, PAD = 32, 16, 24, 0
 MAX_SEQUENCES_PER_BIN = 8
+# Pad tokens behind the last sequence of a bin in the tests that train on it.
+TAIL = 8
 # (prompt length, completion lengths) of every prompt. The last prompt is no longer than the
 # halo of an MTP model, so its sequences stay whole there.
 ROLLOUTS = [(12, (5, 9, 3)), (7, (4, 6)), (3, (2, 2))]
@@ -124,6 +127,9 @@ def test_sequence_that_ends_inside_its_prompt_shares_nothing():
     assert info.seq_prefix == {1: (0, 7)}
     assert [info.seq_lengths[index] for index in (2, 3)] == [7, 7]
     get_shared_prefix_plan(params[0])
+    # Without a prompt length every row has the empty prefix of the first row.
+    tokens = torch.tensor([[5, 6], [5, 7]])
+    assert find_shared_prefixes(tokens, torch.tensor([0, 0]), 1) == ([0, 0], [0, 0])
 
 
 def _cross_entropy(labels, logits):
@@ -153,8 +159,7 @@ class _PrefixMeanModel(torch.nn.Module):
             weight = torch.randn(shape, generator=generator, dtype=torch.float64)
             setattr(self, name, torch.nn.Parameter(weight))
 
-    def forward(self, tokens, position_ids, attention_mask, packed_seq_params, loss_mask, **_):
-        self.loss_mask = loss_mask
+    def forward(self, tokens, position_ids, attention_mask, packed_seq_params, **_):
         params = packed_seq_params
         if params.seq_prefix is None:
             # A flat pack is a plan in which every segment is independent.
@@ -178,7 +183,7 @@ class _PrefixMeanModel(torch.nn.Module):
         states = process_mtp_loss(
             hidden_states=torch.cat(heads)[:, None],
             labels=None,
-            loss_mask=loss_mask,
+            loss_mask=None,
             output_layer=lambda hidden, **_: (hidden @ self.output, None),
             output_weight=None,
             is_training=False,
@@ -204,7 +209,9 @@ def _train_step(model, trajs, masks, halo, multiple):
 
     Returns the logprobs of the generated tokens in sequence order, the loss and the gradients.
     """
-    tokens, position_ids, loss_mask, info, params = _pack(trajs, masks, halo, multiple=multiple)
+    # The MTP loss counts the pad tokens behind the last sequence, so every bin gets TAIL of them.
+    bin_size = _pack(trajs, masks, halo, multiple=multiple)[3].seq_starts[0][-1] + TAIL
+    tokens, position_ids, loss_mask, info, params = _pack(trajs, masks, halo, bin_size, multiple)
     assert len(tokens) == 1 and bool(info.seq_prefix) == bool(halo)
     indices, starts = info.bin_seq_indices[0], info.seq_starts[0]
     stored = [info.seq_lengths[index] for index in indices]
@@ -217,15 +224,8 @@ def _train_step(model, trajs, masks, halo, multiple):
 
     model.zero_grad()
     logprobs = rl_utils.get_logprobs(
-        model,
-        tokens,
-        position_ids,
-        sequence_packing=True,
-        packed_seq_params=params[0],
-        loss_mask=mask,
+        model, tokens, position_ids, sequence_packing=True, packed_seq_params=params[0]
     )
-    # The model gets the mask of the tokens, which is the packer's loss mask.
-    assert torch.equal(model.loss_mask, loss_mask)
     loss, *_ = rl_utils.calculate_grpo_loss(
         current_logprobs=logprobs,
         old_logprobs=logprobs.detach(),
@@ -273,92 +273,7 @@ def test_shared_bin_trains_like_the_flat_bin(rl_globals, multiple):
         torch.testing.assert_close(grads[name], grad, msg=name)
 
 
-def test_mtp_training_on_a_shared_bin_needs_the_loss_mask(rl_globals):
-    """Over all tokens the MTP loss counts a shared prompt once, not once per sequence, so it
-    refuses to train on such a bin when get_logprobs gets no mask. Forwards without gradients
-    and bins without shared prefixes do not need one."""
-    model = _PrefixMeanModel()
-    trajs, masks = _rollouts()
-    for halo, no_grad, refused in ((3, False, True), (3, True, False), (0, False, False)):
-        tokens, position_ids, _, _, params = _pack(trajs, masks, halo)
-        call = dict(sequence_packing=True, packed_seq_params=params[0], no_grad=no_grad)
-        with pytest.raises(ValueError, match="loss_mask") if refused else nullcontext():
-            rl_utils.get_logprobs(model, tokens, position_ids, **call)
-
-
-def test_loss_mask_follows_the_context_parallel_partition(rl_globals, monkeypatch):
-    """Under context parallelism the model gets the rows of the token mask that this rank holds."""
-    tokens = torch.arange(1, 17)[None]
-    mask = (torch.arange(15) % 3 > 0).float()[None]
-    rows = torch.tensor([0, 1, 2, 3, 12, 13, 14, 15])
-    seen = {}
-
-    def model(tokens, position_ids, attention_mask, **kwargs):
-        seen.update(kwargs)
-        return torch.zeros(1, tokens.shape[1], VOCAB)
-
-    model.config = SimpleNamespace(flash_decode=False)
-    model.pg_collection = SimpleNamespace(cp=object(), pp=None, tp=None)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
-    monkeypatch.setattr(rl_utils, "is_pp_last_stage", lambda group: False)
-    monkeypatch.setattr(
-        rl_utils,
-        "_scatter_for_context_parallel",
-        lambda tokens, position_ids, params, group: (
-            tokens[:, rows],
-            position_ids[:, rows],
-            params,
-            None,
-            SimpleNamespace(partition_index=rows),
-        ),
-    )
-
-    rl_utils.get_logprobs(model, tokens, tokens, loss_mask=mask)
-    assert torch.equal(seen["loss_mask"], F.pad(mask, (1, 0))[:, rows])
-    rl_utils.get_logprobs(model, tokens, tokens)
-    assert seen["loss_mask"] is None
-
-
-@pytest.mark.parametrize("share_prefixes", [False, True])
-def test_training_step_passes_the_loss_mask_with_shared_prefixes(
-    rl_globals, monkeypatch, share_prefixes
-):
-    """The training forward of train_rl.py gives get_logprobs the loss mask of the bin when the
-    packer shares prefixes, so an MTP model trains on a bin with a dependent, and no mask
-    otherwise."""
-    with patch("logging.basicConfig"):  # train_rl.py reconfigures the root logger on import
-        import train_rl
-
-    model = _PrefixMeanModel()
-    halo = model.config.mtp_num_layers + 1 if share_prefixes else 0
-    tokens, position_ids, loss_mask, info, params = _pack(*_rollouts(), halo)
-    assert bool(info.seq_prefix) == share_prefixes
-    rl_config = RLConfig(
-        rl_use_sequence_packing=True, rl_sequence_packing_share_prefixes=share_prefixes
-    )
-    packed = (tokens, None, None, loss_mask[:, 1:], position_ids, None, None)
-    packed += (info.seq_starts[0], None, info.bin_seq_indices[0], params[0])
-    monkeypatch.setattr(train_rl, "stimer", MagicMock())
-    monkeypatch.setattr(train_rl, "get_timers", MagicMock)
-    monkeypatch.setattr(train_rl, "get_rl_runtime_state", MagicMock)
-    monkeypatch.setattr(train_rl, "get_run_config", lambda: SimpleNamespace(rl=rl_config))
-    monkeypatch.setattr(train_rl, "is_pipeline_last_stage", lambda: True)
-    monkeypatch.setattr(train_rl, "load_packed_data_by_index", lambda *args: packed)
-    monkeypatch.setattr(train_rl, "calculate_grpo_loss", lambda **kwargs: (None,) * 6)
-
-    # Without the mask the MTP loss refuses the bin that shares prefixes.
-    train_rl.forward_step(iter([(torch.tensor(0),)]), model)
-    # The model gets the mask of the tokens, which is the packer's loss mask.
-    if share_prefixes:
-        assert torch.equal(model.loss_mask, loss_mask)
-    else:
-        assert model.loss_mask is None
-
-
 MODEL = dict(
-    hidden_dropout=0.0,
-    attention_dropout=0.0,
-    batch_invariant_mode=False,
     mamba_kernel_backend="triton",
     gdp_backend="cudnn",
     cuda_graph_impl="local",
@@ -373,9 +288,6 @@ GLOBAL_LOSS = dict(moe_router_load_balancing_type=["aux_loss", "global_aux_loss"
 @pytest.mark.parametrize(
     "share_prefixes, skip_train, model, match",
     [
-        (True, False, dict(hidden_dropout=0.1), "hidden dropout"),
-        (True, False, dict(attention_dropout=0.1), "attention dropout"),
-        (True, False, dict(batch_invariant_mode=True), "batch-invariant mode"),
         (True, False, dict(mamba_kernel_backend="cudnn"), "cuDNN Mamba"),
         (True, False, ROUTER_GRAPH, "MoE router"),
         (True, False, dict(GLOBAL_LOSS, moe_aux_loss_coeff=[1e-2, 1e-2]), "global_aux_loss"),
@@ -384,13 +296,13 @@ GLOBAL_LOSS = dict(moe_router_load_balancing_type=["aux_loss", "global_aux_loss"
         (True, False, dict(ROUTER_GRAPH, cuda_graph_impl="none"), None),
         (True, False, dict(cuda_graph_modules=[CudaGraphModule.attn]), None),
         # Without the option, and in a run that only evaluates, no bin shares a prefix.
-        (False, False, dict(hidden_dropout=0.1), None),
-        (True, True, dict(hidden_dropout=0.1), None),
+        (False, False, ROUTER_GRAPH, None),
+        (True, True, ROUTER_GRAPH, None),
     ],
 )
 def test_share_prefixes_model_validation(monkeypatch, share_prefixes, skip_train, model, match):
-    """The RL setup refuses at launch the model settings that a bin with shared prefixes does
-    not support: the first such bin reaches the model after the first rollouts."""
+    """The RL setup refuses at launch the settings of this training loop that a bin with shared
+    prefixes does not support: the first such bin reaches the model after the first rollouts."""
     model_config = SimpleNamespace(**{**MODEL, **model})
     run_config = SimpleNamespace(validation=SimpleNamespace(skip_train=skip_train))
     monkeypatch.setattr(training_setup, "get_args", SimpleNamespace)
@@ -426,8 +338,9 @@ def test_share_prefixes_refuses_the_cudnn_gdp_backend(backend, mixers, match):
     """The launch check reads the backend only for a model that holds a gated delta product
     mixer, which refuses a bin with shared prefixes on the cuDNN backend."""
     config = SimpleNamespace(**{**MODEL, "gdp_backend": backend})
-    # The check reads the class of a module only, so the mixer is not built.
+    # The check reads the class and the config of a mixer, so the mixer gets no layers.
     mixer = GatedDeltaProductMixer.__new__(GatedDeltaProductMixer)
-    chunk = SimpleNamespace(modules=lambda: [torch.nn.Identity()] + [mixer] * mixers)
+    MegatronModule.__init__(mixer, config)
+    chunk = torch.nn.ModuleList([torch.nn.Identity()] + [mixer] * mixers)
     with nullcontext() if match is None else pytest.raises(ValueError, match=match):
         training_setup.check_share_prefixes_model(config, [chunk])
