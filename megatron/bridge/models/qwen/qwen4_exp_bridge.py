@@ -41,10 +41,10 @@ import torch
 import torch.nn as nn
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     GatedMLPMapping,
     GDNConv1dMapping,
@@ -54,9 +54,9 @@ from megatron.bridge.models.conversion.param_mapping import (
     ReplicatedMapping,
     RMSNorm2ZeroCenteredRMSNormMapping,
 )
-from megatron.bridge.models.conversion.utils import moe_experts_stored_packed
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource, StateDict
+from megatron.bridge.conversion.utils import moe_experts_stored_packed
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
 from megatron.bridge.models.qwen.modeling_qwen4_exp.ep_ngram_embedding import FrozenEPNgramEmbedding
 from megatron.bridge.models.qwen.modeling_qwen4_exp.model import Qwen4ExpHybridModel
 from megatron.bridge.models.qwen.modeling_qwen4_exp.vl_model import Qwen4ExpVLModel
@@ -66,7 +66,7 @@ from megatron.bridge.models.qwen.qwen4_exp_config import (
     Qwen4ExpVLModelConfig,
 )
 from megatron.bridge.models.qwen.qwen35_bridge import _moe_routed_expert_mappings
-from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import _get_vision_mappings
+from megatron.bridge.models.qwen.qwen_vl.qwen35_vl_bridge import _get_vision_mappings
 
 _LAYER_TYPE_TO_LINEAR = {
     "linear_attention": 1,

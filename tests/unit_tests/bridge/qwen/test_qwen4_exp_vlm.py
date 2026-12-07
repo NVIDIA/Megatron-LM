@@ -27,8 +27,8 @@ from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.qwen.modeling_qwen4_exp.model import _Qwen4ExpMultimodalRotaryEmbedding
 from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa import QSAIndexer
 from megatron.bridge.models.qwen.qwen4_exp_bridge import Qwen4ExpBridge, Qwen4ExpTextBridge

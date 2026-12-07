@@ -27,12 +27,13 @@ import torch
 from safetensors.torch import save_file
 from transformers import AutoConfig, AutoModelForCausalLM
 
+from megatron.bridge.conversion.model_bridge import get_model_bridge
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
-from megatron.bridge.models.bailing.modeling_bailing_moe_v2.configuration_bailing_moe_v2 import (
+from megatron.bridge.models.bailing.bailing_moe_v2.bailing_moe2_bridge import BailingMoeV2Bridge
+from megatron.bridge.models.bailing.bailing_moe_v2.modeling.configuration_bailing_moe_v2 import (
     BailingMoeV2Config,
 )
-from megatron.bridge.models.bailing.modeling_bailing_moe_v2.modeling_bailing_moe_v2 import (
+from megatron.bridge.models.bailing.bailing_moe_v2.modeling.modeling_bailing_moe_v2 import (
     BailingMoeV2Attention,
     BailingMoeV2ForCausalLM,
     BailingMoeV2Gate,
@@ -40,8 +41,7 @@ from megatron.bridge.models.bailing.modeling_bailing_moe_v2.modeling_bailing_moe
     BailingMoeV2SdpaAttention,
     apply_rotary_pos_emb,
 )
-from megatron.bridge.models.conversion.model_bridge import get_model_bridge
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
@@ -184,7 +184,7 @@ def _toy_config(**overrides) -> BailingMoeV2Config:
 
 def _write_run_config(model_config: BridgeGPTModelConfig, path) -> None:
     """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
     from megatron.training.config import (
         CheckpointConfig,
         InferenceConfigContainer,
@@ -202,7 +202,7 @@ def _write_run_config(model_config: BridgeGPTModelConfig, path) -> None:
 @contextmanager
 def _as_distributed_checkpoint():
     """The loaders expect a torch_dist checkpoint; these tests only exercise its config path."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
 
     with patch.object(
         checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True

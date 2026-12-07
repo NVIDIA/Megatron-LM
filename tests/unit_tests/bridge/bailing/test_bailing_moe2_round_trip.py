@@ -22,11 +22,11 @@ import torch
 from safetensors.torch import save_file
 
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.bailing.modeling_bailing_moe_v2 import modeling_bailing_moe_v2
-from megatron.bridge.models.bailing.modeling_bailing_moe_v2.configuration_bailing_moe_v2 import (
+from megatron.bridge.models.bailing.bailing_moe_v2.modeling import modeling_bailing_moe_v2
+from megatron.bridge.models.bailing.bailing_moe_v2.modeling.configuration_bailing_moe_v2 import (
     BailingMoeV2Config,
 )
-from megatron.bridge.models.bailing.modeling_bailing_moe_v2.modeling_bailing_moe_v2 import (
+from megatron.bridge.models.bailing.bailing_moe_v2.modeling.modeling_bailing_moe_v2 import (
     BailingMoeV2ForCausalLM,
     BailingMoeV2RotaryEmbedding,
 )

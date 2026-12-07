@@ -40,7 +40,7 @@ from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa import (
     QwenSparseSelfAttention,
     QwenSparseSelfAttentionSubmodules,
 )
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
+from megatron.bridge.models.qwen.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
 from megatron.core.models.backends import get_backend_from_config
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
     get_transformer_layer_with_experimental_attention_variant_spec,

@@ -25,11 +25,11 @@ import torch
 import yaml
 from transformers import PretrainedConfig
 
+from megatron.bridge.conversion.checkpoint import load_model_config
+from megatron.bridge.conversion.param_mapping import AutoMapping
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models import qwen
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion.checkpoint import load_model_config
-from megatron.bridge.models.conversion.param_mapping import AutoMapping
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.qwen.modeling_qwen4_exp.model import Qwen4ExpGatedDeltaNet
 from megatron.bridge.models.qwen.qwen4_exp_bridge import (
     PLENGramEmbeddingMapping,

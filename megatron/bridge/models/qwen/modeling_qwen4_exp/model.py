@@ -23,7 +23,9 @@ from typing import TYPE_CHECKING
 import torch
 
 from megatron.bridge.models.qwen.modeling_qwen4_exp.gated_residual import GatedResidualOutputMixer
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.rope import Qwen3VLMultimodalRotaryEmbedding
+from megatron.bridge.models.qwen.qwen_vl.modelling_qwen3_vl.rope import (
+    Qwen3VLMultimodalRotaryEmbedding,
+)
 from megatron.core import tensor_parallel
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules

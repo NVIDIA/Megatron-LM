@@ -21,10 +21,10 @@ from typing import Any
 import torch
 from transformers import PretrainedConfig, Qwen3ForCausalLM
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping, QKVMapping
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import AutoMapping, GatedMLPMapping, QKVMapping
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
     _yarn_get_concentration_factor,
     _yarn_get_mscale,

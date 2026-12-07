@@ -23,7 +23,7 @@ Super VL can also import/export its text-only projection with `--text-only`;
 Qwen VL does not support that projection.
 
 Nemotron text and Super VL implementations live together under
-`megatron.bridge.models.nemotron_3`. The text conversion class is `Nemotron3Bridge`;
+`megatron.bridge.models.nemotron.nemotron_3`. The text conversion class is `Nemotron3Bridge`;
 HF architecture/config identifiers retain their original names for compatibility.
 
 Native I/O supports builder-backed `torch_dist` model weights and MLM

@@ -52,8 +52,10 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa_selection import select_document_blocks
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.rope import apply_rotary_pos_emb_absolute
+from megatron.bridge.models.qwen.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
+from megatron.bridge.models.qwen.qwen_vl.modelling_qwen3_vl.rope import (
+    apply_rotary_pos_emb_absolute,
+)
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.common.embeddings.rope_utils import _rotate_half, apply_rotary_pos_emb
 from megatron.core.packed_seq_params import PackedSeqParams

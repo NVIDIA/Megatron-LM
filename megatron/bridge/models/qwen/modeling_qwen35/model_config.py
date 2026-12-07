@@ -20,8 +20,8 @@ from copy import copy
 from dataclasses import dataclass
 from typing import ClassVar
 
-from megatron.bridge.models.hybrid.hybrid_builder import BridgeHybridModelBuilder
-from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
+from megatron.bridge.models.common.hybrid.hybrid_builder import BridgeHybridModelBuilder
+from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.qwen.modeling_qwen35.hybrid import qwen35_pipeline_pattern
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.pipeline_parallel.utils import (

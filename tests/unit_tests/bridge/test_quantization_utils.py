@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.conversion.quantization_utils import (
+from megatron.bridge.conversion.quantization_utils import (
     dequantize_fp8_e4m3fn_with_scale,
     dequantize_fp8_scale_inv,
     dequantize_fp8_scale_inv_weights,

@@ -22,7 +22,7 @@ import contextlib
 
 import torch
 
-from megatron.bridge.models.logit_dtype import logit_dtype_kwarg
+from megatron.bridge.models.common.logit_dtype import logit_dtype_kwarg
 from megatron.bridge.models.qwen.modeling_qwen4_exp.layer_specs import (
     get_qwen4_exp_hybrid_stack_spec,
 )

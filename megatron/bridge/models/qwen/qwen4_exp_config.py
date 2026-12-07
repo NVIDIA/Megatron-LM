@@ -28,7 +28,7 @@ from megatron.bridge.models.common.base import (
     ModelConfigOverrideMixin,
     _TransformerOwnedField,
 )
-from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.utils.activation_map import callable_to_str, str_to_callable
 from megatron.training.models.hybrid import HybridModelConfig
 

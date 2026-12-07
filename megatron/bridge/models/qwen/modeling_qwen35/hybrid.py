@@ -21,8 +21,8 @@ from typing import Any
 
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion.param_mapping import MegatronParamMapping
-from megatron.bridge.models.conversion.transformers_compat import full_attention_interval_from_hf
+from megatron.bridge.conversion.param_mapping import MegatronParamMapping
+from megatron.bridge.conversion.transformers_compat import full_attention_interval_from_hf
 from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.transformer.enums import LayerType

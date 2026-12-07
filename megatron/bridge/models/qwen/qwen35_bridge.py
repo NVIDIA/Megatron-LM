@@ -19,9 +19,9 @@ from typing import Any
 import torch
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import (  # noqa: F401
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import (  # noqa: F401
     AutoMapping,
     FusedExpertMapping,
     FusedGatedExpertMapping,
@@ -33,8 +33,8 @@ from megatron.bridge.models.conversion.param_mapping import (  # noqa: F401
     ReplicatedMapping,
     RMSNorm2ZeroCenteredRMSNormMapping,
 )
-from megatron.bridge.models.conversion.transformers_compat import full_attention_interval_from_hf
-from megatron.bridge.models.conversion.utils import moe_experts_stored_packed
+from megatron.bridge.conversion.transformers_compat import full_attention_interval_from_hf
+from megatron.bridge.conversion.utils import moe_experts_stored_packed
 from megatron.bridge.models.qwen.modeling_qwen35.hybrid import (
     configure_qwen35_hybrid,
     qwen35_hf_layer_config,

@@ -27,16 +27,16 @@ from types import SimpleNamespace
 import torch
 
 from megatron.bridge.models.qwen.qwen4_exp_config import Qwen4ExpVLModelConfig
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.rope import get_rope_index
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.transformer_config import (
+from megatron.bridge.models.qwen.qwen_vl.modelling_qwen3_vl.attention import Qwen3VLSelfAttention
+from megatron.bridge.models.qwen.qwen_vl.modelling_qwen3_vl.rope import get_rope_index
+from megatron.bridge.models.qwen.qwen_vl.modelling_qwen3_vl.transformer_config import (
     get_vision_model_config,
 )
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.utils import (
+from megatron.bridge.models.qwen.qwen_vl.modelling_qwen3_vl.utils import (
     PatchMergerSubmodules,
     reorganize_inputs,
 )
-from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.vision_model import Qwen3VLVisionModel
+from megatron.bridge.models.qwen.qwen_vl.modelling_qwen3_vl.vision_model import Qwen3VLVisionModel
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
