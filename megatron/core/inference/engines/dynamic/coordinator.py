@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 
 import torch
 
-from megatron.core.inference.config import MediaCacheCoordinatorPolicy
+from megatron.core.inference.config import KVCacheManagementMode, MediaCacheCoordinatorPolicy
 from megatron.core.inference.data_parallel_inference_coordinator import (
     CoordinatorState,
     DataParallelInferenceCoordinator,
@@ -130,6 +130,9 @@ def _slice_merged_segments(segments, attr: str, start: int, end: int) -> list:
 # pylint: disable=line-too-long
 class CoordinatorMixin:
     """ZMQ coordinator transport and EP/world consensus for `DynamicInferenceEngine`."""
+
+    # Set only on the rank that spawns the coordinator process.
+    inference_coordinator_process: Optional[multiprocessing.process.BaseProcess] = None
 
     @internal_api
     async def start_listening_to_data_parallel_coordinator(
@@ -271,9 +274,10 @@ class CoordinatorMixin:
                 },
             )
             self.inference_coordinator_process.start()
+            dp_process_pipe.close()
             await await_process_call(dp_pipe.poll, self.inference_coordinator_process)
             dp_addr = dp_pipe.recv()
-            dp_pipe.close()
+            self._coordinator_pipe = dp_pipe
 
             # Check if the port number is not inference_coordinator_port
             actual_port = int(dp_addr.rsplit(":", 1)[-1])
@@ -924,15 +928,23 @@ class CoordinatorMixin:
                     request = entry.record[-1]
                     # Force active requests to finish on the next step.
                     request.sampling_params.num_tokens_to_generate = len(request.generated_tokens)
-                    active_ids = self.context.request_ids[: self.context.total_request_count]
-                    matches = torch.where(active_ids == request_id)[0]
-                    if matches.numel() > 0:
-                        assert matches.numel() == 1
-                        idx = int(matches[0].item())
-                        self.context.request_output_lengths[idx] = (
-                            self.context.request_kv_length_offsets[idx]
-                            + self.context.request_query_lengths[idx]
-                        )
+                    # A RECOMPUTE suspend may have deleted the context's request tensors,
+                    # and resume re-adds every request from its record, so the update
+                    # above is the whole abort until then.
+                    recompute_suspended = (
+                        self.context.kv_cache_management_mode == KVCacheManagementMode.RECOMPUTE
+                        and not self.context.is_tensor_state_allocated
+                    )
+                    if not recompute_suspended:
+                        active_ids = self.context.request_ids[: self.context.total_request_count]
+                        matches = torch.where(active_ids == request_id)[0]
+                        if matches.numel() > 0:
+                            assert matches.numel() == 1
+                            idx = int(matches[0].item())
+                            self.context.request_output_lengths[idx] = (
+                                self.context.request_kv_length_offsets[idx]
+                                + self.context.request_query_lengths[idx]
+                            )
                     if not self._is_disaggregated_role("prefill"):
                         self._notify_request_aborted(request_id, source_safe=True)
             elif header == Headers.SET_GENERATION_EPOCH:
