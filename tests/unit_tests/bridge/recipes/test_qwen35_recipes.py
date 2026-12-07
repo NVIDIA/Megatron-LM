@@ -241,7 +241,7 @@ def test_deterministic_recipe_meets_determinism_contract():
     for name, value in ARG_VALUES_REQUIRED_FOR_DETERMINISM.items():
         assert getattr(transformer, name) == value
     assert transformer.moe_router_aux_loss_fusion is False
-    # Megatron Core accepts deterministic Gated DeltaNet only with the torch backend.
+    # The recipe uses the torch Gated DeltaNet backend, as Bridge's deterministic recipe does.
     assert transformer.gdn_kernel_backend == "torch"
     assert not transformer.gdn_pre_gated_delta_rule_fusion
     assert cfg.train.micro_batch_size == 1

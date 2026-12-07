@@ -75,7 +75,8 @@ def qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config() -> PretrainCo
     transformer.deterministic_mode = True
     transformer.cross_entropy_loss_fusion = False
     transformer.moe_router_aux_loss_fusion = False
-    # Megatron Core accepts deterministic Gated DeltaNet only with the torch backend.
+    # Use the torch Gated DeltaNet backend, as Bridge's deterministic recipe does. Megatron Core
+    # also accepts transformer_engine here, with nvidia-cudnn-frontend 1.33.0 or later.
     transformer.gdn_kernel_backend = "torch"
     # MBS 2 runs out of memory with the torch Gated DeltaNet backend.
     cfg.train.micro_batch_size = 1
