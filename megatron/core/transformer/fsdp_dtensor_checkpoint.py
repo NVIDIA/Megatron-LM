@@ -58,8 +58,7 @@ from megatron.core.utils import get_attr_wrapped_model
 
 def pack_fsdp_cpu_offload_state(state, param_names, cpu_copies):
     """Wrap locally offloaded optimizer shards for DCP without moving their storage."""
-    cpu_dtensors = {p: local for p, local in cpu_copies.items() if isinstance(p, DTensor)}
-    if not cpu_dtensors:
+    if not any(isinstance(param, DTensor) for param in cpu_copies):
         return state
 
     packed = {param: values.copy() for param, values in state.items()}
@@ -77,7 +76,7 @@ def pack_fsdp_cpu_offload_state(state, param_names, cpu_copies):
         state_dtypes = {}
         for param in params:
             values = packed.get(param, {})
-            local = cpu_dtensors.get(param)
+            local = cpu_copies.get(param)
             state_dtypes[param_names[param]] = {
                 name: value.dtype
                 for name, value in values.items()
@@ -106,15 +105,17 @@ def pack_fsdp_cpu_offload_state(state, param_names, cpu_copies):
                     state_dtypes.setdefault(name, {}).update(dtypes)
 
         cpu_mesh = (
-            checkpoint_device_mesh(mesh, "cpu") if any(p in cpu_dtensors for p in params) else None
+            checkpoint_device_mesh(mesh, "cpu") if any(p in cpu_copies for p in params) else None
         )
         for param in params:
-            if param in cpu_dtensors:
-                local, state_mesh = cpu_dtensors[param], cpu_mesh
-            else:
+            dtypes = state_dtypes[param_names[param]]
+            if not dtypes:
+                continue
+            values = packed.setdefault(param, {})
+            local, state_mesh = cpu_copies.get(param), cpu_mesh
+            if local is None:
                 local, state_mesh = param.to_local(), mesh
-            for name, dtype in state_dtypes[param_names[param]].items():
-                values = packed.setdefault(param, {})
+            for name, dtype in dtypes.items():
                 value = values.get(name)
                 if value is None:
                     if local.numel() != 0:

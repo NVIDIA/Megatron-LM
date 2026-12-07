@@ -359,16 +359,26 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     updated_groups.add(id(outer_group))
 
     def _sync_hdo_state_to_sub_optimizers(self):
+        """Restore master weights and share state on the owning optimizer's device."""
         for optimizer in self.sub_optimizers:
+            device = "cuda" if optimizer is self.gpu_optimizer else "cpu"
             new_state = defaultdict(dict)
             for group in optimizer.param_groups:
                 for param in group["params"]:
-                    orig_param = self.inner_param_to_orig_param[param]
-                    if orig_param in self.state:
-                        new_state[param] = self.state[orig_param]
+                    state = self.state.get(self.inner_param_to_orig_param[param])
+                    if state is None:
+                        continue
+
+                    if self.param_update_in_fp32:
+                        master = state.get("master_param")
+                        if master is not None and master is not param:
+                            param.data.copy_(master)
+
+                    for name, value in state.items():
+                        if isinstance(value, torch.Tensor):
+                            state[name] = value.to(device)
+                    new_state[param] = state
             optimizer.state = new_state
-        self._update_fp32_params_by_new_state()
-        self._move_new_state_to_right_device()
 
     def _sync_hdo_param_groups_to_sub_optimizers(self):
         """Sync HDO new param_groups attribute (e.g. lr, wd, etc.) to sub-optimizers."""
@@ -392,32 +402,6 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
 
                 new_param_groups.append(new_group)
             optimizer.param_groups = new_param_groups
-
-    def _move_new_state_to_right_device(self):
-        for optimizer in self.sub_optimizers:
-            for param, state in optimizer.state.items():
-                for k, v in state.items():
-                    if not isinstance(v, torch.Tensor):
-                        continue
-                    orig_param = self.inner_param_to_orig_param.get(param, param)
-                    # Both owners may use the same Torch optimizer class.
-                    if optimizer is not self.gpu_optimizer:
-                        self.state[orig_param][k] = state[k] = v.to("cpu")
-                    else:
-                        self.state[orig_param][k] = state[k] = v.to("cuda")
-
-    def _update_fp32_params_by_new_state(self):
-        if not self.param_update_in_fp32:
-            return
-        for param, v in self.state.items():
-            # Refresh every owner from the restored master, including CPU copies
-            # of native FP32 parameters and GPU-owned native FP32 parameters,
-            # whose inner copy is the parameter itself. The result must not
-            # depend on whether the model weights were loaded first.
-            inner_param = self.param_to_inner_param[param]
-            master_param = v.get("master_param")
-            if master_param is not None and master_param is not inner_param:
-                inner_param.data.copy_(master_param)
 
     @torch.no_grad()
     def update_fp32_param_by_new_param(self):
@@ -482,9 +466,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             for group in self.param_groups:
                 group["params"] = [self.inner_param_to_orig_param[p] for p in group["params"]]
 
-            # 2. After loading state_dict, the parameters may change, and we need to
-            # reinitialize the sub-optimizers to regenerate the new parameters and
-            # cpu copy pairs.
+            # Rebuild sub-optimizers from the restored parameter groups.
             self._init_sub_optimizers()
             self._sync_hdo_param_groups_to_sub_optimizers()
             self._sync_hdo_state_to_sub_optimizers()
