@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Collectives on DBuffers, including uneven all-gathers into symmetric-memory buffers."""
+"""Collectives on DBuffers."""
 
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
@@ -34,32 +34,64 @@ class _DevicePointer:
     """Expose a raw device address to ``torch.as_tensor`` as a byte array without copying."""
 
     def __init__(self, address: int, nbytes: int) -> None:
+        # The symmetric-memory handle gives the NVLS multicast address only as an integer.
+        # torch.as_tensor() wraps any object exposing the CUDA Array Interface as a tensor
+        # over that memory without copying or allocating, so copy_() can write through it.
+        # See https://numba.readthedocs.io/en/stable/cuda/cuda_array_interface.html.
         self.__cuda_array_interface__ = {
+            # One dimension of nbytes elements; no "strides" key means C-contiguous.
             "shape": (nbytes,),
+            # One unsigned byte per element; callers view() the tensor as their dtype.
             "typestr": "|u1",
+            # The device address, and False for "not read-only" so it can be written.
             "data": (address, False),
+            # Interface version 3. Without a "stream" key, consumers need not synchronize.
             "version": 3,
         }
 
 
-def _multicast_view(handle, buffer: torch.Tensor, start: int, numel: int) -> torch.Tensor | None:
-    """Return ``buffer[start:start + numel]`` at ``handle``'s NVLS multicast address, if any."""
-    if handle.world_size == 1 or not getattr(handle, "multicast_ptr", 0):
-        return None
+def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
+    """Write ``shard`` once to ``out[start:]``'s NVLS multicast address, reaching every peer.
+
+    NVSwitch replicates the write into every peer's ``out``, including this rank's own.
+    """
+    # An empty shard has nothing to send; a zero-byte view of a non-null address is invalid.
+    if not shard.numel():
+        return
     # buffer_ptrs and multicast_ptr address the symmetric window; the rendezvoused
     # tensor starts at the same offset in every mapping of it.
     peer = (handle.rank + 1) % handle.world_size
-    window_offset = handle.get_buffer(peer, (1,), buffer.dtype, 0).data_ptr()
+    window_offset = handle.get_buffer(peer, (1,), out.dtype, 0).data_ptr()
     window_offset -= handle.buffer_ptrs[peer]
-    address = handle.multicast_ptr + window_offset + start * buffer.element_size()
-    view = torch.as_tensor(
-        _DevicePointer(address, numel * buffer.element_size()), device=buffer.device
+    address = handle.multicast_ptr + window_offset + start * out.element_size()
+    multicast = torch.as_tensor(
+        _DevicePointer(address, shard.numel() * out.element_size()), device=out.device
     )
-    return view.view(buffer.dtype)
+    multicast.view(out.dtype).copy_(shard)
+
+
+def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
+    """Copy ``shard`` into ``out[start:]`` on every peer, one copy per peer buffer."""
+    numel = shard.numel()
+    if not numel:
+        return
+    for peer in range(handle.world_size):
+        if peer == handle.rank:
+            dst = out.narrow(0, start, numel)
+            # A multi-axis gather's intermediate input already sits in out.
+            if dst.data_ptr() == shard.data_ptr():
+                continue
+        else:
+            dst = handle.get_buffer(peer, (numel,), out.dtype, start)
+        dst.copy_(shard)
 
 
 def _has_full_lsa_coverage(handle) -> bool:
-    """Whether every peer in ``handle``'s process group is directly LSA-accessible."""
+    """Whether every peer in ``handle``'s process group is LSA (Load/Store Accessible).
+
+    The handle maps a peer's buffer only if this rank can reach it with memory loads and
+    stores, as over NVLink; peers in another NVLink domain have a null ``buffer_ptrs`` entry.
+    """
     peers = getattr(handle, "buffer_ptrs", None)
     return peers is not None and len(peers) == handle.world_size and all(peers)
 
@@ -88,7 +120,7 @@ def allgather_uneven_staged(
     torch._foreach_copy_(destinations, sources)
 
 
-def allgather_to_symmetric_peers(
+def uneven_allgather_to_symmetric_peers(
     shard: torch.Tensor,
     out: torch.Tensor,
     start: int,
@@ -110,23 +142,14 @@ def allgather_to_symmetric_peers(
     if not _has_full_lsa_coverage(handle):
         allgather_uneven_staged(shard, peer_chunks(), group)
         return
-    numel = shard.numel()
     # Peers may still be using their out buffers for earlier work on their streams.
     handle.barrier(channel=0)
-    multicast = _multicast_view(handle, out, start, numel) if numel else None
-    if multicast is not None:
-        # The multicast write also lands in this rank's own buffer.
-        multicast.copy_(shard)
-    elif numel:
-        for peer in range(handle.world_size):
-            if peer == handle.rank:
-                dst = out.narrow(0, start, numel)
-                # A multi-axis gather's intermediate input already sits in out.
-                if dst.data_ptr() == shard.data_ptr():
-                    continue
-            else:
-                dst = handle.get_buffer(peer, (numel,), out.dtype, start)
-            dst.copy_(shard)
+    # Ranks with empty shards still join both barriers: peers wait on every rank's signal,
+    # and this rank's out receives the other shards.
+    if handle.world_size > 1 and getattr(handle, "multicast_ptr", 0):
+        _multicast_to_peers(handle, shard, out, start)
+    else:
+        _copy_to_peers(handle, shard, out, start)
     # Every peer's writes into this rank's out buffer must land before it is read.
     handle.barrier(channel=0)
 
@@ -222,10 +245,7 @@ def allgather(
                 output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
             )
         elif out.is_symmetric_memory:
-            # Uneven all_gather uses grouped NCCL broadcasts, which cannot use
-            # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
-            # Write each shard straight into its peers' symmetric buffers instead.
-            allgather_to_symmetric_peers(
+            uneven_allgather_to_symmetric_peers(
                 inp.local_buffer,
                 out.local_buffer,
                 inp.offset - out.offset,

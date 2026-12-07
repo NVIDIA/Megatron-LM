@@ -874,7 +874,7 @@ def test_symmetric_memory_uneven_allgather_reuses_destination(
     """Uneven shards, including empty ones, gather repeatedly into one symmetric buffer."""
     if transport == "peer_copies":
         # Without NVLS multicast, every shard is copied into each peer's buffer.
-        monkeypatch.setattr(comm_utils, "_multicast_view", lambda *args: None)
+        monkeypatch.setattr(comm_utils, "_multicast_to_peers", comm_utils._copy_to_peers)
     elif transport == "staged":
         # Simulate a group without full LSA coverage, as across independent NVLink domains.
         monkeypatch.setattr(comm_utils, "_has_full_lsa_coverage", lambda handle: False)
