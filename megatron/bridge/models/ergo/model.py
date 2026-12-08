@@ -3,24 +3,16 @@
 """Serializable decoder configuration and pipeline-stage builder for Amazon Ergo."""
 
 import math
-from copy import copy
 from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
 
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.hybrid import BridgeHybridModelBuilder, BridgeHybridModelConfig
 from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-from megatron.core.transformer.enums import LayerType
 from megatron.core.transformer.module import mark_keep_in_fp32
-from megatron.core.transformer.transformer_block import (
-    TransformerBlockSubmodules,
-    get_num_layers_to_build,
-)
-from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 from megatron.core.transformer.utils import is_layer_window_attention
-from megatron.training.models.gpt import GPTModelBuilder
 
 
 @dataclass
@@ -31,8 +23,8 @@ class ErgoTransformerConfig(TransformerConfig):
 
 
 @dataclass(kw_only=True)
-class ErgoModelConfig(BridgeGPTModelConfig):
-    """Build a mixed local/global, dense/MoE GPT decoder with Ergo's residual gates."""
+class ErgoModelConfig(BridgeHybridModelConfig):
+    """Build each Ergo block as consecutive attention and feed-forward Hybrid layers."""
 
     transformer_config_class: ClassVar[type] = ErgoTransformerConfig
     builder: ClassVar[str] = "megatron.bridge.models.ergo.model.ErgoModelBuilder"
@@ -82,39 +74,18 @@ class ErgoRotaryEmbedding(RotaryEmbedding):
         return torch.outer(positions, self.inv_freq.double()).remainder(2 * math.pi).float()
 
 
-class ErgoModelBuilder(GPTModelBuilder):
-    """Construct the local pipeline stage with Core's standard GPT training interface."""
+class ErgoModelBuilder(BridgeHybridModelBuilder):
+    """Build a Core HybridModel with Ergo's rotary precision and FP32 embeddings."""
+
+    def _resolve_hybrid_stack_spec(self):
+        from megatron.bridge.models.ergo.layers import ergo_stack_spec
+
+        return ergo_stack_spec(self._model_config.transformer)
 
     def build_model(self, pg_collection, pre_process=None, post_process=None, vp_stage=None):
-        from megatron.bridge.models.ergo.layers import ErgoRMSNorm, ergo_layer_spec
-
         model_config = self._model_config
         cfg = model_config.transformer
-        stage = {"vp_stage": vp_stage, "pp_rank": pg_collection.pp.rank()}
-        if cfg.pipeline_model_parallel_layout is not None:
-            layers = cfg.pipeline_model_parallel_layout.get_layer_id_list(
-                layer_type=LayerType.decoder, **stage
-            )
-        else:
-            offset = get_transformer_layer_offset(cfg, **stage)
-            layers = range(offset, offset + get_num_layers_to_build(cfg, **stage))
-
-        def layer_spec(index):
-            if isinstance(cfg.moe_layer_freq, int):
-                sparse = index % cfg.moe_layer_freq == 0
-            else:
-                sparse = cfg.moe_layer_freq[index]
-            return ergo_layer_spec(
-                cfg, sparse=sparse, global_attention=bool(cfg.no_rope_freq[index])
-            )
-
-        local_config = copy(model_config)
-        local_config.transformer_layer_spec = TransformerBlockSubmodules(
-            layer_specs=[layer_spec(index) for index in layers], layer_norm=ErgoRMSNorm
-        )
-        model = GPTModelBuilder(local_config).build_model(
-            pg_collection, pre_process, post_process, vp_stage
-        )
+        model = super().build_model(pg_collection, pre_process, post_process, vp_stage)
         model.rotary_pos_emb = ErgoRotaryEmbedding(
             kv_channels=cfg.kv_channels,
             rotary_percent=model_config.rotary_percent,

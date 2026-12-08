@@ -7,10 +7,26 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from megatron.bridge.models.ergo.layers import ErgoExperts, ErgoResidual, ErgoRMSNorm, _ExpertOutput
+from megatron.bridge.models.ergo.layers import (
+    ErgoExperts,
+    ErgoMoE,
+    ErgoResidual,
+    ErgoRMSNorm,
+    ErgoSelfAttention,
+    _ExpertOutput,
+    _RotaryDotProductAttention,
+    _RotaryInputNorm,
+    _ScaledQKNorm,
+    ergo_stack_spec,
+)
 from megatron.bridge.models.ergo.model import ErgoRotaryEmbedding
 from megatron.core.distributed.fsdp.mcore_adapter_v2 import _materialize_meta_module
+from megatron.core.extensions.transformer_engine import TEDotProductAttention
+from megatron.core.models.hybrid.hybrid_block import HybridStack
+from megatron.core.transformer.attention import SelfAttention
+from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.moe.experts import TEGroupedMLP
+from megatron.core.transformer.transformer_layer import TransformerLayer
 
 
 def config():
@@ -81,3 +97,43 @@ def test_meta_materialization_preserves_ergo_initializers():
     assert isinstance(residual.post_norm, ErgoRMSNorm)
     torch.testing.assert_close(residual.scale, torch.zeros(4))
     torch.testing.assert_close(residual.post_norm.weight, torch.ones(4))
+
+
+def test_hybrid_layers_separate_attention_and_feed_forward_gates(monkeypatch):
+    cfg = config()
+    cfg.no_rope_freq = [0, 0, 0, 0, 0, 0, 1, 0] * 2
+    cfg.ergo_global_attention_scale = 9.0
+    spec = ergo_stack_spec(cfg)
+    assert spec.module is HybridStack
+    sub = spec.submodules
+    assert sub.final_norm is ErgoRMSNorm
+    assert (
+        sub.attention_layer.module
+        is sub.mlp_layer.module
+        is sub.moe_layer.module
+        is TransformerLayer
+    )
+    attn = sub.attention_layer.submodules
+    assert attn.self_attention is ErgoSelfAttention and attn.input_layernorm is ErgoRMSNorm
+    assert attn.self_attn_bda.module is ErgoResidual and attn.mlp is IdentityOp
+    for ffn in (sub.mlp_layer.submodules, sub.moe_layer.submodules):
+        assert ffn.self_attention is IdentityOp and ffn.pre_mlp_layernorm is ErgoRMSNorm
+        assert ffn.mlp_bda.module is ErgoResidual
+    assert sub.moe_layer.submodules.mlp.func is ErgoMoE
+
+    # Physical Hybrid slots 7 and 15 are source attention depths 4 and 8.
+    def capture(module, *, submodules, **kwargs):
+        nn.Module.__init__(module)
+        module.spec = submodules
+
+    monkeypatch.setattr(SelfAttention, "__init__", capture)
+    for number in range(1, 17, 2):
+        attention = ErgoSelfAttention(cfg, number).spec
+        if number in (7, 15):
+            assert attention.core_attention is TEDotProductAttention
+            assert attention.q_layernorm.func is _ScaledQKNorm
+            assert attention.q_layernorm.keywords == {"scale": 3.0}
+        else:
+            assert attention.core_attention is _RotaryDotProductAttention
+            assert attention.q_layernorm is _RotaryInputNorm
+        assert attention.q_layernorm is attention.k_layernorm

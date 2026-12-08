@@ -27,7 +27,7 @@ from megatron.bridge.models.ergo.hf_config import ErgoConfig
 from megatron.bridge.models.ergo.model import ErgoModelConfig
 from megatron.bridge.utils.common import extract_expert_number_from_param
 from megatron.core.activations import squared_relu
-from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +81,9 @@ class _ExpertMapping(ReplicatedMapping):
         return {hf_param_name: batch}
 
 
-@MegatronModelBridge.register_bridge(source="ErgoForCausalLM", target=GPTModel, model_type="ergo")
+@MegatronModelBridge.register_bridge(
+    source="ErgoForCausalLM", target=HybridModel, model_type="ergo"
+)
 class ErgoBridge(MegatronModelBridge):
     """Build a trainable Ergo and import the released raw MXFP4 or BF16 checkpoints."""
 
@@ -143,10 +145,16 @@ class ErgoBridge(MegatronModelBridge):
                 "Only the published single-source-TP Ergo checkpoint layout is supported."
             )
         full = [int((i + 1) % every == 0) for i in range(num_layers)]
+        pattern = "*-" * hf_config.num_dense_blocks + "*E" * (
+            num_layers - hf_config.num_dense_blocks
+        )
         window = getattr(hf_config, "local_attention_window", None) or hf_config.sliding_window
         rope_params = getattr(hf_config, "rope_parameters", None) or {}
         rope = rope_params.get("sliding_attention", rope_params) or {}
         cfg.update(
+            num_layers=len(pattern),
+            hybrid_layer_pattern=pattern,
+            is_hybrid_model=True,
             normalization="RMSNorm",
             activation_func=squared_relu,
             gated_linear_unit=False,
@@ -163,11 +171,13 @@ class ErgoBridge(MegatronModelBridge):
             rotary_interleaved=True,
             apply_rope_fusion=False,
             window_size=(window - 1, 0),
-            window_attn_skip_freq=[1 - x for x in full],
-            no_rope_freq=full,
+            window_attn_skip_freq=[
+                flag for global_attention in full for flag in (1 - global_attention, 0)
+            ],
+            no_rope_freq=[flag for global_attention in full for flag in (global_attention, 0)],
             ergo_global_attention_scale=hf_config.global_attention_scale,
             ffn_hidden_size=hf_config.first_dense_intermediate_size,
-            moe_layer_freq=[int(i >= hf_config.num_dense_blocks) for i in range(num_layers)],
+            moe_layer_freq=[int(symbol == "E") for symbol in pattern],
             moe_shared_expert_intermediate_size=hf_config.shared_intermediate_size,
             moe_shared_expert_overlap=False,
             moe_grouped_gemm=True,
@@ -196,14 +206,26 @@ class ErgoBridge(MegatronModelBridge):
     def megatron_to_hf_config(cls, config):
         """Serialize the raw checkpoint's periodic attention and prefix of dense MLPs."""
         hf = super().megatron_to_hf_config(config)
-        global_layers = [i + 1 for i, flag in enumerate(config.no_rope_freq) if flag]
-        freq = global_layers[0] if global_layers else config.num_layers + 1
-        if global_layers != list(range(freq, config.num_layers + 1, freq)):
+        pattern = config.hybrid_layer_pattern.replace("|", "")
+        if (
+            len(pattern) != config.num_layers
+            or len(pattern) % 2
+            or any(
+                pattern[i] != "*" or pattern[i + 1] not in "-E" for i in range(0, len(pattern), 2)
+            )
+        ):
+            raise ValueError("Ergo requires alternating attention and dense or MoE Hybrid layers.")
+        blocks = len(pattern) // 2
+        global_layers = [i + 1 for i, flag in enumerate(config.no_rope_freq[::2]) if flag]
+        freq = global_layers[0] if global_layers else blocks + 1
+        if global_layers != list(range(freq, blocks + 1, freq)):
             raise ValueError("The Ergo checkpoint format requires periodic global attention.")
-        dense = next((i for i, moe in enumerate(config.moe_layer_freq) if moe), config.num_layers)
-        if any(not flag for flag in config.moe_layer_freq[dense:]):
+        mlps = pattern[1::2]
+        dense = mlps.count("-")
+        if mlps != "-" * dense + "E" * (blocks - dense):
             raise ValueError("The Ergo checkpoint format requires a dense prefix followed by MoE.")
         hf.update(
+            num_hidden_layers=blocks,
             first_dense_intermediate_size=config.ffn_hidden_size,
             num_dense_blocks=dense,
             intermediate_size=config.moe_ffn_hidden_size,
@@ -242,47 +264,66 @@ class ErgoBridge(MegatronModelBridge):
         }
 
     def mapping_registry(self):
-        layer = "decoder.layers.*."
-        raw = "layers.*."
+        """Map HF block i to Hybrid attention slot 2i and MLP slot 2i + 1."""
+        if self.hf_config is None:
+            raise ValueError(
+                "Ergo conversion requires the source block count and dense-block prefix."
+            )
         mappings = [
             AutoMapping("embedding.word_embeddings.weight", "tok_embeddings.weight"),
-            ReplicatedMapping("decoder.final_layernorm.weight", "norm.weight"),
+            ReplicatedMapping("decoder.final_norm.weight", "norm.weight"),
             AutoMapping("output_layer.weight", "output.weight"),
-            ConcatenatedQKVMapping(
-                layer + "self_attention.linear_qkv.weight", raw + "attention.wqkv.weight"
-            ),
         ]
-        for megatron, source in (
-            ("self_attention.linear_proj.weight", "attention.wo.weight"),
-            ("self_attention.q_layernorm.weight", "attention.q_norm.weight"),
-            ("self_attention.k_layernorm.weight", "attention.k_norm.weight"),
-            ("input_layernorm.weight", "attention_norm.weight"),
-            ("pre_mlp_layernorm.weight", "ffn_norm.weight"),
-            ("self_attn_bda.post_norm.weight", "post_attention_norm.weight"),
-            ("self_attn_bda.scale", "post_attention_residual.scale"),
-            ("mlp_bda.post_norm.weight", "post_ffn_norm.weight"),
-            ("mlp_bda.scale", "post_ffn_residual.scale"),
-            ("mlp.linear_fc1.weight", "feed_forward.up.weight"),
-            ("mlp.linear_fc2.weight", "feed_forward.down.weight"),
-            ("mlp.router.expert_bias", "feed_forward.router_bias"),
-            ("mlp.shared_experts.post_norm.weight", "feed_forward.shared_expert_output_norm.scale"),
-        ):
-            mappings.append(ReplicatedMapping(layer + megatron, raw + source))
-        for megatron, source in (
-            ("mlp.router.weight", "feed_forward.gate_kernel"),
-            ("mlp.shared_experts.linear_fc1.weight", "feed_forward.shared_up_proj"),
-            ("mlp.shared_experts.linear_fc2.weight", "feed_forward.shared_down_proj"),
-        ):
-            mappings.append(_TransposedMapping(layer + megatron, raw + source))
-        for megatron, source in (
-            ("mlp.experts.linear_fc1.weight*", "feed_forward.up_proj"),
-            ("mlp.experts.linear_fc2.weight*", "feed_forward.down_proj"),
-            (
-                "mlp.experts.local_experts.*.post_norm.weight",
-                "feed_forward.expert_output_norm.scale",
-            ),
-        ):
-            mappings.append(_ExpertMapping(layer + megatron, raw + source))
+        for block in range(self.hf_config.num_hidden_layers):
+            raw = f"layers.{block}."
+            attention = f"decoder.layers.{2 * block}."
+            mlp = f"decoder.layers.{2 * block + 1}."
+            mappings.append(
+                ConcatenatedQKVMapping(
+                    attention + "self_attention.linear_qkv.weight", raw + "attention.wqkv.weight"
+                )
+            )
+            for prefix, megatron, source in (
+                (attention, "self_attention.linear_proj.weight", "attention.wo.weight"),
+                (attention, "self_attention.q_layernorm.weight", "attention.q_norm.weight"),
+                (attention, "self_attention.k_layernorm.weight", "attention.k_norm.weight"),
+                (attention, "input_layernorm.weight", "attention_norm.weight"),
+                (attention, "self_attn_bda.post_norm.weight", "post_attention_norm.weight"),
+                (attention, "self_attn_bda.scale", "post_attention_residual.scale"),
+                (mlp, "pre_mlp_layernorm.weight", "ffn_norm.weight"),
+                (mlp, "mlp_bda.post_norm.weight", "post_ffn_norm.weight"),
+                (mlp, "mlp_bda.scale", "post_ffn_residual.scale"),
+            ):
+                mappings.append(ReplicatedMapping(prefix + megatron, raw + source))
+
+            ffn = raw + "feed_forward."
+            if block < self.hf_config.num_dense_blocks:
+                mappings.extend(
+                    (
+                        ReplicatedMapping(mlp + "mlp.linear_fc1.weight", ffn + "up.weight"),
+                        ReplicatedMapping(mlp + "mlp.linear_fc2.weight", ffn + "down.weight"),
+                    )
+                )
+                continue
+            for mapping, megatron, source in (
+                (ReplicatedMapping, "mlp.router.expert_bias", "router_bias"),
+                (
+                    ReplicatedMapping,
+                    "mlp.shared_experts.post_norm.weight",
+                    "shared_expert_output_norm.scale",
+                ),
+                (_TransposedMapping, "mlp.router.weight", "gate_kernel"),
+                (_TransposedMapping, "mlp.shared_experts.linear_fc1.weight", "shared_up_proj"),
+                (_TransposedMapping, "mlp.shared_experts.linear_fc2.weight", "shared_down_proj"),
+                (_ExpertMapping, "mlp.experts.linear_fc1.weight*", "up_proj"),
+                (_ExpertMapping, "mlp.experts.linear_fc2.weight*", "down_proj"),
+                (
+                    _ExpertMapping,
+                    "mlp.experts.local_experts.*.post_norm.weight",
+                    "expert_output_norm.scale",
+                ),
+            ):
+                mappings.append(mapping(mlp + megatron, ffn + source))
         return MegatronMappingRegistry(*mappings)
 
     @staticmethod

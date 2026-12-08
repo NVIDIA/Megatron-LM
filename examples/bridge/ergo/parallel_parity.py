@@ -24,6 +24,8 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import Gradie
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
     chunk_metadata_by_fqn,
 )
+from megatron.core.models.hybrid.hybrid_block import HybridStack
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.utils import unwrap_model
 
 SEQ_LEN = 1024
@@ -49,6 +51,9 @@ def model_from(path, *, sharded):
     (model,) = bridge.get_model(
         config, load_weights=True, use_megatron_fsdp=sharded, wrap_with_ddp=sharded, **kwargs
     )
+    core_model = unwrap_model(model)
+    assert isinstance(core_model, HybridModel) and isinstance(core_model.decoder, HybridStack)
+    assert len(core_model.decoder.layers) == 8 and config.hybrid_layer_pattern == "*-*E*E*E"
     model.train()
     return model
 
@@ -108,7 +113,7 @@ def reference_slice(reference, metadata):
 def check_shards(model, values, gradients=None):
     core_model = unwrap_model(model)
     # The outer FSDP unit owns the embeddings, final norm and head. Its module
-    # tree includes all parameter groups, while the unwrapped GPT starts below it.
+    # tree includes all parameter groups, while the unwrapped HybridModel starts below it.
     metadata = chunk_metadata_by_fqn(model)
     geometry_by_parameter = {param: metadata[name] for name, param in model.named_parameters()}
     # MFSDP's uneven buffer layout can give a rank a partial row set or an empty shard.
@@ -207,6 +212,7 @@ def check_parallel(work):
     if rank == 0:
         result = {
             "sequence_length": SEQ_LEN,
+            "model_class": type(unwrap_model(model)).__name__,
             "attention_window": 512,
             "context_parallel_size": 2,
             "expert_model_parallel_size": 2,

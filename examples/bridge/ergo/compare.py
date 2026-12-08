@@ -8,7 +8,17 @@ import math
 from pathlib import Path
 
 
-def measurements(directory, step, world):
+def measurements(directory, stage, step, world):
+    source_blocks = 64 if stage == "full" else 4
+    expected_pattern = "*-" + "*E" * (source_blocks - 1)
+    expected = {
+        "stage": stage,
+        "model_class": "megatron.core.models.hybrid.hybrid_model.HybridModel",
+        "hybrid_layer_pattern": expected_pattern,
+        "sharded_hybrid_layers": len(expected_pattern),
+        "sharded_expert_banks": expected_pattern.count("E"),
+        "recompute_group_layers": 2,
+    }
     rows = []
     for rank in range(world):
         row = json.loads((directory / f"step-{step}-rank-{rank}.json").read_text())
@@ -16,18 +26,28 @@ def measurements(directory, step, world):
             raise ValueError(f"Wrong iteration or rank in {directory}: {row}")
         if row["sequence_length"] != 131072 or min(row["ep"], row["cp"]) < 2:
             raise ValueError(f"Wrong token count or parallelism in {directory}: {row}")
+        for field, value in expected.items():
+            if row.get(field) != value:
+                raise ValueError(
+                    f"Invalid {field} on rank {rank} in {directory}: {row.get(field)!r}"
+                )
         rows.append(row)
     return rows
 
 
 def summarize(directory, stage, world):
-    step_one = measurements(directory / "control", 1, world)
+    step_one = measurements(directory / "control", stage, 1, world)
     summary = {
         "stage": stage,
         "world_size": world,
         "sequence_length": 131072,
         "cp": step_one[0]["cp"],
         "ep": step_one[0]["ep"],
+        "model_class": step_one[0]["model_class"],
+        "hybrid_layer_pattern": step_one[0]["hybrid_layer_pattern"],
+        "sharded_hybrid_layers": step_one[0]["sharded_hybrid_layers"],
+        "sharded_expert_banks": step_one[0]["sharded_expert_banks"],
+        "recompute_group_layers": step_one[0]["recompute_group_layers"],
         "max_allocated_bytes": max(row["peak_allocated_bytes"] for row in step_one),
         "max_reserved_bytes": max(row["peak_reserved_bytes"] for row in step_one),
         "max_initial_allocated_bytes": max(row["initial_allocated_bytes"] for row in step_one),
@@ -44,8 +64,8 @@ def summarize(directory, stage, world):
         raise ValueError("Expected the step-1 optimizer and model checkpoint")
     if not (checkpoint / "iter_0000001" / ".metadata").is_file():
         raise ValueError("Missing DCP checkpoint metadata")
-    control = measurements(directory / "control", 2, world)
-    resumed = measurements(directory / "resumed", 2, world)
+    control = measurements(directory / "control", stage, 2, world)
+    resumed = measurements(directory / "resumed", stage, 2, world)
     for a, b in zip(control, resumed, strict=True):
         for field in (
             "before_sha256",

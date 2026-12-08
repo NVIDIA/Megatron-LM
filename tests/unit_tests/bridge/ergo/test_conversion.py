@@ -31,7 +31,7 @@ def test_mxfp4_reads_only_the_requested_expert_rows(tmp_path, config):
     state = StateDict(source)
     target = torch.empty((2, 64), dtype=torch.float32)
     copy_ergo_rows(
-        target, 4, shape, name, "decoder.layers.1.mlp.experts.linear_fc1.weight3", config, state
+        target, 4, shape, name, "decoder.layers.3.mlp.experts.linear_fc1.weight3", config, state
     )
     block = torch.tensor([1.0, 1.5] * 16)
     expected = torch.stack([torch.cat([2 * block, block / 2]), torch.cat([block, 4 * block])])
@@ -47,7 +47,7 @@ def test_bf16_expert_and_scale_use_different_axes(config):
         2,
         (7, 5),
         name,
-        "decoder.layers.1.mlp.experts.linear_fc2.weight2",
+        "decoder.layers.3.mlp.experts.linear_fc2.weight2",
         config,
         {name: stack},
     )
@@ -60,7 +60,7 @@ def test_bf16_expert_and_scale_use_different_axes(config):
         1,
         (7,),
         name,
-        "decoder.layers.1.mlp.experts.local_experts.3.post_norm.weight",
+        "decoder.layers.3.mlp.experts.local_experts.3.post_norm.weight",
         config,
         {name: gains},
     )
@@ -92,7 +92,7 @@ def test_square_shared_projection_is_always_transposed(config):
         2,
         (4, 4),
         name,
-        "decoder.layers.1.mlp.shared_experts.linear_fc1.weight",
+        "decoder.layers.3.mlp.shared_experts.linear_fc1.weight",
         config,
         {name: weight},
     )
@@ -109,7 +109,7 @@ def test_reject_incomplete_or_malformed_expert_layout(config):
             0,
             (7, 64),
             name,
-            "decoder.layers.1.mlp.experts.linear_fc1.weight0",
+            "decoder.layers.3.mlp.experts.linear_fc1.weight0",
             config,
             state,
         )
@@ -146,7 +146,7 @@ def test_export_stacks_experts_by_global_id_in_checkpoint_dtype(ep):
     # expert numbering. Test arrival in reverse rather than storage order.
     for slot in reversed(range(per_rank)):
         weight = torch.arange(slot, config.num_moe_experts, per_rank).float().reshape(ep, 1, 1)
-        name = f"decoder.layers.1.mlp.experts.linear_fc2.weight{slot}"
+        name = f"decoder.layers.3.mlp.experts.linear_fc2.weight{slot}"
         task = SimpleNamespace(
             param_name=name, mapping=SimpleNamespace(ep_size=ep), weight_dtype=None
         )
@@ -184,7 +184,8 @@ def test_compact_hf_metadata_restores_dense_prefix_and_local_window(tmp_path):
     bridge = AutoBridge.from_hf_pretrained(tmp_path)
     config = bridge.get_model_config()
     assert config.transformer.window_size == (15, 0)
-    assert config.transformer.moe_layer_freq == [0, 1, 1, 1]
+    assert config.hybrid_layer_pattern == "*-*E*E*E"
+    assert config.transformer.moe_layer_freq == [0, 0, 0, 1, 0, 1, 0, 1]
     assert config.transformer.moe_router_topk_scaling_factor == 8**0.5
 
 
@@ -196,3 +197,46 @@ def test_mxfp4_source_manifest_detects_missing_scale_and_unused_weight():
     assert validate_source_keys(tasks, [name, name + "_scale"], mxfp4=True) == 2
     with pytest.raises(ValueError, match=r"missing=\[.*up_proj_scale.*unexpected=\[.*unused"):
         validate_source_keys(tasks, [name, "unused"], mxfp4=True)
+
+
+def test_full_ergo_config_round_trips_through_128_hybrid_layers():
+    from megatron.bridge import AutoBridge
+    from megatron.bridge.models.ergo.ergo_bridge import ErgoBridge
+    from megatron.bridge.models.ergo.hf_config import ErgoConfig
+    from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
+
+    # Full release geometry; this test builds only metadata, with no parameters.
+    source = ErgoConfig(
+        architectures=["ErgoForCausalLM"],
+        num_hidden_layers=64,
+        head_dim=128,
+        max_position_embeddings=1048576,
+    )
+    hybrid = AutoBridge.from_hf_config(source).get_model_config()
+    assert isinstance(hybrid, BridgeHybridModelConfig) and hybrid.is_hybrid_model
+    assert hybrid.num_layers == 128 and hybrid.hybrid_layer_pattern == "*-" + "*E" * 63
+    assert hybrid.no_rope_freq == [0, 0, 0, 0, 0, 0, 1, 0] * 16
+    assert hybrid.window_attn_skip_freq == [1, 0, 1, 0, 1, 0, 0, 0] * 16
+    assert hybrid.moe_layer_freq == [0, 0] + [0, 1] * 63
+    exported = ErgoBridge.megatron_to_hf_config(hybrid)
+    assert exported["num_hidden_layers"] == 64 and exported["num_dense_blocks"] == 1
+    assert exported["global_attention_every_n_layers"] == 4
+    for field in (
+        "architectures",
+        "hidden_size",
+        "head_dim",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "vocab_size",
+        "max_position_embeddings",
+        "num_experts",
+        "num_experts_per_tok",
+        "first_dense_intermediate_size",
+        "moe_intermediate_size",
+        "shared_intermediate_size",
+        "local_attention_window",
+        "moe_routed_scaling_factor",
+    ):
+        assert exported[field] == getattr(source, field), field
+    reconstructed = AutoBridge.from_hf_config(ErgoConfig(**exported)).get_model_config()
+    assert reconstructed.as_dict() == hybrid.as_dict()

@@ -10,6 +10,7 @@ import os
 import platform
 import random
 import time
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -19,18 +20,23 @@ from transformers import AutoConfig
 
 from megatron.bridge import AutoBridge
 from megatron.core import parallel_state, tensor_parallel
+from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
 from megatron.core.enums import ModelType
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.core.rerun_state_machine import RerunDataIterator
+from megatron.core.utils import unwrap_model
 from megatron.training.argument_utils import (
     gpt_data_config_from_args,
     pretrain_cfg_container_from_args,
 )
 from megatron.training.arguments import parse_and_validate_args
 from megatron.training.callbacks import Callback
-from megatron.training.forward_steps.llm_step import forward_step
 from megatron.training.global_vars import get_train_state, set_run_config
+from megatron.training.losses import build_loss_func
 from megatron.training.training import pretrain
+from pretrain_hybrid import forward_step
 
 
 def options(parser):
@@ -83,7 +89,8 @@ def build_config():
     def add_args(parser):
         options(parser)
         parser.set_defaults(
-            num_layers=tf.num_layers,
+            hybrid_layer_pattern=model.hybrid_layer_pattern,
+            is_hybrid_model=True,
             hidden_size=tf.hidden_size,
             num_attention_heads=tf.num_attention_heads,
             num_query_groups=tf.num_query_groups,
@@ -122,10 +129,15 @@ def build_config():
             calculate_per_token_loss=True,
             deterministic_mode=True,
             cp_comm_type=["all_gather"],
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=2,
         )
         return parser
 
     args = parse_and_validate_args(extra_args_provider=add_args)
+    if args.hybrid_layer_pattern != model.hybrid_layer_pattern or args.num_layers != tf.num_layers:
+        raise ValueError("Hybrid layer pattern or physical depth disagrees with the Ergo release")
     world = int(os.environ["WORLD_SIZE"])
     if (
         args.tensor_model_parallel_size != 1
@@ -158,9 +170,15 @@ def build_config():
     tf.moe_grouped_gemm = True
     tf.moe_token_dispatcher_type = "alltoall"
     tf.moe_shared_expert_overlap = False
-    tf.recompute_granularity = "full"
-    tf.recompute_method = "uniform"
-    tf.recompute_num_layers = 1
+    if (args.recompute_granularity, args.recompute_method, args.recompute_num_layers) != (
+        "full",
+        "uniform",
+        2,
+    ):
+        raise ValueError("Checkpoint one source block (two physical Hybrid layers) at a time")
+    tf.recompute_granularity = args.recompute_granularity
+    tf.recompute_method = args.recompute_method
+    tf.recompute_num_layers = args.recompute_num_layers
     tf.attention_dropout = tf.hidden_dropout = 0.0
     tf.deterministic_mode = True
     tf.cross_entropy_loss_fusion = False
@@ -243,6 +261,34 @@ class Evidence(Callback):
             raise RuntimeError(
                 f"Expected initial iteration {expected}, got {context.train_state.iteration}"
             )
+        (wrapped,) = context.model
+        if not isinstance(wrapped, FullyShardedDataParallelV2):
+            raise TypeError(f"Expected Megatron FSDP v2, got {type(wrapped)}")
+        core = unwrap_model(wrapped)
+        if type(core) is not HybridModel:
+            raise TypeError(f"Expected native Core HybridModel, got {type(core)}")
+        layers = core.decoder.physical_layers()
+        pattern = "".join(core.decoder.layer_type_list)
+        if pattern != self.args.hybrid_layer_pattern or len(layers) != len(pattern):
+            raise ValueError(
+                f"The actual split decoder disagrees with the requested pattern: {pattern}"
+            )
+        experts = [
+            layer.mlp.experts
+            for layer, symbol in zip(layers, pattern, strict=True)
+            if symbol == "E"
+        ]
+        if not all(isinstance(unit, FsdpModule) for unit in (*layers, *experts)):
+            raise RuntimeError(
+                "MFSDP v2 must shard every physical Hybrid layer and every routed expert bank"
+            )
+        self.topology = {
+            "model_class": f"{type(core).__module__}.{type(core).__qualname__}",
+            "hybrid_layer_pattern": pattern,
+            "sharded_hybrid_layers": len(layers),
+            "sharded_expert_banks": len(experts),
+            "recompute_group_layers": core.config.recompute_num_layers,
+        }
         names = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
         if (
             platform.machine() != "aarch64"
@@ -300,6 +346,7 @@ class Evidence(Callback):
         if self.batch_sha256 is None:
             raise RuntimeError("No long-context document consumed")
         result = {
+            **self.topology,
             "step": self.iteration,
             "rank": dist.get_rank(),
             "loss": loss,
@@ -374,7 +421,7 @@ def main():
         cfg,
         None,
         ModelType.encoder_or_decoder,
-        forward_step,
+        partial(forward_step, loss_func=build_loss_func(cfg)),
         next_train_iterator=batches,
         callbacks=[evidence],
     )

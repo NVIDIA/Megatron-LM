@@ -9,13 +9,31 @@ import pytest
 from examples.bridge.ergo.compare import summarize
 
 
-@pytest.mark.parametrize("corruption", ["after_sha256", "updated_adam_sha256", "rng_sha256"])
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "after_sha256",
+        "updated_adam_sha256",
+        "rng_sha256",
+        "model_class",
+        "hybrid_layer_pattern",
+        "sharded_hybrid_layers",
+        "sharded_expert_banks",
+        "recompute_group_layers",
+    ],
+)
 def test_replay_rejects_corrupt_state_with_matching_loss(tmp_path, corruption):
     metadata = tmp_path / "checkpoint" / "iter_0000001" / ".metadata"
     metadata.parent.mkdir(parents=True)
     metadata.touch()
     (metadata.parent.parent / "latest_checkpointed_iteration.txt").write_text("1")
     baseline = {
+        "stage": "tiny",
+        "model_class": "megatron.core.models.hybrid.hybrid_model.HybridModel",
+        "hybrid_layer_pattern": "*-*E*E*E",
+        "sharded_hybrid_layers": 8,
+        "sharded_expert_banks": 3,
+        "recompute_group_layers": 2,
         "rank": 0,
         "world_size": 1,
         "step": 1,

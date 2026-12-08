@@ -13,6 +13,9 @@ from safetensors.torch import load_file
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.conversion.checkpoint import temporary_distributed_context
+from megatron.bridge.models.conversion.utils import unwrap_model
+from megatron.core.models.hybrid.hybrid_block import HybridStack
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +39,9 @@ def test_published_reference_and_export(tmp_path):
         model_config = bridge.get_model_config()
         model_config.seq_length = ids.size(1)
         (model,) = bridge.get_model(model_config, wrap_with_ddp=False)
+        core_model = unwrap_model(model)
+        assert isinstance(core_model, HybridModel) and isinstance(core_model.decoder, HybridStack)
+        assert len(core_model.decoder.layers) == 4 and model_config.hybrid_layer_pattern == "*-*E"
         model.eval()
         with torch.inference_mode():
             actual = model(ids, positions, None)[0].float().cpu()

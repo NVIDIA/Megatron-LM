@@ -15,6 +15,7 @@ from megatron.core.extensions.transformer_engine import (
     TERowParallelGroupedLinear,
     TERowParallelLinear,
 )
+from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
@@ -203,52 +204,72 @@ class ErgoMoE(MoELayer):
         return routed + shared_expert_output
 
 
-def ergo_layer_spec(config, *, sparse, global_attention):
-    """Build an ordinary TransformerLayer so MFSDP v2 owns attention, MoE and experts."""
+class ErgoSelfAttention(SelfAttention):
+    """Select local rotary or global NoPE attention by the physical Hybrid layer number."""
+
+    def __init__(self, config, layer_number, **kwargs):
+        global_attention = config.no_rope_freq[layer_number - 1]
+        norm = ErgoRMSNorm if global_attention else _RotaryInputNorm
+        if global_attention and config.ergo_global_attention_scale is not None:
+            norm = partial(_ScaledQKNorm, scale=config.ergo_global_attention_scale**0.5)
+        super().__init__(
+            config=config,
+            layer_number=layer_number,
+            attn_mask_type=AttnMaskType.causal,
+            submodules=SelfAttentionSubmodules(
+                linear_qkv=TEColumnParallelLinear,
+                core_attention=(
+                    TEDotProductAttention if global_attention else _RotaryDotProductAttention
+                ),
+                linear_proj=TERowParallelLinear,
+                q_layernorm=norm,
+                k_layernorm=norm,
+            ),
+            **kwargs,
+        )
+
+
+def ergo_stack_spec(config):
+    """Use independent attention and FFN TransformerLayers as MFSDP v2 sharding units."""
     projections = MLPSubmodules(linear_fc1=TEColumnParallelLinear, linear_fc2=TERowParallelLinear)
-    if sparse:
-        experts = partial(
-            ErgoExperts,
-            submodules=GroupedMLPSubmodules(
-                linear_fc1=TEColumnParallelGroupedLinear, linear_fc2=TERowParallelGroupedLinear
-            ),
-        )
-        mlp = partial(
-            ErgoMoE,
-            submodules=MoESubmodules(
-                router=ErgoRouter,
-                experts=experts,
-                shared_experts=partial(ErgoSharedExpert, submodules=projections),
-            ),
-        )
-    else:
-        mlp = partial(MLP.as_mlp_submodule, submodules=projections)
-    norm = ErgoRMSNorm if global_attention else _RotaryInputNorm
-    if global_attention and config.ergo_global_attention_scale is not None:
-        norm = partial(_ScaledQKNorm, scale=config.ergo_global_attention_scale**0.5)
-    attention = ModuleSpec(
-        module=SelfAttention,
-        params={"attn_mask_type": AttnMaskType.causal},
-        submodules=SelfAttentionSubmodules(
-            linear_qkv=TEColumnParallelLinear,
-            core_attention=(
-                TEDotProductAttention if global_attention else _RotaryDotProductAttention
-            ),
-            linear_proj=TERowParallelLinear,
-            q_layernorm=norm,
-            k_layernorm=norm,
+    experts = partial(
+        ErgoExperts,
+        submodules=GroupedMLPSubmodules(
+            linear_fc1=TEColumnParallelGroupedLinear, linear_fc2=TERowParallelGroupedLinear
+        ),
+    )
+    moe = partial(
+        ErgoMoE,
+        submodules=MoESubmodules(
+            router=ErgoRouter,
+            experts=experts,
+            shared_experts=partial(ErgoSharedExpert, submodules=projections),
         ),
     )
     residual = ModuleSpec(module=ErgoResidual, params={"config": config})
+
+    def feed_forward(mlp):
+        return ModuleSpec(
+            module=TransformerLayer,
+            submodules=TransformerLayerSubmodules(
+                pre_mlp_layernorm=ErgoRMSNorm, mlp=mlp, mlp_bda=residual
+            ),
+        )
+
     return ModuleSpec(
-        module=TransformerLayer,
-        submodules=TransformerLayerSubmodules(
-            input_layernorm=ErgoRMSNorm,
-            self_attention=attention,
-            self_attn_bda=residual,
-            pre_mlp_layernorm=ErgoRMSNorm,
-            mlp=mlp,
-            mlp_bda=residual,
+        module=HybridStack,
+        submodules=HybridStackSubmodules(
+            attention_layer=ModuleSpec(
+                module=TransformerLayer,
+                submodules=TransformerLayerSubmodules(
+                    input_layernorm=ErgoRMSNorm,
+                    self_attention=ErgoSelfAttention,
+                    self_attn_bda=residual,
+                ),
+            ),
+            mlp_layer=feed_forward(partial(MLP.as_mlp_submodule, submodules=projections)),
+            moe_layer=feed_forward(moe),
+            final_norm=ErgoRMSNorm,
         ),
     )
 
