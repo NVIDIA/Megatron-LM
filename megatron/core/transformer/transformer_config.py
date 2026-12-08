@@ -686,6 +686,11 @@ class TransformerConfig(ModelParallelConfig):
     apply_rope_fusion: bool = False
     """If True, use fused RoPE kernel."""
 
+    frozen_inference_fusion: bool = False
+    """If True, a module running under no_grad uses single-pass kernels for unfused interleaved
+    RoPE and the SiLU gated linear unit. Intended for a frozen encoder; training paths that
+    record autograd state are unaffected."""
+
     use_fused_weighted_squared_relu: bool = False
     """If True, uses the fused squared relu kernel: for MoE experts, the per-token
     weighted variant; for the dense MLP, the tanh soft-clamped variant when
