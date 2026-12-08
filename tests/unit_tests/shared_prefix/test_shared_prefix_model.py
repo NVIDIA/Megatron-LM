@@ -226,7 +226,7 @@ REFUSALS = [
         NotImplementedError,
         "attention dropout of the core attention module",
     ),
-    # A stack without attention layers converts no layout, so nothing else refuses this one.
+    # With this layout a stack without attention layers converts none, so no layer refuses it.
     case(
         "linear_contiguous_cp2",
         Row(pattern="M-M-", cp=2, config=dict(MAMBA, linear_cp_layout="contiguous")),
