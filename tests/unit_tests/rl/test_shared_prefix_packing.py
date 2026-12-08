@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Shared prefixes in megatron/rl: the packing order of the packer, and the launch check. The
-bins of the packer train through a model in the rl_packer rows of
+"""Shared prefixes in megatron/rl: the packer on the sequences of one prompt, and the launch
+check. The bins of the packer train through a model in the rl_packer rows of
 tests/unit_tests/shared_prefix/test_shared_prefix_model.py."""
 
 import pytest
@@ -21,18 +21,18 @@ from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
 
 
 def test_packer_keeps_the_sequences_of_a_prompt_together():
-    """The sequences of a prompt share it in one bin, and a token that equals the pad token is a
-    token of its sequence: the packer gets the lengths before padding."""
+    """The sequences of a prompt share it in one bin. A token that equals the pad token stays a
+    token of its sequence, because the packer gets the lengths before padding."""
     # A prompt of 8 tokens with completions of 4, 2, 1 and 1 tokens. Ordered by length alone, the
-    # 11 tokens of another prompt would end the bin of 22 rows between the holder and its dependent.
-    sequences = ((0, 4, None), (0, 2, None), (0, 1, None), (0, 1, None), (1, 9, None))
-    trajs, masks, lengths = rl_trajectories(dict(prompts=(8, 2), sequences=sequences))
-    # The prompt ends in the pad token, and the one generated token of two sequences is it too.
+    # 11 tokens of a second prompt of 8 would end the bin of 22 rows in front of the dependents.
+    sequences = ((0, 4, None), (0, 2, None), (0, 1, None), (0, 1, None), (1, 3, None))
+    trajs, masks, lengths = rl_trajectories(dict(prompts=(8, 8), sequences=sequences))
+    # The first prompt ends in the pad token. The one generated token of two sequences is it too.
     trajs[:4, 7] = 0
     trajs[2:4, 8] = 0
     _, _, _, info, params = rl_pack(trajs, masks, lengths, 1, 22)
 
-    # Each dependent stores the last token of the prompt and its completion.
+    # A dependent stores the last prompt token and its completion. The caller keeps its lengths.
     assert info.seq_prefix == {1: (0, 7), 2: (0, 7), 3: (0, 7)}
     assert info.seq_lengths == [12, 3, 2, 2, 11] and lengths == [12, 10, 9, 9, 11]
     get_shared_prefix_plan(params[0])

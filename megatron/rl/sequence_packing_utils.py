@@ -718,7 +718,7 @@ class SequencePacker:
             sorted_indices.sort(key=lambda i: (longest[prefix[i]], -prefix[i]), reverse=True)
         seq_prefix: Dict[int, Tuple[int, int]] = {}
         holders = {}  # In the current bin: the sequence stored whole for each prompt.
-        seq_lengths = list(seq_lengths)  # The stored lengths; the caller's list stays as it is.
+        seq_lengths = list(seq_lengths)  # A copy: the loop below writes stored lengths into it.
 
         bins = []
         bin_seq_indices = []  # Track which sequences are in each bin
