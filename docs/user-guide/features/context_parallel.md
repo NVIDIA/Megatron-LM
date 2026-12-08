@@ -183,10 +183,24 @@ the linear-layout default would select contiguous. `LLaVAModelConfig.validate()`
 rejects a different boundary before training initialization. Direct `LLaVAModel`
 callers must also keep this boundary; its library constructor is unchanged.
 This restriction does not affect CP size one or add a restriction to standalone
-GPT/Hybrid models. Offline teacher-logit
-cache readers and writers use the same policy to preserve token order. Fixed-length
-inter-document batches keep whole-sample zigzag partitioning when no alternate
-layout is requested; per-document padding must not enlarge their pipeline tensors.
+GPT/Hybrid models.
+
+Zigzag partitions each independent attention sequence: each batch item for SBHD,
+and each `cu_seqlens` segment for THD. Ordinary inter-document masking (IDM) uses
+this same definition. The producer adds physical padding and its mask before
+partitioning; matching zigzag producer/consumer views need no redistribution.
+Contiguous-to-zigzag conversion remains available when a module requires it.
+
+Ordinary IDM without a packing scheduler or dynamic CP has a fixed pipeline
+shape contract. With CP>1 and PP>1, it currently requires a contiguous global
+layout and microbatch size 1. Its global-zigzag path rejects CUDA graphs. These
+restrictions do not apply to scheduler-owned batches; their existing capacity
+and graph constraints still apply. The legacy flex tuple entry does not support
+IDM with CP because it cannot carry the padded layout views.
+
+Offline IDM teacher-logit caches retain original logical sample order. The
+reader and writer reuse producer token indices to select local slots or remove
+inserted padding; older flattened payloads are adapted to logical sample columns.
 
 Metadata-only callers can use `finalize_packed_seq_params` at batch preparation
 and must use its return value. Existing stack callers supplying both the

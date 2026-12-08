@@ -23,8 +23,8 @@ def _mock_group(size, rank=0):
     return group
 
 
-def test_fixed_length_inter_document_batch_keeps_pipeline_shape():
-    """Inter-document masking must not add per-document padding to a fixed PP row."""
+def test_inter_document_batch_uses_sequence_zigzag_and_marks_padding():
+    """Unaligned IDM sequences use one physical zigzag view, including its padding."""
     tokens = torch.arange(8, device="cuda").reshape(1, 8)
     group = _mock_group(2)
     with (
@@ -41,12 +41,15 @@ def test_fixed_length_inter_document_batch_keeps_pipeline_shape():
             boundary_layout="zigzag",
             dynamic_cp=False,
             cp_group=group,
-            use_per_sequence_balancing=True,
             tokens_per_sample=8,
         )
-    assert result.get_batch()["tokens"].shape == (1, 4)
-    assert result.get_packed_seq_params().total_tokens == 8
-    assert result.get_batch()["tokens"].tolist() == [[0, 1, 6, 7]]
+    assert result.get_batch()["tokens"].shape == (1, 6)
+    assert result.get_packed_seq_params().total_tokens == 12
+    assert result.get_batch()["tokens"].tolist() == [[0, 2, 3, 4, 0, 0]]
+    assert result.get_batch()["padding_mask"].tolist() == [[False] * 4 + [True] * 2]
+    assert result.get_packed_seq_params().cu_seqlens_q.tolist() == [0, 3, 8]
+    assert result.get_packed_seq_params().cu_seqlens_q_padded.tolist() == [0, 4, 12]
+    assert result.thd_plan is None
 
 
 def test_dynamic_cp_singleton_runtime_group_keeps_the_batch_unsharded():

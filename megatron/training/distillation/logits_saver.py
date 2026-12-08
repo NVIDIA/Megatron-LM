@@ -452,6 +452,7 @@ class LogitsSaverHooks:
             self._accumulated_results,
             self._accumulated_cu_seqlens,
             self._accumulated_packed_layouts,
+            strict=True,
         ):
             if self._logical_idm_cache and packed_layout is None:
                 raise ValueError("Cached IDM saver requires the current producer's source mapping")

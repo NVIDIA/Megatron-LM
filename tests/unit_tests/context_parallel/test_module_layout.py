@@ -28,6 +28,32 @@ def _group(size=2):
     return SimpleNamespace(size=lambda: size, rank=lambda: 0)
 
 
+@pytest.mark.parametrize(
+    "layout,pp,mbs,graph,dynamic,error",
+    [
+        ("zigzag", 2, 1, "none", False, "global_cp_layout"),
+        ("contiguous", 2, 2, "none", False, "micro_batch_size"),
+        ("contiguous", 2, 1, "none", False, None),
+        ("zigzag", 1, 1, "transformer_engine", False, "CUDA graphs"),
+        ("zigzag", 2, 1, "none", True, None),
+    ],
+)
+def test_unscheduled_idm_boundary_contract(layout, pp, mbs, graph, dynamic, error):
+    config = SimpleNamespace(
+        global_cp_layout=layout,
+        context_parallel_size=2,
+        pipeline_model_parallel_size=pp,
+        sequence_packing_scheduler=None,
+        dynamic_context_parallel=dynamic,
+        cuda_graph_impl=graph,
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            cp_module.validate_idm_cp_boundary(config, ordinary_idm=True, micro_batch_size=mbs)
+    else:
+        cp_module.validate_idm_cp_boundary(config, ordinary_idm=True, micro_batch_size=mbs)
+
+
 def _batch(monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: group.size())
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group: group.rank())
