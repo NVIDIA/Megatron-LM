@@ -547,9 +547,18 @@ class TestTraining:
         """An ordinary --load resolving to iteration 0 (e.g. no model checkpoint) still requires
         dataloader state in strict mode."""
         run_config.data.dataloader.dataloader_type = 'external'
+        run_config.checkpoint.load = "/checkpoints/model"
         self._configure_dataloader_resume(run_config, tmp_path, iteration=0, strict=True)
         with pytest.raises(FileNotFoundError):
             build_train_valid_test_data_iterators(self._stateful_provider)
+
+    def test_build_iterators_fresh_run_without_load_starts_fresh(self, run_config, tmp_path):
+        """With no --load, a strict run with an empty dataloader dir starts from the first sample."""
+        run_config.data.dataloader.dataloader_type = 'external'
+        run_config.checkpoint.load = None
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=0, strict=True)
+        train_iter, _, _ = build_train_valid_test_data_iterators(self._stateful_provider)
+        assert next(train_iter) == 1
 
     @pytest.mark.parametrize("initial_load", ["finetune", "pretrained"])
     def test_build_iterators_initial_load_starts_fresh(self, run_config, tmp_path, initial_load):
