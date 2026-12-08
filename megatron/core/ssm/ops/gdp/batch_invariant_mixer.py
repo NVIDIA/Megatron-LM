@@ -20,6 +20,7 @@ from megatron.core.ssm.ops.gdp.batch_invariant import (
     GDPCache,
     append,
     append_packed,
+    l2_norm,
     prefill,
     train,
 )
@@ -35,8 +36,12 @@ def validate_config(mixer) -> None:
     # gdp_backend does not apply: the canonical path runs its own kernels.
     if config.fp8 or config.fp4:
         raise ValueError("Canonical GDP requires BF16 in both modes")
-    if mixer.pg_collection.cp.size() != 1:
-        raise NotImplementedError("Canonical GDP currently requires CP=1")
+    if config.linear_cp_mode == "chunkwise" and (
+        mixer.pg_collection.cp.size() > 1 or config.dynamic_context_parallel
+    ):
+        raise NotImplementedError(
+            "Canonical GDP supports headwise context parallelism, not linear_cp_mode='chunkwise'"
+        )
     if mixer.d_conv != 4:
         raise NotImplementedError("Canonical GDP currently supports convolution width four")
     if mixer.recompute_in_proj or mixer.recompute_qkv or mixer.offload_gdp_qkv:
@@ -139,8 +144,6 @@ def _prepare(
     prefill_metadata=None,
     conv_snapshots=None,
 ):
-    from fla.modules.l2norm import l2_norm
-
     z, x, ba = mixer._preprocess(zvkqba, runtime_cp=runtime_cp)
     if conv_snapshots is not None:
         # Engine extraction offsets align to the SSM chunk quantum (>=64),
@@ -353,12 +356,20 @@ def chunk_forward(
     mixer, hidden_states, conv_state=None, ssm_state=None, packed_seq_params=None, *, runtime_cp
 ):
     """Run common projection/preparation/recurrence for training or static prefill."""
-    if runtime_cp.group.size() != 1:
-        raise NotImplementedError("Batch-invariant GDP requires runtime CP=1")
+    if runtime_cp.chunkwise:
+        raise NotImplementedError(
+            "Batch-invariant GDP does not support chunkwise context parallelism"
+        )
+    if runtime_cp.group.size() != 1 and (conv_state is not None or ssm_state is not None):
+        raise NotImplementedError("Batch-invariant GDP inference requires runtime CP=1")
     # Native TE normalization requires a contiguous token matrix.
     projection, _ = mixer.in_proj(hidden_states.contiguous())
-    # Column-parallel projection gathers SP token shards before the recurrence;
-    # the output projection reduce-scatters them afterwards. Packed boundaries
+    if runtime_cp.group.size() > 1:
+        assert runtime_cp.helper is not None
+        projection = runtime_cp.helper.pre_conv_ssm(projection, packed_seq_params=packed_seq_params)
+    # Column-parallel projection gathers SP token shards and headwise CP gathers
+    # the full sequence across CP ranks before the recurrence; the output
+    # projection and post_conv_ssm scatter them back afterwards. Packed boundaries
     # describe this complete sequence, not the rank-local hidden-state shard.
     sequence_length = projection.shape[0]
     plan = None

@@ -633,3 +633,263 @@ def test_sequence_parallel_training(monkeypatch, tp_size, num_householder, block
     finally:
         disable_batch_invariant_mode()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    "cp_size, tp_size, num_householder, block_size, num_groups, layout",
+    [
+        (4, 1, 3, 16, 8, "sbhd"),
+        (4, 1, 3, 32, 2, "thd"),
+        (2, 2, 3, 16, 4, "thd"),
+        (4, 1, 1, 32, 4, "thd"),
+    ],
+)
+def test_context_parallel_training(
+    monkeypatch, cp_size, tp_size, num_householder, block_size, num_groups, layout
+):
+    """Headwise CP matches CP=1 forward bitwise and agrees on gradients for sbhd and thd."""
+    import transformer_engine  # noqa: F401
+    import transformer_engine_torch as tex
+
+    from megatron.core.extensions.transformer_engine import (
+        TELayerNormColumnParallelLinear,
+        TERowParallelLinear,
+    )
+    from megatron.core.packed_seq_params import PackedSeqParams
+
+    if Utils.world_size < cp_size * tp_size:
+        pytest.skip(f"requires at least {cp_size * tp_size} GPUs")
+    monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
+
+    seq_len = 256
+    batch_size = 2 if layout == "sbhd" else 1
+    packed_lengths = [96, 40, 64, 56]
+    params = None
+    if layout == "thd":
+        cu = torch.tensor([0] + packed_lengths, dtype=torch.int32, device="cuda").cumsum(
+            0, dtype=torch.int32
+        )
+        params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu,
+            cu_seqlens_kv=cu,
+            cu_seqlens_q_padded=cu,
+            cu_seqlens_kv_padded=cu,
+            max_seqlen_q=max(packed_lengths),
+            max_seqlen_kv=max(packed_lengths),
+        )
+
+    def _cp_index(rank):
+        if layout == "thd":
+            return tex.thd_get_partitioned_indices(
+                params.cu_seqlens_q_padded, seq_len, cp_size, rank
+            ).long()
+        chunk = seq_len // (2 * cp_size)
+        return torch.cat(
+            [
+                torch.arange(rank * chunk, (rank + 1) * chunk, device="cuda"),
+                torch.arange(
+                    (2 * cp_size - 1 - rank) * chunk, (2 * cp_size - rank) * chunk, device="cuda"
+                ),
+            ]
+        )
+
+    def _gather_sp(tensor, tp_group):
+        if tp_group.size() == 1:
+            return tensor
+        chunks = [torch.empty_like(tensor) for _ in range(tp_group.size())]
+        torch.distributed.all_gather(chunks, tensor.contiguous(), group=tp_group)
+        return torch.cat(chunks, dim=0)
+
+    def _gather_cp(shard, full_like, cp_group):
+        shards = [torch.empty_like(shard) for _ in range(cp_group.size())]
+        torch.distributed.all_gather(shards, shard.contiguous(), group=cp_group)
+        out = torch.empty_like(full_like)
+        for r, rank_shard in enumerate(shards):
+            out.index_copy_(0, _cp_index(r), rank_shard)
+        return out
+
+    def _is_tp_sharded(param):
+        return getattr(param, "tensor_model_parallel", False) or not getattr(
+            param, "allreduce", True
+        )
+
+    def _make_mixer(cp):
+        cfg = TransformerConfig(
+            num_layers=1,
+            tensor_model_parallel_size=tp_size,
+            sequence_parallel=tp_size > 1,
+            context_parallel_size=cp,
+            cp_comm_type="all_gather" if cp > 1 else None,
+            hidden_size=64,
+            num_attention_heads=4,
+            ffn_hidden_size=128,
+            normalization="RMSNorm",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            mamba_num_heads=8,
+            mamba_num_groups=num_groups,
+            mamba_head_dim=16,
+            mamba_state_dim=32,
+            gdp_num_householder=num_householder,
+            gdp_batch_invariant_block_size=block_size,
+            is_hybrid_model=True,
+            batch_invariant_mode=True,
+            batch_invariant_backend="te_native",
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=4 if torch.cuda.get_device_capability()[0] >= 10 else 3,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+        )
+        pg = ProcessGroupCollection(
+            tp=parallel_state.get_tensor_model_parallel_group(),
+            cp=parallel_state.get_context_parallel_group(),
+        )
+        return (
+            GatedDeltaProductMixer(
+                cfg,
+                GatedDeltaProductMixerSubmodules(
+                    in_proj=TELayerNormColumnParallelLinear, out_proj=TERowParallelLinear
+                ),
+                64,
+                layer_number=1,
+                pg_collection=pg,
+            )
+            .cuda()
+            .bfloat16()
+        )
+
+    enable_batch_invariant_mode(backend="te_native")
+    try:
+        Utils.initialize_model_parallel(tensor_model_parallel_size=tp_size)
+        model_parallel_cuda_manual_seed(123)
+        ref_mixer = _make_mixer(1).train()
+        dp_group = parallel_state.get_data_parallel_group()
+        dp_src = torch.distributed.get_process_group_ranks(dp_group)[0]
+        for p in ref_mixer.parameters():
+            if _is_tp_sharded(p):
+                torch.distributed.broadcast(p.data, src=dp_src, group=dp_group)
+            else:
+                torch.distributed.broadcast(p.data, src=0)
+        state_dict = {
+            k: v.clone() if isinstance(v, torch.Tensor) else v
+            for k, v in ref_mixer.state_dict().items()
+        }
+
+        gen = torch.Generator(device="cuda").manual_seed(456)
+        x_full = torch.randn(
+            seq_len, batch_size, 64, device="cuda", dtype=torch.bfloat16, generator=gen
+        )
+        upstream = torch.randn_like(x_full)
+        tp_group1 = parallel_state.get_tensor_model_parallel_group()
+        tp_rank1 = tp_group1.rank()
+        x1 = (
+            x_full[tp_rank1 * (seq_len // tp_size) : (tp_rank1 + 1) * (seq_len // tp_size)]
+            .clone()
+            .requires_grad_()
+            if tp_size > 1
+            else x_full.clone().requires_grad_()
+        )
+        up1 = (
+            upstream[
+                tp_rank1 * (seq_len // tp_size) : (tp_rank1 + 1) * (seq_len // tp_size)
+            ].contiguous()
+            if tp_size > 1
+            else upstream
+        )
+        y1 = ref_mixer(x1, packed_seq_params=params)[0]
+        y1.backward(up1)
+        y1_full = _gather_sp(y1.detach(), tp_group1)
+        x1_grad = _gather_sp(x1.grad.detach(), tp_group1)
+        ref_grads = {}
+        for name, p in ref_mixer.named_parameters():
+            if p.grad is not None:
+                grad = p.grad.float().clone()
+                if not _is_tp_sharded(p):
+                    torch.distributed.all_reduce(grad, group=tp_group1)
+                ref_grads[name] = grad
+        del ref_mixer
+        Utils.destroy_model_parallel()
+
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=tp_size, context_parallel_size=cp_size
+        )
+        model_parallel_cuda_manual_seed(123)
+        cp_mixer = _make_mixer(cp_size).train()
+        cp_mixer.load_state_dict(state_dict)
+        cp_group = parallel_state.get_context_parallel_group()
+        tp_group2 = parallel_state.get_tensor_model_parallel_group()
+        t_idx = _cp_index(cp_group.rank())
+        x_cp = x_full[t_idx]
+        up_cp = upstream[t_idx]
+        local_cp_len = seq_len // cp_size
+        tp_rank2 = tp_group2.rank()
+        x2 = (
+            x_cp[tp_rank2 * (local_cp_len // tp_size) : (tp_rank2 + 1) * (local_cp_len // tp_size)]
+            .clone()
+            .requires_grad_()
+            if tp_size > 1
+            else x_cp.clone().requires_grad_()
+        )
+        up2 = (
+            up_cp[
+                tp_rank2 * (local_cp_len // tp_size) : (tp_rank2 + 1) * (local_cp_len // tp_size)
+            ].contiguous()
+            if tp_size > 1
+            else up_cp.contiguous()
+        )
+        y2 = cp_mixer(x2, packed_seq_params=params)[0]
+        y2.backward(up2)
+
+        y2_full = _gather_cp(_gather_sp(y2.detach(), tp_group2), y1_full, cp_group)
+        x2_grad = _gather_cp(_gather_sp(x2.grad.detach(), tp_group2), x1_grad, cp_group)
+        exact(y2_full, y1_full)
+        rel_dx = (x2_grad.float() - x1_grad.float()).norm() / x1_grad.float().norm().clamp_min(
+            1e-12
+        )
+        assert rel_dx < 2e-2
+        for name, p in cp_mixer.named_parameters():
+            assert (p.grad is None) == (name not in ref_grads), name
+            if p.grad is not None:
+                grad = p.grad.float().clone()
+                torch.distributed.all_reduce(grad, group=cp_group)
+                if not _is_tp_sharded(p):
+                    torch.distributed.all_reduce(grad, group=tp_group2)
+                err = (grad - ref_grads[name]).norm() / ref_grads[name].norm().clamp_min(1e-12)
+                assert err < 2e-2, f"{name}: rel err {err.item():.3e}"
+    finally:
+        disable_batch_invariant_mode()
+        Utils.destroy_model_parallel()
+
+
+def test_context_parallel_rejects_chunkwise_and_inference(monkeypatch):
+    """Canonical GDP rejects chunkwise CP and CP>1 inference cleanly."""
+    from types import SimpleNamespace
+
+    from megatron.core.ssm.ops.gdp import batch_invariant_mixer
+
+    monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
+
+    fake_cp = SimpleNamespace(size=lambda: 2)
+    fake_mixer = SimpleNamespace(
+        config=SimpleNamespace(
+            fp8=None, fp4=None, linear_cp_mode="chunkwise", dynamic_context_parallel=False
+        ),
+        pg_collection=SimpleNamespace(cp=fake_cp),
+        d_conv=4,
+        recompute_in_proj=False,
+        recompute_qkv=False,
+        offload_gdp_qkv=False,
+    )
+    with pytest.raises(NotImplementedError, match="linear_cp_mode='chunkwise'"):
+        batch_invariant_mixer.validate_config(fake_mixer)
+
+    with pytest.raises(NotImplementedError, match="requires runtime CP=1"):
+        batch_invariant_mixer.chunk_forward(
+            fake_mixer,
+            torch.empty(1),
+            conv_state=torch.empty(1),
+            runtime_cp=SimpleNamespace(chunkwise=False, group=fake_cp, helper=None),
+        )

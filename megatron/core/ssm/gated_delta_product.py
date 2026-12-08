@@ -1187,9 +1187,6 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         """Switch back to (l, b, d) layout, scatter across CP ranks, and apply the
         gated output norm."""
         y = rearrange(core_attn_out, "b l h p -> l b (h p)").contiguous()
-        if not runtime_cp.chunkwise:
-            assert runtime_cp.helper is not None
-            y = runtime_cp.helper.post_conv_ssm(y, packed_seq_params=packed_seq_params)
         if self.rmsnorm:
             z = rearrange(z, "b l d -> l b d")
             # CP1 and chunkwise CP leave z in projection storage. At batch size one,
@@ -1205,8 +1202,13 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 z = z.contiguous()
             if not runtime_cp.chunkwise:
                 assert runtime_cp.helper is not None
-                z = runtime_cp.helper.post_conv_ssm(z, packed_seq_params=packed_seq_params)
+                y, z = runtime_cp.helper.post_conv_ssm_pair(
+                    y, z, packed_seq_params=packed_seq_params
+                )
             y = self.norm(y, z)
+        elif not runtime_cp.chunkwise:
+            assert runtime_cp.helper is not None
+            y = runtime_cp.helper.post_conv_ssm(y, packed_seq_params=packed_seq_params)
         return y
 
     # ==================================================================

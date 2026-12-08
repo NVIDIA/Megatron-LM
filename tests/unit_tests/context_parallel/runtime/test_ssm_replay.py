@@ -249,6 +249,10 @@ def test_runtime_cp_ssm_conv_and_collectives_replay(kind):
                 )
                 conv_output = runtime.conv1d(conv_input)[..., : projected.shape[0]]
                 output = conv_output[:, :begin].permute(2, 0, 1).contiguous()
+                if kind == "gdp":
+                    z = projected[..., :begin].contiguous()
+                    y, z = runtime.post_conv_ssm_pair(output, z, packed)
+                    return y + z
                 return runtime.post_conv_ssm(output, packed)
 
         module = ConvPath()

@@ -1435,3 +1435,70 @@ def prefill(
         dense = tuple(x.contiguous() for x in parts)
         outputs.append(_run(*dense, cache, slots, scale=scale, prepared=True)[0])
     return torch.cat(outputs, dim=1), cache
+
+
+@triton.jit(do_not_specialize=["T"])
+def _l2_norm_fwd_kernel(X, Y, Rstd, eps, T, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr):
+    rows = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
+    cols = tl.arange(0, BD)
+    row_mask = rows < T
+    mask = row_mask[:, None] & (cols[None, :] < D)
+    bx = tl.load(X + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    rstd = 1.0 / tl.sqrt(tl.sum(bx * bx, axis=1) + eps)
+    by = bx * rstd[:, None]
+    tl.store(Y + rows[:, None] * D + cols[None, :], by.to(Y.dtype.element_ty), mask=mask)
+    tl.store(Rstd + rows, rstd, mask=row_mask)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _l2_norm_bwd_kernel(Y, Rstd, DY, DX, T, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr):
+    rows = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
+    cols = tl.arange(0, BD)
+    row_mask = rows < T
+    mask = row_mask[:, None] & (cols[None, :] < D)
+    by = tl.load(Y + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.load(Rstd + rows, mask=row_mask, other=0.0).to(tl.float32)
+    bdy = tl.load(DY + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    bdx = (bdy - tl.sum(bdy * by, axis=1)[:, None] * by) * rstd[:, None]
+    tl.store(DX + rows[:, None] * D + cols[None, :], bdx.to(DX.dtype.element_ty), mask=mask)
+
+
+class _L2Norm(torch.autograd.Function):
+    """Fixed-schedule L2 norm so autotune cannot vary rounding across ranks or CP sizes."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, eps: float):
+        """Normalize each row of ``x`` with a pinned Triton schedule."""
+        x_2d = x.contiguous().view(-1, x.shape[-1])
+        t, d = x_2d.shape
+        y = torch.empty_like(x_2d)
+        rstd = torch.empty((t,), device=x.device, dtype=torch.float32)
+        if t > 0:
+            bd = triton.next_power_of_2(d)
+            bt = 16
+            _l2_norm_fwd_kernel[(triton.cdiv(t, bt),)](
+                x_2d, y, rstd, eps, t, d, bd, bt, num_warps=4, enable_fp_fusion=False
+            )
+        ctx.save_for_backward(y, rstd)
+        return y.view(x.shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy: torch.Tensor):
+        """Compute input gradient using the saved normalized output and reciprocal norm."""
+        y, rstd = ctx.saved_tensors
+        dy_2d = dy.contiguous().view(-1, dy.shape[-1])
+        t, d = dy_2d.shape
+        dx = torch.empty_like(dy_2d)
+        if t > 0:
+            bd = triton.next_power_of_2(d)
+            bt = 16
+            _l2_norm_bwd_kernel[(triton.cdiv(t, bt),)](
+                y, rstd, dy_2d, dx, t, d, bd, bt, num_warps=4, enable_fp_fusion=False
+            )
+        return dx.view(dy.shape), None
+
+
+def l2_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Batch- and rank-invariant L2 normalization along the last dimension."""
+    return _L2Norm.apply(x, eps)

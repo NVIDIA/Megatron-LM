@@ -12,6 +12,7 @@ from megatron.core.ssm.ops.gdp.batch_invariant import (
     GDPCache,
     _ordered_row_sum,
     append,
+    l2_norm,
     prefill,
     train,
 )
@@ -585,3 +586,23 @@ def test_ordered_factor_sum_cancellation(block_size, prepared):
         values, actual, block_size, prepared, num_warps=1 if prepared else 4, enable_fp_fusion=False
     )
     exact(actual, torch.zeros_like(actual))
+
+
+def test_l2_norm_replays_and_partitions():
+    """Pinned L2 norm replays bit-exactly and is invariant to batch and head slicing."""
+    x = torch.randn(2, 65, 8, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    assert_replays_bit_exact(
+        l2_norm, (x,), contention=True, what="canonical GDP l2_norm forward and backward"
+    )
+
+    out = l2_norm(x)
+    exact(l2_norm(x[:1].contiguous()), out[:1])
+    exact(l2_norm(x[:, :, :2].contiguous()), out[:, :, :2])
+
+    dy = torch.randn_like(out)
+    dx = torch.autograd.grad(out, x, dy)[0]
+    x_ref = x.detach().float().requires_grad_()
+    y_ref = x_ref * torch.rsqrt(x_ref.square().sum(dim=-1, keepdim=True) + 1e-6)
+    dx_ref = torch.autograd.grad(y_ref, x_ref, dy.float())[0]
+    torch.testing.assert_close(out.float(), y_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(dx.float(), dx_ref, rtol=2e-2, atol=2e-2)
