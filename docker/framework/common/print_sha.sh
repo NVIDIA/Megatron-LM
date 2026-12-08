@@ -32,8 +32,10 @@ RESET=$'\e[0m'
 repos=(
     "Megatron-Bridge,/opt/Megatron-Bridge"
     "Megatron-LM,/opt/Megatron-LM"
+    "NeMo,/opt/NeMo"
     "DeepEP,/opt/DeepEP"
     "Export-Deploy,/opt/Export-Deploy"
+    "Evaluator,/opt/Evaluator"
     "Run,/opt/Run"
 )
 
@@ -106,7 +108,8 @@ for entry in "${repos[@]}"; do
            "commit_title": $title,
            "commit_url": $url,
            "error": $err
-       }]' "$OUTPUT_JSON" > "$tmp_json" && mv "$tmp_json" "$OUTPUT_JSON"
+       }]' "$OUTPUT_JSON" > "$tmp_json"
+    mv "$tmp_json" "$OUTPUT_JSON"
 
 done
 
