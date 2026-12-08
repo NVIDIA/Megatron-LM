@@ -2486,6 +2486,7 @@ def test_explicit_ckpt_step_base_checkpoint_selection(
     ) == ({"iteration": 0}, str(checkpoint_file), False, CheckpointType.LEGACY)
     find_non_persistent.assert_not_called()
 
+    run_config.checkpoint.ckpt_step = 7
     for empty_load_dir in (None, ""):
         assert _load_base_checkpoint(
             empty_load_dir, create_args, rank0=True, checkpoint=run_config.checkpoint
@@ -2541,3 +2542,18 @@ def test_load_args_from_checkpoint_ignores_ckpt_step_for_pretrained(tmp_path, cr
     assert pretrained_ckpt_args.hidden_size == 128
     _, resumed_ckpt_args = load_args_from_checkpoint(create_args)
     assert resumed_ckpt_args.hidden_size == 256
+
+
+def test_rl_load_reference_state_dict_clears_ckpt_step(create_args, monkeypatch):
+    from megatron.rl import training_setup as rl_training_setup
+
+    calls = []
+    monkeypatch.setattr(rl_training_setup, "load_checkpoint", lambda *a, **kw: calls.append(kw))
+    monkeypatch.setattr(rl_training_setup, "update_num_microbatches", mock.Mock())
+    monkeypatch.setattr(rl_training_setup, "get_train_state", lambda: TrainState())
+
+    model = [SimpleNamespace(state_dict=lambda: {"w": torch.zeros(1)})]
+    rl_training_setup.load_reference_state_dict(model, {}, create_args, rollout_only=False)
+    assert len(calls) == 2
+    assert calls[0]["load_dir"] is None and calls[0]["ckpt_step"] is None
+    assert "ckpt_step" not in calls[1]
