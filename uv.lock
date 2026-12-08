@@ -26,9 +26,9 @@ overrides = [
     { name = "filelock", specifier = ">=4.2.1" },
     { name = "nvidia-nvshmem-cu13", specifier = "==3.7.1" },
     { name = "tilelang", specifier = "==0.1.13" },
-    { name = "torch", marker = "sys_platform == 'never'" },
+    { name = "torch", marker = "sys_platform == 'never'", specifier = "==2.15.0" },
     { name = "torchvision", marker = "sys_platform == 'never'" },
-    { name = "triton", marker = "sys_platform == 'never'" },
+    { name = "triton", marker = "sys_platform == 'never'", specifier = "==3.9.0" },
     { name = "urllib3", specifier = ">=2.6.3" },
 ]
 
@@ -6048,7 +6048,7 @@ wheels = [
 
 [[package]]
 name = "torch"
-version = "2.14.1"
+version = "2.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "filelock", marker = "sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'" },
@@ -6160,7 +6160,7 @@ wheels = [
 
 [[package]]
 name = "triton"
-version = "3.8.0"
+version = "3.9.0"
 source = { registry = "https://pypi.org/simple" }
 
 [[package]]
