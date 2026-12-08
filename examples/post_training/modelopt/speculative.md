@@ -67,11 +67,12 @@ python examples/post_training/modelopt/finetune.py \
 ### Export Checkpoint
 
 Last, we export the Medusa heads or EAGLE module so that it can be deployed on runtime framework (i.e., TensorRT-LLM).
+They are exported with ModelOpt's deprecated `export_mcore_gpt_to_hf` at TP=1.
 
 ```sh
 python examples/post_training/modelopt/export.py \
     --export-dir ${CKPT_DIR} \
-    -export-extra-modules \
+    --export-extra-modules \
     --load ${MLM_QUANT_SAVE} ${MLM_EXTRA_ARGS}
 ```
 
