@@ -129,9 +129,22 @@ def test_mixer_rmsnorm_gamma_replays(mixer_type):
             4096, 2, norm.weight.numel(), device="cuda", dtype=norm.weight.dtype, requires_grad=True
         )
         gate = torch.randn_like(x, requires_grad=True)
-        assert_module_replays_bit_exact(
+        copied_out, _ = assert_module_replays_bit_exact(
             norm, (x, gate), replays=3, contention=True, what=f"{mixer_type} RMSNorm gamma"
         )
+        # Dynamic inference hands the norm its gate as it lies in the wider projection rows.
+        projection = torch.cat([gate.detach(), torch.randn_like(gate)], dim=-1)
+        strided_gate = projection[..., : gate.shape[-1]]
+        assert not strided_gate.is_contiguous()
+        strided_out, _ = assert_module_replays_bit_exact(
+            norm,
+            (x.detach(), strided_gate),
+            replays=3,
+            backward=False,
+            contention=True,
+            what=f"{mixer_type} RMSNorm strided gate",
+        )
+        assert torch.equal(strided_out["out"], copied_out["out"])
     finally:
         Utils.destroy_model_parallel()
 
