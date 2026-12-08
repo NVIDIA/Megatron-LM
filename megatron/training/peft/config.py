@@ -51,7 +51,19 @@ class LoRA:
     """Share adapters across experts; False creates a pair per local expert."""
 
     experts_shared_outer_loras: bool = False
-    """Share gate/up A and down B across experts; overrides share_expert_adapters."""
+    """Share gate/up A and down B across experts; overrides share_expert_adapters.
+
+    Grouped-expert adapter modes (A is the input projection, B the output projection):
+
+    | share_expert_adapters | experts_shared_outer_loras | FC1 A | FC1 B | FC2 A | FC2 B |
+    | --- | --- | --- | --- | --- | --- |
+    | True | False | Shared | Shared | Shared | Shared |
+    | False | False | Per-expert | Per-expert | Per-expert | Per-expert |
+    | Either | True | Shared | Per-expert | Per-expert | Shared |
+
+    FC1 is gate/up; FC2 is down. Shared means shared across experts within that
+    layer, not across layers. Per-expert means each expert has its own matrix.
+    """
 
     normalize_moe_lora: bool = False
     """Divide expert rank by router top-k, retaining the full rank elsewhere."""
