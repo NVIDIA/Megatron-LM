@@ -129,6 +129,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "enable_autocast": False,
     "enable_cuda_graph": False,
     "enable_mhc_connections": False,
+    "engram_enabled": False,
     "ep_overlap_early_attn_memory_release": False,
     "ep_overlap_unpaired_layer_post_process": False,
     "experimental_attention_variant": None,
