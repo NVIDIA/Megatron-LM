@@ -220,39 +220,30 @@ def _fsdp_preprocess_config():
     )
 
 
-def test_preprocess_fsdp_dtensor_v1_optimizer_on_later_pipeline_stage():
-    """v1 ``_param_name`` stays chunk-local; the checkpoint name follows ``layer_number``."""
+def test_preprocess_fsdp_dtensor_v1_keeps_chunk_local_names():
+    """v1 has no pipeline parallelism, so its chunk-local names stay as on main."""
     chunk = _fsdp_layer_chunk(5)
     weight = chunk.module.decoder.layers[0].weight
     optimizer = SimpleNamespace(model_chunks=[chunk])
     local_name = DistributedOptimizer._param_name(optimizer, weight)
     assert local_name == "module.decoder.layers.0.weight"
     exp_avg = torch.ones(1)
-    exp_avg_sq = torch.full((1,), 2.0)
-    group_meta = DistributedOptimizer._param_groups_to_param2group_meta(
-        optimizer, [{"params": [weight], "lr": 1e-4, "step": 3}]
-    )
     state_dict = {
         "model": {local_name: weight},
         "optimizer": {
-            "state": {local_name: {"exp_avg": exp_avg, "exp_avg_sq": exp_avg_sq}},
-            "param_to_group_meta": group_meta,
+            "state": {local_name: {"exp_avg": exp_avg, "exp_avg_sq": torch.full((1,), 2.0)}},
+            "param_to_group_meta": {local_name: {"lr": 1e-4, "step": 3}},
         },
     }
 
     processed = checkpointing.preprocess_fsdp_dtensor_state_dict(
-        _fsdp_preprocess_config(), state_dict, [chunk]
+        _fsdp_preprocess_config(), state_dict, [chunk], megatron_fsdp_version=1
     )
 
-    global_name = "module.decoder.layers.4.weight"
-    assert set(processed["optimizer"]["state"]) == {global_name}
-    assert processed["optimizer"]["state"][global_name]["exp_avg"] is exp_avg
-    assert processed["optimizer"]["state"][global_name]["exp_avg_sq"] is exp_avg_sq
-    assert set(processed["optimizer"]["param_to_group_meta"]) == {global_name}
-    assert processed["optimizer"]["param_to_group_meta"][global_name]["step"] == 3
-    assert set(processed["model"]) == {global_name}
-    # Load restores the caller's optimizer dict after DCP fills these tensors.
-    assert local_name in state_dict["optimizer"]["state"]
+    assert set(processed["optimizer"]["state"]) == {local_name}
+    assert processed["optimizer"]["state"][local_name]["exp_avg"] is exp_avg
+    assert processed["optimizer"]["param_to_group_meta"][local_name]["step"] == 3
+    assert set(processed["model"]) == {local_name}
     assert state_dict["optimizer"]["state"][local_name]["exp_avg"] is exp_avg
 
 
@@ -274,7 +265,7 @@ def test_preprocess_fsdp_dtensor_keeps_global_v2_optimizer_names():
     }
 
     processed = checkpointing.preprocess_fsdp_dtensor_state_dict(
-        _fsdp_preprocess_config(), state_dict, chunks
+        _fsdp_preprocess_config(), state_dict, chunks, megatron_fsdp_version=2
     )
 
     assert set(processed["optimizer"]["state"]) == set(names)

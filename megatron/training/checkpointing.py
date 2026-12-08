@@ -1115,7 +1115,10 @@ def save_checkpoint(
 
             if ckpt_format == 'fsdp_dtensor':
                 state_dict = preprocess_fsdp_dtensor_state_dict(
-                    cfg.model.transformer, state_dict, model
+                    cfg.model.transformer,
+                    state_dict,
+                    model,
+                    _fsdp_dtensor_checkpoint_version(cfg),
                 )
 
             if checkpoint.async_save:
@@ -2129,45 +2132,65 @@ def _align_fsdp_dtensor_optimizer_names(optimizer_state, model_chunks):
     return aligned
 
 
-def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
+def _fsdp_dtensor_checkpoint_version(cfg):
+    """Return which Megatron-FSDP checkpoint naming path to use.
+
+    v1 has no pipeline parallelism and keeps the chunk-local names used on main.
+    Converters have no DDP section; they save and load the v2 checkpoints.
+    """
+    ddp_config = getattr(cfg, "ddp", None)
+    if ddp_config is None:
+        return 2
+    return ddp_config.megatron_fsdp_version
+
+
+def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model, megatron_fsdp_version=1):
     """Prepare model and optimizer state for ``fsdp_dtensor`` checkpoint save/load.
 
-    1. Merge PP/VPP model chunks under ``model`` using global layer FQNs.
-    2. Rewrite v1 optimizer parameter names, including parameter-group metadata,
-       onto those same global FQNs. v2 names are already global.
-    3. Apply FP8, SwiGLU, MLA, expert-name and MTP checkpoint transforms using
-       global parameter/module lookups.
-    4. Attach DCP chunk metadata for uneven DTensor shards.
+    Megatron-FSDP v2 merges PP/VPP chunks under ``model`` using global layer FQNs.
+    Its optimizer names are already those FQNs. v1 does not support pipeline
+    parallelism, so it keeps main's chunk-local names and does not use that path.
+
+    Both versions then apply FP8, SwiGLU, MLA, expert-name and MTP transforms and
+    attach DCP chunk metadata for uneven DTensor shards.
 
     Tensor views share their original storage. The caller performs I/O and
     restores the raw chunk dictionaries after loading.
     """
-    model_chunks = model if isinstance(model, (list, tuple)) else [model]
     state_dict = raw_state_dict.copy()
-    model_state_dict = {}
-    for chunk_index, chunk in enumerate(model_chunks):
-        model_key = "model" if len(model_chunks) == 1 else f"model{chunk_index}"
-        if model_key in state_dict:
-            layer_names = _get_fsdp_dtensor_layer_fqn_map(chunk)
-            model_state_dict.update(
-                {
-                    _translate_fsdp_dtensor_fqn(name, layer_names): value
-                    for name, value in state_dict.pop(model_key).items()
-                }
-            )
-    state_dict['model'] = model_state_dict
-    model = _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks)
-    handle_fp8_extra_state_case(state_dict['model'])
+    if megatron_fsdp_version == 2:
+        model_chunks = model if isinstance(model, (list, tuple)) else [model]
+        model_state_dict = {}
+        for chunk_index, chunk in enumerate(model_chunks):
+            model_key = "model" if len(model_chunks) == 1 else f"model{chunk_index}"
+            if model_key in state_dict:
+                layer_names = _get_fsdp_dtensor_layer_fqn_map(chunk)
+                model_state_dict.update(
+                    {
+                        _translate_fsdp_dtensor_fqn(name, layer_names): value
+                        for name, value in state_dict.pop(model_key).items()
+                    }
+                )
+        state_dict['model'] = model_state_dict
+        model = _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks)
 
-    if 'optimizer' in state_dict:
-        state_dict['optimizer'] = _align_fsdp_dtensor_optimizer_names(
-            state_dict['optimizer'], model_chunks
-        )
-        optimizer_names = list(state_dict['optimizer']['state'])
-        optimizer_names.extend(state_dict['optimizer'].get('param_to_group_meta', {}))
-        for name in optimizer_names:
-            if _strip_wrapper_prefixes(name) not in model.parameters_by_fqn:
-                raise ValueError(f"Megatron-FSDP optimizer parameter has no model owner: {name}")
+        if 'optimizer' in state_dict:
+            state_dict['optimizer'] = _align_fsdp_dtensor_optimizer_names(
+                state_dict['optimizer'], model_chunks
+            )
+            optimizer_names = list(state_dict['optimizer']['state'])
+            optimizer_names.extend(state_dict['optimizer'].get('param_to_group_meta', {}))
+            for name in optimizer_names:
+                if _strip_wrapper_prefixes(name) not in model.parameters_by_fqn:
+                    raise ValueError(
+                        f"Megatron-FSDP optimizer parameter has no model owner: {name}"
+                    )
+    elif isinstance(model, (list, tuple)):
+        # Training passes one unwrapped chunk. v1 has no pipeline parallelism.
+        if len(model) != 1:
+            raise ValueError("Megatron-FSDP v1 does not support pipeline-parallel checkpointing.")
+        model = model[0]
+    handle_fp8_extra_state_case(state_dict['model'])
 
     def apply(handler):
         """Run a state dict handler over the model and, when present, the optimizer state."""
@@ -2645,7 +2668,12 @@ def _load_base_checkpoint(
                 "parallelism is not supported."
             )
         cfg = get_run_config()
-        state_dict = preprocess_fsdp_dtensor_state_dict(cfg.model.transformer, state_dict, model)
+        state_dict = preprocess_fsdp_dtensor_state_dict(
+            cfg.model.transformer,
+            state_dict,
+            model,
+            _fsdp_dtensor_checkpoint_version(cfg),
+        )
         fs_storage_reader = torch.distributed.checkpoint.FileSystemReader(checkpoint_name)
         state_dict_metadata = fs_storage_reader.read_metadata().state_dict_metadata
         if gpt_compat_layer_maps is not None:
