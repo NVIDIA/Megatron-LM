@@ -1,9 +1,13 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
 import contextlib
+import functools
 import logging
 import os
+import subprocess
+import sys
 import warnings
+from dataclasses import replace
 from inspect import signature
 from types import SimpleNamespace
 from unittest import mock
@@ -11,30 +15,41 @@ from unittest import mock
 import pytest
 import torch
 
+import megatron.core.transformer.attention as attention_module
 import megatron.core.transformer.multi_latent_attention as mla_module
 from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
+from megatron.core.inference.config import InferenceConfig
+from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+from megatron.core.inference.inference_request import DynamicInferenceRequest
+from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_with_inference_submodules,
     get_gpt_layer_with_transformer_engine_submodules,
 )
+from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention import Attention
-from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import set_batch_invariant_mode
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.multi_latent_attention import (
     FusedMLASelfAttention,
     MLASelfAttention,
     MLASelfAttentionSubmodules,
     MultiLatentAttention,
 )
+from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import is_te_min_version, is_torch_min_version
 from megatron.training.utils import get_device_arch_version
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
 from tests.unit_tests.transformer.mla_test_utils import check_mla_parallel_correctness
 from tests.unit_tests.transformer.packed_seq_test_utils import (
     make_test_packed_seq_params as make_test_packed_seq_params,
@@ -71,6 +86,71 @@ backend = TESpecProvider()
 linear_qkv_down_proj_options = [backend.linear(), backend.column_parallel_linear()]
 
 
+def _dynamic_flash_attention_call(attention, is_decode_only, absorbed_decode_kernel="flash_mla"):
+    """Run a dynamic-batching MLA forward up to the attention kernel and return the kernel's
+    bound arguments."""
+    attention.eval()
+    attention.config.cache_mla_latents = True
+    attention.cache_mla_latents = True
+    attention.absorbed_decode_kernel = absorbed_decode_kernel
+
+    hidden_states = torch.empty((1, 1, attention.config.hidden_size))
+    query = torch.empty((1, 1, 1, 1))
+    key = torch.empty_like(query)
+    value = torch.empty_like(query)
+    block_table = torch.zeros((1, 1), dtype=torch.int32)
+    cu_seqlens = torch.tensor([0, 1], dtype=torch.int32)
+    sequence_lengths = torch.ones(1, dtype=torch.int32)
+
+    inference_context = mock.Mock()
+    inference_context.is_static_batching.return_value = False
+    inference_context.is_decode_only.return_value = is_decode_only
+    inference_context.cu_query_lengths.return_value = (cu_seqlens, 1)
+    inference_context.cu_kv_lengths.return_value = (cu_seqlens, sequence_lengths, 1)
+
+    with (
+        mock.patch.object(attention, "prepare_for_absorption"),
+        mock.patch.object(
+            attention, "get_query_key_value_tensors", return_value=(query, key, value, None, None)
+        ),
+        mock.patch.object(
+            attention,
+            "_adjust_key_value_for_inference",
+            return_value=(query, key, value, None, AttnMaskType.causal, block_table),
+        ),
+        mock.patch.object(
+            attention,
+            "flash_decode_and_prefill",
+            side_effect=RuntimeError("flash attention call reached"),
+        ) as flash_decode_and_prefill,
+        pytest.raises(RuntimeError, match="flash attention call reached"),
+    ):
+        attention(hidden_states, attention_mask=None, inference_context=inference_context)
+
+    return signature(Attention.flash_decode_and_prefill).bind(
+        attention,
+        *flash_decode_and_prefill.call_args.args,
+        **flash_decode_and_prefill.call_args.kwargs,
+    )
+
+
+def _small_mla_config(rope_type):
+    return MLATransformerConfig(
+        num_layers=2,
+        hidden_size=12,
+        num_attention_heads=4,
+        use_cpu_initialization=True,
+        q_lora_rank=32,
+        kv_lora_rank=32,
+        qk_head_dim=128,
+        v_head_dim=128,
+        qk_pos_emb_head_dim=64,
+        rope_type=rope_type,
+        rotary_base=10000,
+        original_max_position_embeddings=32,
+    )
+
+
 @pytest.mark.parametrize("rope_type", ('yarn', 'rope'))
 class TestParallelMLAAttention:
 
@@ -78,20 +158,7 @@ class TestParallelMLAAttention:
     def setup_and_teardown(self, rope_type):
         Utils.initialize_model_parallel(1, 1)
         model_parallel_cuda_manual_seed(123)
-        self.transformer_config = MLATransformerConfig(
-            num_layers=2,
-            hidden_size=12,
-            num_attention_heads=4,
-            use_cpu_initialization=True,
-            q_lora_rank=32,
-            kv_lora_rank=32,
-            qk_head_dim=128,
-            v_head_dim=128,
-            qk_pos_emb_head_dim=64,
-            rope_type=rope_type,
-            rotary_base=10000,
-            original_max_position_embeddings=32,
-        )
+        self.transformer_config = _small_mla_config(rope_type)
         self.parallel_attention = MLASelfAttention(
             self.transformer_config,
             get_mla_self_attn_submodules(),
@@ -115,56 +182,6 @@ class TestParallelMLAAttention:
         # Identify parameters that are in Attention but missing in MultiLatentAttention
         missing_params = attn_params - mla_params
         assert not missing_params, f"Missing parameters in MultiLatentAttention: {missing_params}"
-
-    @pytest.mark.parametrize("is_decode_only", [False, True])
-    def test_dynamic_inference_forwards_decode_only_to_flash_attention(self, is_decode_only):
-        """Test that MLA forwards the dynamic context's decode-only state."""
-        attention = self.parallel_attention
-        attention.eval()
-        attention.config.cache_mla_latents = True
-        attention.cache_mla_latents = True
-
-        hidden_states = torch.empty((1, 1, attention.config.hidden_size))
-        query = torch.empty((1, 1, 1, 1))
-        key = torch.empty_like(query)
-        value = torch.empty_like(query)
-        block_table = torch.zeros((1, 1), dtype=torch.int32)
-        cu_seqlens = torch.tensor([0, 1], dtype=torch.int32)
-        sequence_lengths = torch.ones(1, dtype=torch.int32)
-
-        inference_context = mock.Mock()
-        inference_context.is_static_batching.return_value = False
-        inference_context.is_decode_only.return_value = is_decode_only
-        inference_context.cu_query_lengths.return_value = (cu_seqlens, 1)
-        inference_context.cu_kv_lengths.return_value = (cu_seqlens, sequence_lengths, 1)
-
-        with (
-            mock.patch.object(attention, "prepare_for_absorption"),
-            mock.patch.object(
-                attention,
-                "get_query_key_value_tensors",
-                return_value=(query, key, value, None, None),
-            ),
-            mock.patch.object(
-                attention,
-                "_adjust_key_value_for_inference",
-                return_value=(query, key, value, None, AttnMaskType.causal, block_table),
-            ),
-            mock.patch.object(
-                attention,
-                "flash_decode_and_prefill",
-                side_effect=RuntimeError("flash attention call reached"),
-            ) as flash_decode_and_prefill,
-            pytest.raises(RuntimeError, match="flash attention call reached"),
-        ):
-            attention(hidden_states, attention_mask=None, inference_context=inference_context)
-
-        flash_call = signature(Attention.flash_decode_and_prefill).bind(
-            attention,
-            *flash_decode_and_prefill.call_args.args,
-            **flash_decode_and_prefill.call_args.kwargs,
-        )
-        assert flash_call.arguments["is_decode_only"] is is_decode_only
 
     def test_constructor(self):
         assert isinstance(self.parallel_attention, MLASelfAttention)
@@ -476,6 +493,109 @@ class TestParallelMLAAttention:
             assert bias.shape[0] == config.hidden_size
 
 
+@pytest.mark.parametrize("rope_type", ('yarn', 'rope'))
+class TestMLADynamicInferenceDispatch:
+    """Which path a dynamic-batching MLA step takes to the attention kernel, and what it hands
+    the kernel. The layer is real; the inference context and the kernel calls are mocks."""
+
+    @classmethod
+    def setup_class(cls):
+        Utils.initialize_model_parallel(1, 1)
+
+    @classmethod
+    def teardown_class(cls):
+        Utils.destroy_model_parallel()
+
+    @pytest.fixture(scope='function', autouse=True)
+    def build_attention(self, rope_type):
+        # Clear TE's attention variables, which conftest's set_env sets before each test, as
+        # Utils.initialize_model_parallel does: TE attention layers read them as they are built.
+        clear_nvte_env_vars()
+        model_parallel_cuda_manual_seed(123)
+        self.transformer_config = _small_mla_config(rope_type)
+        self.parallel_attention = MLASelfAttention(
+            self.transformer_config,
+            get_mla_self_attn_submodules(),
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+
+    @pytest.mark.parametrize("absorbed_decode_kernel", ["flash_mla", None])
+    @pytest.mark.parametrize("batch_invariant_mode", [False, True])
+    @pytest.mark.parametrize("is_decode_only", [False, True])
+    def test_dynamic_inference_forwards_decode_only_to_flash_attention(
+        self, is_decode_only, batch_invariant_mode, absorbed_decode_kernel
+    ):
+        """Test that MLA runs the absorbed decode kernel for decode-only steps, except in
+        batch-invariant mode and on devices without one, where every step runs the varlen
+        kernel."""
+        attention = self.parallel_attention
+        attention.batch_invariant_mode = batch_invariant_mode
+        flash_call = _dynamic_flash_attention_call(
+            attention, is_decode_only, absorbed_decode_kernel
+        )
+        absorbed = (
+            is_decode_only and not batch_invariant_mode and absorbed_decode_kernel is not None
+        )
+        assert flash_call.arguments["is_decode_only"] is absorbed
+
+    @pytest.mark.parametrize("absorbed_decode_kernel", ["flash_mla", None])
+    @pytest.mark.parametrize("batch_invariant_mode", [False, True])
+    @pytest.mark.parametrize("is_decode_only", [False, True])
+    def test_dynamic_inference_up_projects_cached_latents_unless_absorbed(
+        self, is_decode_only, batch_invariant_mode, absorbed_decode_kernel
+    ):
+        """Test that the cached latents are up-projected to keys and values for every step that
+        does not run absorbed attention."""
+        attention = self.parallel_attention
+        attention.eval()
+        attention.config.cache_mla_latents = True
+        attention.cache_mla_latents = True
+        attention.absorbed_decode_kernel = absorbed_decode_kernel
+        attention.batch_invariant_mode = batch_invariant_mode
+
+        latents = torch.empty((1, 1, 1))
+        block_table = torch.zeros((1, 1), dtype=torch.int32)
+        inference_context = mock.Mock()
+        inference_context.is_static_batching.return_value = False
+        inference_context.is_decode_only.return_value = is_decode_only
+        inference_context.use_flashinfer_fused_rope = False
+        inference_context.key_value_cache.return_value = (latents, None, block_table)
+
+        with mock.patch.object(
+            attention, "uncompress_kv_from_cache", return_value=(latents, latents)
+        ) as uncompress_kv_from_cache:
+            attention._adjust_key_value_for_inference(
+                inference_context, latents, latents, None, rotary_pos_emb=None
+            )
+        absorbed = (
+            is_decode_only and not batch_invariant_mode and absorbed_decode_kernel is not None
+        )
+        assert uncompress_kv_from_cache.called is not absorbed
+
+    @pytest.mark.skipif(not is_te_min_version("2.8.0"), reason="softmax_type requires TE >= 2.8.0")
+    @pytest.mark.parametrize("softmax_type", ["off-by-one", "learnable"])
+    @pytest.mark.parametrize("is_decode_only", [False, True])
+    def test_dynamic_inference_forwards_sink_offset_to_flash_attention(
+        self, softmax_type, is_decode_only
+    ):
+        """Test that MLA hands its per-head sink logits to the dynamic-batching kernel."""
+        config = replace(self.transformer_config, softmax_type=softmax_type)
+        attention = MLASelfAttention(
+            config,
+            get_mla_self_attn_submodules(),
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+        )
+        expected = attention._get_inference_softmax_offset()
+        assert expected.shape == (attention.num_attention_heads_per_partition,)
+
+        flash_call = _dynamic_flash_attention_call(attention, is_decode_only)
+        softmax_offset = flash_call.arguments.get("softmax_offset")
+        assert softmax_offset is not None and torch.equal(softmax_offset, expected)
+
+
 @pytest.mark.parametrize("linear_qkv_down_proj", linear_qkv_down_proj_options)
 class TestSequenceParallelMLAAttention:
     @pytest.fixture(scope='function', autouse=True)
@@ -532,6 +652,326 @@ class TestSequenceParallelMLAAttention:
             assert output.shape[1] == micro_batch_size
             assert output.shape[2] == config.hidden_size
             assert bias.shape[0] == config.hidden_size
+
+
+class TestMLALatentPoolUpProjection:
+    """Prefill and mixed steps up-project the layer's whole latent pool, including unused, freed
+    and never-written blocks. A request's keys and values must not depend on those blocks; under
+    a per-tensor FP8 recipe they would if the pool were quantized with one scale."""
+
+    kv_lora_rank = 64
+    qk_pos_emb_head_dim = 32
+    block_size = 64
+    pool_blocks = 8
+    used_blocks = 3
+
+    @classmethod
+    def setup_class(cls):
+        Utils.initialize_model_parallel(1, 1)
+
+    @classmethod
+    def teardown_class(cls):
+        Utils.destroy_model_parallel()
+
+    def setup_method(self, method):
+        # Clear TE's attention variables, which conftest's set_env sets before each test, as
+        # Utils.initialize_model_parallel does: TE attention layers read them as they are built.
+        clear_nvte_env_vars()
+        model_parallel_cuda_manual_seed(123)
+
+    def _attention(self, fp8_recipe):
+        # The same weights on every call, so each fill can get a fresh layer.
+        model_parallel_cuda_manual_seed(123)
+        quantization = dict(fp8="e4m3", fp8_recipe=fp8_recipe) if fp8_recipe else {}
+        config = MLATransformerConfig(
+            num_layers=1,
+            hidden_size=256,
+            num_attention_heads=8,
+            q_lora_rank=64,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_head_dim=64,
+            qk_pos_emb_head_dim=self.qk_pos_emb_head_dim,
+            v_head_dim=64,
+            qk_layernorm=True,
+            normalization="RMSNorm",
+            add_bias_linear=False,
+            rope_type="rope",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            cache_mla_latents=True,
+            **quantization,
+        )
+        submodules = get_gpt_layer_with_transformer_engine_submodules(
+            multi_latent_attention=True, qk_layernorm=True
+        ).self_attention.submodules
+        attention = MLASelfAttention(
+            config, submodules, layer_number=1, attn_mask_type=AttnMaskType.causal
+        )
+        attention = attention.cuda().eval()
+        with torch.no_grad():
+            attention.prepare_for_absorption()
+        return attention
+
+    def _used_keys_and_values(self, attention, unused_fill):
+        generator = torch.Generator(device="cuda").manual_seed(11)
+        pool = torch.randn(
+            self.pool_blocks,
+            self.block_size,
+            self.kv_lora_rank + self.qk_pos_emb_head_dim,
+            generator=generator,
+            device="cuda",
+        ).bfloat16()
+        pool[self.used_blocks :] = unused_fill
+        # Two steps, each in the context TransformerBlock runs each layer in: under delayed
+        # scaling the second quantizes with the scale derived from the first one's amax.
+        for _ in range(2):
+            with torch.no_grad(), get_fp8_context(attention.config):
+                key, value = attention.uncompress_kv_from_cache(pool)
+        return key[: self.used_blocks], value[: self.used_blocks]
+
+    @pytest.mark.parametrize(
+        "fp8_recipe", [None, "tensorwise", "delayed"], ids=["bf16", "fp8-tensorwise", "fp8-delayed"]
+    )
+    @pytest.mark.parametrize(
+        "unused_fill", [1e4, float("inf"), float("nan")], ids=["large", "inf", "nan"]
+    )
+    def test_used_blocks_ignore_unused_blocks(self, fp8_recipe, unused_fill):
+        if fp8_recipe:
+            from transformer_engine.pytorch.fp8 import FP8GlobalStateManager, check_fp8_support
+
+            fp8_available, reason = check_fp8_support()
+            if not fp8_available:
+                pytest.skip(reason)
+        attention = self._attention(fp8_recipe)
+        if fp8_recipe:
+            with get_fp8_context(attention.config):
+                assert FP8GlobalStateManager.is_fp8_enabled()
+
+        # A fresh layer per fill, so that delayed scaling starts each from the same amax history.
+        key, value = self._used_keys_and_values(attention, 0.0)
+        poisoned_key, poisoned_value = self._used_keys_and_values(
+            self._attention(fp8_recipe), unused_fill
+        )
+
+        assert torch.isfinite(key).all() and torch.isfinite(value).all()
+        assert torch.equal(poisoned_key, key) and torch.equal(poisoned_value, value)
+
+
+class _AttentionKernelReached(Exception):
+    """Raised by a stubbed attention kernel to end the forward once its inputs are captured."""
+
+
+@pytest.mark.parametrize(
+    "kv_norm",
+    [
+        "fused",
+        pytest.param(
+            "disabled",
+            marks=pytest.mark.skip(
+                reason="Needs NVIDIA/Megatron-LM#8570: without it, prepare_for_absorption "
+                "fails on a linear_kv_up_proj without a fused KV norm, since it tries to split "
+                "off a norm that is not there."
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("linear_qkv_down_proj", linear_qkv_down_proj_options)
+class TestSequenceParallelMLALatentCache:
+    """Dynamic batching with cached latents at TP=2 with sequence parallelism, which the
+    inference-optimized layers require for TP > 1. The dynamic context is real; the attention
+    kernel (flash_decode_and_prefill) is stubbed, so FlashAttention and FlashMLA are not needed.
+
+    The KV norm is either fused into linear_kv_up_proj, which prepare_for_absorption splits into
+    a norm and a column-parallel linear, or disabled, so that linear_kv_up_proj is an
+    InferenceColumnParallelLinear, which all-gathers its input at TP > 1.
+    """
+
+    tensor_parallel_size = 2
+    prompt_len = 100
+
+    @pytest.fixture(scope="class", autouse=True)
+    def tensor_parallel_groups(self):
+        """One TP=2 setup for the class: tearing down groups whose NCCL communicators ran costs
+        about 0.35 s each time."""
+        Utils.initialize_model_parallel(self.tensor_parallel_size, 1)
+        yield
+        Utils.destroy_model_parallel()
+
+    @pytest.fixture(scope="function", autouse=True)
+    def setup_and_teardown(self, linear_qkv_down_proj, kv_norm):
+        model_parallel_cuda_manual_seed(123)
+        qk_layernorm = kv_norm == "fused"
+        config = MLATransformerConfig(
+            num_layers=1,
+            hidden_size=512,
+            num_attention_heads=16,
+            q_lora_rank=128,
+            kv_lora_rank=512,
+            qk_head_dim=64,
+            qk_pos_emb_head_dim=64,
+            v_head_dim=128,
+            qk_layernorm=qk_layernorm,
+            normalization="RMSNorm",
+            add_bias_linear=False,
+            transformer_impl="inference_optimized",
+            rope_type="rope",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            cache_mla_latents=True,
+            tensor_model_parallel_size=self.tensor_parallel_size,
+            sequence_parallel=True,
+        )
+        spec = get_gpt_layer_with_inference_submodules(
+            qk_layernorm=qk_layernorm, multi_latent_attention=True
+        ).self_attention
+        spec.submodules.linear_q_down_proj = linear_qkv_down_proj
+        spec.submodules.linear_kv_down_proj = linear_qkv_down_proj
+        self.attention = build_module(spec, config=config, layer_number=1).cuda().eval()
+        yield
+        SymmetricMemoryManager.destroy()  # its buffer is registered on this TP group
+
+    def _context(self):
+        context = DynamicInferenceContext(
+            model_config=self.attention.config,
+            inference_config=InferenceConfig(
+                max_sequence_length=256,
+                buffer_size_gb=0.02,
+                paused_buffer_size_gb=0.002,
+                block_size_tokens=64,  # required with cache_mla_latents
+                max_tokens=1024,
+                max_requests=40,
+                num_cuda_graphs=None,
+                use_flashinfer_fused_rope=False,
+                unified_memory_level=0,
+            ),
+        )
+        context.add_request(
+            DynamicInferenceRequest(
+                request_id=0,
+                prompt_tokens=torch.arange(1, self.prompt_len + 1, device="cpu"),
+                sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=-1),
+            )
+        )
+        return context
+
+    def _step(self, context, seed):
+        """Run a step on this rank's sequence shard of random hidden states, the same on every
+        rank. Returns the hidden states of all tokens and the query, key and value the attention
+        kernel received."""
+        context.initialize_attention_state()
+        generator = torch.Generator(device="cuda").manual_seed(seed)
+        hidden_states = torch.randn(
+            context.padded_active_token_count,
+            1,
+            self.attention.config.hidden_size,
+            device="cuda",
+            generator=generator,
+        ).to(torch.bfloat16)
+        tp_group = self.attention.pg_collection.tp
+        with (
+            mock.patch.object(
+                self.attention, "flash_decode_and_prefill", side_effect=_AttentionKernelReached
+            ) as flash_decode_and_prefill,
+            pytest.raises(_AttentionKernelReached),
+            torch.no_grad(),
+        ):
+            self.attention(
+                hidden_states.chunk(tp_group.size())[tp_group.rank()],
+                attention_mask=None,
+                inference_context=context,
+            )
+        query, key, value = flash_decode_and_prefill.call_args.args[:3]
+        return hidden_states, query, key, value
+
+    def _check_cached_latents(self, context, hidden_states):
+        """Check the latent cache entries of the step's tokens: every rank holds the whole latent
+        of every token, the same on all ranks, and its latent part is the normalized KV
+        down-projection of the token's hidden state. Returns the entries and their slots."""
+        config = self.attention.config
+        tp_group = self.attention.pg_collection.tp
+        num_tokens = context.active_token_count
+        blocks = context.gpu_view.token_to_block_idx[:num_tokens]
+        positions = context.gpu_view.token_to_local_position_within_kv_block[:num_tokens]
+        latents = context.memory_buffer[0, blocks, positions]
+
+        # Collectives first, so that a failed check cannot leave a rank waiting in one.
+        latents_by_rank = [torch.empty_like(latents) for _ in range(tp_group.size())]
+        torch.distributed.all_gather(latents_by_rank, latents, group=tp_group)
+        weight = self.attention.linear_kv_down_proj.weight.detach()
+        if weight.size(0) != config.kv_lora_rank + config.qk_pos_emb_head_dim:
+            # Column-parallel down-projection: gather its output features.
+            shards = [torch.empty_like(weight) for _ in range(tp_group.size())]
+            torch.distributed.all_gather(shards, weight, group=tp_group)
+            weight = torch.cat(shards)
+
+        for rank_latents in latents_by_rank:
+            assert torch.equal(rank_latents, latents)
+        kv_compressed = (hidden_states[:num_tokens, 0] @ weight.t())[:, : config.kv_lora_rank]
+        with torch.no_grad():
+            expected = self.attention.kv_layernorm(kv_compressed)
+        torch.testing.assert_close(latents[:, : config.kv_lora_rank], expected)
+        return latents, blocks, positions
+
+    def test_prefill_up_projects_whole_cached_latents(self):
+        """A prefill step caches every token's whole latent on each rank, then up-projects all
+        cached latents for this rank's heads, without gathering them across ranks."""
+        config = self.attention.config
+        heads = self.attention.num_attention_heads_per_partition
+        context = self._context()
+        hidden_states, query, key, value = self._step(context, seed=1)
+        assert not context.is_decode_only()
+        latents, blocks, positions = self._check_cached_latents(context, hidden_states)
+
+        # The query covers every token of the step.
+        assert query.shape == (
+            context.padded_active_token_count,
+            1,
+            heads,
+            self.attention.q_head_dim,
+        )
+        # Keys and values cover every cache slot.
+        cache_slots = context.memory_buffer.shape[1:3]
+        assert key.shape == (*cache_slots, heads, self.attention.q_head_dim)
+        assert value.shape == (*cache_slots, heads, config.v_head_dim)
+
+        up_proj_weight = self.attention.linear_kv_up_proj_linear.weight.detach()
+        kv = (latents[:, : config.kv_lora_rank] @ up_proj_weight.t()).view(
+            -1, heads, config.qk_head_dim + config.v_head_dim
+        )
+        k_no_pe, expected_value = kv.split([config.qk_head_dim, config.v_head_dim], dim=-1)
+        torch.testing.assert_close(key[blocks, positions, :, : config.qk_head_dim], k_no_pe)
+        torch.testing.assert_close(value[blocks, positions], expected_value)
+        assert torch.equal(
+            key[blocks, positions, :, config.qk_head_dim :],
+            latents[:, None, config.kv_lora_rank :].expand(-1, heads, -1),
+        )
+
+    def test_decode_absorbs_every_token(self):
+        """After a prefill, a decode-only step caches the new token's whole latent on each rank
+        and builds the absorbed query of every token, attending to the latent cache."""
+        config = self.attention.config
+        context = self._context()
+        self._step(context, seed=1)
+        context.update_requests(
+            active_requests_mask=torch.ones(1, dtype=torch.int32),
+            new_tokens=torch.zeros(1, dtype=torch.int64),
+        )
+        hidden_states, query, key, value = self._step(context, seed=2)
+        assert context.is_decode_only()
+        self._check_cached_latents(context, hidden_states)
+
+        assert query.shape == (
+            context.padded_active_token_count,
+            1,
+            self.attention.num_attention_heads_per_partition,
+            config.kv_lora_rank + config.qk_pos_emb_head_dim,
+        )
+        assert key.shape == context.memory_buffer.shape[1:]
+        assert value is None
 
 
 @pytest.mark.parametrize("linear_qkv_down_proj", linear_qkv_down_proj_options)
@@ -2206,6 +2646,271 @@ class TestFusedMLAQUpProjIntegration:
                 assert torch.count_nonzero(grad) > 0
 
 
+# The unabsorbed latent-cache path pages 64-token KV blocks, which FlashAttention 2 cannot read,
+# and batch-invariant mode pins FlashAttention 3 or 4 to one KV split.
+_LATENT_CACHE_FLASH_ATTENTION_VERSION = (
+    4 if attention_module.HAVE_FA4 else 3 if attention_module.HAVE_FA3 else None
+)
+
+
+_FLASH_MLA_DECODE_PROBE = """
+import sys
+
+import torch
+from flash_mla import flash_mla_with_kvcache, get_mla_metadata
+
+torch.cuda.set_device(int(sys.argv[1]))
+q = torch.zeros(1, 1, 16, 576, device="cuda", dtype=torch.bfloat16)
+kv_cache = torch.zeros(1, 64, 1, 576, device="cuda", dtype=torch.bfloat16)
+cache_seqlens = torch.ones(1, device="cuda", dtype=torch.int32)
+block_table = torch.zeros(1, 1, device="cuda", dtype=torch.int32)
+metadata, num_splits = get_mla_metadata(cache_seqlens, 16, 1)
+flash_mla_with_kvcache(q, kv_cache, block_table, cache_seqlens, 512, metadata, num_splits)
+torch.cuda.synchronize()
+"""
+
+
+@functools.cache
+def _flash_mla_decode_probe():
+    """The process probing FlashMLA's dense decode kernel, started once, or None where the kernel
+    can't run. It needs SM90 and a FlashMLA build with its SM90 kernels. A build without them
+    exits the process at the first launch, so the kernel is probed in a subprocess."""
+    if not (attention_module.HAVE_FMLA and torch.cuda.get_device_capability() == (9, 0)):
+        return None
+    return subprocess.Popen(
+        [sys.executable, "-c", _FLASH_MLA_DECODE_PROBE, str(torch.cuda.current_device())],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _flash_mla_decode_runs() -> bool:
+    """Whether FlashMLA's dense decode kernel runs here."""
+    probe = _flash_mla_decode_probe()
+    return probe is not None and probe.wait(timeout=600) == 0
+
+
+@pytest.mark.skipif(
+    _LATENT_CACHE_FLASH_ATTENTION_VERSION is None, reason="requires FlashAttention 3 or 4"
+)
+class TestMLALatentCacheDecode:
+    """Decode steps of an MLA layer of the hybrid inference spec that caches latents, run with a
+    real dynamic context and real attention kernels."""
+
+    prompt_len = 100
+
+    @pytest.fixture(scope="class", autouse=True)
+    def flash_mla_probe_and_groups(self):
+        """Start the FlashMLA probe with the class, so it runs while the first tests compile
+        FlashAttention 4's kernels rather than after them, and set up model parallelism once:
+        tearing down groups whose NCCL communicators ran costs about 0.35 s each time."""
+        probe = _flash_mla_decode_probe()
+        Utils.initialize_model_parallel(1, 1)
+        yield
+        Utils.destroy_model_parallel()
+        if probe is not None:
+            probe.wait(timeout=600)
+
+    @pytest.fixture(autouse=True)
+    def seed(self):
+        model_parallel_cuda_manual_seed(123)
+
+    @staticmethod
+    def _attention(**overrides):
+        """An MLA layer with FlashMLA's latent sizes (512 + 64 RoPE, 16 heads)."""
+        kwargs = dict(
+            num_layers=1,
+            hidden_size=512,
+            num_attention_heads=16,
+            q_lora_rank=128,
+            kv_lora_rank=512,
+            qk_head_dim=64,
+            qk_pos_emb_head_dim=64,
+            v_head_dim=128,
+            qk_layernorm=True,
+            normalization="RMSNorm",
+            add_bias_linear=False,
+            transformer_impl="inference_optimized",
+            rope_type="rope",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            # prepare_for_absorption builds TE modules mid-forward on the init device.
+            use_cpu_initialization=False,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            cache_mla_latents=True,
+            flash_attention_version=_LATENT_CACHE_FLASH_ATTENTION_VERSION,
+        )
+        kwargs.update(overrides)
+        config = MLATransformerConfig(**kwargs)
+        spec = hybrid_inference_stack_spec.submodules.mla_layer.submodules.self_attention
+        attention = build_module(spec, config=config, layer_number=1, pp_layer_offset=0)
+        return attention.cuda().eval()
+
+    @staticmethod
+    def _context(config):
+        return DynamicInferenceContext(
+            model_config=config,
+            inference_config=InferenceConfig(
+                max_sequence_length=256,
+                buffer_size_gb=0.02,
+                paused_buffer_size_gb=0.002,
+                block_size_tokens=64,  # required with cache_mla_latents
+                max_tokens=1024,
+                max_requests=40,
+                num_cuda_graphs=None,
+                use_flashinfer_fused_rope=False,
+                unified_memory_level=0,
+            ),
+        )
+
+    @staticmethod
+    def _add_request(context, request_id, prompt_len):
+        context.add_request(
+            DynamicInferenceRequest(
+                request_id=request_id,
+                prompt_tokens=torch.arange(1, prompt_len + 1, device="cpu"),
+                sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=-1),
+            )
+        )
+
+    @staticmethod
+    def _step(attention, context, inputs):
+        """Run one step. Each request in ``inputs`` feeds those hidden states, the others random
+        ones. Returns each request's output rows and whether the step was decode-only."""
+        context.initialize_attention_state()
+        hidden_size = attention.config.hidden_size
+        hidden_states = torch.zeros(
+            context.padded_active_token_count, 1, hidden_size, device="cuda", dtype=torch.bfloat16
+        )
+        rows, start = {}, 0
+        for index in range(context.paused_request_count, context.total_request_count):
+            request_id = int(context.request_ids[index])
+            length = int(context.request_query_lengths[index])
+            offset = int(context.request_kv_length_offsets[index])
+            rows[request_id] = slice(start, start + length)
+            # Tokens are laid out request by request, in request order.
+            positions = context.token_to_position_in_request[start : start + length]
+            assert positions.tolist() == list(range(offset, offset + length)), "token layout"
+            if request_id in inputs:
+                hidden_states[rows[request_id], 0] = inputs[request_id]
+            else:
+                hidden_states[rows[request_id], 0] = torch.randn(
+                    length, hidden_size, device="cuda", dtype=torch.bfloat16
+                )
+            start += length
+        with torch.no_grad(), InferenceMode.active():
+            output, _ = attention(hidden_states, attention_mask=None, inference_context=context)
+        outputs = {request_id: output[span, 0].clone() for request_id, span in rows.items()}
+        return outputs, context.is_decode_only()
+
+    def _inputs(self, hidden_size):
+        """Request 0's prompt and first decode token hidden states."""
+        generator = torch.Generator(device="cuda").manual_seed(7)
+        hidden_states = torch.randn(
+            self.prompt_len + 1, hidden_size, device="cuda", generator=generator
+        ).to(torch.bfloat16)
+        return {"prompt": hidden_states[:-1], "token": hidden_states[-1:]}
+
+    def _decode(self, attention, inputs, num_cobatched=0, cobatched_prefill=False):
+        """Request 0's output for its first decode token. The request is prefilled, then decoded
+        alone, next to ``num_cobatched`` other decoding requests, or in one step with the prefill
+        of another request."""
+        context = self._context(attention.config)
+        self._add_request(context, 0, self.prompt_len)
+        for request_id in range(1, num_cobatched + 1):
+            self._add_request(context, request_id, 8 + request_id)
+        self._step(attention, context, {0: inputs["prompt"]})
+        num_active = context.total_request_count - context.paused_request_count
+        context.update_requests(
+            active_requests_mask=torch.ones(num_active, dtype=torch.int32),
+            new_tokens=torch.zeros(num_active, dtype=torch.int64),
+        )
+        if cobatched_prefill:
+            self._add_request(context, num_cobatched + 1, 40)
+        outputs, decode_only = self._step(attention, context, {0: inputs["token"]})
+        assert decode_only is not cobatched_prefill
+        return outputs[0]
+
+    def _prefill(self, attention, inputs):
+        """Request 0's output for its decode token when that token ends its prompt instead."""
+        context = self._context(attention.config)
+        self._add_request(context, 0, self.prompt_len + 1)
+        prompt = torch.cat((inputs["prompt"], inputs["token"]))
+        outputs, decode_only = self._step(attention, context, {0: prompt})
+        assert not decode_only
+        return outputs[0][-1:]
+
+    def test_batch_invariant_decode_is_independent_of_cobatch(self):
+        """In batch-invariant mode a request's decode output is bitwise the same alone, next to
+        31 other decoding requests, and in a step that also prefills another request."""
+        attention = self._attention(batch_invariant_mode=True, attention_backend=AttnBackend.flash)
+        inputs = self._inputs(attention.config.hidden_size)
+        with set_batch_invariant_mode(True):
+            alone = self._decode(attention, inputs)
+            cobatched = self._decode(attention, inputs, num_cobatched=31)
+            beside_prefill = self._decode(attention, inputs, cobatched_prefill=True)
+        assert torch.isfinite(alone).all()
+        assert torch.equal(alone, cobatched)
+        assert torch.equal(alone, beside_prefill)
+
+    def test_batch_invariant_decode_matches_unabsorbed_prefill(self):
+        """In batch-invariant mode a decode step runs the unabsorbed attention of a prefill: its
+        output is bitwise the prefill's output for the same token."""
+        attention = self._attention(batch_invariant_mode=True, attention_backend=AttnBackend.flash)
+        inputs = self._inputs(attention.config.hidden_size)
+        with set_batch_invariant_mode(True):
+            decoded = self._decode(attention, inputs)
+            prefilled = self._prefill(attention, inputs)
+        assert torch.equal(decoded, prefilled)
+
+    @pytest.mark.launch_on_gb200
+    def test_decode_step_runs_on_this_device(self):
+        """A decode-only step, co-batched with three other requests, matches the prefill of the
+        same token on any device: with FlashMLA on SM90, and unabsorbed elsewhere. On Blackwell
+        FlashMLA's dense decode raises, so the layer must not pick it there."""
+        on_sm90 = torch.cuda.get_device_capability() == (9, 0) and attention_module.HAVE_FMLA
+        if on_sm90 and not _flash_mla_decode_runs():
+            pytest.skip("flash_mla was built without its SM90 decode kernels")
+        attention = self._attention()
+        inputs = self._inputs(attention.config.hidden_size)
+
+        decoded = self._decode(attention, inputs, num_cobatched=3)
+        prefilled = self._prefill(attention, inputs)
+
+        assert attention.absorbed_decode_kernel == ("flash_mla" if on_sm90 else None)
+        error = ((decoded.float() - prefilled.float()).norm() / prefilled.float().norm()).item()
+        assert error < 0.05, f"relative error {error:.3g}"
+
+
+@pytest.mark.parametrize(
+    ("capability", "have_flash_mla", "latent_shape", "expected"),
+    [
+        pytest.param((9, 0), True, (512, 64), "flash_mla", id="sm90"),
+        pytest.param((9, 0), False, (512, 64), None, id="sm90-no-fmla"),
+        pytest.param((9, 0), True, (256, 64), None, id="sm90-rank256"),
+        pytest.param((10, 0), True, (512, 64), None, id="sm100"),
+        pytest.param((10, 3), True, (512, 64), None, id="sm103"),
+        pytest.param((12, 0), True, (512, 64), None, id="sm120"),
+        pytest.param((8, 0), True, (512, 64), None, id="sm80"),
+    ],
+)
+def test_absorbed_mla_decode_kernel_follows_device(
+    capability, have_flash_mla, latent_shape, expected
+):
+    """FlashMLA runs absorbed MLA decode only on SM90, for DeepSeek's latent shape; a layer it
+    does not cover, on Blackwell for example, gets no absorbed decode kernel, and a reason."""
+    config = SimpleNamespace(kv_lora_rank=latent_shape[0], qk_pos_emb_head_dim=latent_shape[1])
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(torch.cuda, "get_device_capability", return_value=capability),
+        mock.patch.object(attention_module, "HAVE_FMLA", have_flash_mla),
+    ):
+        kernel, reason = attention_module.resolve_absorbed_mla_decode_kernel(config)
+    assert kernel == expected
+    assert bool(reason) is (expected is None)
+
+
 def _fused_kv_rope_quant_config(**overrides):
     kwargs = dict(
         num_layers=1,
@@ -3011,3 +3716,149 @@ class TestFusedMLAUpProjGradQuant:
             eager = step()
             for i, (a, e) in enumerate(zip(graphed, eager)):
                 assert torch.equal(a.view(torch.uint8), e.view(torch.uint8)), i
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    get_device_arch_version() not in (10, 11),
+    reason="FlashAttention-4 loads whole latent pages on the split-KV path only on SM100/SM110",
+)
+class TestDynamicMLAUnwrittenLatentRows:
+    """Unwritten rows of a request's last latent page must not reach the attention output.
+
+    On SM100, FlashAttention-4 split-KV for (192, 128) head dims over at least 64 key tiles of
+    128 lowers its key tile to 64 tokens, the latent page size, which selects the paged TMA
+    path: it loads whole pages and multiplies the masked (zero) probabilities by the unwritten
+    tail of a request's last page. A NaN there would make the output NaN, so newly acquired
+    latent pages are zeroed. The step decodes one token of a long request A while request B
+    prefills, on a latent pool filled with NaN or zeros before any request arrives. FA4's
+    heuristic splits such a step with few query tiles; the test requests the split
+    explicitly, so it pins the whole-page load whatever the heuristic picks.
+    """
+
+    max_sequence_length = 8448
+
+    @pytest.fixture(scope="function", autouse=True)
+    def setup_and_teardown(self, monkeypatch):
+        import megatron.core.transformer.attention as attention_module
+
+        assert attention_module.HAVE_FA4, "flash-attn-4 is required on SM100"
+        flash_attn4_varlen_func = attention_module.flash_attn4_varlen_func
+        self.paged_fa4_calls = 0
+
+        def split_kv(*args, **kwargs):
+            if kwargs.get("page_table") is not None:
+                self.paged_fa4_calls += 1
+            return flash_attn4_varlen_func(*args, **{**kwargs, "num_splits": 2})
+
+        monkeypatch.setattr(attention_module, "flash_attn4_varlen_func", split_kv)
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+        yield
+        Utils.destroy_model_parallel()
+
+    @staticmethod
+    def _build_attention():
+        from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
+        from megatron.core.transformer.spec_utils import build_module
+
+        config = MLATransformerConfig(
+            num_layers=1,
+            hidden_size=1024,
+            num_attention_heads=8,  # few query tiles, so FA4 splits the keys
+            q_lora_rank=256,
+            kv_lora_rank=512,
+            qk_head_dim=128,
+            qk_pos_emb_head_dim=64,
+            v_head_dim=128,
+            qk_layernorm=True,
+            normalization="RMSNorm",
+            add_bias_linear=False,
+            transformer_impl="inference_optimized",
+            rope_type="rope",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            cache_mla_latents=True,
+        )
+        spec = hybrid_inference_stack_spec.submodules.mla_layer.submodules.self_attention
+        attention = build_module(spec, config=config, layer_number=1, pp_layer_offset=0)
+        assert isinstance(attention, MLASelfAttention)
+        return attention.cuda().eval()
+
+    def _mixed_step_output(self, attention, pool_fill, len_a, len_b):
+        """Real-token rows of a step where A decodes one token and B prefills len_b tokens."""
+        from megatron.core.inference.config import InferenceConfig
+        from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+        from megatron.core.inference.inference_request import DynamicInferenceRequest
+        from megatron.core.inference.sampling_params import SamplingParams
+        from megatron.core.inference.utils import InferenceMode
+
+        context = DynamicInferenceContext(
+            model_config=attention.config,
+            inference_config=InferenceConfig(
+                max_sequence_length=self.max_sequence_length,
+                buffer_size_gb=0.03,
+                paused_buffer_size_gb=0.002,
+                block_size_tokens=64,
+                max_tokens=self.max_sequence_length,
+                max_requests=8,
+                use_flashinfer_fused_rope=False,
+                unified_memory_level=0,
+            ),
+        )
+        context.memory_buffer.fill_(pool_fill)  # stale pool contents
+
+        def add_request(request_id, length):
+            context.add_request(
+                DynamicInferenceRequest(
+                    request_id=request_id,
+                    prompt_tokens=torch.arange(1, length + 1, device="cpu") % 1000 + 1,
+                    sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=-1),
+                )
+            )
+            context.initialize_attention_state()
+
+        def forward(seed):
+            generator = torch.Generator(device="cuda").manual_seed(seed)
+            hidden_states = torch.randn(
+                context.padded_active_token_count,
+                1,
+                attention.config.hidden_size,
+                generator=generator,
+                device="cuda",
+            ).to(torch.bfloat16)
+            with torch.no_grad(), InferenceMode.active():
+                output, _ = attention(hidden_states, attention_mask=None, inference_context=context)
+            return output
+
+        add_request(0, len_a)
+        forward(seed=1)  # prefill A
+        context.update_requests(
+            active_requests_mask=torch.ones(1, dtype=torch.int32, device="cuda"),
+            new_tokens=torch.tensor([5], device="cuda"),
+        )
+        add_request(1, len_b)
+        assert not context.is_decode_only()
+        assert int(context.cu_kv_lengths()[2]) == len_a + 1
+        paged_fa4_calls = self.paged_fa4_calls
+        output = forward(seed=2)[: 1 + len_b].float()
+        assert self.paged_fa4_calls > paged_fa4_calls, "the mixed step must run paged FA4"
+        return output
+
+    def _assert_matches_zero_pool(self, len_a, len_b):
+        attention = self._build_attention()
+        clean = self._mixed_step_output(attention, 0.0, len_a, len_b)
+        assert torch.isfinite(clean).all()
+        stale = self._mixed_step_output(attention, float("nan"), len_a, len_b)
+        assert torch.isfinite(stale).all(), "unwritten latent rows reached the output"
+        torch.testing.assert_close(stale, clean, rtol=1e-2, atol=1e-2)
+
+    def test_page_aligned_requests_ignore_stale_pool(self):
+        # A ends exactly on a page boundary after its decode token; B fills one page.
+        self._assert_matches_zero_pool(len_a=8255, len_b=64)
+
+    def test_partial_last_page_ignores_stale_pool(self):
+        # A's last page holds 2 of 64 rows after its decode token.
+        self._assert_matches_zero_pool(len_a=8257, len_b=2)
