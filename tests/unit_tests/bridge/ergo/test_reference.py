@@ -58,8 +58,12 @@ def test_strict_packed_export_reloads_as_bf16(tmp_path):
     from tokenizers.models import BPE
 
     from examples.bridge.ergo.parallel_fixture import write_fixture
+    from examples.bridge.ergo.verify_export import verify
 
     packed, expected = write_fixture(tmp_path / "source")
+    (packed / "generation_config.json").write_text(
+        json.dumps({"max_new_tokens": 32, "temperature": 1.0, "do_sample": True})
+    )
     vocabulary = {
         token: i for i, token in enumerate(("<pad>", "<ctrl100>", "<bos>", "<unk>", *"ergo"))
     }
@@ -101,6 +105,7 @@ def test_strict_packed_export_reloads_as_bf16(tmp_path):
     assert "quantization_config" not in metadata
     assert metadata["torch_dtype"] == "bfloat16"
     assert metadata.get("dtype", "bfloat16") == "bfloat16"
+    assert verify(packed, exported)["shards"] == 2
 
     reference = load_file(str(expected / "model.safetensors"))
     index = json.loads((exported / "model.safetensors.index.json").read_text())

@@ -37,8 +37,15 @@ export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
 mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
 py=(uv run --no-sync python)
 rendezvous="$run/rendezvous-$job"
+parts="$run/release-parts-$job"
+wait_for_preflight() {
+    until [[ -s $1 ]]; do
+        if [[ -f $rendezvous.failed ]]; then cat "$rendezvous.failed" >&2; return 1; fi
+        sleep 2
+    done
+}
 if [[ $node == 0 ]]; then
-    if [[ -e $run/control || -e $run/summary.json || -e $rendezvous ]]; then
+    if [[ -e $run/control || -e $run/summary.json || -e $rendezvous || -e $parts || -e $run/release.json ]]; then
         echo "Choose a new run directory: $run" >&2
         exit 2
     fi
@@ -53,9 +60,7 @@ if [[ $node == 0 ]]; then
         "${py[@]}" -m torch.distributed.run --standalone --nproc-per-node=4 \
             examples/bridge/ergo/parallel_parity.py --work-dir "$run/parity" | tee "$run/parity.log"
     elif [[ $stage == full ]]; then
-        # Stat-only preflight can run on the login node. Content verification, including
-        # the first reads of public weight shards, belongs to the final allocation.
-        "${py[@]}" examples/bridge/ergo/verify_release.py "$release" --hash-contents > "$run/release.json"
+        mkdir "$parts"
     fi
     {
         echo "base_image=gitlab-master.nvidia.com/adlr/megatron-lm/mcore_ci_dev:main-arm64"
@@ -68,12 +73,23 @@ if [[ $node == 0 ]]; then
     mv "$rendezvous.tmp" "$rendezvous"
     trap - ERR
 else
-    # Hashing the complete release on one node can take several minutes. Start
-    # torchrun's rendezvous timeout only after rank zero reports success.
-    until [[ -s $rendezvous ]]; do
-        if [[ -f $rendezvous.failed ]]; then cat "$rendezvous.failed" >&2; exit 1; fi
-        sleep 2
-    done
+    wait_for_preflight "$rendezvous"
+fi
+if [[ $stage == full ]]; then
+    # One Slurm task per node. The outer srun uses --kill-on-bad-exit=1 so loss of a
+    # worker also terminates its peers, including when the failed process cannot write a marker.
+    trap 'echo "Release verification failed on Slurm node $node" > "$rendezvous.failed"' ERR
+    verify=("${py[@]}" examples/bridge/ergo/verify_release.py "$release" --parts "$nodes")
+    "${verify[@]}" --hash-contents --part "$node" > "$parts/part-$node.tmp"
+    mv "$parts/part-$node.tmp" "$parts/part-$node.json"
+    if [[ $node == 0 ]]; then
+        for ((i=0; i<nodes; i++)); do wait_for_preflight "$parts/part-$i.json"; done
+        "${verify[@]}" --merge-parts "$parts" > "$run/release.tmp"
+        mv "$run/release.tmp" "$run/release.json"
+    else
+        wait_for_preflight "$run/release.json"
+    fi
+    trap - ERR
 fi
 read -r master < "$rendezvous"
 port=$((17000 + job % 16000))
@@ -91,9 +107,16 @@ else
     [[ $(<"$run/checkpoint/latest_checkpointed_iteration.txt") == 1 ]]
     mkdir -p "$run/resumed"
     # The new process loads optimizer, RNG, model, scheduler and data progress from step 1.
-    "${launch[@]}" --ergo-resume --load "$run/checkpoint" --exit-on-missing-checkpoint --ergo-results "$run/resumed"
+    hf_assets=()
+    if [[ $stage == full ]]; then hf_assets=(--ergo-export-source "$release"); fi
+    "${launch[@]}" --ergo-resume --load "$run/checkpoint" --exit-on-missing-checkpoint \
+        --ergo-results "$run/resumed" "${hf_assets[@]}"
 fi
 if [[ $node == 0 ]]; then
+    if [[ $stage == full ]]; then
+        "${py[@]}" examples/bridge/ergo/verify_export.py "$release" "$run/hf-export" > "$run/export.tmp"
+        mv "$run/export.tmp" "$run/export.json"
+    fi
     "${py[@]}" examples/bridge/ergo/compare.py "$run" "$stage" "$world" > "$run/summary.tmp"
     mv "$run/summary.tmp" "$run/summary.json"
     cat "$run/summary.json"

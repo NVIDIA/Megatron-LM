@@ -85,4 +85,7 @@ if __name__ == "__main__":
     parser.add_argument("stage", choices=("tiny", "sizing", "full"))
     parser.add_argument("world", type=int)
     args = parser.parse_args()
-    print(json.dumps(summarize(args.directory, args.stage, args.world), indent=2))
+    result = summarize(args.directory, args.stage, args.world)
+    if args.stage == "full":
+        result["hf_export"] = json.loads((args.directory / "export.json").read_text())
+    print(json.dumps(result, indent=2))

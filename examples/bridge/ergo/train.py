@@ -38,6 +38,11 @@ def options(parser):
     parser.add_argument("--ergo-config", required=True, type=Path, help="Metadata-only config.json")
     parser.add_argument("--ergo-results", required=True, type=Path)
     parser.add_argument("--ergo-release", type=Path, help="Authenticated complete final release")
+    parser.add_argument(
+        "--ergo-export-source",
+        type=Path,
+        help="Original HF metadata and tokenizer for resumed export",
+    )
     parser.add_argument("--ergo-resume", action="store_true")
     return parser
 
@@ -47,10 +52,11 @@ def build_config():
     recipe, _ = probe.parse_known_args()
     if (recipe.ergo_stage == "full" and not recipe.ergo_resume) != bool(recipe.ergo_release):
         raise ValueError("--ergo-release is required exclusively for the initial full run")
+    if (recipe.ergo_stage == "full" and recipe.ergo_resume) != bool(recipe.ergo_export_source):
+        raise ValueError("--ergo-export-source is required exclusively for the resumed full run")
     fields = json.loads(recipe.ergo_config.read_text())
-    if recipe.ergo_release and fields != json.loads(
-        (recipe.ergo_release / "config.json").read_text()
-    ):
+    metadata_source = recipe.ergo_release or recipe.ergo_export_source
+    if metadata_source and fields != json.loads((metadata_source / "config.json").read_text()):
         raise ValueError("The mounted release differs from the validated configuration")
     if recipe.ergo_stage != "full":
         fields["num_hidden_layers"] = (
@@ -325,6 +331,31 @@ class Evidence(Callback):
         path = self.args.ergo_results / f"step-{self.iteration}-rank-{dist.get_rank()}.json"
         with path.open("x") as output:
             json.dump(result, output, sort_keys=True)
+
+    def on_train_end(self, context):
+        if not self.args.ergo_export_source:
+            return
+        from examples.bridge.ergo.compare import summarize
+
+        run = self.args.ergo_results.parent
+        export = run / "hf-export"
+        # All metrics must be closed before rank zero compares the full set. Propagate
+        # any failure to every worker before entering the collective HF save.
+        dist.barrier()
+        error = [None]
+        if dist.get_rank() == 0:
+            try:
+                summarize(run, "full", dist.get_world_size())
+                if export.exists():
+                    raise FileExistsError(export)
+            except (OSError, ValueError, KeyError) as exc:
+                error[0] = str(exc)
+        dist.broadcast_object_list(error, src=0)
+        if error[0] is not None:
+            raise RuntimeError(f"Full-model export preflight failed: {error[0]}")
+        bridge = AutoBridge.from_hf_pretrained(self.args.ergo_export_source)
+        bridge.save_hf_pretrained(context.model, export, strict=True, distributed_save=True)
+        dist.barrier()
 
 
 def main():

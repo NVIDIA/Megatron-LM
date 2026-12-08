@@ -10,6 +10,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from safetensors.torch import load_file
 from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
@@ -171,6 +172,23 @@ def check_parallel(work):
     assert isinstance(model, FullyShardedDataParallelV2)
     assert mpu.get_context_parallel_world_size() == mpu.get_expert_model_parallel_world_size() == 2
     check_shards(model, values)
+    # Exercise the on-disk distributed export with actual uneven FSDP shards
+    # and EP ranks, comparing every value to the independently generated BF16 file.
+    export_dir = work / "sharded-export"
+    AutoBridge.from_hf_pretrained(work / "packed").save_hf_pretrained(
+        [model], export_dir, strict=True, distributed_save=True
+    )
+    if rank == 0:
+        index = json.loads((export_dir / "model.safetensors.index.json").read_text())
+        expected_weights = load_file(work / "bf16" / "model.safetensors")
+        assert set(index["weight_map"]) == set(expected_weights)
+        for file in set(index["weight_map"].values()):
+            for name, weight in load_file(export_dir / file).items():
+                torch.testing.assert_close(
+                    weight, expected_weights.pop(name), rtol=0, atol=0, msg=name
+                )
+        assert not expected_weights
+    dist.barrier()
     cp_rank = mpu.get_context_parallel_rank()
     slices = positions.chunk(4)
     local_positions = torch.cat((slices[cp_rank], slices[3 - cp_rank]))

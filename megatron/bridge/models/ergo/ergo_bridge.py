@@ -67,6 +67,19 @@ class _ExpertMapping(ReplicatedMapping):
         weight = hf_weights[expert]
         return super().hf_to_megatron(weight.T if weight.ndim == 2 else weight, megatron_module)
 
+    def gather_from_ep_ranks(self, megatron_weights, megatron_module, hf_param_name):
+        # All EP ranks contribute to a single HF tensor with a leading expert
+        # axis. Allocate that batch once, avoiding repeated concatenation of
+        # increasingly large projections as each rank is appended.
+        if self.ep_size == 1:
+            return {hf_param_name: megatron_weights}
+        source = megatron_weights.contiguous()
+        batch = source.new_empty((self.ep_size, *source.shape))
+        torch.distributed.all_gather_into_tensor(
+            batch.view(-1), source.view(-1), group=self.ep_group
+        )
+        return {hf_param_name: batch}
+
 
 @MegatronModelBridge.register_bridge(source="ErgoForCausalLM", target=GPTModel, model_type="ergo")
 class ErgoBridge(MegatronModelBridge):
@@ -75,6 +88,43 @@ class ErgoBridge(MegatronModelBridge):
     MODEL_CONFIG_CLASS = ErgoModelConfig
     LOAD_AFTER_MFSDP_V2_WRAP = True
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = (".up_proj_scale", ".down_proj_scale")
+
+    def _accumulate_grouped_export(
+        self,
+        task,
+        converted_weights_dict,
+        model_config,
+        grouped_buffers,
+        hf_state_dict,
+        grouped_sources=None,
+    ):
+        # An exported full-size projection is 16 GiB. Put each EP batch directly
+        # in its final dtype and slot, instead of retaining all FP32 masters plus
+        # a second full copy for torch.stack. Varying EP degrees use the same
+        # rank-major partition of the raw tensor's leading expert axis.
+        ep = task.mapping.ep_size
+        count = model_config.num_moe_experts
+        experts_per_rank = count // ep
+        local = extract_expert_number_from_param(task.param_name) % experts_per_rank
+        completed = {}
+        for key, batch in self._cast_export_weight_dtype(
+            converted_weights_dict, task.weight_dtype
+        ).items():
+            if ep == 1:
+                batch = batch.unsqueeze(0)
+            if key not in grouped_buffers:
+                grouped_buffers[key] = (batch.new_empty((count, *batch.shape[1:])), set())
+            output, received = grouped_buffers[key]
+            if local in received:
+                raise ValueError(f"Duplicate local expert {local} for {key}")
+            output[local::experts_per_rank].copy_(batch)
+            received.add(local)
+            if grouped_sources is not None:
+                grouped_sources.setdefault(key, []).append(task.param_name)
+            if len(received) == experts_per_rank:
+                completed[key] = output
+                del grouped_buffers[key]
+        return completed or None
 
     def hf_config_to_model_config_kwargs(self, hf_config: ErgoConfig):
         cfg = super().hf_config_to_model_config_kwargs(hf_config)

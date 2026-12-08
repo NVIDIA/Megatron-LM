@@ -133,6 +133,35 @@ def test_bf16_export_retains_fp32_router_and_gains(requested):
     assert all(result[key].dtype == torch.float32 for key in keys[2:])
 
 
+@pytest.mark.parametrize("ep", [1, 2, 4])
+def test_export_stacks_experts_by_global_id_in_checkpoint_dtype(ep):
+    from megatron.bridge.models.ergo.ergo_bridge import ErgoBridge
+
+    bridge = ErgoBridge()
+    key = "layers.1.feed_forward.down_proj"
+    config = SimpleNamespace(num_moe_experts=8)
+    buffers, sources = {}, {}
+    per_rank = config.num_moe_experts // ep
+    # EP peers contribute the same local slot, which is strided in the global
+    # expert numbering. Test arrival in reverse rather than storage order.
+    for slot in reversed(range(per_rank)):
+        weight = torch.arange(slot, config.num_moe_experts, per_rank).float().reshape(ep, 1, 1)
+        name = f"decoder.layers.1.mlp.experts.linear_fc2.weight{slot}"
+        task = SimpleNamespace(
+            param_name=name, mapping=SimpleNamespace(ep_size=ep), weight_dtype=None
+        )
+        result = bridge._accumulate_grouped_export(
+            task, {key: weight if ep > 1 else weight[0]}, config, buffers, {}, sources
+        )
+        if slot:
+            assert result is None
+            assert buffers[key][0].dtype == torch.bfloat16
+    assert not buffers
+    assert len(sources[key]) == per_rank
+    expected = torch.arange(config.num_moe_experts).bfloat16()
+    torch.testing.assert_close(result[key][:, 0, 0], expected, atol=0, rtol=0)
+
+
 def test_compact_hf_metadata_restores_dense_prefix_and_local_window(tmp_path):
     import json
 
