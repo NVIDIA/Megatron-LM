@@ -24,6 +24,7 @@ import itertools
 import logging
 import math
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import (
@@ -33,6 +34,7 @@ from typing import (
     Dict,
     Generic,
     Iterable,
+    Iterator,
     List,
     Literal,
     Mapping,
@@ -472,6 +474,24 @@ def _megatron_local_name_to_global(
             param_name = _update_grouped_expert_number(param_name, "bias")
 
     return param_name
+
+
+_SUPPRESS_HF_PASSTHROUGH: ContextVar[bool] = ContextVar("_suppress_hf_passthrough", default=False)
+
+
+@contextlib.contextmanager
+def suppress_hf_passthrough() -> Iterator[None]:
+    """Suppress source-only HF passthrough loads in the current context.
+
+    Non-writer ranks during distributed HF export still drain the weight generator
+    so TP/PP/EP collectives complete; suppressing passthrough emission skips
+    source-only HF tensor loads that non-writer ranks immediately discard.
+    """
+    token = _SUPPRESS_HF_PASSTHROUGH.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_HF_PASSTHROUGH.reset(token)
 
 
 class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, MegatronModel]):
@@ -1663,23 +1683,32 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             captured_state_dicts = {f"model{i}": {} for i in range(len(megatron_model))}
         self.unquantized_state_dict = None
 
-        _hf_import_cache: Dict[str, torch.Tensor] = {}
-        for task in self._with_progress_tracking(hf_to_megatron_tasks, description):
-            # None means megatron module not on current rank, skip if this task is not going to happen
+        # Nonconsecutive expert tasks may share one large HF tensor. Keep it only
+        # through the last local consumer, including when this rank skips a task.
+        last_grouped_use = {
+            str(task.mapping.hf_param): i
+            for i, task in enumerate(hf_to_megatron_tasks)
+            if task.megatron_module is not None
+            and getattr(task.mapping, "is_grouped_export", False)
+        }
+        grouped_weights = {}
+        for i, task in enumerate(self._with_progress_tracking(hf_to_megatron_tasks, description)):
             if task.megatron_module is None:
                 continue
-            # 1) Fetch source tensor(s) from HF state dict, with caching for grouped mappings
-            hf_param_key = str(task.mapping.hf_param)
+            key = str(task.mapping.hf_param)
             is_grouped = getattr(task.mapping, "is_grouped_export", False)
-            if is_grouped and hf_param_key in _hf_import_cache:
-                hf_weights = _hf_import_cache[hf_param_key]
+            if is_grouped and key in grouped_weights:
+                hf_weights = grouped_weights[key]
             else:
                 hf_weights = self._load_hf_weights(task.mapping.hf_param, hf_state_dict)
-                if is_grouped:
-                    _hf_import_cache[hf_param_key] = hf_weights
+            if is_grouped:
+                if last_grouped_use[key] == i:
+                    grouped_weights.pop(key, None)
+                else:
+                    grouped_weights[key] = hf_weights
 
-            # 2) Delegate conversion & distribution to the bridge
             converted_weights = self._convert_loaded_hf_weight(task, hf_weights)
+            del hf_weights
 
             # 3) Copy into Megatron param if this rank received a shard
             if converted_weights is not None:
@@ -1862,8 +1891,12 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
 
         Source-only tensors have no Megatron parameter owner. In PP-local mode
         assign them to PP rank 0 so every pipeline group emits one deterministic
-        copy while the union of stage streams remains complete.
+        copy while the union of stage streams remains complete. Callers must
+        invoke this after all mapped collective weights have been yielded so any
+        writer-only source load failure occurs after mapped collectives complete.
         """
+        if _SUPPRESS_HF_PASSTHROUGH.get():
+            return False
         return not current_pp_stage_only or _get_pp_rank(megatron_model) == 0
 
     @torch.no_grad()
