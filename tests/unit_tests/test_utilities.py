@@ -12,7 +12,6 @@ from torch._C._distributed_c10d import PrefixStore
 from torch.distributed import rendezvous
 
 import megatron.core.parallel_state as ps
-from megatron.core.inference import utils as inference_utils
 from megatron.core.inference.utils import DeferredFullGC, InferenceMode
 from megatron.core.tensor_parallel import random as tp_random
 from megatron.core.transformer import cuda_graphs, multi_token_prediction
@@ -283,9 +282,6 @@ def reset_transient_process_state():
     reset_cuda_graph_global_state()
     # Sized at the first num_layers seen; TestMTPLossLoggingHelper reads it back.
     multi_token_prediction.MTPLossLoggingHelper.tracker.clear()
-    # Built from the first model (TestMTPCudaGraphExpertParallel resets it by hand).
-    inference_utils.moe_layer_cache = None
-    inference_utils._moe_metadata_sync_initialized = False
 
 
 def te_reads_legacy_grouped_env() -> bool:
