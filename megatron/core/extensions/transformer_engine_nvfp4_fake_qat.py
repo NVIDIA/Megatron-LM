@@ -131,9 +131,7 @@ def current_nvfp4_qdq_config() -> NVFP4QDQConfig:
     )
 
 
-def _resolve_cudnn_nvfp4_qdq_ops() -> (
-    tuple[Callable[..., torch.Tensor], Callable[..., tuple[torch.Tensor, ...]]]
-):
+def _resolve_cudnn_nvfp4_qdq_ops() -> tuple[Callable[..., Any], Callable[..., Any]]:
     """Lazily resolve ``cudnn.ops.nvfp4_qdq_forward`` and ``nvfp4_qdq_grouped_forward``."""
     try:
         cudnn_ops = importlib.import_module("cudnn.ops")
@@ -184,11 +182,11 @@ class _FakeNvfp4QuantizationSTE(torch.autograd.Function):
         x: torch.Tensor,
         amax: torch.Tensor | None,
         config: NVFP4QDQConfig,
-        single_op: Callable[..., torch.Tensor],
+        single_op: Callable[..., Any],
     ) -> torch.Tensor:
         """Apply fused NVFP4 QDQ in the STE forward pass."""
         del ctx
-        return single_op(x.detach(), amax, **config.to_cudnn_kwargs())
+        return single_op(x.detach(), amax, **config.to_cudnn_kwargs())["out"]
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
@@ -206,7 +204,7 @@ class _FakeNvfp4QuantizationGroupedSTE(torch.autograd.Function):
         amaxes: Sequence[torch.Tensor] | None,
         ptr_table: torch.Tensor | None,
         config: NVFP4QDQConfig,
-        grouped_op: Callable[..., tuple[torch.Tensor, ...]],
+        grouped_op: Callable[..., Any],
         all_require_grad: bool,
         *weights: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
@@ -216,7 +214,7 @@ class _FakeNvfp4QuantizationGroupedSTE(torch.autograd.Function):
             amaxes,
             ptr_table=ptr_table,
             **config.to_cudnn_kwargs(),
-        )
+        )["outputs"]
         if not all_require_grad:
             non_diff = tuple(
                 out
@@ -253,7 +251,7 @@ def fake_nvfp4_quantization_ste(
     if torch.is_grad_enabled() and x.requires_grad:
         x_out = _FakeNvfp4QuantizationSTE.apply(x, amax, config, single_op)
     else:
-        x_out = single_op(x.detach(), amax, **config.to_cudnn_kwargs())
+        x_out = single_op(x.detach(), amax, **config.to_cudnn_kwargs())["out"]
     if hasattr(x, "main_grad"):
         x_out.main_grad = x.main_grad
     return x_out
@@ -295,7 +293,7 @@ def fake_nvfp4_quantization_ste_list(
     outputs = list(
         grouped_op(
             tuple(x.detach() for x in xs), amaxes, ptr_table=ptr_table, **config.to_cudnn_kwargs()
-        )
+        )["outputs"]
     )
     return _attach_main_grads(xs, outputs)
 
