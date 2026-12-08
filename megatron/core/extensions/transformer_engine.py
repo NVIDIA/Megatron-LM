@@ -3880,12 +3880,16 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             if op is not None:
                 fused_impl.append(op)
 
-            # Activation op
-            op = _make_te_ops_activation(
-                self.activation_func,
-                self.config.gated_linear_unit,
-                self.config.activation_func_fp8_input_store,
-            )
+            # Activation op. With use_te_activation_func, the spec's TEActivationOp has
+            # already built a TE op (e.g. te.pytorch.ops.SwiGLU); use it as is.
+            if isinstance(self.activation_func, te.pytorch.ops.FusibleOperation):
+                op = self.activation_func
+            else:
+                op = _make_te_ops_activation(
+                    self.activation_func,
+                    self.config.gated_linear_unit,
+                    self.config.activation_func_fp8_input_store,
+                )
             fused_impl.append(op)
 
             # FC2 linear op
