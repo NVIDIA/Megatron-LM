@@ -56,6 +56,7 @@ from megatron.core.transformer.cuda_graphs import (
     create_cudagraphs,
     delete_cuda_graphs,
     is_graph_warmup,
+    release_all_cuda_graphs,
 )
 from megatron.core.transformer.enums import (
     AttnBackend,
@@ -96,6 +97,7 @@ fp8_available, _ = check_fp8_support()
 mxfp8_available, _ = check_mxfp8_support()
 
 
+@pytest.mark.single_rank
 def test_cuda_graph_runner_stream_pool_is_bounded(monkeypatch):
     created_streams = []
 
@@ -117,6 +119,107 @@ def test_cuda_graph_runner_stream_pool_is_bounded(monkeypatch):
     assert assigned[:pool_size] == assigned[pool_size:]
 
 
+@pytest.fixture
+def isolated_cuda_graph_record(monkeypatch):
+    """Give each test its own runner registry and global capture state."""
+    monkeypatch.setattr(_CudagraphGlobalRecord, "captured_runners", weakref.WeakSet())
+    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", False)
+    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_record", [])
+    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_inference_record", [])
+    monkeypatch.setattr(_CudagraphGlobalRecord, "_saved_tensors_observer", None)
+    monkeypatch.setattr(cuda_graphs_module, "_GTP_RUNNER_STREAMS", [])
+    monkeypatch.setattr(CudaGraphManager, "global_mempool", object())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+
+class _Graph:
+    def reset(self):
+        pass
+
+
+def _new_runner(*, need_backward):
+    return _CudaGraphRunner(
+        MegatronModule(config=None),
+        CudaGraphManager.global_mempool,
+        [],
+        {},
+        func=None,
+        need_backward=need_backward,
+    )
+
+
+def _assert_runner_released(runner, graph_refs):
+    assert all(graph_ref() is None for graph_ref in graph_refs)
+    assert not runner.cudagraph_created
+    assert not runner.fwd_graph_recorded
+    assert not runner.bwd_graph_recorded
+    assert runner.mempool is None
+    assert runner._gtp_fwd_params_to_ensure_ready == ()
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("recorded_for_training", [False, True], ids=["inline", "recorded"])
+def test_release_all_cuda_graphs_synchronizes_before_releasing_graphs(
+    isolated_cuda_graph_record, monkeypatch, recorded_for_training
+):
+    events = []
+    runner = _new_runner(need_backward=recorded_for_training)
+    if recorded_for_training:
+        _CudagraphGlobalRecord.record_fwd_graph(runner, (), {}, ())
+        runner.fwd_graph_recorded = True
+    else:
+        runner.eval()
+
+    def fail_capture_setup():
+        raise RuntimeError("interrupted capture setup")
+
+    # Inline inference appends its execution record only after create_fwd_graph returns.
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _Graph)
+    monkeypatch.setattr(cuda_graphs_module, "get_all_rng_states", fail_capture_setup)
+    with pytest.raises(RuntimeError, match="interrupted capture setup"):
+        runner.create_fwd_graph((), {})
+    graph_ref = weakref.ref(runner.fwd_graph)
+    monkeypatch.setattr(_Graph, "reset", lambda self: events.append("reset"))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("synchronize"))
+
+    # A replay may still read the graph's external constants until the device is idle.
+    release_all_cuda_graphs()
+
+    assert events == ["synchronize", "reset"]
+    _assert_runner_released(runner, (graph_ref,))
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+def test_delete_cuda_graphs_releases_created_training_graphs(isolated_cuda_graph_record):
+    # An inference engine's suspend calls delete_cuda_graphs(). Capture added the
+    # training runner to 'captured_runners', so its created graphs are released too.
+    training_runner = _new_runner(need_backward=True)
+    training_runner.cudagraph_created = True
+    training_runner.fwd_graph_recorded = True
+    training_runner.bwd_graph_recorded = True
+    training_runner.fwd_graph = _Graph()
+    training_runner.bwd_graph = _Graph()
+    training_runner._gtp_fwd_params_to_ensure_ready = (object(),)
+    training_graph_refs = (
+        weakref.ref(training_runner.fwd_graph),
+        weakref.ref(training_runner.bwd_graph),
+    )
+    _CudagraphGlobalRecord.captured_runners.add(training_runner)
+    _CudagraphGlobalRecord.cudagraph_created = True
+
+    delete_cuda_graphs()
+
+    _assert_runner_released(training_runner, training_graph_refs)
+    assert len(_CudagraphGlobalRecord.captured_runners) == 0
+    assert not _CudagraphGlobalRecord.cudagraph_created
+    assert CudaGraphManager.global_mempool is None
+
+
+@pytest.mark.single_rank
 @pytest.mark.parametrize("has_te_modules", [False, True])
 @pytest.mark.parametrize("failure_phase", ["before_capture", "capture", "warmup", None])
 def test_failed_capture_restores_global_state(monkeypatch, has_te_modules, failure_phase):
@@ -177,6 +280,7 @@ def test_failed_capture_restores_global_state(monkeypatch, has_te_modules, failu
     assert torch.autograd.function.FunctionCtx.save_for_backward is original_save
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("freeze", [False, True])
 @pytest.mark.parametrize("freeze_gc", [False, True])
 @pytest.mark.parametrize("gc_enabled", [True, False])
@@ -212,6 +316,7 @@ def test_no_gc_during_capture_restores_collection_state(
             gc.disable()
 
 
+@pytest.mark.single_rank
 def test_nested_capture_guard_keeps_the_outer_freeze(monkeypatch):
     """A freezing guard inside another leaves the outer guard's freeze in place: gc.unfreeze() at
     its exit would thaw the whole heap while the outer capture still runs."""
@@ -233,6 +338,7 @@ def test_nested_capture_guard_keeps_the_outer_freeze(monkeypatch):
     assert alive() is None
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("has_runner", [False, True])
 def test_delete_cuda_graphs_collects_only_after_resetting_graphs(monkeypatch, has_runner):
     """Teardown runs a full collection (~0.4 s on a large heap) only after it reset graphs; it
@@ -268,6 +374,7 @@ def test_delete_cuda_graphs_collects_only_after_resetting_graphs(monkeypatch, ha
         assert runner.fwd_graph is None and runner.bwd_graph is None
 
 
+@pytest.mark.single_rank
 class TestCudaGraphSavedTensorObserver:
     @pytest.fixture
     def record(self):
@@ -379,6 +486,7 @@ def _validated_cuda_graph_cli_args(monkeypatch, cli_args=None, **overrides):
     return args, warning_messages, print_messages
 
 
+@pytest.mark.single_rank
 class TestCudaGraphConfigAndArguments:
     def test_local_impl_defaults_to_layer_scope(self):
         cfg = _base_cuda_graph_config(cuda_graph_impl='local')
@@ -667,6 +775,7 @@ class TestCudaGraphConfigAndArguments:
         assert cfg.cuda_graph_scope is None
 
 
+@pytest.mark.single_rank
 class TestCudaGraphReplay:
     def test_gtp_forward_ensures_captured_params_ready_before_replay(self, monkeypatch):
         calls = []
@@ -838,7 +947,7 @@ class TestPackedSeqCudagraphs:
             pad_between_seqs=True,
         )
 
-    @pytest.mark.parametrize("cp_size", [1, 2])
+    @pytest.mark.parametrize("cp_size", [pytest.param(1, marks=pytest.mark.single_rank), 2])
     def test_thd_capture_with_pad_between_seqs(self, cp_size, monkeypatch):
         initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
         Utils.initialize_model_parallel(context_parallel_size=cp_size)
@@ -1015,7 +1124,9 @@ class TestPackedSeqCudagraphs:
 @pytest.mark.parametrize(
     "total_num_layers, pp, vpp, account_for_embedding_in_pipeline_split, account_for_loss_in_pipeline_split, num_layers_in_first_pipeline_stage, num_layers_in_last_pipeline_stage, pp_layout, first_layer_numbers_golden, last_layer_numbers_golden",
     [
-        (4, 1, None, False, False, None, None, None, [1], [4]),
+        pytest.param(
+            4, 1, None, False, False, None, None, None, [1], [4], marks=pytest.mark.single_rank
+        ),
         (8, 2, None, False, False, None, None, None, [1, 5], [4, 8]),
         (8, 2, 2, False, False, None, None, None, [1, 3, 5, 7], [2, 4, 6, 8]),
         (14, 4, None, True, True, None, None, None, [1, 4, 8, 12], [3, 7, 11, 14]),
@@ -1118,6 +1229,7 @@ def test_cuda_graph_determine_first_last_layer_logic(
             max_sequence_length=1024,
             position_embedding_type="rope",
             vp_stage=i,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         ).cuda()
         model.append(this_model)
 
@@ -1169,6 +1281,7 @@ def test_cuda_graph_determine_first_last_layer_logic(
     CudaGraphManager.bwd_mempools = None
 
 
+@pytest.mark.single_rank
 class TestLLaVACudaGraph:
     """Test CUDA graphs with LLaVA model focusing on is_last_layer logic for encoder/decoder transitions."""
 
@@ -1440,7 +1553,7 @@ class TestTECudaGraphHelper:
     @pytest.mark.parametrize(
         "pp_size,cp_size,chunks",
         [
-            (1, 1, 1),
+            pytest.param(1, 1, 1, marks=pytest.mark.single_rank),
             (2, 1, 1),
             (2, 2, 1),
             pytest.param(
@@ -1721,6 +1834,7 @@ class TestTECudaGraphHelper:
                 parallel_output=True,
                 position_embedding_type="rope",
                 vp_stage=i if vpp_size else None,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
             model.append(this_model)
 
@@ -1983,6 +2097,7 @@ class TestPartialCudaGraph:
             position_embedding_type=args.position_embedding_type,
             rotary_percent=args.rotary_percent,
             mtp_block_spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def create_test_args(
@@ -2366,6 +2481,78 @@ class TestPartialCudaGraph:
             nccl_ep_finalize()
         Utils.destroy_model_parallel()
 
+    @pytest.mark.flaky
+    @pytest.mark.flaky_in_dev
+    @pytest.mark.skipif(
+        not (HAVE_TE and is_te_min_version("2.10.0")),
+        reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
+    )
+    @pytest.mark.parametrize("moe_dispatcher_type", ["deepep", "ncclep"])
+    def test_moe_router_cudagraph_fused_aux_scores(self, moe_dispatcher_type, monkeypatch):
+        """moe_router_fused_aux_scores under a TE CUDA graph of moe_router, with and without
+        moe_preprocess. Without it, replay hands the router outputs to the eager preprocessing
+        as new tensors; the compact probs layout follows from the config, so the fused path
+        stays on and the loss trajectory matches the eager run bit for bit."""
+        from megatron.core.transformer.moe import moe_utils
+        from megatron.core.transformer.moe.router import TopKRouter
+
+        if not (
+            moe_utils.fused_topk_with_aux_loss_scores is not None
+            and moe_utils.fused_topk_with_score_function_supports_topk_indices
+        ):
+            pytest.skip("TE fused_topk_with_aux_loss_scores is not available")
+        if moe_dispatcher_type == "deepep" and not is_deep_ep_available():
+            pytest.skip("Deep EP is not available")
+        if moe_dispatcher_type == "ncclep" and not is_nccl_ep_available():
+            pytest.skip("NCCL EP is not available")
+        ep_size = 4
+        initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=self.tp_size,
+            context_parallel_size=self.cp_size,
+            pipeline_model_parallel_size=1,
+            expert_tensor_parallel_size=1,
+            expert_model_parallel_size=ep_size,
+        )
+        fused_calls = []
+        fused_routing = TopKRouter._fused_aux_scores_routing
+
+        def counted_fused_routing(router, *args, **kwargs):
+            fused_calls.append(True)
+            return fused_routing(router, *args, **kwargs)
+
+        monkeypatch.setattr(TopKRouter, "_fused_aux_scores_routing", counted_fused_routing)
+        extra_kwargs = dict(
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend=moe_dispatcher_type,
+            moe_router_fused_aux_scores=True,
+            moe_aux_loss_coeff=1e-2,
+        )
+
+        loss_list_ref = self._run_test_helper(ep_size, "none", None, 0, **extra_kwargs)
+        assert fused_calls
+        for cuda_graph_modules in [
+            [CudaGraphModule.mlp, CudaGraphModule.moe_router],
+            [
+                CudaGraphModule.attn,
+                CudaGraphModule.mlp,
+                CudaGraphModule.moe_router,
+                CudaGraphModule.moe_preprocess,
+            ],
+        ]:
+            fused_calls.clear()
+            loss_list = self._run_test_helper(
+                ep_size, "transformer_engine", cuda_graph_modules, 3, **extra_kwargs
+            )
+            assert fused_calls, cuda_graph_modules
+            assert torch.equal(loss_list, loss_list_ref), cuda_graph_modules
+
+        if moe_dispatcher_type == "ncclep":
+            from megatron.core.transformer.moe.fused_a2a import nccl_ep_finalize
+
+            nccl_ep_finalize()
+        Utils.destroy_model_parallel()
+
 
 _PARTIAL_MOE_GRAPH_MODULES = [
     CudaGraphModule.attn,
@@ -2444,6 +2631,7 @@ class TestHybridLayerPairCudaGraph:
         monkeypatch.setattr(cuda_graphs_module, "log_on_each_pipeline_stage", record)
         return warnings
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "cuda_graph_impl,pair", [("transformer_engine", False), ("local", True), ("none", True)]
     )
@@ -2455,6 +2643,7 @@ class TestHybridLayerPairCudaGraph:
         assert not cuda_graphs_module._pair_hybrid_layers_enabled(config)
         assert not logged
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "feature,value",
         [
@@ -2483,6 +2672,7 @@ class TestHybridLayerPairCudaGraph:
         level, msg = logged[0]
         assert level == logging.WARNING and feature in msg
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "cuda_graph_modules,features,blocking_feature",
         [
@@ -2555,6 +2745,7 @@ class TestHybridLayerPairCudaGraph:
         else:
             assert len(blocking_features) == 1 and blocking_feature in blocking_features[0]
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "model_recipe,mtp_layer_recipe,expected_differences",
         [
@@ -2959,6 +3150,7 @@ class TestHybridLayerPairCudaGraph:
             with pytest.raises(RuntimeError, match="right after its mixer"):
                 pair.partner(mixer_output.clone(), attention_mask=None)
 
+    @pytest.mark.single_rank
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("2.10.0")),
         reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
@@ -3177,6 +3369,7 @@ class TestHybridLayerPairCudaGraph:
             paired_helper.delete_cuda_graphs()
         torch.cuda.current_stream().wait_stream(stream)
 
+    @pytest.mark.single_rank
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("2.10.0")),
         reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
@@ -3321,6 +3514,7 @@ class TestHybridLayerPairCudaGraph:
             assert [len(layer.te_cuda_graph_manual_hooks) for layer in decoder.layers] == [0] * 4
         torch.cuda.current_stream().wait_stream(stream)
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "pattern,overrides,expected_pairs,blocking_feature",
         [
@@ -3402,6 +3596,7 @@ class TestHybridLayerPairCudaGraph:
         else:
             assert len(logged) == 1 and blocking_feature in logged[0][1]
 
+    @pytest.mark.single_rank
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("2.10.0")),
         reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
@@ -3497,6 +3692,7 @@ class TestHybridLayerPairCudaGraph:
             paired_helper.delete_cuda_graphs()
         torch.cuda.current_stream().wait_stream(stream)
 
+    @pytest.mark.single_rank
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("2.10.0")),
         reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
@@ -3558,6 +3754,7 @@ class TestHybridLayerPairCudaGraph:
             paired_helper.delete_cuda_graphs()
         torch.cuda.current_stream().wait_stream(stream)
 
+    @pytest.mark.single_rank
     def test_set_current_microbatch_reaches_hybrid_mtp_layers_of_a_vlm(self):
         """Graph replay selects the graph of each layer by its te_cuda_graph_current_microbatch.
 
@@ -3821,6 +4018,7 @@ class TestRepeatedParameterCapture:
             torch.testing.assert_close(module.weight.main_grad, reference_wgrad)
 
 
+@pytest.mark.single_rank
 class TestInlineCaptureManager:
     """Tests for CudaGraphManager with inline_capture, function_name, eager, and cache_key."""
 
@@ -4002,6 +4200,7 @@ class TestInlineCaptureManager:
         ), f"Expected 0 warmup steps (manager override), got {runner.num_warmup_steps}"
 
 
+@pytest.mark.single_rank
 class TestSkipFp8WeightUpdateTensor:
     """Regression test for the TE 2.15 ``set_skip_fp8_weight_update_tensor`` removal."""
 
@@ -4043,6 +4242,30 @@ class TestSkipFp8WeightUpdateTensor:
             assert self._read_skip_tensor().item() == 0.0
         finally:
             self._reset_skip_tensor()
+
+
+@pytest.mark.skipif(not fp8_available, reason="FP8 is not available on this device")
+def test_cuda_graph_runner_keeps_module_fp8_recipe(monkeypatch):
+    """Outside fp8_autocast, a runner uses its module's recipe, not TE's global default."""
+    from transformer_engine.common.recipe import DelayedScaling, Float8CurrentScaling
+
+    monkeypatch.setattr(
+        cuda_graphs_module.FP8GlobalStateManager,
+        "get_fp8_recipe",
+        classmethod(lambda cls: DelayedScaling()),
+    )
+    config = TransformerConfig(
+        num_layers=1, hidden_size=64, num_attention_heads=4, fp8="hybrid", fp8_recipe="tensorwise"
+    )
+    try:
+        TestSkipFp8WeightUpdateTensor._reset_skip_tensor()
+        runner = cuda_graphs_module._CudaGraphRunner(
+            MegatronModule(config), None, [], {}, None, need_backward=False
+        )
+    finally:
+        TestSkipFp8WeightUpdateTensor._reset_skip_tensor()
+
+    assert isinstance(runner.fp8_recipe, Float8CurrentScaling)
 
 
 if __name__ == "__main__":
