@@ -11,6 +11,8 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1
 export NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
 export NCCL_ALGO=Ring
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
+# Trusted CI checkpoint contains legacy pickled Transformer Engine extra state.
+export NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE=1
 
 # Required variables.
 : ${CHECKPOINT_DIR:?"CHECKPOINT_DIR is not set."}
