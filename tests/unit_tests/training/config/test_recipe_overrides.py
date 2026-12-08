@@ -138,12 +138,13 @@ def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_con
     def fail_teardown():
         pytest.fail("Collective teardown can hide the rank-local exception")
 
+    run_config.forward_step = LLM_STEP
     monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
     monkeypatch.setattr(api, "pretrain", fail_training)
     monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
     monkeypatch.setattr("torch.distributed.destroy_process_group", fail_teardown)
     with pytest.raises(RuntimeError, match="rank-local dataset failure"):
-        run_recipe.main(["--recipe", "test:recipe", "--forward-step", "test:step"])
+        run_recipe.main(["--recipe", "test:recipe"])
 
 
 LLM_STEP = "megatron.training.forward_steps.llm_step:forward_step"
@@ -176,12 +177,7 @@ def launch_recipe(run_config, monkeypatch):
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
     steps = []
     monkeypatch.setattr(api, "pretrain_loop", lambda *args, **kwargs: steps.append(args[3]))
-    load = run_recipe._load_callable
-    monkeypatch.setattr(
-        run_recipe,
-        "_load_callable",
-        lambda path: (lambda: run_config) if path == "test:recipe" else load(path),
-    )
+    monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
     monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
 
     def launch(*args):
@@ -200,15 +196,6 @@ def test_run_recipe_trains_with_the_recipe_forward_step(run_config, launch_recip
     assert run_config.forward_step == VLM_STEP
 
 
-def test_forward_step_flag_takes_precedence_over_the_recipe_step(run_config, launch_recipe):
-    from megatron.training.forward_steps.vlm_step import forward_step
-
-    run_config.forward_step = LLM_STEP
-    assert launch_recipe("--forward-step", VLM_STEP, f"forward_step={LLM_STEP}") == [forward_step]
-    # The saved run config names the step that ran.
-    assert run_config.forward_step == VLM_STEP
-
-
 def test_forward_step_override_replaces_the_recipe_step(run_config, launch_recipe):
     from megatron.training.forward_steps.vlm_step import forward_step
 
@@ -216,8 +203,8 @@ def test_forward_step_override_replaces_the_recipe_step(run_config, launch_recip
     assert launch_recipe(f"forward_step={VLM_STEP}") == [forward_step]
 
 
-def test_run_recipe_without_a_forward_step_names_both_ways_to_set_one(launch_recipe):
-    with pytest.raises(ValueError, match=r"cfg\.forward_step.*--forward-step"):
+def test_run_recipe_without_a_forward_step_says_how_to_set_one(launch_recipe):
+    with pytest.raises(ValueError, match=r"cfg\.forward_step.*forward_step=module:function"):
         launch_recipe()
 
 
@@ -227,6 +214,22 @@ def test_forward_step_outside_the_config_target_allowlist_is_rejected(launch_rec
     # Overrides and saved configs can set the field, so it loads only allowlisted targets.
     with pytest.raises(InstantiationException, match="not in the allowlist"):
         launch_recipe("forward_step=os:system")
+
+
+def test_a_recipe_can_allow_its_own_forward_step(run_config, launch_recipe):
+    import json
+
+    from megatron.training.config.instantiate_utils import InstantiationException, target_allowlist
+
+    # json.dumps stands in for a step in the user's own module.
+    run_config.forward_step = "json:dumps"
+    with pytest.raises(InstantiationException, match="not in the allowlist"):
+        launch_recipe()
+    target_allowlist.add_exact("json.dumps")
+    try:
+        assert launch_recipe() == [json.dumps]
+    finally:
+        target_allowlist.remove_exact("json.dumps")
 
 
 @pytest.mark.parametrize(
@@ -239,14 +242,12 @@ def test_malformed_forward_step_is_rejected(run_config, launch_recipe, reference
         launch_recipe()
 
 
-def test_dry_run_resolves_and_records_the_forward_step(
-    run_config, launch_recipe, monkeypatch, capsys
-):
+def test_dry_run_resolves_the_forward_step(run_config, launch_recipe, monkeypatch, capsys):
     from megatron.training.config.instantiate_utils import InstantiationException
 
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
     run_config.forward_step = "megatron.training.forward_steps.llm_step:missing_step"
     with pytest.raises(InstantiationException, match="missing_step"):
         launch_recipe("--dry-run")
-    assert launch_recipe("--dry-run", "--forward-step", VLM_STEP) == []
+    assert launch_recipe("--dry-run", f"forward_step={VLM_STEP}") == []
     assert repr(VLM_STEP) in capsys.readouterr().out

@@ -335,9 +335,8 @@ class PretrainConfigContainer(ConfigContainerBase):
     forward_step: str | None = None
     """The forward step to train with, as a ``module:function`` reference; recipes set it.
 
-    The recipe runner, ``run_recipe.py``, loads it through the config target allowlist. A step
-    named with ``--forward-step`` takes precedence and is recorded here, so a saved run config names
-    the step that ran.
+    The recipe runner, ``run_recipe.py``, loads it through the config target allowlist, which
+    allows ``megatron.training.`` targets by default.
     """
 
     def get_model_world_size(self) -> int:
