@@ -61,17 +61,16 @@ def collect_linked_event_groups(
         operation_by_correlation[event.linked_correlation_id] = operation.id
 
     # Keep groups for correlated CPU operations even if they have no CUDA events.
-    group_by_operation = {
-        operation_id: EventGroup()
-        for operation_id in dict.fromkeys(operation_by_correlation.values())
-    }
+    group_by_operation: dict[int, EventGroup] = {}
+    for operation_id in operation_by_correlation.values():
+        group_by_operation.setdefault(operation_id, EventGroup())
 
     for event in events:
         if event.device_type != DeviceType.CUDA:
             continue
-        operation_id = operation_by_correlation.get(event.linked_correlation_id)
-        if operation_id is None:
+        linked_operation_id = operation_by_correlation.get(event.linked_correlation_id)
+        if linked_operation_id is None:
             continue
-        group_by_operation[operation_id].append(event)
+        group_by_operation[linked_operation_id].append(event)
 
     return list(group_by_operation.values())
