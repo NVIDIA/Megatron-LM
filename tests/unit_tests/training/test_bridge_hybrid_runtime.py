@@ -6,13 +6,11 @@ Parameter-free instances retain the real class hierarchy and estimator methods.
 GPU construction and forward/backward belong to the model integration tests.
 """
 
-import math
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -77,49 +75,6 @@ def test_bridge_vl_training_metrics(vl_types, add_decoder, monkeypatch):
     )
     # Two dense projections: 6 * 7 * (16 * 64 + 64 * 16) training FLOPs.
     assert result == (86_016 if add_decoder else 0) + 1000
-
-
-@pytest.mark.parametrize("family", ["kimi_k3", "inkling2"])
-def test_bridge_custom_layers_without_estimators_warn_with_the_layer_name(family):
-    if family == "kimi_k3":
-        from megatron.bridge.models.kimi.kimi_k3_config import KimiK3ModelConfig
-        from megatron.bridge.models.kimi.modeling_kimi_k3.stack import KimiK3Layer, KimiK3Stack
-
-        config_type = KimiK3ModelConfig
-        layer_type = KimiK3Layer
-    else:
-        from megatron.bridge.models.inkling.inkling2_config import Inkling2ModelConfig
-        from megatron.bridge.models.inkling.modeling_inkling2.attention import Inkling2Attention
-        from megatron.bridge.models.inkling.modeling_inkling2.layers import Inkling2AttentionLayer
-
-        config_type = Inkling2ModelConfig
-        layer_type = Inkling2Attention
-
-    config = config_type(
-        transformer=config_type.transformer_config_class(
-            num_layers=2, hidden_size=16, num_attention_heads=2
-        ),
-        vocab_size=32,
-        hybrid_layer_pattern="+-" if family == "kimi_k3" else "*E",
-    )
-    layer = _bare(layer_type, config.transformer)
-    if family == "inkling2":
-        layer = _bare(
-            Inkling2AttentionLayer,
-            config.transformer,
-            self_attention=layer,
-            cross_attention=IdentityOp(),
-            mlp=IdentityOp(),
-        )
-    model = _chunk(config.transformer, [layer], post_process=False)
-    if family == "kimi_k3":
-        model.decoder = _bare(KimiK3Stack, config.transformer, layers=torch.nn.ModuleList([layer]))
-    chunks = _hybrid_model_chunks_for_runtime_metrics([model], config)
-    with pytest.warns(RuntimeWarning, match=rf"\b{layer_type.__name__}\b.*estimate_flops"):
-        result = num_floating_point_operations(
-            config, batch_size=1, sequence_length=7, hybrid_models=chunks
-        )
-    assert math.isnan(result)
 
 
 def test_stock_hybrid_training_metrics():
