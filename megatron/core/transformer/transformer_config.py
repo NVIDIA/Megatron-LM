@@ -1735,6 +1735,18 @@ class TransformerConfig(ModelParallelConfig):
     the NVLS inference dispatcher and EP > 1.
     """
 
+    inference_flashinfer_moe_kernel: Literal['auto', 'cutlass', 'trtllm'] = 'auto'
+    """FlashInfer MoE kernel for MXFP8 expert layers (inference_grouped_gemm_backend=
+    'flashinfer'). Options:
+    - 'auto': TRT-LLM routed block-scale MoE, except tanh-clamped squared ReLU with a
+      FlashInfer whose routed kernel lacks ClampedRelu2 (before 0.7.7rc1), which keeps
+      CUTLASS.
+    - 'cutlass': CUTLASS fused MoE (tanh-clamped squared ReLU only).
+    - 'trtllm': TRT-LLM routed block-scale MoE. With activation_func_tanh_clamp_scale it
+      needs flashinfer-python >= 0.7.7rc1 (ClampedRelu2 on the routed path).
+    BF16 expert layers always use CUTLASS.
+    """
+
     inference_moe_nvfp4_recipe: Optional[Literal['per_token']] = None
     """NVFP4 recipe for routed experts during inference; None keeps them in BF16.
     Options:
@@ -2680,14 +2692,59 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError(
                         "FlashInfer CUTLASS ClampedRelu2 requires add_bias_linear=False."
                     )
-                if self.batch_invariant_mode:
-                    raise ValueError(
-                        "FlashInfer CUTLASS ClampedRelu2 does not support batch_invariant_mode."
+                # BF16 experts and the CUTLASS MXFP8 kernel run CUTLASS ClampedRelu2, whose
+                # top-k finalize is not batch invariant and which has no bounded-row path.
+                # The TRT-LLM routed kernel ('trtllm', or 'auto' with FlashInfer >= 0.7.7rc1)
+                # supports both.
+                clamped_on_cutlass = not mxfp8_enabled
+                if mxfp8_enabled:
+                    from megatron.core.inference.moe.flashinfer_mxfp8 import (
+                        FlashInferMoEKernel,
+                        resolve_flashinfer_mxfp8_kernel,
                     )
-                if self.inference_flashinfer_mxfp8_token_capacity is not None:
+
+                    clamped_on_cutlass = (
+                        resolve_flashinfer_mxfp8_kernel(
+                            self.inference_flashinfer_moe_kernel, clamped=True
+                        )
+                        == FlashInferMoEKernel.CUTLASS
+                    )
+                if self.batch_invariant_mode and clamped_on_cutlass:
+                    raise ValueError(
+                        "FlashInfer CUTLASS ClampedRelu2 does not support batch_invariant_mode; "
+                        "with MXFP8 use the TRT-LLM routed kernel "
+                        "(inference_flashinfer_moe_kernel='trtllm', FlashInfer >= 0.7.7rc1)."
+                    )
+                if self.inference_flashinfer_mxfp8_token_capacity is not None and (
+                    clamped_on_cutlass
+                ):
                     raise ValueError(
                         "inference_flashinfer_mxfp8_token_capacity is supported only by the "
-                        "unclamped routed backend, not CUTLASS ClampedRelu2."
+                        "routed backend, not CUTLASS ClampedRelu2: with "
+                        "activation_func_tanh_clamp_scale it requires MXFP8 on the TRT-LLM "
+                        "routed kernel (inference_flashinfer_moe_kernel='trtllm', "
+                        "FlashInfer >= 0.7.7rc1)."
+                    )
+
+            if self.inference_flashinfer_moe_kernel != 'auto':
+                if (
+                    self.inference_grouped_gemm_backend != InferenceGroupedGemmBackend.FLASHINFER
+                    or not mxfp8_enabled
+                    or self.inference_moe_nvfp4_recipe is not None
+                ):
+                    raise ValueError(
+                        f"inference_flashinfer_moe_kernel={self.inference_flashinfer_moe_kernel!r} "
+                        "requires inference_grouped_gemm_backend='flashinfer' with MXFP8 expert "
+                        "weights (fp8_recipe='mxfp8'); use 'auto' otherwise."
+                    )
+                if (
+                    self.inference_flashinfer_moe_kernel == 'cutlass'
+                    and self.activation_func_tanh_clamp_scale is None
+                ):
+                    raise ValueError(
+                        f"inference_flashinfer_moe_kernel={self.inference_flashinfer_moe_kernel!r} "
+                        "uses FlashInfer CUTLASS MXFP8, which is validated only for tanh-clamped "
+                        "squared ReLU (activation_func_tanh_clamp_scale)."
                     )
 
             if mxfp8_enabled:

@@ -1932,7 +1932,9 @@ class TestMoEModules:
         not hasattr(torch, "float8_e8m0fnu") or torch.cuda.get_device_capability()[0] < 10,
         reason="MXFP8 parameter storage needs Blackwell",
     )
-    @pytest.mark.parametrize("backend", ["vllm", "flashinfer_cutlass", "flashinfer_routed"])
+    @pytest.mark.parametrize(
+        "backend", ["vllm", "flashinfer_cutlass", "flashinfer_routed", "flashinfer_routedclamped"]
+    )
     @pytest.mark.single_rank
     def test_mxfp8_expert_weight_build_replays(self, backend):
         """Canonical, CUTLASS and write-through routed expert stacks build bit-exactly."""
@@ -1942,6 +1944,7 @@ class TestMoEModules:
         from megatron.core.inference.moe.flashinfer_mxfp8 import (
             HAVE_FLASHINFER_CUTLASS_MXFP8,
             HAVE_FLASHINFER_ROUTED_MXFP8,
+            flashinfer_routed_mxfp8_supports_clamped_relu2,
         )
         from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
         from megatron.core.transformer.moe.experts import InferenceGroupedMLP
@@ -1950,6 +1953,11 @@ class TestMoEModules:
             pytest.skip("requires FlashInfer CUTLASS MXFP8")
         if backend == "flashinfer_routed" and not HAVE_FLASHINFER_ROUTED_MXFP8:
             pytest.skip("requires FlashInfer routed MXFP8")
+        if (
+            backend == "flashinfer_routedclamped"
+            and not flashinfer_routed_mxfp8_supports_clamped_relu2()
+        ):
+            pytest.skip("requires FlashInfer >= 0.7.7rc1 routed ClampedRelu2")
 
         class GroupedMLPStub:
             _stack_mxfp8_linear_weight = InferenceGroupedMLP._stack_mxfp8_linear_weight
@@ -1965,8 +1973,12 @@ class TestMoEModules:
             grouped.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.from_config(
                 backend.split("_")[0]
             )
-            # A clamp selects FlashInfer CUTLASS; without one FlashInfer uses the routed kernel.
+            # FlashInfer CUTLASS needs the clamp; the routed kernel runs with and without it.
             grouped._activation_clamp_scale = None if backend == "flashinfer_routed" else 16.0
+            grouped._flashinfer_moe_kernel = {
+                "flashinfer_cutlass": "cutlass",
+                "flashinfer_routedclamped": "trtllm",
+            }.get(backend, "auto")
             grouped.linear_fc1 = SimpleNamespace()
             grouped.linear_fc2 = SimpleNamespace()
             for linear, offset in ((grouped.linear_fc1, 0), (grouped.linear_fc2, 2)):
@@ -1977,11 +1989,10 @@ class TestMoEModules:
                         MXFP8Tensor.from_bf16(bf16_weights[offset + expert], backend="triton"),
                     )
             InferenceGroupedMLP._build_concatenated_mxfp8_weights(grouped)
-            return (
-                grouped._fc1_weight.data.view(torch.uint8),
-                grouped._fc1_weight.scale.view(torch.uint8),
-                grouped._fc2_weight.data.view(torch.uint8),
-                grouped._fc2_weight.scale.view(torch.uint8),
+            return tuple(
+                t.view(torch.uint8)
+                for w in (grouped._fc1_weight, grouped._fc2_weight)
+                for t in (w.data, w.scale)
             )
 
         assert_replays_bit_exact(

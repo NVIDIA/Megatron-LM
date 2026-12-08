@@ -276,7 +276,7 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
             {"fp8": None, "fp8_param": False, "activation_func": F.relu},
             "only non-gated squared-ReLU",
         ),
-        ({"inference_flashinfer_mxfp8_token_capacity": 1024}, "unclamped routed backend"),
+        ({"inference_flashinfer_mxfp8_token_capacity": 1024}, "not CUTLASS ClampedRelu2"),
         ({"batch_invariant_mode": True}, "does not support batch_invariant_mode"),
         ({"add_bias_linear": True}, "requires add_bias_linear=False"),
         ({"activation_func_tanh_clamp_scale": float("nan")}, "finite clamp scale"),
@@ -287,8 +287,12 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
     ],
 )
 def test_flashinfer_clamped_relu2_rejects_unsupported_options(overrides, message):
+    # Pin CUTLASS: with a FlashInfer >= 0.7.7rc1, 'auto' selects the routed kernel, which
+    # accepts the token capacity and batch_invariant_mode.
     kwargs = dict(
-        activation_func_tanh_clamp_scale=16.0, inference_flashinfer_mxfp8_token_capacity=None
+        activation_func_tanh_clamp_scale=16.0,
+        inference_flashinfer_mxfp8_token_capacity=None,
+        inference_flashinfer_moe_kernel="cutlass",
     )
     kwargs.update(overrides)
     with pytest.raises(ValueError, match=message):
@@ -303,15 +307,23 @@ def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion():
     module.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.FLASHINFER
     module._activation_clamp_scale = 16.0
     module._flashinfer_clamp_limit = None
+    module._flashinfer_routed_clamp_limit = None
+    module.num_local_experts = 3
     module.bfloat16()
     InferenceGroupedMLP._build_flashinfer_clamp_limit(module, torch.device("cpu"))
     limit = module._flashinfer_clamp_limit
+    routed_limit = module._flashinfer_routed_clamp_limit
     module.bfloat16()
     assert module._flashinfer_clamp_limit is limit
+    assert module._flashinfer_routed_clamp_limit is routed_limit
     assert limit.dtype == torch.float32
     assert limit.shape == (1,)
     assert limit.item() == 16.0
+    # TRT-LLM routed ClampedRelu2 takes one FP32 scale per local expert.
+    assert routed_limit.dtype == torch.float32
+    assert routed_limit.tolist() == [16.0, 16.0, 16.0]
     assert "_flashinfer_clamp_limit" not in module.state_dict()
+    assert "_flashinfer_routed_clamp_limit" not in module.state_dict()
 
 
 def test_flashinfer_bf16_config_rejects_batch_invariant_mode():
@@ -616,3 +628,382 @@ def test_flashinfer_nvls_clears_routing_before_metadata_fence(monkeypatch):
 
     assert calls == [("clear", -1), ("metadata", 7)]
     assert base_cls._host_valid_tokens_estimate == 28
+
+
+# ──────────────────────────────────────────────────────────────────────
+# MXFP8 MoE kernel selection (inference_flashinfer_moe_kernel)
+# ──────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("supported", [True, False], ids=["routed-clamped", "no-routed-clamped"])
+@pytest.mark.parametrize(
+    ("moe_kernel", "clamped", "expected_supported", "expected_unsupported"),
+    [
+        ("auto", True, "trtllm", "cutlass"),
+        ("auto", False, "trtllm", "trtllm"),
+        ("cutlass", True, "cutlass", "cutlass"),
+        ("trtllm", True, "trtllm", "trtllm"),
+        ("trtllm", False, "trtllm", "trtllm"),
+    ],
+)
+def test_flashinfer_mxfp8_kernel_resolution(
+    monkeypatch, supported, moe_kernel, clamped, expected_supported, expected_unsupported
+):
+    """'auto' takes TRT-LLM unless the routed kernel cannot fuse ClampedRelu2."""
+    monkeypatch.setattr(
+        flashinfer_mxfp8_module, "flashinfer_routed_mxfp8_supports_clamped_relu2", lambda: supported
+    )
+    expected = expected_supported if supported else expected_unsupported
+    resolved = flashinfer_mxfp8_module.resolve_flashinfer_mxfp8_kernel(moe_kernel, clamped)
+    assert resolved.value == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "has_validator", "supported"),
+    [
+        ("0.7.6", False, False),
+        ("0.7.6.post1", False, False),
+        ("0.7.7rc1", False, True),
+        ("0.7.7rc2", True, True),
+        ("0.8.0", False, True),
+        # Source builds with a local version are detected from the API.
+        ("0.0.0+unknown", True, True),
+        ("0.0.0+unknown", False, False),
+    ],
+)
+def test_routed_clamped_relu2_capability_detection(monkeypatch, version, has_validator, supported):
+    flashinfer = pytest.importorskip("flashinfer")
+    fused_moe_core = pytest.importorskip("flashinfer.fused_moe.core")
+    from megatron.core.inference.moe import flashinfer_mxfp8
+
+    monkeypatch.setattr(flashinfer_mxfp8, "HAVE_FLASHINFER_ROUTED_MXFP8", True)
+    monkeypatch.setattr(flashinfer_mxfp8, "HAVE_FLASHINFER_CUTLASS_MXFP8", True)
+    monkeypatch.setattr(flashinfer, "__version__", version)
+    if not hasattr(fused_moe_core.ActivationType, "ClampedRelu2"):
+        pytest.skip("FlashInfer predates ActivationType.ClampedRelu2")
+    if has_validator:
+        monkeypatch.setattr(
+            fused_moe_core, "_validate_clamped_relu2_params", lambda *a: None, raising=False
+        )
+    else:
+        monkeypatch.delattr(fused_moe_core, "_validate_clamped_relu2_params", raising=False)
+
+    assert flashinfer_mxfp8.flashinfer_routed_mxfp8_supports_clamped_relu2() is supported
+    require = flashinfer_mxfp8.require_flashinfer_mxfp8_kernel
+    # CUTLASS and 'auto' (which falls back to CUTLASS) never need routed ClampedRelu2.
+    require("cutlass", clamped=True)
+    require("auto", clamped=True)
+    require("trtllm", clamped=False)
+    if supported:
+        require("trtllm", clamped=True)
+    else:
+        with pytest.raises(RuntimeError, match=r"requires flashinfer-python >= 0\.7\.7rc1"):
+            require("trtllm", clamped=True)
+
+
+def test_routed_clamped_relu2_capability_requires_routed_api(monkeypatch):
+    from megatron.core.inference.moe import flashinfer_mxfp8
+
+    monkeypatch.setattr(flashinfer_mxfp8, "HAVE_FLASHINFER_ROUTED_MXFP8", False)
+    assert not flashinfer_mxfp8.flashinfer_routed_mxfp8_supports_clamped_relu2()
+
+
+@pytest.mark.parametrize("supported", [True, False], ids=["routed-clamped", "no-routed-clamped"])
+@pytest.mark.parametrize("moe_kernel", ["auto", "cutlass", "trtllm"])
+@pytest.mark.parametrize("option", ["token_capacity", "batch_invariant"])
+def test_clamped_routed_only_options_follow_the_resolved_kernel(
+    monkeypatch, supported, moe_kernel, option
+):
+    """Token capacity and batch_invariant_mode need the routed kernel for clamped MXFP8.
+
+    They are accepted exactly when the configured kernel resolves to TRT-LLM routed, so
+    'auto' accepts them only with a FlashInfer whose routed kernel fuses ClampedRelu2.
+    """
+    monkeypatch.setattr(
+        flashinfer_mxfp8_module, "flashinfer_routed_mxfp8_supports_clamped_relu2", lambda: supported
+    )
+    kwargs = dict(
+        activation_func_tanh_clamp_scale=16.0,
+        inference_flashinfer_moe_kernel=moe_kernel,
+        inference_flashinfer_mxfp8_token_capacity=None,
+    )
+    if option == "token_capacity":
+        kwargs["inference_flashinfer_mxfp8_token_capacity"] = 1024
+        message = "not CUTLASS ClampedRelu2"
+    else:
+        kwargs.update(
+            batch_invariant_mode=True,
+            params_dtype=torch.bfloat16,
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=4,
+            attention_dropout=0.0,
+        )
+        message = "does not support batch_invariant_mode"
+    routed = moe_kernel == "trtllm" or (moe_kernel == "auto" and supported)
+    if routed:
+        _make_bounded_mxfp8_config(**kwargs)
+    else:
+        with pytest.raises(ValueError, match=message):
+            _make_bounded_mxfp8_config(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        # Explicit kernels select between MXFP8 FlashInfer kernels only.
+        ({"fp8": None, "fp8_param": False}, "with MXFP8 expert weights"),
+        (
+            {"inference_grouped_gemm_backend": "vllm", "expert_model_parallel_size": 1},
+            "requires inference_grouped_gemm_backend='flashinfer'",
+        ),
+        # CUTLASS MXFP8 is validated only for the clamped activation.
+        ({"activation_func_tanh_clamp_scale": None}, "validated only for tanh-clamped"),
+    ],
+)
+def test_flashinfer_moe_kernel_config_rejects_unsupported(overrides, message):
+    kwargs = dict(
+        activation_func_tanh_clamp_scale=16.0,
+        inference_flashinfer_moe_kernel="cutlass",
+        inference_flashinfer_mxfp8_token_capacity=None,
+    )
+    kwargs.update(overrides)
+    with pytest.raises(ValueError, match=message):
+        _make_bounded_mxfp8_config(**kwargs)
+
+
+def test_flashinfer_mxfp8_forward_passes_routed_clamp_limit(monkeypatch):
+    """The routed kernel receives the per-local-expert FP32 ClampedRelu2 scales."""
+    from megatron.core.transformer.moe import experts
+
+    captured = {}
+
+    def routed(hidden, routing_map, probs, fc1, fc2, **kwargs):
+        captured.update(fc1=fc1, **kwargs)
+        return hidden
+
+    monkeypatch.setattr(experts, "HAVE_FLASHINFER", True)
+    monkeypatch.setattr(
+        experts,
+        "ActivationType",
+        SimpleNamespace(ClampedRelu2=SimpleNamespace(value=12)),
+        raising=False,
+    )
+    monkeypatch.setattr(experts, "flashinfer_routed_mxfp8_moe", routed)
+    weight = flashinfer_mxfp8_module.FlashInferRoutedMXFP8Weight(
+        data=torch.empty(2, 128, 128),
+        scale=torch.empty(2, 1),
+        logical_rows=128,
+        logical_cols=128,
+        padded_rows=128,
+        padded_cols=128,
+    )
+    routed_clamp = torch.full((2,), 16.0)
+    grouped_mlp = SimpleNamespace(
+        _uses_mxfp8_weights=True,
+        _nvfp4_weights=None,
+        _fc1_weight=weight,
+        _fc2_weight=weight,
+        _flashinfer_activation_type=experts.ActivationType.ClampedRelu2,
+        _activation_clamp_scale=16.0,
+        _flashinfer_clamp_limit=torch.tensor([16.0]),
+        _flashinfer_routed_clamp_limit=routed_clamp,
+        _flashinfer_mxfp8_token_capacity=None,
+        _nvls_dispatcher=False,
+        num_local_experts=2,
+        ep_group=SimpleNamespace(size=lambda: 2, rank=lambda: 1),
+    )
+    with InferenceMode.active():
+        experts.InferenceGroupedMLP._flashinfer_forward(
+            grouped_mlp,
+            torch.zeros(4, 128, dtype=torch.bfloat16),
+            torch.zeros(4, 2, dtype=torch.int64),
+            torch.zeros(4, 2, dtype=torch.float32),
+        )
+    assert captured["fc1"] is weight
+    assert captured["activation_clamp_limit"] is routed_clamp
+    assert captured["activation_type"] == 12
+    assert captured["num_experts"] == 4 and captured["local_expert_offset"] == 2
+
+
+# ──────────────────────────────────────────────────────────────────────
+# TRT-LLM routed ClampedRelu2 numerics (needs Blackwell and FlashInfer >= 0.7.7rc1)
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _routed_clamped_relu2_available() -> bool:
+    return (
+        _blackwell_or_newer()
+        and flashinfer_mxfp8_module.flashinfer_routed_mxfp8_supports_clamped_relu2()
+    )
+
+
+def _stacked_mxfp8(weights):
+    parts = [MXFP8Tensor.from_bf16(w, backend="triton") for w in weights]
+    return MXFP8Tensor(
+        data=torch.stack([p.data for p in parts]).contiguous(),
+        scale=torch.stack([p.scale for p in parts]).contiguous(),
+        backend="triton",
+        dtype=torch.bfloat16,
+    )
+
+
+def _dequantize(stack):
+    """BF16 values of a canonical MXFP8 stack, from its data bytes and UE8M0 scales."""
+    experts, rows, cols = stack.data.shape
+    out = []
+    for expert in range(experts):
+        exponent = flashinfer_mxfp8_module._unshuffle_cublas_scale(stack.scale[expert], rows, cols)
+        scale = torch.pow(2.0, exponent.float() - 127).repeat_interleave(32, dim=1)
+        out.append(stack.data[expert].float() * scale)
+    return torch.stack(out)
+
+
+def _clamped_moe_reference(x, routing, probs, fc1, fc2, local_expert_offset, clamp):
+    out = torch.zeros(x.shape[0], fc2.shape[1], dtype=torch.float32, device=x.device)
+    for expert in range(fc1.shape[0]):
+        rows, slots = torch.nonzero(routing == local_expert_offset + expert, as_tuple=True)
+        if rows.numel():
+            h = x[rows].float() @ fc1[expert].t()
+            h = (clamp * torch.tanh(torch.relu(h) / clamp)) ** 2
+            out.index_add_(0, rows, (h @ fc2[expert].t()) * probs[rows, slots, None])
+    return out
+
+
+@pytest.mark.skipif(
+    not _routed_clamped_relu2_available(),
+    reason="TRT-LLM routed ClampedRelu2 needs Blackwell and FlashInfer >= 0.7.7rc1",
+)
+@pytest.mark.parametrize("local_expert_offset", [0, 4])
+@pytest.mark.parametrize("tokens", [1, 37, 512])
+def test_flashinfer_routed_clamped_relu2_matches_dequantized_reference(local_expert_offset, tokens):
+    """Clamped routed MXFP8 MoE vs a BF16-dequant reference, with empty experts and padding rows.
+
+    Also checks that padded rows (routed to -1) and tokens routed only to other EP ranks
+    produce exact zeros, and that the kernel agrees with CUTLASS ClampedRelu2 within MXFP8 noise.
+    """
+    from flashinfer.fused_moe.core import ActivationType
+
+    from megatron.core.inference.moe.flashinfer_mxfp8 import (
+        flashinfer_routed_mxfp8_moe,
+        prepare_routed_mxfp8_weights,
+    )
+
+    torch.manual_seed(tokens)
+    num_experts, local_experts, hidden, ffn, topk, clamp = 8, 4, 256, 512, 2, 4.0
+    # Large FC1 weights push many pre-activations past the clamp scale.
+    fc1 = _stacked_mxfp8(
+        (torch.randn(local_experts, ffn, hidden, device="cuda") * (8 / hidden**0.5)).to(
+            torch.bfloat16
+        )
+    )
+    fc2 = _stacked_mxfp8(
+        (torch.randn(local_experts, hidden, ffn, device="cuda") / ffn**0.5).to(torch.bfloat16)
+    )
+    routed = (prepare_routed_mxfp8_weights(fc1), prepare_routed_mxfp8_weights(fc2))
+    cutlass = (prepare_cutlass_mxfp8_weights(fc1), prepare_cutlass_mxfp8_weights(fc2))
+    padded_rows = tokens + 16
+    x = torch.randn(padded_rows, hidden, device="cuda", dtype=torch.bfloat16)
+    # Experts {0, 1, 4, 5} only, so experts 2, 3, 6 and 7 stay empty on either EP rank.
+    candidates = torch.tensor([0, 1, 4, 5], device="cuda")
+    routing = candidates[torch.rand(padded_rows, 4, device="cuda").argsort(dim=1)[:, :topk]]
+    routing[tokens:] = -1
+    # The last real token routes only to the other EP rank's experts.
+    other = 4 - local_expert_offset
+    routing[tokens - 1] = torch.tensor([other, other + 1], device="cuda")
+    probs = torch.rand(padded_rows, topk, device="cuda", dtype=torch.float32) + 0.1
+    limit = torch.full((local_experts,), clamp, dtype=torch.float32, device="cuda")
+
+    def run_routed():
+        return flashinfer_routed_mxfp8_moe(
+            x,
+            routing,
+            probs,
+            *routed,
+            num_experts=num_experts,
+            local_expert_offset=local_expert_offset,
+            activation_type=12,
+            activation_clamp_limit=limit,
+        )
+
+    with torch.no_grad():
+        output = run_routed()
+        cutlass_output = flashinfer_cutlass_mxfp8_moe(
+            x,
+            routing,
+            probs,
+            *cutlass,
+            ep_size=num_experts // local_experts,
+            ep_rank=local_expert_offset // local_experts,
+            activation_type=ActivationType.ClampedRelu2,
+            activation_clamp_limit=torch.full((1,), clamp, dtype=torch.float32, device="cuda"),
+        )
+        assert torch.equal(
+            run_routed(), output
+        ), "routed ClampedRelu2 is not run-to-run deterministic"
+    reference = _clamped_moe_reference(
+        x, routing, probs, _dequantize(fc1), _dequantize(fc2), local_expert_offset, clamp
+    )
+
+    assert torch.count_nonzero(output[tokens - 1 :]) == 0
+    assert torch.count_nonzero(cutlass_output[tokens - 1 :]) == 0
+    valid = slice(0, tokens - 1)
+    for name, actual in (("trtllm", output), ("cutlass", cutlass_output)):
+        if tokens == 1:
+            break
+        difference = actual[valid].float() - reference[valid]
+        relative_l2 = torch.linalg.vector_norm(difference) / torch.linalg.vector_norm(
+            reference[valid]
+        )
+        cosine = F.cosine_similarity(
+            actual[valid].float().flatten(), reference[valid].flatten(), dim=0
+        )
+        # Input MXFP8 quantization and requantization of the activated FC1 output dominate.
+        assert relative_l2 < 0.06, (name, relative_l2.item())
+        assert cosine > 0.998, (name, cosine.item())
+
+
+@pytest.mark.skipif(
+    not _routed_clamped_relu2_available(),
+    reason="TRT-LLM routed ClampedRelu2 needs Blackwell and FlashInfer >= 0.7.7rc1",
+)
+def test_flashinfer_routed_clamped_relu2_is_batch_invariant():
+    """A token's routed ClampedRelu2 output must not depend on its batch or row position."""
+    from megatron.core.inference.moe.flashinfer_mxfp8 import (
+        flashinfer_routed_mxfp8_moe,
+        prepare_routed_mxfp8_weights,
+    )
+
+    torch.manual_seed(5)
+    hidden, ffn, local_experts = 256, 256, 4
+    fc1 = prepare_routed_mxfp8_weights(
+        _stacked_mxfp8(
+            (torch.randn(local_experts, ffn, hidden, device="cuda") / 4).to(torch.bfloat16)
+        )
+    )
+    fc2 = prepare_routed_mxfp8_weights(
+        _stacked_mxfp8(
+            (torch.randn(local_experts, hidden, ffn, device="cuda") / 16).to(torch.bfloat16)
+        )
+    )
+    limit = torch.full((local_experts,), 2.0, dtype=torch.float32, device="cuda")
+    target = torch.randn(hidden, device="cuda", dtype=torch.bfloat16)
+
+    def run(tokens, row):
+        x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+        routing = torch.randint(0, 8, (tokens, 2), device="cuda")
+        probs = torch.rand(tokens, 2, device="cuda", dtype=torch.float32)
+        x[row], routing[row], probs[row] = target, torch.tensor([1, 6], device="cuda"), 0.5
+        return flashinfer_routed_mxfp8_moe(
+            x,
+            routing,
+            probs,
+            fc1,
+            fc2,
+            num_experts=8,
+            local_expert_offset=0,
+            activation_type=12,
+            activation_clamp_limit=limit,
+        )[row]
+
+    with torch.no_grad():
+        assert torch.equal(run(1, 0), run(700, 311))

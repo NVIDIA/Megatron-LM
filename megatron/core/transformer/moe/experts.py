@@ -104,14 +104,15 @@ from megatron.core.inference.moe import ActivationType as McoreActivationType
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, mcore_fused_moe, vllm_fused_moe
 from megatron.core.inference.moe.flashinfer_mxfp8 import (
     FlashInferCutlassMXFP8Weight,
+    FlashInferMoEKernel,
     FlashInferRoutedMXFP8Weight,
     attach_routed_mxfp8_writeback,
     flashinfer_cutlass_mxfp8_moe,
     flashinfer_routed_mxfp8_moe,
     prepare_cutlass_mxfp8_weights,
     prepare_routed_mxfp8_weights,
-    require_flashinfer_cutlass_mxfp8,
-    require_flashinfer_routed_mxfp8,
+    require_flashinfer_mxfp8_kernel,
+    resolve_flashinfer_mxfp8_kernel,
 )
 from megatron.core.inference.moe.flashinfer_nvfp4 import (
     flashinfer_routed_nvfp4_moe,
@@ -1442,8 +1443,9 @@ class InferenceGroupedMLP(TEGroupedMLP):
     Inherits from TEGroupedMLP to reuse weight initialization and checkpoint compatibility.
     Supports three forward paths:
     - Training: delegates to parent TEGroupedMLP
-    - Inference + FlashInfer: CUTLASS fused MoE for BF16 and tanh-clamped MXFP8,
-      routed block-scale MoE for other MXFP8 activations and per-token NVFP4
+    - Inference + FlashInfer: CUTLASS fused MoE for BF16; for MXFP8 the kernel chosen
+      by inference_flashinfer_moe_kernel (CUTLASS or TRT-LLM routed block-scale MoE);
+      routed per-token NVFP4
     - Inference + torch: torch.nn.functional.grouped_mm with GPU-resident cumsum offsets
     - Inference + vLLM: Triton fused MoE for BF16, MCore scaled grouped GEMM for MXFP8
     """
@@ -1489,6 +1491,9 @@ class InferenceGroupedMLP(TEGroupedMLP):
         # A registered floating-point buffer would be cast by Module.bfloat16(),
         # violating FlashInfer's FP32 ABI. Keep this graph-stable tensor unregistered.
         self._flashinfer_clamp_limit = None
+        # TRT-LLM routed ClampedRelu2 takes one FP32 scale per local expert.
+        self._flashinfer_routed_clamp_limit = None
+        self._flashinfer_moe_kernel = config.inference_flashinfer_moe_kernel
         self._nvls_dispatcher = config.inference_moe_token_dispatcher_type == 'nvls'
         self._flashinfer_mxfp8_token_capacity = config.inference_flashinfer_mxfp8_token_capacity
 
@@ -1501,6 +1506,12 @@ class InferenceGroupedMLP(TEGroupedMLP):
         ):
             self._flashinfer_clamp_limit = torch.full(
                 (1,), self._activation_clamp_scale, dtype=torch.float32, device=device
+            )
+            self._flashinfer_routed_clamp_limit = torch.full(
+                (self.num_local_experts,),
+                self._activation_clamp_scale,
+                dtype=torch.float32,
+                device=device,
             )
 
     def _resolve_flashinfer_activation_type(self):
@@ -1625,12 +1636,15 @@ class InferenceGroupedMLP(TEGroupedMLP):
         use_flashinfer = (
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
         )
-        use_flashinfer_cutlass = use_flashinfer and self._activation_clamp_scale is not None
+        use_flashinfer_cutlass = False
+        if use_flashinfer:
+            clamped = self._activation_clamp_scale is not None
+            require_flashinfer_mxfp8_kernel(self._flashinfer_moe_kernel, clamped)
+            use_flashinfer_cutlass = (
+                resolve_flashinfer_mxfp8_kernel(self._flashinfer_moe_kernel, clamped)
+                == FlashInferMoEKernel.CUTLASS
+            )
         backend = resolve_mxfp8_backend(self.inference_grouped_gemm_backend)
-        if use_flashinfer_cutlass:
-            require_flashinfer_cutlass_mxfp8()
-        elif use_flashinfer:
-            require_flashinfer_routed_mxfp8()
         for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
             linear = getattr(self, linear_name)
             stacked_weight = self._stack_mxfp8_linear_weight(linear_name, backend)
@@ -1864,6 +1878,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     out=out,
                     token_capacity=self._flashinfer_mxfp8_token_capacity,
                     use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+                    activation_clamp_limit=self._flashinfer_routed_clamp_limit,
                 )
             return output, None
         if self._nvfp4_weights is not None:

@@ -91,13 +91,17 @@ def test_expert_weight_build_protects_source_storage(precision, monkeypatch):
     assert len(recorded) == len(sources)
 
 
-@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+@pytest.mark.parametrize(
+    ("precision", "kernel"), [("bf16", "cutlass"), ("mxfp8", "cutlass"), ("mxfp8", "trtllm")]
+)
 @pytest.mark.parametrize("ep_rank", [0, 1])
-def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
+def test_flashinfer_clamped_relu2_replays(precision, kernel, ep_rank):
     """Replay the MCore adapter, including graph capture and local-EP expert offsets.
 
-    Top-k=1 avoids the fused finalize atomic top-k reduction: this test does not
-    claim determinism for the default multi-expert atomic reduction.
+    Top-k=1 avoids the CUTLASS fused finalize atomic top-k reduction: this test does not
+    claim determinism for the default multi-expert atomic reduction. The TRT-LLM routed
+    kernel (inference_flashinfer_moe_kernel 'trtllm', or 'auto' with FlashInfer >= 0.7.7rc1) runs the same
+    side-stream graph replay, which validates it under Shortcut MoE overlap.
     """
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("ClampedRelu2 requires SM10x")
@@ -108,6 +112,13 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
         inspect.signature(fi.cutlass_fused_moe).parameters
     ):
         pytest.skip("requires FlashInfer #5696")
+    from megatron.core.inference.moe.flashinfer_mxfp8 import (
+        flashinfer_routed_mxfp8_supports_clamped_relu2,
+        prepare_routed_mxfp8_weights,
+    )
+
+    if kernel == "trtllm" and not flashinfer_routed_mxfp8_supports_clamped_relu2():
+        pytest.skip("requires FlashInfer >= 0.7.7rc1 (#7496) routed ClampedRelu2")
 
     from megatron.core.inference.moe.flashinfer_mxfp8 import prepare_cutlass_mxfp8_weights
     from megatron.core.inference.moe.fused_moe import ActivationType as MCoreActivationType
@@ -136,9 +147,12 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
                 dtype=torch.bfloat16,
             )
         canonical_weights.append(weights)
-        execution_weights.append(
-            prepare_cutlass_mxfp8_weights(weights) if precision == "mxfp8" else weights
-        )
+        if precision == "bf16":
+            execution_weights.append(weights)
+        elif kernel == "trtllm":
+            execution_weights.append(prepare_routed_mxfp8_weights(weights))
+        else:
+            execution_weights.append(prepare_cutlass_mxfp8_weights(weights))
     clamp_scale = 0.5
     module = SimpleNamespace(
         _uses_mxfp8_weights=precision == "mxfp8",
@@ -148,6 +162,11 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
         _flashinfer_activation_type=ActivationType.ClampedRelu2,
         _activation_clamp_scale=clamp_scale,
         _flashinfer_clamp_limit=torch.full((1,), clamp_scale, device="cuda", dtype=torch.float32),
+        _flashinfer_routed_clamp_limit=torch.full(
+            (local_experts,), clamp_scale, device="cuda", dtype=torch.float32
+        ),
+        _flashinfer_mxfp8_token_capacity=None,
+        num_local_experts=local_experts,
         _nvls_dispatcher=False,
         ep_group=SimpleNamespace(size=lambda: 2, rank=lambda: ep_rank),
     )
@@ -190,7 +209,7 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
     assert expected.dtype == torch.bfloat16
     torch.testing.assert_close(expected.float(), reference.float(), rtol=rtol, atol=atol)
     assert error_l2 <= relative_l2
-    assert_replays_bit_exact(run, (x,), backward=False, what=f"clamped_relu2_{precision}")
+    assert_replays_bit_exact(run, (x,), backward=False, what=f"clamped_relu2_{precision}_{kernel}")
 
     # Exercise the shortcut stream fork/join inside the existing graph replay test.
     side = torch.cuda.Stream()
@@ -206,7 +225,9 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
         graph.replay()
         return captured
 
-    assert_replays_bit_exact(replay, (), backward=False, what=f"clamped_relu2_graph_{precision}")
+    assert_replays_bit_exact(
+        replay, (), backward=False, what=f"clamped_relu2_graph_{precision}_{kernel}"
+    )
     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 

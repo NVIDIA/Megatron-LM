@@ -1197,14 +1197,21 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/inference/quantization/utils.py",
             "megatron/core/inference/moe/flashinfer_mxfp8.py",
         ),
-        tests=(K + "test_inference_kernels.py",),
+        tests=(
+            K + "test_inference_kernels.py",
+            "tests/unit_tests/inference/test_flashinfer_mxfp8.py",
+        ),
         kind="dispatch",
         training_path=False,
         notes="MXFP8Tensor dispatches the Megatron quantize kernel (replayed: "
         "test_mxfp8_quantize_replays) or FlashInfer mxfp8_quantize / mm_mxfp8 / fused MoE, which need "
-        "flashinfer on Blackwell. The clamped CUTLASS BF16/MXFP8 adapters are replayed "
-        "by test_flashinfer_clamped_relu2_replays with top-k=1, including CUDA graphs; "
-        "the default atomic top-k finalize and routed backend are not covered by that test.",
+        "flashinfer on Blackwell. The clamped CUTLASS BF16/MXFP8 adapters and the TRT-LLM "
+        "routed MXFP8 ClampedRelu2 adapter (FlashInfer >= 0.7.7rc1; inference_flashinfer_moe_kernel "
+        "'trtllm', or 'auto') are replayed by "
+        "test_flashinfer_clamped_relu2_replays with top-k=1, including side-stream CUDA graphs; "
+        "the default CUTLASS atomic top-k finalize is not covered by that test. The routed "
+        "ClampedRelu2 kernel is checked batch invariant and run-to-run deterministic at top-k=2 in "
+        "tests/unit_tests/inference/test_flashinfer_mxfp8.py.",
     ),
     KernelEntry(
         name="inference_flashinfer_nvfp4_moe",

@@ -677,8 +677,15 @@ def test_shortcut_overlap_model_validation():
             else:
                 config.validate_shortcut_moe_model(candidate)
                 if mxfp8:
+                    # Every clamped FlashInfer MXFP8 kernel selection may overlap.
+                    for moe_kernel in ("auto", "cutlass", "trtllm"):
+                        config.validate_shortcut_moe_model(
+                            dataclasses.replace(
+                                candidate, inference_flashinfer_moe_kernel=moe_kernel
+                            )
+                        )
                     candidate.activation_func_tanh_clamp_scale = None
-                    with pytest.raises(ValueError, match="routed path is not yet validated"):
+                    with pytest.raises(ValueError, match="unclamped routed path is not yet"):
                         config.validate_shortcut_moe_model(candidate)
     # Non-MXFP8 FP8 recipes stay rejected, even with FlashInfer experts.
     for backend in ("vllm", "flashinfer"):

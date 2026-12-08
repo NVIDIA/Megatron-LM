@@ -967,9 +967,11 @@ class InferenceConfig:
                 "testing, not performance. Other FP8 recipes require further testing."
             )
         if model_config.fp8 and model_config.activation_func_tanh_clamp_scale is None:
+            # Both clamped kernels (CUTLASS and the TRT-LLM routed ClampedRelu2) are
+            # validated under overlap; the unclamped routed MXFP8 configuration is not.
             raise ValueError(
-                "MXFP8 shortcut overlap requires activation_func_tanh_clamp_scale "
-                "for FlashInfer CUTLASS; the routed path is not yet validated."
+                "MXFP8 shortcut overlap requires activation_func_tanh_clamp_scale; "
+                "the unclamped routed path is not yet validated."
             )
         if model_config.context_parallel_size != 1:
             raise ValueError("inference_shortcut_moe_overlap requires CP=1")

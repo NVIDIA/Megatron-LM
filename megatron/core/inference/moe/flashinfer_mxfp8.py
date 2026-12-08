@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import enum
 import logging
 from dataclasses import dataclass, replace
 
 import torch
 import torch.nn.functional as F
+from packaging.version import InvalidVersion, Version
 
 try:
     from flashinfer import mxfp8_quantize
@@ -38,6 +40,76 @@ from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 
 logger = logging.getLogger(__name__)
 _LOGGED_TOKEN_POLICIES: set[tuple[str, int, int]] = set()
+
+# First FlashInfer release whose TRT-LLM routed MXFP8 MoE fuses ClampedRelu2
+# (FlashInfer PR #7496, per-local-expert gemm1_clamp_limit).
+ROUTED_CLAMPED_RELU2_MIN_FLASHINFER_VERSION = Version("0.7.7rc1")
+
+
+class FlashInferMoEKernel(str, enum.Enum):
+    """MXFP8 MoE kernel selection for inference_grouped_gemm_backend='flashinfer'.
+
+    The string values match the ``inference_flashinfer_moe_kernel`` config field.
+    """
+
+    AUTO = "auto"
+    CUTLASS = "cutlass"
+    TRTLLM = "trtllm"
+
+
+def flashinfer_routed_mxfp8_supports_clamped_relu2() -> bool:
+    """Whether the installed FlashInfer TRT-LLM routed MXFP8 MoE fuses ClampedRelu2.
+
+    Detected from the release version, or, for source builds that carry a local
+    version, from the ClampedRelu2 validator the feature added.
+    """
+    if not HAVE_FLASHINFER_ROUTED_MXFP8:
+        return False
+    import flashinfer
+    import flashinfer.fused_moe.core as fused_moe_core
+    from flashinfer.fused_moe.core import ActivationType
+
+    if not hasattr(ActivationType, "ClampedRelu2"):
+        return False
+    try:
+        if Version(flashinfer.__version__) >= ROUTED_CLAMPED_RELU2_MIN_FLASHINFER_VERSION:
+            return True
+    except (InvalidVersion, TypeError):
+        pass
+    return hasattr(fused_moe_core, "_validate_clamped_relu2_params")
+
+
+def resolve_flashinfer_mxfp8_kernel(
+    moe_kernel: str | FlashInferMoEKernel, clamped: bool
+) -> FlashInferMoEKernel:
+    """Resolve the MXFP8 MoE kernel an expert layer runs: CUTLASS or TRT-LLM routed.
+
+    ``auto`` selects TRT-LLM routed, except for tanh-clamped squared ReLU when the
+    installed FlashInfer's routed kernel cannot fuse ClampedRelu2 (before 0.7.7rc1);
+    those layers keep CUTLASS.
+    """
+    moe_kernel = FlashInferMoEKernel(moe_kernel)
+    if moe_kernel != FlashInferMoEKernel.AUTO:
+        return moe_kernel
+    if clamped and not flashinfer_routed_mxfp8_supports_clamped_relu2():
+        return FlashInferMoEKernel.CUTLASS
+    return FlashInferMoEKernel.TRTLLM
+
+
+def require_flashinfer_mxfp8_kernel(moe_kernel: str | FlashInferMoEKernel, clamped: bool) -> None:
+    """Raise an error when the selected MXFP8 MoE kernel is unavailable."""
+    if resolve_flashinfer_mxfp8_kernel(moe_kernel, clamped) == FlashInferMoEKernel.CUTLASS:
+        require_flashinfer_cutlass_mxfp8()
+        return
+    require_flashinfer_routed_mxfp8()
+    if clamped and not flashinfer_routed_mxfp8_supports_clamped_relu2():
+        raise RuntimeError(
+            "inference_flashinfer_moe_kernel='trtllm' runs tanh-clamped squared ReLU on "
+            "FlashInfer's TRT-LLM routed MXFP8 MoE, which requires flashinfer-python >= "
+            f"{ROUTED_CLAMPED_RELU2_MIN_FLASHINFER_VERSION} (ClampedRelu2 with "
+            "gemm1_clamp_limit). Upgrade FlashInfer or use "
+            "inference_flashinfer_moe_kernel='cutlass' or 'auto'."
+        )
 
 
 def require_flashinfer_cutlass_mxfp8() -> None:
@@ -481,9 +553,19 @@ def flashinfer_routed_mxfp8_moe_prequantized(
     local_expert_offset: int,
     top_k: int,
     activation_type: int,
+    activation_clamp_limit: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Launch routed MXFP8 MoE with prequantized input and packed routing."""
+    """Launch routed MXFP8 MoE with prequantized input and packed routing.
+
+    activation_clamp_limit: for ClampedRelu2, a [local_experts] FP32 tensor of tanh
+    clamp scales (FlashInfer's gemm1_clamp_limit); None otherwise.
+    """
     require_flashinfer_routed_mxfp8()
+    # Pass the keyword only when set, so FlashInfer releases without ClampedRelu2
+    # routed support keep their exact call signature.
+    clamp_kwargs = (
+        {"gemm1_clamp_limit": activation_clamp_limit} if activation_clamp_limit is not None else {}
+    )
     output = trtllm_fp8_block_scale_routed_moe(
         topk_ids=packed_routing,
         routing_bias=None,
@@ -510,6 +592,7 @@ def flashinfer_routed_mxfp8_moe_prequantized(
         tune_max_num_tokens=max(quantized_hidden.shape[0], 128),
         fp8_quantization_type=Fp8QuantizationType.MxFp8,
         activation_type=activation_type,
+        **clamp_kwargs,
     )
     return _unwrap_output(output)[:, : fc2_weight.logical_rows]
 
@@ -527,6 +610,7 @@ def flashinfer_routed_mxfp8_moe(
     out: torch.Tensor | None = None,
     token_capacity: int | None = None,
     use_bounded_rows: bool = False,
+    activation_clamp_limit: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the FlashInfer TRT-LLM routed MXFP8 MoE kernel.
 
@@ -586,6 +670,7 @@ def flashinfer_routed_mxfp8_moe(
         local_expert_offset=local_expert_offset,
         top_k=selected_routing_map.shape[1],
         activation_type=activation_type,
+        activation_clamp_limit=activation_clamp_limit,
     )
 
     if out is not None:
