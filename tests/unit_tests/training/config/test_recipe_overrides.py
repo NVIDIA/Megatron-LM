@@ -131,8 +131,9 @@ def test_invalid_override_cannot_create_phantom_fields(run_config, override):
 
 
 def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_config, monkeypatch):
+    from examples.bridge.recipes import run_recipe
+    from megatron.core import parallel_state
     from megatron.training import api
-    from scripts import run_recipe
 
     def fail_training(*args, **kwargs):
         raise RuntimeError("rank-local dataset failure")
@@ -142,10 +143,32 @@ def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_con
 
     monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
     monkeypatch.setattr(api, "pretrain", fail_training)
+    monkeypatch.setattr(parallel_state, "destroy_model_parallel", fail_teardown)
     monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
     monkeypatch.setattr("torch.distributed.destroy_process_group", fail_teardown)
     with pytest.raises(RuntimeError, match="rank-local dataset failure"):
         run_recipe.main(["--recipe", "test:recipe", "--forward-step", "test:step"])
+
+
+def test_successful_run_releases_model_parallel_state_before_process_group(run_config, monkeypatch):
+    from examples.bridge.recipes import run_recipe
+    from megatron.core import parallel_state
+    from megatron.training import api
+
+    calls = []
+    monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
+    monkeypatch.setattr(api, "pretrain", lambda *args, **kwargs: calls.append("pretrain"))
+    # Model-parallel teardown finalizes NCCL EP, which borrows a communicator that
+    # destroying the process group first would leave dangling, hanging the exit.
+    monkeypatch.setattr(
+        parallel_state, "destroy_model_parallel", lambda: calls.append("model parallel")
+    )
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+    monkeypatch.setattr(
+        "torch.distributed.destroy_process_group", lambda: calls.append("process group")
+    )
+    run_recipe.main(["--recipe", "test:recipe", "--forward-step", "test:step"])
+    assert calls == ["pretrain", "model parallel", "process group"]
 
 
 @pytest.mark.parametrize(
@@ -176,7 +199,7 @@ def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_con
     ],
 )
 def test_default_forward_step_follows_the_model_config(config_class, fields, step):
-    from scripts import run_recipe
+    from examples.bridge.recipes import run_recipe
 
     module, _, name = config_class.partition(":")
     cls = getattr(importlib.import_module(module), name)
@@ -188,8 +211,8 @@ def test_default_forward_step_follows_the_model_config(config_class, fields, ste
 
 
 def test_vision_must_be_a_whole_word_of_a_field_name():
+    from examples.bridge.recipes import run_recipe
     from megatron.training.models.gpt import GPTModelConfig
-    from scripts import run_recipe
 
     @dataclasses.dataclass(kw_only=True)
     class RevisionedConfig(GPTModelConfig):
@@ -204,8 +227,8 @@ def test_vision_must_be_a_whole_word_of_a_field_name():
 def test_merged_llama_recipe_defaults_to_the_text_step(monkeypatch):
     from transformers import LlamaConfig
 
+    from examples.bridge.recipes import run_recipe
     from megatron.bridge.recipes.llama import llama3_8b_pretrain_config
-    from scripts import run_recipe
 
     monkeypatch.setattr(
         "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry",
@@ -217,8 +240,8 @@ def test_merged_llama_recipe_defaults_to_the_text_step(monkeypatch):
 
 
 def test_explicit_forward_step_overrides_the_default(run_config, monkeypatch):
+    from examples.bridge.recipes import run_recipe
     from megatron.training import api
-    from scripts import run_recipe
 
     loaded = []
 
@@ -234,9 +257,9 @@ def test_explicit_forward_step_overrides_the_default(run_config, monkeypatch):
 
 
 def test_run_recipe_launches_converter_configs_with_the_text_step(run_config, monkeypatch):
+    from examples.bridge.recipes import run_recipe
     from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
     from megatron.training import api
-    from scripts import run_recipe
 
     transformer = BridgeGPTModelConfig.transformer_config_class(
         num_layers=2, hidden_size=32, num_attention_heads=4
