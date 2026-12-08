@@ -6,6 +6,8 @@ DistributedOptimizer uses ParamNormPlan to bind and apply constraints.
 get_megatron_optimizer uses ParamNormCheck to validate setup across ranks.
 """
 
+import logging
+import math
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
@@ -19,13 +21,15 @@ from torch.distributed.tensor import Placement, Replicate, Shard
 from .. import tensor_parallel
 from ..fp8_utils import is_grouped_tensor
 
+logger = logging.getLogger(__name__)
+
 
 class ParamNormRule(ABC):
-    """Map each complete vector's L2 norm to the scale applied to that vector."""
+    """Map each complete vector's L2 norm deterministically to its scale without collectives."""
 
     @abstractmethod
     def validation_key(self) -> tuple:
-        """Return the settings that peers sharing a vector must agree on."""
+        """Return a tuple of rank-stable settings (None, bool, int, float or str)."""
 
     @abstractmethod
     def multipliers(self, norms: torch.Tensor) -> torch.Tensor:
@@ -66,6 +70,8 @@ class EmbeddingMinNorm(ParamNormRule):
 
     def validation_key(self) -> tuple:
         """Only the threshold changes the multipliers."""
+        if not math.isfinite(self.threshold) or self.threshold <= 0:
+            raise ValueError("EmbeddingMinNorm requires a finite positive threshold")
         return (self.threshold,)
 
     def multipliers(self, norms: torch.Tensor) -> torch.Tensor:
@@ -81,11 +87,7 @@ class EmbeddingMinNorm(ParamNormRule):
 
 @dataclass(frozen=True, eq=False)
 class ParamNormConstraint:
-    """Declare which vectors of a parameter a rule normalizes.
-
-    With ``vector_axis="rows"`` each matrix row is one vector. Every axis needs an entry in
-    ``_NORM_LAYOUT_BY_VECTOR_AXIS``; only rows are implemented.
-    """
+    """Apply a rule to each logical row of a parameter."""
 
     parameter: torch.nn.Parameter
     rule: ParamNormRule
@@ -100,16 +102,27 @@ class ParamNormConstraint:
     def validation_key(self) -> tuple:
         """Identify the vector axis, rule type and rule settings."""
         rule_type = type(self.rule)
-        return (
-            self.vector_axis,
-            rule_type.__module__,
-            rule_type.__qualname__,
-            self.rule.validation_key(),
-        )
+        settings = self.rule.validation_key()
+        # These keys enter an object collective. Reject unsafe keys while local errors can
+        # still be exchanged, before any peer tries to pickle or compare them.
+        if type(settings) is not tuple or any(
+            type(value) not in (type(None), bool, int, float, str)
+            or (type(value) is float and math.isnan(value))
+            for value in settings
+        ):
+            raise ValueError(
+                f"{rule_type.__qualname__}.validation_key() must return a tuple of "
+                "None, bool, int, non-NaN float or str settings"
+            )
+        return self.vector_axis, rule_type.__module__, rule_type.__qualname__, settings
 
 
 class ParamNormRecipe(ABC):
-    """Select the parameters, vector axes and rules for a model chunk."""
+    """Select trainable parameters, vector axes and rules deterministically without collectives.
+
+    The optimizer builder calls an explicit recipe once per caller-supplied model chunk.
+    Declarations sharing a parameter must agree on its vector axis, rule type and settings.
+    """
 
     @abstractmethod
     def __call__(self, model_chunk: torch.nn.Module) -> Iterable[ParamNormConstraint]:
@@ -142,7 +155,7 @@ def get_param_norm_recipe(config) -> ParamNormRecipe | None:
 
 def _collect_param_norm_constraints(
     model_chunks: Sequence[torch.nn.Module],
-    recipe: ParamNormRecipe,
+    recipe: Callable[[torch.nn.Module], Iterable[ParamNormConstraint]],
     params: Sequence[torch.nn.Parameter] | None = None,
 ) -> list[ParamNormConstraint]:
     """Evaluate the recipe, then name, deduplicate and sort its declarations by name.
@@ -275,9 +288,10 @@ class _ParamNormPlanEntry:
     """A constraint bound to this rank's mapping, its reusable FP32 sums and its groups.
 
     ``reduction_groups`` hold parts of the same vectors and are reduced in order, starting
-    with the optimizer's DP shard group. ``replica_groups`` hold copies of these vectors and
-    ``partition_groups`` hold the parameter's other vectors. Setup compares peers in all of
-    them; metrics come from rank 0 of the reduction and replica groups.
+    with the optimizer's DP shard group when it has more than one rank. ``replica_groups``
+    hold copies of these vectors and ``partition_groups`` hold the parameter's other vectors.
+    Setup compares peers in all three roles. Rank 0 of the reduction and replica groups reports
+    metrics.
     """
 
     constraint: ParamNormConstraint
@@ -314,15 +328,14 @@ class ParamNormPlan:
     @classmethod
     def build(
         cls,
-        recipe: ParamNormRecipe,
+        constraints: Sequence[ParamNormConstraint],
         model_chunks: Sequence[torch.nn.Module],
-        params: Sequence[torch.nn.Parameter],
         *,
         local_range: Callable[[torch.nn.Parameter], tuple[int, int]],
         data_parallel_group: torch.distributed.ProcessGroup,
         report_metrics: bool,
     ) -> "ParamNormPlan":
-        """Bind the recipe to the optimizer's parameters in name order.
+        """Bind the named constraints selected for this optimizer in reduction order.
 
         When the optimizer reports metrics, each embedding partition contributes once, from
         rank zero of its reduction and replica groups. Tied copies marked ``shared`` skip reporting.
@@ -330,22 +343,23 @@ class ParamNormPlan:
         chunk_of = {p: chunk for chunk in reversed(model_chunks) for p in chunk.parameters()}
         entries = []
         stats = EmbeddingMinNormStats()
-        for constraint in _collect_param_norm_constraints(model_chunks, recipe, params):
+        for constraint in constraints:
             entry = _bind_param_norm_constraint(
                 constraint,
                 chunk=chunk_of.get(constraint.parameter, model_chunks[0]),
                 local_range=local_range,
                 data_parallel_group=data_parallel_group,
             )
-            if (
-                report_metrics
-                and isinstance(constraint.rule, EmbeddingMinNorm)
-                and not getattr(constraint.parameter, "shared", False)
-                and all(
-                    group.rank() == 0 for group in entry.reduction_groups + entry.replica_groups
+            rule = constraint.rule
+            # Custom rules own their constructor and state. Only the embedding floor uses the
+            # plan's interval counters, with one reporter for each logical vector partition.
+            if type(rule) is EmbeddingMinNorm:
+                reports = (
+                    report_metrics
+                    and not getattr(constraint.parameter, "shared", False)
+                    and all(g.rank() == 0 for g in entry.reduction_groups + entry.replica_groups)
                 )
-            ):
-                rule = replace(constraint.rule, stats=stats)
+                rule = replace(rule, stats=stats if reports else None)
                 entry = replace(entry, constraint=replace(constraint, rule=rule))
             entries.append(entry)
         return cls(tuple(entries), _stats=stats)
@@ -405,12 +419,14 @@ def _model_parallel_placements(parameter: torch.nn.Parameter, chunk, name: str) 
         partition_dim = getattr(parameter, "partition_dim", None)
         if partition_dim not in (0, 1):
             raise ValueError(f"A TP-sharded matrix must have partition_dim 0 or 1: {name}")
-        tp = Shard(partition_dim)
+        if tp_group is not None and tp_group.size() > 1:
+            tp = Shard(partition_dim)
     if getattr(parameter, "is_gtp_weight_remat", False):
         # Weight rematerialization shards dimension 0 of the TP-local weight.
-        gtp, gtp_group = Shard(0), getattr(parameter, "group", None)
+        gtp_group = getattr(parameter, "group", None)
         if gtp_group is None:
             raise ValueError(f"Missing gtp_remat group of the GTP-sharded weight {name}")
+        gtp = Shard(0)
     else:
         gtp, gtp_group = Replicate(), getattr(chunk, "gtp_remat_group", None)
         if gtp_group is None and chunk.config.gtp_weight_remat_size > 1:
@@ -453,10 +469,10 @@ def _bind_param_norm_constraint(
             f"Parameter norm layout for {name} is not implemented: "
             f"vector_axis={constraint.vector_axis!r}, {described}"
         )
-    # ParamNormPlan.apply_() reduces over DP first, then any TP or GTP group assigned the
-    # "reduction" role below. For complete rows, TP and GTP are replicas or partitions,
-    # so only DP combines the row sums.
-    groups = {"reduction": [data_parallel_group], "replica": [], "partition": []}
+    # Apply in DP, TP, GTP order. Only axes that split a vector contribute to its norm.
+    groups = {"reduction": [], "replica": [], "partition": []}
+    if data_parallel_group.size() > 1:
+        groups["reduction"].append(data_parallel_group)
     for _, placement, group in placements:
         if group is not None and group.size() > 1:
             groups[layout.placement_roles[placement]].append(group)
@@ -491,6 +507,8 @@ _ERROR_TYPES = (ValueError, TypeError, NotImplementedError, RuntimeError)
 class ParamNormCheck:
     """One coordinated setup check per ``get_megatron_optimizer`` call.
 
+    The first parameter-group exchange collects declarations across all caller chunks. Each
+    optimizer binds its subset, and validation compares the same declarations across owners.
     The factory calls ``require_distributed_optimizer`` for parameter groups assigned to other
     optimizers and ``record_distributed_optimizer`` for each distributed optimizer it builds.
     All construction peers (``process_group``) enter the same collectives. ``_get_param_groups``
@@ -509,45 +527,59 @@ class ParamNormCheck:
     Vocabulary partitions hold distinct rows and are compared within the construction group.
     """
 
-    def __init__(self, model_chunks, config, pg_collection, process_group) -> None:
+    def __init__(
+        self, model_chunks, config, pg_collection, process_group, *, param_norm_recipe=None
+    ) -> None:
         self.model_chunks = model_chunks
-        self.recipe = get_param_norm_recipe(config)
+        self._explicit = param_norm_recipe is not None
+        self.recipe = param_norm_recipe if self._explicit else get_param_norm_recipe(config)
+        self._constraints: list[ParamNormConstraint] | None = [] if self.recipe is None else None
         self.pg_collection = pg_collection
         self.process_group = process_group
         self.required = False
         self.error: tuple[type, str] | None = None
         self._cause: Exception | None = None
         self._optimizer_records = []
+        if self._explicit and config.embedding_min_norm is not None:
+            self.record_error(
+                ValueError("param_norm_recipe and embedding_min_norm cannot both be set")
+            )
+        elif self.recipe is not None and config.optimizer_cuda_graph:
+            self.record_error(
+                ValueError("A parameter norm recipe does not support optimizer_cuda_graph")
+            )
+
+    def constraints_for(self, params: Iterable[torch.nn.Parameter]) -> list[ParamNormConstraint]:
+        """Filter the cached declarations in their canonical order by parameter identity."""
+        assert self._constraints is not None
+        owned = set(params)
+        return [c for c in self._constraints if c.parameter in owned]
 
     @staticmethod
-    def _unsupported_owner_error(model_chunks, recipe, param_groups, owner) -> ValueError | None:
-        if recipe is None:
-            return None
-        params = [param for group in param_groups for param in group["params"]]
-        selected = _collect_param_norm_constraints(model_chunks, recipe, params)
-        if not selected:
-            return None
-        return ValueError(
-            "embedding_min_norm requires the distributed optimizer, but "
-            f"{selected[0].name} is optimized by {owner}"
-        )
+    def _unsupported_owner_error(selected, owner) -> ValueError | None:
+        if selected:
+            return ValueError(
+                "A parameter norm recipe requires the distributed optimizer, but "
+                f"{selected[0].name} is optimized by {owner}"
+            )
+        return None
 
     @staticmethod
     def owner_error(config, model_chunks, param_groups, owner: str) -> ValueError | None:
         """Return a direct caller's local ownership error without using a process group."""
-        return ParamNormCheck._unsupported_owner_error(
-            model_chunks, get_param_norm_recipe(config), param_groups, owner
-        )
+        recipe = get_param_norm_recipe(config)
+        if recipe is None:
+            return None
+        params = [p for group in param_groups for p in group["params"]]
+        selected = _collect_param_norm_constraints(model_chunks, recipe, params)
+        return ParamNormCheck._unsupported_owner_error(selected, owner)
 
     def require_distributed_optimizer(self, param_groups, owner: str) -> None:
-        """Record an ownership or recipe error for all construction peers to raise together."""
-        try:
-            error = self._unsupported_owner_error(
-                self.model_chunks, self.recipe, param_groups, owner
-            )
-        except Exception as cause:  # A rank can also fail while collecting its declarations.
-            error = cause
-        if error is not None:
+        """Record a selection assigned to an unsupported optimizer on this rank."""
+        if self.recipe is None:
+            return
+        selected = self.constraints_for(p for group in param_groups for p in group["params"])
+        if (error := self._unsupported_owner_error(selected, owner)) is not None:
             self.record_error(error)
 
     def record_error(self, error: Exception) -> None:
@@ -564,35 +596,55 @@ class ParamNormCheck:
         self._optimizer_records.append((plan, data_parallel_group, stub))
 
     def exchange_state(self) -> tuple:
-        """Return what ``_get_param_groups`` sends with the parameter-group keys."""
-        return dist.get_rank(), self.recipe is not None, self.error
+        """Collect once across all caller chunks, before any optimizer binds a subset."""
+        if self._constraints is None and self.error is None:
+            try:
+                self._constraints = _collect_param_norm_constraints(self.model_chunks, self.recipe)
+            except Exception as error:
+                self.record_error(error)
+        return dist.get_rank(), self.recipe is not None, self._explicit, self.error
 
     def merge_exchange(self, states) -> None:
         """Agree to validate if any peer has a recipe, and raise errors recorded by now."""
         states = [state for state in states if state is not None]
-        self.required |= any(has_recipe for _, has_recipe, _ in states)
-        _raise_first_error([(rank, error) for rank, _, error in states], self._cause)
+        _raise_first_error([(rank, error) for rank, _, _, error in states], self._cause)
+        if len({explicit for _, _, explicit, _ in states}) > 1:
+            raise ValueError("param_norm_recipe must be supplied on all construction peers or none")
+        self.required |= any(has_recipe for _, has_recipe, _, _ in states)
 
     def validate(self) -> None:
         """Raise the same error on every construction peer if any peer's setup is invalid."""
         if not self.required:
             return
-        tables, tied = {}, None
+        tables, tied, declarations = {}, None, []
         if self.error is None:
             try:
-                constraints = []
-                if self.recipe is not None:
-                    constraints = _collect_param_norm_constraints(self.model_chunks, self.recipe)
-                self._check_owners(constraints)
-                tables, tied = self._tables(), self._tied_report(constraints)
+                self._check_owners(self._constraints)
+                tables, tied = self._tables(), self._tied_report(self._constraints)
+                if self._explicit:
+                    declarations = [(c.name, c.validation_key()) for c in self._constraints]
             except Exception as error:  # Peers wait for this rank in the gather below.
                 self.record_error(error)
         reports = [None] * dist.get_world_size(self.process_group)
-        report = (dist.get_rank(), self.error, tables, tied)
+        report = (dist.get_rank(), self.error, tables, tied, declarations)
         dist.all_gather_object(reports, report, group=self.process_group)
-        _raise_first_error([(rank, error) for rank, error, _, _ in reports], self._cause)
+        _raise_first_error([(rank, error) for rank, error, *_ in reports], self._cause)
         domain = dist.get_process_group_ranks(self.process_group or dist.group.WORLD)
         _compare(reports, set(domain))
+        if self._explicit and dist.get_rank(self.process_group) == 0:
+            # Include stage-local names and singleton groups that have no peer-validation rows.
+            selections = defaultdict(list)
+            for rank, _, _, _, declarations in reports:
+                selections[tuple(declarations)].append(rank)
+            if any(selections):
+                logger.info(
+                    "Parameter norm recipe declarations by rank: %s",
+                    [(ranks, declarations) for declarations, ranks in selections.items()],
+                )
+            else:
+                logger.info(
+                    "Parameter norm recipe selected no parameters in the construction group"
+                )
 
     def _check_owners(self, constraints) -> None:
         owners = defaultdict(int)
@@ -623,10 +675,9 @@ class ParamNormCheck:
             for entry in plan.entries if plan is not None else ():
                 name, rule = entry.constraint.name, entry.constraint.validation_key()
                 for index, group in enumerate(entry.reduction_groups):
-                    if group.size() > 1:
-                        rows("reduction", optimizer_index, group).append(
-                            (name, rule, index, entry.square_sums.numel())
-                        )
+                    rows("reduction", optimizer_index, group).append(
+                        (name, rule, index, entry.square_sums.numel())
+                    )
                 for kind, groups in (
                     ("replica", entry.replica_groups),
                     ("partition", entry.partition_groups),
@@ -705,7 +756,7 @@ def _compare(reports, domain: set[int]) -> None:
     A tied copy without a rule reports None, which must match its peers but may leave the domain.
     """
     by_key = defaultdict(list)
-    for rank, _, tables, tied in reports:
+    for rank, _, tables, tied, _ in reports:
         for key, value in tables.items():
             by_key[key].append((rank, value))
         if tied is not None:
