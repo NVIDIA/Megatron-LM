@@ -29,6 +29,25 @@ def _load_callable(path: str) -> Callable:
     return function
 
 
+def _resolve_forward_step(reference: str | None) -> Callable:
+    """Load cfg.forward_step through the config target allowlist.
+
+    Overrides and saved configs can set the field too, so unlike --forward-step it loads only
+    allowlisted targets, which include megatron.training. by default.
+    """
+    from megatron.training.config.instantiate_utils import _resolve_target
+
+    if reference is None:
+        raise ValueError(
+            "No forward step: set cfg.forward_step in the recipe (or override "
+            "forward_step=module:function), or pass --forward-step module:function"
+        )
+    parts = reference.split(":") if isinstance(reference, str) else []
+    if len(parts) != 2 or not all(parts):
+        raise ValueError(f"cfg.forward_step must be a module:function reference, got {reference!r}")
+    return _resolve_target(".".join(parts), full_key="forward_step")
+
+
 def main(argv: list[str] | None = None) -> None:
     """Load an MLM recipe, apply overrides, and validate or launch training."""
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -53,22 +72,18 @@ def main(argv: list[str] | None = None) -> None:
     from megatron.training.api import pretrain
     from megatron.training.config import PretrainConfigContainer
     from megatron.training.config.utils import apply_config_overrides
-    from megatron.training.forward_steps import resolve_forward_step
 
     config = _load_callable(options.recipe)()
     if not isinstance(config, PretrainConfigContainer):
         raise TypeError("Recipe must return an MLM PretrainConfigContainer")
     apply_config_overrides(config, options.overrides)
-    if options.forward_step is None and config.forward_step is None:
-        raise ValueError(
-            "No forward step: set cfg.forward_step in the recipe (or override "
-            "forward_step=module:function), or pass --forward-step module:function"
-        )
-    # A step named on the command line is trusted code, like the recipe. Without one,
-    # pretrain loads cfg.forward_step through the config target allowlist.
-    forward_step = None if options.forward_step is None else _load_callable(options.forward_step)
-    # Check the step and record it in cfg.forward_step before a dry run prints the config.
-    resolve_forward_step(config, forward_step)
+    if options.forward_step is None:
+        forward_step = _resolve_forward_step(config.forward_step)
+    else:
+        # A step named on the command line is trusted code, like the recipe. Record it, so
+        # the config that a dry run prints and a checkpoint saves names the step that runs.
+        forward_step = _load_callable(options.forward_step)
+        config.forward_step = options.forward_step
     if options.dry_run:
         config.validate()
         if safe_get_rank() == 0:

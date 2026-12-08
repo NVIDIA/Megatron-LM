@@ -229,6 +229,16 @@ def test_forward_step_outside_the_config_target_allowlist_is_rejected(launch_rec
         launch_recipe("forward_step=os:system")
 
 
+@pytest.mark.parametrize(
+    "reference",
+    ["megatron.training.forward_steps.llm_step.forward_step", f"{LLM_STEP}:extra", ":forward_step"],
+)
+def test_malformed_forward_step_is_rejected(run_config, launch_recipe, reference):
+    run_config.forward_step = reference
+    with pytest.raises(ValueError, match="module:function reference"):
+        launch_recipe()
+
+
 def test_dry_run_resolves_and_records_the_forward_step(
     run_config, launch_recipe, monkeypatch, capsys
 ):
