@@ -5,7 +5,7 @@
 Mirrors the ``transformer_engine_int4_fake_qat`` pattern on ``TEGroupedLinear._get_weight_tensors``
 for W4A16 fake QAT / RL recipes (https://humansand.ai/blog/faster-than-light-nvfp4-decode),
 delegating fused register-resident 1x16 NVFP4 QDQ execution to ``cudnn.ops.nvfp4_qdq_forward`` and
-``cudnn.ops.nvfp4_qdq_grouped_forward`` (NVIDIA/cudnn-frontend#3313).
+``cudnn.ops.nvfp4_qdq_grouped_forward`` (https://github.com/NVIDIA/cudnn-frontend/pull/3313).
 """
 
 from __future__ import annotations
@@ -44,7 +44,8 @@ class NVFP4QDQConfig:
     """Numerical configuration for fused NVFP4 weight fake QAT.
 
     ``error_use_fast_math`` retains Transformer Engine's public knob name; per
-    NVIDIA/TransformerEngine#2972 and NVIDIA/TransformerEngine#3068, it selects
+    https://github.com/NVIDIA/TransformerEngine/pull/2972 and
+    https://github.com/NVIDIA/TransformerEngine/pull/3068, it selects
     FP16-rounded candidate-error evaluation for Four Over Six.
     """
 
@@ -140,7 +141,7 @@ def _resolve_cudnn_nvfp4_qdq_ops() -> (
         raise RuntimeError(
             f"{NVFP4_FAKE_QAT_FLAG}=1 requires nvidia-cudnn-frontend with "
             f"cudnn.ops.{_QDQ_SINGLE_OP_NAME} and cudnn.ops.{_QDQ_GROUPED_OP_NAME} "
-            "(NVIDIA/cudnn-frontend#3313), but importing cudnn.ops failed."
+            "(https://github.com/NVIDIA/cudnn-frontend/pull/3313), but importing cudnn.ops failed."
         ) from exc
 
     single_op = getattr(cudnn_ops, _QDQ_SINGLE_OP_NAME, None)
@@ -148,7 +149,8 @@ def _resolve_cudnn_nvfp4_qdq_ops() -> (
     if single_op is None or grouped_op is None:
         raise RuntimeError(
             f"{NVFP4_FAKE_QAT_FLAG}=1 requires cudnn.ops.{_QDQ_SINGLE_OP_NAME} and "
-            f"cudnn.ops.{_QDQ_GROUPED_OP_NAME} (NVIDIA/cudnn-frontend#3313); upgrade "
+            f"cudnn.ops.{_QDQ_GROUPED_OP_NAME} "
+            "(https://github.com/NVIDIA/cudnn-frontend/pull/3313); upgrade "
             "nvidia-cudnn-frontend."
         )
     return single_op, grouped_op

@@ -184,7 +184,9 @@ class TestTransformerEngineNvfp4FakeQATUnit:
     def test_missing_cudnn_ops_raises_actionable_error(self, monkeypatch):
         _clear_nvfp4_env(monkeypatch)
         monkeypatch.setattr(nvfp4_qat.importlib, "import_module", lambda name: SimpleNamespace())
-        with pytest.raises(RuntimeError, match="NVIDIA/cudnn-frontend#3313"):
+        with pytest.raises(
+            RuntimeError, match="https://github.com/NVIDIA/cudnn-frontend/pull/3313"
+        ):
             nvfp4_qat._resolve_cudnn_nvfp4_qdq_ops()
 
 
