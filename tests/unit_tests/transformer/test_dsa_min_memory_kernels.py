@@ -789,3 +789,147 @@ def test_sparse_attention_rejects_partial_qkv_gradients(needs_grad):
     )
     with pytest.raises(RuntimeError, match="all of query, key and value or none"):
         output.sum().backward()
+
+
+def test_min_memory_sequence_parallel_gathers_sharded_hidden_states(monkeypatch):
+    """Min-memory sparse, dense-loss and eval paths match full hidden_states when SP-sharded."""
+    from megatron.core.transformer.experimental_attention_variant import dsa_min_memory
+
+    torch.manual_seed(23)
+    seqlen, batch_size, hidden_size = 8, 1, 12
+    attention_dim, index_dim = 4, 6
+    query = torch.randn(seqlen, batch_size, 4, attention_dim, requires_grad=True)
+    key = torch.randn(seqlen, batch_size, 1, attention_dim, requires_grad=True)
+    value = torch.randn(seqlen, batch_size, 1, attention_dim, requires_grad=True)
+    full_hidden = torch.randn(seqlen, batch_size, hidden_size)
+    sharded_hidden = full_hidden[: seqlen // 2].clone()
+
+    class _FakeTPGroup:
+        def size(self):
+            return 2
+
+    ref_indexer = _simplified_test_indexer(hidden_size, index_dim, topk=3)
+    sp_indexer = _simplified_test_indexer(hidden_size, index_dim, topk=3)
+    sp_indexer.linear_q.weight.data.copy_(ref_indexer.linear_q.weight.data)
+    sp_indexer.linear_k.weight.data.copy_(ref_indexer.linear_k.weight.data)
+    sp_indexer.pg_collection = SimpleNamespace(tp=_FakeTPGroup(), cp=None)
+
+    monkeypatch.setattr(
+        dsa_min_memory,
+        "gather_from_sequence_parallel_region",
+        lambda tensor, group=None: full_hidden if tensor is sharded_hidden else tensor,
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: tensor)
+
+    ref_out, ref_loss = dsa_min_memory_gqa(
+        query,
+        key,
+        value,
+        full_hidden,
+        ref_indexer,
+        attention_dim**-0.5,
+        0.2,
+        False,
+        query_chunk_size=4,
+        key_chunk_size=4,
+        use_triton=False,
+        sequence_parallel=False,
+    )
+    q_sp = query.detach().clone().requires_grad_()
+    k_sp = key.detach().clone().requires_grad_()
+    v_sp = value.detach().clone().requires_grad_()
+    sp_out, sp_loss = dsa_min_memory_gqa(
+        q_sp,
+        k_sp,
+        v_sp,
+        sharded_hidden,
+        sp_indexer,
+        attention_dim**-0.5,
+        0.2,
+        False,
+        query_chunk_size=4,
+        key_chunk_size=4,
+        use_triton=False,
+        sequence_parallel=True,
+    )
+    assert torch.equal(sp_out, ref_out)
+    assert torch.equal(sp_loss, ref_loss)
+
+    up = torch.randn_like(ref_out)
+    (ref_out * up).sum().backward(retain_graph=True)
+    ref_loss.backward()
+    (sp_out * up).sum().backward(retain_graph=True)
+    sp_loss.backward()
+    for a, b in (
+        (q_sp.grad, query.grad),
+        (k_sp.grad, key.grad),
+        (v_sp.grad, value.grad),
+        (sp_indexer.linear_q.weight.grad, ref_indexer.linear_q.weight.grad),
+        (sp_indexer.linear_k.weight.grad, ref_indexer.linear_k.weight.grad),
+    ):
+        assert torch.equal(a, b)
+
+    # Dense indexer loss and forward-only eval also accept SP-sharded hidden states.
+    for idx in (ref_indexer, sp_indexer):
+        idx.linear_q.weight.grad = None
+        idx.linear_k.weight.grad = None
+    ref_dense = dsa_dense_indexer_loss(
+        query.detach(),
+        key.detach(),
+        full_hidden,
+        ref_indexer,
+        attention_dim**-0.5,
+        0.2,
+        False,
+        query_chunk_size=4,
+        key_chunk_size=4,
+        use_triton=False,
+        sequence_parallel=False,
+    )
+    sp_dense = dsa_dense_indexer_loss(
+        query.detach(),
+        key.detach(),
+        sharded_hidden,
+        sp_indexer,
+        attention_dim**-0.5,
+        0.2,
+        False,
+        query_chunk_size=4,
+        key_chunk_size=4,
+        use_triton=False,
+        sequence_parallel=True,
+    )
+    assert torch.equal(sp_dense, ref_dense)
+    ref_dense.backward()
+    sp_dense.backward()
+    assert torch.equal(sp_indexer.linear_q.weight.grad, ref_indexer.linear_q.weight.grad)
+    assert torch.equal(sp_indexer.linear_k.weight.grad, ref_indexer.linear_k.weight.grad)
+
+    with torch.no_grad():
+        ref_eval = dsa_min_memory_gqa_forward_only(
+            query.detach(),
+            key.detach(),
+            value.detach(),
+            full_hidden,
+            ref_indexer,
+            attention_dim**-0.5,
+            False,
+            query_chunk_size=4,
+            key_chunk_size=4,
+            use_triton=False,
+            sequence_parallel=False,
+        )
+        sp_eval = dsa_min_memory_gqa_forward_only(
+            query.detach(),
+            key.detach(),
+            value.detach(),
+            sharded_hidden,
+            sp_indexer,
+            attention_dim**-0.5,
+            False,
+            query_chunk_size=4,
+            key_chunk_size=4,
+            use_triton=False,
+            sequence_parallel=True,
+        )
+    assert torch.equal(sp_eval, ref_eval)

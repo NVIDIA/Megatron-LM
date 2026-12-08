@@ -1405,7 +1405,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference.py",
             "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference_kernels.py",
         ),
-        tests=(K + "test_inference_kernels.py",),
+        tests=(
+            K + "test_inference_kernels.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsa_gqa_tensor_parallel.py",
+        ),
         kind="triton",
         training_path=False,
         notes="Deterministic mode routes decode rows, like prefill rows, through Triton scores "
