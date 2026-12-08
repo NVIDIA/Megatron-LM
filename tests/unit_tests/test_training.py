@@ -488,6 +488,9 @@ class TestTraining:
         dataloader_cfg.dataloader_save = state_dir
         dataloader_cfg.strict_dataloader_state_load = strict
         get_train_state().iteration = iteration
+        # Sample-based runs (train_samples set) cannot backfill consumed samples from the
+        # iteration, so mark them as already recorded, as a real checkpoint would.
+        get_train_state().consumed_train_samples = iteration * run_config.train.global_batch_size
 
     @staticmethod
     def _stateful_provider(num_samples):
