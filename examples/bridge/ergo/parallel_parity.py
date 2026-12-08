@@ -106,7 +106,10 @@ def reference_slice(reference, metadata):
 
 def check_shards(model, values, gradients=None):
     core_model = unwrap_model(model)
-    metadata = chunk_metadata_by_fqn(core_model)
+    # The outer FSDP unit owns the embeddings, final norm and head. Its module
+    # tree includes all parameter groups, while the unwrapped GPT starts below it.
+    metadata = chunk_metadata_by_fqn(model)
+    geometry_by_parameter = {param: metadata[name] for name, param in model.named_parameters()}
     # MFSDP's uneven buffer layout can give a rank a partial row set or an empty shard.
     # Compare the actual views and require the union of shards to cover every original element.
     errors = torch.zeros((len(FAMILIES), 2), dtype=torch.float64)
@@ -114,7 +117,7 @@ def check_shards(model, values, gradients=None):
     for name, param in core_model.named_parameters():
         global_name = _megatron_local_name_to_global(core_model, core_model.config, name)
         assert isinstance(param, DTensor), f"Expected an MFSDPv2 main-weight shard for {name}"
-        geometry = metadata[name]
+        geometry = geometry_by_parameter[param]
         reference = reference_slice(values[global_name], geometry)
         if gradients is None:
             local = param.to_local().detach().cpu()

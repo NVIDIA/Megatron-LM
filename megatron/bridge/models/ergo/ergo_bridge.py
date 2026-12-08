@@ -303,7 +303,7 @@ class ErgoBridge(MegatronModelBridge):
         logger.info("Verified all %d Ergo source tensor names before loading", tensor_count)
         is_v2 = []
         metadata = []
-        for chunk, model in zip(chunks, models):
+        for chunk in chunks:
             ddp = getattr(chunk, "ddp_config", None)
             sharded = bool(ddp and ddp.use_megatron_fsdp)
             if sharded:
@@ -315,7 +315,18 @@ class ErgoBridge(MegatronModelBridge):
                     chunk_metadata_by_fqn,
                 )
 
-                metadata.append(chunk_metadata_by_fqn(model))
+                # The root FSDP unit may sit on Float16Module above GPT and own
+                # parameters such as the final layer norm and embedding. Walk
+                # from the outer wrapper, and use parameter identity to join its
+                # prefixed FQNs to Bridge's unwrapped conversion tasks.
+                chunk_metadata = chunk_metadata_by_fqn(chunk)
+                metadata.append(
+                    {
+                        param: chunk_metadata[name]
+                        for name, param in chunk.named_parameters()
+                        if name in chunk_metadata
+                    }
+                )
             else:
                 metadata.append({})
             is_v2.append(sharded)
@@ -325,7 +336,7 @@ class ErgoBridge(MegatronModelBridge):
                 continue
             param = task.param_weight
             if isinstance(param, DTensor):
-                meta = metadata[task.vp_stage][task.param_name]
+                meta = metadata[task.vp_stage][param]
                 local = param.to_local()
                 if tuple(local.shape) != tuple(meta.sizes):
                     raise ValueError(f"MFSDPv2 shard geometry mismatch at {task.global_param_name}")
