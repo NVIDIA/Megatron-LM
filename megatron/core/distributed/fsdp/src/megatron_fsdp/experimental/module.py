@@ -286,33 +286,28 @@ class FsdpModule:
         if self.is_root():
             context.allgather_stream.wait_stream(context.current_stream())
 
-        if context.is_recording_execution_order:
-            # The first iteration is training. Include recomputation so replay
-            # prefetches its forward weight planes.
-            context.execution_order.append(
-                ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD)
-            )
+        order = context.execution_order
+        recording = context.is_recording_execution_order
+        # Evaluation needs a forward-only trace. A registration-order trace has
+        # no checkpoint recomputation events.
+        replay_order = (
+            not recording
+            and cast(nn.Module, self).training
+            and (not is_recomputing or context.prefetch_order is PrefetchOrder.RECORDED)
+        )
+        if recording:
+            # Include recomputation so replay can prefetch its forward weight planes.
+            order.append(ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD))
+        elif replay_order:
+            order.expect(ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD))
 
-        def should_prefetch() -> bool:
-            """Whether this call can prefetch using the established training trace."""
-            if context.is_recording_execution_order:
-                return False
-            # Evaluation usually runs forward only, so it needs a different execution
-            # order from the training trace, which includes backward events.
-            # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
-            # TODO: Use a separate forward-only execution order to restore that overlap.
-            if not cast(nn.Module, self).training:
-                return False
-            if context.prefetch_order is PrefetchOrder.RECORDED:
-                return True
-            # A REGISTRATION order has no recomputation events.
-            return not is_recomputing
-
-        self.unshard(Phase.FORWARD)
-        if should_prefetch():
-            self._prefetch_parameter_groups(
-                Phase.FORWARD, self._schedule_policy.forward_prefetch_size
-            )
+        self.unshard(Phase.FORWARD, wait=True)
+        if not replay_order:
+            return
+        prefetch_size = self._schedule_policy.forward_prefetch_size
+        if prefetch_size != 0:
+            self._prefetch_parameter_groups(order, prefetch_size)
+        order.advance()
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
         """Enqueue this module's all-gather and optionally make compute wait for it.
@@ -345,15 +340,8 @@ class FsdpModule:
                 for group in self._parameter_groups:
                     group.wait_for_unshard(phase)
 
-    def _prefetch_parameter_groups(self, phase: Phase, prefetch_size: int | None) -> None:
-        """Prefetch successors of the current event and advance once."""
-        order = self.context.execution_order
-        kind = (
-            ExecutionEvent.Kind.PRE_FORWARD
-            if phase is Phase.FORWARD
-            else ExecutionEvent.Kind.PRE_BACKWARD
-        )
-        order.expect(ExecutionEvent(cast(nn.Module, self), kind))
+    def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
+        """Prefetch weights for successors of the current event."""
         prefetched_size = 0
         for next_event in order.successors():
             if prefetch_size is not None and prefetched_size >= prefetch_size:
@@ -372,7 +360,6 @@ class FsdpModule:
             if prefetch_size is None:
                 break
             prefetched_size += fsdp_module.num_parameter_elements
-        order.advance()
 
     def _preallocate_partial_gradients(self) -> None:
         """Prepare the destination for fused weight gradients before backward."""
@@ -458,23 +445,26 @@ class FsdpModule:
                 "around backward and backward_dw(), then finish_grad_sync() before "
                 "the optimizer step. Use REDUCE_INNER_ONLY for earlier accumulation calls."
             )
+        context = self.context
+        order = context.execution_order
+        event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_BACKWARD)
+        replay_order = not context.is_recording_execution_order
+        if replay_order:
+            order.expect(event)
+        else:
+            order.append(event)
+
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
-        context = self.context
-        if context.is_recording_execution_order:
-            context.execution_order.append(
-                ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_BACKWARD)
-            )
         if self.is_root():
             context.register_post_backward_hook()
             context.pre_backward()
 
-        prefetch = not context.is_recording_execution_order
-        self.unshard(Phase.BACKWARD)
-        if prefetch:
-            self._prefetch_parameter_groups(
-                Phase.BACKWARD, self._schedule_policy.backward_prefetch_size
-            )
+        self.unshard(Phase.BACKWARD, wait=True)
+        if replay_order:
+            prefetch_size = self._schedule_policy.backward_prefetch_size
+            if prefetch_size != 0:
+                self._prefetch_parameter_groups(order, prefetch_size)
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
@@ -483,17 +473,17 @@ class FsdpModule:
         self._bind_partial_gradients()
         # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
         context.current_stream().wait_event(self._partial_grad_preallocated)
-        # Look for the next weight hook. Gradient-pack hooks share the cursor but
-        # do not mark the start of another module's backward.
-        if prefetch:
-            order = context.execution_order
-            offset = 0
-            while (next_event := order.peek(offset)) is not None:
-                if next_event.kind is not ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
-                    break
-                offset += 1
-            if next_event is not None and next_event.kind is ExecutionEvent.Kind.PRE_BACKWARD:
-                cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
+
+        if replay_order:
+            # Allocate the next backward module's fused inputs before this module's
+            # reduce-scatter. Gradient-pack hooks do not mark a new backward.
+            for next_event in order.successors():
+                if next_event.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
+                    continue
+                if next_event.kind is ExecutionEvent.Kind.PRE_BACKWARD:
+                    cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
+                break
+            order.advance()
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
