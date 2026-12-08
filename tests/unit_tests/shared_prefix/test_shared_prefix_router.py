@@ -57,7 +57,9 @@ TOLERANCES = {
 
 REFUSALS = {
     "sinkhorn routing": dict(routing_type="sinkhorn"),
-    "quantile_balancing routing": dict(routing_type="quantile_balancing"),
+    "quantile balancing with the micro_batch estimator": dict(
+        routing_type="quantile_balancing", qb_estimation_scope="micro_batch"
+    ),
     "expert capacity": dict(moe_expert_capacity_factor=1.0),
     "expert-rank capacity": dict(moe_expert_rank_capacity_factor=1.5),
     "input jitter": dict(moe_input_jitter_eps=0.01),
@@ -76,7 +78,9 @@ def _group(size=1, rank=0):
     return SimpleNamespace(size=lambda: size, rank=lambda: rank)
 
 
-def _bare_router(cp=(1, 0), tp=(1, 0), routing_type="aux_loss", **config):
+def _bare_router(
+    cp=(1, 0), tp=(1, 0), routing_type="aux_loss", qb_estimation_scope="global_batch", **config
+):
     """A TopKRouter with only what ``_token_weights`` reads: groups of (size, rank) and config."""
     config = SimpleNamespace(
         **{
@@ -98,6 +102,9 @@ def _bare_router(cp=(1, 0), tp=(1, 0), routing_type="aux_loss", **config):
         ("cp_group", _group(*cp)),
         ("tp_group", _group(*tp)),
         ("routing_type", routing_type),
+        ("qb_estimation_scope", qb_estimation_scope),
+        # The set-up check walks the modules of the router.
+        ("_modules", {}),
     ):
         object.__setattr__(router, name, value)
     return router
