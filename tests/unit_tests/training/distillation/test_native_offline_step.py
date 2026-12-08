@@ -94,7 +94,16 @@ def test_tp0_interception_precedes_transfer_and_broadcast(run_config, monkeypatc
 
 
 @pytest.mark.parametrize("hybrid", [False, True])
-@pytest.mark.parametrize("mode", ["v2-load", "v3-load", "corpus-load", "v2-save", "v3-save"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "v2-load",
+        "v3-load",
+        "corpus-load",
+        pytest.param("v2-save", marks=pytest.mark.skip(reason="V2 dumping is disabled")),
+        "v3-save",
+    ],
+)
 def test_native_step_pairs_inputs_targets_boundaries_and_loss(
     run_config, monkeypatch, hybrid, mode
 ):
@@ -104,18 +113,18 @@ def test_native_step_pairs_inputs_targets_boundaries_and_loss(
     if hybrid:
         cfg.model = HybridModelConfig(transformer=cfg.model.transformer, vocab_size=128)
     loading = mode.endswith("load")
-    paired = mode.startswith("v3") or mode.startswith("corpus")
+    paired = not mode.startswith("v2")
     cfg.offline_distillation = OfflineDistillationConfig(
         student_load=(
             LogitsLoadConfig(
                 directory="cache",
-                inputs=mode == "v3-load",
+                format=2 if mode == "v2-load" else 3,
                 corpus_blend="blend.json" if mode == "corpus-load" else None,
             )
             if loading
             else None
         ),
-        teacher_save=(None if loading else LogitsSaveConfig(directory="cache", inputs=paired)),
+        teacher_save=(None if loading else LogitsSaveConfig(directory="cache")),
     )
     monkeypatch.setattr(offline_kd_step, "get_run_config", lambda: cfg)
     monkeypatch.setattr(llm_step, "get_run_config", lambda: cfg)
@@ -184,7 +193,7 @@ def test_replay_validation_uses_validation_layout_without_staging_targets(run_co
 
     cfg = run_config
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="cache", inputs=True)
+        student_load=LogitsLoadConfig(directory="cache")
     )
     cfg.data.dataset = _dataset_config()
     cfg.model.transformer.max_seq_length_per_sample = 64
@@ -220,7 +229,7 @@ def test_native_api_selects_kd_step_and_validation_only_provider(
     cfg = run_config
     cfg.model = model_type(transformer=cfg.model.transformer, vocab_size=128)
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="cache", inputs=paired)
+        student_load=LogitsLoadConfig(directory="cache", format=3 if paired else 2)
     )
     if paired:
         cfg.data.dataset = None
@@ -257,7 +266,7 @@ def test_recipe_runner_selects_offline_step(run_config, monkeypatch):
 
     cfg = run_config
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="cache", inputs=True)
+        student_load=LogitsLoadConfig(directory="cache")
     )
     loaded = []
 
@@ -315,7 +324,7 @@ def test_text_bridge_subclasses_are_accepted_by_native_offline_kd_and_recipe_run
     cfg.model = TextBridgeConfig(transformer=cfg.model.transformer, vocab_size=128)
     cfg.model.transformer.max_seq_length_per_sample = 16
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="cache", inputs=True)
+        student_load=LogitsLoadConfig(directory="cache")
     )
     cfg.data.dataset = None
     assert is_text_model_config(cfg.model)
@@ -403,7 +412,7 @@ def test_native_api_auto_enables_modelopt_transformations_before_validate(run_co
 def test_teacher_validation_skips_tp0_capture_and_handles_missing_dataset(run_config, monkeypatch):
     cfg = run_config
     cfg.offline_distillation = OfflineDistillationConfig(
-        teacher_save=LogitsSaveConfig(directory="cache", inputs=True)
+        teacher_save=LogitsSaveConfig(directory="cache")
     )
     cfg.data.dataset = None
     monkeypatch.setattr(offline_kd_step, "get_run_config", lambda: cfg)
@@ -419,7 +428,7 @@ def test_native_api_validates_before_building_step_and_preserves_bound_loss(
 ):
     cfg = run_config
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="cache", inputs=True)
+        student_load=LogitsLoadConfig(directory="cache")
     )
     cfg.data.dataset = None
     events = []

@@ -9,8 +9,11 @@ from megatron.training.distillation import logits_saver
 from megatron.training.distillation.logits_saver import LogitsSaverHooks, check_logits_saver_failure
 
 zstandard = pytest.importorskip("zstandard")
+# The V3 saver shares check_logits_saver_failure; only the V2 tar writer is disabled.
+V2_DUMPER_DISABLED = pytest.mark.skip(reason="V2 dumping is disabled; teachers write V3 caches")
 
 
+@V2_DUMPER_DISABLED
 def test_write_batched_tar_sets_failure_event_on_exception(tmp_path, monkeypatch):
     def _boom(*args, **kwargs):
         raise RuntimeError("simulated quarantine copy failure")
@@ -29,6 +32,7 @@ def test_write_batched_tar_sets_failure_event_on_exception(tmp_path, monkeypatch
     assert event.is_set()
 
 
+@V2_DUMPER_DISABLED
 def test_write_batched_tar_does_not_set_event_on_success(tmp_path):
     event = mp.Event()
     writes = OrderedDict({(0, 10): b"payload"})
@@ -42,6 +46,7 @@ def test_write_batched_tar_does_not_set_event_on_success(tmp_path):
     assert (tmp_path / "dp0__0-10.tar").exists()
 
 
+@V2_DUMPER_DISABLED
 def test_write_batched_tar_failure_event_none_is_safe(tmp_path, monkeypatch):
     def _boom(*args, **kwargs):
         raise RuntimeError("simulated failure")
@@ -57,6 +62,7 @@ def test_write_batched_tar_failure_event_none_is_safe(tmp_path, monkeypatch):
         )
 
 
+@V2_DUMPER_DISABLED
 def test_write_batched_tar_noop_when_writes_empty_leaves_event_clear():
     event = mp.Event()
     LogitsSaverHooks._write_batched_tar(

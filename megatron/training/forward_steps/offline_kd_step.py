@@ -44,7 +44,7 @@ def forward_step(data_iterator, model, return_schedule_plan=False, *, loss_func)
     cfg = get_run_config()
     offline = cfg.offline_distillation
     replay = offline.student_load is not None and offline.student_load.paired_inputs
-    paired_dump = offline.teacher_save is not None and offline.teacher_save.paired_inputs
+    paired_dump = offline.teacher_save is not None
     # Evaluation still uses the ordinary validation dataset and LM loss. In particular,
     # its sequence layout may differ from the replay training cache's contract.
     replay_training = replay and model.training

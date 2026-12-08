@@ -2624,19 +2624,12 @@ def setup_model_and_optimizer(
         and offline_kd_cfg.teacher_save is not None
         and mpu.is_pipeline_last_stage()
     ):
-        from megatron.training.distillation import LogitsSaverHooks
+        from megatron.training.distillation.v3_options import runtime_options
+        from megatron.training.distillation.v3_runtime import v3_saver_class
 
         teacher_save_cfg = offline_kd_cfg.teacher_save
-        saver_class = LogitsSaverHooks
-        save_directory = teacher_save_cfg.directory
-        if teacher_save_cfg.paired_inputs:
-            from megatron.training.distillation.v3_options import runtime_options
-            from megatron.training.distillation.v3_runtime import v3_saver_class
-
-            saver_class = v3_saver_class(args)
-            save_directory = runtime_options(args).logits_save_directory
-        logits_saver = saver_class(
-            save_dir=save_directory,
+        logits_saver = v3_saver_class(args)(
+            save_dir=runtime_options(args).logits_save_directory,
             k=teacher_save_cfg.top_k,
             p=teacher_save_cfg.top_p,
             min_k=teacher_save_cfg.min_k,
@@ -3163,7 +3156,6 @@ def train_step(
         if (
             cfg.offline_distillation is not None
             and cfg.offline_distillation.teacher_save is not None
-            and cfg.offline_distillation.teacher_save.paired_inputs
         ):
             from megatron.training.distillation.v3_runtime import begin_attempt
 
@@ -3333,7 +3325,6 @@ def train_step(
     if (
         cfg.offline_distillation is not None
         and cfg.offline_distillation.teacher_save is not None
-        and cfg.offline_distillation.teacher_save.paired_inputs
     ):
         from megatron.training.distillation.v3_runtime import commit_attempt
 
@@ -5418,7 +5409,6 @@ def train(
     if (
         cfg.offline_distillation is not None
         and cfg.offline_distillation.teacher_save is not None
-        and cfg.offline_distillation.teacher_save.paired_inputs
     ):
         from megatron.training.distillation.v3_runtime import finish_dump
 

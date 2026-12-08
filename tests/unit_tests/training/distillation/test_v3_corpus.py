@@ -451,6 +451,7 @@ def test_student_trains_on_a_corpus_blend_and_resumes_only_on_the_same_plan(
     [
         ({"logits_load_shuffle_shards": 3}, "ordered by its plan"),
         ({"logits_save_inputs": True}, "both dump and load"),
+        ({"logits_load_format": 2}, "is a V3 cache"),
     ],
 )
 def test_corpus_blend_validation(tmp_path, runtime_environment, change, message):

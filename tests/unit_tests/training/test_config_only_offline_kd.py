@@ -78,7 +78,14 @@ def _tiny_config(template):
     return cfg
 
 
-@pytest.mark.parametrize("mode", ["v2", "replay", "corpus"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param("v2", marks=pytest.mark.skip(reason="V2 dumping is disabled")),
+        "replay",
+        "corpus",
+    ],
+)
 def test_native_teacher_dump_and_student_kd_without_args(
     run_config, monkeypatch, tmp_path_dist_ckpt, mode
 ):
@@ -113,7 +120,6 @@ def test_native_teacher_dump_and_student_kd_without_args(
                     directory=str(dump),
                     top_k=32,
                     dtype="fp32",
-                    inputs=mode == "replay",
                     corpus_source="web" if mode == "corpus" else None,
                 )
             )
@@ -152,7 +158,7 @@ def test_native_teacher_dump_and_student_kd_without_args(
             student.offline_distillation = OfflineDistillationConfig(
                 student_load=LogitsLoadConfig(
                     directory=str(dump),
-                    inputs=mode == "replay",
+                    format=2 if mode == "v2" else 3,
                     loss_alpha=0.5,
                     corpus_blend=str(root / "blend.json") if mode == "corpus" else None,
                 )

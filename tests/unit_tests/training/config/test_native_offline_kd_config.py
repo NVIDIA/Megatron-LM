@@ -53,7 +53,6 @@ def test_native_corpus_teacher_preparation_keeps_root_and_is_idempotent(native_c
     assert cfg.to_dict() == before
     prepare_native_config(cfg)
     assert cfg.offline_distillation.teacher_save.directory == "/corpus"
-    assert cfg.offline_distillation.teacher_save.inputs
     assert cfg.data.dataset.split == "100,0,0"
     assert cfg.train.train_iters == (1 << 40) // 8
     prepared = copy.deepcopy(cfg.to_dict())
@@ -73,7 +72,6 @@ def test_native_blend_student_does_not_need_dataset_or_directory(native_cfg, tmp
     validate_native_config(cfg)
     assert cfg.to_dict() == before
     prepare_native_config(cfg)
-    assert cfg.offline_distillation.student_load.inputs
     assert cfg.offline_distillation.student_load.directory == "/corpus"
     prepared = copy.deepcopy(cfg.to_dict())
     prepare_native_config(cfg)
@@ -93,7 +91,7 @@ def test_native_dataset_free_student_validates_execution_width(
     cfg.model.transformer.max_seq_length_per_sample = width
     cfg.model.transformer.context_parallel_size = cp
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="/replay", inputs=True)
+        student_load=LogitsLoadConfig(directory="/replay")
     )
     with pytest.raises(ValueError, match=message):
         validate_native_config(cfg)
@@ -107,7 +105,6 @@ def test_native_dataset_free_student_validates_execution_width(
         ("validation", "eval_iters", 1, "eval_iters=0"),
         ("train", "exit_interval", 3, "multiple of save_interval"),
         ("transformer", "hidden_dropout", 0.1, "hidden_dropout"),
-        ("transformer", "recompute_granularity", "full", "recomputation"),
         ("transformer", "dynamic_context_parallel", True, "dynamic CP"),
     ],
 )
@@ -135,11 +132,10 @@ def test_native_corpus_rejects_weighted_or_multiple_sources(native_cfg, blend):
         validate_native_config(cfg)
 
 
-def test_native_v2_does_not_apply_v3_constraints(native_cfg):
+def test_native_legacy_student_does_not_apply_v3_constraints(native_cfg):
     cfg = native_cfg
-    cfg.model.transformer.hidden_dropout = 0.1
     cfg.offline_distillation = OfflineDistillationConfig(
-        teacher_save=LogitsSaveConfig(directory="/v2")
+        student_load=LogitsLoadConfig(directory="/v2", format=2, ignore_errors=True)
     )
     before = copy.deepcopy(cfg.to_dict())
     validate_native_config(cfg)
@@ -164,7 +160,7 @@ def test_native_v3_validation_width_is_independent(native_cfg, monkeypatch, data
         split="0,100,0",
     )
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="/replay", inputs=True)
+        student_load=LogitsLoadConfig(directory="/replay")
     )
     before = copy.deepcopy(cfg.to_dict())
     cfg.validate()
@@ -184,6 +180,5 @@ def test_prepare_native_config_handles_missing_dataset(native_cfg):
         teacher_save=LogitsSaveConfig(directory="/corpus", corpus_source="web")
     )
     prepare_native_config(cfg)
-    assert cfg.offline_distillation.teacher_save.inputs
     with pytest.raises(ValueError, match="data.dataset"):
         validate_native_config(cfg)

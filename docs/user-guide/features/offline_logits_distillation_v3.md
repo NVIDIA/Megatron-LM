@@ -3,8 +3,9 @@
 V3 stores the teacher's processed training inputs beside its sparse log probabilities.
 The student replaces its training dataloader with cache replay. It needs the tokenizer
 and model configuration, but does not need the original training dataset or a matching
-dataset seed. Existing V1/V2 dumps and training paths retain their behavior when the
-new input flags are absent.
+dataset seed. Teachers always write V3. Students read V3 by default; set
+`--logits-load-format 2` (`student_load.format = 2`) to read an existing V1 or V2 cache
+through the [legacy path](offline_logits_distillation.md), which detects V1 itself.
 
 See [Storage](#storage) for the directory layouts, Arrow columns, JSON sidecar fields,
 and metadata contract. The [student corpus manifest](#student-corpus-manifest) is a
@@ -23,7 +24,7 @@ def teacher_v3():
     cfg.train.freeze_all_layers = True
     cfg.offline_distillation = OfflineDistillationConfig(
         teacher_save=LogitsSaveConfig(
-            directory="/tmp/offline-kd/v3", inputs=True, top_k=32
+            directory="/tmp/offline-kd/v3", top_k=32
         )
     )
     return cfg
@@ -33,7 +34,7 @@ def student_v3():
     cfg = _base("/tmp/offline-kd/v3-student-progress")
     cfg.data.dataset = None
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="/tmp/offline-kd/v3", inputs=True)
+        student_load=LogitsLoadConfig(directory="/tmp/offline-kd/v3")
     )
     return cfg
 ```
@@ -58,7 +59,7 @@ Validation rows may be shorter than the replay execution width; they must still 
 within that width and the model's position capacity. An SFT validation dataset uses
 its own `sequence_length` as its pack width.
 
-For corpus production, set `corpus_source` instead of `inputs=True`:
+For corpus production, also set `corpus_source`:
 
 ```python
 def teacher_corpus():
@@ -81,7 +82,7 @@ def student_corpus():
 ```
 
 The teacher writes under `directory/corpus_source`; the declared `directory`
-remains the corpus root. Native finalization enables paired inputs, selects the
+remains the corpus root. Native finalization selects the
 whole source (`split="100,0,0"`), and replaces the requested iteration budget with
 one epoch after dataset construction. Omit `train_samples`, disable validation
 (`cfg.validation.eval_iters = 0`), use the sequential loader, and keep the teacher
@@ -100,7 +101,6 @@ Add these flags to a normal `pretrain_gpt.py` or `pretrain_hybrid.py` teacher la
 
 ```sh
 --logits-save-dir /data/teacher-v3 \
---logits-save-inputs \
 --logits-save-top-k 128 \
 --logits-save-dtype fp16 \
 --freeze-all-layers \
@@ -231,7 +231,6 @@ Add these flags to a student launch, with ordinary student model/checkpoint argu
 
 ```sh
 --logits-load-dir /data/teacher-v3 \
---logits-load-inputs \
 --logits-load-kd-loss-alpha 1.0 \
 --dataloader-type single \
 --eval-iters 0
@@ -259,7 +258,7 @@ the original dataset; `--logits-load-ignore-errors` is rejected.
 ### Training on a corpus blend
 
 A student trains on a blend of corpus sources (see [Corpus dumps](#corpus-dumps)) with
-`--logits-load-corpus-blend blend.json` instead of `--logits-load-inputs`:
+`--logits-load-corpus-blend blend.json` instead of `--logits-load-dir`:
 
 ```json
 {"corpus": "/data/corpus", "sources": {"web_crawl": 0.7, "math_sft": 0.3},
@@ -985,9 +984,10 @@ a new cache directory.
 
 The adapters support ordinary fixed-length GPT pretraining and fixed-size packed SFT,
 including the corresponding hybrid-model entrypoint. Runtime packing, variable-length
-dataset adapters, hybrid CP, MTP, CUDA graphs, schedule-plan overlap, dataset phase
-transitions, custom dense attention masks, and teacher full-layer recomputation are
-rejected. Top-P filtering retains uniform K and its value sentinels, and the accepted
+dataset adapters, hybrid CP, CUDA graphs, schedule-plan overlap, dataset phase
+transitions, and custom dense attention masks are rejected. MTP teachers store only
+their main head's targets; MTP students distill their main head and train their MTP
+heads with the ordinary MTP loss. Top-P filtering retains uniform K and its value sentinels, and the accepted
 teacher attempt reports `avg-logprobs-kept` just as V2 does.
 
 The unit tests exercise the producer-neutral format (index encodings, padding stripping and

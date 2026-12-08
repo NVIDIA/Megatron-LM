@@ -210,6 +210,8 @@ def validate_corpus_blend(args: Any) -> None:
     dumping = getattr(args, "logits_save_corpus_source", None)
     if getattr(args, "logits_save_inputs", False) or dumping:
         raise ValueError("A run cannot both dump and load offline KD v3 data")
+    if getattr(args, "logits_load_format", 3) != 3:
+        raise ValueError("A corpus blend is a V3 cache; omit --logits-load-format")
     if getattr(args, "logits_load_shuffle_shards", None) is not None:
         raise ValueError("A corpus blend is ordered by its plan; omit --logits-load-shuffle-shards")
     config = load_config(path)

@@ -13,14 +13,10 @@ _STATE_ALIASES = {
     "logits_load_corpus_manifest_hash": "offline_kd_corpus_manifest_hash",
     "logits_save_corpus_samples": "offline_kd_corpus_samples",
 }
-_SAVE_ALIASES = {
-    "directory": "directory",
-    "inputs": "paired_inputs",
-    "corpus_source": "corpus_source",
-}
+_SAVE_ALIASES = {"directory": "directory", "corpus_source": "corpus_source"}
 _LOAD_ALIASES = {
     "directory": "directory",
-    "inputs": "paired_inputs",
+    "format": "format",
     "corpus_blend": "corpus_blend",
     "shuffle_shards": "shuffle_shards",
     "ignore_errors": "ignore_errors",
@@ -104,8 +100,11 @@ class _RunOptions:
             save, load = self._phase("teacher_save"), self._phase("student_load")
             if name == "logits_save_corpus_root":
                 return save.directory if save is not None and save.corpus_source else None
-            if name in ("logits_save_inputs", "logits_load_inputs"):
-                return False
+            # Teachers always dump V3; students read V3 unless their format is 1 or 2.
+            if name == "logits_save_inputs":
+                return save is not None
+            if name == "logits_load_inputs":
+                return load is not None and load.paired_inputs
             if name in ("logits_load_corpus_blend", "logits_save_corpus_source"):
                 return None
             if name == "seq_length":
@@ -160,7 +159,7 @@ class _RunOptions:
         alias = self._alias(name)
         if alias is not None:
             owner, field = alias
-            setattr(owner, "inputs" if field == "paired_inputs" else field, value)
+            setattr(owner, field, value)
             return
         setattr(self._owner(name), name, value)
 

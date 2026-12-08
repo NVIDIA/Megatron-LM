@@ -678,9 +678,7 @@ def test_save_checkpoint_non_last_pp_stage_moves_finalize_fns_to_async_logits_re
     cfg = _minimal_ckpt_cfg(async_save=True, save_dir=str(tmp_path))
     args = SimpleNamespace(logits_save_inputs=True, dataloader_save=None)
     if native:
-        cfg.offline_distillation = SimpleNamespace(
-            teacher_save=SimpleNamespace(inputs=True, corpus_source=None)
-        )
+        cfg.offline_distillation = SimpleNamespace(teacher_save=SimpleNamespace(corpus_source=None))
         args = None
     monkeypatch.setattr(checkpointing, "get_run_config", lambda: cfg)
     monkeypatch.setattr(checkpointing, "get_args", lambda: args)
@@ -750,9 +748,16 @@ def test_save_checkpoint_non_last_pp_stage_moves_finalize_fns_to_async_logits_re
 # ---------------------------------------------------------------------------
 
 
-def test_v3_runtime_build_replay_loader_vpp_stages(tmp_path, monkeypatch):
-    """build_replay_loader decodes targets only on last vp_stage and returns None on middle."""
+@pytest.mark.parametrize("mtp", [False, True])
+def test_v3_runtime_build_replay_loader_vpp_stages(tmp_path, monkeypatch, mtp):
+    """Targets are decoded only on the last vp_stage; a middle stage reads inputs only for MTP."""
+    from megatron.core.transformer import multi_token_prediction
+
     monkeypatch.setattr(global_vars, "is_run_config_initialized", lambda: False)
+    monkeypatch.setattr(mpu, "get_pipeline_model_parallel_group", lambda: None)
+    monkeypatch.setattr(
+        multi_token_prediction, "mtp_on_this_rank", lambda **kwargs: kwargs["vp_stage"] == 1
+    )
     monkeypatch.setattr(mpu, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda: 0)
     monkeypatch.setattr(mpu, "get_data_parallel_rank", lambda: 0)
@@ -783,17 +788,19 @@ def test_v3_runtime_build_replay_loader_vpp_stages(tmp_path, monkeypatch):
         micro_batch_size=2,
         seq_length=16,
         rampup_batch_size=None,
+        mtp_num_layers=1 if mtp else None,
+        pipeline_model_parallel_layout=None,
     )
 
     first_loader = v3_runtime.build_replay_loader(args, consumed=0, vp_stage=0)
     middle_loader = v3_runtime.build_replay_loader(args, consumed=0, vp_stage=1)
     last_loader = v3_runtime.build_replay_loader(args, consumed=0, vp_stage=2)
 
-    assert middle_loader is None
+    assert (middle_loader is not None) == mtp
     assert first_loader is not None
     assert last_loader is not None
-    assert v3_runtime._ITERATORS[0].reader.targets is False
-    assert v3_runtime._ITERATORS[1].reader.targets is True
+    targets = [iterator.reader.targets for iterator in v3_runtime._ITERATORS]
+    assert targets == [False] * (2 if mtp else 1) + [True]
 
 
 def test_v3_runtime_stage_targets_non_last_vpp_does_not_clobber_staged(monkeypatch):

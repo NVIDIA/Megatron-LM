@@ -304,10 +304,9 @@ def _offline_kd_phase(cfg, args, phase):
         options = getattr(offline, phase, None)
         if options is None:
             return False, None
-        corpus = getattr(
-            options, "corpus_source" if phase == "teacher_save" else "corpus_blend", None
-        )
-        return bool(options.inputs or corpus), getattr(options, "shuffle_shards", None)
+        # Teachers always dump V3; students read V3 unless their format is 1 or 2.
+        v3 = phase == "teacher_save" or options.paired_inputs
+        return v3, getattr(options, "shuffle_shards", None)
     prefix = "logits_save" if phase == "teacher_save" else "logits_load"
     return bool(getattr(args, f"{prefix}_inputs", False)), getattr(
         args, "logits_load_shuffle_shards", None
@@ -445,7 +444,7 @@ def check_checkpoint_args(
         if checkpoint_config is not None and "offline_distillation" in checkpoint_config:
             saved_offline = checkpoint_config.get("offline_distillation") or {}
             saved_load = saved_offline.get("student_load") or {}
-            saved_inputs = bool(saved_load.get("inputs") or saved_load.get("corpus_blend"))
+            saved_inputs = saved_load.get("format") == 3
             saved_shuffle = saved_load.get("shuffle_shards")
         else:
             saved_inputs = getattr(checkpoint_args, "logits_load_inputs", False)

@@ -60,30 +60,24 @@ def _is_pipeline_last_stage(mpu: Any, vp_stage: int | None) -> bool:
 
 
 def validate_options(args: Any) -> None:
-    """Validate only opted-in v3 behavior; legacy flags keep their semantics."""
+    """Validate V3 dumping and loading; legacy (V1/V2) loading keeps its own semantics."""
     from .corpus_runtime import validate_corpus_blend, validate_corpus_dump
 
     validate_corpus_dump(args)
     validate_corpus_blend(args)
     saving = getattr(args, "logits_save_inputs", False)
     loading = getattr(args, "logits_load_inputs", False)
-    if saving and not args.logits_save_directory:
-        raise ValueError("--logits-save-inputs requires --logits-save-dir")
-    if loading and not args.logits_load_directory:
-        raise ValueError("--logits-load-inputs requires --logits-load-dir")
-    if saving and loading:
-        raise ValueError("Paired v3 dumping and replay cannot run together")
+    if saving and (loading or getattr(args, "logits_load_directory", None)):
+        raise ValueError("Offline KD dumping and loading cannot run together")
     shuffling = args.logits_load_shuffle_shards is not None
     if shuffling and not loading:
-        raise ValueError("Shuffling requires --logits-load-inputs")
+        raise ValueError("Shuffling requires a V3 cache (--logits-load-format 3)")
     if not (saving or loading):
         return
     if args.sequence_packing_scheduler or args.dynamic_context_parallel or args.use_varlen_dataset:
         raise ValueError(
             "Offline KD v3 does not yet support runtime packing, variable-length datasets, or dynamic CP"
         )
-    if args.mtp_num_layers:
-        raise ValueError("Offline KD v3 does not yet support MTP")
     if (
         getattr(args, "cuda_graph_impl", "none") != "none"
         or getattr(args, "enable_cuda_graph", False)
@@ -113,10 +107,6 @@ def validate_options(args: Any) -> None:
 
 
 def _validate_dump_options(args: Any) -> None:
-    if getattr(args, "recompute_granularity", None) == "full":
-        raise ValueError(
-            "Paired teacher dumping does not support full-layer activation recomputation"
-        )
     if getattr(args, "iterations_to_skip", None):
         raise ValueError(
             "Paired teacher dumping does not support --iterations-to-skip (including iterations "
@@ -458,7 +448,9 @@ def initialize_replay(args: Any) -> None:
         try:
             storage = Storage(args.logits_load_directory)
             if has_legacy_tars(storage):
-                raise ValueError("Input replay requires a v3 dump; found legacy tars")
+                raise ValueError(
+                    "Found a legacy (V1/V2) cache; read it with --logits-load-format 2"
+                )
             indexes = storage.list(f"{REPLAY}-*/{INDEX}")
             spans = published_spans(indexes, REPLAY)
             if not spans:
@@ -714,6 +706,21 @@ class _ContextParallelReplay:
             self._source.close()
 
 
+def _has_mtp_layers(args: Any, mpu: Any, vp_stage: int | None) -> bool:
+    """Whether this stage holds MTP layers, which read the batch like Megatron's loaders."""
+    if not getattr(args, "mtp_num_layers", None):
+        return False
+    from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
+
+    return mtp_on_this_rank(
+        layout=args.pipeline_model_parallel_layout,
+        mtp_num_layers=args.mtp_num_layers,
+        ignore_virtual=False,
+        vp_stage=vp_stage,
+        pp_group=mpu.get_pipeline_model_parallel_group(),
+    )
+
+
 def build_replay_loader(
     args: Any, consumed: int, vp_stage: int | None = None
 ) -> torch.utils.data.DataLoader | None:
@@ -726,7 +733,13 @@ def build_replay_loader(
         return None
     is_first_stage = _is_pipeline_first_stage(mpu, vp_stage)
     is_last_stage = _is_pipeline_last_stage(mpu, vp_stage)
-    if not (is_first_stage or is_last_stage or args.sft or args.dataloader_inter_document_masking):
+    if not (
+        is_first_stage
+        or is_last_stage
+        or args.sft
+        or args.dataloader_inter_document_masking
+        or _has_mtp_layers(args, mpu, vp_stage)
+    ):
         return None
     cp_rank = mpu.get_context_parallel_rank()
     cp_size = args.context_parallel_size

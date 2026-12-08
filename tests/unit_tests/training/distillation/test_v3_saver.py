@@ -90,7 +90,8 @@ def test_flush_finalizer_confirms_every_writer_upload(runtime_environment):
         saver.flush_finalize_fn(2)()
 
 
-def test_teacher_attempt_commit_discards_rerun_data(runtime_environment, monkeypatch):
+@pytest.mark.parametrize("mtp_outputs", [0, 2])
+def test_teacher_attempt_commit_discards_rerun_data(runtime_environment, monkeypatch, mtp_outputs):
     args = runtime_environment
     monkeypatch.setattr(v3_saver, "get_num_microbatches", lambda: 2)
     args.global_batch_size = 4
@@ -102,6 +103,7 @@ def test_teacher_attempt_commit_discards_rerun_data(runtime_environment, monkeyp
     saver._real_vocab_size = 1 << 17
     saver._captured = []
     saver._pending_writes = collections.OrderedDict()
+    saver._mtp_outputs = mtp_outputs
     saver._process_single_microbatch = lambda logits: (
         logits.half(),
         logits.long(),
@@ -111,6 +113,8 @@ def test_teacher_attempt_commit_discards_rerun_data(runtime_environment, monkeyp
     def forward(ids):
         source = inputs(ids)
         saver.capture(source)
+        for _ in range(mtp_outputs):  # MTP heads project before the main head.
+            saver._forward_hook(types.SimpleNamespace(training=True), (), None)
         saver._forward_hook(
             types.SimpleNamespace(training=True), (), source["tokens"].T.unsqueeze(-1)
         )

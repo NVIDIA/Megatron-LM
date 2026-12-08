@@ -1726,6 +1726,12 @@ def validate_args(args, defaults={}):
             'restored by load_state_dict); use tensorwise, mxfp8, blockwise or nvfp4.'
         )
 
+    # Derived V3 switches: teachers always dump V3, and students replay V3 unless
+    # --logits-load-format selects a legacy (V1/V2) cache.
+    args.logits_save_inputs = args.logits_save_directory is not None
+    args.logits_load_inputs = args.logits_load_format == 3 and bool(
+        args.logits_load_directory or args.logits_load_corpus_blend
+    )
     if (args.logits_save_inputs or args.logits_load_inputs or args.logits_save_corpus_source
             or args.logits_load_corpus_blend or args.logits_load_shuffle_shards is not None):
         from megatron.training.distillation.v3_runtime import validate_options

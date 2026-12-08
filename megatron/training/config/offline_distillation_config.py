@@ -29,22 +29,13 @@ class LogitsSaveConfig:
     dtype: Literal["fp16", "fp32"] = "fp16"
     """On-disk dtype of the retained log-probabilities."""
 
-    inputs: bool = False
-    """Select the dump format: False (default) writes V2 targets only; True writes
-    V3 replay inputs and their paired targets. Setting corpus_source selects V3
-    corpus dumping regardless of this flag."""
-
     corpus_source: str | None = field(
         default=None, metadata={"argparse_meta": {"metavar": "SOURCE"}}
     )
     """Write a V3 corpus source of this name under the directory: score the single
     training dataset once, in dataset order, with a frozen teacher. The run sizes itself
-    to the source, ignoring the training iterations and split."""
-
-    @property
-    def paired_inputs(self) -> bool:
-        """Whether this writer produces V3 paired samples."""
-        return self.inputs or self.corpus_source is not None
+    to the source, ignoring the training iterations and split. Without it, the teacher
+    writes a V3 replay cache of its training inputs and their targets."""
 
     def validate(self) -> None:
         """Check cache settings before attaching model hooks."""
@@ -86,11 +77,10 @@ class LogitsLoadConfig:
     ignore_hash: bool = False
     """Skip validation of the cache's dataset-identity hash."""
 
-    inputs: bool = False
-    """Select the loading method: False (default) reads legacy V1/V2 targets alongside
-    the ordinary training dataset; True reads V3 inputs and paired targets, replacing
-    the training dataloader. Setting corpus_blend selects V3 corpus loading regardless
-    of this flag."""
+    format: Literal[1, 2, 3] = 3
+    """Cache format: 3 (default) trains on V3 inputs and paired targets, replacing the
+    training dataloader; 1 or 2 read legacy targets alongside the ordinary training
+    dataset (the legacy reader handles either)."""
 
     corpus_blend: str | None = field(
         default=None, metadata={"argparse_meta": {"metavar": "CONFIG"}}
@@ -107,12 +97,16 @@ class LogitsLoadConfig:
     @property
     def paired_inputs(self) -> bool:
         """Whether the training data comes from a V3 cache."""
-        return self.inputs or self.corpus_blend is not None
+        return self.format == 3
 
     def validate(self) -> None:
         """Check reader and loss settings before opening the cache."""
         if not self.directory and not self.corpus_blend:
             raise ValueError("student_load requires a directory or corpus_blend.")
+        if self.format not in (1, 2, 3):
+            raise ValueError("student_load.format must be 1, 2 or 3.")
+        if not self.paired_inputs and (self.corpus_blend or self.shuffle_shards is not None):
+            raise ValueError("student_load.corpus_blend and shuffle_shards require format 3.")
         if not 0.0 <= self.loss_alpha <= 1.0:
             raise ValueError("student_load.loss_alpha must be in [0, 1].")
         if self.decode_threads < 1:

@@ -48,8 +48,8 @@ def runtime_environment(monkeypatch):
         ("dump", {"dynamic_context_parallel": True}, "dynamic CP"),
         # Replay & cross-mode validation
         ("replay", {"logits_load_ignore_errors": True}, "ignore-errors"),
-        ("none", {"logits_load_shuffle_shards": 0}, "requires --logits-load-inputs"),
-        ("none", {"logits_load_shuffle_shards": 7}, "requires --logits-load-inputs"),
+        ("none", {"logits_load_shuffle_shards": 0}, "requires a V3 cache"),
+        ("none", {"logits_load_shuffle_shards": 7}, "requires a V3 cache"),
     ],
 )
 def test_validate_options_rejects_unsafe_options(runtime_environment, mode, change, message):
@@ -68,6 +68,17 @@ def test_validate_options_rejects_unsafe_options(runtime_environment, mode, chan
         setattr(args, key, value)
     with pytest.raises(ValueError, match=message):
         v3_runtime.validate_options(args)
+
+
+def test_mtp_students_and_mtp_or_full_recompute_teachers_are_accepted(runtime_environment):
+    args = runtime_environment
+    args.logits_load_directory, args.mtp_num_layers = "/test/dump", 1
+    v3_runtime.validate_options(args)
+    dump_args(args)
+    args.logits_load_directory = None
+    args.exit_interval = args.override_ckpt_iteration = 4
+    args.mtp_num_layers, args.recompute_granularity = 1, "full"
+    v3_runtime.validate_options(args)
 
 
 def test_mixed_cp_layouts_are_accepted(runtime_environment):

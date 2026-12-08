@@ -56,7 +56,7 @@ def native_options(monkeypatch):
 
 def test_native_flags_read_the_live_kd_config_without_registering_args(native_options):
     cfg, _ = native_options
-    load = LogitsLoadConfig(directory="/cache", inputs=True, shuffle_shards=0, decode_threads=2)
+    load = LogitsLoadConfig(directory="/cache", shuffle_shards=0, decode_threads=2)
     cfg.offline_distillation = OfflineDistillationConfig(student_load=load)
     options = v3_options.get_args()
     assert options.native and training.get_args() is None
@@ -67,9 +67,11 @@ def test_native_flags_read_the_live_kd_config_without_registering_args(native_op
     load.directory, load.decode_threads = "/replacement", 3
     assert options.logits_load_directory == "/replacement"
     assert options.logits_load_decode_threads == 3
-    # The declared corpus mode is sufficient even when inputs was not explicitly set.
-    load.inputs, load.corpus_blend = False, "/blend.json"
+    load.corpus_blend = "/blend.json"
     assert options.logits_load_inputs and options.logits_load_corpus_blend == "/blend.json"
+    # A legacy format reads its targets beside the ordinary dataset.
+    load.format, load.corpus_blend = 2, None
+    assert options.logits_load_format == 2 and not options.logits_load_inputs
 
 
 def test_native_corpus_paths_are_derived_once_without_rewriting_the_recipe(native_options):
@@ -96,7 +98,7 @@ def test_native_corpus_paths_are_derived_once_without_rewriting_the_recipe(nativ
 def test_native_cursor_and_plan_identity_belong_to_train_state(native_options):
     cfg, state = native_options
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="/cache", inputs=True)
+        student_load=LogitsLoadConfig(directory="/cache")
     )
     options = v3_options.get_args()
     options.consumed_train_samples = 80
@@ -126,7 +128,7 @@ def test_native_replay_uses_execution_width_and_saved_attention(
 ):
     cfg, _ = native_options
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="/cache", inputs=True)
+        student_load=LogitsLoadConfig(directory="/cache")
     )
     options = v3_options.get_args()
     assert options.seq_length == 64  # Dataset width is 32; positional capacity is 1024.
@@ -147,7 +149,7 @@ def test_native_replay_uses_execution_width_and_saved_attention(
 def test_native_teacher_width_comes_from_its_data(native_options):
     cfg, _ = native_options
     cfg.offline_distillation = OfflineDistillationConfig(
-        teacher_save=LogitsSaveConfig(directory="/cache", inputs=True)
+        teacher_save=LogitsSaveConfig(directory="/cache")
     )
     assert v3_options.get_args().seq_length == 32
 
@@ -155,7 +157,7 @@ def test_native_teacher_width_comes_from_its_data(native_options):
 def test_replay_layout_state_is_cleared_for_an_in_process_restart(native_options, monkeypatch):
     cfg, state = native_options
     cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="/cache", inputs=True)
+        student_load=LogitsLoadConfig(directory="/cache")
     )
     closed = []
     monkeypatch.setattr(

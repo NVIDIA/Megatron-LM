@@ -6,19 +6,16 @@ import os
 from typing import Any
 
 
-def _paired(config: Any, field: str) -> bool:
-    return config is not None and bool(config.inputs or getattr(config, field))
-
-
 def validate_native_config(cfg: Any) -> None:
     """Check V3 cross-section requirements without changing the recipe or reading dumps."""
     offline = cfg.offline_distillation
     if offline is None:
         return
     save, load = offline.teacher_save, offline.student_load
-    saving, loading = _paired(save, "corpus_source"), _paired(load, "corpus_blend")
-    if load is not None and load.shuffle_shards is not None and not loading:
-        raise ValueError("shuffle_shards requires V3 paired inputs")
+    # Teachers always dump V3; students read V3 unless student_load.format selects 1 or 2.
+    saving, loading = save is not None, load is not None and load.paired_inputs
+    if load is not None and not loading and (load.corpus_blend or load.shuffle_shards is not None):
+        raise ValueError("student_load.corpus_blend and shuffle_shards require format 3")
     if not (saving or loading):
         return
 
@@ -31,8 +28,6 @@ def validate_native_config(cfg: Any) -> None:
         raise ValueError("Offline KD V3 does not support runtime packing or dynamic CP")
     if cfg.data._family() == "varlen":
         raise ValueError("Offline KD V3 does not support variable-length datasets")
-    if transformer.mtp_num_layers:
-        raise ValueError("Offline KD V3 does not support MTP")
     if (
         transformer.cuda_graph_impl != "none"
         or transformer.enable_cuda_graph
@@ -75,8 +70,6 @@ def validate_native_config(cfg: Any) -> None:
             )
     if not saving:
         return
-    if transformer.recompute_granularity == "full":
-        raise ValueError("Paired teacher dumping does not support full-layer recomputation")
     if cfg.train.iterations_to_skip:
         raise ValueError("Paired teacher dumping does not support iterations_to_skip")
     interval = cfg.checkpoint.save_interval
@@ -148,7 +141,6 @@ def prepare_native_config(cfg: Any) -> None:
         return
     save, load = offline.teacher_save, offline.student_load
     if save is not None and save.corpus_source:
-        save.inputs = True
         if cfg.data.dataset is not None:
             cfg.data.dataset.split = "100,0,0"
         global_batch_size = cfg.train.global_batch_size or cfg._resolve_batch_sizes()[0]
@@ -156,6 +148,5 @@ def prepare_native_config(cfg: Any) -> None:
     if load is not None and load.corpus_blend:
         from .format.blend import load_config
 
-        load.inputs = True
         if not load.directory:
             load.directory = load_config(load.corpus_blend)["corpus"]

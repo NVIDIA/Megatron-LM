@@ -35,6 +35,15 @@ class PairedLogitsSaver(LogitsSaverHooks):
 
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
+        from megatron.training.global_vars import get_run_config
+
+        # MTP runs the output layer before the main head (see process_mtp_loss): once per
+        # depth while an MTP loss is active, and once more for MTP self-distillation's
+        # main-head targets. Only the main head's output is stored.
+        transformer = get_run_config().model.transformer
+        ce = getattr(transformer, "mtp_ce_loss_weight", 1.0) > 0
+        kl = getattr(transformer, "mtp_kl_loss_weight", 0.0) > 0
+        self._mtp_outputs = self._mtp_num_layers + kl if self._mtp_num_layers and (ce or kl) else 0
         # Hooks are installed before load_checkpoint restores the sample cursor.
         # Initialize the cache generation only when training is about to start.
         self._initialized = False
@@ -96,11 +105,13 @@ class PairedLogitsSaver(LogitsSaverHooks):
     def _forward_hook(self, module: Any, inputs: Any, output: Any) -> None:
         if not module.training:
             return
+        if self._curr_mtp_passes < self._mtp_outputs:
+            self._curr_mtp_passes += 1  # An MTP output; the main head's comes last.
+            return
+        self._curr_mtp_passes = 0
         logits = output[0] if isinstance(output, tuple) else output
         if self._attempt_microbatch >= get_num_microbatches():
-            raise RuntimeError(
-                "Unexpected duplicate teacher output; v3 does not support full-layer recomputation"
-            )
+            raise RuntimeError("Unexpected extra teacher output-layer call in one iteration")
         with torch.no_grad():
             result = self._process_single_microbatch(logits)
         self._attempt_microbatch += 1

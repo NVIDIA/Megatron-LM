@@ -66,7 +66,7 @@ def test_native_replay_checks_schedule_but_accepts_replacement_directories(monke
         wide_residual=None,
         max_seq_length_per_sample=64,
     )
-    load = LogitsLoadConfig(directory="/replacement", inputs=True, shuffle_shards=0)
+    load = LogitsLoadConfig(directory="/replacement", shuffle_shards=0)
     cfg = SimpleNamespace(
         model=SimpleNamespace(transformer=transformer, seq_length=128),
         checkpoint=SimpleNamespace(ckpt_format="torch_dist"),
@@ -74,7 +74,7 @@ def test_native_replay_checks_schedule_but_accepts_replacement_directories(monke
         rng=SimpleNamespace(data_parallel_random_init=False),
         offline_distillation=OfflineDistillationConfig(student_load=load),
     )
-    saved_load = {"directory": "/original", "inputs": True, "shuffle_shards": 0}
+    saved_load = {"directory": "/original", "format": 3, "shuffle_shards": 0}
     saved_transformer = dict(vars(transformer))
     saved = {
         "model": {"seq_length": 128, "transformer": saved_transformer},

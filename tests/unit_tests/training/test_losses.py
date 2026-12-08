@@ -72,7 +72,7 @@ def test_caller_owns_and_reuses_offline_reader(monkeypatch):
             return losses.language_model_loss(mask, output * self.calls)
 
     monkeypatch.setattr(distillation, 'LossFuncCallable', Reader)
-    load = LogitsLoadConfig(directory='/cache', loss_alpha=0.7, decode_threads=2)
+    load = LogitsLoadConfig(directory='/cache', loss_alpha=0.7, decode_threads=2, format=2)
     cfg = _config(OfflineDistillationConfig(student_load=load))
     model = torch.nn.Linear(1, 1)
     original_attributes = set(vars(model))
@@ -110,7 +110,7 @@ def test_v3_replay_pairs_staged_targets_instead_of_reading_a_cache(monkeypatch):
         return losses.language_model_loss(mask, output)
 
     monkeypatch.setattr(v3_loss, 'paired_loss', paired_loss)
-    load = LogitsLoadConfig(directory='/cache', loss_alpha=0.7, inputs=True)
+    load = LogitsLoadConfig(directory='/cache', loss_alpha=0.7)
     callback = losses.build_loss_func(_config(OfflineDistillationConfig(student_load=load)))
     model = torch.nn.Linear(1, 1)
     loss, _, _ = callback(torch.ones(1), torch.tensor([2.0]), model=model)
@@ -166,7 +166,9 @@ def test_shared_checks_validate_the_selected_loss(monkeypatch, value, algorithm)
         from megatron.training import distillation
 
         monkeypatch.setattr(distillation, 'LossFuncCallable', lambda **kwargs: kd)
-        offline = OfflineDistillationConfig(student_load=LogitsLoadConfig(directory='/cache'))
+        offline = OfflineDistillationConfig(
+            student_load=LogitsLoadConfig(directory='/cache', format=2)
+        )
     cfg = _config(offline)
     if algorithm == 'online':
         cfg.distillation = object()
