@@ -198,7 +198,12 @@ def test_setup_callback(
     )
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
     caplog.set_level("INFO", logger=training_setup.__name__)
-    cfg = RLConfig(rl_rollout_only=rollout_only, rl_skip_trainer_logprobs=skip_logprobs)
+    # With shared prefixes a run that trains checks the model before it builds the inference model.
+    monkeypatch.setattr(
+        training_setup, "check_share_prefixes_model", lambda *a: calls.append(("check", a))
+    )
+    packing = dict(rl_use_sequence_packing=True, rl_sequence_packing_share_prefixes=True)
+    cfg = RLConfig(rl_rollout_only=rollout_only, rl_skip_trainer_logprobs=skip_logprobs, **packing)
     callback = training_setup.RLSetupCallback(cfg, model_provider="provider", model_type="type")
 
     callback.on_data_init_start(
@@ -211,6 +216,7 @@ def test_setup_callback(
     if loads_reference:
         expected.append(("ref", (["chunk"], {"ckpt": 1}, args), {"rollout_only": rollout_only}))
     if loop_runs:
+        expected.insert(0, ("check", ("config(chunk)", ["chunk"])))
         expected.append(("mb", (args, 4)))
     assert calls == expected
     assert (callback.model, callback.optimizer) == (["chunk"], optimizer)

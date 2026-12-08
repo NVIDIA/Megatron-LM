@@ -88,6 +88,19 @@ QUANTILE = dict(
 MOE_CP2_ROW = Row(
     pattern="E*-*", mode="bf16", cp=2, config=MOE, tolerance=dict(scalars=1e-3), batch=ALIGNED_BATCH
 )
+# The model of the RL rows: an MoE, an attention, an MoE and a Mamba layer, then two MTP
+# depths. No router follows the Mamba layer: behind it the two bins agree to rounding only.
+RL_ROW = Row(
+    pattern="E*EM",
+    mtp=2,
+    config=MOE | MAMBA,
+    tolerance=dict(MAMBA_FP32, scalars=1e-4),
+    batch=ALIGNED_BATCH,
+    rl=dict(dependents=4),
+)
+# The same under context parallelism. As MOE_CP2_ROW: bf16 parameters, and one router, in front
+# of the attention layer.
+RL_CP2_ROW = replace(RL_ROW, pattern="E*-M", mode="bf16", cp=2, tolerance=dict(scalars=1e-2))
 
 # One row per case, sorted by id. The comment of a row says what the row is for.
 PARITY = [
@@ -117,6 +130,21 @@ PARITY = [
     case("recompute_core_attention", Row(config=CORE_ATTENTION, gathered_calls=4)),
     # A recomputed layer runs its checks, its rotation and the gathered call again in the backward.
     case("recompute_layers", Row(config=EVERY_LAYER, gathered_calls=4)),
+    # A bin of megatron/rl's packer through a model with MoE, attention, Mamba and MTP layers,
+    # the GRPO loss with the inference log-probabilities, and the old-log-probability pass.
+    case("rl_packer", RL_ROW),
+    # The copy of the pack with local_cp_size that get_logprobs hands the model.
+    case("rl_packer_cp2", RL_CP2_ROW),
+    # The slots that the packer aligns under context parallelism, with their pad rows. A bin of
+    # 292 rows holds 228, 42 and 22 stored tokens but not their slots of 228, 44 and 24 rows, so
+    # the third sequence starts the next bin whole. No MoE layer and no MTP: both count pad rows.
+    case(
+        "rl_packer_cp2_padded",
+        Row(mode="autocast", cp=2, rl=dict(bin_size=292, bins=(3, 4), dependents=3)),
+    ),
+    # Several bins at the fp32 tolerance, on one rank: 3 shared bins, the first without a
+    # dependent, and 5 flat bins. No MoE layer and no MTP: both count the pad rows that end a bin.
+    case("rl_packer_small_bins", Row(rl=dict(bin_size=256, bins=(3, 5), dependents=3))),
     # The context-parallel shard of the token weights on real ranks, and the group of a pack
     # that carries cp_group and local_cp_size.
     case("router_cp2", replace(MOE_CP2_ROW, runtime_cp=True)),
