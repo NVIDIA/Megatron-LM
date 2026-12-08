@@ -67,9 +67,7 @@ class Row:
     mask: bool = False  # the model gets the padding mask of the pack
     runtime_cp: bool = False  # the pack carries cp_group and local_cp_size, as megatron/rl's do
     config: dict = field(default_factory=dict)  # TransformerConfig overrides
-    # Overrides of TOLERANCES[mode]. Any other key is the end of a parameter name and gives
-    # the gradient tolerance of the parameters whose name ends with it.
-    tolerance: dict = field(default_factory=dict)
+    tolerance: dict = field(default_factory=dict)  # overrides of TOLERANCES[mode]
     gathered_calls: int | None = None  # calls of the gathered attention call, when counted
 
 
@@ -561,8 +559,7 @@ def assert_parity(row: Row) -> None:
         len(flat.mtp_tokens) == row.mtp and shared.mtp_tokens == flat.mtp_tokens
     ), f"MTP token counts {shared.mtp_tokens} against {flat.mtp_tokens}"
     for name, error in diff["grads"].items():
-        limit = next((v for k, v in row.tolerance.items() if name.endswith(k)), tolerance["grads"])
-        assert error < limit, f"the gradient of {name} differs by {error:.3e} (tolerance {limit})"
+        assert error < tolerance["grads"], f"the gradient of {name} differs by {error:.3e}"
     if flat.expert_counts:
         # Both runs log into one tracker, the shared run first: each must log every loss itself.
         assert flat.router_losses and all(map(all, flat.router_losses.values())), flat.router_losses

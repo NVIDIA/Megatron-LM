@@ -77,14 +77,22 @@ def capturing_cuda_graph() -> bool:
 def check_shared_prefix_support(model: torch.nn.Module) -> None:
     """Refuse, when a run is set up, a model that cannot run a shared-prefix batch.
 
-    Call it on the module that receives the pack, after it is built. It raises for what the
-    config and the built modules decide: every module states it in `shared_prefix_unsupported`.
-    What depends on the batch or on the call is refused in the forward
-    (docs/developer/shared_prefix.md)."""
+    Call it on the module that receives the pack, after it is built. It covers that module and
+    every module it holds. It raises for the reasons that these modules state in
+    `shared_prefix_unsupported`. The forward refuses the rest: a consumer that does not handle
+    the fields, and what depends on the batch or on the call (docs/developer/shared_prefix.md).
+
+    A model such as `LLaVAModel` hands the pack on to a language model it holds. Call the check
+    on that language model. The vision encoder of `LLaVAModel` does not get the pack. The
+    forward of `LLaVAModel` runs the check on the language model only."""
     # Imported here: megatron.core.transformer imports this module when it is imported.
     from megatron.core.transformer.module import MegatronModule
 
     modules = [module for module in model.modules() if isinstance(module, MegatronModule)]
+    # A call that raises leaves these flags cleared. A forward that calls
+    # `ensure_shared_prefix_support` on one of these modules then runs the check again.
+    for module in modules:
+        module.shared_prefix_support_checked = False
     unsupported = [reason for module in modules for reason in module.shared_prefix_unsupported()]
     if unsupported:
         # Every layer of one type gives the same reasons.
@@ -98,11 +106,12 @@ def check_shared_prefix_support(model: torch.nn.Module) -> None:
 def ensure_shared_prefix_support(
     module: "MegatronModule", packed_seq_params: PackedSeqParams | None
 ) -> None:
-    """Run `check_shared_prefix_support` on `module` at its first shared-prefix batch, unless
-    it ran before on the module or on a model that holds it.
+    """Run `check_shared_prefix_support` on `module` when it gets a shared-prefix batch, unless
+    the last such check on the module, or on a module that holds it, passed.
 
-    A model that no producer checked is refused here, on its first shared-prefix batch. A
-    module that passed is not checked again: a later batch reads one flag."""
+    A model that no producer checked is checked here, on its first shared-prefix batch. A
+    module whose last check raised is checked again on every such batch. A module whose last
+    check passed is not checked: this call reads one flag."""
     if (
         packed_seq_params is not None
         and packed_seq_params.seq_prefix is not None
@@ -243,6 +252,10 @@ def get_shared_prefix_plan(
     n = len(real) - 1
     if len(padded) != n + 1 or len(prefix) != n or len(prefix_len) != n:
         raise ValueError("seq_prefix and seq_prefix_len need one entry per cu_seqlens_q segment")
+    if real[0] != 0 or padded[0] != 0:
+        # Boundaries are cumulative lengths. Rows before the first slot would be in no slot.
+        # `_check_slot_multiple` reads only the slot lengths, so it does not see them.
+        raise ValueError("cu_seqlens_q and cu_seqlens_q_padded must start at 0")
     total = packed_seq_params.total_tokens
     if total is not None and padded[-1] > total:
         raise ValueError(

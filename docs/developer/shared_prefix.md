@@ -46,16 +46,20 @@ The producer is the code that builds the pack.
   of the whole iteration (`FullCudaGraphWrapper`) that was captured on flat packs replays the
   flat computation for every later pack, and no check runs.
 - Call `check_shared_prefix_support(model)` of `megatron/core/shared_prefix.py` when the run
-  is set up, on the model that will receive the packs. It raises `NotImplementedError` for
-  the settings that the modules of the model state in `shared_prefix_unsupported`, such as
-  dropout and batch-invariant mode. A model that was not checked runs the same check on its
-  first shared-prefix pack.
+  is set up, on the model that will receive the packs. The check covers that model and every
+  module it holds. It raises `NotImplementedError` for the settings that the modules of the
+  model state in `shared_prefix_unsupported`, such as dropout and batch-invariant mode. A
+  model that was not checked runs the same check on its first shared-prefix pack. A model
+  such as `LLaVAModel` hands the packs on to a language model it holds. Call the check on
+  that language model. The vision encoder of `LLaVAModel` does not get these packs. The
+  forward of `LLaVAModel` runs the check on the language model only.
 - The head covers only tokens that both sequences share. The halo repeats the tokens that
   follow the head. The model checks lengths, not tokens: the producer compares the prompts
   token by token.
 - A dependent segment names an independent segment of the same pack. It cannot name another
   dependent segment.
 - `cu_seqlens_q` holds the stored lengths. `cu_seqlens_q_padded`, when set, holds the slots.
+  Both start at 0.
 - The last slot ends at the last row of the pack, counted over all context-parallel ranks.
   Without `cu_seqlens_q_padded` the last stored segment ends there. Trailing padding stays
   inside the last slot or goes into a last independent segment.
@@ -113,10 +117,13 @@ head-parallel: the rows of context-parallel rank 0, then those of rank 1, and so
 size. The rows of rank `r` are the `r`-th of `cp_size` equal parts of that `read_counts`.
 
 The gathered attention call and the row weights of the MTP loss take their rows from the
-plan. They derive no index on the forward path and read no value back from the device.
-Unfused RoPE derives the position of each row on every call, as it does for every THD pack,
-and adds the start position of its segment. Under context parallelism the MTP roll reads two
-values back from the device per roll, as it does for every THD pack.
+plan. The first consumer of a pack derives the plan. Above context-parallel size 1, the
+first call of `get_rank_major_rows` for a plan and a size derives the rank-major rows. After
+that, while the plan stays cached, no code of `megatron/core` derives an index or reads a
+value back from the device for them. Unfused RoPE derives the position of each row on every
+call, as it does for every THD pack, and adds the start position of its segment. Under
+context parallelism the MTP roll reads two values back from the device per roll, as it does
+for every THD pack.
 
 ## What each consumer does
 
@@ -125,7 +132,7 @@ values back from the device per roll, as it does for every THD pack.
 | Attention | It makes one call to the existing Transformer Engine THD kernel. The queries are `q_index`. The keys and values are `kv_index`, so a segment sees its head and then its own rows. The mask type is `AttnMaskType.padding_causal_bottom_right`. The output is copied back to the rows of the pack. The call needs Transformer Engine 2.15 or later. |
 | RoPE | The positions of a segment start at its `seq_prefix_len`. `apply_rotary_pos_emb` takes them as `start_positions`, unfused or fused. The fused path needs Transformer Engine 2.10 or later. |
 | Context parallelism | Segments are sharded as sequences are, in the zigzag layout. Attention runs head-parallel, with four all-to-alls in the forward of a layer. Three of them, one each for the queries, the keys and the values, give each rank every token for its share of the heads, in rank-major order. The gathered call reads its rows through `get_rank_major_rows`. The fourth all-to-all returns the output. The backward runs one all-to-all for each of the four. |
-| MTP | Inputs and labels roll inside each segment, as in any pack. The loss weights a row by `read_counts` at every depth and in both token counts, so a head row counts once per segment that reads it, as in the flat pack. A pad row weighs 0. The acceptance counts are weighted in the same way. `check_shared_prefix_mtp` checks the halo in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`. |
+| MTP | Inputs and labels roll inside each segment at context-parallel size 1 and inside each slot above it, as in any pack. Above size 1, without a `loss_mask` that is 0 on the pad rows, the last rows of a segment take the pad rows of its slot as targets. The loss weights a row by `read_counts` at every depth and in both token counts, so a head row counts once per segment that reads it, as in the flat pack. A pad row weighs 0. The acceptance counts are weighted in the same way. `check_shared_prefix_mtp` checks the halo in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`. |
 | MoE router | Routing is per row and does not change. Every statistic that sums over tokens weights a row by `read_counts`, the number of segments that read it. These are the load-balancing losses, the z-loss, the token counts of the expert bias, the margin histogram of quantile balancing with the `global_batch` estimator, and their logged values. A pad row weighs 0. In logit space (`moe_router_qb_bias_space`) the pooled logit range of a shared-prefix pack skips pad rows too. A flat pack counts its pad rows unless the caller passes a padding mask, which quantile balancing does not take on a flat pack. With `moe_router_fusion` the fused kernel routes a shared-prefix pack and the histogram is added outside it. |
 
 In the backward of attention, a head row gets one key gradient and one value gradient from
@@ -140,13 +147,16 @@ pack or an input that does not fit raises `ValueError`.
 `check_shared_prefix_support` raises for the entries that a module states in
 `shared_prefix_unsupported`: the model settings of the row "Whole model", the core attention
 module and the attention settings of the row "Attention", the contiguous layouts, and the
-dropout that a module holds. A model that no producer checked runs it on its first
-shared-prefix pack. Only the forward sees the other entries, and it raises for them on every
-pack: a pack or an input that does not fit; an attention mask, an attention bias or a mask
-type; a cross-attention layer that gets the pack; the head counts and the softmax type at the
-context-parallel size of the batch; a CUDA graph capture or warm-up pass; an inference
-context; a `decoder_input` with MTP; and a consumer that the table lists with "Every
-shared-prefix batch" or in the row "Consumers that do not handle the fields".
+dropout that a module holds. Where another module states entries, its row of the table says
+so. A model that no producer checked runs the check on its first shared-prefix pack. Only the
+forward sees the other entries, and it raises for them on every pack: a pack or an input that
+does not fit; an attention mask, an attention bias or a mask type; a cross-attention layer
+that gets the pack; a core-attention variant with extra inputs; an attention class with a
+forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`; the
+head counts and the softmax type at the context-parallel size of the batch; a CUDA graph
+capture or warm-up pass; an inference context; a `decoder_input` with MTP; and a consumer
+that the table lists with "Every shared-prefix batch" or in the row "Consumers that do not
+handle the fields".
 
 | Where | Refused |
 | --- | --- |
@@ -171,10 +181,17 @@ shared-prefix batch" or in the row "Consumers that do not handle the fields".
   full-iteration graph runs no check and computes a later shared-prefix pack as a flat pack.
   The producer refuses this combination.
 - `check_shared_prefix_mtp` runs in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`.
-  A layer that is called outside them runs only its own checks. These do not include the
-  halo and batch-invariant mode.
-- `check_shared_prefix_support` reads the settings of a module once. A module that passed is
-  not checked again, also when a setting changes later.
+  The same three state batch-invariant mode in `shared_prefix_unsupported`. A layer that is
+  called outside them runs only its own checks. These do not include the halo and
+  batch-invariant mode.
+- On a shared-prefix pack, the forward of `GPTModel`, `HybridModel`, a stack, an attention
+  layer, an MTP block or an MTP layer that gets no `decoder_input` runs
+  `check_shared_prefix_support` on that module, until the check passes. After that the
+  forward skips the check, also when a setting changes later. The forward does not check the
+  hidden dropout of a layer that is put into a stack after the stack passed. A direct call
+  of `check_shared_prefix_support` reads the settings every time. After such a change, call
+  it again on the model that receives the packs. If that call raises, the forward of that
+  model runs the check again.
 - `check_shared_prefix_support` does not look at CUDA graphs. Whether a graph runs in the
   training forward is a setting of the producer.
 - `check_shared_prefix_support` judges `linear_cp_layout="contiguous"` at the

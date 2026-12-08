@@ -77,8 +77,7 @@ MOE_CP2_ROW = Row(
     pattern="E*-*", mode="bf16", cp=2, config=MOE, tolerance=dict(scalars=1e-3), batch=ALIGNED_BATCH
 )
 
-# One row per case, sorted by id. Every row runs the one batch of the harness, and the comment
-# of a row says what it reaches and no other row does.
+# One row per case, sorted by id. The comment of a row says what the row is for.
 PARITY = [
     # bf16 parameters: the gathered call on bf16 tensors without context parallelism.
     case("bf16", Row(GPTModel, mtp=2, mode="bf16")),
@@ -252,6 +251,9 @@ def test_refusal(row, change, error, message):
     with model_parallel(row):
         model = build_model(row)
         if "module" in change:
+            # The unchanged model passes first, which sets `shared_prefix_support_checked`. The
+            # refused call below must clear it, or the forward skips the check.
+            check_shared_prefix_support(model)
             path, name, value = change["module"]
             setattr(model.get_submodule(path), name, value)
         if change.get("at_setup"):
