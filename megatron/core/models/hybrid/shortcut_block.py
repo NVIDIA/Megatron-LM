@@ -327,7 +327,10 @@ class ShortcutMoEBlock(MegatronModule):
             router_input, router_mask, packed_seq_params=packed_seq_params
         )
         if mbs is not None and self.fuses_residual_seams:
-            # Experts consume packed rows. Restore the router's logical batch to packed row order.
+            # Fused residual returns outputs in packed format when mbs > 1
+            # Reorder the router's [seq, batch] outputs to match the packed expert input.
+            # Keeping activations packed avoids transposing full-width gradients and replaying
+            # MXFP8 columns separately for the latent projection's weight gradient.
             seq = router_input.size(0)
             probs = probs.reshape(seq, mbs, -1).transpose(0, 1).reshape_as(probs)
             routing_map = routing_map.reshape(seq, mbs, -1).transpose(0, 1).reshape_as(routing_map)
@@ -335,6 +338,7 @@ class ShortcutMoEBlock(MegatronModule):
                 padding_mask = padding_mask.reshape(1, -1)
         else:
             shortcut_input, padding_mask = router_input, router_mask
+
         if preprocess_input is not None:
             shortcut_input = preprocess_input
         return self.moe_layer.mlp.preprocess(
@@ -363,6 +367,8 @@ class ShortcutMoEBlock(MegatronModule):
             )
         moe_unflatten_mbs = None
         if not self.fuses_residual_seams:
+            # The shared expert preserves token order in either layout. Use the routed branch's
+            # [seq, batch] order here so mlp.postprocess adds outputs for the same token.
             pre_mlp_output, _, _, moe_unflatten_mbs = self.moe_layer._maybe_unflatten_for_moe(
                 pre_mlp_output, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
             )
