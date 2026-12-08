@@ -22,7 +22,7 @@ constraints = [
     { name = "virtualenv", specifier = ">=21.14.9" },
 ]
 overrides = [
-    { name = "anyio", specifier = ">=4.14.2" },
+    { name = "anyio", specifier = ">=4.14.2,<5" },
     { name = "apache-tvm-ffi", specifier = "==0.1.12" },
     { name = "filelock", specifier = ">=4.2.1" },
     { name = "nvidia-nvshmem-cu13", specifier = "==3.7.1" },
