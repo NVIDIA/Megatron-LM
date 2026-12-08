@@ -127,8 +127,8 @@ def test_invalid_override_cannot_create_phantom_fields(run_config, override):
 
 
 def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_config, monkeypatch):
-    from megatron.training import api
     from examples.bridge.recipes import run_recipe
+    from megatron.training import api
 
     def fail_training(*args, **kwargs):
         raise RuntimeError("rank-local dataset failure")
