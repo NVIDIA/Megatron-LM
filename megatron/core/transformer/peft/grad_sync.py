@@ -195,6 +195,8 @@ def finalize_model_grads_with_expert_adapter_sync(
     model: list[nn.Module],
     num_tokens: torch.Tensor | None = None,
     pg_collection: ProcessGroupCollection | None = None,
+    *,
+    ep_group: object | None = None,
     **kwargs: object,
 ) -> None:
     """Run Megatron-Core's ``finalize_model_grads``, then :func:`allreduce_expert_parallel_replicated_grads`.
@@ -205,11 +207,14 @@ def finalize_model_grads_with_expert_adapter_sync(
     Args:
         model: List of model chunks.
         num_tokens: Optional global token count used by MCore for per-token loss scaling.
-        pg_collection: Process groups for MCore's finalize step; its ``ep`` group drives the EP sum.
+        pg_collection: Process groups for MCore's finalize step.
+        ep_group: Expert group bound at adapter setup. Schedules can supply a
+            reduced pg_collection without expert groups.
         **kwargs: Forwarded to ``finalize_model_grads`` (for example ``force_all_reduce``).
     """
 
     finalize_model_grads(model, num_tokens, pg_collection=pg_collection, **kwargs)
     allreduce_expert_parallel_replicated_grads(
-        model, ep_group=_get_process_group(pg_collection, "ep")
+        model,
+        ep_group=ep_group if ep_group is not None else _get_process_group(pg_collection, "ep"),
     )

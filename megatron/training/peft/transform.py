@@ -29,6 +29,7 @@ from megatron.core.transformer.peft.lora import (
     LoRALinearSplitQKV,
     ModuleDict,
 )
+from megatron.core.transformer.peft.shared_outer import SharedOuterGroupedExpertAdapter
 from megatron.core.transformer.peft.wrappers import AdapterWrapper
 
 from .config import LoRA
@@ -70,8 +71,14 @@ def _wrap(module, path, components, config, pg_collection):
         input_is_parallel=attrs.input_is_parallel,
         pg_collection=pg_collection,
     )
+    shared_outer = is_grouped_expert_linear(path) and config.experts_shared_outer_loras
     per_expert = is_grouped_expert_linear(path) and not config.share_expert_adapters
-    adapter_type = GroupedExpertLinearAdapter if per_expert else ParallelLinearAdapter
+    if shared_outer:
+        adapter_type = SharedOuterGroupedExpertAdapter
+    elif per_expert:
+        adapter_type = GroupedExpertLinearAdapter
+    else:
+        adapter_type = ParallelLinearAdapter
     kwargs = dict(
         dim=dim,
         base_linear_name=path,
@@ -86,7 +93,7 @@ def _wrap(module, path, components, config, pg_collection):
         base_linear_is_parallel=attrs.base_linear_is_parallel,
         pg_collection=pg_collection,
     )
-    if per_expert:
+    if shared_outer or per_expert:
         param = next(module.parameters())
         kwargs.update(
             num_local_experts=module.num_gemms,
@@ -221,7 +228,9 @@ def apply_lora(model, config: LoRA, *, pg_collection, training=True):
             if transformer.finalize_model_grads_func not in (None, finalize_model_grads):
                 raise ValueError("Shared expert LoRA cannot replace a custom gradient finalizer")
             transformer.finalize_model_grads_func = partial(
-                finalize_model_grads_with_expert_adapter_sync, pg_collection=pg_collection
+                finalize_model_grads_with_expert_adapter_sync,
+                pg_collection=pg_collection,
+                ep_group=pg_collection.ep,
             )
     if training:
         from .recompute import enable_recompute_input_grad

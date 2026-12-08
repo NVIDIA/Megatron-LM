@@ -38,6 +38,8 @@ class LoRA:
     """Use independent gate/up adapters on dense gated MLP projections."""
     share_expert_adapters: bool = True
     """Share adapters across experts; False creates a pair per local expert."""
+    experts_shared_outer_loras: bool = False
+    """Share gate/up A and down B across experts; overrides share_expert_adapters."""
     normalize_moe_lora: bool = False
     """Divide expert rank by router top-k, retaining the full rank elsewhere."""
 

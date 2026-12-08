@@ -113,6 +113,16 @@ across local experts on each expert-parallel rank. Set it to `False` to create
 separate adapters for each local expert; this requires expert tensor parallelism
 of one.
 
+To share only the outer projections, set `experts_shared_outer_loras=True`:
+
+- Gate/up (`linear_fc1`): share A across experts; keep a separate B per expert.
+- Down (`linear_fc2`): keep a separate A per expert; share B across experts.
+
+This option takes precedence over `share_expert_adapters` for grouped expert
+layers and requires expert tensor parallelism of one. Its per-expert grouped
+GEMM requires PyTorch's `torch._grouped_mm`, FP16/BF16 adapters, and projection
+dimensions (including the effective LoRA rank) divisible by eight.
+
 Set `normalize_moe_lora=True` to use rank `dim // moe_router_topk` for expert
 layers while retaining the full rank for non-expert layers. In this mode,
 `dim` must be divisible by `moe_router_topk`.

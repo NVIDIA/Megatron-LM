@@ -84,7 +84,9 @@ def test_float32_adapters_survive_bfloat16_wrapping():
 
 
 def test_peft_config_roundtrip_and_checkpoint_selection(run_config):
-    run_config.peft = LoRA(target_modules=["0"], dim=2, canonical_qkv_projections=True)
+    run_config.peft = LoRA(
+        target_modules=["0"], dim=2, canonical_qkv_projections=True, experts_shared_outer_loras=True
+    )
     restored = type(run_config).from_dict(run_config.to_dict())
     assert restored.peft == run_config.peft
     model = nn.Sequential(nn.Linear(4, 4))
