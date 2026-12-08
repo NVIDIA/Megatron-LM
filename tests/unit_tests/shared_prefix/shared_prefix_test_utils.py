@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""The harness of the shared-prefix tests: one batch, one pack builder, one model builder, and
+"""The harness of the shared-prefix tests: two batches, one pack builder, one model builder, and
 the helpers that run a pack and compare two runs.
 
 A sequence is a prompt followed by a completion. The flat pack stores every sequence whole. The
@@ -31,6 +31,9 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
+from megatron.core.transformer.moe import moe_logging
+from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
+from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler, MTPLossLoggingHelper
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.context_parallel.runtime.replay_test_utils import _zigzag_shard
@@ -60,6 +63,9 @@ class Row:
     mode: str = "fp32"  # a key of TOLERANCES
     tp: int = 1  # tensor-parallel ranks; above 1 the model runs with sequence parallelism
     cp: int = 1  # context-parallel ranks
+    batch: dict | None = None  # None: BATCH
+    mask: bool = False  # the model gets the padding mask of the pack
+    runtime_cp: bool = False  # the pack carries cp_group and local_cp_size, as megatron/rl's do
     config: dict = field(default_factory=dict)  # TransformerConfig overrides
     # Overrides of TOLERANCES[mode]. Any other key is the end of a parameter name and gives
     # the gradient tolerance of the parameters whose name ends with it.
@@ -162,11 +168,17 @@ def model_parallel(row: Row):
     Utils.initialize_model_parallel(tensor_model_parallel_size=row.tp, context_parallel_size=row.cp)
     previous = MTPLossAutoScaler.main_loss_backward_scale
     MTPLossAutoScaler.main_loss_backward_scale = torch.tensor(1.0, device="cuda")
+    # The same for the router losses. The MoE tracker keeps the layer count of its first model.
+    previous_moe = MoEAuxLossAutoScaler.main_loss_backward_scale
+    MoEAuxLossAutoScaler.main_loss_backward_scale = torch.tensor(1.0, device="cuda")
+    moe_logging.destroy_moe_metrics_tracker()
     try:
         model_parallel_cuda_manual_seed(123)
         yield
     finally:
         MTPLossAutoScaler.main_loss_backward_scale = previous
+        MoEAuxLossAutoScaler.main_loss_backward_scale = previous_moe
+        moe_logging.destroy_moe_metrics_tracker()
         Utils.destroy_model_parallel()
 
 
@@ -197,6 +209,23 @@ BATCH = dict(
     ),
 )
 SLOT_MULTIPLE = 4  # of the shared pack, and of the flat pack under context parallelism
+# The batch of the rows that pass no mask where a flat pack counts its pad rows, such as an MoE
+# router above context-parallel size 1. Every sequence and every stored length is a multiple of
+# 4: prompts of 3 modulo 4, completions of 1 modulo 4, and heads that leave 3 prompt tokens.
+# Neither pack has a pad row.
+ALIGNED_BATCH = dict(
+    prompts=(151, 99, 3),
+    sequences=(
+        (0, 41, None),
+        (0, 77, 148),
+        (0, 21, 148),
+        (1, 65, None),
+        (1, 1, 96),
+        (1, 29, 96),
+        (2, 5, None),
+        (2, 1, None),  # a prompt of 3 tokens, stored whole twice
+    ),
+)
 
 
 def build_pack(
@@ -248,6 +277,16 @@ class Pack:
     loss_mask: torch.Tensor  # 1 on a stored token, 0 on a pad row
     rows: torch.Tensor  # the row that stands for each token of each sequence, in batch order
     lists: dict  # lengths, slots, max_seqlen and, for a shared pack, holders, heads, halo
+
+    @property
+    def padding_mask(self) -> torch.Tensor:
+        """True on a pad row and on the last token of every sequence. That token is a real row
+        that no other segment reads, so only the mask gives it weight 0."""
+        mask = self.loss_mask == 0
+        lengths, slots = self.lists["lengths"], self.lists["slots"] or self.lists["lengths"]
+        starts = torch.tensor([0, *itertools.accumulate(slots)][:-1])
+        mask[starts + torch.tensor(lengths) - 1] = True
+        return mask
 
 
 def build_batch(halo: int, cp_size: int = 1, batch: dict = BATCH) -> tuple[Pack, Pack, Pack]:
@@ -316,6 +355,8 @@ class RunResult:
     grads: dict | None  # parameter name -> float64 gradient
     mtp_loss: list  # the MTP loss of the model per depth
     mtp_tokens: list  # the tokens that the MTP acceptance rate counts, per depth
+    router_losses: dict  # router metric name -> the logged value of every MoE layer
+    expert_counts: list  # per router: the tokens per expert, or its quantile histogram
 
 
 def _reduce(tensor: torch.Tensor, over_tp: bool = True) -> torch.Tensor:
@@ -352,6 +393,11 @@ def model_inputs(row: Row, pack: Pack) -> tuple[dict, torch.Tensor | None]:
     if row.tp > 1:
         # The model gathers the vocabulary, so every TP rank computes the same loss.
         inputs["runtime_gather_output"] = True
+    if row.mask:
+        inputs["padding_mask"] = shard(pack.padding_mask)[None]
+    if row.runtime_cp:
+        params, group = inputs["packed_seq_params"], parallel_state.get_context_parallel_group()
+        params.local_cp_size, params.cp_group = row.cp, group
     return inputs, local
 
 
@@ -375,11 +421,36 @@ def collect(model: torch.nn.Module, row: Row, backward: bool) -> dict:
         for key, value in MTPLossLoggingHelper.tracker.items()
         if key in ("loss_values", "total_values")
     }
+    # Summed over the ranks: a rank logs the router losses and counts the tokens of its rows.
+    routers = [module for module in model.modules() if isinstance(module, TopKRouter)]
+    layers = [router.layer_number - 1 for router in routers]
+    counts = [
+        router.local_tokens_per_expert if router.enable_expert_bias else router.qb_histogram
+        for router in routers
+    ]
     return dict(
         grads=grads,
         mtp_loss=[value / row.cp for value in logged.get("loss_values", [])],
         mtp_tokens=logged.get("total_values", []),
+        router_losses={
+            name: _reduce(entry.values[layers].double()).tolist()
+            for name, entry in moe_logging.get_moe_metrics_tracker().metrics.items()
+        },
+        expert_counts=[_reduce(count.flatten().clone()).tolist() for count in counts],
     )
+
+
+def reset_run_state(model: torch.nn.Module) -> None:
+    """Clear the gradients and what a forward adds to: the MTP and MoE trackers and, in every
+    router, the token counts, the quantile histogram, its logit range and the global-loss counts."""
+    model.zero_grad(set_to_none=True)
+    MTPLossLoggingHelper.tracker.clear()
+    moe_logging.get_moe_metrics_tracker().clear()
+    for router in (module for module in model.modules() if isinstance(module, TopKRouter)):
+        for name in ("local_tokens_per_expert", "qb_histogram", "qb_logit_span"):
+            if getattr(router, name) is not None:
+                getattr(router, name).zero_()
+        router.reset_global_aux_loss_tracker()
 
 
 def run_pack(
@@ -392,8 +463,7 @@ def run_pack(
     are then combined over the CP group. ``change`` edits the forward arguments in place: the
     refusal table passes it.
     """
-    model.zero_grad(set_to_none=True)
-    MTPLossLoggingHelper.tracker.clear()
+    reset_run_state(model)
     inputs, local = model_inputs(row, pack)
     if change is not None:
         change(model, inputs)
@@ -436,7 +506,10 @@ def compare_runs(candidate: RunResult, reference: RunResult) -> dict:
         # A NaN compares false: its parameter would drop out of the comparison below.
         tensors = [run.logits, *(run.grads or {}).values()]
         assert all(map(math.isfinite, [run.loss, *run.mtp_loss]))
+        assert all(map(math.isfinite, itertools.chain(*run.router_losses.values())))
         assert all(bool(tensor.isfinite().all()) for tensor in tensors)
+    # ``router``: the largest difference of a router loss, over the metrics and the MoE layers.
+    losses = [[*itertools.chain(*run.router_losses.values())] for run in (candidate, reference)]
     spread = float((candidate.logits - reference.logits).abs().max())
     diff = dict(
         logits=spread / float(reference.logits.abs().max()),
@@ -445,6 +518,7 @@ def compare_runs(candidate: RunResult, reference: RunResult) -> dict:
             (abs(a - b) / abs(b) for a, b in zip(candidate.mtp_loss, reference.mtp_loss)),
             default=0.0,
         ),
+        router=max((abs(a - b) / abs(b) for a, b in zip(*losses)), default=0.0),
     )
     if candidate.grads is not None and reference.grads is not None:
         norms = {name: float(grad.norm()) for name, grad in reference.grads.items()}
@@ -461,7 +535,7 @@ def run_row(model: torch.nn.Module, row: Row) -> tuple[RunResult, RunResult, Run
     """The flat run, the shared run and the control run of a row. The shared pack runs first:
     the flat pack, which is the reference, then runs on modules that made a gathered call, as
     in a run that alternates the two. The control is forward only."""
-    flat, shared, control = build_batch(row.mtp + 1, row.cp)
+    flat, shared, control = build_batch(row.mtp + 1, row.cp, row.batch or BATCH)
     shared_run = run_pack(model, row, shared)
     return run_pack(model, row, flat), shared_run, run_pack(model, row, control, backward=False)
 
@@ -489,6 +563,15 @@ def assert_parity(row: Row) -> None:
     for name, error in diff["grads"].items():
         limit = next((v for k, v in row.tolerance.items() if name.endswith(k)), tolerance["grads"])
         assert error < limit, f"the gradient of {name} differs by {error:.3e} (tolerance {limit})"
+    if flat.expert_counts:
+        # Both runs log into one tracker, the shared run first: each must log every loss itself.
+        assert flat.router_losses and all(map(all, flat.router_losses.values())), flat.router_losses
+        assert shared.router_losses.keys() == flat.router_losses.keys(), [*shared.router_losses]
+        assert diff["router"] < scalars, f"{shared.router_losses} against {flat.router_losses}"
+        # Without the token weights a router counts a reused row once and a pad row as a token.
+        counts = f"expert counts {shared.expert_counts} against {flat.expert_counts}"
+        assert all(map(any, flat.expert_counts)), counts
+        assert shared.expert_counts == flat.expert_counts, counts
     assert control_diff > CONTROL_MINIMUM, (
         f"the shared buffer read as a flat pack differs from the flat pack by only "
         f"{control_diff:.3e}: the batch does not test the prefix"

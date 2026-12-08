@@ -574,7 +574,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "moe_router_fused_aux_scores (TE fused_topk_with_aux_loss_scores: per-token warp math, "
         "integer-atomic token counts) replays compact probs, indices, expert-bias counts and gradients. "
         "The token weights of a shared-prefix pack replay through the z-loss, the load-balancing "
-        "loss and the expert-bias counts.",
+        "loss and the expert-bias counts, from the routing map and from dense top-k indices, and "
+        "through the weighted quantile histogram and its logit range.",
     ),
     KernelEntry(
         name="moe_token_dispatchers",
