@@ -20,8 +20,8 @@
 Megatron Bridge builds DiffusionGemma only through ``DiffusionGemmaModelProvider``, which extends
 the Gemma 4 vision-language MoE provider. This config is the builder-backed counterpart: the
 Gemma 4 vision-language MoE config plus the DiffusionGemma fields that the model, its builder and
-the bridge read. The provider's diffusion training-objective settings (``diffusion_*``) belong to
-Megatron Bridge's training step and are not part of this config.
+the bridge read, plus the block-diffusion training objective's settings (``diffusion_*``), which
+``diffusion_gemma_step.forward_step`` reads. The objective settings are not exported to Hugging Face.
 """
 
 from dataclasses import dataclass
@@ -92,6 +92,25 @@ class DiffusionGemmaModelConfig(Gemma4VLModelConfig):
 
     freeze_self_conditioning: bool = False
     """Freeze the decoder's self-conditioning block."""
+
+    diffusion_loss_variant: str = "base-sft"
+    """Denoising objective: base-sft, reweighted-ce, loo-ce or reweighted-loo-ce (see loss.py)."""
+
+    diffusion_noise_min: float = 1e-3
+    diffusion_noise_max: float = 1.0 - 1e-3
+    """Range of the per-example diffusion time t; each target token is replaced with probability t."""
+
+    diffusion_weight_clip: float | None = None
+    """Upper bound on the reweighted variants' time weight, which grows as 1 / (1 - t)."""
+
+    diffusion_self_conditioning_prob: float = 0.0
+    """Probability that a microbatch is denoised with self-conditioning: a detached first pass whose
+    canvas logits feed the gradient pass. One draw per microbatch is shared by every rank that runs
+    the forward's collectives together, so ranks skip the first pass together."""
+
+    diffusion_decoder_loss_weight: float = 1.0
+    diffusion_encoder_loss_weight: float = 1.0
+    """Weights of the denoising loss and of the encoder's next-token loss on the clean target."""
 
 
 __all__ = ["DiffusionGemmaModelConfig", "DiffusionGemmaTransformerConfig"]
