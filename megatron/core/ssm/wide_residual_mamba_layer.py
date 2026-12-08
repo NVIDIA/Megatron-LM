@@ -2,7 +2,7 @@
 """Mamba layer specialization for streamwise wide-residual connections."""
 
 from contextlib import nullcontext
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 from torch import Tensor
 
@@ -15,12 +15,12 @@ from megatron.core.transformer.residual_connection import (
     ResidualConnectionState,
 )
 from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
-from megatron.core.transformer.spec_utils import build_module
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
+    WideResidualFusionMixin,
     WriteReadNorm,
-    _unfused_error,
     apply_combined_residual_keys,
     load_residual_state,
 )
@@ -28,17 +28,21 @@ from megatron.core.typed_torch import apply_module
 
 
 @dataclass
-class WideResidualMambaLayerSubmodules(MambaLayerSubmodules):
+class WideResidualMambaLayerSubmodules(WideResidualFusionMixin, MambaLayerSubmodules):
     """MambaLayerSubmodules plus the mixer's wide-residual connections (a fused spec selects a
     WriteReadNorm read and a DeferredWrite write)."""
 
-    residual_read: type = StreamwiseSigmoidWideResidualConnection
-    residual_write: type = StreamwiseSigmoidWideResidualConnection
+    residual_read: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection
+    residual_write: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection
 
-    @classmethod
-    def widen(cls, submodules: MambaLayerSubmodules):
-        """``submodules`` with the default wide-residual connections."""
-        return cls(**{f.name: getattr(submodules, f.name) for f in fields(submodules)})
+    def get_input_layernorm_module(self) -> tuple[str, ...]:
+        """Where a spec puts this layer's input RMSNorm, as attribute names from the layer: its
+        norm slot, or the mixer's in_proj it is fused into."""
+        return ("norm",) if self.norm is not IdentityOp else ("mixer", "in_proj")
+
+    def residual_endpoint_fields(self):
+        """Return the mixer's residual read and write field names."""
+        return (("residual_read", "residual_write"),)
 
 
 class WideResidualMambaLayer(MambaLayer):
@@ -46,20 +50,12 @@ class WideResidualMambaLayer(MambaLayer):
 
     supports_wide_residual_connections: bool = True
 
-    @classmethod
-    def get_input_layernorm_module(cls, submodules: MambaLayerSubmodules) -> tuple[str, ...]:
-        """Where a spec puts this layer's input RMSNorm, as attribute names from the layer: its
-        norm slot, or the mixer's in_proj it is fused into."""
-        return ("norm",) if submodules.norm is not IdentityOp else ("mixer", "in_proj")
-
-    def seam_connections(self):
-        """Return the constructed residual read and write for this branch."""
-        return self.residual_read, self.residual_write
-
     def seam_read_consumers(self):
         """Return the mixer projection consuming the fused read."""
         if self.submodules_config.norm is not IdentityOp:
-            raise _unfused_error(self)
+            raise ValueError(
+                f"cannot fuse layer {self.layer_number}: mixer input RMSNorm is still in norm"
+            )
         return (self.mixer.in_proj,)
 
     def seam_write_producers(self):
@@ -75,9 +71,12 @@ class WideResidualMambaLayer(MambaLayer):
         pp_layer_offset: int = 0,
         name: str | None = None,
         is_mtp_layer: bool = False,
+        residual_fusion=None,
     ) -> None:
-        if not isinstance(submodules, WideResidualMambaLayerSubmodules):
-            submodules = WideResidualMambaLayerSubmodules.widen(submodules)
+        if residual_fusion is not None:
+            submodules = residual_fusion(layer_number)
+        elif config.moe_shortcut_wide_residual_norm_fusion:
+            raise ValueError("Use a wide-residual stack spec to build fused residuals")
         if is_mtp_layer:
             raise ValueError(
                 "MTP auxiliary stacks must use ordinary-width MambaLayer, not "
@@ -101,12 +100,18 @@ class WideResidualMambaLayer(MambaLayer):
                 "returns its own residual."
             )
 
+        # Direct layer construction also accepts ordinary MambaLayerSubmodules.
+        connections = (
+            submodules
+            if isinstance(submodules, WideResidualMambaLayerSubmodules)
+            else WideResidualMambaLayerSubmodules
+        )
         self.residual_read = build_module(
-            submodules.residual_read, config, self.layer_number, "mamba", operation="read"
+            connections.residual_read, config, self.layer_number, "mamba", operation="read"
         )
         self.fused = isinstance(self.residual_read, WriteReadNorm)
         self.residual_write = build_module(
-            submodules.residual_write, config, self.layer_number, "mamba", operation="write"
+            connections.residual_write, config, self.layer_number, "mamba", operation="write"
         )
         self.register_load_state_dict_pre_hook(load_residual_state)
         self.residual_stream_hidden_size = (

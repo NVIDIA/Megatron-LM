@@ -23,9 +23,9 @@ from megatron.core.models.hybrid.shortcut_block import (
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer import wide_residual
+from megatron.core.transformer import residual_connection, wide_residual
 from megatron.core.transformer.module import TwoStageAttentionLayer
-from megatron.core.transformer.residual_connection import ResidualBranchInput
+from megatron.core.transformer.residual_connection import ResidualBranchInput, residual_endpoints
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
@@ -857,8 +857,6 @@ def _hybrid_model(pattern, mixer="mamba", hidden=3072, optimized=False, blocks=N
     config = _fused_config(**(options | overrides))
     family = "gated_delta_product" if mixer == "gdp" else "hybrid"
     spec = getattr(specs, f"wide_residual_{family}{'_inference' * optimized}_stack_spec")
-    if config.moe_shortcut_wide_residual_norm_fusion:
-        spec = specs.shortcut_fusion_stack_spec(spec)
     model = HybridModel(
         config, spec, vocab_size=128, max_sequence_length=128, hybrid_layer_pattern=pattern
     )
@@ -866,7 +864,9 @@ def _hybrid_model(pattern, mixer="mamba", hidden=3072, optimized=False, blocks=N
     expected = expected if config.moe_shortcut_connection else 0
     blocks = [b for b in model.decoder.layers if isinstance(b, ShortcutMoEBlock)]
     fused = config.moe_shortcut_wide_residual_norm_fusion
-    assert len(blocks) == expected and all(b.fuses_residual_seams == fused for b in blocks)
+    assert len(blocks) == expected and all(
+        type(b) is ShortcutMoEBlock and b.fuses_residual_seams == fused for b in blocks
+    )
     return model.cuda()
 
 
@@ -928,8 +928,9 @@ def test_disabled_fusion_skips_seam_setup(model_parallel, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("disabled fusion entered seam setup")
 
-    monkeypatch.setattr(specs, "shortcut_fusion_stack_spec", unexpected)
-    monkeypatch.setattr(WriteReadNorm, "link_write", unexpected)
+    hook = specs.wide_residual_hybrid_stack_spec.build_hook
+    monkeypatch.setattr(residual_connection, "apply_residual_fusion_specs", unexpected)
+    monkeypatch.setitem(hook.keywords, "make_binder", unexpected)
     model = _hybrid_model("M-*E", hidden=256, moe_shortcut_wide_residual_norm_fusion=False)
     _train_step(model, 128)
     assert not any(isinstance(module, WriteReadNorm) for module in model.modules())
@@ -983,7 +984,7 @@ def test_fused_norm_keeps_optimizer_group(model_parallel, multiplier):
     config = OptimizerConfig(lr=0.1, rmsnorm_weight_decay_mult=multiplier)
     groups = _get_param_groups([model, twin], config, get_standard_config_overrides(config))
     decay = {p: group["wd_mult"] for group in groups for p in group["params"]}
-    read, _ = model.decoder.layers[1].seam_connections()
+    read = model.decoder.layers[1].residual_read_mlp
     name = next(name for name, p in model.named_parameters() if p is read.weight)
     original = twin.get_parameter(_unfused_names(model)[name])
     assert decay[read.weight] == decay[original] == (multiplier or 0.0)
@@ -1274,7 +1275,7 @@ def test_fused_seams_distributed_optimizer_steps(model_parallel):
     # Adam amplifies sign changes in small gradients. Measure the effect of perturbing the
     # unfused embedding by one BF16 relative ulp, as in the forward/backward parity test.
     control.embedding.register_forward_hook(lambda _, args, out: out * (1 + 2**-7))
-    norm = fused.decoder.layers[-1].seam_connections()[0].weight
+    norm = fused.decoder.layers[-1].residual_read_mlp.weight
     name = next(n for n, p in fused.named_parameters() if p is norm)
     unfused_name = _unfused_names(fused)[name]
     rng = torch.Generator(device="cuda").manual_seed(71 + Utils.rank)
@@ -1319,8 +1320,8 @@ def test_mxfp8_high_precision_backward_uses_bf16_handoffs(model_parallel):
     model = _hybrid_model(
         "---", hidden=2048, **MXFP8, fp8_recipe_attrs={"backward_override": "high_precision"}
     ).train()
-    read, _ = model.decoder.layers[1].seam_connections()
-    next_read, _ = model.decoder.layers[2].seam_connections()
+    read = model.decoder.layers[1].residual_read_mlp
+    next_read = model.decoder.layers[2].residual_read_mlp
     assert (read.output_format,) == next_read.update_formats == ("bf16",)
     _train_step(model, 2048)
     assert torch.isfinite(model.decoder.layers[1].mlp.linear_fc1.weight.grad).all()
@@ -1341,45 +1342,29 @@ def test_stack_links_with_grouped_precision_names(model_parallel):
     recipe = _gemm_recipe("decoder." + path, mxfp8=True)
     stack = _hybrid_model("-*E", hidden=2048, quant_recipe=recipe).decoder
     assert stack.get_submodule(path).te_quant_params is not None
-    read, _ = stack.layers[1].compute_layer.seam_connections()
-    next_read, _ = stack.layers[1].moe_layer.seam_connections()
+    read = stack.layers[1].compute_layer.residual_read_self_attn
+    next_read = stack.layers[1].moe_layer.residual_read_mlp
     assert read.output_format == "bf16"
     assert next_read.update_formats == ("mxfp8",)
 
 
-@pytest.mark.parametrize("standalone,fused", [(True, False), (True, True), (False, True)])
-def test_seams_use_finalized_layer_recipe(model_parallel, standalone, fused):
+def test_seams_use_finalized_model_recipe(model_parallel):
     from megatron.core.models.hybrid.hybrid_layer_allocation import validate_segment_layers
-    from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.core.transformer.spec_utils import build_module
 
-    config = _fused_config(hidden_size=2048, moe_shortcut_wide_residual_norm_fusion=fused)
+    config = _fused_config(hidden_size=2048)
     layers = validate_segment_layers("--", config)
     layers[1].quant_recipe = _gemm_recipe("decoder.layers.1.mlp.linear_fc1", mxfp8=True)
-    spec = specs.wide_residual_hybrid_stack_spec
-    if fused:
-        spec = specs.shortcut_fusion_stack_spec(spec)
-    if standalone:
-        stack = build_module(
-            spec,
-            config,
-            name="decoder",
-            layer_config_list=layers,
-            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
-        )
-        if fused:
-            wide_residual.link_residual_seams(stack)
-    else:
-        stack = HybridModel(
-            config, spec, vocab_size=128, max_sequence_length=32, hybrid_layer_config_list=layers
-        ).decoder
-    assert stack.layers[0].mlp.linear_fc1.te_quant_params is None
-    # HybridModel finalizes from its model-wide recipe. A standalone stack retains its layer recipe.
-    assert (stack.layers[1].mlp.linear_fc1.te_quant_params is not None) == standalone
-    if fused:
-        assert stack.layers[1].seam_connections()[0].output_format == (
-            "mxfp8" if standalone else "bf16"
-        )
+    stack = HybridModel(
+        config,
+        specs.wide_residual_hybrid_stack_spec,
+        vocab_size=128,
+        max_sequence_length=32,
+        hybrid_layer_config_list=layers,
+    ).decoder
+
+    # The model-wide BF16 recipe takes precedence over the layer's MXFP8 override.
+    assert stack.layers[1].mlp.linear_fc1.te_quant_params is None
+    assert stack.layers[1].residual_read_mlp.output_format == "bf16"
 
 
 @pytest.mark.parametrize("stack_mxfp8", [False, True])
@@ -1394,8 +1379,8 @@ def test_mxfp8_handoff_uses_gemm_override(model_parallel, stack_mxfp8):
     model = _hybrid_model("---", hidden=2048, quant_recipe=recipe, **options).train()
     _, middle, last = model.decoder.layers
     inherited, overridden = ("mxfp8", "bf16") if stack_mxfp8 else ("bf16", "mxfp8")
-    middle_read, _ = middle.seam_connections()
-    last_read, _ = last.seam_connections()
+    middle_read = middle.residual_read_mlp
+    last_read = last.residual_read_mlp
     assert middle_read.update_formats == (last_read.output_format,) == (inherited,)
     assert last_read.update_formats == (middle_read.output_format,) == (overridden,)
     _train_step(model, 2048)
@@ -1639,8 +1624,6 @@ def test_fusion_spec_keeps_sharded_checkpoint_keys(model_parallel):
         }
 
     assert keys(True) == keys(False)
-    fused = specs.shortcut_fusion_stack_spec(specs.wide_residual_hybrid_stack_spec)
-    assert specs.shortcut_fusion_stack_spec(fused) is fused  # fusion and custom specs unchanged
 
 
 def test_fusion_rejects_batch_first_mamba_mxfp8(model_parallel):
@@ -1707,8 +1690,8 @@ def test_gdp_dsa_fuses_residuals_with_shared_indexer_input(model_parallel, optim
         .train(not optimized)
     )
     _, gdp, dsa = model.decoder.layers
-    assert isinstance(gdp.seam_connections()[0], WriteReadNorm)
-    read = dsa.seam_connections()[0]
+    assert isinstance(gdp.residual_read, WriteReadNorm)
+    read = dsa.residual_read_self_attn
     assert isinstance(read, WriteReadNorm) and read.output_format == "bf16"
     qkv, indexer = dsa.self_attention.linear_qkv, dsa.self_attention.core_attention.indexer
     assert not hasattr(qkv, "layer_norm_weight")
@@ -1768,16 +1751,16 @@ def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
         compute, moe = block.compute_layer, block.moe_layer
         branch = compute.mixer if isinstance(compute, MambaLayer) else compute.self_attention
         projection = getattr(branch, "in_proj", None) or branch.linear_qkv
-        check_read(compute.seam_connections()[0], "mxfp8", projection)
+        check_read(residual_endpoints(compute)[0][0], "mxfp8", projection)
         fc1 = moe.mlp.shared_experts.linear_fc1
-        check_read(moe.seam_connections()[0], "mxfp8", fc1)
+        check_read(moe.residual_read_mlp, "mxfp8", fc1)
         # The router and the dispatcher: two BF16 consumers sharing the same output.
         dispatcher = moe.mlp.token_dispatcher
         shortcut = block.shortcut_residual_read
         assert shortcut.handoff is None
         check_read(shortcut, "bf16", moe.mlp.router, dispatcher)
     plain = [layer for layer in model.decoder.layers if not isinstance(layer, ShortcutMoEBlock)]
-    mlp_read = plain[1].seam_connections()[0]  # an MLP layer
+    mlp_read = plain[1].residual_read_mlp  # an MLP layer
     check_read(mlp_read, "mxfp8", plain[1].mlp.linear_fc1)
     block = latent.decoder.layers[-1]
     mlp, shortcut = block.moe_layer.mlp, block.shortcut_residual_read
@@ -1785,10 +1768,10 @@ def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
     for hidden, precision in [(256, {}), (2048, MXFP8)]:
         lone_moe = _hybrid_model("-*EE-", hidden=hidden, blocks=1, **precision).decoder.layers[2]
         assert not isinstance(lone_moe, ShortcutMoEBlock)
-        check_read(lone_moe.seam_connections()[0], "bf16", lone_moe.mlp)
+        check_read(lone_moe.residual_read_mlp, "bf16", lone_moe.mlp)
     standalone = _hybrid_model("M*EE-", hidden=256, **NO_SHORTCUT)
     for layer in standalone.decoder.layers[1:]:
-        read = layer.seam_connections()[0]
+        ((read, _),) = residual_endpoints(layer)
         moe = getattr(layer, "mlp", None)
         if layer.layer_number in (3, 4):  # the two E layers
             check_read(read, "bf16", moe)
@@ -1800,40 +1783,37 @@ def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
             layers.extend((layer.compute_layer, layer.moe_layer))
         else:
             layers.append(layer)
-    reads, writes = zip(*(layer.seam_connections() for layer in layers))
+    reads, writes = zip(*(pair for layer in layers for pair in residual_endpoints(layer)))
     assert not isinstance(reads[0], WriteReadNorm)
     assert all(isinstance(read, WriteReadNorm) for read in reads[1:])
     assert all(write.handoff is read.handoff for write, read in zip(writes, reads[1:]))
     assert type(writes[-1]) is StreamwiseSigmoidWideResidualConnection
 
-    fused = specs.shortcut_fusion_stack_spec(specs.wide_residual_hybrid_stack_spec)
-    last = fused.submodules.last_layer_submodules
-
-    class LastMLPLayer(specs.WideResidualTransformerLayer):
-        pass
-
-    last = replace(last, mlp_layer=replace(last.mlp_layer, module=LastMLPLayer))
-    final_mlp = replace(fused, submodules=replace(fused.submodules, last_layer_submodules=last))
-    monkeypatch.setattr(specs, "shortcut_fusion_stack_spec", lambda spec: final_mlp)
-    layers = _hybrid_model("---", hidden=256).decoder.layers
-    assert [type(layer) for layer in layers] == [specs.WideResidualTransformerLayer] * 2 + [
-        LastMLPLayer
-    ]
-
-    stock_mamba = specs.wide_residual_hybrid_stack_spec.submodules.mamba_layer
-    unfused_mamba = replace(fused, submodules=replace(fused.submodules, mamba_layer=stock_mamba))
-    monkeypatch.setattr(specs, "shortcut_fusion_stack_spec", lambda spec: unfused_mamba)
-    with pytest.raises(ValueError, match=r"cannot fuse layer 2 .*mixer\.in_proj\) was not moved"):
-        _hybrid_model("-M-", hidden=256)
-    monkeypatch.setattr(specs, "shortcut_fusion_stack_spec", lambda spec: fused)
     with pytest.raises(ValueError, match="at least two layers"):
         _hybrid_model("M", hidden=256)
-    # A layer whose input norm is not where its class supports stays unfused in the fused spec;
-    # building with it is rejected for that reason.
-    mla = fused.submodules.mla_layer
-    assert mla is specs.wide_residual_hybrid_stack_spec.submodules.mla_layer
-    with pytest.raises(ValueError, match="must be fused into self_attention's linear_qkv"):
-        mla.module.get_input_layernorm_module(mla.submodules)
+    stock = specs.wide_residual_hybrid_stack_spec
+
+    # A custom layer kind keeps its constructor. An unsupported input norm fails during the build.
+    class CustomMLP(specs.WideResidualTransformerLayer):
+        pass
+
+    submodules = replace(
+        stock.submodules, mlp_layer=replace(stock.submodules.mlp_layer, module=CustomMLP)
+    )
+    monkeypatch.setattr(
+        specs, "wide_residual_hybrid_stack_spec", replace(stock, submodules=submodules)
+    )
+    assert all(
+        type(layer) is CustomMLP for layer in _hybrid_model("---", hidden=256).decoder.layers
+    )
+    submodules = replace(stock.submodules, attention_layer=stock.submodules.mla_layer)
+    monkeypatch.setattr(
+        specs, "wide_residual_hybrid_stack_spec", replace(stock, submodules=submodules)
+    )
+    with pytest.raises(
+        ValueError, match="cannot fuse layer 2.*must be fused into self_attention's linear_qkv"
+    ):
+        _hybrid_model("-*-", hidden=256)
 
 
 @pytest.mark.parametrize("training", [False, True])
@@ -1843,7 +1823,7 @@ def test_deferred_writes_are_consumed_within_one_forward(model_parallel, trainin
 
     model = _hybrid_model("M-*E-ME", hidden=256).train(training)
     compute_read = next(
-        block.compute_layer.seam_connections()[0]
+        residual_endpoints(block.compute_layer)[0][0]
         for block in model.decoder.layers
         if isinstance(block, ShortcutMoEBlock) and block.fused_shortcut_read
     )
@@ -1855,7 +1835,11 @@ def test_deferred_writes_are_consumed_within_one_forward(model_parallel, trainin
         events.append("compute read")
 
     compute_read.register_forward_pre_hook(observe_read)
-    reads = [layer.seam_connections()[0] for layer in model.decoder.physical_layers()[1:]]
+    reads = [
+        read
+        for layer in model.decoder.physical_layers()[1:]
+        for read, _ in residual_endpoints(layer)
+    ]
     handoff = reads[0].handoff
     tensor = torch.zeros(1)
     prepared = ResidualBranchInput(tensor, (tensor,))
@@ -1924,10 +1908,10 @@ def test_packed_shortcut_keeps_expert_rows_in_residual_order(model_parallel, mxf
 def test_shortcut_rejects_bf16_residual_before_fused_read(model_parallel):
     model = _hybrid_model("-*E", hidden=256, fp32_residual_connection=True)
     first, block = model.decoder.layers
-    _, write = first.seam_connections()
+    write = first.residual_write_mlp
     update = torch.zeros(1, 1, 256, device="cuda", dtype=torch.bfloat16)
     residual = update.repeat(1, 1, write.num_streams)
     with torch.no_grad():
         write((update, None), state=(residual,), dropout_probability=0.0, training=False)
         with pytest.raises(ValueError, match="requires an FP32 residual"):
-            block.shortcut_residual_read()
+            block._read_shortcut_hidden(residual, recompute_context=None)

@@ -8,7 +8,6 @@ from megatron.core import parallel_state
 from megatron.core.activations import squared_relu
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.models.hybrid.hybrid_layer_specs import (
-    shortcut_fusion_stack_spec,
     wide_residual_gated_delta_product_inference_stack_spec,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -115,13 +114,13 @@ class TestFusedShortcutMoECudaGraphE2E(TestShortcutMoECudaGraphE2E):
     """The same with the fused residual seams: lone layers -> block -> lone attention."""
 
     PATTERN = "M-ME*"
-    STACK_SPEC = shortcut_fusion_stack_spec(wide_residual_gated_delta_product_inference_stack_spec)
+    STACK_SPEC = wide_residual_gated_delta_product_inference_stack_spec
     CONFIG = {"moe_shortcut_wide_residual_norm_fusion": True, "hidden_dropout": 0.0}
 
     def _create_model(self):
         model = super()._create_model()
         layers = model.decoder.layers
-        assert layers[2].fuses_residual_seams
+        assert layers[2].fused_shortcut_read
         assert isinstance(layers[0].residual_write, DeferredWrite)
         assert isinstance(layers[1].residual_write_mlp, DeferredWrite)
         return model

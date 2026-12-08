@@ -90,6 +90,8 @@ def install_columns(output, operand, slot) -> None:
     data = operand._rowwise_data
     interval = (data if data._base is None else data._base)._shortcut_replay
 
+    # The usual LM loss backpropagates through the final residual write first. A loss on this
+    # projection can bypass that write, so replay here if its columns are still missing.
     def unpack(size):
         if slot.columns is None:
             interval.replay()
