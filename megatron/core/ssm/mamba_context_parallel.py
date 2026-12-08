@@ -389,6 +389,74 @@ def _all_to_all_hp2cp(
     return output
 
 
+class _SeqPermute(torch.autograd.Function):
+    """Differentiable bijective sequence permutation using pure gathers (no atomics)."""
+
+    @staticmethod
+    def forward(ctx, input_: torch.Tensor, fwd_index: torch.Tensor, inv_index: torch.Tensor):
+        """Gather tokens along dim 0 according to ``fwd_index``."""
+        ctx.inv_index = inv_index
+        return input_.index_select(0, fwd_index)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        """Gather gradients back along dim 0 using the inverse permutation."""
+        return grad_output.index_select(0, ctx.inv_index), None, None
+
+
+def _get_thd_load_balance_indices(
+    packed_seq_params: PackedSeqParams, total_tokens: int, cp_size: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return cached (redo_index, undo_index) bijections for THD CP load balancing."""
+    assert tex is not None and is_te_min_version("1.10.0"), (
+        "Please update Transformer Engine to >= 1.10 to use "
+        "Context Parallel with THD format data"
+    )
+    if packed_seq_params.cu_seqlens_q_padded is not None:
+        cu_seqlens = packed_seq_params.cu_seqlens_q_padded
+    else:
+        cu_seqlens = packed_seq_params.cu_seqlens_q
+    try:
+        version = cu_seqlens._version
+    except RuntimeError:
+        version = None
+    cached = getattr(packed_seq_params, "_cp_load_balance_cache", None)
+    if (
+        cached is not None
+        and version is not None
+        and cached[0] is cu_seqlens
+        and cached[1] == version
+        and cached[2] == total_tokens
+        and cached[3] == cp_size
+        and cached[4].device == device
+    ):
+        return cached[4], cached[5]
+
+    assert total_tokens % cp_size == 0
+    seqlen_per_rank = total_tokens // cp_size
+    redo_index = torch.empty(total_tokens, device=device, dtype=torch.int32)
+    for cp_rank in range(cp_size):
+        start = cp_rank * seqlen_per_rank
+        end = start + seqlen_per_rank
+        redo_index[start:end] = tex.thd_get_partitioned_indices(
+            cu_seqlens, total_tokens, cp_size, cp_rank
+        )
+    undo_index = torch.empty_like(redo_index)
+    undo_index[redo_index] = torch.arange(total_tokens, device=device, dtype=redo_index.dtype)
+    if version is not None and not (
+        device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    ):
+        packed_seq_params._cp_load_balance_cache = (
+            cu_seqlens,
+            version,
+            total_tokens,
+            cp_size,
+            redo_index,
+            undo_index,
+        )
+    return redo_index, undo_index
+
+
 def _undo_attention_load_balancing(
     input_: torch.Tensor, cp_size: int, packed_seq_params: Optional[PackedSeqParams] = None
 ) -> torch.Tensor:
@@ -407,24 +475,10 @@ def _undo_attention_load_balancing(
         reordered_chunks = [chunks[i] for i in order]
         return torch.cat(reordered_chunks, dim=0)
     else:
-        assert tex is not None and is_te_min_version("1.10.0"), (
-            "Please update Transformer Engine to >= 1.10 to use "
-            "Context Parallel with THD format data"
+        redo_index, undo_index = _get_thd_load_balance_indices(
+            packed_seq_params, input_.size(0), cp_size, input_.device
         )
-        if packed_seq_params.cu_seqlens_q_padded is not None:
-            cu_seqlens = packed_seq_params.cu_seqlens_q_padded
-        else:
-            cu_seqlens = packed_seq_params.cu_seqlens_q
-        total_tokens = input_.size(0)
-        assert total_tokens % cp_size == 0
-        seqlen_per_rank = total_tokens // cp_size
-        output = torch.empty_like(input_)
-        for cp_rank in range(cp_size):
-            start = cp_rank * seqlen_per_rank
-            end = start + seqlen_per_rank
-            index = tex.thd_get_partitioned_indices(cu_seqlens, total_tokens, cp_size, cp_rank)
-            output[index] = input_[start:end]
-        return output
+        return _SeqPermute.apply(input_, undo_index, redo_index)
 
 
 def _redo_attention_load_balancing(
@@ -445,22 +499,7 @@ def _redo_attention_load_balancing(
         reordered_chunks = [chunks[i] for i in order]
         return torch.cat(reordered_chunks, dim=0)
     else:
-        assert tex is not None and is_te_min_version("1.10.0"), (
-            "Please update Transformer Engine to >= 1.10 to use "
-            "Context Parallel with THD format data"
+        redo_index, undo_index = _get_thd_load_balance_indices(
+            packed_seq_params, input_.size(0), cp_size, input_.device
         )
-        if packed_seq_params.cu_seqlens_q_padded is not None:
-            cu_seqlens = packed_seq_params.cu_seqlens_q_padded
-        else:
-            cu_seqlens = packed_seq_params.cu_seqlens_q
-        total_tokens = input_.size(0)
-        assert total_tokens % cp_size == 0
-        seqlen_per_rank = total_tokens // cp_size
-        index = torch.empty(total_tokens, device=input_.device, dtype=torch.int32)
-        for cp_rank in range(cp_size):
-            start = cp_rank * seqlen_per_rank
-            end = start + seqlen_per_rank
-            index[start:end] = tex.thd_get_partitioned_indices(
-                cu_seqlens, total_tokens, cp_size, cp_rank
-            )
-        return input_.index_select(0, index)
+        return _SeqPermute.apply(input_, redo_index, undo_index)
