@@ -945,8 +945,22 @@ class MultimodalRequestMixin:
                     video_fps=video_fps,
                 )
 
+        mrope_position_ids = None
+        mrope_position_delta = None
+        compute_mrope = getattr(
+            self.controller.inference_wrapped_model, "compute_mrope_positions", None
+        )
+        if has_images and compute_mrope is not None:
+            mrope_position_ids, mrope_position_delta = compute_mrope(
+                tokens, imgs_sizes=imgs_sizes, num_frames=num_frames, modality=modality
+            )
+
         self.context.add_vlm_request_data(
-            request_id, image_embeddings=image_embeddings, image_token_mask=mask_tensor
+            request_id,
+            image_embeddings=image_embeddings,
+            image_token_mask=mask_tensor,
+            mrope_position_ids=mrope_position_ids,
+            mrope_position_delta=mrope_position_delta,
         )
 
         # Image-bearing requests can share KV only when their block-hash chain
