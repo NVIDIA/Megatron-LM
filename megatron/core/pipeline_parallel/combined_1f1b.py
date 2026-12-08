@@ -397,6 +397,12 @@ def combined_forward_backward_step(
                 f_schedule_plan, AbstractSchedulePlan
             ), "first output of forward_step_func must be one instance of AbstractSchedulePlan"
 
+        # The FSDP adapter loads the pipeline scheduler during import.
+        from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
+
+        if isinstance(f_model, FullyShardedDataParallelV2):
+            f_schedule_plan.register_fsdp_hooks(f_model)
+
         # Wire per-layer FSDP parameter release callbacks.  The EP overlap
         # schedule bypasses normal FSDP forward/backward hooks, so we release
         # each layer's all-gathered parameters explicitly after its compute.
@@ -420,7 +426,7 @@ def combined_forward_backward_step(
                 layer_plan = f_schedule_plan.get_layer(i)
                 # Wire explicit FSDP reshard hooks for the EP-overlap schedule,
                 # which bypasses the normal TransformerLayer-level FSDP hooks.
-                layer_plan.set_fsdp_reshard_hooks(
+                layer_plan.set_fsdp_schedule_callbacks(
                     forward_fsdp_wrapper.post_forward_release_module,
                     forward_fsdp_wrapper.post_backward_release_module,
                 )

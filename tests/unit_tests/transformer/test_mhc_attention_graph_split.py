@@ -335,10 +335,11 @@ def packed_split_layer(hybrid_split_wrapper, request, monkeypatch):
         layer._forward_mhc_attention_post_cuda_graph = Mock(return_value=(residual, None))
         layer._forward_mlp = Mock(return_value=residual)
     layer.config = config
-    # register_te_cuda_graph() is bypassed above; mirror its padding-mask graph state.
+    # register_te_cuda_graph() is bypassed above; mirror its padding-mask and pair-link state.
     graph_layer = layer.inner_layer if request.param == "hybrid" else layer
     graph_layer._te_cuda_graph_padding_mask_shape_seen = None
     graph_layer._te_cuda_graph_padding_mask_shape = None
+    graph_layer._te_cuda_graph_pair_link = None
     layer.off_interface = Mock()
     # Graph replay owns the TE graph offload lifecycle through get_offload_interface().
     layer.get_offload_interface = lambda: layer.off_interface
