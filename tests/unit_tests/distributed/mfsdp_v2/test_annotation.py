@@ -235,7 +235,7 @@ def test_frozen_child_without_grad_inputs_skips_backward_range(distributed_setup
         model.zero_grad(set_to_none=True)
         loss = model(torch.ones(2, 4, device=distributed_setup.device)).sum()
         frozen_layer = model.layers[0]
-        frozen_layer.unshard(Phase.BACKWARD)
+        frozen_layer.unshard(Phase.BACKWARD, wait=False)
         loss.backward()
         for group in frozen_layer.parameter_groups:
             assert not group._unshard_events
