@@ -42,7 +42,7 @@ from torch.distributed.checkpoint.metadata import (
     TensorProperties,
 )
 from torch.distributed.checkpoint.planner import TensorWriteData, WriteItem, WriteItemType
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor, Replicate
 
 from .dbuffer import DBuffer
 from .layout import non_leading_numel
@@ -190,11 +190,9 @@ def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
             "not another tensor of its parameter group."
         )
 
-    buffer = parameter_group.main_weight
-    shard_axes = [axis for axis, p in enumerate(buffer.placements) if isinstance(p, Shard)]
-    if shard_axes:
-        buffer = buffer.allgather(shard_axes)
-    return buffer.get_tensor_view(index).clone()
+    main_weight = parameter_group.main_weight
+    replicated = main_weight.redistribute((Replicate(),) * main_weight.mesh.ndim)
+    return replicated.get_tensor_view(index).clone()
 
 
 def _build_chunk_metadata(row_offset: int, rows: int, shape: torch.Size) -> ChunkStorageMetadata:
