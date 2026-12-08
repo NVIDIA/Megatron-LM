@@ -851,8 +851,9 @@ def save_checkpoint(
     # Monitor for the checkpointing timeout (no-op if FT is not enabled)
     ft_integration.on_checkpointing_start()
 
-    # Only rank zero of the data parallel writes to the disk.
-    model = _unwrap_checkpoint_model(model, save_format, cfg.ddp)
+    # Only rank zero of the data parallel writes to the disk. Converters run from an
+    # inference container, which has no DDP section; the load path already tolerates that.
+    model = _unwrap_checkpoint_model(model, save_format, getattr(cfg, "ddp", None))
 
     # --freeze-all-layers: weights are frozen, so skip the weight write and its finalizers; dump
     # progress is recorded separately via the post-logits finalize (see the async block below).
@@ -2067,13 +2068,75 @@ def _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks):
     )
 
 
+def _fsdp_dtensor_optimizer_name_map(model_chunks):
+    """Map a chunk-local parameter name to its global FQN when that mapping is unique.
+
+    Megatron-FSDP v1 keys optimizer state with ``named_parameters()``, so a later pipeline
+    stage still says ``layers.0`` for the layer whose ``layer_number`` is 5. v2 keys are
+    already those global FQNs. A local name shared by more than one chunk is ambiguous
+    between those globals and is left unchanged.
+    """
+    candidates = {}
+    for chunk in model_chunks:
+        layer_names = _get_fsdp_dtensor_layer_fqn_map(chunk)
+        for name, _parameter in chunk.named_parameters(remove_duplicate=False):
+            global_name = _translate_fsdp_dtensor_fqn(name, layer_names)
+            pairs = (
+                (name, global_name),
+                (_strip_wrapper_prefixes(name), _strip_wrapper_prefixes(global_name)),
+            )
+            for source, destination in pairs:
+                candidates.setdefault(source, set()).add(destination)
+    return {
+        source: next(iter(destinations))
+        for source, destinations in candidates.items()
+        if len(destinations) == 1
+    }
+
+
+def _align_fsdp_dtensor_optimizer_names(optimizer_state, model_chunks):
+    """Rewrite v1 optimizer names, including parameter-group metadata, to global FQNs.
+
+    The returned dictionaries are new, and their tensor values are the originals, so a
+    later restore of the caller's state dict still sees the filled storage.
+    """
+    name_map = _fsdp_dtensor_optimizer_name_map(model_chunks)
+
+    def translate(name):
+        mapped = name_map.get(name)
+        if mapped is not None:
+            return mapped
+        stripped = _strip_wrapper_prefixes(name)
+        mapped = name_map.get(stripped)
+        if mapped is None or stripped == name:
+            return name
+        return name[: len(name) - len(stripped)] + mapped
+
+    def remap(mapping):
+        remapped = {}
+        for name, value in mapping.items():
+            new_name = translate(name)
+            if new_name in remapped and remapped[new_name] is not value:
+                raise ValueError(f"Non-unique Megatron-FSDP optimizer parameter name: {new_name}")
+            remapped[new_name] = value
+        return remapped
+
+    aligned = optimizer_state.copy()
+    if "state" in aligned:
+        aligned["state"] = remap(aligned["state"])
+    if "param_to_group_meta" in aligned:
+        aligned["param_to_group_meta"] = remap(aligned["param_to_group_meta"])
+    return aligned
+
+
 def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
     """Prepare model and optimizer state for ``fsdp_dtensor`` checkpoint save/load.
 
     1. Merge PP/VPP model chunks under ``model`` using global layer FQNs.
-    2. Apply FP8, SwiGLU, MLA, expert-name and MTP checkpoint transforms using
-       global parameter/module lookups. Optimizer names stay global throughout.
-    3. Preserve optimizer parameter-group metadata.
+    2. Rewrite v1 optimizer parameter names, including parameter-group metadata,
+       onto those same global FQNs. v2 names are already global.
+    3. Apply FP8, SwiGLU, MLA, expert-name and MTP checkpoint transforms using
+       global parameter/module lookups.
     4. Attach DCP chunk metadata for uneven DTensor shards.
 
     Tensor views share their original storage. The caller performs I/O and
@@ -2097,7 +2160,12 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
     handle_fp8_extra_state_case(state_dict['model'])
 
     if 'optimizer' in state_dict:
-        for name in state_dict['optimizer']['state']:
+        state_dict['optimizer'] = _align_fsdp_dtensor_optimizer_names(
+            state_dict['optimizer'], model_chunks
+        )
+        optimizer_names = list(state_dict['optimizer']['state'])
+        optimizer_names.extend(state_dict['optimizer'].get('param_to_group_meta', {}))
+        for name in optimizer_names:
             if _strip_wrapper_prefixes(name) not in model.parameters_by_fqn:
                 raise ValueError(f"Megatron-FSDP optimizer parameter has no model owner: {name}")
 
