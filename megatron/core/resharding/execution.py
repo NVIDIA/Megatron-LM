@@ -76,7 +76,11 @@ def _requires_bf16_staging(param: torch.Tensor) -> bool:
     is_gtp = gtp_api.HAVE_GTP and gtp_api.is_gtp_param(param)
     # Ordinary params retain the existing MXFP8 path. GTP also accepts TE's
     # generic quantized tensor type, which includes native NVFP4 weights.
-    return is_mxfp8tensor(param) or (is_gtp and is_float8tensor(param))
+    return (
+        is_mxfp8tensor(param)
+        or (is_gtp and is_float8tensor(param))
+        or getattr(param, "writeback", None) is not None
+    )
 
 
 def _collect_source_buffer_dtypes(
@@ -463,7 +467,11 @@ def _execute_batch(
     had_quantized_staging = bool(pending_quantized)
     with _native_gtp_load_context(dst_module, pending_quantized), torch.no_grad():
         for dst_param, full_bf16 in pending_quantized.values():
-            dst_param.quantize_(full_bf16)
+            if hasattr(dst_param, "quantize_"):
+                dst_param.quantize_(full_bf16)
+            else:
+                # A plain parameter released to a kernel-layout copy.
+                dst_param.writeback(full_bf16)
     pending_quantized.clear()
     return had_quantized_staging
 

@@ -77,6 +77,7 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
 from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.moe.experts import materialize_expert_params, release_expert_params
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.utils import (
     set_model_config_attribute,
@@ -3370,6 +3371,10 @@ def megatron_rl_inference_mode(
         if cuda_graph_impl != "none" and not cfg.rl.rl_training_cuda_graphs:
             toggle_cuda_graphs(lang_module, cuda_graph_impl)
 
+        if training_model is None:
+            with nvtx_range("rl/release-expert-params", time=True):
+                release_expert_params(lang_module)
+
         torch.cuda.empty_cache()
 
         inference_interface = get_inference_interface(args, loop, model)
@@ -3381,6 +3386,9 @@ def megatron_rl_inference_mode(
 
         with nvtx_range("rl/suspend-engine", time=dist.get_rank() == 0):
             loop.run_until_complete(inference_interface.suspend())
+        if training_model is None:
+            with nvtx_range("rl/materialize-expert-params", time=True):
+                materialize_expert_params(lang_module)
 
         if cuda_graph_impl != "none" and not cfg.rl.rl_training_cuda_graphs:
             toggle_cuda_graphs(lang_module, 'none')

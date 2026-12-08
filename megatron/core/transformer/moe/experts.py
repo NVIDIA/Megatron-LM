@@ -1751,34 +1751,68 @@ class InferenceGroupedMLP(TEGroupedMLP):
         prepare_routed_nvfp4_weights(self._fc1_weight, self._fc2_weight, out=self._nvfp4_weights)
         return True
 
+    def refresh_cache(self) -> None:
+        """Requantize the per-token NVFP4 expert weights after a refit."""
+        super().refresh_cache()
+        if self.refresh_flashinfer_nvfp4_weights():
+            # The slots are overwritten: let the streams that replay graphs on them finish.
+            torch.cuda.synchronize()
+
+    def _expert_params_released(self) -> bool:
+        """Whether the TE expert parameters are released to the TRT-LLM BF16 derived stores."""
+        return hasattr(self.linear_fc1.weight0, 'writeback')
+
+    def _release_expert_params_to_stores(self) -> None:
+        """Release every TE expert parameter to its slot in the derived stores."""
+        for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
+            linear, store = getattr(self, linear_name), getattr(self, buf_name)
+            for i in range(self.num_local_experts):
+                param = getattr(linear, f'weight{i}')
+                param.data = param.data.new_empty(1).expand(param.shape)
+                param.writeback = functools.partial(store.commit_expert, i)
+                param.readback = functools.partial(store.canonical_expert, i)
+            if getattr(linear, '_released_state_dict_hook', None) is None:
+                linear._released_state_dict_hook = linear.register_state_dict_post_hook(
+                    _released_expert_state_dict_hook
+                )
+
     @torch.inference_mode(False)
     @torch.no_grad()
-    def refresh_flashinfer_trtllm_bf16_weights(self) -> bool:
-        """Re-derive the TRT-LLM BF16 expert weights in place after the canonical stacks change.
-
-        Returns whether derived FlashInfer weights were refreshed.
-        """
-        if not self._concatenated_weights_built or not isinstance(
-            self._fc1_weight, FlashInferTrtllmBF16Weight
-        ):
+    def materialize_expert_params(self) -> bool:
+        """Each TE expert parameter becomes a view of the leading [M, K] elements
+        of its own slot of the derived stores, holding its canonical weight."""
+        if not InferenceGroupedMLP._expert_params_released(self):
             return False
-        prepare_trtllm_bf16_weights(self._fc1_canonical_weight, out=self._fc1_weight)
-        prepare_trtllm_bf16_weights(self._fc2_canonical_weight, out=self._fc2_weight)
+        if self._fc1_weight.data.device.type == 'cuda':
+            # The slots are overwritten: let the streams that replay graphs on them finish.
+            torch.cuda.synchronize()
+        for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
+            linear, store = getattr(self, linear_name), getattr(self, buf_name)
+            for i in range(self.num_local_experts):
+                param = getattr(linear, f'weight{i}')
+                canonical = store.canonical_expert(i)
+                param.data = store.canonical_view(i).copy_(canonical)
+                del param.writeback, param.readback
         return True
 
-    def refresh_cache(self) -> None:
-        """Re-derive the FlashInfer expert weights built from the BF16 stacks after a refit.
-
-        Refit writes the BF16 stacks, so without this the NVFP4 or TRT-LLM BF16 kernel
-        keeps serving the weights derived at the first forward.
-        """
-        super().refresh_cache()
-        refreshed = self.refresh_flashinfer_nvfp4_weights()
-        refreshed = self.refresh_flashinfer_trtllm_bf16_weights() or refreshed
-        if refreshed:
-            # Re-derivation is asynchronous. Synchronize before another stream replays
-            # graphs that read these derived weight buffers.
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def release_expert_params(self) -> bool:
+        """Derive each expert's slot of the stores from its parameter in place."""
+        if not isinstance(
+            getattr(self, '_fc1_weight', None), FlashInferTrtllmBF16Weight
+        ) or InferenceGroupedMLP._expert_params_released(self):
+            return False
+        for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
+            linear, store = getattr(self, linear_name), getattr(self, buf_name)
+            for i in range(self.num_local_experts):
+                store.commit_expert(i, getattr(linear, f'weight{i}').data)
+        InferenceGroupedMLP._release_expert_params_to_stores(self)
+        if self._fc1_weight.data.device.type == 'cuda':
+            # The derivation is asynchronous. Synchronize before another stream replays graphs
+            # that read the stores.
             torch.cuda.synchronize()
+        return True
 
     @torch.inference_mode(False)  # needed for non-colocated inference.
     def _build_concatenated_weights(self):
@@ -1795,8 +1829,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
         - torch.nn.functional.grouped_mm / FlashInfer to use the big tensor directly
 
         The stacks are _fc1_weight/_fc2_weight, except with inference_flashinfer_bf16_backend=
-        'trtllm': then they are _fc1_canonical_weight/_fc2_canonical_weight (the refit
-        destination) and _fc1_weight/_fc2_weight are the kernel's derived BlockMajorK copies.
+        'trtllm': then _fc1_weight/_fc2_weight are the kernel's derived BlockMajorK copies.
         """
         # Get device/dtype from existing TE weights
         device = self.linear_fc1.weight0.device
@@ -1823,18 +1856,19 @@ class InferenceGroupedMLP(TEGroupedMLP):
             fc1_param.data = fc1_stack[i]
             fc2_param.data = fc2_stack[i]
 
-        # Register big tensors as non-persistent buffers (for .to() device movement, not saved)
         if (
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
             and self._flashinfer_bf16_backend == InferenceFlashInferBF16Backend.TRTLLM
         ):
-            self.register_buffer('_fc1_canonical_weight', fc1_stack, persistent=False)
-            self.register_buffer('_fc2_canonical_weight', fc2_stack, persistent=False)
             self._fc1_weight = prepare_trtllm_bf16_weights(fc1_stack)
             self._fc2_weight = prepare_trtllm_bf16_weights(fc2_stack)
+            # The derived stores are the only resident copy: release the canonical stacks.
+            InferenceGroupedMLP._release_expert_params_to_stores(self)
+            released_bytes = (fc1_stack.numel() + fc2_stack.numel()) * fc1_stack.element_size()
             logger.info(
                 "Prepared FlashInfer TRT-LLM BF16 expert weights: experts=%d "
-                "fc1 (%d, %d)->(%d, %d) fc2 (%d, %d)->(%d, %d)",
+                "fc1 (%d, %d)->(%d, %d) fc2 (%d, %d)->(%d, %d); released %d bytes of canonical "
+                "BF16 stacks",
                 self.num_local_experts,
                 self._fc1_weight.logical_rows,
                 self._fc1_weight.logical_cols,
@@ -1844,6 +1878,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 self._fc2_weight.logical_cols,
                 self._fc2_weight.padded_rows,
                 self._fc2_weight.padded_cols,
+                released_bytes,
             )
         else:
             self.register_buffer('_fc1_weight', fc1_stack, persistent=False)
@@ -1955,6 +1990,11 @@ class InferenceGroupedMLP(TEGroupedMLP):
         if isinstance(self._fc1_weight, FlashInferTrtllmBF16Weight):
             if not isinstance(self._fc2_weight, FlashInferTrtllmBF16Weight):
                 raise TypeError("FC1 and FC2 must use the same FlashInfer BF16 format")
+            if not InferenceGroupedMLP._expert_params_released(self):
+                raise RuntimeError(
+                    "The TRT-LLM BF16 expert weights are materialized for training; "
+                    "call release_expert_params before generation."
+                )
             # The routed kernel finalizes the live rows in fp32: into the NVLS RSV buffer when
             # there is one, else into a fresh buffer that token_combine takes.
             output = flashinfer_trtllm_bf16_moe(
@@ -2121,6 +2161,32 @@ class InferenceGroupedMLP(TEGroupedMLP):
         raise ValueError(
             f"Unsupported inference grouped-GEMM backend: {self.inference_grouped_gemm_backend}"
         )
+
+
+def _released_expert_state_dict_hook(module, destination, prefix, _metadata) -> None:
+    """Put the canonical reconstruction of each released expert parameter in the state dict."""
+    for name, param in module._parameters.items():
+        readback = getattr(param, 'readback', None)
+        if readback is not None and prefix + name in destination:
+            destination[prefix + name] = readback()
+
+
+def materialize_expert_params(model: torch.nn.Module) -> int:
+    """Materialize the trtllm expert parameters of every InferenceGroupedMLP for training."""
+    return sum(
+        module.materialize_expert_params()
+        for module in model.modules()
+        if isinstance(module, InferenceGroupedMLP)
+    )
+
+
+def release_expert_params(model: torch.nn.Module) -> int:
+    """Release the trtllm expert parameters of every InferenceGroupedMLP for generation."""
+    return sum(
+        module.release_expert_params()
+        for module in model.modules()
+        if isinstance(module, InferenceGroupedMLP)
+    )
 
 
 @functools.lru_cache(maxsize=1)

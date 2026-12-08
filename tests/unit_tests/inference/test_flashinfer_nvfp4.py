@@ -177,9 +177,6 @@ def test_refit_cache_refresh_requantizes_nvfp4(monkeypatch, built):
         return built
 
     monkeypatch.setattr(InferenceGroupedMLP, "refresh_flashinfer_nvfp4_weights", _refresh)
-    monkeypatch.setattr(
-        InferenceGroupedMLP, "refresh_flashinfer_trtllm_bf16_weights", lambda self: False
-    )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: syncs.append(True))
     grouped_mlp = InferenceGroupedMLP.__new__(InferenceGroupedMLP)
     torch.nn.Module.__init__(grouped_mlp)

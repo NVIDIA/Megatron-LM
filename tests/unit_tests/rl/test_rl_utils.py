@@ -1032,6 +1032,13 @@ class TestRLUtils:
         )
         toggle_cuda_graphs = self._make_toggle_cuda_graphs_mock()
         monkeypatch.setattr(rl_utils, "toggle_cuda_graphs", toggle_cuda_graphs)
+        log = []
+        interface.resume.side_effect = lambda: log.append("resume")
+        interface.suspend.side_effect = lambda: log.append("suspend")
+        for step in ("release", "materialize"):
+            monkeypatch.setattr(
+                rl_utils, f"{step}_expert_params", lambda module, step=step: log.append(step)
+            )
 
         # --rl-rollout-only --rl-skip-optimizer runs the loop with no optimizer: no param sync.
         optimizer = MagicMock() if has_optimizer else None
@@ -1048,6 +1055,13 @@ class TestRLUtils:
                 assert current_config.inference_cuda_graph_scope == InferenceCudaGraphScope.block
 
         assert all(ref() is None for ref in generation_refs)
+        # Colocated, the trtllm expert weights are released to their stores right before the
+        # engine resumes and materialized right after it suspends; a separate inference model
+        # keeps its permanent release.
+        if separate_training_model:
+            assert log == ["resume", "suspend"]
+        else:
+            assert log == ["release", "resume", "suspend", "materialize"]
         assert toggle_cuda_graphs.call_args_list == [
             call(lang_module, "local"),
             call(lang_module, "none"),

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from dataclasses import replace
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +19,9 @@ from megatron.core.inference.moe.flashinfer_trtllm_bf16 import (
     require_flashinfer_trtllm_bf16,
 )
 from megatron.core.inference.utils import InferenceMode
+from megatron.core.resharding.copy_services.base import CopyService
+from megatron.core.resharding.execution import execute_reshard_plan
+from megatron.core.resharding.utils import ReshardPlan, TransferOp
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -218,18 +221,18 @@ def _weight(logical_rows, logical_cols, experts=2):
 
 
 def _grouped_mlp(bf16_backend, intermediate, device="cpu", experts=2, hidden=128):
-    """An InferenceGroupedMLP holding only what its weight build, forward and refit read: two
-    local experts of EP rank 3 of 4, behind the NVLS dispatcher."""
+    """An InferenceGroupedMLP holding only what its weight build, forward, refit and state dicts
+    read: TE-free grouped linears of two local experts, EP rank 3 of 4, the NVLS dispatcher."""
     from megatron.core.transformer.moe.experts import InferenceGroupedMLP
 
     module = InferenceGroupedMLP.__new__(InferenceGroupedMLP)
     torch.nn.Module.__init__(module)
     for name, shape in (("fc1", (intermediate, hidden)), ("fc2", (hidden, intermediate))):
-        weights = {
-            f"weight{i}": torch.nn.Parameter(torch.randn(shape, device=device).bfloat16())
-            for i in range(experts)
-        }
-        setattr(module, f"linear_{name}", SimpleNamespace(**weights))
+        linear = torch.nn.Module()
+        for i in range(experts):
+            weight = torch.randn(shape, device=device).bfloat16()
+            linear.register_parameter(f"weight{i}", torch.nn.Parameter(weight))
+        module.add_module(f"linear_{name}", linear)
     module.num_local_experts = experts
     module.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.FLASHINFER
     module._flashinfer_bf16_backend = bf16_backend
@@ -238,13 +241,79 @@ def _grouped_mlp(bf16_backend, intermediate, device="cpu", experts=2, hidden=128
     module._activation_clamp_scale = None
     module._flashinfer_activation_type = SimpleNamespace(value=6)
     module._nvls_dispatcher = True
+    module.config = SimpleNamespace(gated_linear_unit=False)
     module.ep_group = SimpleNamespace(size=lambda: 4, rank=lambda: 3)
+    module.tp_group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
     return module
 
 
 def _expert_params(module, name):
     linear = getattr(module, f"linear_{name}")
     return [getattr(linear, f"weight{i}") for i in range(module.num_local_experts)]
+
+
+def _expert_holder(values, device):
+    """A plain module holding `values` under an InferenceGroupedMLP's expert parameter names."""
+    holder = torch.nn.Module()
+    for name, weights in values.items():
+        linear = torch.nn.Module()
+        for i, weight in enumerate(weights):
+            parameter = torch.nn.Parameter(weight.to(device), requires_grad=False)
+            linear.register_parameter(f"weight{i}", parameter)
+        holder.add_module(f"linear_{name}", linear)
+    return holder
+
+
+class _Loopback(CopyService):
+    """A copy service that hands every send to the receive with its task id."""
+
+    requires_process_group_barrier = False
+    supports_multiple_runs_per_plan = True
+
+    def __init__(self):
+        self.sends, self.recvs = {}, []
+
+    def submit_send(self, src_tensor, dest_rank, task_id=None):
+        self.sends[task_id] = src_tensor.clone()
+
+    def submit_recv(self, dest_tensor, src_rank, task_id=None):
+        self.recvs.append((dest_tensor, task_id))
+
+    def run(self):
+        for dest, task_id in self.recvs:
+            dest.copy_(self.sends[task_id])
+        self.sends.clear()
+        self.recvs.clear()
+
+
+def _run_refit(src, dst):
+    """Refit every expert weight of `src` into `dst` through the executor, in two row slices a
+    weight and two execution batches."""
+    send_ops, recv_ops = [], []
+    for index, (name, param) in enumerate(src.named_parameters()):
+        half = param.shape[0] // 2
+        for rows in (slice(0, half), slice(half, None)):
+            slices, task_id = (rows, slice(None)), len(send_ops)
+            for ops, is_send in ((send_ops, True), (recv_ops, False)):
+                ops.append(
+                    TransferOp(
+                        name, 0, is_send, slices, slices, task_id=task_id, batch_id=index % 2
+                    )
+                )
+    plan = ReshardPlan(send_ops=send_ops, recv_ops=recv_ops, num_batches=2)
+    execute_reshard_plan(plan, src, dst, _Loopback())
+
+
+@pytest.fixture
+def refit_streams(monkeypatch):
+    """Stand-ins for the stream calls of the refit executor on a host without CUDA."""
+    if torch.cuda.is_available():
+        return
+    stream = SimpleNamespace(wait_stream=lambda other: None, wait_event=lambda event: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda: None))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda *args: nullcontext())
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -268,42 +337,62 @@ def _expert_params(module, name):
         ),
     ],
 )
-def test_trtllm_bf16_experts_build_launch_and_refit(fake_flashinfer, monkeypatch, case):
-    """End to end on an InferenceGroupedMLP: the weight build derives the kernel's copies of the
-    canonical stacks by FlashInfer's recipe, the forward launches the kernel on the host-bounded
-    prefix with the packed live rows and the device count, and a refit re-derives the copies in
-    place."""
-    from megatron.core.resharding.execution import refresh_module_caches
+def test_trtllm_bf16_experts_build_launch_refit_and_train(
+    fake_flashinfer, refit_streams, monkeypatch, case
+):
+    """End to end on an InferenceGroupedMLP: the weight build derives the kernel's stores by
+    FlashInfer's recipe and releases the parameters to them, the forward launches the kernel on
+    the host-bounded prefix with the packed live rows and the device count, a refit through the
+    executor writes each expert into its store in place and reads it back out, and a training
+    phase turns each slot of the stores into its parameter's storage and back."""
     from megatron.core.transformer.moe import experts
 
     device, intermediate, rows, token_capacity, bounded, has_rsv, has_count = case
     hidden, topk, valid = 128, 2, 6
     torch.manual_seed(0)
     module = _grouped_mlp(TRTLLM, intermediate, device)
+    model = torch.nn.Sequential(module)
     params = {name: _expert_params(module, name) for name in ("fc1", "fc2")}
-    values = {
-        name: [param.detach().clone().cpu() for param in params[name]] for name in ("fc1", "fc2")
-    }
+    values = {name: [param.detach().clone().cpu() for param in params[name]] for name in params}
     syncs = []
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: syncs.append(True))
-    refit = lambda: refresh_module_caches([torch.nn.Sequential(module)])  # how every refit ends
-    refit()
-    assert syncs == []  # nothing is built yet, so nothing to re-derive
+    # Nothing is built yet: the residency transitions do nothing.
+    assert experts.materialize_expert_params(model) == experts.release_expert_params(model) == 0
+    assert syncs == []
 
-    # Build: the TE parameters alias the canonical stacks, the refit destination, and the
-    # kernel reads padded, row-shuffled BlockMajorK copies that share one shuffle index.
+    # Build: the kernel's padded, row-shuffled BlockMajorK stores, which share one shuffle
+    # index, are the only resident copy.
     module._build_concatenated_weights()
     module._concatenated_weights_built = True
-    derived = {"fc1": module._fc1_weight, "fc2": module._fc2_weight}
-    assert set(dict(module.named_buffers())) == {"_fc1_canonical_weight", "_fc2_canonical_weight"}
-    assert module._uses_mxfp8_weights is False and fake_flashinfer == [128]
+    stores = {"fc1": module._fc1_weight, "fc2": module._fc2_weight}
+    addresses = [store.data.data_ptr() for store in stores.values()]
+    assert not dict(module.named_buffers()) and module._uses_mxfp8_weights is False
+    assert fake_flashinfer == [128]
     for name, logical in (("fc1", (intermediate, hidden)), ("fc2", (hidden, intermediate))):
-        stack, weight = getattr(module, f"_{name}_canonical_weight"), derived[name]
-        assert (weight.logical_rows, weight.logical_cols) == logical
-        assert (weight.padded_rows, weight.padded_cols) == (128, 128)
-        for i, param in enumerate(params[name]):
-            assert param.data.data_ptr() == stack[i].data_ptr()
-            assert torch.equal(weight.data[i].cpu(), _kernel_layout(values[name][i]))
+        assert (stores[name].logical_rows, stores[name].logical_cols) == logical
+        assert (stores[name].padded_rows, stores[name].padded_cols) == (128, 128)
+
+    def assert_released(expected):
+        """The stores hold `expected` at their first addresses; every parameter is a one-element
+        placeholder bound to its slot, and the state dicts carry the canonical weights."""
+        assert [store.data.data_ptr() for store in stores.values()] == addresses
+        state = module.state_dict()
+        sharded = module.sharded_state_dict(
+            prefix="experts.",
+            sharded_offsets=((0, 1, 4),),
+            metadata={"dp_cp_group": module.tp_group},
+        )
+        for name, store in stores.items():
+            for i, (param, value) in enumerate(zip(params[name], expected[name])):
+                assert param.writeback.func == store.commit_expert
+                assert param.writeback.args == param.readback.args == (i,)
+                assert param.data.untyped_storage().nbytes() == torch.bfloat16.itemsize
+                assert torch.equal(store.data[i].cpu(), _kernel_layout(value))
+                key = f"linear_{name}.weight{i}"
+                for saved in (param.readback(), state[key], sharded[f"experts.{key}"].data):
+                    assert torch.equal(saved.cpu(), value)
+
+    assert_released(values)
 
     # Launch, with the kernel replaced and, without a GPU, the routing pack too.
     x = torch.randn(rows, hidden, device=device, dtype=torch.bfloat16)
@@ -352,8 +441,8 @@ def test_trtllm_bf16_experts_build_launch_and_refit(fake_flashinfer, monkeypatch
     packed = _reference_pack(routing_map[:launched], probs[:launched], count)
     assert torch.equal(seen["topk_ids"], packed)
     # ... and the derived weights of this rank's experts, finalizing in place.
-    assert seen["gemm1_weights"] is derived["fc1"].data
-    assert seen["gemm2_weights"] is derived["fc2"].data
+    assert seen["gemm1_weights"] is stores["fc1"].data
+    assert seen["gemm2_weights"] is stores["fc2"].data
     assert seen["num_experts"] == 8 and seen["top_k"] == topk
     assert seen["local_expert_offset"] == 6 and seen["local_num_experts"] == 2
     assert seen["intermediate_size"] == 128 and seen["activation_type"] == 6
@@ -363,23 +452,44 @@ def test_trtllm_bf16_experts_build_launch_and_refit(fake_flashinfer, monkeypatch
     assert seen["routed_scaling_factor"] is None and "enable_pdl" not in seen
     assert torch.all(output[:valid] == 1.0) and (rsv is None or torch.all(output[valid:] == 7.0))
 
-    # Refit: the canonical stacks are written through the TE parameters, and the kernel's copies
-    # follow at the addresses graphs captured.
-    addresses = [weight.data.data_ptr() for weight in derived.values()]
-    for name in params:
-        for param in params[name]:
-            param.data.neg_()
-    refit()
+    # Refit into the released layer: the executor assembles the slices of each weight and writes
+    # it back to its slot once, so the stores change in place.
+    refit = {name: [-value for value in values[name]] for name in values}
+    _run_refit(_expert_holder(refit, device), module)
+    assert_released(refit)
+    # Refit out of it: what is sent is each weight's reconstruction, never its placeholder.
+    received = _expert_holder(
+        {name: [torch.zeros_like(value) for value in refit[name]] for name in refit}, device
+    )
+    _run_refit(module, received)
+    for name, values_sent in refit.items():
+        for param, value in zip(getattr(received, f"linear_{name}").parameters(), values_sent):
+            assert torch.equal(param.detach().cpu(), value)
+    assert_released(refit)
+    syncs.clear()
 
-    assert syncs == [True]
-    assert [weight.data.data_ptr() for weight in derived.values()] == addresses
-    for name in params:
-        for i, value in enumerate(values[name]):
-            assert torch.equal(derived[name].data[i].cpu(), _kernel_layout(-value))
+    # Training: each parameter becomes a view of its own slot holding its canonical weight, so
+    # no second copy exists and the kernel is refused; the step's write-back lands in the slot,
+    # and the release puts the slot back in kernel layout.
+    assert experts.materialize_expert_params(model) == 1 and not module.materialize_expert_params()
+    trained = {name: [torch.randn_like(value) for value in values[name]] for name in values}
+    for name, store in stores.items():
+        for i, param in enumerate(params[name]):
+            assert not hasattr(param, "writeback") and not hasattr(param, "readback")
+            assert param.data.data_ptr() == store.data[i].data_ptr()
+            assert torch.equal(param.detach().cpu(), refit[name][i])
+            param.data.copy_(trained[name][i])
+    with pytest.raises(RuntimeError, match="materialized for training"):
+        module._flashinfer_forward(x, routing_map, probs)
+    assert experts.release_expert_params(model) == 1 and not module.release_expert_params()
+    # One synchronize before the slots are overwritten, one after they are derived again.
+    assert syncs == ([True, True] if device == "cuda" else [])
+    assert_released(trained)
 
 
 def test_cutlass_bf16_experts_keep_the_shared_stacks(fake_flashinfer):
-    """The default backend registers the stacks themselves and derives nothing."""
+    """The default backend registers the stacks themselves: nothing to derive, release or
+    materialize."""
     module = _grouped_mlp(CUTLASS, 96)
     params = _expert_params(module, "fc1")
     values = torch.stack([param.detach().clone() for param in params])
@@ -391,7 +501,8 @@ def test_cutlass_bf16_experts_keep_the_shared_stacks(fake_flashinfer):
     assert torch.equal(module._fc1_weight, values) and fake_flashinfer == []
     for i, param in enumerate(params):
         assert param.data.data_ptr() == module._fc1_weight[i].data_ptr()
-    assert module.refresh_flashinfer_trtllm_bf16_weights() is False
+        assert not hasattr(param, "writeback")
+    assert not module.materialize_expert_params() and not module.release_expert_params()
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -399,12 +510,6 @@ def test_cutlass_bf16_experts_keep_the_shared_stacks(fake_flashinfer):
 # ──────────────────────────────────────────────────────────────────────
 
 _STACK = torch.randn(2, 96, 160).bfloat16()
-
-
-def _refit(source, **stale):
-    """Refresh the prepared copy of _STACK in place from `source`, after replacing fields of it."""
-    prepared = prepare_trtllm_bf16_weights(_STACK)
-    return prepare_trtllm_bf16_weights(source, out=replace(prepared, **stale))
 
 
 def _moe(**overrides):
@@ -448,11 +553,20 @@ _REJECTED_CALLS = {
         ValueError,
         r"expected \[experts, M, K\]",
     ),
-    "refit-metadata": (lambda: _refit(_STACK[:, :64]), ValueError, "metadata changed across refit"),
-    "refit-storage": (
-        lambda: _refit(_STACK, data=torch.empty(1)),
+    "commit-fp32": (
+        lambda: prepare_trtllm_bf16_weights(_STACK).commit_expert(0, _STACK[0].float()),
         ValueError,
-        "storage shape changed across refit",
+        "expected a bf16",
+    ),
+    "commit-short": (
+        lambda: prepare_trtllm_bf16_weights(_STACK).commit_expert(0, _STACK[0, :-1]),
+        ValueError,
+        "expected a bf16",
+    ),
+    "commit-third-expert": (
+        lambda: prepare_trtllm_bf16_weights(_STACK).commit_expert(2, _STACK[0]),
+        IndexError,
+        "out of range",
     ),
     "bf16-out": (lambda: _moe(out=torch.empty(8, 128).bfloat16()), ValueError, "contiguous fp32"),
     "short-out": (lambda: _moe(out=torch.empty(4, 128)), ValueError, "contiguous fp32"),

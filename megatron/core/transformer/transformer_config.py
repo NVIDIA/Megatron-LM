@@ -1685,7 +1685,7 @@ class TransformerConfig(ModelParallelConfig):
     - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 (or the TRT-LLM routed BF16
       MoE with inference_flashinfer_bf16_backend='trtllm') and tanh-clamped
       squared-ReLU MXFP8, and TRT-LLM routed block-scale MoE for unclamped MXFP8.
-      The MXFP8 and TRT-LLM BF16 paths retain canonical expert weights
+      The MXFP8 paths retain canonical expert weights
       for refit and also store a derived execution copy, increasing
       expert-weight memory relative to the torch backend.
     - 'torch': Uses torch.nn.functional.grouped_mm (mcore_fused_moe with Triton kernels).
@@ -1702,10 +1702,10 @@ class TransformerConfig(ModelParallelConfig):
     - 'trtllm': the TRT-LLM routed BF16 MoE kernel (trtllm_bf16_routed_moe) on shuffled
       BlockMajorK weights, with the row bounds of routed MXFP8. Requires non-gated
       squared-ReLU experts without tanh clamping or bias, an expert hidden size divisible by
-      128 (the expert FFN size is zero-padded to 128). The BF16 expert stacks stay resident as
-      the refit destination alongside the derived copy, which
-      refresh_flashinfer_trtllm_bf16_weights() re-derives in place. Not supported with
-      batch_invariant_mode, fp8_recipe='mxfp8' or inference_moe_nvfp4_recipe.
+      128 (the expert FFN size is zero-padded to 128). The derived copy is the only resident
+      expert weight: the TE parameters release their storage to it, refit commits each
+      expert into it in place and the state dict reconstructs the canonical weights from it.
+      Not supported with batch_invariant_mode, fp8_recipe='mxfp8' or inference_moe_nvfp4_recipe.
     """
 
     moe_training_matches_inference: bool = False

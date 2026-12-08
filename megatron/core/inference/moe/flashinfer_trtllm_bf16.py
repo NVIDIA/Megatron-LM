@@ -68,6 +68,35 @@ class FlashInferTrtllmBF16Weight:
     padded_rows: int
     padded_cols: int
 
+    @torch.no_grad()
+    def commit_expert(self, expert: int, value: torch.Tensor) -> None:
+        """Derive the canonical [M, K] bf16 `value` into `data[expert]` in place."""
+        if not 0 <= expert < self.data.shape[0]:
+            raise IndexError(f"expert {expert} out of range for {self.data.shape[0]} experts")
+        logical = (self.logical_rows, self.logical_cols)
+        if tuple(value.shape) != logical or value.dtype != torch.bfloat16:
+            raise ValueError(
+                f"expected a bf16 {logical} expert weight, got {value.dtype} {tuple(value.shape)}"
+            )
+        _derive_into(
+            self.data[expert : expert + 1], value[None], self.padded_rows, self.padded_cols
+        )
+
+    @torch.no_grad()
+    def canonical_expert(self, expert: int) -> torch.Tensor:
+        """Reconstruct the canonical [M, K] bf16 weight of `expert`: a fresh, contiguous tensor."""
+        # Blocks row-major, rows unshuffled, K blocks merged, padding stripped.
+        rows = self.data[expert].permute(1, 0, 2)
+        inverse = torch.argsort(_row_shuffle_indices(self.padded_rows, self.data.device))
+        padded = rows.index_select(0, inverse).reshape(self.padded_rows, self.padded_cols)
+        canonical = padded[: self.logical_rows, : self.logical_cols]
+        return canonical.clone(memory_format=torch.contiguous_format)
+
+    def canonical_view(self, expert: int) -> torch.Tensor:
+        """The leading M * K elements of `data[expert]` as an [M, K] view."""
+        elements = self.logical_rows * self.logical_cols
+        return self.data[expert].view(-1)[:elements].view(self.logical_rows, self.logical_cols)
+
 
 def _data_shape(experts: int, padded_rows: int, padded_cols: int) -> tuple[int, int, int, int]:
     """BlockMajorK shape [experts, K / block_k, M, block_k] of a padded [experts, M, K] stack."""
@@ -89,10 +118,24 @@ def _row_shuffle_indices(padded_rows: int, device: torch.device) -> torch.Tensor
     return indices
 
 
+def _derive_into(
+    data: torch.Tensor, weight: torch.Tensor, padded_rows: int, padded_cols: int
+) -> None:
+    """Pad, row-shuffle and K-block the [E, M, K] bf16 `weight` into `data` in place."""
+    experts, logical_rows, logical_cols = weight.shape
+    if (padded_rows, padded_cols) == (logical_rows, logical_cols):
+        padded = weight
+    else:
+        padded = F.pad(weight, (0, padded_cols - logical_cols, 0, padded_rows - logical_rows))
+    shuffled = padded.index_select(1, _row_shuffle_indices(padded_rows, weight.device))
+    # [E, M_pad, K_pad] -> [E, M_pad, K_pad // 64, 64] -> [E, K_pad // 64, M_pad, 64].
+    data.copy_(
+        shuffled.view(experts, padded_rows, padded_cols // _BLOCK_K, _BLOCK_K).permute(0, 2, 1, 3)
+    )
+
+
 @torch.no_grad()
-def prepare_trtllm_bf16_weights(
-    weight: torch.Tensor, out: FlashInferTrtllmBF16Weight | None = None
-) -> FlashInferTrtllmBF16Weight:
+def prepare_trtllm_bf16_weights(weight: torch.Tensor) -> FlashInferTrtllmBF16Weight:
     """Derive the kernel's shuffled BlockMajorK copy of a stacked [experts, M, K] bf16 weight.
 
     Zero-pad M and K to multiples of 128 (padded M rows read as zero and padded K columns
@@ -100,8 +143,7 @@ def prepare_trtllm_bf16_weights(
     128-byte blocks: the uint8 view [M_pad, 2 * K_pad] of each expert becomes
     [2 * K_pad // 128, M_pad, 128] uint8, i.e. [K_pad // 64, M_pad, 64] bf16. The stack is
     padded, shuffled and blocked as a whole: three kernels, two when M and K are already
-    128-aligned. With `out`, its data is refreshed in place, preserving addresses captured by
-    CUDA graphs across model refits.
+    128-aligned.
     """
     require_flashinfer_trtllm_bf16()
     if weight.ndim != 3:
@@ -113,36 +155,10 @@ def prepare_trtllm_bf16_weights(
     experts, logical_rows, logical_cols = weight.shape
     padded_rows = _round_up(logical_rows, _ALIGNMENT)
     padded_cols = _round_up(logical_cols, _ALIGNMENT)
-    expected_shape = _data_shape(experts, padded_rows, padded_cols)
-    if out is None:
-        data = torch.empty(expected_shape, dtype=torch.bfloat16, device=weight.device)
-    else:
-        expected_metadata = (logical_rows, logical_cols, padded_rows, padded_cols)
-        actual_metadata = (out.logical_rows, out.logical_cols, out.padded_rows, out.padded_cols)
-        if actual_metadata != expected_metadata:
-            raise ValueError(
-                "existing FlashInfer TRT-LLM BF16 weight metadata changed across refit: "
-                f"got {actual_metadata}, expected {expected_metadata}"
-            )
-        if tuple(out.data.shape) != expected_shape:
-            raise ValueError(
-                "existing FlashInfer TRT-LLM BF16 storage shape changed across refit: "
-                f"data={tuple(out.data.shape)}, expected data={expected_shape}"
-            )
-        data = out.data
-
-    if (padded_rows, padded_cols) == (logical_rows, logical_cols):
-        padded = weight
-    else:
-        padded = F.pad(weight, (0, padded_cols - logical_cols, 0, padded_rows - logical_rows))
-    shuffled = padded.index_select(1, _row_shuffle_indices(padded_rows, weight.device))
-    # [E, M_pad, K_pad] -> [E, M_pad, K_pad // 64, 64] -> [E, K_pad // 64, M_pad, 64].
-    data.copy_(
-        shuffled.view(experts, padded_rows, padded_cols // _BLOCK_K, _BLOCK_K).permute(0, 2, 1, 3)
+    data = torch.empty(
+        _data_shape(experts, padded_rows, padded_cols), dtype=torch.bfloat16, device=weight.device
     )
-
-    if out is not None:
-        return out
+    _derive_into(data, weight, padded_rows, padded_cols)
     return FlashInferTrtllmBF16Weight(
         data=data,
         logical_rows=logical_rows,
