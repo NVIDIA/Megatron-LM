@@ -111,7 +111,7 @@ their assigned schedule boundary are outside this integration's contract.
 
 After all scheduled backward work finishes, including delayed weight gradients, MCore's `finalize_model_grads()` calls the adapter's `finish_grad_sync()`. Individual FSDP units have already submitted their completed gradients at the layer or chunk boundary.
 
-Unit completion submits the reductions allowed by the current gradient-finalization mode. With `SKIP_OUTER`, outer-DP reduction is skipped during accumulation, so the final microbatch must submit it. The adapter's `finish_grad_sync()` then makes the current stream wait on all submitted inner and outer reductions before gradients are consumed. It only enqueues GPU stream dependencies, so it does not block the CPU, and it does not launch reductions that were skipped earlier.
+Unit completion submits the reductions allowed by the current gradient-finalization mode. With `REDUCE_INNER_ONLY`, outer-DP reduction is skipped during accumulation, so the final microbatch must submit it. The adapter's `finish_grad_sync()` then makes the current stream wait on all submitted inner and outer reductions before gradients are consumed. It only enqueues GPU stream dependencies, so it does not block the CPU, and it does not launch reductions that were skipped earlier.
 
 Evaluation uses the ordinary forward path without a combined training plan. The persistent forward post-hook on each `FsdpModule` calls `reshard()` when `module.training` is false, so evaluation releases gathered weights without waiting for a training-plan callback.
 
