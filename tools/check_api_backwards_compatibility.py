@@ -7,7 +7,7 @@ Simple checker using Griffe to find breaking changes between two versions.
 Objects decorated with @internal_api, @experimental_api, or @deprecated are excluded from checks.
 
 Usage:
-    python scripts/check_api_backwards_compatibility.py --baseline core_v0.14.0
+    python tools/check_api_backwards_compatibility.py --baseline core_v0.14.0
 """
 
 import argparse
