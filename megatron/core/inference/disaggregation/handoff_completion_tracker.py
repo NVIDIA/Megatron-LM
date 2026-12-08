@@ -2,11 +2,12 @@
 
 """CPU control-plane aggregation for model-parallel handoff completion."""
 
-import socket
 import struct
 from typing import Any
 
 import torch.distributed as dist
+
+from megatron.core.inference.bind_address import advertised_endpoint, resolve_bind_host
 
 try:
     import zmq
@@ -42,8 +43,11 @@ class HandoffCompletionTracker:
         coordinator_rank = dist.get_process_group_ranks(process_group)[0]
         if self.is_coordinator:
             self._socket = zmq_context.socket(zmq.PULL)
-            self._socket.bind_to_random_port(f"tcp://{hostname or socket.gethostname()}")
-            address = self._socket.getsockopt_string(zmq.LAST_ENDPOINT)
+            bind_host = resolve_bind_host(hostname)
+            self._socket.bind_to_random_port(f"tcp://{bind_host}")
+            address = advertised_endpoint(
+                self._socket.getsockopt_string(zmq.LAST_ENDPOINT), bind_host
+            )
             dist.broadcast_object_list([address], src=coordinator_rank, group=process_group)
         else:
             address_holder = [None]

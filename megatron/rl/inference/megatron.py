@@ -149,6 +149,7 @@ class MegatronLocal(MegatronChatInterface, InferenceServer):
                 tokenizer=inference_engine.controller.tokenizer,
                 rank=dist.get_rank(),
                 server_port=kwargs.get('port', 8294),
+                hostname=args.host,
                 parsers=cfg.rl.rl_inference_parsers,
                 verbose=kwargs.get('verbose', False),
                 multimodal_prompt_config=(
