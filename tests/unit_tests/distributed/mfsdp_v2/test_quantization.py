@@ -272,7 +272,7 @@ def test_mxfp8_mlp_training_matches_reference(
                     mode=(
                         GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                         if index == num_microbatches - 1
-                        else GradientFinalizationMode.SKIP_OUTER
+                        else GradientFinalizationMode.REDUCE_INNER_ONLY
                     )
                 ):
                     with te.autocast(recipe=recipe):
@@ -530,7 +530,7 @@ def test_mxfp8_fused_wgrad_matches_reference(distributed_setup, placements):
         fully_shard(model, mesh=mesh, placements=placements, grad_scale=0.5)
     # Finalize after both contributions so no_shard keeps the first partial gradient.
     for mode in (
-        GradientFinalizationMode.SKIP_OUTER,
+        GradientFinalizationMode.REDUCE_INNER_ONLY,
         GradientFinalizationMode.REDUCE_OUTER_AND_WAIT,
     ):
         with context.finalize_gradients(mode=mode):
