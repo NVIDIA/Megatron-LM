@@ -68,7 +68,8 @@ class SharedPrefixRankMajorRows:
 @dataclass(frozen=True)
 class SharedPrefixPlan:
     """What the consumers of a shared-prefix pack read: the geometry of the gathered attention
-    call and the number of readers of each row, in the unsharded, padded token order."""
+    call, the number of readers of each row and the forks of Mamba and the gated delta product,
+    in the unsharded, padded token order."""
 
     q_index: Tensor
     kv_index: Tensor

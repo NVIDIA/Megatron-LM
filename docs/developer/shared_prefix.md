@@ -151,7 +151,8 @@ forward sees the other entries, and it raises for them on every pack: a pack or 
 does not fit; an attention mask, an attention bias or a mask type; a cross-attention layer
 that gets the pack; a core-attention variant with extra inputs; an attention class with a
 forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`; the
-head counts and the softmax type at the context-parallel size of the batch; a CUDA graph
+head counts and the softmax type at the context-parallel size of the batch; chunkwise
+context parallelism and a convolution state in the gated delta product mixer; a CUDA graph
 capture or warm-up pass; an inference context; a `decoder_input` with MTP; and a consumer
 that the table lists with "Every shared-prefix batch" or in the row "Consumers that do not
 handle the fields".
@@ -183,7 +184,8 @@ handle the fields".
   called outside them runs only its own checks. These do not include the halo and
   batch-invariant mode.
 - On a shared-prefix pack, the forward of `GPTModel`, `HybridModel`, a stack, an attention
-  layer, an MTP block or an MTP layer that gets no `decoder_input` runs
+  layer, a Mamba mixer, a gated delta product mixer, an MTP block or an MTP layer that gets
+  no `decoder_input` runs
   `check_shared_prefix_support` on that module, until the check passes. After that the
   forward skips the check, also when a setting changes later. The forward does not check the
   hidden dropout of a layer that is put into a stack after the stack passed. A direct call
