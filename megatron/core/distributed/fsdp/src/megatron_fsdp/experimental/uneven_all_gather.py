@@ -120,8 +120,7 @@ def symmetric_all_gather(
     """Write ``shard`` straight into ``out[start:]`` on every peer of ``group``.
 
     ``out`` is a symmetric-memory buffer holding the same range on every peer. Returns
-    False without communicating when that is not possible: ``out`` is not symmetric memory,
-    or some peer is not LSA-accessible, e.g. in another NVLink domain. Uses one of:
+    False without communicating when that is not possible. Uses one of:
 
     - ``_multicast_to_peers``: one write to the NVLS multicast address reaches every peer.
     - ``_copy_to_peers``: one write into each peer's buffer, without NVLS multicast.
@@ -149,12 +148,7 @@ def uneven_all_gather(
     peer_chunks: list[torch.Tensor],
     group: dist.ProcessGroup,
 ) -> None:
-    """All-gather uneven shards into ``peer_chunks``, each peer's destination in ``out``.
-
-    Ordinary output buffers use PyTorch's list all-gather. Symmetric-memory output that
-    ``symmetric_all_gather`` cannot write directly uses ``_allgather_uneven_staged``, a
-    padded NCCL all-gather.
-    """
+    """All-gather uneven shards into ``peer_chunks``, each peer's destination in ``out``."""
     if hasattr(symm_mem, "is_symm_mem_tensor") and symm_mem.is_symm_mem_tensor(out):
         _allgather_uneven_staged(shard, peer_chunks, group)
     else:

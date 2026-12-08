@@ -47,8 +47,10 @@ def _same_tensors_on_all_ranks(device: torch.device) -> list[torch.Tensor]:
     ]
 
 
-def _init_symmetric_memory(distributed_setup, mesh) -> None:
+def _init_symmetric_memory(distributed_setup, mesh, symmetric_memory: bool = True) -> None:
     """Prepare ``mesh`` for symmetric-memory DBuffers; call right after creating it."""
+    if not symmetric_memory:
+        return
     if distributed_setup.device.type != "cuda":
         pytest.skip("Symmetric memory requires CUDA.")
     # Symmetric-memory rendezvous requires an initialized NCCL communicator.
@@ -441,8 +443,7 @@ def test_sharded_allgather_round_trip(distributed_setup, shard_layout):
 def test_sharded_allgather_into_existing_buffer(distributed_setup, shard_layout, symmetric_memory):
     """Sharded buffers can all-gather directly into a preallocated replicated buffer."""
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
-    if symmetric_memory:
-        _init_symmetric_memory(distributed_setup, mesh)
+    _init_symmetric_memory(distributed_setup, mesh, symmetric_memory)
     tensors = _same_tensors_on_all_ranks(distributed_setup.device)
     with _allocation_context(distributed_setup, mesh, symmetric_memory):
         sharded_buffer = DBuffer.distribute_tensors(
@@ -1193,8 +1194,7 @@ def test_sharded_allgather_into_existing_buffer_with_tensor_atomic(
         pytest.skip("DBuffer layout test requires at least 3 ranks.")
 
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
-    if symmetric_memory:
-        _init_symmetric_memory(distributed_setup, mesh)
+    _init_symmetric_memory(distributed_setup, mesh, symmetric_memory)
     tensors = _same_tensors_on_all_ranks(distributed_setup.device)
     tensor_owners = (1, 1, 0)
 
