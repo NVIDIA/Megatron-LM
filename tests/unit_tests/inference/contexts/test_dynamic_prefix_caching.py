@@ -3,6 +3,7 @@
 import asyncio
 import gc
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -55,6 +56,16 @@ from tests.unit_tests.inference.engines.test_dynamic_engine import (
     reset_rounder,
 )
 from tests.unit_tests.test_utilities import Utils
+
+
+@contextmanager
+def _labeled(label):
+    """Name the case in any failure inside it, for cases that share one test item."""
+    try:
+        yield
+    except BaseException as error:
+        error.add_note(f"case: {label}")
+        raise
 
 
 class PrefixCachingTestBase:
@@ -222,6 +233,7 @@ class _StubEngine(DynamicInferenceEngine):
 
 class TestPrefixCachingCore(PrefixCachingTestBase):
 
+    @pytest.mark.single_rank
     @pytest.mark.internal
     def test_hash_computation(self):
         # determinism and range
@@ -3213,6 +3225,7 @@ class TestPrefixCachePolicyStressMatrix(PrefixCachingTestBase):
         self._run_feature_probe(feature, policy)
 
 
+# The TP=PP=EP=1 rows build one full model and need no other rank.
 PREFIX_CACHE_ENGINE_CASES = [
     pytest.param(
         dict(name="tp4-ref-zero", feature="tp", tp=4, policy=PrefixCachingEvictionPolicy.REF_ZERO),
@@ -3229,6 +3242,7 @@ PREFIX_CACHE_ENGINE_CASES = [
     pytest.param(
         dict(name="gpt-chunked-lru", feature="chunked", policy=PrefixCachingEvictionPolicy.LRU),
         id="gpt-chunked-lru",
+        marks=pytest.mark.single_rank,
     ),
     pytest.param(
         dict(
@@ -3237,10 +3251,12 @@ PREFIX_CACHE_ENGINE_CASES = [
             policy=PrefixCachingEvictionPolicy.REF_ZERO,
         ),
         id="gpt-fused-rope-ref-zero",
+        marks=pytest.mark.single_rank,
     ),
     pytest.param(
         dict(name="mtp2-ref-zero", feature="mtp", policy=PrefixCachingEvictionPolicy.REF_ZERO),
         id="mtp2-ref-zero",
+        marks=pytest.mark.single_rank,
     ),
     pytest.param(
         dict(
@@ -3250,6 +3266,7 @@ PREFIX_CACHE_ENGINE_CASES = [
             policy=PrefixCachingEvictionPolicy.REF_ZERO,
         ),
         id="hybrid-mamba-ref-zero",
+        marks=pytest.mark.single_rank,
     ),
     pytest.param(
         dict(
@@ -3260,6 +3277,7 @@ PREFIX_CACHE_ENGINE_CASES = [
             policy=PrefixCachingEvictionPolicy.LRU,
         ),
         id="hybrid-gdp-lru",
+        marks=pytest.mark.single_rank,
     ),
 ]
 
@@ -3862,19 +3880,120 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
         for actual_row, expected_row in zip(actual_rows, expected_rows):
             cls._assert_top_n_logprobs_close(actual_row, expected_row)
 
+    @classmethod
+    def _check_prompt_logprob_cache(cls, case, prompt, oracle, chunked_donor, async_sched_mode):
+        """Drive one cache engine through every reuse path against the cache-off oracle."""
+        block_size = 256
+        prompt_length = prompt.numel()
+        run = cls._run_prompt_logprob_request
+
+        cache_config = cls._case_config(case, enable_prefix_caching=True)
+        cache_config.materialize_only_last_token_logits = False
+        cache_config.enable_chunked_prefill = True
+        cache_config.async_sched_mode = async_sched_mode
+        if chunked_donor:
+            cache_config.context_max_tokens = block_size + 8
+        cache_env = cls._build_test_env(cache_config)
+        engine = cache_env.engine
+        assert engine.context.config.async_sched_mode == async_sched_mode
+        engine.controller.tokenizer.detokenize = lambda tokens, **_: f"tok_{tokens[0]}"
+        allocator = engine.context.kv_block_allocator
+
+        donor, donor_cost, donor_request = run(engine, 10, prompt, 5)
+        assert donor_cost == prompt_length
+        assert (donor_request.finished_chunk_token_count > 0) == chunked_donor
+        cls._assert_prompt_logprob_parity(donor, oracle[5])
+        block_ids = [
+            allocator.registry.kv_hash_to_block_id[block_hash]
+            for block_hash in donor_request.precomputed_block_hashes
+        ]
+        entries = [allocator.pc_state.block_prompt_logprobs[block_id] for block_id in block_ids]
+        assert len(entries) == 2
+        assert all(entry.valid.all() and entry.top_n == 5 for entry in entries)
+        assert [entry.next_token_id for entry in entries] == [
+            int(prompt[block_size]),
+            int(prompt[2 * block_size]),
+        ]
+
+        # Every prompt token but the last is cached, for hybrid models too: the
+        # final cached row's target is recorded, so the Mamba state restores at
+        # the block boundary instead of replaying the final block.
+        expected_skipped = prompt_length - 1
+        exact, exact_cost, _ = run(engine, 11, prompt, 5)
+        cls._assert_prompt_logprob_parity(exact, oracle[5])
+        assert (exact.num_cached_tokens, exact_cost) == (expected_skipped, 1)
+
+        # Stage as the engine does: the payload keeps every prompt score, and the
+        # offloaded reply omits them.
+        payload = OffloadedRequestPayload.from_request(exact)
+        assert payload.prompt_log_probs == exact.prompt_log_probs
+        assert len(payload.prompt_log_probs) == prompt_length - 1
+        stage_result = RequestPayloadStageResult({"prompt_logprob_test": True})
+        reply = engine._serialize_finished_request(exact, stage_result)
+        assert reply["payload_offloaded"] and reply["prompt_log_probs"] is None
+
+        # A narrower top-N reuses the cached rows.
+        narrower, narrower_cost, _ = run(engine, 12, prompt, 4)
+        cls._assert_prompt_logprob_parity(narrower, oracle[4])
+        assert (narrower.num_cached_tokens, narrower_cost) == (expected_skipped, 1)
+
+        # Reuse survives memory pressure: pin the cached blocks and leave one free block.
+        pinned = torch.tensor(block_ids, dtype=torch.int32)
+        allocator.pc_state.block_ref_counts[pinned] += 1
+        filler = None
+        try:
+            filler = allocator.allocate_memory_blocks(allocator.get_allocatable_count() - 1).clone()
+            assert allocator.get_allocatable_count() == 1
+            pressure, pressure_cost, _ = run(engine, 13, prompt, 4)
+            cls._assert_prompt_logprob_parity(pressure, oracle[4])
+            assert (pressure.num_cached_tokens, pressure_cost) == (expected_skipped, 1)
+        finally:
+            if filler is not None:
+                allocator.release_memory_blocks(filler)
+            allocator.release_memory_blocks(pinned)
+
+        # Concurrent requests with different widths both match the cache-off run.
+        for request in (
+            cls._make_prompt_logprob_request(engine, 20, prompt, 5),
+            cls._make_prompt_logprob_request(engine, 21, prompt, 4),
+        ):
+            engine._add_request(request)
+        outputs = {}
+        for _ in range(32):
+            for output in engine.step_modern()["finished_requests"]:
+                outputs[output.request_id] = output
+            if outputs.keys() >= {20, 21}:
+                break
+        cls._assert_prompt_logprob_parity(outputs[20], oracle[5])
+        cls._assert_prompt_logprob_parity(outputs[21], oracle[4])
+
+        # A wider top-N recomputes the prompt and widens the cached rows.
+        wider, wider_cost, _ = run(engine, 14, prompt, 6)
+        cls._assert_prompt_logprob_parity(wider, oracle[6])
+        assert (wider.num_cached_tokens, wider_cost) == (0, prompt_length)
+        assert all(
+            allocator.pc_state.block_prompt_logprobs[block_id].top_n == 6 for block_id in block_ids
+        )
+        rerun, rerun_cost, _ = run(engine, 15, prompt, 6)
+        cls._assert_prompt_logprob_parity(rerun, oracle[6])
+        assert (rerun.num_cached_tokens, rerun_cost) == (expected_skipped, 1)
+
+    @pytest.mark.single_rank
     @pytest.mark.internal
     @pytest.mark.parametrize(
-        ("model_provider", "chunked_donor"),
+        ("model_provider", "chunked_donors"),
         [
-            pytest.param("gpt", True, id="gpt-chunked"),
-            pytest.param("hybrid", True, id="hybrid-chunked"),
-            pytest.param("hybrid", False, id="hybrid-unchunked"),
+            pytest.param("gpt", (True,), id="gpt"),
+            pytest.param("hybrid", (True, False), id="hybrid"),
         ],
     )
-    @pytest.mark.parametrize("async_sched_mode", list(AsyncScheduleMode))
     @torch.inference_mode()
-    def test_prompt_logprob_reuse(self, model_provider, chunked_donor, async_sched_mode):
-        """Cached prompt scores match a cache-off run while skipping the cached prefill."""
+    def test_prompt_logprob_reuse(self, model_provider, chunked_donors):
+        """Cached prompt scores match a cache-off run while skipping the cached prefill.
+
+        The cache-off oracle depends only on the model, so one oracle serves every donor
+        shape and scheduling mode; each of those still builds its own cache engine.
+        """
         if model_provider == "hybrid":
             skip_if_sequence_packing_not_available("mamba")
         Utils.initialize_model_parallel()
@@ -3886,8 +4005,7 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
                 "model_provider": model_provider,
                 "policy": PrefixCachingEvictionPolicy.LRU,
             }
-            block_size = 256
-            prompt_length = 2 * block_size + 1
+            prompt_length = 2 * 256 + 1
             prompt = torch.arange(prompt_length, device=torch.cuda.current_device()) % 99
             run = self._run_prompt_logprob_request
 
@@ -3905,99 +4023,15 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
             del oracle_env
             self._clear_engine_runtime()
 
-            cache_config = self._case_config(case, enable_prefix_caching=True)
-            cache_config.materialize_only_last_token_logits = False
-            cache_config.enable_chunked_prefill = True
-            cache_config.async_sched_mode = async_sched_mode
-            if chunked_donor:
-                cache_config.context_max_tokens = block_size + 8
-            cache_env = self._build_test_env(cache_config)
-            engine = cache_env.engine
-            assert engine.context.config.async_sched_mode == async_sched_mode
-            engine.controller.tokenizer.detokenize = lambda tokens, **_: f"tok_{tokens[0]}"
-            allocator = engine.context.kv_block_allocator
-
-            donor, donor_cost, donor_request = run(engine, 10, prompt, 5)
-            assert donor_cost == prompt_length
-            assert (donor_request.finished_chunk_token_count > 0) == chunked_donor
-            self._assert_prompt_logprob_parity(donor, oracle_top5)
-            block_ids = [
-                allocator.registry.kv_hash_to_block_id[block_hash]
-                for block_hash in donor_request.precomputed_block_hashes
-            ]
-            entries = [allocator.pc_state.block_prompt_logprobs[block_id] for block_id in block_ids]
-            assert len(entries) == 2
-            assert all(entry.valid.all() and entry.top_n == 5 for entry in entries)
-            assert [entry.next_token_id for entry in entries] == [
-                int(prompt[block_size]),
-                int(prompt[2 * block_size]),
-            ]
-
-            # Every prompt token but the last is cached, for hybrid models too: the
-            # final cached row's target is recorded, so the Mamba state restores at
-            # the block boundary instead of replaying the final block.
-            expected_skipped = prompt_length - 1
-            exact, exact_cost, _ = run(engine, 11, prompt, 5)
-            self._assert_prompt_logprob_parity(exact, oracle_top5)
-            assert (exact.num_cached_tokens, exact_cost) == (expected_skipped, 1)
-
-            # Stage as the engine does: the payload keeps every prompt score, and the
-            # offloaded reply omits them.
-            payload = OffloadedRequestPayload.from_request(exact)
-            assert payload.prompt_log_probs == exact.prompt_log_probs
-            assert len(payload.prompt_log_probs) == prompt_length - 1
-            stage_result = RequestPayloadStageResult({"prompt_logprob_test": True})
-            reply = engine._serialize_finished_request(exact, stage_result)
-            assert reply["payload_offloaded"] and reply["prompt_log_probs"] is None
-
-            # A narrower top-N reuses the cached rows.
-            narrower, narrower_cost, _ = run(engine, 12, prompt, 4)
-            self._assert_prompt_logprob_parity(narrower, oracle_top4)
-            assert (narrower.num_cached_tokens, narrower_cost) == (expected_skipped, 1)
-
-            # Reuse survives memory pressure: pin the cached blocks and leave one free block.
-            pinned = torch.tensor(block_ids, dtype=torch.int32)
-            allocator.pc_state.block_ref_counts[pinned] += 1
-            filler = None
-            try:
-                filler = allocator.allocate_memory_blocks(
-                    allocator.get_allocatable_count() - 1
-                ).clone()
-                assert allocator.get_allocatable_count() == 1
-                pressure, pressure_cost, _ = run(engine, 13, prompt, 4)
-                self._assert_prompt_logprob_parity(pressure, oracle_top4)
-                assert (pressure.num_cached_tokens, pressure_cost) == (expected_skipped, 1)
-            finally:
-                if filler is not None:
-                    allocator.release_memory_blocks(filler)
-                allocator.release_memory_blocks(pinned)
-
-            # Concurrent requests with different widths both match the cache-off run.
-            for request in (
-                self._make_prompt_logprob_request(engine, 20, prompt, 5),
-                self._make_prompt_logprob_request(engine, 21, prompt, 4),
-            ):
-                engine._add_request(request)
-            outputs = {}
-            for _ in range(32):
-                for output in engine.step_modern()["finished_requests"]:
-                    outputs[output.request_id] = output
-                if outputs.keys() >= {20, 21}:
-                    break
-            self._assert_prompt_logprob_parity(outputs[20], oracle_top5)
-            self._assert_prompt_logprob_parity(outputs[21], oracle_top4)
-
-            # A wider top-N recomputes the prompt and widens the cached rows.
-            wider, wider_cost, _ = run(engine, 14, prompt, 6)
-            self._assert_prompt_logprob_parity(wider, oracle_top6)
-            assert (wider.num_cached_tokens, wider_cost) == (0, prompt_length)
-            assert all(
-                allocator.pc_state.block_prompt_logprobs[block_id].top_n == 6
-                for block_id in block_ids
-            )
-            rerun, rerun_cost, _ = run(engine, 15, prompt, 6)
-            self._assert_prompt_logprob_parity(rerun, oracle_top6)
-            assert (rerun.num_cached_tokens, rerun_cost) == (expected_skipped, 1)
+            oracle = {5: oracle_top5, 4: oracle_top4, 6: oracle_top6}
+            for chunked_donor in chunked_donors:
+                for async_sched_mode in AsyncScheduleMode:
+                    donor = "chunked" if chunked_donor else "unchunked"
+                    with _labeled(f"{model_provider}-{donor}-{async_sched_mode.value}"):
+                        self._check_prompt_logprob_cache(
+                            case, prompt, oracle, chunked_donor, async_sched_mode
+                        )
+                    self._clear_engine_runtime()
         finally:
             DynamicInferenceContext.ROUNDER = 64
             DynamicInferenceContext.TOKEN_ROUNDER = 64
@@ -4005,6 +4039,7 @@ class TestPrefixCacheRealEngineMatrix(DynamicInferenceEngineTestBase):
             Utils.destroy_model_parallel()
             self._clear_engine_runtime()
 
+    @pytest.mark.single_rank
     @pytest.mark.internal
     @torch.inference_mode()
     def test_uncacheable_prompt_top_n_recomputes(self):
@@ -4586,46 +4621,98 @@ class TestMtpPrefixCacheBackOff(PrefixCachingTestBase):
             "token it was computed against."
         )
 
+    @staticmethod
+    def _carry(meta, r):
+        meta.carry_chunk_boundary(
+            hidden=torch.zeros((1, 1, meta.hidden_size), device="cuda", dtype=meta.hidden_dtype),
+            req_id=r.request_id,
+            position=r.finished_chunk_token_count - 1,
+        )
+
     @pytest.mark.internal
-    def test_continuation_chunk_with_a_pending_carry_gives_up_its_whole_match(self):
+    def test_continuation_chunk_with_a_pending_carry_inherits_without_skipping(self):
         """A carry pending for this request means its next chunk takes NO prefix skip.
 
         The carry can only be consumed at `finished - 1`. Any skip moves the chunk's start past
         that position, and nothing can then write it -- the hidden for the skipped region was
         never computed by anyone able to pair it with the following token. The skip is block
-        granular, so the only way to keep the carry usable is to take none of the match.
+        granular, so the chunk must start at `finished`. It still inherits the matched blocks
+        that extend its run of inherited blocks: the commit pass keeps its writes out of them,
+        and giving them up would make the rest of the prompt private, so later turns of the
+        same session could never reuse it.
         """
         ctx = self._mtp_ctx(enable_chunked_prefill=True)
+        alloc = ctx.kv_block_allocator
         bs = ctx.block_size_tokens
         meta = ctx.mtp_metadata
         prompt = self._prompt(bs * 5)
 
-        # Publish the canonical chain first. A later request that declines an ancestor
-        # keeps its suffix private, so it cannot publish these descendants for us.
+        # Publish the canonical chain first.
         ctx.add_request(self._req(ctx, prompt[: bs * 4].clone(), request_id=2))
         r = self._req(ctx, prompt.clone(), request_id=1)
         ctx.add_request(r, prefill_chunk_length=bs * 2)
+        assert r.num_matched_prefix_blocks == 2
         r.finished_chunk_token_count += bs * 2
         r.remaining_prompt_tokens = r.remaining_prompt_tokens[bs * 2 :]
 
-        # Without a carry the continuation chunk would take the match (minus the last block).
+        # Without a carry the continuation chunk would take the match and skip it.
         assert not meta.chunk_boundary_valid
         with_skip = ctx._compute_prefix_match(r, bs * 3)
         assert with_skip.prefix_skip_tokens > 0
         assert with_skip.matched_block_ids
 
-        # With a carry pending for THIS request, the whole match is given up so the chunk starts
-        # at `finished` and the seam stays writable.
-        meta.carry_chunk_boundary(
-            hidden=torch.zeros((1, 1, meta.hidden_size), device="cuda", dtype=meta.hidden_dtype),
-            req_id=r.request_id,
-            position=bs * 2 - 1,
-        )
+        # With a carry pending for THIS request, the same blocks are inherited but not skipped,
+        # so the chunk starts at `finished` and the seam stays writable.
+        self._carry(meta, r)
         match = ctx._compute_prefix_match(r, bs * 3)
-        assert match.matched_block_ids == []
+        assert match.matched_block_ids == with_skip.matched_block_ids
+        assert match.backed_off_blocks == with_skip.backed_off_blocks
         assert match.prefix_skip_tokens == 0
-        assert match.backed_off_blocks == len(with_skip.matched_block_ids) + 1
 
-        # The seam now lands exactly where the carry describes.
+        # The seam lands exactly where the carry describes.
         off = r.finished_chunk_token_count + match.prefix_skip_tokens
         assert meta.take_chunk_boundary(req_id=r.request_id, seam_position=off - 1) is not None
+
+        # Admitting the chunk extends the inherited run (which the commit pass keeps its draft
+        # writes out of) and keeps the rest of the prompt registrable.
+        self._carry(meta, r)
+        ctx.total_request_count -= 1
+        ctx.active_token_count = 0
+        ctx.num_prefill_requests = 0
+        ctx.add_request(r)
+        inherited = 2 + len(match.matched_block_ids)
+        assert r.num_matched_prefix_blocks == inherited
+        assert ctx.mtp_metadata.request_matched_prefix_blocks[ctx.total_request_count - 1] == (
+            inherited
+        )
+        self._assert_hash_registry_is_injective(alloc)
+        self._assert_chained_ancestry(alloc, r)
+
+    @pytest.mark.internal
+    def test_continuation_chunk_with_a_carry_after_a_gap_gives_up_its_whole_match(self):
+        """Matches that do not extend the inherited run are shared blocks the commit pass would
+        write into (it only protects the leading run), so they are all given up."""
+        ctx = self._mtp_ctx(enable_chunked_prefill=True)
+        bs = ctx.block_size_tokens
+        meta = ctx.mtp_metadata
+        prompt = self._prompt(bs * 5)
+        r = self._req(ctx, prompt.clone(), request_id=1)
+        # Nothing is cached yet, so the first chunk computes its blocks itself.
+        ctx.add_request(r, prefill_chunk_length=bs * 2)
+        assert r.num_matched_prefix_blocks == 0
+        r.finished_chunk_token_count += bs * 2
+        r.remaining_prompt_tokens = r.remaining_prompt_tokens[bs * 2 :]
+        # Model a later block that some other request cached meanwhile.
+        alloc = ctx.kv_block_allocator
+        [block] = alloc.allocate_memory_blocks(1).tolist()
+        alloc.register_kv_block_hashes(
+            [block], [r.precomputed_block_hashes[2]], [r.precomputed_block_hashes[1]]
+        )
+        alloc.pc_state.block_mtp_next_token[block] = int(prompt[3 * bs])
+
+        assert ctx._compute_prefix_match(r, bs * 3).matched_block_ids == [block]
+        self._carry(meta, r)
+        match = ctx._compute_prefix_match(r, bs * 3)
+        assert match.matched_block_ids == []
+        assert match.backed_off_blocks == 1
+        assert match.prefix_skip_tokens == 0
