@@ -286,28 +286,24 @@ class FsdpModule:
         if self.is_root():
             context.allgather_stream.wait_stream(context.current_stream())
 
+        module = cast(nn.Module, self)
+        event = ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
         order = context.execution_order
-        recording = context.is_recording_execution_order
-        # Evaluation needs a forward-only trace. A registration-order trace has
-        # no checkpoint recomputation events.
-        replay_order = (
-            not recording
-            and cast(nn.Module, self).training
-            and (not is_recomputing or context.prefetch_order is PrefetchOrder.RECORDED)
-        )
-        if recording:
-            # Include recomputation so replay can prefetch its forward weight planes.
-            order.append(ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD))
-        elif replay_order:
-            order.expect(ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD))
+        lookahead = None
+        if context.is_recording_execution_order:
+            order.append(event)
+        # Evaluation needs a forward-only trace. Registration order does not
+        # include checkpoint recomputation.
+        elif module.training and (
+            not is_recomputing or context.prefetch_order is PrefetchOrder.RECORDED
+        ):
+            order.expect(event)
+            lookahead = order
 
         self.unshard(Phase.FORWARD, wait=True)
-        if not replay_order:
-            return
-        prefetch_size = self._schedule_policy.forward_prefetch_size
-        if prefetch_size != 0:
-            self._prefetch_parameter_groups(order, prefetch_size)
-        order.advance()
+        if lookahead is not None:
+            self._prefetch_parameter_groups(lookahead, self._schedule_policy.forward_prefetch_size)
+            lookahead.advance()
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
         """Enqueue this module's all-gather and optionally make compute wait for it.
@@ -341,11 +337,10 @@ class FsdpModule:
                     group.wait_for_unshard(phase)
 
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
-        """Prefetch weights for successors of the current event."""
-        prefetched_size = 0
+        """Prefetch weights for future hooks in this pass."""
+        if prefetch_size == 0:
+            return
         for next_event in order.successors():
-            if prefetch_size is not None and prefetched_size >= prefetch_size:
-                break
             match next_event.kind:
                 case ExecutionEvent.Kind.PRE_FORWARD:
                     phase = Phase.FORWARD
@@ -358,8 +353,10 @@ class FsdpModule:
             fsdp_module = cast(FsdpModule, next_event.module)
             fsdp_module.unshard(phase, wait=False)
             if prefetch_size is None:
-                break
-            prefetched_size += fsdp_module.num_parameter_elements
+                return
+            prefetch_size -= fsdp_module.num_parameter_elements
+            if prefetch_size <= 0:
+                return
 
     def _preallocate_partial_gradients(self) -> None:
         """Prepare the destination for fused weight gradients before backward."""
@@ -446,13 +443,14 @@ class FsdpModule:
                 "the optimizer step. Use REDUCE_INNER_ONLY for earlier accumulation calls."
             )
         context = self.context
-        order = context.execution_order
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_BACKWARD)
-        replay_order = not context.is_recording_execution_order
-        if replay_order:
-            order.expect(event)
-        else:
+        order = context.execution_order
+        lookahead = None
+        if context.is_recording_execution_order:
             order.append(event)
+        else:
+            order.expect(event)
+            lookahead = order
 
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
@@ -461,10 +459,8 @@ class FsdpModule:
             context.pre_backward()
 
         self.unshard(Phase.BACKWARD, wait=True)
-        if replay_order:
-            prefetch_size = self._schedule_policy.backward_prefetch_size
-            if prefetch_size != 0:
-                self._prefetch_parameter_groups(order, prefetch_size)
+        if lookahead is not None:
+            self._prefetch_parameter_groups(lookahead, self._schedule_policy.backward_prefetch_size)
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
@@ -474,16 +470,16 @@ class FsdpModule:
         # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
         context.current_stream().wait_event(self._partial_grad_preallocated)
 
-        if replay_order:
+        if lookahead is not None:
             # Allocate the next backward module's fused inputs before this module's
             # reduce-scatter. Gradient-pack hooks do not mark a new backward.
-            for next_event in order.successors():
+            for next_event in lookahead.successors():
                 if next_event.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
                     continue
                 if next_event.kind is ExecutionEvent.Kind.PRE_BACKWARD:
                     cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
                 break
-            order.advance()
+            lookahead.advance()
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
@@ -504,8 +500,6 @@ class FsdpModule:
         if context.is_recording_execution_order:
             context.execution_order.append(event)
         elif context.prefetch_order is PrefetchOrder.RECORDED:
-            # The next PR schedules reduce-scatter input allocation from this hook.
-            # This step only keeps the recorded cursor aligned with the hook.
             order = context.execution_order
             order.expect(event)
             order.advance()
