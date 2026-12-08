@@ -103,8 +103,7 @@ class ParamNormConstraint:
         """Identify the vector axis, rule type and rule settings."""
         rule_type = type(self.rule)
         settings = self.rule.validation_key()
-        # These keys enter an object collective. Reject unsafe keys while local errors can
-        # still be exchanged, before any peer tries to pickle or compare them.
+        # Reject invalid keys locally so every rank can report the same setup error.
         if type(settings) is not tuple or any(
             type(value) not in (type(None), bool, int, float, str)
             or (type(value) is float and math.isnan(value))
