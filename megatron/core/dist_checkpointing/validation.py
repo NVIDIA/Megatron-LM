@@ -622,29 +622,18 @@ def save_integrity_manifest_distributed(checkpoint_dir: str) -> None:
         _write_integrity_manifest(checkpoint_dir, manifest)
 
 
-def _load_integrity_manifest(
-    checkpoint_dir: str, require_manifest: bool = True
-) -> Optional[Dict[str, str]]:
+def _load_integrity_manifest(checkpoint_dir: str) -> Dict[str, str]:
     """Read and validate ``integrity.json``; return its ``files`` mapping.
 
-    Returns None if the manifest is absent and not required (nothing to verify).
     Args:
         checkpoint_dir: checkpoint directory to verify.
-        require_manifest: if False, a checkpoint without ``integrity.json`` (e.g. saved before
-            hashing was on by default) is accepted without verification; a present manifest is
-            always checked.
     Raises:
-        CheckpointingException: if the manifest is absent (and required), malformed, or uses
+        CheckpointingException: if the manifest is absent, malformed, or uses
             an unsupported algorithm.
     """
     integrity_path = os.path.join(checkpoint_dir, INTEGRITY_FNAME)
 
     if not maybe_msc.os.path.exists(integrity_path):
-        if not require_manifest:
-            logger.info(
-                "No integrity manifest at %s; skipping integrity verification.", integrity_path
-            )
-            return None
         raise CheckpointingException(
             f'Integrity manifest not found at {integrity_path}. '
             'The checkpoint must be saved with integrity verification enabled '
@@ -703,14 +692,12 @@ def _raise_on_mismatches(checkpoint_dir: str, mismatches: List[str]) -> None:
         )
 
 
-def verify_integrity_manifest(checkpoint_dir: str, require_manifest: bool = True) -> None:
+def verify_integrity_manifest(checkpoint_dir: str) -> None:
     """Verify checkpoint files against their recorded SHA-256 hashes.
     Args:
         checkpoint_dir: checkpoint directory to verify.
-        require_manifest: if False, a missing ``integrity.json`` is accepted (nothing to verify);
-            a present manifest is still checked.
     Raises:
-        CheckpointingException: if ``integrity.json`` is absent (and required) or any file's
+        CheckpointingException: if ``integrity.json`` is absent or any file's
             hash no longer matches the stored value.
     """
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
@@ -721,7 +708,7 @@ def verify_integrity_manifest(checkpoint_dir: str, require_manifest: bool = True
         payload: List = [None]
         if rank == 0:
             try:
-                payload = [{'files': _load_integrity_manifest(checkpoint_dir, require_manifest)}]
+                payload = [{'files': _load_integrity_manifest(checkpoint_dir)}]
             except Exception as exc:  # always reach the broadcast, or other ranks hang
                 logger.exception("Integrity manifest verification failed on rank 0")
                 msg = str(exc) if isinstance(exc, CheckpointingException) else repr(exc)
@@ -730,8 +717,6 @@ def verify_integrity_manifest(checkpoint_dir: str, require_manifest: bool = True
         if 'error' in payload[0]:
             raise CheckpointingException(payload[0]['error'])
         manifest = payload[0]['files']
-        if manifest is None:
-            return
         names = sorted(manifest)[rank::world_size]
         local = _check_manifest_files(checkpoint_dir, {n: manifest[n] for n in names})
         gathered = [None] * world_size
@@ -741,9 +726,7 @@ def verify_integrity_manifest(checkpoint_dir: str, require_manifest: bool = True
             "Checkpoint integrity verified: %d file(s) OK in %s", len(manifest), checkpoint_dir
         )
     else:
-        manifest = _load_integrity_manifest(checkpoint_dir, require_manifest)
-        if manifest is None:
-            return
+        manifest = _load_integrity_manifest(checkpoint_dir)
         _raise_on_mismatches(checkpoint_dir, _check_manifest_files(checkpoint_dir, manifest))
         logger.info(
             "Checkpoint integrity verified: %d file(s) OK in %s", len(manifest), checkpoint_dir

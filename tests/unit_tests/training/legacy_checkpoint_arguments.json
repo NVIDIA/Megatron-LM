@@ -797,13 +797,13 @@
   "type": null
  },
  "verify_integrity": {
-  "action": "_StoreFalseAction",
+  "action": "_StoreTrueAction",
   "choices": null,
-  "const": false,
-  "default": true,
+  "const": true,
+  "default": false,
   "nargs": 0,
   "option_strings": [
-   "--disable-verify-integrity"
+   "--verify-integrity"
   ],
   "required": false,
   "type": null
