@@ -94,8 +94,9 @@ config and warns about settings it disables, and about a `teacher_save` run whos
 are not frozen.
 
 The existing `--logits-save-*`, `--logits-load-*`, and `--freeze-all-layers` CLI flags
-remain supported. `pretrain_gpt.py` and `pretrain_hybrid.py` register the `--logits-*` flags;
-other entry points do not accept them. The flags populate these config sections once; the
+remain supported. `pretrain_gpt.py`, `pretrain_hybrid.py`, `pretrain_vlm.py` and
+`examples/t5/pretrain_t5.py` register the `--logits-*` flags; other entry points do not
+accept them. The flags populate these config sections once; the
 saver, reader, and loss then use the active run config rather than the CLI namespace. Dataset
 hashes and the on-disk cache format are unchanged, so existing v1 and v2 teacher caches remain
 readable.

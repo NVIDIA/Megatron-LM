@@ -422,10 +422,6 @@ def test_validate_run_from_the_container_and_the_entry_point():
         ).validate()
     with pytest.raises(ValueError, match="must be 1"):
         _rl_run(_pretrain_container(), rl_use_sequence_packing=True).validate()
-    stateless = container(rl_rollout_only=True)
-    stateless.train.train_iters, stateless.checkpoint.load_optim = 10, False
-    with pytest.raises(ValueError, match="add --rl-skip-optimizer"):
-        stateless.validate()
     # An unset global batch size is derived when the run finalizes, and the RL rules check the
     # derived size: 4 x 3 samples over 2 GRPO iterations are 24, which 3 x 3 does not divide.
     derived_run = _rl_run(_pretrain_container(micro_batch_size=3))
@@ -436,6 +432,11 @@ def test_validate_run_from_the_container_and_the_entry_point():
         with pytest.raises(ValueError, match="divisible by global_batch_size"):
             derived_run.finalize()
     assert not derived_run.inference._finalized
+    # --rl-rollout-only --no-load-optim used to leave the optimizer out; it is rejected now.
+    stateless = _pretrain_container()
+    stateless.train.train_iters, stateless.checkpoint.load_optim = 10, False
+    with pytest.raises(ValueError, match="add --rl-skip-optimizer"):
+        _rl_run(stateless, rl_rollout_only=True).validate()
 
     # Through the entry point: parsing with the RL group and validate_args both pass; the
     # containers built from args reject the run.
@@ -466,16 +467,19 @@ def test_validate_run_from_the_container_and_the_entry_point():
         with pytest.raises(ValueError, match="--rl-rollout-only collects"):
             _root_from_args(args).validate()
     # The retired spelling of that variant is rejected instead of building an optimizer.
-    with (
-        patch("sys.argv", argv + ["--rl-rollout-only", "--no-load-optim"]),
-        pytest.raises(ValueError, match="add --rl-skip-optimizer"),
-    ):
-        validate_args(parse_args())
+    with patch("sys.argv", argv + ["--rl-rollout-only", "--no-load-optim"]):
+        args = validate_args(parse_args(extra_args_provider=add_rl_args))
+    with pytest.raises(ValueError, match="add --rl-skip-optimizer"):
+        _root_from_args(args).validate()
     with patch("sys.argv", argv + ["--" + name.replace("_", "-") for name in SKIPS]):
         args = validate_args(parse_args(extra_args_provider=add_rl_args))
-    _root_from_args(args).validate()
-    # The options reach the launch arguments; with no optimizer there is no state to load.
-    assert all(getattr(args, name) for name in SKIPS) and args.no_load_optim
+    # The options reach the launch arguments. validate_args does not parse the RL group: that
+    # the run builds no optimizer, and so loads no optimizer state, is the root container's to
+    # derive (test_checkpoint_ownership covers the derivation).
+    assert all(getattr(args, name) for name in SKIPS) and not args.no_load_optim
+    root = _root_from_args(args)
+    root.validate()
+    assert not root.builds_optimizer()
 
 
 def test_full_recompute_beside_the_engines_cuda_graphs():
@@ -495,7 +499,7 @@ def test_full_recompute_beside_the_engines_cuda_graphs():
         "--recompute-granularity full --recompute-method uniform --recompute-num-layers 1"
     ).split()
     with patch("sys.argv", argv):
-        args = validate_args(parse_args())
+        args = validate_args(parse_args(extra_args_provider=add_rl_args))
     transformer = train_rl._model_config_from_args(args).transformer
     assert (transformer.cuda_graph_impl, transformer.recompute_granularity) == ("local", "full")
 

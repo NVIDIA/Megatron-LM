@@ -176,7 +176,7 @@ def launch_recipe(run_config, monkeypatch):
         dataset_type=MockGPTDataset,
     )
     # pretrain registers the run config itself.
-    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
+    monkeypatch.setattr(global_vars, "_GLOBAL_ROOT_CONFIG_CONTAINER", None)
     steps = []
     monkeypatch.setattr(api, "pretrain_loop", lambda *args, **kwargs: steps.append(args[3]))
     monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)

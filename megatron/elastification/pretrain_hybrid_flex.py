@@ -56,11 +56,7 @@ from megatron.training.arguments import core_transformer_config_from_args, parse
 from megatron.training.config import AlgorithmConfigContainer, RootConfigContainer
 from megatron.training.datasets.providers import build_gpt_datasets
 from megatron.training.datasets.utils import get_dataset_input_length
-from megatron.training.global_vars import (
-    get_distillation_config,
-    get_run_config,
-    set_run_config,
-)
+from megatron.training.global_vars import get_distillation_config, get_run_config, set_run_config
 from megatron.training.models.base import compose_hooks
 from megatron.training.utils import is_first_or_last_pipeline_stage
 

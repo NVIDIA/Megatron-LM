@@ -685,11 +685,22 @@ def test_finalization_captures_eval_cuda_graphs_only_when_replayed(
     run_config.train.global_batch_size = 8
     run_config.validation.eval_interval = eval_interval
     run_config.validation.eval_iters = eval_iters
-    run_config.rl = RLConfig(
-        perform_rl_step=rl_training_cuda_graphs, rl_training_cuda_graphs=rl_training_cuda_graphs
-    )
+    run = run_config
+    if rl_training_cuda_graphs:
+        run = RootConfigContainer(
+            training=run_config,
+            inference=InferenceConfigContainer(
+                model=run_config.model,
+                checkpoint=CheckpointConfig(),
+                inference=InferenceSetupConfig(),
+                rng=run_config.rng,
+            ),
+            algorithm=AlgorithmConfigContainer(
+                rl=RLConfig(perform_rl_step=True, rl_training_cuda_graphs=True)
+            ),
+        )
 
-    run_config.finalize()
+    run.finalize()
 
     assert run_config.model.transformer.cuda_graph_capture_eval is expected
 

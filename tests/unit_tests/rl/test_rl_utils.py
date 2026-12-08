@@ -166,18 +166,25 @@ def test_colocated_inference_finishes_param_gathers_before_the_offload(monkeypat
     optimizer.offload_to_cpu.side_effect = lambda: events.append("offload optimizer")
     rl_config = RLConfig(rl_offload_optimizer_during_inference=True)
     monkeypatch.setattr(rl_utils, "get_args", lambda: SimpleNamespace(cuda_graph_impl="none"))
-    monkeypatch.setattr(rl_utils, "get_run_config", lambda: SimpleNamespace(rl=rl_config))
+    monkeypatch.setattr(rl_utils, "get_rl_config", lambda: rl_config)
     monkeypatch.setattr(rl_utils, "get_train_state", MagicMock())
     monkeypatch.setattr(rl_utils, "get_nvtx_range", lambda: lambda *a, **k: nullcontext())
     monkeypatch.setattr(rl_utils, "get_asyncio_loop", MagicMock())
     monkeypatch.setattr(rl_utils, "unwrap_model", MagicMock())
     monkeypatch.setattr(rl_utils, "_maybe_prefetch_separate_inference_model_weights", MagicMock())
-    monkeypatch.setattr(rl_utils, "refit_inference_model", lambda *a: events.append("refit") or 1)
+    monkeypatch.setattr(
+        rl_utils, "refit_inference_model", lambda *a, **k: events.append("refit") or 1
+    )
     monkeypatch.setattr(rl_utils, "megatron_rl_inference_mode", inference_mode)
 
     with pytest.raises(Entered):
         rl_utils.colocated_inference(
-            model, ["inference"] if separate else None, optimizer, n_prompts=2, samples_per_group=1
+            model,
+            ["inference"] if separate else None,
+            optimizer,
+            n_prompts=2,
+            samples_per_group=1,
+            inference_container="deployment",
         )
     assert events == [
         "stage",
@@ -210,7 +217,7 @@ def test_setup_callback(
     calls = []
     args = SimpleNamespace()
     run_config = SimpleNamespace(validation=SimpleNamespace(skip_train=skip_train))
-    rl_config = SimpleNamespace(rl_rollout_only=rollout_only)
+    rl_config = RLConfig(rl_rollout_only=rollout_only, rl_skip_trainer_logprobs=skip_logprobs)
     monkeypatch.setattr(training_setup, "get_args", lambda: args)
     monkeypatch.setattr(training_setup, "get_run_config", lambda: run_config)
     monkeypatch.setattr(training_setup, "get_rl_config", lambda: rl_config)
@@ -1150,7 +1157,9 @@ class TestRLUtils:
         optimizer = MagicMock()
         optimizer.offload_to_cpu.side_effect = lambda: allocator.cached.append("optimizer")
 
-        with rl_utils.megatron_rl_inference_mode(model, optimizer, "none", True):
+        with rl_utils.megatron_rl_inference_mode(
+            model, optimizer, "none", True, inference_container=MagicMock()
+        ):
             interface.resume.assert_called_once_with()
         assert model[0].offload_grad_buffers.called and optimizer.offload_to_cpu.called
 

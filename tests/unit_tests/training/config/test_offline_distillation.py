@@ -10,7 +10,7 @@ import pytest
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.training import global_vars
 from megatron.training.argument_utils import offline_distillation_config_from_args
-from megatron.training.arguments import _add_logits_distillation_args
+from megatron.training.arguments import add_logits_distillation_args
 from megatron.training.config import (
     AlgorithmConfigContainer,
     LogitsLoadConfig,
@@ -111,10 +111,9 @@ def test_offline_run_requires_a_dataset_for_cache_identity(offline_run_config):
 
 def test_saving_requires_a_checkpoint_save_directory(offline_run_config):
     cfg = offline_run_config
-    cfg.offline_distillation = _phase_config("teacher_save")
     cfg.checkpoint.save = None
     with pytest.raises(ValueError, match="checkpoint.save"):
-        cfg.validate()
+        _offline_run(cfg, "teacher_save").validate()
 
 
 @pytest.mark.parametrize("frozen", [False, True])
@@ -122,16 +121,17 @@ def test_saving_from_a_trainable_model_warns_at_finalize(
     monkeypatch, offline_run_config, caplog, frozen
 ):
     cfg = offline_run_config
-    cfg.offline_distillation = _phase_config("teacher_save")
     cfg.train.freeze_all_layers = frozen
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
+    root = _offline_run(cfg, "teacher_save")
+    # The warning spans the algorithm and training members: the root's finalize emits it.
     with caplog.at_level("WARNING", logger="megatron.training.config.container"):
-        cfg.finalize()
+        root.finalize()
     assert ("without train.freeze_all_layers" in caplog.text) is not frozen
 
 
 def _cli_config(*flags):
-    parser = _add_logits_distillation_args(ArgumentParser())
+    parser = add_logits_distillation_args(ArgumentParser())
     return offline_distillation_config_from_args(parser.parse_args(flags))
 
 
