@@ -16,6 +16,7 @@ spec:
     set -euo pipefail
     cd /opt/megatron-lm
     export UV_NO_SYNC=1
+    mkdir -p "{assets_dir}"
     uv run --no-sync pytest -s \
       tests/functional_tests/test_cases/hybrid/{test_case}/test_training.py \
       --basetemp="{assets_dir}/hybrid-runtime"
