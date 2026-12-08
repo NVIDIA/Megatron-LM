@@ -239,6 +239,7 @@ def test_successful_run_releases_model_parallel_state_before_process_group(run_c
     from megatron.core import parallel_state
     from megatron.training import api
 
+    run_config.forward_step = LLM_STEP
     calls = []
     monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
     monkeypatch.setattr(api, "pretrain", lambda *args, **kwargs: calls.append("pretrain"))
@@ -251,7 +252,7 @@ def test_successful_run_releases_model_parallel_state_before_process_group(run_c
     monkeypatch.setattr(
         "torch.distributed.destroy_process_group", lambda: calls.append("process group")
     )
-    run_recipe.main(["--recipe", "test:recipe", "--forward-step", "test:step"])
+    run_recipe.main(["--recipe", "test:recipe"])
     assert calls == ["pretrain", "model parallel", "process group"]
 
 
