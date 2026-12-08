@@ -44,7 +44,7 @@ class RecordingTransformerLayer(TransformerLayer):
         if cuda_graph_impl == "local":
             self.cudagraph_manager = self._run_local_cuda_graph
         if cuda_graph_impl == "transformer_engine":
-            self.cuda_graphs = [object()]
+            self.te_cuda_graphs = [object()]
 
     def forward(self, hidden_states, **kwargs):
         self.calls.append(kwargs)
@@ -163,7 +163,9 @@ class PassthroughHyperConnection(torch.nn.Module):
 def wrap_with_passthrough_mhc(inner_layer):
     wrapper = HyperConnectionHybridLayer.__new__(HyperConnectionHybridLayer)
     torch.nn.Module.__init__(wrapper)
-    wrapper.config = SimpleNamespace(fp32_residual_connection=False, params_dtype=None)
+    wrapper.config = SimpleNamespace(
+        fp32_residual_connection=False, params_dtype=None, cuda_graph_impl="none"
+    )
     wrapper.inner_layer = inner_layer
     wrapper.layer_number = inner_layer.layer_number
     wrapper.hyper_connection = PassthroughHyperConnection()

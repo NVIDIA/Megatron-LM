@@ -3,14 +3,20 @@
 import asyncio
 import logging
 import multiprocessing
-import socket
 import time
 from typing import Dict, List, Optional
 
 import torch
 
-from megatron.core.inference.config import MediaCacheCoordinatorPolicy
+from megatron.core.inference.bind_address import (
+    advertised_endpoint,
+    advertised_host,
+    exposed_bind_host_warning,
+    resolve_bind_host,
+)
+from megatron.core.inference.config import KVCacheManagementMode, MediaCacheCoordinatorPolicy
 from megatron.core.inference.data_parallel_inference_coordinator import (
+    CoordinatorState,
     DataParallelInferenceCoordinator,
 )
 from megatron.core.inference.headers import Headers, UnknownHeaderError
@@ -130,6 +136,9 @@ def _slice_merged_segments(segments, attr: str, start: int, end: int) -> list:
 class CoordinatorMixin:
     """ZMQ coordinator transport and EP/world consensus for `DynamicInferenceEngine`."""
 
+    # Set only on the rank that spawns the coordinator process.
+    inference_coordinator_process: Optional[multiprocessing.process.BaseProcess] = None
+
     @internal_api
     async def start_listening_to_data_parallel_coordinator(
         self,
@@ -174,9 +183,12 @@ class CoordinatorMixin:
             launch_inference_coordinator (bool, optional): If True, the global rank 0
                 process will spawn and manage the `InferenceCoordinator`
                 process. Defaults to True.
-            hostname (str | None): Hostname or IP address to use for ZMQ socket binding.
-                If None, defaults to `socket.gethostname()`. Should be set to a routable
-                address in multi-node settings where gethostname() may return 127.0.0.1.
+            hostname (str | None): Address to bind the coordinator and engine ZMQ sockets to.
+                If None, uses the engine's `coordinator_host` (loopback by default), which only
+                accepts connections from the same machine. Set it to ``0.0.0.0`` for
+                multi-node inference; the addresses handed to peers then use this machine's
+                hostname. Only use ``0.0.0.0`` on an isolated or secure network: the sockets
+                have no authentication or encryption. See `megatron.core.inference.bind_address`.
 
         Returns:
             inference_coordinator_addresss (str): The network address of the central
@@ -218,7 +230,18 @@ class CoordinatorMixin:
         self.is_mp_coordinator = tp_rank == 0 and pp_rank == 0
         self.is_dp_coordinator = (dp_rank == 0) and self.is_mp_coordinator
 
-        local_ip = hostname or socket.gethostname()
+        # Every socket below, and the coordinator process, binds to this address.
+        hostname = resolve_bind_host(hostname or getattr(self, "coordinator_host", None))
+        local_ip = advertised_host(hostname)
+        exposed_warning = exposed_bind_host_warning(hostname)
+        if exposed_warning is not None and torch.distributed.get_rank() == 0:
+            logger.warning(exposed_warning)
+
+        coordinator_initial_state = (
+            CoordinatorState.SUSPENDED
+            if self.state == EngineState.SUSPENDED
+            else CoordinatorState.RUNNING
+        )
 
         # Spawn a DP coordinator process and get the connection info.
         if disagg_config is not None:
@@ -260,12 +283,14 @@ class CoordinatorMixin:
                     "schedule_output_path": coordinator_schedule_output_path,
                     "hostname": hostname,
                     "disaggregated": disagg_config is not None,
+                    "initial_state": coordinator_initial_state,
                 },
             )
             self.inference_coordinator_process.start()
+            dp_process_pipe.close()
             await await_process_call(dp_pipe.poll, self.inference_coordinator_process)
             dp_addr = dp_pipe.recv()
-            dp_pipe.close()
+            self._coordinator_pipe = dp_pipe
 
             # Check if the port number is not inference_coordinator_port
             actual_port = int(dp_addr.rsplit(":", 1)[-1])
@@ -292,8 +317,10 @@ class CoordinatorMixin:
         # Find available ports for MP and bind to them.
         if self.is_mp_coordinator:
             mp_req_sock = dp_replica_mp_request_broadcast.create_publisher(self.zmq_context)
-            mp_req_sock.bind_to_random_port(f"tcp://{local_ip}")
-            mp_req_addr = mp_req_sock.getsockopt_string(zmq.LAST_ENDPOINT)
+            mp_req_sock.bind_to_random_port(f"tcp://{hostname}")
+            mp_req_addr = advertised_endpoint(
+                mp_req_sock.getsockopt_string(zmq.LAST_ENDPOINT), hostname
+            )
         else:
             mp_req_addr = None
 
@@ -916,15 +943,23 @@ class CoordinatorMixin:
                     request = entry.record[-1]
                     # Force active requests to finish on the next step.
                     request.sampling_params.num_tokens_to_generate = len(request.generated_tokens)
-                    active_ids = self.context.request_ids[: self.context.total_request_count]
-                    matches = torch.where(active_ids == request_id)[0]
-                    if matches.numel() > 0:
-                        assert matches.numel() == 1
-                        idx = int(matches[0].item())
-                        self.context.request_output_lengths[idx] = (
-                            self.context.request_kv_length_offsets[idx]
-                            + self.context.request_query_lengths[idx]
-                        )
+                    # A RECOMPUTE suspend may have deleted the context's request tensors,
+                    # and resume re-adds every request from its record, so the update
+                    # above is the whole abort until then.
+                    recompute_suspended = (
+                        self.context.kv_cache_management_mode == KVCacheManagementMode.RECOMPUTE
+                        and not self.context.is_tensor_state_allocated
+                    )
+                    if not recompute_suspended:
+                        active_ids = self.context.request_ids[: self.context.total_request_count]
+                        matches = torch.where(active_ids == request_id)[0]
+                        if matches.numel() > 0:
+                            assert matches.numel() == 1
+                            idx = int(matches[0].item())
+                            self.context.request_output_lengths[idx] = (
+                                self.context.request_kv_length_offsets[idx]
+                                + self.context.request_query_lengths[idx]
+                            )
                     if not self._is_disaggregated_role("prefill"):
                         self._notify_request_aborted(request_id, source_safe=True)
             elif header == Headers.SET_GENERATION_EPOCH:
