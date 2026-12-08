@@ -171,7 +171,7 @@ from megatron.training.logging.packed_sequence_stats import (
     update_packed_sequence_stats,
 )
 from megatron.training.models import ModelConfig, T5ModelConfig
-from megatron.training.peft.checkpointing import checkpoint_kwargs as peft_checkpoint_kwargs
+from megatron.training.peft.utils import checkpoint_kwargs as peft_checkpoint_kwargs
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
 # Local.
@@ -2539,7 +2539,7 @@ def setup_model_and_optimizer(
                 )
 
             if cfg.peft is not None:
-                from megatron.training.peft.setup import prepare_lora_model
+                from megatron.training.peft.utils import prepare_lora_model
 
                 # Build-time hooks are not recipe fields and must not accumulate on cfg.model.
                 model_config = dataclasses.replace(

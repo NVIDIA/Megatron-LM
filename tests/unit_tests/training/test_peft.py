@@ -15,8 +15,8 @@ from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.peft.lora import LoRALinearSplitQKV
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.peft import LoRA
-from megatron.training.peft.checkpointing import checkpoint_kwargs
 from megatron.training.peft.transform import apply_lora
+from megatron.training.peft.utils import checkpoint_kwargs
 from tests.unit_tests.test_utilities import Utils
 
 

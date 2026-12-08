@@ -10,9 +10,9 @@ from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedTensorFactory
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.peft import grad_sync
-from megatron.core.transformer.peft.grad_sync import enable_expert_parallel_grad_sync_in_finalize
+from megatron.core.transformer.peft import utils as peft_utils
 from megatron.core.transformer.peft.shared_outer import SharedOuterGroupedExpertAdapter
+from megatron.core.transformer.peft.utils import enable_expert_parallel_grad_sync_in_finalize
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
@@ -81,8 +81,8 @@ def test_shared_outer_gradients_and_checkpoint(
         expected.backward(grad)
         # This bare-module test has no DDP gradient reduction. Exercise the extra
         # EP reduction with the schedule's reduced collection (which has no EP group).
-        monkeypatch.setattr(grad_sync, "finalize_model_grads", lambda *args, **kwargs: None)
-        grad_sync.finalize_model_grads_with_expert_adapter_sync(
+        monkeypatch.setattr(peft_utils, "finalize_model_grads", lambda *args, **kwargs: None)
+        peft_utils.finalize_model_grads_with_expert_adapter_sync(
             [adapter], pg_collection=ProcessGroupCollection(), ep_group=groups.ep
         )
         ref_shared = b if input_is_parallel else a

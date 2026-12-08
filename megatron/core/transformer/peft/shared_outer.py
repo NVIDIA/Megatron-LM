@@ -30,11 +30,14 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 
 from .adapters import ParallelLinearAdapter
-from .grad_sync import _broadcast_shared_expert_weights, mark_expert_parallel_replicated
-from .process_groups import _get_pg_collection
-from .sharding import (
+from .checkpoint_utils import (
     _apply_grouped_expert_swiglu_sharded_factory,
     _make_grouped_expert_sharded_tensor,
+)
+from .utils import (
+    _broadcast_shared_expert_weights,
+    _require_process_groups,
+    mark_expert_parallel_replicated,
 )
 
 
@@ -186,7 +189,7 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
             params_dtype=params_dtype or model_parallel_config.params_dtype,
         )
 
-        self.pg_collection = _get_pg_collection(
+        self.pg_collection = _require_process_groups(
             pg_collection, required_pgs=["ep", "expt_tp", "expt_dp"]
         )
         self.ep_group = self.pg_collection.ep

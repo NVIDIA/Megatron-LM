@@ -42,21 +42,18 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.tensor_parallel.random import is_checkpointing
 from megatron.core.transformer.mlp import apply_swiglu_sharded_factory
+from megatron.core.utils import get_pg_rank, get_pg_size, init_method_normal
 
-from .grad_sync import _broadcast_shared_expert_weights, mark_expert_parallel_replicated
-from .linear_attributes import HAVE_TE, TELinear, is_grouped_expert_linear
-from .process_groups import (
-    _get_pg_collection,
-    _get_process_group,
-    _get_tensor_parallel_group,
-    _process_group_rank,
-    _process_group_size,
-)
-from .tensor_helpers import (
+from .utils import (
+    HAVE_TE,
+    TELinear,
+    _broadcast_shared_expert_weights,
+    _require_process_groups,
     init_method_const,
     init_method_kaiming_uniform,
-    init_method_normal,
     init_method_uniform,
+    is_grouped_expert_linear,
+    mark_expert_parallel_replicated,
     pad_seq_to_mult,
     unpad_seq_to_mult,
 )
@@ -70,6 +67,9 @@ class ParallelLinearAdapter(nn.Module):
     This adapter implements a low-rank adaptation pattern using two linear layers with configurable
     parallelization strategies. It supports both tensor and sequence parallelism patterns used in
     large language model training.
+
+    Like Core's parallel linear layers, this is an ``nn.Module`` with its own
+    sharded checkpoint implementation, not a pipeline-stage ``MegatronModule``.
 
     The adapter follows the pattern: input -> linear_in -> activation -> linear_out -> scaling
     where linear_in and linear_out are parallelized according to the base layer configuration.
@@ -163,14 +163,12 @@ class ParallelLinearAdapter(nn.Module):
         # in case this arg is not provided, use the dummy default config.
         if model_parallel_config is None:
             model_parallel_config = ModelParallelConfig()
-        self.pg_collection = _get_pg_collection(
-            pg_collection,
-            model_parallel_config,
-            required_pgs=["ep", "expt_tp", "expt_dp"] if is_expert else ["tp"],
+        self.pg_collection = _require_process_groups(
+            pg_collection, required_pgs=["ep", "expt_tp", "expt_dp"] if is_expert else ["tp"]
         )
-        self.tp_group = _get_tensor_parallel_group(self.pg_collection, is_expert=is_expert)
-        self.ep_group = _get_process_group(self.pg_collection, "ep")
-        self.expert_dp_group = _get_process_group(self.pg_collection, "expt_dp")
+        self.tp_group = self.pg_collection.expt_tp if is_expert else self.pg_collection.tp
+        self.ep_group = getattr(self.pg_collection, "ep", None)
+        self.expert_dp_group = getattr(self.pg_collection, "expt_dp", None)
         _sequence_parallel = model_parallel_config.sequence_parallel
         self.config = model_parallel_config
 
@@ -299,7 +297,7 @@ class ParallelLinearAdapter(nn.Module):
             return False, "the adapter is row-parallel"
         if self.disable_sequence_parallel_comm:
             return False, "sequence-parallel communication is disabled"
-        if _process_group_size(self.tp_group, self.config.tensor_model_parallel_size or 1) <= 1:
+        if get_pg_size(self.tp_group) <= 1:
             return False, "tensor parallel size is one"
         if self.is_expert:
             return False, "expert adapters use a separate path"
@@ -493,7 +491,7 @@ class ParallelLinearAdapter(nn.Module):
     def local_experts_per_rank(self) -> int:
         """Return the number of global expert slots owned by this EP rank."""
 
-        ep_size = _process_group_size(self.ep_group, self.config.expert_model_parallel_size or 1)
+        ep_size = get_pg_size(self.ep_group)
         num_global_experts = getattr(self.config, "num_moe_experts", None)
         if num_global_experts is None:
             return 1
@@ -535,8 +533,8 @@ class ParallelLinearAdapter(nn.Module):
     def _expert_axis_info(self, sharded_offsets: Tuple) -> Tuple[int, int, int]:
         """Return the global expert-axis sharding metadata for this rank."""
 
-        ep_size = _process_group_size(self.ep_group, self.config.expert_model_parallel_size or 1)
-        ep_rank = _process_group_rank(self.ep_group)
+        ep_size = get_pg_size(self.ep_group)
+        ep_rank = get_pg_rank(self.ep_group)
         local_experts = self.local_experts_per_rank()
         if local_experts <= 0:
             raise ValueError(f"local_experts_per_rank must be positive, got {local_experts}")
@@ -559,14 +557,14 @@ class ParallelLinearAdapter(nn.Module):
     def _keep_expert_extra_state(self) -> bool:
         """Keep one unsharded adapter extra-state entry."""
 
-        tp_rank = _process_group_rank(self.tp_group)
-        ep_rank = _process_group_rank(self.ep_group)
+        tp_rank = get_pg_rank(self.tp_group)
+        ep_rank = get_pg_rank(self.ep_group)
         return tp_rank == 0 and ep_rank == 0
 
     def _set_expert_replica_ids(self, *state_dicts: ShardedStateDict) -> None:
         """Mark expert adapter replicas across expert data-parallel ranks."""
 
-        edp_rank = _process_group_rank(self.expert_dp_group)
+        edp_rank = get_pg_rank(self.expert_dp_group)
         for state_dict in state_dicts:
             for value in state_dict.values():
                 if not hasattr(value, "replica_id"):
@@ -756,7 +754,7 @@ class ParallelLinearAdapter(nn.Module):
                         value, sharded_offsets, split_swiglu=split_swiglu
                     )
         elif self.is_expert:
-            if _process_group_rank(self.tp_group) > 0:
+            if get_pg_rank(self.tp_group) > 0:
                 for state_dict in (linear_in_sd, linear_out_sd):
                     for key in [k for k in state_dict if "_extra_state" in k]:
                         del state_dict[key]

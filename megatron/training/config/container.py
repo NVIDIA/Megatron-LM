@@ -598,7 +598,7 @@ class PretrainConfigContainer(ConfigContainerBase):
                 isinstance(effective.ddp, TorchFullyShardedDataParallelConfig)
                 or effective.ddp.use_megatron_fsdp
             ):
-                raise ValueError("Native PEFT FSDP support is not enabled in this draft")
+                raise ValueError("PEFT with torch FSDP or Megatron FSDP is not compatible yet.")
             if transformer.fp8 or transformer.fp4 or transformer.gtp_weight_remat_size > 1:
                 raise ValueError(
                     "Native PEFT currently requires unquantized parameters "

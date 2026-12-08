@@ -1,0 +1,142 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Target matching, recompute, initialization, and checkpoint utilities for PEFT."""
+
+from fnmatch import fnmatchcase
+
+import torch
+
+from megatron.core.utils import unwrap_model
+
+from .config import LoRA
+
+
+def matches(pattern: str, path: str) -> bool:
+    """Match a full module path or an unqualified leaf name."""
+    return fnmatchcase(path, pattern) or (
+        "." not in pattern and fnmatchcase(path.rsplit(".", 1)[-1], pattern)
+    )
+
+
+def selected_components(config: LoRA, path: str) -> tuple[set[str], set[str]]:
+    """Return selected logical projections and the user patterns that selected them."""
+    if any(matches(pattern, path) for pattern in config.exclude_modules):
+        return set(), set()
+    parent, _, leaf = path.rpartition(".")
+    if leaf == "linear_qkv" and config.canonical_qkv_projections:
+        components = ("linear_q", "linear_k", "linear_v")
+    elif leaf == "linear_fc1" and config.canonical_mlp_projections:
+        components = ("linear_fc1_gate", "linear_fc1_up")
+    else:
+        components = (leaf,)
+    selected, matched = set(), set()
+    for component in components:
+        component_path = f"{parent}.{component}" if parent else component
+        if any(matches(pattern, component_path) for pattern in config.exclude_modules):
+            continue
+        for pattern in config.target_modules:
+            if matches(pattern, path) or matches(pattern, component_path):
+                selected.add(component)
+                matched.add(pattern)
+    return selected, matched
+
+
+# ================= recompute utilities =================
+
+
+def _require_input_grad(module, args, kwargs):
+    if not module.training or not torch.is_grad_enabled():
+        return args, kwargs
+    hidden = args[0] if args else kwargs.get("hidden_states")
+    if torch.is_tensor(hidden) and hidden.is_floating_point() and not hidden.requires_grad:
+        hidden = hidden.detach().requires_grad_(True)
+        if args:
+            args = (hidden, *args[1:])
+        else:
+            kwargs = {**kwargs, "hidden_states": hidden}
+    return args, kwargs
+
+
+def enable_recompute_input_grad(chunks):
+    """Enable gradients on checkpointed block inputs without unfreezing base parameters."""
+    from megatron.core.models.hybrid.hybrid_block import HybridStack
+    from megatron.core.transformer.transformer_block import TransformerBlock
+
+    for chunk in chunks:
+        for module in chunk.modules():
+            if isinstance(module, (TransformerBlock, HybridStack)):
+                config = module.config
+                if config.recompute_granularity is not None:
+                    module.register_forward_pre_hook(_require_input_grad, with_kwargs=True)
+
+
+# ================= initialization utilities =================
+
+
+def prepare_lora_model(model, *, config):
+    """Restore the base, then attach adapters before DDP/FSDP and optimizer creation."""
+    from .transform import apply_lora
+
+    chunks = unwrap_model(model)
+    if not isinstance(chunks, list):
+        chunks = [chunks]
+    pg_collection = chunks[0].pg_collection
+    load_base_weights(chunks, config, pg_collection)
+    apply_lora(chunks, config.peft, pg_collection=pg_collection)
+    return model
+
+
+# ================= checkpoint utilities =================
+
+
+def checkpoint_kwargs(model, config):
+    """Select trainable state without retaining a second configuration object.
+
+    The checkpoint layer also retains mutable router expert-bias buffers. Base keys
+    are unchanged by Core's adapter wrappers, so remove only their runtime wrapper
+    components when selecting any additional trainable base parameters.
+    """
+    if config.peft is None:
+        return {}
+    chunks = unwrap_model(model)
+    if not isinstance(chunks, list):
+        chunks = [chunks]
+    names = {
+        name.replace("to_wrap.", "")
+        for chunk in chunks
+        for name, parameter in chunk.named_parameters()
+        if parameter.requires_grad
+    }
+
+    def select(key):
+        return key in names or ".adapter." in key or key.startswith("adapter.")
+
+    return {"adapter_key_filter": select}
+
+
+def load_base_weights(model, config, pg_collection):
+    """Load frozen base weights before adapters exist, without changing run policy."""
+    from megatron.training.checkpointing import checkpoint_exists, load_checkpoint
+
+    path = config.checkpoint.pretrained_checkpoint
+    if not checkpoint_exists(path):
+        raise FileNotFoundError(f"PEFT base checkpoint was not found: {path}")
+    load_checkpoint(
+        model,
+        None,
+        None,
+        load_dir=path,
+        pretrained_checkpoint=None,
+        finetune=True,
+        load_optim=False,
+        load_rng=False,
+        restore_training_state=False,
+        record_finetune=False,
+        ckpt_step=None,
+        non_persistent_ckpt_type=None,
+        tp_group=pg_collection.tp,
+        pp_group=pg_collection.pp,
+        dp_cp_group=pg_collection.dp_cp,
+        dp_group=pg_collection.dp,
+        expt_dp_group=pg_collection.expt_dp,
+    )

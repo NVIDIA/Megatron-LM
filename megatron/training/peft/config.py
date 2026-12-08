@@ -16,30 +16,43 @@ class LoRA:
         default_factory=lambda: ["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"]
     )
     """Module names or full-path wildcard patterns to adapt."""
+
     exclude_modules: list[str] = field(default_factory=list)
     """Module paths or names to leave frozen; exclusions take precedence."""
+
     dim: int = 32
     """Low-rank dimension."""
+
     alpha: float = 32.0
     """Scale adapter output by alpha / dim."""
+
     dropout: float = 0.0
     """Dropout probability on the adapter branch."""
+
     dropout_position: str = "pre"
     """Apply dropout before or after the low-rank projections."""
+
     lora_A_init_method: str = "xavier"
     """Initialization for the input projection: xavier, normal, kaiming or zero."""
+
     lora_B_init_method: str = "zero"
     """Initialization for the output projection."""
+
     lora_dtype: torch.dtype | None = None
     """Adapter parameter dtype; None follows the base layer."""
+
     canonical_qkv_projections: bool = False
     """Use independent Q, K and V adapters while keeping the base projection fused."""
+
     canonical_mlp_projections: bool = False
     """Use independent gate/up adapters on dense gated MLP projections."""
+
     share_expert_adapters: bool = True
     """Share adapters across experts; False creates a pair per local expert."""
+
     experts_shared_outer_loras: bool = False
     """Share gate/up A and down B across experts; overrides share_expert_adapters."""
+
     normalize_moe_lora: bool = False
     """Divide expert rank by router top-k, retaining the full rank elsewhere."""
 

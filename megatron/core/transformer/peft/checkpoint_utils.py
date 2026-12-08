@@ -25,13 +25,7 @@ import torch
 
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
 from megatron.core.process_groups_config import ProcessGroupCollection
-
-from .process_groups import (
-    _get_process_group,
-    _get_tensor_parallel_group,
-    _process_group_rank,
-    _process_group_size,
-)
+from megatron.core.utils import get_pg_rank, get_pg_size
 
 logger = logging.getLogger(__name__)
 
@@ -166,8 +160,6 @@ def _make_grouped_expert_sharded_tensor(
     tp_axis: Optional[int],
     sharded_offsets: Tuple,
     pg_collection: ProcessGroupCollection | None,
-    ep_size_fallback: int = 1,
-    etp_size_fallback: int = 1,
 ) -> ShardedTensor:
     """Build a sharded tensor for packed grouped-expert weights.
 
@@ -178,22 +170,22 @@ def _make_grouped_expert_sharded_tensor(
     prepend_axis_num = len(sharded_offsets)
     rank_offsets = list(sharded_offsets)
 
-    ep_group = _get_process_group(pg_collection, "ep")
-    ep_size = _process_group_size(ep_group, ep_size_fallback)
-    _append_rank_offset(rank_offsets, prepend_axis_num, _process_group_rank(ep_group), ep_size)
+    ep_group = getattr(pg_collection, "ep", None)
+    ep_size = get_pg_size(ep_group)
+    _append_rank_offset(rank_offsets, prepend_axis_num, get_pg_rank(ep_group), ep_size)
 
     if tp_axis is not None:
-        etp_group = _get_tensor_parallel_group(pg_collection, is_expert=True)
-        etp_size = _process_group_size(etp_group, etp_size_fallback)
+        etp_group = pg_collection.expt_tp
+        etp_size = get_pg_size(etp_group)
         _append_rank_offset(
-            rank_offsets, prepend_axis_num + tp_axis, _process_group_rank(etp_group), etp_size
+            rank_offsets, prepend_axis_num + tp_axis, get_pg_rank(etp_group), etp_size
         )
 
-    expt_dp_group = _get_process_group(pg_collection, "expt_dp")
+    expt_dp_group = getattr(pg_collection, "expt_dp", None)
     return ShardedTensor.from_rank_offsets(
         key,
         tensor,
         *rank_offsets,
-        replica_id=(0, 0, _process_group_rank(expt_dp_group)),
+        replica_id=(0, 0, get_pg_rank(expt_dp_group)),
         prepend_axis_num=prepend_axis_num,
     )

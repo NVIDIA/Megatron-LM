@@ -27,20 +27,15 @@ from megatron.core import ModelParallelConfig
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import set_tensor_model_parallel_attributes
+from megatron.core.utils import get_pg_size
 
 from .adapters import ParallelLinearAdapter
-from .process_groups import (
-    _get_pg_collection,
-    _get_process_group,
-    _get_tensor_parallel_group,
-    _process_group_size,
-)
-from .sharding import (
+from .checkpoint_utils import (
     _apply_grouped_expert_swiglu_sharded_factory,
     _divide_exact,
     _make_grouped_expert_sharded_tensor,
 )
-from .tensor_helpers import pad_seq_to_mult, unpad_seq_to_mult
+from .utils import _require_process_groups, pad_seq_to_mult, unpad_seq_to_mult
 
 
 class _GroupedExpertAdapterWeight(nn.Module):
@@ -100,25 +95,20 @@ class GroupedExpertLinearAdapter(nn.Module):
         if model_parallel_config is None:
             model_parallel_config = ModelParallelConfig()
         self.config = model_parallel_config
-        self.pg_collection = _get_pg_collection(
-            pg_collection, model_parallel_config, required_pgs=["tp", "ep", "expt_tp", "expt_dp"]
+        self.pg_collection = _require_process_groups(
+            pg_collection, required_pgs=["tp", "ep", "expt_tp", "expt_dp"]
         )
-        tensor_parallel_group = _get_tensor_parallel_group(self.pg_collection)
-        self.expert_tp_group = _get_tensor_parallel_group(self.pg_collection, is_expert=True)
-        self.ep_group = _get_process_group(self.pg_collection, "ep")
-        self.expert_dp_group = _get_process_group(self.pg_collection, "expt_dp")
+        tensor_parallel_group = self.pg_collection.tp
+        self.expert_tp_group = self.pg_collection.expt_tp
+        self.ep_group = getattr(self.pg_collection, "ep", None)
+        self.expert_dp_group = getattr(self.pg_collection, "expt_dp", None)
 
-        expert_tp_size = _process_group_size(
-            self.expert_tp_group, model_parallel_config.expert_tensor_parallel_size or 1
-        )
+        expert_tp_size = get_pg_size(self.expert_tp_group)
         if expert_tp_size != 1:
             raise NotImplementedError(
                 "Per-expert LoRA currently requires expert tensor parallel size 1"
             )
-        tensor_parallel_size = _process_group_size(
-            tensor_parallel_group,
-            getattr(model_parallel_config, "tensor_model_parallel_size", 1) or 1,
-        )
+        tensor_parallel_size = get_pg_size(tensor_parallel_group)
         linear_in_tp_axis = 2 if input_is_parallel else 1
         linear_out_tp_axis = 1
 
@@ -168,11 +158,7 @@ class GroupedExpertLinearAdapter(nn.Module):
         )
 
         use_expert_process_groups = (
-            _process_group_size(
-                self.ep_group, model_parallel_config.expert_model_parallel_size or 1
-            )
-            > 1
-            or expert_tp_size != tensor_parallel_size
+            get_pg_size(self.ep_group) > 1 or expert_tp_size != tensor_parallel_size
         )
         self._linear_in_tp_axis = linear_in_tp_axis
         self._linear_out_tp_axis = linear_out_tp_axis
@@ -220,9 +206,7 @@ class GroupedExpertLinearAdapter(nn.Module):
     def _gather_along_last_dim(self, tensor: torch.Tensor) -> torch.Tensor:
         """Gather a tensor across expert TP ranks by concatenating its last dimension."""
 
-        expert_tp_size = _process_group_size(
-            self.expert_tp_group, self.config.expert_tensor_parallel_size or 1
-        )
+        expert_tp_size = get_pg_size(self.expert_tp_group)
         if expert_tp_size == 1:
             return tensor
         expert_tp_group = self.expert_tp_group
@@ -289,9 +273,7 @@ class GroupedExpertLinearAdapter(nn.Module):
         if self.dropout_position == "pre":
             x = self.dropout(x)
 
-        expert_tp_size = _process_group_size(
-            self.expert_tp_group, self.config.expert_tensor_parallel_size or 1
-        )
+        expert_tp_size = get_pg_size(self.expert_tp_group)
         output_features = self.linear_out.weight.shape[1]
         if self.input_is_parallel:
             output_features *= expert_tp_size
@@ -318,8 +300,6 @@ class GroupedExpertLinearAdapter(nn.Module):
                 tp_axis=self._linear_in_tp_axis,
                 sharded_offsets=sharded_offsets,
                 pg_collection=self.pg_collection,
-                ep_size_fallback=self.config.expert_model_parallel_size or 1,
-                etp_size_fallback=self.config.expert_tensor_parallel_size or 1,
             )
         }
         linear_out_sd = {
@@ -329,8 +309,6 @@ class GroupedExpertLinearAdapter(nn.Module):
                 tp_axis=self._linear_out_tp_axis,
                 sharded_offsets=sharded_offsets,
                 pg_collection=self.pg_collection,
-                ep_size_fallback=self.config.expert_model_parallel_size or 1,
-                etp_size_fallback=self.config.expert_tensor_parallel_size or 1,
             )
         }
 

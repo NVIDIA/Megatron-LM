@@ -12,17 +12,6 @@ from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.peft.adapters import LinearAdapter, ParallelLinearAdapter
 from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
-from megatron.core.transformer.peft.grad_sync import (
-    enable_expert_parallel_grad_sync_in_finalize,
-    finalize_model_grads_with_expert_adapter_sync,
-)
-from megatron.core.transformer.peft.linear_attributes import (
-    align_expert_dim_for_tp,
-    get_adapter_attributes_from_linear,
-    get_effective_lora_dim,
-    is_expert_linear,
-    is_grouped_expert_linear,
-)
 from megatron.core.transformer.peft.lora import (
     LoRALinear,
     LoRALinearSplitFC1UpGate,
@@ -30,10 +19,19 @@ from megatron.core.transformer.peft.lora import (
     ModuleDict,
 )
 from megatron.core.transformer.peft.shared_outer import SharedOuterGroupedExpertAdapter
+from megatron.core.transformer.peft.utils import (
+    align_expert_dim_for_tp,
+    enable_expert_parallel_grad_sync_in_finalize,
+    finalize_model_grads_with_expert_adapter_sync,
+    get_adapter_attributes_from_linear,
+    get_effective_lora_dim,
+    is_expert_linear,
+    is_grouped_expert_linear,
+)
 from megatron.core.transformer.peft.wrappers import AdapterWrapper
 
 from .config import LoRA
-from .matching import matches, selected_components
+from .utils import matches, selected_components
 
 
 def _wrap(module, path, components, config, pg_collection):
@@ -233,7 +231,7 @@ def apply_lora(model, config: LoRA, *, pg_collection, training=True):
                 ep_group=pg_collection.ep,
             )
     if training:
-        from .recompute import enable_recompute_input_grad
+        from .utils import enable_recompute_input_grad
 
         enable_recompute_input_grad(chunks)
     return model
