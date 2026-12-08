@@ -13,12 +13,12 @@ As in Bridge, the ``32gpu_h100`` recipes are the hardware-agnostic DeepSeek-V4-F
 (Bridge calls the BF16 one its Blackwell baseline), and recipes enable fused mHC only when
 built on a Blackwell GPU. The MXFP8 (``fp8mx``) recipes need Blackwell GPUs.
 
-MLM's scripts/run_recipe.py does not yet select the text forward step for these
-configs by default, so name it explicitly. On each of the 4 nodes, for example:
+Launch with MLM's examples/bridge/recipes/run_recipe.py. On each of the 4 nodes, for example:
 
     RECIPE=megatron.bridge.recipes.deepseek_v4:deepseek_v4_flash_pretrain_32gpu_h100_bf16_config
     python -m torch.distributed.run --nnodes=4 --nproc-per-node=8 --node-rank=<rank> \\
-        --master-addr=<first node> --master-port=<port> scripts/run_recipe.py --recipe $RECIPE \\
+        --master-addr=<first node> --master-port=<port> \\
+        examples/bridge/recipes/run_recipe.py --recipe $RECIPE \\
         --forward-step megatron.training.forward_steps.llm_step:forward_step
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
