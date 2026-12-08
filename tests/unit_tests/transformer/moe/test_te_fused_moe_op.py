@@ -64,7 +64,6 @@ def test_te_backend_precision_config(precision):
         ({"fp8": "e4m3", "fp8_recipe": "blockwise"}, "mxfp8|MXFP8"),
         ({"moe_router_dtype": "fp64"}, "FP32"),
         ({"moe_apply_probs_on_input": True}, "moe_apply_probs_on_input"),
-        ({"cuda_graph_impl": "full_iteration"}, "fixed receive capacity"),
         ({"moe_megakernel_backend_config": {"max_tokens_per_rank": 0}}, "positive integer"),
         ({"moe_megakernel_backend_config": {"max_tokens_per_rank": True}}, "positive integer"),
         ({"moe_megakernel_backend_config": {"unknown": 64}}, "only max_tokens_per_rank"),
@@ -109,22 +108,58 @@ def test_te_backend_rejects_unsupported_config(overrides, match):
         te_config(**overrides)
 
 
-@pytest.mark.parametrize("cuda_graph_impl", ["local", "transformer_engine", "full_iteration"])
-def test_te_fixed_capacity_cuda_graph_config(cuda_graph_impl):
-    te_config(
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"cuda_graph_impl": "local", "cuda_graph_modules": ["attn"]},
+        {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": ["attn"]},
+        {"enable_cuda_graph": True, "cuda_graph_modules": ["attn"]},
+        {"external_cuda_graph": True, "cuda_graph_modules": ["attn"]},
+        {"cuda_graph_impl": "transformer_engine", "cuda_graph_scope": "attn"},
+        {
+            "cuda_graph_impl": "transformer_engine",
+            "cuda_graph_modules": ["attn", "mlp"],
+            "num_layers": 2,
+            "moe_layer_freq": [0, 1],
+        },
+    ],
+)
+def test_te_cuda_graph_leaves_moe_eager(overrides):
+    te_config(moe_expert_rank_capacity_factor=None, **overrides)
+
+
+@pytest.mark.parametrize(
+    "cuda_graph_impl,modules",
+    [
+        ("local", []),
+        ("local", ["moe"]),
+        ("transformer_engine", []),
+        ("transformer_engine", ["moe"]),
+        ("full_iteration", []),
+    ],
+)
+@pytest.mark.parametrize("capacity_factor", [None, 16.0])
+def test_te_cuda_graph_requires_capacity_for_moe(cuda_graph_impl, modules, capacity_factor):
+    options = dict(
         cuda_graph_impl=cuda_graph_impl,
-        cuda_graph_modules=[] if cuda_graph_impl == "full_iteration" else ["moe"],
-        moe_expert_rank_capacity_factor=16.0,
+        cuda_graph_modules=modules,
+        moe_expert_rank_capacity_factor=capacity_factor,
     )
+    if capacity_factor is None:
+        with pytest.raises(ValueError, match="fixed receive capacity"):
+            te_config(**options)
+    else:
+        te_config(**options)
 
 
 @pytest.mark.parametrize("scope", ["moe_router", "moe_preprocess"])
-def test_te_cuda_graph_rejects_partial_moe_scope(scope):
+@pytest.mark.parametrize("capacity_factor", [None, 16.0])
+def test_te_cuda_graph_rejects_partial_moe_scope(scope, capacity_factor):
     with pytest.raises(ValueError, match="whole-MoE"):
         te_config(
             cuda_graph_impl="transformer_engine",
             cuda_graph_modules=[scope],
-            moe_expert_rank_capacity_factor=16.0,
+            moe_expert_rank_capacity_factor=capacity_factor,
         )
 
 
