@@ -2961,8 +2961,12 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             assert runtime["weight-refit-mutations"] == runtime["suspend-resume"]
             assert runtime["weight-refit-values-changed"] == runtime["suspend-resume"]
             assert env.engine._weight_epoch == runtime["suspend-resume"]
-            expected_salts = {f"w{epoch}" for epoch in range(1, runtime["suspend-resume"] + 1)}
-            assert {request.block_hash_salt for request in env.requests} == expected_salts
+            expected_salts = {
+                ((0, f"weight_epoch_{epoch}"),) for epoch in range(1, runtime["suspend-resume"] + 1)
+            }
+            assert {
+                tuple(sorted(request.block_hash_salt.items())) for request in env.requests
+            } == expected_salts
         if "dp-offset" in signals:
             assert context.config.offset_sampling_seed_by_dp_rank
         if "last-logits" in signals:
