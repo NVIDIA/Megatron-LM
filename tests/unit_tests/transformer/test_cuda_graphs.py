@@ -3762,22 +3762,24 @@ class TestLocalCudaGraphEvaluation:
                 torch.testing.assert_close(eval_output, reference_output)
                 assert not eval_output.requires_grad
 
-            # Unrecorded validation shapes must fail through the same lookup as training.
-            with pytest.raises(AssertionError, match="no matching cudagraph runners"):
-                ddp_model(test_input[:2].detach())
+        # Eval-mode calls without a matching validation graph, such as a ragged batch or an
+        # autograd-enabled call, run eagerly.
+        for eval_input, grad_enabled in ((test_input[:2].detach(), False), (test_input, True)):
+            with torch.set_grad_enabled(grad_enabled):
+                forward_calls = module.forward_calls
+                eval_output = first_output(ddp_model(eval_input))
+                assert module.forward_calls == forward_calls + 1
+                torch.testing.assert_close(eval_output, module.projection(eval_input) * 3)
 
-        # Forward-only validation graphs cannot satisfy an autograd-enabled call.
-        with pytest.raises(AssertionError, match="no matching cudagraph runners"):
-            ddp_model(test_input)
-
-        assert module.local_tokens_per_expert.item() == 2
+        # Only the eager autograd-enabled call counts tokens.
+        assert module.local_tokens_per_expert.item() == 3
         assert manager.cudagraph_runners == runners
         torch.testing.assert_close(module.projection.weight.main_grad, training_reference[2])
 
         ddp_model.train()
         for _ in training_runners * 2:
             torch.testing.assert_close(train_step(), training_reference)
-        assert module.local_tokens_per_expert.item() == 2 + 2 * len(training_runners)
+        assert module.local_tokens_per_expert.item() == 3 + 2 * len(training_runners)
 
         delete_cuda_graphs()
         assert [r for r in manager.cudagraph_runners if r.training] == training_runners
@@ -3820,15 +3822,17 @@ class TestLocalCudaGraphEvaluation:
 
             monkeypatch.setattr(manager, "func", eager)
         module.eval()
+        # The last call is a ragged batch with no recorded signature.
+        eval_cases = cases * 2 + [("project", 3, 2)]
         with torch.no_grad():
-            for name, batch_size, scale in cases * 2:
+            for name, batch_size, scale in eval_cases:
                 x = torch.randn(batch_size, config.hidden_size, device="cuda")
                 output = getattr(module, name)(x, scale=scale)
                 expected = x * scale if name == "project" else x + scale
                 torch.testing.assert_close(output, expected, rtol=0, atol=0)
         # Recorded signatures replay validation graphs. Without them, eval-mode calls run
         # eagerly rather than replaying training graphs.
-        assert len(eager_calls) == (0 if capture_eval else 2 * len(cases))
+        assert len(eager_calls) == (1 if capture_eval else len(eval_cases))
 
     @pytest.mark.skipif(not fp8_available, reason="FP8 requires supported hardware")
     @pytest.mark.parametrize("recipe", ["delayed", "nvfp4"])

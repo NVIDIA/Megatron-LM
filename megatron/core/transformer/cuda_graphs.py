@@ -2346,9 +2346,18 @@ class CudaGraphManager(torch.nn.Module):
         is_validation = runner_training is False
 
         if _CudagraphGlobalRecord.cudagraph_created:
-            if is_validation and not self.capture_eval_graphs:
+            if is_validation and not (
+                self.capture_eval_graphs
+                and not (self.need_backward and torch.is_grad_enabled())
+                and any(
+                    not r.training and not r.get_mismatch_errors(args, kwargs)
+                    for r in self.cudagraph_runners
+                )
+            ):
                 # Replaying a training graph would repeat its training-only branches and buffer
                 # updates, such as MoE router token counts, so run eval-mode calls eagerly.
+                # So do eval-mode calls that no forward-only validation graph matches, such as a
+                # ragged batch or a call with autograd enabled.
                 if self.func is not None:
                     return self.func(*args, **kwargs)
                 return super(MegatronModule, megatron_module).__call__(*args, **kwargs)
