@@ -63,13 +63,14 @@ def main(argv: list[str] | None = None) -> None:
     options = parser.parse_args(argv)
 
     # Direct script execution must also find the source-checkout package.
-    root = str(Path(__file__).resolve().parents[1])
+    root = str(Path(__file__).resolve().parents[3])
     if root not in sys.path:
         sys.path.insert(0, root)
 
     import torch
 
     from megatron.core._rank_utils import safe_get_rank
+    from megatron.core.parallel_state import destroy_model_parallel
     from megatron.training.api import pretrain
     from megatron.training.config import PretrainConfigContainer
     from megatron.training.config.utils import apply_config_overrides
@@ -88,6 +89,9 @@ def main(argv: list[str] | None = None) -> None:
     # On failure, let torchrun report the exception and terminate peer ranks.
     # Collective teardown in a finally block can hang before the traceback is printed.
     if torch.distributed.is_initialized():
+        # Release model-parallel resources while their groups exist. NCCL EP borrows a
+        # communicator that must be released first, or the process hangs at exit.
+        destroy_model_parallel()
         torch.distributed.destroy_process_group()
 
 
