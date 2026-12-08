@@ -865,6 +865,8 @@ def test_gdp_shared_prefix_states_replays():
     state, so both gathers accumulate duplicates in backward. A sum per sequence stands in for
     the FLA kernel, whose own replays differ.
     """
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.shared_prefix import get_shared_prefix_plan
     from megatron.core.ssm.gated_delta_product import _shared_prefix_states
 
     seeded()
@@ -879,9 +881,18 @@ def test_gdp_shared_prefix_states_replays():
     cu_seqlens = torch.tensor(
         [0, head, *range(2 * head, T + 1, dependent)], dtype=torch.int32, device="cuda"
     )
-    rows = torch.arange(2 * head, T, device="cuda").unflatten(0, (dependents, dependent))
-    # (first row of the head, head tokens reused, rows of the dependents)
-    forks = ((0, 1000, rows[:32]), (0, 500, rows[32:48]), (head, 700, rows[48:]))
+    # Three forks: 32 dependents read 1000 tokens of the first head, 16 read 500 tokens of it
+    # and 16 read 700 tokens of the second head.
+    pack = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=cu_seqlens,
+        seq_prefix=torch.tensor([-1, -1] + [0] * 48 + [1] * 16, dtype=torch.int32, device="cuda"),
+        seq_prefix_len=torch.tensor(
+            [0, 0] + [1000] * 32 + [500] * 16 + [700] * 16, dtype=torch.int32, device="cuda"
+        ),
+        seq_prefix_halo=1,
+    )
+    forks = get_shared_prefix_plan(pack).forks
 
     def end_states(q, k, v, g, beta, num_householder, cu_seqlens, **_):
         states = []

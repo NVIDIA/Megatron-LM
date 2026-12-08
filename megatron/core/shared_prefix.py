@@ -18,6 +18,42 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class SharedPrefixFork:
+    """A head and the dependent segments that continue it, in the unsharded, padded token
+    order."""
+
+    # First row and number of rows of the head.
+    head_start: int
+    head_len: int
+    # Rows of the dependent segments, one segment per line: [dependents, longest]. After the
+    # end of a shorter segment the line repeats its first row and `real` is False.
+    rows: Tensor
+    real: Tensor
+    # The entries of `rows.flatten()` where `real` holds, and the rows there: the stored rows
+    # of the dependent segments, one segment after another.
+    stored: Tensor
+    own: Tensor
+
+
+@dataclass(frozen=True)
+class SharedPrefixForks:
+    """What Mamba and the gated delta product read of a shared-prefix pack: every head with
+    its dependent segments, and the index tensors that span all of them. A pack without a
+    dependent segment has no fork."""
+
+    # One fork per head: per first row of an independent segment and head length.
+    by_head: tuple[SharedPrefixFork, ...]
+    # The rows of every head, fork after fork, and their boundaries: the heads as a pack.
+    head_rows: Tensor
+    head_cu_seqlens: Tensor
+    # Of every dependent segment, in the order of the forks: its stored rows, its segment
+    # index and the index of its fork.
+    dependent_rows: Tensor
+    dependent_segments: Tensor
+    dependent_forks: Tensor
+
+
+@dataclass(frozen=True)
 class SharedPrefixRankMajorRows:
     """The rows of a plan for a tensor in rank-major order: the rows of context-parallel rank
     0, then those of rank 1, and so on. The all-to-all from context-parallel to head-parallel
@@ -54,7 +90,8 @@ class SharedPrefixPlan:
     # Rotary positions the segments reach, the pad rows of their slots included.
     num_positions: int
     start_positions: Tensor
-    forks: tuple[tuple[int, int, Tensor], ...]
+    # The heads with their dependent segments: what Mamba and the gated delta product read.
+    forks: SharedPrefixForks
 
     @property
     def num_real_tokens(self) -> int:
@@ -206,6 +243,76 @@ def _layout_key(
     )
 
 
+def _derive_forks(
+    heads: dict[tuple[int, int], list[int]],
+    padded: list[int],
+    lengths: list[int],
+    packed_seq_params: PackedSeqParams,
+    device: torch.device,
+) -> SharedPrefixForks:
+    """The forks of a pack. `heads` maps the first row and the length of a head to the
+    dependent segments that continue it, in pack order. `padded` holds the first row of every
+    segment and `lengths` its stored rows.
+
+    Every index is built on the host and copied to `device` once per pack, so no consumer
+    waits for the device to find the stored rows."""
+    grids, masks, entries = [], [], []
+    for segments in heads.values():
+        sizes = torch.tensor([lengths[s] for s in segments])
+        columns = torch.arange(int(sizes.max()))
+        mask = columns < sizes[:, None]
+        # After its end a line repeats its first row.
+        grids.append(torch.tensor([padded[s] for s in segments])[:, None] + columns * mask)
+        masks.append(mask)
+        # A host tensor: this `nonzero` reads no device.
+        entries.append(mask.flatten().nonzero().squeeze(1))
+
+    def on_device(parts: list[Tensor], dtype: torch.dtype) -> Tensor:
+        """The host tensors `parts`, flattened and joined, as one tensor on `device`."""
+        parts = [torch.empty(0, dtype=dtype), *(part.flatten() for part in parts)]
+        return torch.cat(parts).to(device)
+
+    def index(values: list[int], dtype: torch.dtype = torch.int64) -> Tensor:
+        """`values` as an index tensor on `device`."""
+        return torch.tensor(values, dtype=dtype, device=device)
+
+    # One copy to the device per kind of tensor. A fork holds views of them.
+    rows, real = on_device(grids, torch.int64), on_device(masks, torch.bool)
+    stored = on_device(entries, torch.int64)
+    dependent_rows = on_device(
+        [grid.flatten()[entry] for grid, entry in zip(grids, entries)], torch.int64
+    )
+    cells = [0, *itertools.accumulate(grid.numel() for grid in grids)]
+    stops = [0, *itertools.accumulate(entry.numel() for entry in entries)]
+    # The scan of the heads takes boundaries of the dtype of the boundaries of the pack.
+    boundaries = packed_seq_params.cu_seqlens_q_padded
+    if boundaries is None:
+        boundaries = packed_seq_params.cu_seqlens_q
+    return SharedPrefixForks(
+        by_head=tuple(
+            SharedPrefixFork(
+                head_start=start,
+                head_len=length,
+                rows=rows[cells[fork] : cells[fork + 1]].view(grids[fork].shape),
+                real=real[cells[fork] : cells[fork + 1]].view(grids[fork].shape),
+                stored=stored[stops[fork] : stops[fork + 1]],
+                own=dependent_rows[stops[fork] : stops[fork + 1]],
+            )
+            for fork, (start, length) in enumerate(heads)
+        ),
+        head_rows=index([row for start, length in heads for row in range(start, start + length)]),
+        head_cu_seqlens=index(
+            [0, *itertools.accumulate(length for _, length in heads)],
+            boundaries.dtype if isinstance(boundaries, Tensor) else torch.int32,
+        ),
+        dependent_rows=dependent_rows,
+        dependent_segments=index([s for segments in heads.values() for s in segments]),
+        dependent_forks=index(
+            [fork for fork, segments in enumerate(heads.values()) for _ in segments]
+        ),
+    )
+
+
 def get_shared_prefix_plan(
     packed_seq_params: PackedSeqParams, device: torch.device | str | None = None
 ) -> SharedPrefixPlan:
@@ -270,7 +377,7 @@ def get_shared_prefix_plan(
         elif lengths[s] < halo:
             raise ValueError(f"segment {s} has {lengths[s]} tokens, fewer than the halo of {halo}")
 
-    q_rows, kv_rows, cu_q, cu_kv, forks = [], [], [0], [0], {}
+    q_rows, kv_rows, cu_q, cu_kv, heads = [], [], [0], [0], {}
     for s in range(n):
         if lengths[s] == 0:
             continue
@@ -287,7 +394,7 @@ def get_shared_prefix_plan(
         cu_q.append(cu_q[-1] + len(own))
         cu_kv.append(cu_kv[-1] + len(head) + len(own))
         if p >= 0:
-            forks.setdefault((padded[p], prefix_len[s]), []).append(list(own))
+            heads.setdefault((padded[p], prefix_len[s]), []).append(s)
     plan = SharedPrefixPlan(
         q_index=torch.tensor(q_rows, dtype=torch.int64, device=device),
         kv_index=torch.tensor(kv_rows, dtype=torch.int64, device=device),
@@ -303,18 +410,7 @@ def get_shared_prefix_plan(
         slot_multiple=math.gcd(*(padded[s + 1] - padded[s] for s in range(n))),
         num_positions=max((prefix_len[s] + padded[s + 1] - padded[s] for s in range(n)), default=0),
         start_positions=torch.tensor(prefix_len, dtype=torch.int32, device=device),
-        forks=tuple(
-            (
-                start,
-                length,
-                torch.tensor(
-                    [own + [-1] * (max(map(len, rows)) - len(own)) for own in rows],
-                    dtype=torch.int64,
-                    device=device,
-                ),
-            )
-            for (start, length), rows in forks.items()
-        ),
+        forks=_derive_forks(heads, padded, lengths, packed_seq_params, device),
     )
     # The entry holds the layout tensors, so no other tensor takes their ids while it is cached.
     # A copy of the pack does not carry the entry (PackedSeqParams.__getstate__).

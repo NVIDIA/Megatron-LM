@@ -193,7 +193,9 @@ def _assert_matches_flat_pack(mixer):
 
 
 class _ScanWithoutSupport(torch.nn.Module):
-    """A scan module that does not set ``supports_shared_prefix``."""
+    """A scan module that declares no support."""
+
+    supports_shared_prefix = False
 
     def forward(self, zxBCdt, *args, **kwargs):
         raise AssertionError("called with a shared-prefix pack")
@@ -213,13 +215,13 @@ def _captured_stream(monkeypatch, mixer):
 
 def _scan_without_support(monkeypatch, mixer):
     mixer.split_conv1d_scan = _ScanWithoutSupport()
-    return "_ScanWithoutSupport does not yet"
+    return "the scan module _ScanWithoutSupport"
 
 
 def _cudnn_backend(monkeypatch, mixer):
-    # The mixer reads the backend from this attribute. The refusal comes before the kernel.
-    monkeypatch.setattr(mixer, "gdp_backend", "cudnn")
-    return "needs the FLA backend"
+    # The mixer states the backend of its config. The refusal comes before the kernel.
+    monkeypatch.setattr(mixer.config, "gdp_backend", "cudnn")
+    return "the cuDNN gated delta product backend"
 
 
 @requires_cuda

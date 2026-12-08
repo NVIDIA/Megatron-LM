@@ -606,10 +606,32 @@ def test_custom_hybrid_layer_must_opt_in():
 
 
 def test_plan_forks():
-    """One fork per (first row of the holder, head length); the rows of a shorter dependent
-    end in -1."""
-    plan = get_shared_prefix_plan(_pack())
-    assert [(start, length, rows.tolist()) for start, length, rows in plan.forks] == [
-        (0, 6, [[20, 21, 22, 23, 24], [32, 33, 34, 35, -1]]),
-        (12, 4, [[28, 29, 30]]),
+    """One fork per (first row of the holder, head length). After its end the line of a shorter
+    dependent repeats its first row and is not real."""
+
+    def plain(value):
+        if torch.is_tensor(value):
+            return value.tolist()
+        if dataclasses.is_dataclass(value):
+            return [plain(getattr(value, field.name)) for field in dataclasses.fields(value)]
+        return [plain(item) for item in value] if isinstance(value, tuple) else value
+
+    assert plain(get_shared_prefix_plan(_pack()).forks) == [
+        [
+            [
+                0,
+                6,
+                [[20, 21, 22, 23, 24], [32, 33, 34, 35, 32]],
+                [[True] * 5, [True] * 4 + [False]],
+                list(range(9)),
+                _rows((20, 25), (32, 36)),
+            ],
+            [12, 4, [[28, 29, 30]], [[True] * 3], [0, 1, 2], [28, 29, 30]],
+        ],
+        # The heads as a pack, then the stored rows, the segment and the fork of every dependent.
+        _rows((0, 6), (12, 16)),
+        [0, 6, 10],
+        _rows((20, 25), (32, 36), (28, 31)),
+        [2, 5, 4],
+        [0, 0, 1],
     ]
