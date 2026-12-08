@@ -189,6 +189,8 @@ def test_recipe_validates_serializes_and_finalizes(recipe, tmp_path, monkeypatch
     assert type(cfg.model) is Qwen35HybridModelConfig
     # Training startup binds the padded tokenizer vocabulary, as Bridge sizes it from the tokenizer.
     assert cfg.model.vocab_size is None
+    # Text pretraining: the recipe runner trains with the step that the recipe names.
+    assert cfg.forward_step == "megatron.training.forward_steps.llm_step:forward_step"
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
@@ -258,8 +260,6 @@ def test_run_recipe_dry_run(recipe, capsys):
         [
             "--recipe",
             f"megatron.bridge.models.qwen.recipes.gb200.qwen35:{recipe.__name__}",
-            "--forward-step",
-            "megatron.training.forward_steps.llm_step:forward_step",
             "--dry-run",
             "train.train_iters=50",
         ]

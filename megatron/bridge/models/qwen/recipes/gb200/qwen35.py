@@ -14,8 +14,7 @@ Launch a recipe from the repository root with MLM's recipe runner:
 
     RECIPE_MODULE=megatron.bridge.models.qwen.recipes.gb200.qwen35
     python -m torch.distributed.run --nproc-per-node=8 examples/bridge/recipes/run_recipe.py \\
-        --recipe $RECIPE_MODULE:qwen35_text_9b_pretrain_8gpu_gb200_bf16_config \\
-        --forward-step megatron.training.forward_steps.llm_step:forward_step
+        --recipe $RECIPE_MODULE:qwen35_text_9b_pretrain_8gpu_gb200_bf16_config
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 """
@@ -61,6 +60,7 @@ def qwen35_text_9b_pretrain_8gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_model = _QWEN35_9B_BASE
     cfg.rerun_state_machine.check_for_nan_in_loss = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -80,6 +80,7 @@ def qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config() -> PretrainCo
     transformer.gdn_kernel_backend = "torch"
     # MBS 2 runs out of memory with the torch Gated DeltaNet backend.
     cfg.train.micro_batch_size = 1
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -128,6 +129,7 @@ def qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config() -> PretrainConfigConta
     cfg.ddp.bucket_size = 128 * 1024 * 1024
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_model = _QWEN35_35B_A3B_BASE
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
