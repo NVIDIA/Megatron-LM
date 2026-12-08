@@ -3245,7 +3245,10 @@ class TextGenerationController(MTPControllerMixin):
         if not had_pending_forward:
             if active_request_count == 0:
                 # An admission callback may resolve queued work without adding
-                # anything that requires a model forward.
+                # anything that requires a model forward. Expert-parallel peers entered
+                # this step expecting a forward from every rank, so join theirs.
+                if self._moe_dispatch_spans_ranks():
+                    self._run_dummy_async_sched_base_step()
                 return DynamicBatchControllerStepResult(decode_only=decode_only)
             return DynamicBatchControllerStepResult(decode_only=decode_only, primer_only=True)
 
