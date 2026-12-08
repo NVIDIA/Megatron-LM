@@ -262,7 +262,7 @@ def test_native_api_selects_kd_step_and_validation_only_provider(
 
 
 def test_recipe_runner_selects_offline_step(run_config, monkeypatch):
-    from scripts import run_recipe
+    from examples.bridge.recipes import run_recipe
 
     cfg = run_config
     cfg.offline_distillation = OfflineDistillationConfig(
@@ -312,7 +312,7 @@ def test_text_bridge_subclasses_are_accepted_by_native_offline_kd_and_recipe_run
 ):
     from megatron.training.distillation.native_config import validate_native_config
     from megatron.training.models import is_text_model_config
-    from scripts import run_recipe
+    from examples.bridge.recipes import run_recipe
 
     class TextBridgeConfig(base):
         hf_model_text_only: bool = False

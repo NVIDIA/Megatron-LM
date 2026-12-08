@@ -2144,9 +2144,10 @@ def _add_inference_args(parser):
                        type=float, default=300.0,
                        dest='inference_dynamic_batching_prefix_cache_ttl_seconds',
                        help='How long the coordinator assumes an engine still holds a '
-                       'block it routed there. The coordinator never observes evictions, '
-                       'so entries untouched for this long are dropped rather than kept '
-                       'forever. Default: 300.0.')
+                       'routed prefix block or media item. The coordinator never observes '
+                       'evictions, so stale prefix entries are pruned on prefix updates and '
+                       'stale media assignments on media updates. '
+                       'Default: 300.0.')
     group.add_argument('--inference-dynamic-batching-media-cache-coordinator-policy',
                        type=str, default='affinity',
                        choices=['affinity', 'load_balanced'],
@@ -2251,6 +2252,22 @@ def _add_inference_args(parser):
     group.add_argument('--mamba-inference-ssm-states-dtype', type=str,
                        choices=['bf16', 'fp16', 'fp32'], default='bf16',
                        help='Dtype for the Mamba inference SSM states tensor')
+    group.add_argument('--host', type=str, default=None,
+                       help='Address that the HTTP frontend binds to. Defaults to 127.0.0.1 '
+                            '(loopback), which only accepts connections from the same machine. '
+                            'Use 0.0.0.0 to accept clients from other machines, only on an '
+                            'isolated or secure network: the server has no authentication. '
+                            'Does not affect the coordinator or engine sockets, see '
+                            '--coordinator-host.')
+    group.add_argument('--coordinator-host', type=str, default=None,
+                       help='Address that the inference coordinator and the engine ranks\' own '
+                            'ZMQ sockets bind to. Defaults to 127.0.0.1 (loopback), which only '
+                            'accepts connections from the same machine. Multi-node inference or '
+                            'RL must set this to a wider address, typically 0.0.0.0 (every '
+                            'interface); peers are then given this machine\'s hostname. The '
+                            'sockets have no authentication or encryption, so only use 0.0.0.0 '
+                            'on an isolated or secure network. Does not affect the HTTP '
+                            'frontend, see --host.')
     group.add_argument('--inference-use-synchronous-zmq-collectives', action=argparse.BooleanOptionalAction,
                        required=False, default=False, help='Use synchronous ZMQ collectives for inference. Helps in reducing performance variability for MoEs.')
     group.add_argument('--inference-shards', type=str, default=None, metavar='SPEC',

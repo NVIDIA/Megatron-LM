@@ -13,7 +13,7 @@ separate, in-memory loading plan.
 
 ## Native Python recipes
 
-V3 is supported by `scripts/run_recipe.py` and
+V3 is supported by `examples/bridge/recipes/run_recipe.py` and
 `megatron.training.api.pretrain` with native configs; no CLI namespace is needed.
 Start with the runnable `offline_kd_recipes.py` example in the
 [V1/V2 guide](offline_logits_distillation.md#native-python-recipe-launch), then add:
@@ -40,9 +40,9 @@ def student_v3():
 ```
 
 ```sh
-uv run python -m torch.distributed.run --nproc_per_node=1 scripts/run_recipe.py \
+uv run python -m torch.distributed.run --nproc_per_node=1 examples/bridge/recipes/run_recipe.py \
     --recipe offline_kd_recipes:teacher_v3
-uv run python -m torch.distributed.run --nproc_per_node=1 scripts/run_recipe.py \
+uv run python -m torch.distributed.run --nproc_per_node=1 examples/bridge/recipes/run_recipe.py \
     --recipe offline_kd_recipes:student_v3
 ```
 
