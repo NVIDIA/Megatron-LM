@@ -345,9 +345,9 @@ class PretrainConfigContainer(ConfigContainerBase):
 
     @staticmethod
     def upgrade_cfg_dict(section: dict) -> dict:
-        """Drop the `rl` section of a document saved while this container carried it
-        (``sanitize_dataclass_config`` hook)."""
-        return {key: value for key, value in section.items() if key != "rl"}
+        """Backwards compat for algorithm dict (`rl`, `distillation`, `offline_distillation`)."""
+        retired = ("rl", "distillation", "offline_distillation")
+        return {key: value for key, value in section.items() if key not in retired}
 
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""

@@ -16,9 +16,12 @@ from megatron.training.config import (
     LogitsSaveConfig,
     OfflineDistillationConfig,
     PretrainConfigContainer,
+    RLConfig,
     RootConfigContainer,
 )
+from megatron.training.config.instantiate_utils import InstantiationMode
 from megatron.training.config.mixed_precision import MixedPrecisionConfig, bf16_mixed
+from megatron.training.config.utils import serialize_dataclass
 
 
 def _container():
@@ -72,6 +75,24 @@ def test_offline_distillation_survives_a_training_run_round_trip(run_config, sav
     restored.algorithm.offline_distillation.validate()
     assert restored.algorithm.offline_distillation == offline_distillation
     assert restored.training.train.freeze_all_layers is saving
+
+
+@pytest.mark.parametrize("mode", list(InstantiationMode))
+@pytest.mark.parametrize("configured", [False, True])
+def test_a_flat_document_with_the_retired_algorithm_sections_loads(run_config, mode, configured):
+    """A training container saved flat, while it carried `rl`, `distillation` and
+    `offline_distillation`, loads in both modes: the sections, unset or configured, are dropped
+    (they are the algorithm container's now)."""
+    saved = run_config.to_dict()
+    saved["rl"] = serialize_dataclass(RLConfig(perform_rl_step=configured))
+    saved["distillation"] = None
+    saved["offline_distillation"] = None
+    if configured:
+        saved["offline_distillation"] = serialize_dataclass(
+            OfflineDistillationConfig(student_load=LogitsLoadConfig(directory="/in"))
+        )
+    restored = PretrainConfigContainer.from_dict(saved, mode=mode)
+    assert restored.to_dict() == run_config.to_dict()
 
 
 def test_no_override_is_the_plain_serialization():
