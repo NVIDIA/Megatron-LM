@@ -482,3 +482,99 @@ def test_bf16_master_copy_replays(recipe):
     assert_replays_bit_exact(
         copy, masters, replays=4, backward=False, contention=True, what=f"{recipe} master copy"
     )
+
+
+@pytest.mark.single_rank
+def test_chained_optimizer_fp16_overflow_step_replays():
+    """Two-child FP16 ChainedOptimizer replays bit-exact with lockstep loss scales on overflow."""
+    from megatron.core.optimizer.grad_scaler import DynamicGradScaler
+    from megatron.core.optimizer.optimizer import (
+        ChainedOptimizer,
+        Float16OptimizerWithFloat16Params,
+    )
+
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        shape = (4096,)
+        dense_init = torch.randn(shape, device="cuda", dtype=torch.float16)
+        expert_init = torch.randn(shape, device="cuda", dtype=torch.float16)
+        # Keep finite gradients small enough that multiplying by the 16.0 / 8.0 loss scale
+        # stays well within FP16 finite range.
+        dense_grad_unscaled = torch.randn(shape, device="cuda", dtype=torch.float16) * 0.25
+        expert_grad_step1 = torch.randn(shape, device="cuda", dtype=torch.float16) * 0.25
+        expert_grad_step1[0] = float("inf")
+        expert_grad_step2 = torch.randn(shape, device="cuda", dtype=torch.float16) * 0.25
+        config = OptimizerConfig(optimizer="sgd", lr=0.1, fp16=True, clip_grad=10.0)
+
+        def make_scaler() -> DynamicGradScaler:
+            return DynamicGradScaler(
+                initial_scale=16.0,
+                min_scale=1.0,
+                growth_factor=2.0,
+                backoff_factor=0.5,
+                growth_interval=2,
+                hysteresis=1,
+            )
+
+        def run_steps(dense0, expert0, dense_grad, expert_overflow_grad, expert_finite_grad):
+            dense_param = torch.nn.Parameter(dense0.clone())
+            expert_param = torch.nn.Parameter(expert0.clone())
+            dense_opt = Float16OptimizerWithFloat16Params(
+                torch.optim.SGD([dense_param], lr=0.1),
+                config,
+                make_scaler(),
+                lambda *args, **kwargs: None,
+            )
+            expert_opt = Float16OptimizerWithFloat16Params(
+                torch.optim.SGD([expert_param], lr=0.1),
+                config,
+                make_scaler(),
+                lambda *args, **kwargs: None,
+            )
+            chained = ChainedOptimizer([dense_opt, expert_opt])
+
+            # Step 1: only the expert child overflows; update is skipped and both scalers back off.
+            scale1 = chained.get_loss_scale().half()
+            dense_param.grad = dense_grad * scale1
+            expert_param.grad = expert_overflow_grad.clone()
+            update_successful, grad_norm, num_zeros = chained.step()
+            assert update_successful is False
+            assert grad_norm is None
+            assert num_zeros is None
+            assert bytes_equal(dense_param.data, dense0)
+            assert bytes_equal(expert_param.data, expert0)
+            assert bytes_equal(dense_opt.get_loss_scale(), expert_opt.get_loss_scale())
+            assert dense_opt.get_loss_scale().item() == 8.0
+
+            # Step 2: subsequent finite step unscales both children with the synchronized scale.
+            chained.zero_grad()
+            scale2 = chained.get_loss_scale().half()
+            dense_param.grad = dense_grad * scale2
+            expert_param.grad = expert_finite_grad * scale2
+            update_successful, _, _ = chained.step()
+            assert update_successful is True
+            assert bytes_equal(dense_opt.get_loss_scale(), expert_opt.get_loss_scale())
+            assert dense_opt.get_loss_scale().item() == 8.0
+
+            return {
+                "dense_param": dense_param.detach().clone(),
+                "expert_param": expert_param.detach().clone(),
+                "dense_scale": dense_opt.get_loss_scale().clone(),
+                "expert_scale": expert_opt.get_loss_scale().clone(),
+            }
+
+        ref_out, _ = assert_replays_bit_exact(
+            run_steps,
+            (dense_init, expert_init, dense_grad_unscaled, expert_grad_step1, expert_grad_step2),
+            replays=4,
+            backward=False,
+            contention=True,
+            what="ChainedOptimizer FP16 one-sided overflow replay",
+        )
+        assert bytes_equal(ref_out["out.dense_scale"], ref_out["out.expert_scale"])
+        assert ref_out["out.dense_scale"].item() == 8.0
+        assert not bytes_equal(ref_out["out.dense_param"], dense_init)
+        assert not bytes_equal(ref_out["out.expert_param"], expert_init)
+    finally:
+        Utils.destroy_model_parallel()
