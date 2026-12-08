@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import torch
 
 pytest.importorskip("dynamo")
 
@@ -157,6 +158,65 @@ def test_engine_service_initializes_config_before_megatron(monkeypatch):
     monkeypatch.setattr(engine_service, "initialize_megatron", initialize)
     with pytest.raises(RuntimeError, match="initialization reached"):
         engine_service.main()
+
+
+def test_engine_service_accepts_mxfp8_param_gather_inference_args(monkeypatch):
+    """--fp8-param-gather (MCore MXFP8 inference) needs no distributed optimizer in inference mode."""
+    from megatron.training import arguments, global_vars
+
+    argv = [
+        "engine_service",
+        "--dynamo-parent-event-address",
+        "tcp://127.0.0.1:5556",
+        "--num-layers",
+        "2",
+        "--hidden-size",
+        "128",
+        "--num-attention-heads",
+        "8",
+        "--micro-batch-size",
+        "1",
+        "--seq-length",
+        "32",
+        "--max-position-embeddings",
+        "32",
+        "--bf16",
+        "--transformer-impl",
+        "inference_optimized",
+        "--fp8-format",
+        "e4m3",
+        "--fp8-recipe",
+        "mxfp8",
+        "--fp8-param-gather",
+    ]
+    observed = {}
+
+    def initialize():
+        observed["args"] = global_vars.get_args()
+        observed["grad_enabled"] = torch.is_grad_enabled()
+        raise RuntimeError("initialization reached")
+
+    monkeypatch.setattr("sys.argv", argv)
+    # The FlashInfer version gate for MXFP8 inference layers is not under test here.
+    monkeypatch.setattr(arguments, "is_flashinfer_min_version", lambda version: True)
+    monkeypatch.setattr(engine_service, "inference_cfg_container_from_args", MagicMock())
+    monkeypatch.setattr(engine_service, "set_run_config", MagicMock())
+    monkeypatch.setattr(engine_service, "initialize_runtime_services", MagicMock())
+    monkeypatch.setattr(engine_service, "initialize_megatron", initialize)
+    global_vars.unset_global_variables()
+    try:
+        with pytest.raises(RuntimeError, match="initialization reached"):
+            engine_service.main()
+    finally:
+        global_vars.unset_global_variables()
+
+    args = observed["args"]
+    assert args.fp8 == "e4m3" and args.fp8_recipe == "mxfp8"
+    assert args.fp8_param_gather
+    assert not args.use_distributed_optimizer
+    assert args.transformer_impl == "inference_optimized"
+    assert not observed["grad_enabled"]
+    assert torch.is_grad_enabled()
 
 
 @pytest.mark.asyncio
