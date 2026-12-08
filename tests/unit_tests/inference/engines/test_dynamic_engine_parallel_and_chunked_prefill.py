@@ -398,34 +398,120 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         Mirrors the `all_accepted` arm of
         `test_dynamic_engine.py::test_speculative_sequence_length_double_counting`.
         """
-        model = env.engine.controller.inference_wrapped_model.model
-        unwrapped = env.engine.controller._unwrapped_model
-        real_forward = model.forward
+        controller = env.engine.controller
+        unwrapped = controller._unwrapped_model
+        real_forward_logits = controller._dynamic_step_forward_logits
         real_mtp = unwrapped.compute_mtp_single_step
 
-        def deterministic_forward(*args, **kwargs):
-            logits = real_forward(*args, **kwargs)
-            logits.zero_()
-            logits[..., 0] = 100.0
-            return logits
+        def deterministic_forward_logits(*args, **kwargs):
+            # Overwrite the logits the step samples from, after the forward: a graphed forward
+            # replays the captured model, so a wrapper on `model.forward` would not see it.
+            out = real_forward_logits(*args, **kwargs)
+            controller._all_logits_cuda.zero_()
+            controller._all_logits_cuda[..., 0] = 100.0
+            return out
 
         def deterministic_mtp(*args, **kwargs):
             # Pass args through rather than naming them: the KV-cache path adds
             # `mtp_inference_context`, which a fixed signature would reject.
             hidden_states, logits = real_mtp(*args, **kwargs)
-            logits.zero_()
-            logits[..., 0] = 100.0
+            if logits is not None:  # the commit pass skips the output layer
+                logits.zero_()
+                logits[..., 0] = 100.0
             return hidden_states, logits
 
-        model.forward = deterministic_forward
+        controller._dynamic_step_forward_logits = deterministic_forward_logits
         unwrapped.compute_mtp_single_step = deterministic_mtp
+
+    @staticmethod
+    def _check_commit_graph_replays(env):
+        """Check every replay of the fixed-shape commit-pass graph against eager execution.
+
+        Before each replay: rows of accepted drafts target real (non-dummy) KV blocks, and
+        unused draft slots and padding requests target the dummy block. Each replay is then
+        repeated eagerly with the same inputs and the same live metadata, on the KV cache as
+        it was before the replay, and the MTP KV the two write must be bitwise equal. A replay
+        that wrote to capture-time targets (the dummy block) instead of this step's blocks
+        would leave the real requests' KV unrefreshed and differ from the eager write. The
+        written blocks must be exactly the accepted rows' blocks, plus the dummy block.
+
+        Returns per-run stats: the number of checked replays, the distinct (request ids,
+        positions) layouts seen, and the number of replays with padding requests.
+        """
+        context = env.engine.context
+        controller = env.engine.controller
+        unwrapped = controller._unwrapped_model
+        real_mtp = unwrapped.compute_mtp_single_step
+        mtp = context.mtp_metadata
+        real_write_metadata = mtp.write_commit_step_metadata
+        dummy = context.kv_block_allocator.dummy_block_idx
+        slots = controller.num_speculative_tokens
+        published = {}
+        stats = {"replays": 0, "layouts": set(), "padded_replays": 0}
+
+        def write_metadata(gpu_view, accepted_counts, base_positions, num_slots):
+            # The accepted counts this commit actually publishes (dummy and capture commits
+            # publish all-dummy counts, not the controller's).
+            published["accepted"] = accepted_counts[: mtp.active_request_count].clone()
+            return real_write_metadata(gpu_view, accepted_counts, base_positions, num_slots)
+
+        def checked_mtp(*args, **kwargs):
+            cache_key = kwargs.get("cache_key")
+            if not (isinstance(cache_key, tuple) and cache_key[0] == "mtp_commit"):
+                return real_mtp(*args, **kwargs)
+            num_real, padded = mtp.active_request_count, mtp.padded_count
+            targets = context.gpu_view.token_to_block_idx[: padded * slots].view(padded, slots)
+            positions = context.gpu_view.token_to_local_position_within_kv_block[
+                : padded * slots
+            ].view(padded, slots)
+            accepted = published["accepted"]
+            used = torch.arange(slots, device=targets.device)[None, :] < accepted[:, None]
+            assert (targets[:num_real][~used] == dummy).all(), "an unused slot targets a real block"
+            assert (targets[num_real:] == dummy).all(), "a padding request targets a real block"
+            real_rows = bool((targets[:num_real][used] != dummy).any())
+            if real_rows:
+                assert (
+                    targets[:num_real][used] != dummy
+                ).all(), "an accepted row targets the dummy block"
+
+            kv = context.memory_buffer[:, context.mtp_kv_layer_slot]
+            before = kv.clone()
+            out = real_mtp(*args, **kwargs)
+            graphed = kv.clone()
+            kv.copy_(before)
+            eager_kwargs = {k: v for k, v in kwargs.items() if k != "cache_key"}
+            real_mtp(*args, **{**eager_kwargs, "eager": True})
+            assert torch.equal(
+                kv, graphed
+            ), "commit graph replay and eager commit wrote different KV"
+            kv.copy_(graphed)
+
+            written = set(
+                (graphed != before).transpose(0, 1).flatten(1).any(1).nonzero().flatten().tolist()
+            )
+            expected = set(targets[:num_real][used].tolist()) - {dummy}
+            assert expected <= written, "an accepted row's KV block was not written"
+            assert written <= expected | {dummy}, "a block of no accepted row was written"
+
+            if real_rows:
+                stats["replays"] += 1
+                start = context.paused_request_count
+                request_ids = tuple(context.request_ids[start : start + num_real].tolist())
+                stats["layouts"].add((request_ids, tuple(positions[:num_real][used].tolist())))
+                stats["padded_replays"] += int(padded > num_real)
+            return out
+
+        mtp.write_commit_step_metadata = write_metadata
+        unwrapped.compute_mtp_single_step = checked_mtp
+        return stats
 
     @pytest.mark.internal
     @pytest.mark.skipif(
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
+    @pytest.mark.parametrize("num_cuda_graphs", [None, 4], ids=["eager", "cuda_graphs"])
     @torch.inference_mode()
-    def test_mtp_kv_cache_decode_refresh_with_forced_acceptance(self):
+    def test_mtp_kv_cache_decode_refresh_with_forced_acceptance(self, num_cuda_graphs):
         """Exercise the decode-REFRESH branch of `_mtp_commit_pass`, which needs acceptance.
 
         Every other MTP KV cache test here runs on randomly initialised weights, where the MTP
@@ -436,9 +522,12 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         `base_position` only ever advances by 1.
 
         Forcing acceptance makes that branch run every decode step: `accepted > 0` on one step
-        means the next step's commit pass has `total_a > 0` and takes the refresh path. Eager
-        (no CUDA graphs) so the in-place logit overwrite never touches a graph output buffer,
-        and so EP ranks need not agree on a step count.
+        means the next step's commit pass has `total_a > 0` and takes the refresh path.
+
+        With CUDA graphs, graphed decode-only steps replay the fixed-shape commit-pass graph
+        instead; `_check_commit_graph_replays` compares each replay's KV writes with an eager
+        run of the same commit. Requests arrive and finish at different steps, so replays see
+        different batches, positions and padding requests.
         """
         from tests.unit_tests.inference.engines.test_dynamic_engine import DynamicEngineTestConfig
 
@@ -461,9 +550,18 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             num_gap_steps=1,
             context_max_requests=8,
             materialize_only_last_token_logits=False,
+            num_cuda_graphs=num_cuda_graphs,
+            force_build_cuda_graphs=num_cuda_graphs is not None,
+            # Local CUDA graphs + EP > 1 require expert padding (see the test above).
+            moe_pad_experts_for_cuda_graph_inference=num_cuda_graphs is not None,
+            # EP ranks hold identical requests; a shared seed keeps their step counts equal.
+            offset_sampling_seed_by_dp_rank=False,
         )
         env = self._build_test_env(test_config)
         self._assert_mtp_kv_cache_active(env)
+        replay_stats = (
+            self._check_commit_graph_replays(env) if num_cuda_graphs is not None else None
+        )
         self._force_full_draft_acceptance(env)
 
         # Mirrors `_run_test`'s driver; inlined so the patch lands between build and run.
@@ -486,6 +584,10 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
                 f"Request {request.request_id} generated {len(request.output)} tokens, expected "
                 f"{num_tokens_to_generate}; accepted drafts must not change the emitted count"
             )
+        if replay_stats is not None:
+            assert replay_stats["replays"] > 0, "the commit-pass graph was never replayed"
+            assert len(replay_stats["layouts"]) > 1, "every replay saw the same batch layout"
+            assert replay_stats["padded_replays"] > 0, "no replay had a padding request"
 
     @pytest.mark.internal
     @pytest.mark.skipif(
