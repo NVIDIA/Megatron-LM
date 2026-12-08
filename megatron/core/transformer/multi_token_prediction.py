@@ -335,8 +335,8 @@ def shared_prefix_unsupported_settings(config: TransformerConfig, cp_size: int) 
     return [
         reason
         for hit, reason in (
-            # A stack without attention layers and without MTP converts no layout, so nothing
-            # else refuses the contiguous layout of its rows.
+            # With this layout a stack without attention layers and without MTP converts no
+            # layout, so none of its layers refuses the contiguous rows.
             (
                 config.attention_cp_layout == "contiguous"
                 or (config.linear_cp_layout == "contiguous" and cp_size > 1),
