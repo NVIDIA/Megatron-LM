@@ -92,6 +92,7 @@ class PackedPerExpertLinear(nn.Module):
     def forward(
         self, x: torch.Tensor, m_splits: list[int] | torch.Tensor
     ) -> Tuple[torch.Tensor, None]:
+        """Apply each expert's weight to its token group, returning no bias."""
         # torch._grouped_mm expects mat2 as [num_groups, K, N]; our weight is
         # [N_local, out, in] so transpose the last two dims.
         if isinstance(m_splits, torch.Tensor):

@@ -137,7 +137,7 @@ class ModuleDict(nn.ModuleDict):
 
 class LoRALinearSplitQKV(AdapterWrapper):
     """An adapter wrapper for `linear_qkv` where q, k, v are three separate adapters.
-    This module that adds the output of the adapters to the output of the wrapped module while taking care of shape.
+    Adds the adapter outputs to the wrapped module's output while handling their shapes.
 
     This class is designed to be used with LoRA (Low-Rank Adaptation) and similar techniques
     where the adapter's output is added to the main module's output. It extends the AdapterWrapper
@@ -170,7 +170,8 @@ class LoRALinearSplitQKV(AdapterWrapper):
                 head_size = query.size(-1) // head_num
             else:
                 raise ValueError(
-                    "Cannot infer head size without kv_channels or hidden_size/num_attention_heads or num_query_groups."
+                    "Cannot infer head size without kv_channels or "
+                    "hidden_size/num_attention_heads or num_query_groups."
                 )
 
         if head_num is None:
@@ -248,7 +249,7 @@ class LoRALinearSplitQKV(AdapterWrapper):
 
 class LoRALinearSplitFC1UpGate(AdapterWrapper):
     """An adapter wrapper for `linear_fc1` where up_proj and gate_proj are two separate adapters.
-    This module that adds the output of the adapters to the output of the wrapped module while taking care of shape.
+    Adds the adapter outputs to the wrapped module's output while handling their shapes.
 
     This class is designed to be used with LoRA (Low-Rank Adaptation) and similar techniques
     where the adapter's output is added to the main module's output. It extends the AdapterWrapper

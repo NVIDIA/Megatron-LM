@@ -50,6 +50,7 @@ class _GroupedExpertAdapterWeight(nn.Module):
         self.weight = nn.Parameter(weight)
 
     def forward(self, indices: Optional[List[int]] = None) -> torch.Tensor:
+        """Return all expert weights or the selected expert weights."""
         if indices is None:
             return self.weight
         return self.weight[indices]
@@ -268,7 +269,8 @@ class GroupedExpertLinearAdapter(nn.Module):
         total_tokens = sum(expert_splits)
         if total_tokens != x.shape[0]:
             raise ValueError(
-                f"Expert splits for {self.base_linear_name} sum to {total_tokens}, but received {x.shape[0]} tokens"
+                f"Expert splits for {self.base_linear_name} sum to {total_tokens}, "
+                f"but received {x.shape[0]} tokens"
             )
         if self.dropout_position == "pre":
             x = self.dropout(x)

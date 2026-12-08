@@ -57,6 +57,7 @@ TERL = (TERowParallelLinear, TERowParallelGroupedLinear)
 
 
 def is_modelopt_linear(module):
+    """Return whether the module is defined in MCore's ModelOpt package."""
     return type(module).__module__.startswith("megatron.core.post_training.modelopt")
 
 
@@ -84,14 +85,15 @@ def get_adapter_attributes_from_linear(
     input_is_parallel, in_features, out_features, disable_tensor_parallel_comm,
     disable_sequence_parallel_comm, base_linear_is_parallel
 
-    This function analyzes a linear module and extracts key attributes needed for adapter configuration,
+    This function analyzes a linear module and extracts attributes for adapter configuration,
     particularly for PEFT adapters in distributed training scenarios.
 
     Args:
         m: The linear module to analyze (should have a config attribute).
         is_expert: Whether the linear belongs to an expert module.
         pg_collection: Optional process-group collection associated with the module.
-        sequence_parallel_input_regather: Whether LoRA-A should re-gather its sequence-parallel input in backward.
+        sequence_parallel_input_regather: Whether LoRA-A should re-gather its sequence-parallel
+            input in backward.
 
     Returns:
         AdapterAttributes containing:
@@ -157,7 +159,7 @@ def get_adapter_attributes_from_linear(
             else:
                 ub_overlap_ag = False
             if hasattr(m, "config") and m.config.sequence_parallel and not ub_overlap_ag:
-                # The adapter's MCore SP linear must own the gather so it can retain the local shard.
+                # The adapter's MCore SP linear must own the gather to retain the local shard.
                 # Preserve the existing TE optimization for the default path.
                 m.return_layernorm_output_gathered = not sequence_parallel_input_regather
                 te_version = packaging.version.Version(version("transformer-engine"))
@@ -169,7 +171,7 @@ def get_adapter_attributes_from_linear(
                         or getattr(m.config, "tp_comm_overlap_disable_qkv", False)
                     )
                 ):
-                    # TE 1.5 introduces the option `return_layernorm_output_gathered`, so the all gather
+                    # TE 1.5 introduces `return_layernorm_output_gathered`, so the all gather
                     # in the forward method is not needed, so disable sp communications
                     # unless TP communication overlap is used
                     disable_sequence_parallel_comm = True
@@ -238,7 +240,7 @@ def is_grouped_expert_linear(fqn: str) -> bool:
 def get_effective_lora_dim(
     module: nn.Module, *, dim: int, normalize_moe_lora: bool, is_expert: bool
 ) -> int:
-    """Return the LoRA rank to use, reduced for expert layers when ``normalize_moe_lora`` is enabled."""
+    """Return the LoRA rank, reduced for experts when ``normalize_moe_lora`` is enabled."""
 
     if not normalize_moe_lora or not is_expert:
         return dim
@@ -250,7 +252,8 @@ def get_effective_lora_dim(
         )
     if dim % topk != 0:
         raise ValueError(
-            f"LoRA dim={dim} must be divisible by moe_router_topk={topk} when normalize_moe_lora is enabled"
+            f"LoRA dim={dim} must be divisible by moe_router_topk={topk} "
+            "when normalize_moe_lora is enabled"
         )
     return dim // topk
 
@@ -389,7 +392,7 @@ _EXPERT_PARALLEL_GRAD_HOOK_ATTR = "_expert_parallel_grad_hook"
 
 
 def _broadcast_shared_expert_weights(weights: list[torch.Tensor], ep_group: object | None) -> None:
-    """Broadcast shared expert adapter weights from EP rank zero so every EP rank starts bitwise identical."""
+    """Broadcast shared expert adapter weights so all EP ranks start bitwise identical."""
 
     if not torch.distributed.is_available() or not torch.distributed.is_initialized():
         return
@@ -401,7 +404,8 @@ def _broadcast_shared_expert_weights(weights: list[torch.Tensor], ep_group: obje
         for weight in weights:
             if weight.is_meta:
                 raise RuntimeError(
-                    "Shared expert adapter parameters must be materialized before EP synchronization"
+                    "Shared expert adapter parameters must be materialized "
+                    "before EP synchronization"
                 )
             if weight.is_cuda or torch.distributed.get_backend(ep_group) != "nccl":
                 torch.distributed.broadcast(weight, src=src_rank, group=ep_group)
@@ -413,16 +417,17 @@ def _broadcast_shared_expert_weights(weights: list[torch.Tensor], ep_group: obje
 
 
 def mark_expert_parallel_replicated(weight: torch.Tensor, *, ep_group: object | None) -> None:
-    """Tag ``weight`` as replicated across expert parallelism so its gradient is summed over EP every step.
+    """Tag ``weight`` as replicated across EP so its gradient is summed over EP every step.
 
     MCore's DDP reduces ``is_expert`` parameters over expert-DP only;
     :func:`allreduce_expert_parallel_replicated_grads` adds the EP sum once per step. Until
-    :func:`enable_expert_parallel_grad_sync_in_finalize` removes it, a per-microbatch fallback hook sums eagerly
-    computed gradients across EP so training loops that never install the finalize wrapper keep working.
+    :func:`enable_expert_parallel_grad_sync_in_finalize` removes it, a per-microbatch fallback
+    hook sums eagerly computed gradients across EP so training loops that never install the
+    finalize wrapper keep working.
 
     Args:
         weight: Parameter replicated across the EP group.
-        ep_group: Expert-model-parallel process group, or ``None`` when expert parallelism is not set up.
+        ep_group: Expert-model-parallel process group, or ``None`` without expert parallelism.
     """
 
     setattr(weight, _EXPERT_PARALLEL_REPLICATED_ATTR, True)
@@ -431,15 +436,17 @@ def mark_expert_parallel_replicated(weight: torch.Tensor, *, ep_group: object | 
 
     def _allreduce_grad_across_ep(grad: torch.Tensor) -> torch.Tensor:
         if getattr(weight, "grad_added_to_main_grad", False):
-            # MCore accumulated the real gradient into ``main_grad`` and handed autograd a dummy tensor.
+            # MCore accumulated the gradient into ``main_grad`` and gave autograd a dummy tensor.
             logger.warning(
-                "Fused weight-gradient accumulation put an expert-parallel replicated adapter gradient into "
+                "Fused weight-gradient accumulation put an expert-parallel replicated "
+                "adapter gradient into "
                 "main_grad, which the per-layer fallback hook cannot synchronize. Install "
-                "finalize_model_grads_with_expert_adapter_sync as finalize_model_grads_func; otherwise the shared "
+                "finalize_model_grads_with_expert_adapter_sync as finalize_model_grads_func; "
+                "otherwise the shared "
                 "adapter weights drift apart across EP ranks."
             )
             return grad
-        # Sum across EP first; MCore's expert DDP then reduces across expert-DP and scales expert buffers by
+        # Sum across EP first; MCore's expert DDP reduces across expert-DP and scales buffers by
         # 1 / dp_cp_group.size(), i.e. the full EP x expert-DP data-parallel world.
         grad = grad.contiguous()
         torch.distributed.all_reduce(grad, op=torch.distributed.ReduceOp.SUM, group=ep_group)
@@ -476,7 +483,9 @@ def _remove_fallback_hook(param: nn.Parameter) -> bool:
 
 
 def enable_expert_parallel_grad_sync_in_finalize(model: nn.Module | list[nn.Module]) -> int:
-    """Remove the per-layer fallback hooks so :func:`allreduce_expert_parallel_replicated_grads` owns the EP sum.
+    """Remove per-layer fallback hooks so the finalize step owns the EP sum.
+
+    The sum is handled by :func:`allreduce_expert_parallel_replicated_grads`.
 
     Bridge's training setup calls this once the model is wrapped.
 
@@ -498,8 +507,9 @@ def allreduce_expert_parallel_replicated_grads(
 ) -> None:
     """Sum the tagged parameters' gradients across the EP group once per step, coalesced per dtype.
 
-    Call it after the data-parallel gradient sync (after Megatron-Core's ``finalize_model_grads``), the point
-    where MCore also sums sequence-parallel layernorm gradients across TP. It reads ``main_grad`` under DDP and
+    Call it after the data-parallel gradient sync (after MCore's ``finalize_model_grads``),
+    where MCore also sums sequence-parallel layernorm gradients across TP.
+    It reads ``main_grad`` under DDP and
     ``.grad`` otherwise, so fused and eager weight-gradient accumulation give the same result.
 
     Args:
@@ -528,7 +538,7 @@ def allreduce_expert_parallel_replicated_grads(
             grad = param.grad
         if grad is None:
             continue
-        # Megatron-FSDP keeps gradients as DTensors; reduce the local shard like MCore's finalize step does.
+        # Megatron-FSDP keeps DTensor gradients; reduce the local shard like MCore's finalize step.
         grad = getattr(grad, "_local_tensor", grad).data
         grads_by_dtype.setdefault((grad.dtype, grad.device), []).append(grad)
 
@@ -552,9 +562,10 @@ def finalize_model_grads_with_expert_adapter_sync(
     ep_group: object | None = None,
     **kwargs: object,
 ) -> None:
-    """Run Megatron-Core's ``finalize_model_grads``, then :func:`allreduce_expert_parallel_replicated_grads`.
+    """Run MCore's ``finalize_model_grads``, then sum replicated expert adapter gradients.
 
-    Drop-in replacement for ``config.finalize_model_grads_func``. Bridge's training setup installs it; training
+    Drop-in replacement for ``config.finalize_model_grads_func``.
+    Bridge's training setup installs it; training
     loops that call ``finalize_model_grads`` themselves should call this instead.
 
     Args:

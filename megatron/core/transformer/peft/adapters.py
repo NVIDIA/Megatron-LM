@@ -89,10 +89,12 @@ class ParallelLinearAdapter(nn.Module):
         dropout_position: Where to apply dropout ('pre' or 'post', default: 'pre').
         a2a_experimental: Whether to use experimental all-to-all communication (default: False).
         is_expert: Whether this adapter is for expert layers in MoE (default: False).
-        disable_sequence_parallel_comm: Whether to disable sequence parallel communication (default: True).
+        disable_sequence_parallel_comm: Whether to disable sequence parallel communication
+            (default: True).
         base_linear_is_parallel: Whether the base linear layer uses parallelization (default: True).
         replicate_adapter: Whether both low-rank matrices should be duplicated across TP ranks.
-        sequence_parallel_input_regather: Whether eligible LoRA-A projections retain the sequence-local input and
+        sequence_parallel_input_regather: Whether eligible LoRA-A projections retain the
+            sequence-local input and
             re-gather it in backward using MCore's sequence-parallel linear path (default: False).
     """
 
@@ -139,7 +141,8 @@ class ParallelLinearAdapter(nn.Module):
             disable_tensor_parallel_comm: Disable tensor parallel communication.
             disable_sequence_parallel_comm: Disable sequence parallel communication.
             replicate_adapter: Duplicate both low-rank matrices across TP ranks.
-            sequence_parallel_input_regather: Re-gather eligible LoRA-A sequence-parallel inputs in backward.
+            sequence_parallel_input_regather: Re-gather eligible LoRA-A sequence-parallel
+                inputs in backward.
         """
         super().__init__()
         self.base_linear_name = base_linear_name
@@ -173,7 +176,7 @@ class ParallelLinearAdapter(nn.Module):
         self.config = model_parallel_config
 
         # Ensure adapter parameters are initialized when creating adapter layers.
-        # In some flows (e.g., after import), perform_initialization may be False to skip heavy init.
+        # After import, perform_initialization may be False to skip heavy init.
         model_parallel_config = replace(model_parallel_config, perform_initialization=True)
 
         if replicate_adapter:
@@ -333,7 +336,8 @@ class ParallelLinearAdapter(nn.Module):
         if reason is None or self._sequence_parallel_input_regather_fallback_logged:
             return
         logger.debug(
-            "LoRA sequence-parallel input re-gather requested for %s but using the existing path: %s",
+            "LoRA sequence-parallel input re-gather requested for %s "
+            "but using the existing path: %s",
             self.base_linear_name,
             reason,
         )
@@ -497,7 +501,8 @@ class ParallelLinearAdapter(nn.Module):
             return 1
         if int(num_global_experts) % int(ep_size) != 0:
             raise ValueError(
-                f"num_moe_experts={num_global_experts} must be divisible by expert_model_parallel_size={ep_size}"
+                f"num_moe_experts={num_global_experts} must be divisible by "
+                f"expert_model_parallel_size={ep_size}"
             )
         return int(num_global_experts) // int(ep_size)
 
@@ -514,8 +519,9 @@ class ParallelLinearAdapter(nn.Module):
     def _register_shared_expert_grad_sync_hooks(self) -> None:
         """Keep shared grouped-expert adapters synchronized across EP ranks.
 
-        MCore's expert DDP only reduces over expert-DP; :func:`mark_expert_parallel_replicated` adds the
-        cross-EP sum (once per step from the finalize step, with a per-layer fallback hook until then).
+        MCore's expert DDP only reduces over expert-DP;
+        :func:`mark_expert_parallel_replicated` adds the cross-EP sum (once per step from the
+        finalize step, with a per-layer fallback hook until then).
         """
 
         for weight in self._shared_expert_weights():
@@ -619,7 +625,8 @@ class ParallelLinearAdapter(nn.Module):
             if sharded_tensor.global_offset[base_swiglu_global_axis] % local_axis_size != 0:
                 raise ValueError(
                     f"Cannot split SwiGLU tensor {sharded_tensor.key}: "
-                    f"offset={sharded_tensor.global_offset[base_swiglu_global_axis]}, local_axis_size={local_axis_size}"
+                    f"offset={sharded_tensor.global_offset[base_swiglu_global_axis]}, "
+                    f"local_axis_size={local_axis_size}"
                 )
             swiglu_rank_offset = (
                 sharded_tensor.global_offset[base_swiglu_global_axis] // local_axis_size
@@ -770,7 +777,8 @@ class ParallelLinearAdapter(nn.Module):
 
             # Split linear_out.weight into 5 parts: z, x, B, C, dt
             # The in_proj output dimension is: d_inner * 2 + 2 * ngroups * d_state + nheads
-            # After TP sharding: d_inner_local_tp * 2 + 2 * ngroups_local_tp * d_state + nheads_local_tp
+            # After TP sharding:
+            # d_inner_local_tp * 2 + 2 * ngroups_local_tp * d_state + nheads_local_tp
             for k, v in linear_out_sd.items():
                 if k == f"{prefix}linear_out.weight" and isinstance(v, ShardedTensor):
                     in_proj_dim_local = (
@@ -821,7 +829,9 @@ class ParallelLinearAdapter(nn.Module):
 
 
 class LinearAdapter(nn.Module):
-    """Delta-only LoRA adapter for a plain ``nn.Linear``, mirroring :class:`ParallelLinearAdapter`'s role.
+    """Delta-only LoRA adapter for a plain ``nn.Linear``.
+
+    Mirrors :class:`ParallelLinearAdapter`'s role.
 
     This adapter holds *only* the low-rank LoRA delta (``linear_in`` -> ``linear_out``) and
     produces just the scaled adaptation term. It is intended to be wrapped together with the
@@ -835,7 +845,8 @@ class LinearAdapter(nn.Module):
         dim: LoRA's dimension (in_features -> dim -> out_features).
         alpha: LoRA's scaling alpha.
         dropout: Dropout probability (default: 0.0).
-        dropout_position: Where to apply dropout relative to LoRA (choices: ['pre', 'post'], default='pre').
+        dropout_position: Where to apply dropout relative to LoRA
+            (choices: ['pre', 'post'], default='pre').
         lora_A_init_method: Initialization method for lora_A (choices: ['xavier', 'uniform']).
         lora_dtype: Adapter weight dtype. Defaults to the original linear's weight dtype.
     """
@@ -894,7 +905,8 @@ class LinearAdapter(nn.Module):
             dim: LoRA's dimension (in_features -> dim -> out_features).
             alpha: LoRA's scaling alpha.
             dropout: Dropout probability (default: 0.0).
-            dropout_position: Where to apply dropout relative to LoRA (choices: ['pre', 'post'], default='pre').
+            dropout_position: Where to apply dropout relative to LoRA
+                (choices: ['pre', 'post'], default='pre').
             lora_A_init_method: Initialization method for lora_A (choices: ['xavier', 'uniform']).
             lora_dtype: Adapter weight dtype. Defaults to the base weight dtype.
             device: Device for the LoRA weights.

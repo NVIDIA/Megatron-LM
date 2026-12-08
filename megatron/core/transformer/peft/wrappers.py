@@ -104,7 +104,7 @@ def _compute_mamba_dim_info(wrapped_module: nn.Module) -> Dict[str, int]:
 
 
 class AdapterWrapper(nn.Module):
-    """Abstract base class for wrapping modules with adapters in Parameter-Efficient Fine-Tuning (PEFT).
+    """Abstract base class for wrapping modules with PEFT adapters.
 
     This class wraps a module and its associated adapter, providing methods for
     managing the state dictionaries of both the main module and the adapter. It does not
@@ -150,7 +150,7 @@ class AdapterWrapper(nn.Module):
         self._adapter_enabled = True
 
     def disable_adapter_layers(self) -> None:
-        """Disable the adapter layers, making the forward pass return only the base module output."""
+        """Disable adapters so the forward pass returns only the base module output."""
         self._adapter_enabled = False
 
     @property
@@ -173,7 +173,8 @@ class AdapterWrapper(nn.Module):
         This method handles the complex return patterns of Megatron's linear layers,
         which can return different combinations of outputs, biases, and layernorm outputs.
 
-        The flow is: x -> [layernorm/identity] -> layernorm_output -> [linear] -> linear_output, bias
+        The flow is: x -> [layernorm/identity] -> layernorm_output -> [linear]
+        -> linear_output, bias
 
         Args:
             x: Input tensor.
@@ -208,9 +209,10 @@ class AdapterWrapper(nn.Module):
             bias = getattr(self.to_wrap, "bias", None)
             return linear_output, bias, layernorm_output
 
-        assert isinstance(
-            linear_output, tuple
-        ), f"{self.to_wrap} should return a tensor or a tuple but instead returns {type(linear_output).__name__}"
+        assert isinstance(linear_output, tuple), (
+            f"{self.to_wrap} should return a tensor or a tuple "
+            f"but instead returns {type(linear_output).__name__}"
+        )
         self._base_returns_tuple = True
 
         if len(linear_output) == 2:
