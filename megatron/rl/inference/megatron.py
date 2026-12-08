@@ -149,6 +149,7 @@ class MegatronLocal(MegatronChatInterface, InferenceServer):
                 tokenizer=inference_engine.controller.tokenizer,
                 rank=dist.get_rank(),
                 server_port=kwargs.get('port', 8294),
+                hostname=args.host,
                 parsers=cfg.rl.rl_inference_parsers,
                 verbose=kwargs.get('verbose', False),
                 multimodal_prompt_config=(
@@ -200,7 +201,6 @@ class MegatronLocal(MegatronChatInterface, InferenceServer):
         await self._inference_engine.wait_until(EngineState.STOPPED)
 
         if dist.get_rank() == 0:
-            self._client.shutdown_coordinator()
             self._client.stop()
 
         if dist.get_rank() == 0:
