@@ -812,3 +812,56 @@ def test_packed_deterministic_forward_grad_mode_parity(cp_size, loss_coeff, monk
     finally:
         Utils.destroy_model_parallel()
         torch.use_deterministic_algorithms(prior, warn_only=prior_warn)
+
+
+@pytest.mark.parametrize(
+    "rows,has_lengths,enable,expected_dtype",
+    [
+        (65536, True, True, torch.uint16),
+        (65537, True, True, torch.int32),
+        (65536, False, True, torch.int32),
+        (65536, True, False, torch.int32),
+    ],
+)
+def test_packed_physical_indices_restore_for_dsa(
+    monkeypatch, rows, has_lengths, enable, expected_dtype
+):
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+        packed_sparse_attention as packed_attention,
+    )
+
+    indices = torch.tensor(
+        [[0, -1, 1], [2, 32767, -1], [4, 32768, 65534], [5, rows - 1, -1]], dtype=torch.int32
+    )
+    query = torch.randn(4, 1, 2, requires_grad=True)
+    kv = torch.randn(rows, 2, requires_grad=True)
+    sink = torch.zeros(1, requires_grad=True)
+    lengths = (indices >= 0).int().sum(-1).int() if has_lengths else None
+    monkeypatch.setattr(packed_attention, "get_flash_mla_topk_alignment", lambda: 1)
+    monkeypatch.setattr(packed_attention, "_ensure_dsa_namespace", lambda: None)
+
+    def forward(q, kv, topk, *args, **kw):
+        assert torch.equal(topk, indices)
+        return q * 3, q.new_ones(4, 1), None
+
+    def backward(q, kv, out, grad, lse, sink, topk, **kw):
+        assert topk.dtype == torch.int32
+        assert torch.equal(topk, indices.clamp_min(0) if has_lengths else indices)
+        return grad * 3, torch.zeros_like(kv), torch.zeros_like(sink)
+
+    monkeypatch.setattr(packed_attention, "_csa_fwd_flash_mla", forward)
+    monkeypatch.setattr(packed_attention, "_csa_sparse_attention_backward", backward)
+    saved_types = []
+
+    def save(tensor):
+        if tensor.shape == indices.shape:
+            saved_types.append(tensor.dtype)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(save, lambda x: x):
+        output, _, _ = packed_attention.CSASparseAttnFunc.apply(
+            query, kv, sink, indices, lengths, 1.0, 0, None, None, None, False, enable
+        )
+        output.sum().backward()
+    assert saved_types == [expected_dtype]
+    torch.testing.assert_close(query.grad, torch.full_like(query, 3), rtol=0, atol=0)
