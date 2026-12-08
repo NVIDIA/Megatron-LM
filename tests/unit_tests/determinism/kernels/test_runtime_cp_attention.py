@@ -1,11 +1,12 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Replay packed attention while switching its runtime CP topology.
+"""Replay attention across activation offload and runtime CP transitions.
 
 Comparisons are bit-exact for repeated execution at the *same* CP size, including after
 intervening microbatches with other CP sizes. Different reduction topologies are not
 required to produce identical bits. The real RoPE, TE attention, and projection kernels
-run here; no compute kernel is mocked.
+run here; no compute kernel is mocked. Offload replays also compare against resident
+execution across warmup and steady state for supported Q/K input layouts.
 """
 
 from contextlib import contextmanager
@@ -14,6 +15,7 @@ import pytest
 import torch
 
 from megatron.core.packed_seq_params import PackedSeqParams
+from tests.unit_tests.context_parallel.runtime.replay_test_utils import _zigzag_shard
 from tests.unit_tests.determinism.kernels.harness import (
     assert_module_replays_bit_exact,
     assert_replays_bit_exact,
@@ -22,16 +24,8 @@ from tests.unit_tests.determinism.kernels.harness import (
 )
 
 
-def _zigzag_shard(hidden_states, lengths, cp_size, cp_rank):
-    """Slice each packed sequence into its rank's paired front/back CP chunks."""
-    parts = []
-    for sequence in hidden_states.split(lengths):
-        chunks = sequence.chunk(2 * cp_size)
-        parts.extend((chunks[cp_rank], chunks[2 * cp_size - cp_rank - 1]))
-    return torch.cat(parts).contiguous()
-
-
 @pytest.mark.parametrize("cp_size", [1, 2, 4])
+@pytest.mark.single_rank
 def test_zigzag_shard_preserves_each_packed_sequence(cp_size):
     """CPU check of the test input layout, including unequal sequence lengths."""
     lengths = (16, 24)
@@ -77,6 +71,107 @@ def _assert_same_replay(reference, actual):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Transformer Engine")
+@pytest.mark.parametrize("fraction", [0.5, 1.0])
+@pytest.mark.parametrize("input_layout", ["qk_norm", "rope"])
+@pytest.mark.single_rank
+def test_core_attention_offload_replays_bit_exact(input_layout, fraction, monkeypatch):
+    """Unpacked attention inputs must replay across warmup and steady-state offload."""
+    from megatron.core.extensions.transformer_engine import HAVE_TE
+
+    if not HAVE_TE:
+        pytest.skip("requires Transformer Engine")
+
+    from transformer_engine.pytorch.attention.dot_product_attention import (
+        dot_product_attention as te_dpa,
+    )
+
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+        FineGrainedActivationOffloadingInterface as off_interface,
+    )
+    from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+        PipelineOffloadManager,
+    )
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.enums import AttnBackend
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from tests.unit_tests.test_utilities import Utils
+
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+    monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+    monkeypatch.setattr(
+        te_dpa, "_attention_backends", dict(te_dpa._attention_backends, attention_params=None)
+    )
+    Utils.initialize_model_parallel()
+    off_interface.reset_instance()
+    try:
+        model_parallel_cuda_manual_seed(123)
+        seeded()
+        qk_norm = input_layout == "qk_norm"
+
+        def build_model(offload):
+            config = TransformerConfig(
+                num_layers=3,
+                hidden_size=256,
+                num_attention_heads=4,
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                attention_backend=AttnBackend.fused,
+                attention_dropout=0.0,
+                hidden_dropout=0.0,
+                qk_layernorm=qk_norm,
+                deterministic_mode=True,
+                fine_grained_activation_offloading=offload,
+                offload_modules=["core_attn", "attn_proj"] if offload else None,
+                activation_offload_fraction=fraction,
+                min_offloaded_tensor_size=1024,
+            )
+            return (
+                GPTModel(
+                    config,
+                    get_gpt_layer_with_transformer_engine_spec(qk_layernorm=qk_norm),
+                    vocab_size=512,
+                    max_sequence_length=512,
+                    position_embedding_type="learned_absolute" if qk_norm else "rope",
+                )
+                .cuda()
+                .bfloat16()
+            )
+
+        inputs = dict(
+            input_ids=torch.arange(512, device="cuda").unsqueeze(0),
+            position_ids=torch.arange(512, device="cuda").unsqueeze(0),
+            attention_mask=None,
+        )
+        baseline = build_model(False)
+        reference = assert_module_replays_bit_exact(baseline, inputs, replays=2)
+        model = build_model(True)
+        model.load_state_dict(baseline.state_dict())
+        del baseline
+        # Each replay is a new iteration: the first discovers groups, subsequent
+        # iterations apply the fraction and reserve the per-module margin groups.
+        model.register_forward_pre_hook(lambda _module, _args: off_interface.reset())
+        actual = assert_module_replays_bit_exact(
+            model,
+            inputs,
+            replays=3,
+            contention=True,
+            what=f"core attention offload {input_layout}, fraction={fraction}",
+        )
+        _assert_same_replay(reference, actual)
+        assert actual[1], "must compare parameter gradients as well as logits"
+        assert te_dpa._attention_backends["use_fused_attention"]
+        assert PipelineOffloadManager.get_instance().offload_summary_total_bytes > 0
+    finally:
+        torch.cuda.synchronize()
+        off_interface.reset_instance()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Transformer Engine")
 @pytest.mark.parametrize("build_cp_size", [1, 2])
 @pytest.mark.parametrize("fused_rope", [False, True])
 def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypatch):
@@ -95,6 +190,7 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
     )
+    from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from megatron.core.transformer.attention import SelfAttention
     from megatron.core.transformer.enums import AttnMaskType
@@ -148,6 +244,7 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
             attn_mask_type=AttnMaskType.causal,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp']),
         ).cuda()
         build_group = module.pg_collection.cp
         core = module.core_attention
@@ -165,9 +262,9 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
             sum(lengths), 1, config.hidden_size, device="cuda", dtype=torch.bfloat16
         )
         cu_seqlens = torch.tensor([0, lengths[0], sum(lengths)], device="cuda", dtype=torch.int32)
-        rotary = RotaryEmbedding(kv_channels=config.kv_channels, rotary_percent=1.0)(
-            max(lengths), packed_seq=True
-        )
+        rotary = RotaryEmbedding(
+            kv_channels=config.kv_channels, rotary_percent=1.0, cp_group=build_group
+        )(max(lengths), packed_seq=True)
         references = {}
         with _runtime_cp_groups() as groups:
             # None exercises the legacy build-time path before and after runtime overrides.
@@ -183,6 +280,7 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
                     max_seqlen_kv=max(lengths),
                     local_cp_size=runtime_size,
                     cp_group=None if runtime_size is None else group,
+                    tp_cp_group=None if runtime_size is None else group,
                 )
                 local = _zigzag_shard(hidden, lengths, group.size(), group.rank())
                 inputs = dict(
@@ -199,6 +297,7 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
                     what=f"packed attention build CP{build_cp_size}, runtime CP{runtime_size}",
                 )
                 assert_restored()
+                assert packed.tp_cp_group is (None if runtime_size is None else group)
                 assert "in.hidden_states" in result[1]
                 assert any("linear_qkv" in name for name in result[1])
                 assert any("linear_proj" in name for name in result[1])
@@ -231,16 +330,24 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and flash-attn")
+@pytest.mark.parametrize("flash_attention_version", [2, 4])
 @pytest.mark.parametrize("path", ["prefill", "decode"])
-def test_flash_decode_dispatch_config_softmax_scale_replays(path):
-    """The dynamic-inference attention dispatch honors config.softmax_scale deterministically."""
+@pytest.mark.single_rank
+def test_flash_decode_dispatch_config_softmax_scale_replays(path, flash_attention_version):
+    """The dynamic-inference attention dispatch honors config.softmax_scale deterministically.
+
+    The KV sequences are long enough for FlashAttention-4's split-KV heuristic to engage, which
+    the dispatch must keep off where FA4 cannot split KV (Hopper).
+    """
     from megatron.core.transformer import attention as attention_module
 
-    if (
+    if flash_attention_version == 2 and (
         attention_module.flash_attn_varlen_func is None
         or attention_module.flash_attn_with_kvcache is None
     ):
         pytest.skip("requires flash-attn")
+    if flash_attention_version == 4 and not attention_module.HAVE_FA4:
+        pytest.skip("requires FlashAttention-4")
 
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
@@ -266,7 +373,8 @@ def test_flash_decode_dispatch_config_softmax_scale_replays(path):
             hidden_dropout=0.0,
             add_bias_linear=False,
             softmax_scale=0.25,  # Not 1/sqrt(head_dim): the choice must be observable.
-            flash_attention_version=2,  # Pin FA2 so every environment replays the same kernel.
+            # Pin the version so every environment replays the same kernel.
+            flash_attention_version=flash_attention_version,
         )
         submodules = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
         module = SelfAttention(
@@ -276,10 +384,12 @@ def test_flash_decode_dispatch_config_softmax_scale_replays(path):
         scale_probe = torch.empty(1, heads, head_dim, device="cuda")
         assert module.get_softmax_scale(scale_probe) == 0.25
 
-        # Paged KV cache: two requests with 24 and 32 cached tokens. Flash-attn requires the block
-        # size to be divisible by 256, so each request gets one 256-token page.
-        page_size, num_pages = 256, 2
-        lengths_k = (24, 32)
+        # Paged KV cache: two requests with 600 and 700 cached tokens, past the four 128-token
+        # tiles beyond which FlashAttention-4 splits the KV sequence. Flash-attn requires the
+        # block size to be divisible by 256, so each request gets three 256-token pages.
+        page_size, pages_per_request = 256, 3
+        num_pages = 2 * pages_per_request
+        lengths_k = (600, 700)
         inputs = dict(
             k=torch.randn(
                 num_pages, page_size, kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
@@ -291,7 +401,9 @@ def test_flash_decode_dispatch_config_softmax_scale_replays(path):
                 [0, lengths_k[0], sum(lengths_k)], device="cuda", dtype=torch.int32
             ),
             seqlens_k=torch.tensor(lengths_k, device="cuda", dtype=torch.int32),
-            block_table=torch.tensor([[0], [1]], device="cuda", dtype=torch.int32),
+            block_table=torch.arange(num_pages, device="cuda", dtype=torch.int32).view(
+                2, pages_per_request
+            ),
             max_seqlen_k=max(lengths_k),
         )
         if path == "prefill":
@@ -343,5 +455,230 @@ def test_flash_decode_dispatch_config_softmax_scale_replays(path):
             what=f"flash_decode_and_prefill[{path}, default softmax_scale]",
         )
         assert not bytes_equal(scaled[0]["out"], default[0]["out"])
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and flash-attn")
+@pytest.mark.parametrize("softmax_type", ["off-by-one", "learnable"])
+def test_mla_flash_prefill_dispatch_sink_offset_replays(softmax_type):
+    """The sink offset MLA hands to the dynamic-inference dispatch is applied deterministically."""
+    from megatron.core.transformer import attention as attention_module
+    from megatron.core.utils import is_te_min_version
+
+    if attention_module.flash_attn_varlen_func is None:
+        pytest.skip("requires flash-attn")
+    if not is_te_min_version("2.8.0"):
+        pytest.skip("softmax_type requires Transformer Engine >= 2.8.0")
+
+    from megatron.core.models.gpt.gpt_layer_specs import (
+        get_gpt_layer_with_transformer_engine_submodules,
+    )
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.multi_latent_attention import MLASelfAttention
+    from megatron.core.transformer.transformer_config import MLATransformerConfig
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        heads, head_dim = 4, 128
+        config = MLATransformerConfig(
+            num_layers=1,
+            hidden_size=256,
+            num_attention_heads=heads,
+            q_lora_rank=64,
+            kv_lora_rank=64,
+            qk_head_dim=64,
+            qk_pos_emb_head_dim=64,  # q/k head dim 128 == v_head_dim, so v needs no padding.
+            v_head_dim=head_dim,
+            rope_type="rope",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            add_bias_linear=False,
+            softmax_type=softmax_type,
+            flash_attention_version=2,  # Pin FA2 so every environment replays the same kernel.
+        )
+        submodules = get_gpt_layer_with_transformer_engine_submodules(
+            multi_latent_attention=True
+        ).self_attention.submodules
+        module = MLASelfAttention(
+            config, submodules, layer_number=1, attn_mask_type=AttnMaskType.causal
+        ).cuda()
+        module.eval()
+        if softmax_type == "learnable":
+            with torch.no_grad():
+                module.core_attention.softmax_offset.copy_(torch.linspace(-1.0, 1.0, heads))
+
+        # Unabsorbed prefill of two requests (8 new tokens each) over 24 and 32 cached tokens.
+        # Flash-attn requires the block size to be divisible by 256: one 256-token page each.
+        page_size, num_pages, tokens_per_request = 256, 2, 8
+        lengths_k = (24, 32)
+        inputs = dict(
+            q=torch.randn(
+                2 * tokens_per_request, 1, heads, head_dim, device="cuda", dtype=torch.bfloat16
+            ),
+            k=torch.randn(
+                num_pages, page_size, heads, head_dim, device="cuda", dtype=torch.bfloat16
+            ),
+            v=torch.randn(
+                num_pages, page_size, heads, head_dim, device="cuda", dtype=torch.bfloat16
+            ),
+            max_seqlen_q=tokens_per_request,
+            max_seqlen_k=max(lengths_k),
+            cu_seqlens_q=torch.tensor(
+                [0, tokens_per_request, 2 * tokens_per_request], device="cuda", dtype=torch.int32
+            ),
+            cu_seqlens_k=torch.tensor(
+                [0, lengths_k[0], sum(lengths_k)], device="cuda", dtype=torch.int32
+            ),
+            seqlens_k=torch.tensor(lengths_k, device="cuda", dtype=torch.int32),
+            block_table=torch.tensor([[0], [1]], device="cuda", dtype=torch.int32),
+        )
+
+        def fn(**call):
+            return module.flash_decode_and_prefill(
+                **call, is_decode_only=False, softmax_offset=module._get_inference_softmax_offset()
+            )
+
+        sink = assert_replays_bit_exact(
+            fn,
+            inputs,
+            replays=3,
+            backward=False,
+            contention=True,
+            what=f"MLA flash_decode_and_prefill[prefill, {softmax_type} sink]",
+        )
+        assert torch.isfinite(sink[0]["out"]).all()
+
+        # Without the offset the output must change, proving the sink correction was applied.
+        vanilla = module.flash_decode_and_prefill(**inputs, is_decode_only=False)
+        assert not bytes_equal(sink[0]["out"], vanilla)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.single_rank
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and flash-attn")
+def test_mla_decode_step_without_absorbed_kernel_replays():
+    """A decode-only step of an MLA layer that caches latents but has no absorbed decode kernel
+    (FlashMLA's covers only SM90, so Blackwell has none) up-projects the cached latents, runs the
+    varlen kernel over them and replays bit-exactly, co-batched with three other requests."""
+    from megatron.core.inference.config import InferenceConfig
+    from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+    from megatron.core.inference.inference_request import DynamicInferenceRequest
+    from megatron.core.inference.sampling_params import SamplingParams
+    from megatron.core.inference.utils import InferenceMode
+    from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer import attention as attention_module
+    from megatron.core.transformer.spec_utils import build_module
+    from megatron.core.transformer.transformer_config import MLATransformerConfig
+    from tests.unit_tests.test_utilities import Utils
+
+    # The latent cache pages 64-token blocks, which FlashAttention 2 cannot read.
+    flash_attention_version = (
+        4 if attention_module.HAVE_FA4 else 3 if attention_module.HAVE_FA3 else None
+    )
+    if flash_attention_version is None:
+        pytest.skip("requires FlashAttention 3 or 4")
+
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        model_parallel_cuda_manual_seed(123)
+        config = MLATransformerConfig(
+            num_layers=1,
+            hidden_size=512,
+            num_attention_heads=16,
+            q_lora_rank=128,
+            kv_lora_rank=512,
+            qk_head_dim=64,
+            qk_pos_emb_head_dim=64,
+            v_head_dim=128,
+            qk_layernorm=True,
+            normalization="RMSNorm",
+            add_bias_linear=False,
+            transformer_impl="inference_optimized",
+            rope_type="rope",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            use_cpu_initialization=False,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            cache_mla_latents=True,
+            flash_attention_version=flash_attention_version,
+        )
+        spec = hybrid_inference_stack_spec.submodules.mla_layer.submodules.self_attention
+        module = build_module(spec, config=config, layer_number=1, pp_layer_offset=0)
+        module = module.cuda().eval()
+        # As on a device without FlashMLA's dense decode, such as Blackwell.
+        module.absorbed_decode_kernel = None
+
+        context = DynamicInferenceContext(
+            model_config=config,
+            inference_config=InferenceConfig(
+                max_sequence_length=256,
+                buffer_size_gb=0.02,
+                paused_buffer_size_gb=0.002,
+                block_size_tokens=64,  # required with cache_mla_latents
+                max_tokens=1024,
+                max_requests=40,
+                num_cuda_graphs=None,
+                use_flashinfer_fused_rope=False,
+                unified_memory_level=0,
+            ),
+        )
+        prompt_lengths = (100, 9, 10, 11)
+        for request_id, prompt_length in enumerate(prompt_lengths):
+            context.add_request(
+                DynamicInferenceRequest(
+                    request_id=request_id,
+                    prompt_tokens=torch.arange(1, prompt_length + 1, device="cpu"),
+                    sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=-1),
+                )
+            )
+
+        def fn(hidden_states):
+            with torch.no_grad(), InferenceMode.active():
+                output, _ = module(hidden_states, attention_mask=None, inference_context=context)
+            # Rows past the active tokens are padding. The padded requests have no query tokens,
+            # so the varlen kernel never writes those rows, and they keep whatever the caching
+            # allocator left in that memory.
+            return output[: context.active_token_count]
+
+        def hidden_states():
+            return torch.randn(
+                context.padded_active_token_count,
+                1,
+                config.hidden_size,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+
+        # Prefill the four prompts into the latent cache, then decode one token each.
+        context.initialize_attention_state()
+        fn(hidden_states())
+        context.update_requests(
+            active_requests_mask=torch.ones(len(prompt_lengths), dtype=torch.int32),
+            new_tokens=torch.zeros(len(prompt_lengths), dtype=torch.int64),
+        )
+        context.initialize_attention_state()
+        assert context.is_decode_only()
+        assert not module._absorbs_cached_latents(context)
+
+        out = assert_replays_bit_exact(
+            fn,
+            {"hidden_states": hidden_states()},
+            replays=3,
+            backward=False,
+            contention=True,
+            what="MLA decode-only step without an absorbed decode kernel",
+        )
+        assert out[0]["out"].shape[0] == len(prompt_lengths)
+        assert torch.isfinite(out[0]["out"]).all()
     finally:
         Utils.destroy_model_parallel()
