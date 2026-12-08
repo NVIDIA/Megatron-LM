@@ -2118,8 +2118,10 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         cp_size = cp_group.size() if cp_group is not None else 1
         if plan.num_real_tokens == 0:
             # All padding. Every context-parallel rank derives the same plan and returns here,
-            # before the first all-to-all. The zeros stay in the graph of the three inputs.
-            zero = (key * 0).sum() + (value * 0).sum()
+            # before the first all-to-all. The zeros stay in the graph of the three inputs. The
+            # sum of an empty slice reads no element, so a non-finite key or value of a pad row
+            # does not reach the output.
+            zero = key[:0].sum() + value[:0].sum()
             return (query * 0).reshape(query.shape[0], -1) + zero
         rows = get_rank_major_rows(plan, packed_seq_params, cp_size)
         if cp_size > 1:

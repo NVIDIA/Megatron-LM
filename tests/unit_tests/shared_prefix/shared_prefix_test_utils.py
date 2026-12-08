@@ -64,9 +64,7 @@ class Row:
     tp: int = 1  # tensor-parallel ranks; above 1 the model runs with sequence parallelism
     cp: int = 1  # context-parallel ranks
     config: dict = field(default_factory=dict)  # TransformerConfig overrides
-    # Overrides of TOLERANCES[mode]. Any other key is the end of a parameter name and gives
-    # the gradient tolerance of the parameters whose name ends with it.
-    tolerance: dict = field(default_factory=dict)
+    tolerance: dict = field(default_factory=dict)  # overrides of TOLERANCES[mode]
     gathered_calls: int | None = None  # calls of the gathered attention call, when counted
 
 
@@ -495,8 +493,7 @@ def assert_parity(row: Row) -> None:
         len(flat.mtp_tokens) == row.mtp and shared.mtp_tokens == flat.mtp_tokens
     ), f"MTP token counts {shared.mtp_tokens} against {flat.mtp_tokens}"
     for name, error in diff["grads"].items():
-        limit = next((v for k, v in row.tolerance.items() if name.endswith(k)), tolerance["grads"])
-        assert error < limit, f"the gradient of {name} differs by {error:.3e} (tolerance {limit})"
+        assert error < tolerance["grads"], f"the gradient of {name} differs by {error:.3e}"
     assert control_diff > CONTROL_MINIMUM, (
         f"the shared buffer read as a flat pack differs from the flat pack by only "
         f"{control_diff:.3e}: the batch does not test the prefix"
