@@ -983,10 +983,10 @@ def test_fused_grad_norm_with_mixed_shard_layouts(
     world_size = dist.get_world_size()
     if world_size < 2:
         pytest.skip("The test requires multiple ranks to exercise replica weighting.")
-    if use_te and not fully_sharded_optimizer.USING_TE_MULTI_TENSOR:
+    if use_te and fully_sharded_optimizer._te_l2_norm is None:
         pytest.skip("The test requires Transformer Engine multi-tensor L2.")
     if not use_te:
-        monkeypatch.setattr(fully_sharded_optimizer, "USING_TE_MULTI_TENSOR", False)
+        monkeypatch.setattr(fully_sharded_optimizer, "_te_l2_norm", None)
 
     mesh = init_device_mesh("cuda", (world_size,))
     fp32_grads = [torch.full((4,), fp32_value, device="cuda"), torch.full((5,), 3.0, device="cuda")]
@@ -1014,14 +1014,16 @@ def test_fused_grad_norm_with_mixed_shard_layouts(
     optimizer.optimizer = torch.optim.SGD(parameters, lr=0.1)
     optimizer.grad_stats_parallel_group = dist.group.WORLD
 
-    original_applier = fully_sharded_optimizer.multi_tensor_applier
+    te_l2_norm = fully_sharded_optimizer._te_l2_norm
     fused_batches = []
+    if te_l2_norm is not None:
 
-    def record_applier(op, overflow_buf, tensor_lists, *args, **kwargs):
-        fused_batches.append([grad.data_ptr() for grad in tensor_lists[0]])
-        return original_applier(op, overflow_buf, tensor_lists, *args, **kwargs)
+        def record_te_l2_norm(overflow_buf, tensor_lists, per_tensor):
+            fused_batches.append([grad.data_ptr() for grad in tensor_lists[0]])
+            return te_l2_norm(overflow_buf, tensor_lists, per_tensor)
 
-    monkeypatch.setattr(fully_sharded_optimizer, "multi_tensor_applier", record_applier)
+        monkeypatch.setattr(fully_sharded_optimizer, "_te_l2_norm", record_te_l2_norm)
+
     norm = optimizer.get_grad_norm()
 
     sharded_squared = (

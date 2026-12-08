@@ -86,7 +86,7 @@ class TestGradNormAndClip:
 
     def test_fully_sharded_grad_norm_replays(self, monkeypatch):
         """Replay the fused v2 gradient norm through the optimizer's global reduction."""
-        if not fully_sharded_optimizer.USING_TE_MULTI_TENSOR:
+        if fully_sharded_optimizer._te_l2_norm is None:
             pytest.skip("Requires Transformer Engine multi-tensor L2")
         seeded()
         group = torch.distributed.group.WORLD
@@ -103,8 +103,8 @@ class TestGradNormAndClip:
         optimizer.optimizer = SimpleNamespace(param_groups=[{"params": params}])
         optimizer.grad_stats_parallel_group = group
 
-        applier = Mock(wraps=fully_sharded_optimizer.multi_tensor_applier)
-        monkeypatch.setattr(fully_sharded_optimizer, "multi_tensor_applier", applier)
+        te_l2_norm = Mock(wraps=fully_sharded_optimizer._te_l2_norm)
+        monkeypatch.setattr(fully_sharded_optimizer, "_te_l2_norm", te_l2_norm)
         replays = 8
         assert_replays_bit_exact(
             optimizer.get_grad_norm,
@@ -114,7 +114,9 @@ class TestGradNormAndClip:
             contention=True,
             what="FullyShardedOptimizer.get_grad_norm",
         )
-        batch_dtypes = [{grad.dtype for grad in call.args[2][0]} for call in applier.call_args_list]
+        batch_dtypes = [
+            {grad.dtype for grad in call.args[1][0]} for call in te_l2_norm.call_args_list
+        ]
         assert batch_dtypes == [{torch.float32}, {torch.bfloat16}] * replays
 
     def test_clip_grad_by_total_norm_replays(self):

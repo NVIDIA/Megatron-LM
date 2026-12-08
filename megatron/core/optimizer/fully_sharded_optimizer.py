@@ -2,6 +2,7 @@
 
 """MCore optimizer wrapper for experimental Megatron-FSDP v2."""
 
+from functools import partial
 from typing import Any, Callable, List, Optional, override
 
 import torch
@@ -17,11 +18,17 @@ from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
 from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from ..transformer.module import MegatronModule
 from ..utils import is_te_min_version
-from .clip_grads import USING_TE_MULTI_TENSOR, l2_norm_impl, multi_tensor_applier
 from .grad_scaler import MegatronGradScaler
 from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
 from .optimizer_config import OptimizerConfig
 from .param_norm_constraints import get_param_norm_recipe
+
+try:
+    from transformer_engine.pytorch.optimizers import multi_tensor_applier, multi_tensor_l2norm
+except ImportError:
+    _te_l2_norm = None
+else:
+    _te_l2_norm = partial(multi_tensor_applier, multi_tensor_l2norm)
 
 
 def count_replication(tensor: DTensor) -> int:
@@ -383,7 +390,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
                 continue
             fused_batch = fused_grads_by_dtype.get(local_grad.dtype)
             if (
-                USING_TE_MULTI_TENSOR
+                _te_l2_norm is not None
                 and replication == 1
                 and fused_batch is not None
                 and local_grad.device == total_norm_squared.device
@@ -394,12 +401,15 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             else:
                 total_norm_squared += local_grad.float().pow(2).sum() / replication
 
-        for fused_batch in fused_grads_by_dtype.values():
-            if not fused_batch:
-                continue
-            overflow = torch.zeros(1, dtype=torch.int32, device=total_norm_squared.device)
-            local_norm, _ = multi_tensor_applier(l2_norm_impl, overflow, [fused_batch], False)
-            total_norm_squared += local_norm.reshape(()).square()
+        if _te_l2_norm is not None:
+            for fused_batch in fused_grads_by_dtype.values():
+                if not fused_batch:
+                    continue
+                unused_overflow_flag = torch.zeros(
+                    1, dtype=torch.int32, device=total_norm_squared.device
+                )
+                local_norm, _ = _te_l2_norm(unused_overflow_flag, [fused_batch], False)
+                total_norm_squared += local_norm.reshape(()).square()
 
         torch.distributed.all_reduce(
             total_norm_squared,
