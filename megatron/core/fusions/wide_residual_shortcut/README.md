@@ -11,9 +11,10 @@ parameters, RMSNorm, 2-6 streams, a shared expert in shortcut blocks, no dropout
 at most 65536 local tokens per call, 16384 above hidden 4096, a GB300 for training, ...) are
 listed in the `moe_shortcut_wide_residual_norm_fusion` docstring.
 
-HybridModel binds seam formats once after finalizing module precision recipes.
-Callers constructing a fused HybridStack directly call `link_residual_seams(stack)`
-after finalizing their module recipes.
+Use the existing wide-residual stack spec and enable the fusion flag. Its build hook
+calls `apply_residual_fusion_specs` on the local schedule before constructing the decoder layers.
+Each adjacent write/read pair gets its own handoff.
+HybridModel finalizes seam formats through the normal module precision initialization.
 RL rollout/training mode switching and weight refits are outside the supported scope.
 
 With tensor and sequence parallelism, a TE column-parallel linear all-gathers a fused

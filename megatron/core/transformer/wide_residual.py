@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from typing import Literal
 
@@ -33,6 +34,8 @@ from megatron.core.transformer.residual_connection import (
     ResidualConnectionOperation,
     ResidualConnectionState,
     ResidualStreamHandoff,
+    build_residual_fusion_stack,
+    residual_endpoints,
 )
 from megatron.core.transformer.residual_recompute import (
     ResidualStreamRecomputeContext,
@@ -542,6 +545,8 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         layer_number: int,
         branch_name: str,
         operation: ResidualConnectionOperation = "read",
+        *,
+        handoff: ResidualStreamHandoff | None = None,
     ) -> None:
         if operation != "read":
             raise ValueError(f"WriteReadNorm is a read connection, got operation={operation!r}")
@@ -557,12 +562,18 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         self.fuse_wgrad_accumulation = config.gradient_accumulation_fusion
         self.output_format = "bf16"
         self.return_two_outputs = False
-        self.handoff: ResidualStreamHandoff | None = None
+        self.handoff = handoff
+        self._producer_binding = self._consumer_binding = None
         self.starts_replay = True
 
-    def link_write(self, write: DeferredWrite) -> None:
-        """Share a handoff slot with the preceding write."""
-        self.handoff = write.handoff = ResidualStreamHandoff()
+    def finish_init(self, quantization_config=None):
+        """Bind formats after the producer and consumer GEMMs received their precision recipes."""
+        if self._consumer_binding is None:
+            return
+        if self._producer_binding is not None:
+            self.link_producers(*self._producer_binding)
+        self.link_consumers(*self._consumer_binding)
+        self._producer_binding = self._consumer_binding = None
 
     @staticmethod
     def _gemm_format(stack_config, linear, layer, *, output_grad=False) -> tuple[str, bool]:
@@ -776,24 +787,41 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
 class ShortcutAddWideResidualWriteReadNorm(WriteReadNorm):
     """Apply both shortcut-block reads and hand the compute read its normalized input."""
 
-    compute_read: WriteReadNorm | None = None
-
-    def link(self, compute_read: WriteReadNorm) -> None:
-        """Serve ``compute_read``, the block's compute layer read (references, not submodules)."""
+    def __init__(self, *args, compute_read, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The compute layer already owns and registers this module.
         object.__setattr__(self, "compute_read", compute_read)
 
-    def forward(self) -> tuple[Tensor, Tensor]:  # pylint: disable=arguments-differ
+    def forward(self, hidden_states) -> tuple[Tensor, Tensor]:  # pylint: disable=arguments-differ
         compute_read = self.compute_read
         # This seam is the compute read's (its replay interval and epsilon).
         residual, branch_input, shortcut_input = compute_read.apply_write(
             compute_read.handoff.take(), shortcut=self
         )
         compute_read.handoff.put(ResidualBranchInput(branch_input, (residual,)))
-        return residual, shortcut_input
+        return shortcut_input
+
+
+def build_shortcut_residual_read(compute_layer, moe_layer, fused):
+    """Build the routed read for a shortcut pair, using the incoming seam when present."""
+    args = (moe_layer.config, moe_layer.layer_number, "shortcut_routed")
+    if fused:
+        ((compute_read, _),) = residual_endpoints(compute_layer)
+        if isinstance(compute_read, WriteReadNorm):
+            if compute_layer.config.sequence_parallel != moe_layer.config.sequence_parallel:
+                raise ValueError(
+                    "Fusing the shortcut RMSNorm requires matching sequence_parallel settings"
+                )
+            return ShortcutAddWideResidualWriteReadNorm(*args, compute_read=compute_read)
+    return StreamwiseSigmoidWideResidualRead(*args)
 
 
 class DeferredWrite(StreamwiseSigmoidWideResidualConnection):
     """Hand branch updates to the next layer's read and return the unwritten residual."""
+
+    def __init__(self, *args, handoff: ResidualStreamHandoff, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.handoff = handoff
 
     def forward(  # pylint: disable=arguments-differ
         self,
@@ -817,35 +845,92 @@ class DeferredWrite(StreamwiseSigmoidWideResidualConnection):
         return state[0]
 
 
-def _unfused_error(layer) -> ValueError:
-    """The error rejecting ``layer``, which was not built as a fused-seam layer, with the reason."""
-    layer_class = type(layer)
-    if not hasattr(layer_class, "get_input_layernorm_module"):
-        reason = f"{layer_class.__name__} is not a wide-residual layer"
-    else:
+class WideResidualFusionMixin:
+    """Shared spec rewrite for wide-residual transformer and Mamba submodules."""
+
+    def with_residual_fusion(self, layer_number, *, has_incoming, has_outgoing):
+        """Select the WR endpoints and move the input RMSNorm into each fused read."""
+        from megatron.core.extensions.transformer_engine import (
+            TEColumnParallelLinear,
+            TELayerNormColumnParallelLinear,
+        )
+        from megatron.core.tensor_parallel.inference_layers import (
+            InferenceColumnParallelLinear,
+            InferenceLayerNormColumnParallelLinear,
+        )
+        from megatron.core.transformer.identity_op import IdentityOp
+
+        if not (has_incoming or has_outgoing):
+            raise ValueError("Wide-residual fusion requires at least two layers")
+
         try:
-            location = layer_class.get_input_layernorm_module(layer.submodules_config)
-            reason = (
-                f"its input RMSNorm ({'.'.join(location)}) was not moved into its read: build the "
-                "stack from hybrid_layer_specs.shortcut_fusion_stack_spec"
-            )
-        except ValueError as error:
-            reason = str(error)
-    return ValueError(
-        f"moe_shortcut_wide_residual_norm_fusion cannot fuse layer {layer.layer_number} "
-        f"({layer_class.__name__}): {reason}"
-    )
+            ((read, write),) = self.residual_endpoint_fields()
+            branches = (((read, WriteReadNorm), (write, DeferredWrite)),)
+            if not has_incoming:
+                return self, branches
+            location = self.get_input_layernorm_module()
+        except ValueError as exc:
+            raise ValueError(
+                f"cannot fuse layer {layer_number} ({type(self).__name__}): {exc}"
+            ) from exc
+        if len(location) == 1:
+            (norm,) = location
+            without_norm = {norm: IdentityOp}
+            norm_key = f"{norm}.weight"
+        else:
+            branch_name, projection = location
+            branch = getattr(self, branch_name)
+            # Dense MLP binds submodules by keyword. Attention and mixers use ModuleSpec.
+            if isinstance(branch, partial):
+                modules, rebuild = branch.keywords["submodules"], partial
+            else:
+                modules, rebuild = branch.submodules, replace
+            linear = {
+                TELayerNormColumnParallelLinear: TEColumnParallelLinear,
+                InferenceLayerNormColumnParallelLinear: InferenceColumnParallelLinear,
+            }.get(getattr(modules, projection, None))
+            if linear is None:
+                raise ValueError(
+                    f"cannot fuse layer {layer_number}: unsupported input RMSNorm at {branch_name}.{projection}"
+                )
+            modules = replace(modules, **{projection: linear})
+            without_norm = {branch_name: rebuild(branch, submodules=modules)}
+            norm_key = f"{branch_name}.{projection}.layer_norm_weight"
+
+        submodules = replace(
+            self,
+            **without_norm,
+            sharded_state_dict_keys_map={
+                **self.sharded_state_dict_keys_map,
+                f"{read}.weight": norm_key,
+            },
+        )
+        return submodules, branches
 
 
-def link_residual_seams(stack) -> None:
-    """Link adjacent residual seams using the finalized module precision settings."""
-    if (
-        not getattr(stack, "uses_wide_residual_stream", False)
-        or not stack.config.moe_shortcut_wide_residual_norm_fusion
-    ):
-        return
+def _wide_residual_endpoints(layer, is_first, is_last):
+    """Yield a physical layer's wide-residual read and write pair."""
+    try:
+        if not hasattr(getattr(layer, "submodules_config", None), "residual_endpoint_fields"):
+            raise ValueError("missing wide-residual connections")
+        ((read, write),) = residual_endpoints(layer)
+        if not is_first and not isinstance(read, WriteReadNorm):
+            raise ValueError("expected a WriteReadNorm read")
+        if not is_last and not isinstance(write, DeferredWrite):
+            raise ValueError("expected a DeferredWrite write")
+        if is_last and isinstance(write, DeferredWrite):
+            raise ValueError("the deferred write has no following read")
+    except ValueError as error:
+        raise ValueError(
+            f"cannot fuse layer {layer.layer_number} ({type(layer).__name__}): {error}"
+        ) from error
+    yield read, write
 
+
+def _make_wide_residual_binder(stack):
+    """Record producer and consumer modules for precision setup and mark replay starts."""
     from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
+    from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 
     config = stack.config
     replay_starts = None
@@ -857,47 +942,55 @@ def link_residual_seams(stack) -> None:
         )
         replay_starts = iter((True, *ends[:-1]))
 
-    prev_layer = prev_write = None
-    prev_write_owner = None
-    for layer in stack.layers:
-        if isinstance(layer, ShortcutMoEBlock):
-            physical_layers = ((layer.compute_layer, False), (layer.moe_layer, True))
+    # Shortcut blocks own the routed/shared GEMMs for their MoE layer.
+    shortcut_blocks = {
+        block.moe_layer: block for block in stack.layers if isinstance(block, ShortcutMoEBlock)
+    }
+
+    def bind(source, _write, target, read):
+        read.starts_replay = next(replay_starts) if replay_starts is not None else True
+        if source in shortcut_blocks:
+            mlp = source.mlp
+            shared = mlp.shared_experts
+            shared_fc2 = (
+                shared.linear_fc2 if type(shared).forward is SharedExpertMLP.forward else None
+            )
+            producers = (getattr(mlp, "fc2_latent_proj", None), shared_fc2)
         else:
-            physical_layers = ((layer, False),)
+            producers = source.seam_write_producers()
+        read._producer_binding = (producers, source, config)
 
-        for physical_layer, is_shortcut_moe in physical_layers:
-            if not hasattr(physical_layer, "seam_connections"):
-                raise _unfused_error(physical_layer)
-            try:
-                read, write = physical_layer.seam_connections()
-            except ValueError:
-                raise _unfused_error(physical_layer) from None
+        if target in shortcut_blocks:
+            block = shortcut_blocks[target]
+            mlp = target.mlp
+            if block.fused_shortcut_read:
+                dispatch_input = (
+                    mlp.fc1_latent_proj if target.config.moe_latent_size else mlp.token_dispatcher
+                )
+                block.shortcut_residual_read._consumer_binding = (
+                    (mlp.router, dispatch_input),
+                    target,
+                    config,
+                )
+            shared = mlp.shared_experts
+            consumers = (
+                shared.linear_fc1 if type(shared).forward is SharedExpertMLP.forward else shared,
+            )
+        else:
+            consumers = target.seam_read_consumers()
+        read._consumer_binding = (consumers, target, config)
 
-            if prev_layer is not None:
-                if not isinstance(prev_write, DeferredWrite):
-                    raise _unfused_error(prev_layer)
-                if not isinstance(read, WriteReadNorm):
-                    raise _unfused_error(physical_layer)
-                read.link_write(prev_write)
-                read.starts_replay = next(replay_starts) if replay_starts is not None else True
-                read.link_producers(prev_write_owner.seam_write_producers(), prev_layer, config)
+    return bind
 
-                if is_shortcut_moe:
-                    if layer.fused_shortcut_read:
-                        shortcut_read = layer.shortcut_residual_read
-                        shortcut_read.link_consumers(
-                            layer.seam_read_consumers(shortcut_read), physical_layer, config
-                        )
-                    consumers = layer.seam_read_consumers(read)
-                else:
-                    consumers = physical_layer.seam_read_consumers()
-                read.link_consumers(consumers, physical_layer, config)
 
-            prev_layer, prev_write = physical_layer, write
-            prev_write_owner = layer if is_shortcut_moe else physical_layer
+def wide_residual_fusion_enabled(config, *, is_mtp_layer=False, **kwargs):
+    """Enable shortcut fusion only for the wide decoder."""
+    return config.moe_shortcut_wide_residual_norm_fusion and not is_mtp_layer
 
-    if isinstance(prev_write, DeferredWrite):
-        raise ValueError(
-            "moe_shortcut_wide_residual_norm_fusion requires at least two layers: the "
-            f"write of layer {prev_layer.layer_number} is deferred to no following read"
-        )
+
+build_wide_residual_stack = partial(
+    build_residual_fusion_stack,
+    is_enabled=wide_residual_fusion_enabled,
+    get_endpoints=_wide_residual_endpoints,
+    make_binder=_make_wide_residual_binder,
+)

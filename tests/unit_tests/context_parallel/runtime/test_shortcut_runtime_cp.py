@@ -39,6 +39,7 @@ def test_shortcut_router_receives_runtime_cp_metadata():
         return value, value
 
     block = SimpleNamespace(
+        fused_shortcut_read=False,
         recompute_shortcut_pre_mlp_layernorm=False,
         shortcut_pre_mlp_layernorm=torch.nn.Identity(),
         moe_layer=SimpleNamespace(
@@ -81,7 +82,6 @@ def test_shortcut_preserves_boundary_mask_for_routed_and_shared_paths():
         ),
         attn_local_idx=4,
         moe_local_idx=5,
-        fused_shortcut_read=False,
         attn_layer_idx=8,
         moe_layer_idx=9,
         overlap_mode=False,
