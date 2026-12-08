@@ -165,6 +165,11 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         self.mamba_bda = build_module(submodules.mamba_bda)
         self.bias_dropout_add_exec_handler = torch.enable_grad
 
+    def shared_prefix_unsupported(self) -> list[str]:
+        """The hidden dropout this layer holds. One draw on a reused row would serve every
+        sequence that reads it."""
+        return ["hidden dropout"] if self.hidden_dropout > 0 else []
+
     def create_mcore_cudagraph_manager(self, config):
         """Register the mamba layer for cudagraphs."""
         assert self.config.cuda_graph_impl == "local"

@@ -109,7 +109,8 @@ class MegatronModule(torch.nn.Module):
     # attention module its gathered call, a custom hybrid layer the pack
     # (docs/developer/shared_prefix.md). A module that does sets it.
     supports_shared_prefix: bool = False
-    # Set by check_shared_prefix_support once this module has passed it.
+    # Whether the last `check_shared_prefix_support` call on this module, or on a module that
+    # holds it, passed.
     shared_prefix_support_checked: bool = False
 
     # def __init__(self, config: TransformerConfig, share_word_embeddings=True):

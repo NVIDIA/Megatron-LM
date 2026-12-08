@@ -4,9 +4,12 @@
 guard the SSM mixers apply to the causal_conv1d backward."""
 
 import os
+from collections.abc import Callable
 
 import torch
+import torch.nn.functional as F
 
+from megatron.core.shared_prefix import SharedPrefixFork
 from megatron.core.tensor_parallel.mappings import all_to_all
 from megatron.core.utils import is_causal_conv1d_min_version
 
@@ -60,22 +63,40 @@ def assert_causal_conv1d_deterministic(deterministic_mode):
     )
 
 
-def causal_conv1d_shared_prefix(conv, width, inputs, outputs, forks):
+def causal_conv1d_shared_prefix(
+    conv: Callable[[torch.Tensor], torch.Tensor],
+    width: int,
+    inputs: torch.Tensor,
+    outputs: torch.Tensor,
+    forks: tuple[SharedPrefixFork, ...],
+) -> torch.Tensor:
     """Redo each shared-prefix dependent's first conv outputs behind its prefix head's last inputs.
 
-    `inputs` and `outputs` are `[tokens, channels]`; `conv` takes `[batch, channels, length]`.
+    Args:
+        conv: The convolution, on `[batch, channels, length]`.
+        width: Width of the convolution kernel.
+        inputs: Inputs of the convolution, `[tokens, channels]`.
+        outputs: Its outputs with every segment behind zeros, `[tokens, channels]`.
+        forks: The forks of the pack, `SharedPrefixPlan.forks.by_head`.
+
+    Returns:
+        `outputs` with the first `width - 1` rows of every dependent segment redone.
     """
-    steps = torch.arange(width - 1, device=inputs.device)
+    reach = width - 1
     index, redone = [], []
-    for head, head_len, rows in forks:
-        own, context = rows[:, : steps.numel()], head + head_len - steps.numel() + steps
-        context = inputs[context.clamp(min=head)] * (context >= head)[:, None]
-        first = inputs[own.clamp(min=0)] * (own >= 0)[..., None]
-        window = torch.cat([context.expand(len(own), -1, -1), first], dim=1)
-        out = conv(window.transpose(1, 2).contiguous()).transpose(1, 2)[:, steps.numel() :]
+    for fork in forks:
+        end = fork.head_start + fork.head_len
+        context = inputs[max(end - reach, fork.head_start) : end]
+        if fork.head_len < reach:
+            # A head shorter than the reach has zeros before it, as the start of a sequence has.
+            context = F.pad(context, (0, 0, reach - fork.head_len, 0))
+        rows, real = fork.rows[:, :reach], fork.real[:, :reach, None]
+        first = inputs[rows] * real
+        window = torch.cat([context.expand(len(rows), -1, -1), first], dim=1)
+        out = conv(window.transpose(1, 2).contiguous()).transpose(1, 2)[:, reach:]
         # A row past a dependent's end rewrites its first row with the same value.
-        index.append(torch.where(own >= 0, own, own[:, :1]).flatten())
-        redone.append(torch.where((own >= 0)[..., None], out, out[:, :1].detach()).flatten(0, 1))
+        index.append(rows.flatten())
+        redone.append(torch.where(real, out, out[:, :1].detach()).flatten(0, 1))
     return outputs.index_copy(0, torch.cat(index), torch.cat(redone))
 
 
