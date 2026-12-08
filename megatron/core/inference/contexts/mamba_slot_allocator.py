@@ -14,6 +14,43 @@ if TYPE_CHECKING:
     from .dynamic_context import DynamicInferenceContext
 
 
+def _copy_slot_runs(dst: Tensor, dst_rows, src: Tensor, src_rows) -> None:
+    """`dst[:, dst_rows] = src[:, src_rows]` for row-index lists, without temporaries.
+
+    Rows whose source and destination indices both advance by one are copied as one slice,
+    so a commit makes no device allocation (fancy indexing gathers into a new tensor sized
+    by the row count) and launches one copy per run. Negative indices count from the end,
+    as in indexing.
+    """
+    dst_size, src_size = dst.shape[1], src.shape[1]
+    dst_rows = [row % dst_size for row in dst_rows]
+    src_rows = [row % src_size for row in src_rows]
+    start = 0
+    for end in range(1, len(dst_rows) + 1):
+        if (
+            end < len(dst_rows)
+            and dst_rows[end] == dst_rows[end - 1] + 1
+            and src_rows[end] == src_rows[end - 1] + 1
+        ):
+            continue
+        length = end - start
+        dst.narrow(1, dst_rows[start], length).copy_(src.narrow(1, src_rows[start], length))
+        start = end
+
+
+def _zero_slot_runs(states: Tensor, rows) -> None:
+    """`states[:, rows] = 0` for a row-index list, without temporaries: runs of consecutive
+    rows are zeroed as slices. Negative indices count from the end, as in indexing."""
+    size = states.shape[1]
+    rows = sorted({row % size for row in rows})
+    start = 0
+    for end in range(1, len(rows) + 1):
+        if end < len(rows) and rows[end] == rows[end - 1] + 1:
+            continue
+        states.narrow(1, rows[start], end - start).zero_()
+        start = end
+
+
 class MambaSlotCapacityError(RuntimeError):
     """Raised when the durable Mamba cache cannot satisfy an allocation."""
 
@@ -351,9 +388,7 @@ class MambaSlotAllocator:
         """
         if not slots:
             return
-        device = self.conv_states.device
-        slot_tensor = torch.tensor(slots, dtype=torch.int64, device=device)
-        # Lookup mamba indices from CPU bookkeeping, then move to GPU for state copy.
+        # Lookup mamba indices from CPU bookkeeping.
         req_tensor_cpu = torch.tensor(request_indices, dtype=torch.int64)
         mamba_indices = self.context.mamba_metadata.request_to_mamba_state_idx[
             req_tensor_cpu
@@ -368,10 +403,8 @@ class MambaSlotAllocator:
         replay = getattr(self.context, "mamba_replay", None)
         if replay is not None:
             replay.assert_rings_empty([m for m in mamba_indices if m >= 0])
-        mamba_idx_tensor = torch.tensor(mamba_indices, dtype=torch.int64, device=device)
-        # Fancy-indexed copy (2 kernel launches instead of 2E)
-        self.conv_states[:, slot_tensor] = self.context.mamba_conv_states[:, mamba_idx_tensor]
-        self.ssm_states[:, slot_tensor] = self.context.mamba_ssm_states[:, mamba_idx_tensor]
+        _copy_slot_runs(self.conv_states, slots, self.context.mamba_conv_states, mamba_indices)
+        _copy_slot_runs(self.ssm_states, slots, self.context.mamba_ssm_states, mamba_indices)
 
     def restore_to_live(self, request_idx: int, block_id: int) -> bool:
         """Copy all layers from cache slot to live request state.
