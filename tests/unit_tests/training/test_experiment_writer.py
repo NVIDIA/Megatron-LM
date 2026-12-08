@@ -213,9 +213,10 @@ def test_mlflow_metrics_are_chunked_and_flushed(run_config, tracking_sdks):
     client = mlflow.tracking.MlflowClient.return_value
     writer = ExperimentWriter(run_config)
     writer.log({f"metric{i}": float(i) for i in range(2500)}, 3)
-    sizes = [len(call.kwargs["metrics"]) for call in client.log_batch.call_args_list]
-    assert sizes == [1000, 1000, 500]
-    assert all(call.kwargs["synchronous"] is False for call in client.log_batch.call_args_list)
+    # The first log_batch call uploads config params at construction; only count metric batches.
+    metric_calls = [c for c in client.log_batch.call_args_list if "metrics" in c.kwargs]
+    assert [len(c.kwargs["metrics"]) for c in metric_calls] == [1000, 1000, 500]
+    assert all(c.kwargs["synchronous"] is False for c in metric_calls)
     writer.finish()
     mlflow.flush_async_logging.assert_called_once_with()
 
@@ -357,6 +358,7 @@ def test_runtime_service_is_optional_and_last_rank_only(
     monkeypatch.setitem(sys.modules, "wandb", wandb)
     monkeypatch.setattr(global_vars, "_GLOBAL_EXPERIMENT_WRITER", None)
     monkeypatch.setattr(global_vars, "safe_get_world_size", lambda: 2)
+    monkeypatch.setattr(global_vars, "safe_get_rank", lambda: rank)
     try:
         global_vars._set_experiment_writer(Namespace(rank=rank))
         assert wandb.init.call_count == int(wandb_enabled and rank == 1)
@@ -470,15 +472,25 @@ def test_backends_log_structured_config(monkeypatch, run_config, tracking_sdks, 
     try:
         expected = {
             "model": {"dtype": "torch.bfloat16", "options": "<BrokenText>", "layers": {"0": 32}},
-            "logger": {"log_interval": 17},
+            "logger": {
+                "log_interval": 17,
+                **{
+                    name: getattr(run_config.logger.resolved(), name)
+                    for name in run_config.logger._environment_defaults()
+                },
+            },
             "services": [{"enabled": True}],
         }
         assert writer.wandb.init.call_args.kwargs["config"] == expected
         tracking_sdks[1].Experiment.return_value.log_parameters.assert_called_once_with(expected)
+        env_default_params = {
+            f"logger.{name}" for name in run_config.logger._environment_defaults()
+        }
         params = {
             p.key: p.value
             for call in writer.mlflow.log_batch.call_args_list
             for p in call.kwargs.get("params", [])
+            if p.key not in env_default_params
         }
         assert params == {
             "model.dtype": "torch.bfloat16",

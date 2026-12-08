@@ -63,9 +63,10 @@ class ExperimentWriter:
         # Environment defaults are resolved here, on a copy, instead of being stored in cfg.
         logger_cfg = cfg.logger.resolved()
         config = serialize_config_for_logging(cfg)
-        config["logger"].update(
-            {name: getattr(logger_cfg, name) for name in cfg.logger._environment_defaults()}
-        )
+        if isinstance(config.get("logger"), dict):
+            config["logger"].update(
+                {name: getattr(logger_cfg, name) for name in cfg.logger._environment_defaults()}
+            )
         try:
             if logger_cfg.wandb_project:
                 if not logger_cfg.wandb_exp_name:
