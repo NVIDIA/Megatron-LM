@@ -185,7 +185,7 @@ handle the fields".
   called outside them runs only its own checks. These do not include the halo and
   batch-invariant mode.
 - On a shared-prefix pack, the forward of `GPTModel`, `HybridModel`, a stack, an attention
-  layer, an MTP block or an MTP layer that gets no `decoder_input` runs
+  layer, an MoE router, an MTP block or an MTP layer that gets no `decoder_input` runs
   `check_shared_prefix_support` on that module, until the check passes. After that the
   forward skips the check, also when a setting changes later. The forward does not check the
   hidden dropout of a layer that is put into a stack after the stack passed. A direct call
