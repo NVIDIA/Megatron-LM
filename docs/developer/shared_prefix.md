@@ -208,7 +208,7 @@ handle the fields".
   model port.
 - A shared-prefix pack and its flat pack sum in a different order. Their results agree to
   rounding, not bit for bit.
-- No test runs a model with pipeline parallelism above 1, dynamic context parallelism
-  (`local_cp_size`), fine-grained activation offloading or the HybridEP dispatcher. No test
-  runs a shared-prefix pack through a schedule plan (`GPTModel.build_schedule_plan`) or a pack
-  that is all padding.
+- No test runs a model with pipeline parallelism above 1, a `local_cp_size` that differs from
+  the context-parallel size of the model, fine-grained activation offloading or the HybridEP
+  dispatcher. No test runs a shared-prefix pack through a schedule plan
+  (`GPTModel.build_schedule_plan`) or a pack that is all padding.
