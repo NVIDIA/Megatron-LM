@@ -476,7 +476,7 @@ def test_deterministic_recipe_changes_only_determinism_settings(deterministic, b
 
 @pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
 def test_runner_dry_run_validates_recipe(name, world_size, launch_size, capsys):
-    from scripts import run_recipe
+    from examples.bridge.recipes import run_recipe
 
     launch_size(world_size)
     # The module docstring's launch line names the text forward step explicitly.

@@ -37,12 +37,11 @@ As in Bridge, each model comes from its Hugging Face config through
 the model weights. Nemotron 3.5 Lightning is built, like Bridge's, from the
 Nemotron 3 Nano config with two multi-token prediction depths added.
 
-MLM's scripts/run_recipe.py does not yet select the text forward step for these
-configs by default, so name it explicitly:
+Launch a recipe from the repository root with MLM's recipe runner:
 
     RECIPE=megatron.bridge.recipes.nemotron_3:nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config
-    python -m torch.distributed.run --nproc-per-node=8 scripts/run_recipe.py --recipe $RECIPE \\
-        --forward-step megatron.training.forward_steps.llm_step:forward_step
+    python -m torch.distributed.run --nproc-per-node=8 examples/bridge/recipes/run_recipe.py \\
+        --recipe $RECIPE --forward-step megatron.training.forward_steps.llm_step:forward_step
 
 The recipes keep Bridge's Hugging Face tokenizers, which load at startup from each
 repository's main branch (MLM's TokenizerConfig has no revision field). Where a
