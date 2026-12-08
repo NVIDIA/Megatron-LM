@@ -363,7 +363,7 @@ class SourceTests(unittest.TestCase):
 
     def test_ignored_package_shadow_is_rejected_with_real_git_index(self):
         """Ignored package initializers must not override a tracked conversion module."""
-        tracked = self.root / "megatron/bridge/conversion/model_bridge.py"
+        tracked = self.root / "megatron/bridge/models/conversion/model_bridge.py"
         tracked.parent.mkdir(parents=True)
         tracked.write_text("marker = 'selected'\n")
         (self.root / ".gitignore").write_text("__pycache__\n*.so\nlocal/\n")
@@ -373,7 +373,7 @@ class SourceTests(unittest.TestCase):
         shadow.parent.mkdir()
         shadow.write_text("marker = 'replacement'\n")
         with (self.root / ".git/info/exclude").open("a") as stream:
-            stream.write("megatron/bridge/conversion/model_bridge/\n")
+            stream.write("megatron/bridge/models/conversion/model_bridge/\n")
         self.assertEqual(
             SOURCE.git(self.root, "ls-files", "--others", "--exclude-standard", "--", "megatron"),
             "",
@@ -387,7 +387,7 @@ class SourceTests(unittest.TestCase):
 
     def test_ignored_directory_symlink_is_rejected_with_real_git_index(self):
         """An ignored directory symlink cannot supply an untracked package initializer."""
-        tracked = self.root / "megatron/bridge/conversion/model_bridge.py"
+        tracked = self.root / "megatron/bridge/models/conversion/model_bridge.py"
         tracked.parent.mkdir(parents=True)
         tracked.write_text("marker = 'selected'\n")
         (self.root / ".gitignore").write_text("local/\n")
