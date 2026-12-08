@@ -152,6 +152,27 @@ class TestFindCgChunkSize:
         )
         assert engine._find_cg_chunk_size(max_chunk_tokens=100) == 100
 
+    @pytest.mark.parametrize(
+        "num_speculative_tokens,cg_list,expected",
+        [
+            (3, [_get_cudagraph(128, 2, 6)], None),
+            (0, [_get_cudagraph(128, 2, 6)], 40),
+            (3, [_get_cudagraph(128, 2, 6), _get_cudagraph(128, 1, 7)], 40),
+        ],
+        ids=["mtp-prefill-slots-only", "no-mtp-spills-into-prefill-slot", "mtp-decode-slot-graph"],
+    )
+    def test_speculative_decodes_need_decode_slots(self, num_speculative_tokens, cg_list, expected):
+        # 7 decode requests of num_speculative_tokens + 1 tokens each, plus a 40-token chunk.
+        # With speculation a graph needs a decode slot per decode request: the (128, 2, 6) graph
+        # only fits the 8 requests by placing a decode request in its second prefill slot.
+        engine = _create_engine(
+            cg_list,
+            active_tok=7 * (num_speculative_tokens + 1),
+            num_decode=7,
+            num_speculative_tokens=num_speculative_tokens,
+        )
+        assert engine._find_cg_chunk_size(max_chunk_tokens=40) == expected
+
     def test_empty_cg_list_returns_none(self):
         engine = _create_engine([], active_tok=0)
         assert engine._find_cg_chunk_size(max_chunk_tokens=50) is None

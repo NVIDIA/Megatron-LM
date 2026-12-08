@@ -5202,7 +5202,7 @@ class TestDynamicContext:
         ctx.add_request(
             DynamicInferenceRequest(
                 request_id=100,
-                prompt_tokens=torch.arange(0, prefill_length, device='cuda'),
+                prompt_tokens=torch.arange(0, prefill_length, device="cuda"),
                 sampling_params=SamplingParams(num_tokens_to_generate=50),
             )
         )
