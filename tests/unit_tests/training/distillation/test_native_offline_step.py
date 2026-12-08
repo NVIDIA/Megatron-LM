@@ -310,9 +310,9 @@ def test_native_api_rejects_offline_vlm_before_launch(run_config, monkeypatch):
 def test_text_bridge_subclasses_are_accepted_by_native_offline_kd_and_recipe_runner(
     run_config, monkeypatch, base
 ):
+    from examples.bridge.recipes import run_recipe
     from megatron.training.distillation.native_config import validate_native_config
     from megatron.training.models import is_text_model_config
-    from examples.bridge.recipes import run_recipe
 
     class TextBridgeConfig(base):
         hf_model_text_only: bool = False
