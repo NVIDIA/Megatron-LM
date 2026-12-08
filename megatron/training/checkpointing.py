@@ -91,6 +91,7 @@ try:
     from megatron.core.transformer.fsdp_dtensor_checkpoint import (
         handle_experts_in_state_dict,
         handle_fp8_extra_state_case,
+        handle_grouped_expert_projections_in_state_dict,
         handle_mla_down_proj_in_state_dict,
         handle_mtp_in_state_dict,
         handle_swiglu_in_state_dict,
@@ -2066,6 +2067,7 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
     # layout used on disk. No-op for unfused models.
     apply(handle_mla_down_proj_in_state_dict)
     if config.num_moe_experts:
+        apply(handle_grouped_expert_projections_in_state_dict)
         state_dict['model'] = handle_experts_in_state_dict(
             state_dict['model'], config.num_moe_experts
         )
@@ -2763,6 +2765,7 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
     # MoE latent projection.
     _set_arg('moe_latent_size', force=True)
     _set_arg('moe_use_norm_before_up_proj', force=True)
+    _set_arg('moe_num_heads', force=True)
 
     # Tokenizer args.
     if checkpoint.use_tokenizer_model_from_checkpoint_args:

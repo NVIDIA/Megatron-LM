@@ -285,3 +285,45 @@ def test_marks_units_partially_recomputed_by_inner_checkpoints(
 
     collector = FsdpUnitCollector(fsdp_unit_modules)
     assert _partially_recomputed_unit_names(model, collector) == expected_units
+
+
+@pytest.mark.parametrize("recompute_moe", [False, True])
+def test_multi_head_latent_moe_collects_each_projection_unit(
+    process_group_collection, recompute_moe
+):
+    """MultiHeadLatentMoELayer exposes gate/up/down projections as independent FSDP units."""
+    recompute_kwargs = (
+        dict(recompute_granularity="selective", recompute_modules=["moe"]) if recompute_moe else {}
+    )
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_latent_size=32,
+        moe_num_heads=4,
+        moe_ffn_hidden_size=64,
+        moe_shared_expert_intermediate_size=64,
+        gated_linear_unit=True,
+        activation_func=torch.nn.functional.silu,
+        add_bias_linear=False,
+        gradient_accumulation_fusion=False,
+        attention_backend=AttnBackend.unfused,
+        **recompute_kwargs,
+    )
+    layer = TransformerLayer(
+        config=config,
+        submodules=get_gpt_layer_with_transformer_engine_spec(
+            num_experts=4, moe_grouped_gemm=True
+        ).submodules,
+        pg_collection=process_group_collection,
+        add_layer_offset=False,
+    )
+    moe = layer.mlp.moe_mlp
+    projections = [moe.gate_proj, moe.up_proj, moe.down_proj]
+    root = nn.Sequential(layer)
+    collector = FsdpUnitCollector()
+
+    assert collector.collect(root) == [*projections, layer, root]
+    assert all(not collector.is_partially_recomputed(proj) for proj in projections)
+    assert collector.is_partially_recomputed(layer) is recompute_moe

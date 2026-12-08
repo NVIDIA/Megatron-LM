@@ -1859,7 +1859,7 @@ def _get_parameter_groups(
             and policy.data_parallel_sharding_strategy != "no_shard"
         )
 
-    is_expert_parameter = lambda n, p: ".experts." in n
+    is_expert_parameter = lambda n, p: ".experts." in n or not getattr(p, "allreduce", True)
 
     # Step 1: Group the parameters according to their execution order and attributes.
     # FSDP unit module parameters are split into multiple parameter sub-groups.

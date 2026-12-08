@@ -211,6 +211,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # Importing experts at module load creates a cycle through pipeline schedules
         # and fsdp_dtensor_checkpoint, which then incorrectly marks MFSDP unavailable.
         from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
+        from megatron.core.transformer.moe.multi_head_latent_moe import GroupedExpertLinear
 
         log_single_rank(
             logger, logging.INFO, "Setting up FullyShardedDataParallelV2 with config %s", ddp_config
@@ -297,7 +298,11 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         with construction_context:
             collector = FsdpUnitCollector(fsdp_unit_modules)
             for submodule in collector.collect(module):
-                is_expert = isinstance(submodule, (TEGroupedMLP, SequentialMLP))
+                is_expert = (
+                    isinstance(submodule, (TEGroupedMLP, SequentialMLP))
+                    or getattr(submodule, "is_expert", False)
+                    or (isinstance(submodule, GroupedExpertLinear) and expert_dp_mesh is not None)
+                )
                 if config.init_model_with_meta_device:
                     _materialize_owned_meta_modules(submodule, device)
                 fully_shard(
@@ -441,7 +446,12 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 )
             if pg_collection.expt_dp is None:
                 raise ValueError("MFSDP v2 with EP requires an explicit expert-DP process group.")
-            if not any(isinstance(submodule, MoELayer) for submodule in module.modules()):
+            from megatron.core.transformer.moe.multi_head_latent_moe import MultiHeadLatentMoE
+
+            if not any(
+                isinstance(submodule, (MoELayer, MultiHeadLatentMoE))
+                for submodule in module.modules()
+            ):
                 raise ValueError("MFSDP v2 with EP requires MoE transformer layers.")
         if (
             ddp_config.outer_dp_sharding_strategy != "no_shard"
