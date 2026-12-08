@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/src/megatron/bridge/models/conversion/auto_bridge.py
+# KV-cache scale export adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/57a7082a072ab79f6ac58906426e64d309cdb42b/src/megatron/bridge/models/conversion/auto_bridge.py
 # Source license: Apache-2.0.
 
 from __future__ import annotations
@@ -61,6 +62,7 @@ from megatron.bridge.models.conversion.model_bridge import (
     MegatronModelBridge,
     MegatronWeightTuple,
     WeightConversionTask,
+    suppress_hf_passthrough,
 )
 from megatron.bridge.models.conversion.model_builder import build_distributed_models
 from megatron.bridge.models.conversion.utils import get_causal_lm_class_name_via_auto_map
@@ -1218,10 +1220,11 @@ class AutoBridge(Generic[MegatronModelT]):
         """Save a ModelOpt-quantized Megatron model as a quantized HuggingFace checkpoint.
 
         Quantized weights are packed with their scales (e.g. NVFP4 ``weight``, ``weight_scale``,
-        ``weight_scale_2`` and ``input_scale``), and ``config.json`` carries the
-        ``quantization_config`` that vLLM, SGLang and TensorRT-LLM read. Any quantization config
-        of the source checkpoint is replaced. Unlike :meth:`save_hf_pretrained`, which exports
-        fake-quantized BF16 weights with quantizer sidecars, this writes the deployment format.
+        ``weight_scale_2`` and ``input_scale``), KV-cache quantizers add the attention's
+        ``k_scale`` and ``v_scale``, and ``config.json`` carries the ``quantization_config`` that
+        vLLM, SGLang and TensorRT-LLM read. Any quantization config of the source checkpoint is
+        replaced. Unlike :meth:`save_hf_pretrained`, which exports fake-quantized BF16 weights
+        with quantizer sidecars, this writes the deployment format.
 
         Args:
             model: Megatron model instance or list of instances.
@@ -1234,7 +1237,7 @@ class AutoBridge(Generic[MegatronModelT]):
 
         Raises:
             NotImplementedError: If the bridge post-processes exported weights.
-            RuntimeError: If an enabled quantizer has no exported tensors (e.g. KV-cache quantizers).
+            RuntimeError: If an enabled quantizer has no exported tensors (e.g. output quantizers).
             ValueError: If projections that deployments fuse (e.g. ``q_proj`` / ``k_proj`` /
                 ``v_proj``) carry different per-tensor scales.
 
@@ -1245,6 +1248,7 @@ class AutoBridge(Generic[MegatronModelT]):
         # state: enabled weight quantizers -> this quantized checkpoint, folded weights -> BF16 with
         # quantizer sidecars.
         from megatron.bridge.models.conversion.modelopt_utils import (
+            _checkpoint_export_plan,
             _raise_distributed_errors,
             _world_group,
             check_exportable_quantizers,
@@ -1264,6 +1268,7 @@ class AutoBridge(Generic[MegatronModelT]):
         check_exportable_quantizers(model)
         if export_plan is None:
             export_plan = self.build_hf_modelopt_export_plan(model)
+        export_plan = _checkpoint_export_plan(export_plan)
         rank = dist.get_rank() if dist.is_initialized() else 0
         output_path = Path(path).resolve()
         # Rank 0 saves the artifacts; fail the other ranks too before the export collectives.
@@ -1504,106 +1509,143 @@ class AutoBridge(Generic[MegatronModelT]):
 
             generator = _filter_quant(generator)
 
-        # Check if the state source is SafeTensorsStateSource for streaming save.
-        if (
-            hasattr(self.hf_pretrained, "state")
-            and hasattr(self.hf_pretrained.state, "source")
-            and isinstance(self.hf_pretrained.state.source, SafeTensorsStateSource)
-        ):
-            source = self.hf_pretrained.state.source
-            model_config = getattr(model_instance, "config", None)
-            hf_config = getattr(self.hf_pretrained, "config", self.hf_pretrained)
-            mtp_disabled = (
-                _saved_config_disables_mtp(path)
-                or any(_config_disables_mtp(config) for config in (hf_config, model_config))
-                or _model_omits_mtp(model_config)
-            )
-            ignored_source_key_prefixes = (
-                _mtp_source_key_prefixes(source, hf_config, model_config) if mtp_disabled else ()
-            ) or None
-            declared_prefixes = getattr(
-                type(self._model_bridge), "HF_EXPORT_IGNORED_SOURCE_PREFIXES", ()
-            )
-            if not isinstance(declared_prefixes, tuple) or any(
-                not isinstance(prefix, str)
-                or not prefix
-                or not prefix.endswith(".")
-                or "*" in prefix
-                for prefix in declared_prefixes
+        # Coordinate post-generator export failures across ranks so a writer-only error
+        # does not leave non-writer ranks stranded on the trailing collective step.
+        save_error: Exception | None = None
+        try:
+            # Check if the state source is SafeTensorsStateSource for streaming save.
+            if (
+                hasattr(self.hf_pretrained, "state")
+                and hasattr(self.hf_pretrained.state, "source")
+                and isinstance(self.hf_pretrained.state.source, SafeTensorsStateSource)
             ):
-                raise ValueError(
-                    "HF_EXPORT_IGNORED_SOURCE_PREFIXES must contain nonempty module prefixes ending in '.'."
+                source = self.hf_pretrained.state.source
+                model_config = getattr(model_instance, "config", None)
+                hf_config = getattr(self.hf_pretrained, "config", self.hf_pretrained)
+                mtp_disabled = (
+                    _saved_config_disables_mtp(path)
+                    or any(_config_disables_mtp(config) for config in (hf_config, model_config))
+                    or _model_omits_mtp(model_config)
                 )
-            ignored_source_key_prefixes = (
-                tuple(dict.fromkeys((*(ignored_source_key_prefixes or ()), *declared_prefixes)))
-                or None
-            )
-            plain_export_suffixes = getattr(
-                type(bridge), "PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES", ("_scale_inv",)
-            )
-            if not isinstance(plain_export_suffixes, tuple) or any(
-                not isinstance(suffix, str) or not suffix for suffix in plain_export_suffixes
-            ):
-                raise ValueError(
-                    "PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES must contain nonempty strings."
+                ignored_source_key_prefixes = (
+                    _mtp_source_key_prefixes(source, hf_config, model_config)
+                    if mtp_disabled
+                    else ()
+                ) or None
+                declared_prefixes = getattr(
+                    type(self._model_bridge), "HF_EXPORT_IGNORED_SOURCE_PREFIXES", ()
                 )
-            ignored_source_key_suffixes = tuple(
-                dict.fromkeys(
-                    (plain_export_suffixes if weight_dtype is not None else ())
-                    + tuple(getattr(type(bridge), "DEQUANTIZED_SOURCE_KEY_SUFFIXES", ()))
+                if not isinstance(declared_prefixes, tuple) or any(
+                    not isinstance(prefix, str)
+                    or not prefix
+                    or not prefix.endswith(".")
+                    or "*" in prefix
+                    for prefix in declared_prefixes
+                ):
+                    raise ValueError(
+                        "HF_EXPORT_IGNORED_SOURCE_PREFIXES must contain nonempty module "
+                        "prefixes ending in '.'."
+                    )
+                ignored_source_key_prefixes = (
+                    tuple(dict.fromkeys((*(ignored_source_key_prefixes or ()), *declared_prefixes)))
+                    or None
                 )
-            )
-            saved_filenames = source.save_generator(
-                generator,
-                path,
-                strict=strict,
-                distributed_save=distributed_save,
-                save_every_n_ranks=save_every_n_ranks,
-                ignored_source_key_prefixes=ignored_source_key_prefixes,
-                ignored_source_key_suffixes=ignored_source_key_suffixes or None,
-            )
-        else:
-            # Config-only path: shard and write safetensors directly
-            import json
+                plain_export_suffixes = getattr(
+                    type(bridge), "PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES", ("_scale_inv",)
+                )
+                if not isinstance(plain_export_suffixes, tuple) or any(
+                    not isinstance(suffix, str) or not suffix for suffix in plain_export_suffixes
+                ):
+                    raise ValueError(
+                        "PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES must contain nonempty strings."
+                    )
+                ignored_source_key_suffixes = tuple(
+                    dict.fromkeys(
+                        (plain_export_suffixes if weight_dtype is not None else ())
+                        + tuple(getattr(type(bridge), "DEQUANTIZED_SOURCE_KEY_SUFFIXES", ()))
+                    )
+                )
+                registry = None
 
-            from huggingface_hub import split_torch_state_dict_into_shards
+                def export_if_missing_from_source(name: str) -> bool:
+                    # Saving asks only about names the stream has yielded, by which time the
+                    # bridge has its HF config, so its registry can be built on first use.
+                    nonlocal registry
+                    if registry is None:
+                        registry = bridge.mapping_registry()
+                    return registry.exports_if_missing_from_source(name)
 
-            # NOTE: Collects the full state dict into CPU memory before sharding.
-            # For very large models (>70B), this may require significant host RAM.
-            if rank == 0:
-                state_dict = {name: tensor.contiguous().cpu() for name, tensor in generator}
+                saved_filenames = source.save_generator(
+                    generator,
+                    path,
+                    strict=strict,
+                    distributed_save=distributed_save,
+                    save_every_n_ranks=save_every_n_ranks,
+                    ignored_source_key_prefixes=ignored_source_key_prefixes,
+                    ignored_source_key_suffixes=ignored_source_key_suffixes or None,
+                    export_if_missing_from_source=export_if_missing_from_source,
+                )
             else:
-                for _ in generator:
-                    pass
-                state_dict = None
+                # Config-only path: shard and write safetensors directly
+                import json
+
+                from huggingface_hub import split_torch_state_dict_into_shards
+
+                # NOTE: Collects the full state dict into CPU memory before sharding.
+                # For very large models (>70B), this may require significant host RAM.
+                if rank == 0:
+                    state_dict = {name: tensor.contiguous().cpu() for name, tensor in generator}
+                else:
+                    with suppress_hf_passthrough():
+                        for _ in generator:
+                            pass
+                    state_dict = None
+
+                if rank == 0:
+                    plan = split_torch_state_dict_into_shards(state_dict)
+                    safe_dir = Path(path)
+                    safe_dir.mkdir(parents=True, exist_ok=True)
+                    for filename, tensors in plan.filename_to_tensors.items():
+                        shard = {k: state_dict[k] for k in tensors}
+                        save_file(shard, safe_dir / filename)
+                        saved_filenames.add(filename)
+                    if plan.is_sharded:
+                        index = {"metadata": plan.metadata, "weight_map": plan.tensor_to_filename}
+                        with open(safe_dir / "model.safetensors.index.json", "w") as f:
+                            json.dump(index, f, indent=2)
+                        saved_filenames.add("model.safetensors.index.json")
 
             if rank == 0:
-                plan = split_torch_state_dict_into_shards(state_dict)
-                safe_dir = Path(path)
-                safe_dir.mkdir(parents=True, exist_ok=True)
-                for filename, tensors in plan.filename_to_tensors.items():
-                    shard = {k: state_dict[k] for k in tensors}
-                    save_file(shard, safe_dir / filename)
-                    saved_filenames.add(filename)
-                if plan.is_sharded:
-                    index = {"metadata": plan.metadata, "weight_map": plan.tensor_to_filename}
-                    with open(safe_dir / "model.safetensors.index.json", "w") as f:
-                        json.dump(index, f, indent=2)
-                    saved_filenames.add("model.safetensors.index.json")
+                for filename in previous_weight_files - saved_filenames:
+                    (output_path / filename).unlink(missing_ok=True)
 
-        if rank == 0:
-            for filename in previous_weight_files - saved_filenames:
-                (output_path / filename).unlink(missing_ok=True)
-
-        # Save the quantizer sidecars after the main generator is consumed (rank 0 only). A model
-        # without quantizers still removes stale ones, so they never describe other weights.
-        if rank == 0:
-            _save_modelopt_quantizer_sidecars(
-                output_path, quantizer_recipe or {}, quant_tensors or {}
-            )
+            # Save the quantizer sidecars after the main generator is consumed (rank 0 only). A
+            # model without quantizers still removes stale ones, so they never describe other
+            # weights.
+            if rank == 0:
+                _save_modelopt_quantizer_sidecars(
+                    output_path, quantizer_recipe or {}, quant_tensors or {}
+                )
+        except Exception as error:
+            save_error = error
 
         if is_distributed:
-            dist.barrier()
+            local_error_msg = (
+                f"Rank {rank}: {type(save_error).__name__}: {save_error}"
+                if save_error is not None
+                else None
+            )
+            gathered_errors: list[str | None] = [None] * dist.get_world_size()
+            dist.all_gather_object(gathered_errors, local_error_msg)
+            peer_errors = [err for err in gathered_errors if err is not None]
+            if peer_errors:
+                if save_error is not None:
+                    raise save_error
+                raise RuntimeError(
+                    "HF weight export failed on a peer rank: " + "; ".join(peer_errors)
+                )
+        elif save_error is not None:
+            raise save_error
 
     def save_megatron_model(
         self,

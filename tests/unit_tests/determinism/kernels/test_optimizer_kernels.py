@@ -7,6 +7,7 @@ whole trajectory even when the model kernels are deterministic.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -20,6 +21,7 @@ from megatron.core.optimizer import (
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
 from megatron.training.utils.common_utils import _get_param_data
@@ -49,6 +51,7 @@ class TestGradNormAndClip:
 
     @pytest.mark.parametrize("bf16", [False, True])
     @pytest.mark.parametrize("expert", [False, True])
+    @pytest.mark.single_rank
     def test_param_norm_uses_model_precision(self, run_config, bf16, expert):
         """Config-owned precision selects the same weights as the legacy norm path."""
         from megatron.training.utils import common_utils
@@ -103,6 +106,7 @@ class TestGradNormAndClip:
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.single_rank
 def test_tensor_metric_l2_replays(monkeypatch, dtype):
     """Replay TE's per-tensor norm outputs through the actual batched metric path."""
     if _fused_l2_norm_impl() is None:
@@ -129,6 +133,7 @@ def test_tensor_metric_l2_replays(monkeypatch, dtype):
 
 
 @pytest.mark.parametrize("rmsnorm_weight_decay_mult", [None, 0.0, 0.5, 1.0])
+@pytest.mark.single_rank
 def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
     """Replay params and moments with actual RMSNorm grouping and scheduled weight decay."""
     seeded()
@@ -200,6 +205,7 @@ def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
 
 
 @pytest.mark.parametrize("gradient_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.single_rank
 def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
     """Replay both owners, mixed dtypes and a skipped update with transfer overlap."""
     seeded()
@@ -247,6 +253,7 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
 
 
 @pytest.mark.parametrize("non_owner_has_main_param", [False, True])
+@pytest.mark.single_rank
 def test_sharded_param_norm_owner_selection_replays(non_owner_has_main_param):
     """Stale BF16 replicas must not change a norm sourced from owner FP32 masters."""
     owner = torch.nn.Parameter(torch.ones(257, device="cuda", dtype=torch.bfloat16))
@@ -281,6 +288,7 @@ def test_sharded_param_norm_owner_selection_replays(non_owner_has_main_param):
 
 
 @pytest.mark.parametrize("end_in_padding", [False, True], ids=["ends_in_row", "ends_in_padding"])
+@pytest.mark.single_rank
 def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     """The post-step input-embedding floor is bit-exact on a shard that splits rows.
 
@@ -303,27 +311,24 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     end = (full_master.numel() if end_in_padding else valid_numel) - row_width // 5
     shard = full_master.flatten()[start:end].clone()
 
-    embedding = torch.nn.Parameter(
-        torch.zeros_like(full_master, dtype=torch.bfloat16), requires_grad=False
-    )
-    optimizer = SimpleNamespace(
-        config=SimpleNamespace(embedding_min_norm=min_norm),
-        _word_embedding_params=[embedding],
-        _embedding_min_norm_stats=None,
-        model_param_gbuf_map={embedding: object()},
-        data_parallel_group=SimpleNamespace(rank=lambda: 0),
-        distributed_optimizer_instance_id=0,
-        _get_model_param_range_map=lambda _: {"param": SimpleNamespace(start=start, end=end)},
-    )
-    # A single data-parallel rank owns the whole shard, so the row-sum all-reduce is identity.
+    embedding = torch.nn.Parameter(torch.zeros_like(full_master, dtype=torch.bfloat16))
+    # Replay the local shard with an identity reduction across data-parallel ranks.
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        "megatron.core.optimizer.distrib_optimizer.tensor_parallel.gtp_local_pad_zero_count",
-        lambda *_: padding_rows * row_width,
+    embedding.is_word_embedding_parameter = True
+    embedding.is_gtp_weight_remat = True
+    embedding.group = Mock(spec=torch.distributed.ProcessGroup, rank=lambda: 1, size=lambda: 2)
+    embedding.pad_length = padding_rows
+    chunk = torch.nn.ParameterList([embedding])
+    chunk.config = SimpleNamespace(tensor_model_parallel_size=1, gtp_weight_remat_size=2)
+    plan = ParamNormPlan.build(
+        EmbeddingMinNormRecipe(min_norm),
+        [chunk],
+        [embedding],
+        local_range=lambda _: (start, end),
+        data_parallel_group=Mock(spec=torch.distributed.ProcessGroup, rank=lambda: 0),
+        report_metrics=True,
     )
-    optimizer._embedding_min_norm_states = DistributedOptimizer._build_embedding_min_norm_states(
-        optimizer
-    )
+    optimizer = SimpleNamespace(_param_norm_plan=plan)
 
     def fn(master):
         embedding.main_param = master.clone()
@@ -341,6 +346,8 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     )
     projected, stats = fn(shard)
     assert stats[0].item() == num_rows - 4  # Every nonzero row below the threshold.
+    # Row 2 has one positive element, so its projected value equals the target norm.
+    assert projected[2 * row_width + row_width // 2 - start].item() == 2 * min_norm
     unchanged = torch.zeros(num_rows + padding_rows, dtype=torch.bool, device="cuda")
     unchanged[[0, 1, 3, 4]] = True
     unchanged[num_rows:] = True

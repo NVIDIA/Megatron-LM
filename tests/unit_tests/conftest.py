@@ -45,6 +45,15 @@ def pytest_configure(config):
         config.pluginmanager.register(_SelectionOutput(Path(plan)))
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _skip_inference_cpu_affinity_check():
+    """Unit-test launchers do not bind CPUs, so skip the inference CPU affinity check."""
+    # A session-scoped patch, so tests' own monkeypatch fixtures keep their teardown order.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("megatron.core.inference.cpu_affinity._gpu_local_cpus", lambda: None)
+        yield
+
+
 def pytest_addoption(parser):
     """
     Additional command-line arguments passed to pytest.
@@ -214,6 +223,39 @@ def cleanup():
         except Exception:
             return
         torch.distributed.destroy_process_group()
+
+
+# The tests, by path under tests/unit_tests, whose NCCL groups are destroyed when they end: the
+# root files and the packages that create the most groups in their CI buckets. Elsewhere the
+# groups stay until the test process exits.
+DESTROY_NCCL_GROUPS_PATHS = frozenset(
+    {
+        "distributed",
+        "fusions",
+        "inference",
+        "optimizer",
+        "tensor_parallel",
+        "training",
+        "transformer",
+    }
+)
+
+
+def _destroys_nccl_groups(request):
+    parts = request.path.relative_to(Path(__file__).parent).parts
+    in_scope = len(parts) == 1 or parts[0] in DESTROY_NCCL_GROUPS_PATHS
+    return in_scope and not getattr(request.cls, "keep_nccl_process_groups", False)
+
+
+@pytest.fixture(autouse=True)
+def destroy_released_process_groups(request):
+    """For a test in DESTROY_NCCL_GROUPS_PATHS, destroy the NCCL groups it released
+    (Utils.destroy_nccl_process_groups) once it has ended, when nothing it built can still use
+    them."""
+    Utils.destroy_nccl_process_groups = _destroys_nccl_groups(request)
+    yield
+    Utils.destroy_released_process_groups()
+    Utils.destroy_nccl_process_groups = False
 
 
 @pytest.fixture(scope="function", autouse=True)
