@@ -91,8 +91,7 @@ tests/test_utils/recipes/ @NVIDIA/ci
 tests/unit_tests/run_ci_test.sh @NVIDIA/ci
 
 # API Backwards Compatibility Check
-scripts/check_api_backwards_compatibility.py @NVIDIA/ci
-scripts/README_API_COMPAT.md @NVIDIA/ci
+tools/check_api_backwards_compatibility.py @NVIDIA/ci
 .github/workflows/check_api_backwards_compatibility_workflow.yml @NVIDIA/ci
 docs/api-backwards-compatibility-check.md @NVIDIA/ci
 tests/unit_tests/test_api_backwards_compat_setup.py @NVIDIA/ci
