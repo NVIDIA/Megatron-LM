@@ -81,3 +81,85 @@ class TestRNGStateCheckpoint:
                 f"(tp={tp} pp={pp} cp={cp} ep={ep}) -- the shard key does not separate this rank "
                 f"from its peers on some parallel axis"
             )
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('dp_random_init', [False, True])
+def test_fsdp_rng_roundtrip_with_expert_parallelism(
+    tmp_path_dist_ckpt, monkeypatch, legacy, dp_random_init
+):
+    """Exercise DCP's flattened metadata and the actual tensors it populates on each rank."""
+    import torch.distributed.checkpoint as dcp
+
+    Utils.initialize_model_parallel(1, 1, context_parallel_size=2, expert_model_parallel_size=2)
+    try:
+        monkeypatch.setattr(
+            checkpointing,
+            'get_run_config',
+            lambda: SimpleNamespace(rng=SimpleNamespace(data_parallel_random_init=dp_random_init)),
+        )
+        dp = mpu.get_data_parallel_group()
+        dp_cp = mpu.get_data_parallel_group(with_context_parallel=True)
+        tp = mpu.get_tensor_model_parallel_group()
+        pp = mpu.get_pipeline_model_parallel_group()
+
+        def local_state():
+            return checkpointing.get_rng_state('fsdp_dtensor', tp, pp, dp_cp_group=dp_cp, dp_group=dp)
+
+        # Old pair keys contain at most one list entry for each DP rank across all CP
+        # and EP ranks. Use distinct CPU streams per DP rank to verify list selection.
+        cpu_seed = dp.rank() if legacy and dp_random_init else 0 if legacy else Utils.rank
+        torch.manual_seed(123 + cpu_seed)
+        tensor_parallel.model_parallel_cuda_manual_seed(123)
+        expected_cpu = torch.get_rng_state().clone()
+        expected = {
+            k: v.clone() for k, v in tensor_parallel.get_cuda_rng_tracker().get_states().items()
+        }
+        if legacy:
+            saved = {'(0, 0)': checkpointing.get_rng_state('torch', tp, pp, dp_cp, dp)}
+        else:
+            saved = local_state()
+            assert isinstance(next(iter(saved.values())), dict)
+        with TempNamedDir(tmp_path_dist_ckpt / 'fsdp_dp_cp_rng') as ckpt_dir:
+            dcp.save({'rng_state': saved}, checkpoint_id=ckpt_dir)
+            torch.manual_seed(987)
+            tensor_parallel.model_parallel_cuda_manual_seed(456)
+            metadata = dcp.FileSystemReader(ckpt_dir).read_metadata().state_dict_metadata
+            template = checkpointing._fsdp_rng_load_template(
+                local_state(), metadata, 0, 0, (1, 1, dp_cp.size()), dp.size() if dp_random_init else 1
+            )
+            assert template is not None
+            state = {'rng_state': template}
+            dcp.load(state, checkpoint_id=ckpt_dir)
+        restored = next(iter(state['rng_state'].values()))
+        if legacy:
+            restored = restored[dp.rank() if dp_random_init else 0]
+        else:
+            for name, rng in expected.items():
+                assert torch.equal(restored['rng_tracker_states'][name], rng), (Utils.rank, name)
+        assert torch.equal(restored['torch_rng_state'], expected_cpu)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_fsdp_rng_skips_resharded_grid():
+    state = {'(0, 0, 0)': {}}
+    metadata = {f'rng_state.(0, 0, {rank}).torch_rng_state': object() for rank in range(4)}
+    assert checkpointing._fsdp_rng_load_template(state, metadata, 0, 0, (1, 1, 2), 1) is None
+    legacy = {f'rng_state.(0, 0).{rank}.torch_rng_state': object() for rank in range(4)}
+    assert checkpointing._fsdp_rng_load_template(state, legacy, 0, 0, (1, 1, 8), 2) is None
+    # TP rank zero still exists in this run, but all ranks must skip the same stale grid.
+    assert checkpointing._fsdp_rng_load_template(state, legacy, 0, 0, (1, 2, 4), 4) is None
+
+
+@pytest.mark.parametrize('field', ['context_parallel_size', 'expert_model_parallel_size', 'world_size'])
+def test_fsdp_rng_checks_saved_topology(field):
+    current = SimpleNamespace(context_parallel_size=2, expert_model_parallel_size=2)
+    saved_args = SimpleNamespace(world_size=4)
+    saved_model = {'transformer': vars(current).copy()}
+    assert checkpointing._fsdp_rng_layout_matches(saved_model, saved_args, current, 4)
+    if field == 'world_size':
+        saved_args.world_size = 8
+    else:
+        saved_model['transformer'][field] = 1
+    assert not checkpointing._fsdp_rng_layout_matches(saved_model, saved_args, current, 4)

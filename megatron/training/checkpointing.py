@@ -632,7 +632,7 @@ def get_rng_state(
     dp_cp_group: Optional[torch.distributed.ProcessGroup] = None,
     dp_group: Optional[torch.distributed.ProcessGroup] = None,
     key_prefix: str = '',
-) -> Union[List[Dict[str, Any]], ShardedObject]:
+) -> Union[List[Dict[str, Any]], Dict[str, Any], ShardedObject]:
     """Collect rng state across data parallel ranks.
 
     dp_group threads the data-parallel group used for RNG gather/indexing.
@@ -648,6 +648,17 @@ def get_rng_state(
         'rng_tracker_states': tensor_parallel.get_cuda_rng_tracker().get_states(),
     }
 
+    dp_cp_group = (
+        dp_cp_group
+        if dp_cp_group is not None
+        else mpu.get_data_parallel_group(with_context_parallel=True)
+    )
+    dp_cp_rank = get_pg_rank(dp_cp_group)
+    if ckpt_format == 'fsdp_dtensor':
+        # Each worker has its own DCP key, including when expert ranks seed different
+        # streams inside one TP/PP group. No DP gather or redundant DP list is needed.
+        return {str((get_pg_rank(pp_group), get_pg_rank(tp_group), dp_cp_rank)): rng_state}
+
     dp_world_size = (
         get_pg_size(dp_group) if dp_group is not None else mpu.get_data_parallel_world_size()
     )
@@ -662,12 +673,6 @@ def get_rng_state(
     else:
         rng_state_list = [rng_state]
 
-    dp_cp_group = (
-        dp_cp_group
-        if dp_cp_group is not None
-        else mpu.get_data_parallel_group(with_context_parallel=True)
-    )
-    dp_cp_rank = get_pg_rank(dp_cp_group)
     if ckpt_format == 'torch_dist':
         pp_rank = get_pg_rank(pp_group)
         pp_size = get_pg_size(pp_group)
@@ -683,14 +688,55 @@ def get_rng_state(
             (pp_size, tp_size, dp_cp_size),
             (pp_rank, tp_rank, dp_cp_rank),
         )
-    elif ckpt_format == 'fsdp_dtensor':
-        # TODO: this key omits dp_cp, so dp_cp peers become replicas and restore each other's
-        # tracker streams. Fixing it also needs the matching lookup in load_checkpoint.
-        pp_rank = get_pg_rank(pp_group)
-        tp_rank = get_pg_rank(tp_group)
-        rng_state_list = {f'({pp_rank}, {tp_rank})': rng_state_list}
-
     return rng_state_list
+
+
+def _fsdp_rng_layout_matches(saved_model, saved_args, transformer, world_size):
+    """Check dimensions that can change rank-specific RNG streams at fixed TP and PP."""
+    if getattr(saved_args, 'world_size', world_size) != world_size:
+        return False
+    for name in (
+        'context_parallel_size', 'expert_model_parallel_size', 'expert_tensor_parallel_size',
+        'gtp_weight_remat_size', 'expert_gtp_weight_remat_size',
+    ):
+        saved_size = _checkpoint_model_arg(saved_model, name)
+        if saved_size is _MISSING_CONFIG_VALUE:
+            saved_size = getattr(saved_args, name, _MISSING_CONFIG_VALUE)
+        if saved_size is _MISSING_CONFIG_VALUE:
+            continue
+        current_size = getattr(transformer, name)
+        if name == 'expert_tensor_parallel_size':
+            saved_size = saved_size or transformer.tensor_model_parallel_size
+            current_size = current_size or transformer.tensor_model_parallel_size
+        if saved_size != current_size:
+            return False
+    return True
+
+
+def _fsdp_rng_load_template(rng_state, state_dict_metadata, pp_rank, tp_rank, grid_shape, legacy_dp_count):
+    """Select the saved key before DCP plans reads, including legacy two-axis checkpoints."""
+    saved_keys = {
+        name.split('.', 2)[1] for name in state_dict_metadata if name.startswith('rng_state.')
+    }
+    pp, tp, dp_cp = grid_shape
+    pairs = [(p, t) for p in range(pp) for t in range(tp)]
+    if saved_keys == {str((p, t, d)) for p, t in pairs for d in range(dp_cp)}:
+        return rng_state
+    if saved_keys == {str(pair) for pair in pairs}:
+        # Old FSDP checkpoints used one entry per TP/PP pair and optionally gathered
+        # one record per DP rank. DCP must read into distinct tensor storage per index.
+        key = str((pp_rank, tp_rank))
+        indices = {
+            k for k in state_dict_metadata if k.startswith('rng_state.') and k.endswith('.torch_rng_state')
+        }
+        if indices != {
+            f'rng_state.{pair}.{i}.torch_rng_state'
+            for pair in pairs for i in range(legacy_dp_count)
+        }:
+            return None
+        record = next(iter(rng_state.values()))
+        return {key: [copy.deepcopy(record) for _ in range(legacy_dp_count)]}
+    return None
 
 
 class CheckpointType(Enum):
@@ -3456,9 +3502,27 @@ def load_checkpoint(
                     data_iterator=None, ckpt_format=ckpt_format, force=True
                 )
             if load_rng:
-                gen_sd_rng_state = get_rng_state(
-                    load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
-                )
+                if tp_group is None:
+                    tp_group = mpu.get_tensor_model_parallel_group()
+                if pp_group is None:
+                    pp_group = mpu.get_pipeline_model_parallel_group()
+                if dp_cp_group is None:
+                    dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
+                if saved.save_rng and _fsdp_rng_layout_matches(
+                    checkpoint_model, ckpt_args, cfg.model.transformer, safe_get_world_size()
+                ):
+                    rng = get_rng_state(
+                        load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
+                    )
+                    dp_size = get_pg_size(dp_group) if dp_group is not None else mpu.get_data_parallel_world_size()
+                    gen_sd_rng_state = _fsdp_rng_load_template(
+                        rng, state_dict_metadata, get_pg_rank(pp_group), get_pg_rank(tp_group),
+                        (get_pg_size(pp_group), get_pg_size(tp_group), get_pg_size(dp_cp_group)),
+                        dp_size if cfg.rng.data_parallel_random_init else 1,
+                    )
+                if gen_sd_rng_state is None:
+                    ignore_rng_state = True
+                    print_rank_0('No matching RNG grid in the checkpoint; keeping initialized RNG states')
         if (
             restore_training_state
             and (not finetune or gpt_compat_load_optim)
@@ -3872,35 +3936,22 @@ def load_checkpoint(
             graph_safe_rng = tensor_parallel.is_graph_safe_cuda_rng_tracker(cuda_rng_tracker)
             if 'rng_state' in state_dict:
                 if load_format == 'fsdp_dtensor':
-                    # FSDP DTensor checkpoints store rng_state in a different format.
-                    tp_rank = (
-                        get_pg_rank(tp_group)
-                        if tp_group is not None
-                        else mpu.get_tensor_model_parallel_rank()
-                    )
-                    pp_rank = (
-                        get_pg_rank(pp_group)
-                        if pp_group is not None
-                        else mpu.get_pipeline_model_parallel_rank()
-                    )
-                    if f'({pp_rank}, {tp_rank})' in state_dict['rng_state']:
-                        rng_state = state_dict['rng_state'][f'({pp_rank}, {tp_rank})']
-                    else:
-                        print_rank_0('WARNING: RNG state not found for current TP/PP rank')
-                        rng_state = next(iter(state_dict['rng_state'].values()))
+                    # Only this rank's selected key was requested from DCP.
+                    rng_state = state_dict['rng_state'][next(iter(gen_sd_rng_state))]
                 else:
                     rng_state = state_dict['rng_state']
 
-                # access rng_state for data parallel rank
-                if cfg.rng.data_parallel_random_init:
-                    dp_rank = (
-                        get_pg_rank(dp_group)
-                        if dp_group is not None
-                        else mpu.get_data_parallel_rank()
-                    )
+                # Legacy and torch_dist entries hold a list of DP records. New FSDP
+                # entries already select the local worker through their three-axis key.
+                if isinstance(rng_state, list):
+                    dp_rank = 0
+                    if cfg.rng.data_parallel_random_init:
+                        dp_rank = (
+                            get_pg_rank(dp_group)
+                            if dp_group is not None
+                            else mpu.get_data_parallel_rank()
+                        )
                     rng_state = rng_state[dp_rank]
-                else:
-                    rng_state = rng_state[0]
                 random.setstate(rng_state['random_rng_state'])
                 np.random.set_state(rng_state['np_rng_state'])
                 torch.set_rng_state(rng_state['torch_rng_state'])
