@@ -160,8 +160,8 @@ forward of its own that calls `_run_core_attention` or `_checkpointed_attention_
 head counts and the softmax type at the context-parallel size of the batch; chunkwise
 context parallelism and a convolution state in the gated delta product mixer;
 `tokens_per_sample` on a pack that reaches an MoE router; a CUDA graph capture or warm-up
-pass; an inference context; a `decoder_input` with MTP; and a consumer that the table lists
-with "Every shared-prefix batch" or in the row "Consumers that do not handle the fields".
+pass; an inference context; a `decoder_input` with MTP; and a consumer in the row
+"Consumers that do not handle the fields".
 
 | Where | Refused |
 | --- | --- |
@@ -209,6 +209,8 @@ It needs `--rl-use-sequence-packing`.
 - `global_aux_loss` reduces over the data-parallel ranks. A bin without the fields takes its
   rows times the ranks as the token count of the step. A bin with the fields takes the
   tokens of the ranks. `check_share_prefixes_model` therefore refuses this loss at launch.
+- With the option, `actual_toks/s`, `packing_eff` and `avg_seq_len` of the training log count
+  stored tokens. A dependent segment counts without its head.
 
 ## Limits
 
@@ -260,7 +262,7 @@ It needs `--rl-use-sequence-packing`.
 - A shared-prefix pack and its flat pack sum in a different order. Their results agree to
   rounding, not bit for bit.
 - An MoE router behind a Mamba layer gets inputs that agree with the flat pack to rounding
-  only. A token with two nearly tied router scores can then go to another expert.
+  only. No test has a router behind a Mamba layer.
 - In a run with bf16 parameters at context-parallel size 2, the expert counts of an MoE router
   behind an attention layer differed from those of the flat pack. No test has a router behind
   an attention layer above context-parallel size 1.

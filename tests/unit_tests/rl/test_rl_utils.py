@@ -198,7 +198,8 @@ def test_setup_callback(
     )
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
     caplog.set_level("INFO", logger=training_setup.__name__)
-    # With shared prefixes a run that trains checks the model before it builds the inference model.
+    # With shared prefixes a run without --skip-train checks the model before it builds the
+    # inference model.
     monkeypatch.setattr(
         training_setup, "check_share_prefixes_model", lambda *a: calls.append(("check", a))
     )

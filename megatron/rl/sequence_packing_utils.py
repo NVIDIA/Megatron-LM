@@ -29,10 +29,12 @@ class PackingInfo:
     Attributes:
         bin_seq_indices: List where each element contains the global sequence indices in that bin
         seq_starts: Dict mapping bin index to list of start positions for each sequence in that bin
-        seq_lengths: List of all original sequence lengths (indexed by global sequence index)
+        seq_lengths: Stored length of each sequence (indexed by global sequence index): its length,
+            less the prompt tokens another sequence in its bin holds for it
         seq_to_bin_idx: List mapping each global sequence index to its bin index
         packing_algo: Algorithm used for distributing bins ('fifo' or 'round-robin')
-        seq_prefix: For a sequence whose prompt is held by another sequence in its bin
+        seq_prefix: For a sequence whose prompt another sequence in its bin holds: the global index
+            of that sequence and the number of prompt tokens it holds for this one
         seq_prefix_halo: Prompt tokens such a sequence still keeps (0 without prefix sharing)
     """
     bin_seq_indices: List[List[int]]
