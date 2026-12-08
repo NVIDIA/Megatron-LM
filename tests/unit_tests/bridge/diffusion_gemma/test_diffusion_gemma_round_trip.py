@@ -367,16 +367,18 @@ class TestDiffusionGemmaForwardMatchesHF:
                 assert output.logits.shape == hf_logits.shape, label
                 assert _relative_l2(hf_logits, output.logits) < 1e-2, label
                 assert _min_token_cosine(hf_logits, output.logits) > 0.9999, label
-                assert _relative_l2(encoder, output.encoder_last_hidden_state) < 1e-6, label
+                # The single pass runs the prompt rows through GEMMs of other shapes than encode().
+                assert _relative_l2(encoder, output.encoder_last_hidden_state) < 1e-2, label
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
 class TestDiffusionGemmaRecomputeGradients:
-    """Selective recompute outside core attention matches the gradients without recompute.
+    """Activation recompute matches the gradients without recompute.
 
-    Full and selective core_attn recompute are rejected when the config is finalized: their
-    backward replay of core attention would run without the decoder's encoder-K/V hooks, which
-    puts gradients off by O(1) and leaves the encoder K/V without any.
+    The single-pass forward passes the decoder everything as attention inputs, so full and
+    selective core_attn recompute replay it exactly. (Megatron Bridge's earlier two-pass forward
+    reached the encoder K/V through forward-only hooks, and those replays put gradients off by
+    O(1).)
 
     moe_act recompute gives bitwise-equal gradients. Whole-MoE recompute leaves the MoE's own
     gradients bitwise equal but moves the gradients before it at the rounding level: on H100,
@@ -389,10 +391,15 @@ class TestDiffusionGemmaRecomputeGradients:
 
     @pytest.mark.parametrize(
         ("recompute_modules", "flag", "max_relative_l2"),
-        [(["moe_act"], "activation_recompute", 0.0), (["moe"], "moe_layer_recompute", 1e-2)],
-        ids=["moe-act", "moe"],
+        [
+            (["moe_act"], "activation_recompute", 0.0),
+            (["moe"], "moe_layer_recompute", 1e-2),
+            (["core_attn"], "checkpoint_core_attention", 1e-2),
+            ("full", None, 1e-2),
+        ],
+        ids=["moe-act", "moe", "core-attn", "full"],
     )
-    def test_selective_recompute_outside_core_attention_keeps_gradients(
+    def test_recompute_keeps_gradients(
         self, tmp_path_dist_ckpt, recompute_modules, flag, max_relative_l2
     ):
         from megatron.bridge.models import AutoBridge
@@ -414,7 +421,9 @@ class TestDiffusionGemmaRecomputeGradients:
         ).reshape(1, decoder_ids.shape[1], vocab_size)
 
         grads = {}
-        with TempNamedDir(tmp_path_dist_ckpt / f"diffusion_gemma_recompute_{flag}") as hf_path:
+        with TempNamedDir(
+            tmp_path_dist_ckpt / f"diffusion_gemma_recompute_{flag or 'full'}"
+        ) as hf_path:
             if torch.distributed.get_rank() == 0:
                 _toy_model(torch.float32).save_pretrained(hf_path)
             torch.distributed.barrier()
@@ -426,13 +435,18 @@ class TestDiffusionGemmaRecomputeGradients:
                 model_config.attention_backend = AttnBackend.unfused
                 # Without a DDP wrapper, parameters have no main_grad for fused accumulation.
                 model_config.gradient_accumulation_fusion = False
-                if modules is not None:
+                if modules == "full":
+                    model_config.recompute_granularity = "full"
+                    model_config.recompute_method = "uniform"
+                    model_config.recompute_num_layers = 1
+                elif modules is not None:
                     model_config.recompute_granularity = "selective"
                     model_config.recompute_modules = modules
                 model = unwrap_model(bridge.get_model(model_config, wrap_with_ddp=False)[0])
                 model.train()
-                recomputes = any(getattr(module, flag, False) for module in model.modules())
-                assert recomputes == (modules is not None)
+                if flag is not None:
+                    recomputes = any(getattr(module, flag, False) for module in model.modules())
+                    assert recomputes == (modules is not None)
                 output = model(
                     input_ids=inputs["input_ids"],
                     decoder_input_ids=decoder_ids,

@@ -365,6 +365,18 @@ def test_decoder_attention_prepends_encoder_kv_with_window_and_restores_masks():
     assert not local._forward_pre_hooks and not global_core._forward_pre_hooks
 
 
+def test_decoder_attention_with_a_window_of_one_keeps_no_prompt_keys():
+    # forward() blocks every prompt key for a window of one (q - k < 1 leaves the query alone).
+    core = _Core(window=1, image_mask=True)
+    model = _bare_model(language_model=_LanguageModel(cores=[core]))
+    encoder_key = torch.arange(8, dtype=torch.float32).reshape(4, 1, 1, 2)
+    with model._decoder_attention([(encoder_key, encoder_key)], torch.ones(1, 4), canvas_length=1):
+        core(torch.zeros(1, 1, 1, 2), torch.zeros(1, 1, 1, 2), torch.zeros(1, 1, 1, 2))
+    call = core.calls[-1]
+    assert call["key"].shape[0] == 1
+    assert call["attention_mask"].shape == (1, 1, 1, 1)
+
+
 def test_decoder_attention_windows_only_sliding_layers_with_image_attention():
     # A sliding layer whose image attention is off sees all of the encoder K/V, as in Megatron Bridge.
     core = _Core(window=2, image_mask=False)
@@ -406,13 +418,17 @@ def test_decode_uses_encoder_offset_and_returns_batch_first_float_logits():
     assert torch.equal(logits, torch.full((2, 4, 3), 2.0))
 
 
-def test_forward_projects_only_target_positions_for_encoder_loss():
+def test_forward_runs_one_joint_pass_and_projects_target_positions_for_encoder_loss():
     vocab = 3
     weight = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [5.0, 5.0]])
     language_model = _LanguageModel(weight=weight)
+    language_model.rotary_pos_emb = lambda length: tuple(
+        sign * torch.arange(length, dtype=torch.float32)[:, None, None, None] for sign in (1, -1)
+    )
     model = _bare_model(
         language_model=language_model,
         tensor_model_parallel_size=1,
+        window_size=4,
         text_config=SimpleNamespace(vocab_size=vocab),
     )
     prompt = torch.tensor([[10, 11, 12]])
@@ -420,43 +436,88 @@ def test_forward_projects_only_target_positions_for_encoder_loss():
     target_mask = torch.tensor([[1, 0]])
     prompt_mask = torch.tensor([[0, 1, 1]])
     mm = torch.tensor([[0, 1, 0]])
-    clean_hidden = torch.arange(10, dtype=torch.float32).reshape(1, 5, 2)
-    encode_calls = []
-    decode_calls = []
+    noisy = torch.tensor([[7, 8]])
+    embed_calls, mask_calls, canvas_calls = [], [], []
 
-    def encode(**kwargs):
-        encode_calls.append(kwargs)
-        if kwargs.get("return_key_values"):
-            return DiffusionGemmaEncoderOutput(torch.zeros(1, 3, 2), key_values=["kv"])
-        return DiffusionGemmaEncoderOutput(clean_hidden)
+    def embed_inputs(ids, **kwargs):
+        embed_calls.append(ids)
+        return ids.T[..., None].float().expand(-1, -1, 2), ids
 
-    def decode(*args, **kwargs):
-        decode_calls.append((args, kwargs))
-        return torch.zeros(1, 2, vocab)
+    def encoder_blocked_mask(ids, mm_types, valid):
+        mask_calls.append((ids, mm_types, valid))
+        return torch.zeros(1, 1, ids.shape[1], ids.shape[1], dtype=torch.bool)
 
-    model.encode = encode
-    model.decode = decode
+    def decoder_embeddings(ids, logits, mask):
+        canvas_calls.append((ids, logits, mask))
+        return -ids.T[..., None].float().expand(-1, -1, 2)
+
+    model._embed_inputs = embed_inputs
+    model._encoder_blocked_mask = encoder_blocked_mask
+    model._decoder_embeddings = decoder_embeddings
     output = model(
         input_ids=prompt,
-        decoder_input_ids=torch.zeros(1, 2, dtype=torch.long),
+        decoder_input_ids=noisy,
         mm_token_type_ids=mm,
         encoder_attention_mask=prompt_mask,
         encoder_target_ids=target,
         encoder_target_mask=target_mask,
     )
 
-    assert torch.equal(encode_calls[0]["position_ids"], torch.tensor([[0, 1, 2]]))
-    assert decode_calls[0][1]["encoder_length"] == 3
-    assert torch.equal(encode_calls[1]["input_ids"], torch.tensor([[10, 11, 12, 1, 2]]))
-    assert torch.equal(encode_calls[1]["attention_mask"], torch.tensor([[0, 1, 1, 1, 0]]))
-    assert torch.equal(encode_calls[1]["mm_token_type_ids"], torch.tensor([[0, 1, 0, 0, 0]]))
-    selected = clean_hidden[:, 2:4]
-    logits = torch.matmul(selected, weight.T)[..., :vocab]
+    segment = torch.tensor([[10, 11, 12, 1, 2]])
+    assert len(embed_calls) == 1 and torch.equal(embed_calls[0], segment)
+    assert torch.equal(mask_calls[0][0], segment)
+    assert torch.equal(mask_calls[0][1], torch.tensor([[0, 1, 0, 0, 0]]))
+    assert torch.equal(mask_calls[0][2], torch.tensor([[False, True, True, True, False]]))
+    assert torch.equal(canvas_calls[0][0], noisy)
+
+    # One pass over [prompt ‖ clean ‖ noisy]; noisy rows reuse positions P..P+L-1.
+    assert len(language_model.decoder.calls) == 1
+    hidden_in, mask, rotary = language_model.decoder.calls[0]
+    assert torch.equal(hidden_in[:, 0, 0], torch.tensor([10.0, 11, 12, 1, 2, -7, -8]))
+    assert mask.shape == (1, 2, 7, 7)
+    assert torch.equal(mask[0, 1, 5], torch.tensor([True, False, False, True, True, False, False]))
+    assert torch.equal(rotary[0][:, 0, 0, 0], torch.tensor([0.0, 1, 2, 3, 4, 3, 4]))
+    assert torch.equal(rotary[1], -rotary[0])
+
+    hidden_out = hidden_in + 1
+    expected_logits = torch.matmul(hidden_out[5:], weight.T).transpose(0, 1)
+    assert torch.equal(output.logits, expected_logits)
+    clean_logits = torch.matmul(hidden_out[2:4], weight.T).transpose(0, 1)[..., :vocab]
     expected = F.cross_entropy(
-        logits.reshape(-1, vocab), torch.tensor([1, -100]), ignore_index=-100
+        clean_logits.reshape(-1, vocab), torch.tensor([1, -100]), ignore_index=-100
     )
     assert torch.allclose(output.encoder_loss, expected)
-    assert language_model.output_calls[-1][0] == (2, 1, 2)
+    assert torch.equal(output.encoder_last_hidden_state, hidden_out[:3].transpose(0, 1))
+    assert [call[0] for call in language_model.output_calls] == [(2, 1, 2), (2, 1, 2)]
+
+
+def test_forward_requires_an_integer_sliding_window():
+    model = _bare_model(window_size=(3, 0))
+    with pytest.raises(ValueError, match="integer sliding window"):
+        model(torch.ones(1, 1, dtype=torch.long), torch.ones(1, 1, dtype=torch.long))
+
+
+def test_forward_encoder_loss_is_zero_when_no_target_is_scored():
+    language_model = _LanguageModel(weight=torch.eye(3, 2))
+    language_model.rotary_pos_emb = lambda length: torch.zeros(length, 1, 1, 1)
+    model = _bare_model(
+        language_model=language_model,
+        tensor_model_parallel_size=1,
+        window_size=4,
+        text_config=SimpleNamespace(vocab_size=3),
+    )
+    model._embed_inputs = lambda ids, **kwargs: (torch.zeros(ids.shape[1], 1, 2), ids)
+    model._encoder_blocked_mask = lambda ids, mm, valid: torch.zeros(
+        1, 1, ids.shape[1], ids.shape[1], dtype=torch.bool
+    )
+    model._decoder_embeddings = lambda ids, logits, mask: torch.zeros(ids.shape[1], 1, 2)
+    output = model(
+        input_ids=torch.tensor([[10, 11]]),
+        decoder_input_ids=torch.tensor([[7]]),
+        encoder_target_ids=torch.tensor([[1, 2]]),
+        encoder_target_mask=torch.tensor([[0, 0]]),
+    )
+    assert output.encoder_loss.item() == 0.0
 
 
 def test_forward_requires_encoder_target_mask():

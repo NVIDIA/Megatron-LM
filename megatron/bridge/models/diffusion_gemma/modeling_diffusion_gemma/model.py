@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c436ee3a9a484643e40cc6814dcd1e531073ef/src/megatron/bridge/models/diffusion_gemma/modeling_diffusion_gemma.py
+# and https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/80fc68fa221d39099dcd4359751eceabe3778f68/src/megatron/bridge/models/diffusion_gemma/modeling_diffusion_gemma.py (single-pass forward)
 # Source license: Apache-2.0.
 
 """Megatron DiffusionGemma encoder/decoder model."""
@@ -25,6 +26,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from megatron.bridge.models.diffusion_gemma.joint_layout import (
+    joint_attention_mask,
+    joint_position_index,
+)
 from megatron.bridge.models.gemma.modules import Gemma3LanguageModelEmbedding
 from megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model import Gemma4VLModel
 from megatron.bridge.models.transformer_config import TransformerConfig
@@ -194,8 +199,16 @@ class DiffusionGemmaModel(Gemma4VLModel):
     def _compute_attention_mask(
         self, input_ids: torch.Tensor, mm_token_type_ids: Optional[torch.Tensor] = None
     ) -> Optional[torch.Tensor]:
+        return self._encoder_blocked_mask(input_ids, mm_token_type_ids, self._encoder_padding_mask)
+
+    def _encoder_blocked_mask(
+        self,
+        input_ids: torch.Tensor,
+        mm_token_type_ids: Optional[torch.Tensor],
+        padding: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """Encoder attention mask (``True`` = blocked) with padding keys removed."""
         blocked = super()._compute_attention_mask(input_ids, mm_token_type_ids=mm_token_type_ids)
-        padding = self._encoder_padding_mask
         if blocked is None or padding is None:
             return blocked
         valid = padding.to(device=blocked.device, dtype=torch.bool)
@@ -292,9 +305,9 @@ class DiffusionGemmaModel(Gemma4VLModel):
     def _decoder_attention(
         self, key_values, encoder_attention_mask: Optional[torch.Tensor], canvas_length: int
     ):
-        # These hooks exist only for the decoder's forward pass, so a backward replay of core
-        # attention would run without them. DiffusionGemmaTransformerConfig.finalize() therefore
-        # rejects full and selective core_attn recompute.
+        # These hooks exist only during this forward pass, so a backward replay of core attention
+        # would run without them: decode() is for inference. Training uses forward(), one pass that
+        # recompute replays exactly.
         hooks = []
         for index, layer in enumerate(self.language_model.decoder.layers):
             core = layer.self_attention.core_attention
@@ -319,11 +332,13 @@ class DiffusionGemmaModel(Gemma4VLModel):
                 query, key, value = _attention_qkv(args, call_kwargs)
                 prefix_key, prefix_value = encoder_key, encoder_value
                 prefix_mask = encoder_attention_mask
-                if is_local and window > 1 and prefix_key.shape[0] > window - 1:
-                    prefix_key = prefix_key[-(window - 1) :]
-                    prefix_value = prefix_value[-(window - 1) :]
+                if is_local and prefix_key.shape[0] > window - 1:
+                    # Keep the last window - 1 prompt keys (none for a window of one).
+                    start = prefix_key.shape[0] - (window - 1)
+                    prefix_key = prefix_key[start:]
+                    prefix_value = prefix_value[start:]
                     if prefix_mask is not None:
-                        prefix_mask = prefix_mask[:, -(window - 1) :]
+                        prefix_mask = prefix_mask[:, start:]
                 key = torch.cat((prefix_key, key), dim=0)
                 value = torch.cat((prefix_value, value), dim=0)
                 batch = query.shape[1]
@@ -397,83 +412,109 @@ class DiffusionGemmaModel(Gemma4VLModel):
         encoder_target_ids: Optional[torch.Tensor] = None,
         encoder_target_mask: Optional[torch.Tensor] = None,
     ) -> DiffusionGemmaBlockDiffusionOutput:
-        if position_ids is None:
-            position_ids = torch.arange(input_ids.shape[1], device=input_ids.device)[
-                None
-            ].expand_as(input_ids)
-        encoded = self.encode(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            pixel_values=pixel_values,
-            image_position_ids=image_position_ids,
-            mm_token_type_ids=mm_token_type_ids,
-            attention_mask=encoder_attention_mask,
-            return_key_values=True,
+        """Run the encoder and the denoising decoder as one pass over ``[prompt | clean | noisy]``.
+
+        Both roles share one layer stack. A per-layer-type attention mask and per-token RoPE
+        positions reproduce ``encode()`` followed by ``decode()`` (and, for the encoder loss,
+        ``encode()`` over the prompt and the clean canvas), and nothing crosses between the roles
+        except attention inputs. Activation recompute therefore replays the same function, and the
+        prompt is encoded once. ``position_ids`` is accepted for compatibility; the positions
+        follow the joint layout.
+        """
+        del position_ids
+        if encoder_target_ids is not None and encoder_target_mask is None:
+            raise ValueError("encoder_target_mask is required with encoder_target_ids")
+        window = self.config.window_size
+        if not isinstance(window, int):
+            raise ValueError(f"DiffusionGemma expects an integer sliding window, got {window!r}")
+        prompt_length = input_ids.shape[1]
+        canvas_length = decoder_input_ids.shape[1]
+        prompt_valid = (
+            torch.ones_like(input_ids, dtype=torch.bool)
+            if encoder_attention_mask is None
+            else encoder_attention_mask.to(device=input_ids.device, dtype=torch.bool)
         )
-        logits = self.decode(
-            decoder_input_ids,
-            encoded.key_values,
-            encoder_length=input_ids.shape[1],
-            encoder_attention_mask=encoder_attention_mask,
-            self_conditioning_logits=self_conditioning_logits,
-            self_conditioning_mask=self_conditioning_mask,
-        )
-        encoder_loss = None
+        segment_ids, segment_valid, segment_types = input_ids, prompt_valid, mm_token_type_ids
         if encoder_target_ids is not None:
-            if encoder_target_mask is None:
-                raise ValueError("encoder_target_mask is required with encoder_target_ids")
-            prompt_mask = encoder_attention_mask
-            if prompt_mask is None:
-                prompt_mask = torch.ones_like(input_ids)
-            clean_ids = torch.cat((input_ids, encoder_target_ids), dim=1)
-            clean_mask = torch.cat((prompt_mask, encoder_target_mask.to(prompt_mask.dtype)), dim=1)
-            clean_mm = None
+            segment_ids = torch.cat((input_ids, encoder_target_ids), dim=1)
+            target_valid = encoder_target_mask.to(device=prompt_valid.device, dtype=torch.bool)
+            segment_valid = torch.cat((prompt_valid, target_valid), dim=1)
             if mm_token_type_ids is not None:
-                clean_mm = torch.cat(
+                segment_types = torch.cat(
                     (mm_token_type_ids, torch.zeros_like(encoder_target_ids)), dim=1
                 )
-            clean_hidden = (
-                self.encode(
-                    input_ids=clean_ids,
-                    position_ids=torch.arange(clean_ids.shape[1], device=clean_ids.device)[
-                        None
-                    ].expand_as(clean_ids),
-                    attention_mask=clean_mask,
-                    pixel_values=pixel_values,
-                    image_position_ids=image_position_ids,
-                    mm_token_type_ids=clean_mm,
-                )
-                .last_hidden_state.transpose(0, 1)
-                .contiguous()
+        encoder_length = segment_ids.shape[1]
+
+        segment_embeds, _ = self._embed_inputs(
+            segment_ids, pixel_values=pixel_values, image_position_ids=image_position_ids
+        )
+        canvas_embeds = self._decoder_embeddings(
+            decoder_input_ids, self_conditioning_logits, self_conditioning_mask
+        )
+        hidden = torch.cat((segment_embeds, canvas_embeds), dim=0)  # [S, B, H]
+        encoder_blocked = self._encoder_blocked_mask(segment_ids, segment_types, segment_valid)
+        attention_mask = joint_attention_mask(encoder_blocked, prompt_valid, canvas_length, window)
+        rotary = self.language_model.rotary_pos_emb(
+            max(encoder_length, prompt_length + canvas_length)
+        )
+        index = joint_position_index(
+            encoder_length, prompt_length, canvas_length, device=hidden.device
+        )
+        if isinstance(rotary, tuple):
+            rotary = tuple(part.index_select(0, index) for part in rotary)
+        else:
+            rotary = rotary.index_select(0, index)
+
+        tp_group = self._tp_group()
+        if self.config.sequence_parallel:
+            hidden = scatter_to_sequence_parallel_region(hidden, group=tp_group)
+        hidden = self.language_model.decoder(
+            hidden_states=hidden, attention_mask=attention_mask, rotary_pos_emb=rotary
+        )
+        if self.config.sequence_parallel:
+            # Every consumer re-scatters its slice, so the full-sequence gradient is already reduced.
+            hidden = gather_from_sequence_parallel_region(
+                hidden, tensor_parallel_output_grad=False, group=tp_group
             )
+
+        canvas_hidden = hidden[encoder_length:]
+        if self.config.sequence_parallel:
+            canvas_hidden = scatter_to_sequence_parallel_region(canvas_hidden, group=tp_group)
+        weight = self.language_model.shared_embedding_or_output_weight()
+        logits, _ = self.language_model.output_layer(
+            canvas_hidden, weight=weight, runtime_gather_output=True
+        )
+        logits = logits.transpose(0, 1).float().contiguous()
+        encoder_loss = None
+        if encoder_target_ids is not None:
             # Only positions that predict target tokens contribute to the loss. Project just those
-            # hidden states: full-sequence vocabulary logits are O(prompt length x vocab) and dominate
-            # memory for long multimodal prompts.
-            prompt_length = input_ids.shape[1]
+            # hidden states: full-sequence vocabulary logits are O(prompt length x vocab) and
+            # dominate memory for long multimodal prompts.
             target_length = encoder_target_ids.shape[1]
-            clean_hidden = clean_hidden[prompt_length - 1 : prompt_length - 1 + target_length]
-            targets = encoder_target_ids.masked_fill(~encoder_target_mask.bool(), -100)
+            clean_hidden = hidden[prompt_length - 1 : prompt_length - 1 + target_length]
+            targets = encoder_target_ids.masked_fill(~target_valid, -100)
             tp_size = self.config.tensor_model_parallel_size
             if self.config.sequence_parallel and target_length % tp_size:
                 pad = tp_size - target_length % tp_size
                 clean_hidden = F.pad(clean_hidden, (0, 0, 0, 0, 0, pad))
                 targets = F.pad(targets, (0, pad), value=-100)
             if self.config.sequence_parallel:
-                clean_hidden = scatter_to_sequence_parallel_region(
-                    clean_hidden, group=self._tp_group()
-                )
-            weight = self.language_model.shared_embedding_or_output_weight()
+                clean_hidden = scatter_to_sequence_parallel_region(clean_hidden, group=tp_group)
             clean_logits, _ = self.language_model.output_layer(
                 clean_hidden, weight=weight, runtime_gather_output=True
             )
             vocab_size = self.config.text_config.vocab_size
             clean_logits = clean_logits.transpose(0, 1)[..., :vocab_size].float()
+            # Mean over the scored targets; zero, not NaN, when a microbatch scores none.
             encoder_loss = F.cross_entropy(
-                clean_logits.reshape(-1, vocab_size), targets.reshape(-1), ignore_index=-100
-            )
+                clean_logits.reshape(-1, vocab_size),
+                targets.reshape(-1),
+                ignore_index=-100,
+                reduction="sum",
+            ) / (targets != -100).sum().clamp(min=1)
         return DiffusionGemmaBlockDiffusionOutput(
             logits=logits,
-            encoder_last_hidden_state=encoded.last_hidden_state,
+            encoder_last_hidden_state=hidden[:prompt_length].transpose(0, 1).contiguous(),
             encoder_loss=encoder_loss,
         )
 
