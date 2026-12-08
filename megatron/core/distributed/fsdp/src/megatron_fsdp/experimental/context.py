@@ -132,7 +132,7 @@ class FsdpContext:
         # currently affects only reduction.
         self.inner_reduction_stream = torch.cuda.Stream(device)
         self.allgather_stream = (
-            torch.cuda.Stream(device)
+            torch.cuda.Stream(device, priority=-1)
             if overlap_allgather_reduction
             else self.inner_reduction_stream
         )

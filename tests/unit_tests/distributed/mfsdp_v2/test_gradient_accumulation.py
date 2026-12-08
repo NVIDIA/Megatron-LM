@@ -526,3 +526,39 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
     model(x.fill_(64)).sum().backward()
     actual = model.weight.grad.to_local()
     torch.testing.assert_close(actual, torch.full_like(actual, 49952), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("grad_comm_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("set_to_none", [False, True])
+def test_sharded_accumulation_scales_each_contribution_once(
+    distributed_setup, grad_comm_dtype, set_to_none
+):
+    """Two reduced microbatches and a reused optimizer buffer retain the expected scale."""
+    setup = distributed_setup
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    model = nn.Linear(
+        1, setup.world_size * 8, bias=False, device=setup.device, dtype=torch.bfloat16
+    )
+    context = FsdpContext(device=setup.device)
+    with fully_shard_context(context):
+        fully_shard(
+            model,
+            mesh,
+            _default_placements(),
+            grad_scale=0.25,
+            mixed_precision_policy=MixedPrecisionPolicy(
+                main_grads_dtype=torch.float32, grad_comm_dtype=grad_comm_dtype
+            ),
+        )
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    for _ in range(2):
+        optimizer.zero_grad(set_to_none=set_to_none)
+        with context.finalize_gradients(GradientFinalizationMode.REDUCE_INNER_ONLY):
+            x = torch.full((1, 1), setup.rank + 1, device=setup.device, dtype=torch.bfloat16)
+            model(x).sum().backward()
+        model(x + 2).sum().backward()
+        context.finish_grad_sync()
+        actual = model.weight.grad.to_local()
+        expected = (setup.world_size + 3) * 0.25
+        torch.testing.assert_close(actual, torch.full_like(actual, expected), rtol=0, atol=0)
+        optimizer.step()

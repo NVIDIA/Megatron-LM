@@ -494,6 +494,8 @@ def test_communication_stream_assignment(
     ) == overlap_outer_communication
     if overlap_outer_communication:
         assert context.outer_reduction_stream != context.allgather_stream
+    if overlap_allgather_reduction:
+        assert context.allgather_stream.priority < context.inner_reduction_stream.priority
 
 
 def test_delayed_wgrad_requires_explicit_grad_wait(distributed_setup):
