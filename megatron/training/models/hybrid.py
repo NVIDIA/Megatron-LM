@@ -124,9 +124,9 @@ class HybridModelConfig(ModelConfig):
             super().__setattr__(name, value)
 
     def validate(self) -> None:
-        """Check the ModelOpt transformations against the transformer implementation."""
+        """Check the ModelOpt transformations against the transformer config."""
         if self.transformations is not None:
-            self.transformations.validate(self.transformer.transformer_impl)
+            self.transformations.validate(self.transformer)
 
     def finalize(self) -> None:
         """Finalize nested model settings before the run derives optimizer precision."""

@@ -51,8 +51,7 @@ def main(argv: list[str] | None = None) -> None:
     from megatron.training.api import pretrain
     from megatron.training.config import PretrainConfigContainer
     from megatron.training.config.utils import apply_config_overrides
-    from megatron.training.models.gpt import GPTModelConfig
-    from megatron.training.models.hybrid import HybridModelConfig
+    from megatron.training.models import is_text_model_config
 
     config = _load_callable(options.recipe)()
     if not isinstance(config, PretrainConfigContainer):
@@ -60,10 +59,7 @@ def main(argv: list[str] | None = None) -> None:
     apply_config_overrides(config, options.overrides)
     step = options.forward_step
     if step is None:
-        # Temporary default: exact GPT/Hybrid configs use the text step; all others
-        # use the VLM step. VLM configs inherit from HybridModelConfig, so isinstance
-        # would select the wrong step. Expand this logic as recipes and steps are added.
-        if type(config.model) in (GPTModelConfig, HybridModelConfig):
+        if is_text_model_config(config.model):
             module = "offline_kd_step" if config.offline_distillation is not None else "llm_step"
             step = f"megatron.training.forward_steps.{module}:forward_step"
         else:

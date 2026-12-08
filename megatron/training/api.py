@@ -10,6 +10,7 @@ from megatron.training.callbacks import Callback, CallbackManager
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.datasets.providers import build_gpt_datasets
 from megatron.training.global_vars import set_run_config
+from megatron.training.models import is_text_model_config
 from megatron.training.models.gpt import GPTModelConfig
 from megatron.training.models.hybrid import HybridModelConfig
 from megatron.training.training import pretrain as pretrain_loop
@@ -68,8 +69,14 @@ def pretrain(
                 "distillation. Supply a custom distillation-aware forward step."
             )
         if offline is not None:
-            if type(config.model) not in (GPTModelConfig, HybridModelConfig) or step is vlm_step:
+            if not is_text_model_config(config.model) or step is vlm_step:
                 raise ValueError("Native offline KD supports text GPT/Hybrid models, not VLMs")
+    try:
+        from megatron.post_training.utils import ensure_modelopt_transformations
+    except ImportError:
+        ensure_modelopt_transformations = None
+    if ensure_modelopt_transformations is not None:
+        ensure_modelopt_transformations(config.model, config.checkpoint)
     config.validate()
     if offline is not None and (
         step is llm_step or (step is offline_kd_step and not has_bound_loss)

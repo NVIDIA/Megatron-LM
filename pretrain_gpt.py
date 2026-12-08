@@ -389,7 +389,7 @@ if __name__ == "__main__":
     full_config = pretrain_cfg_container_from_args(
         args, model_cfg, data_cfg=gpt_data_config_from_args(args)
     )
-    if has_nvidia_modelopt and should_use_modelopt_config(args):
+    if has_nvidia_modelopt and should_use_modelopt_config(args, checkpoint=full_config.checkpoint):
         apply_modelopt_model_config(full_config.model, args)
         full_config.distillation = distillation_config_from_args(args, full_config.model)
     set_run_config(full_config)

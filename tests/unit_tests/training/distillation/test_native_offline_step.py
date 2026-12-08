@@ -283,7 +283,7 @@ def test_native_api_keeps_online_kd_rejection(run_config):
 
 def test_native_api_rejects_offline_vlm_before_launch(run_config, monkeypatch):
     class VLMConfig(HybridModelConfig):
-        pass
+        vision_config: object = None
 
     run_config.model = VLMConfig(transformer=run_config.model.transformer, vocab_size=128)
     run_config.offline_distillation = OfflineDistillationConfig(
@@ -295,6 +295,109 @@ def test_native_api_rejects_offline_vlm_before_launch(run_config, monkeypatch):
     with pytest.raises(ValueError, match="not VLMs"):
         api.pretrain(run_config, offline_kd_step.forward_step)
     loop.assert_not_called()
+
+
+@pytest.mark.parametrize("base", [GPTModelConfig, HybridModelConfig])
+def test_text_bridge_subclasses_are_accepted_by_native_offline_kd_and_recipe_runner(
+    run_config, monkeypatch, base
+):
+    from megatron.training.distillation.native_config import validate_native_config
+    from megatron.training.models import is_text_model_config
+    from scripts import run_recipe
+
+    class TextBridgeConfig(base):
+        hf_model_text_only: bool = False
+
+    class VLMBridgeConfig(base):
+        freeze_vision_model: bool = False
+
+    cfg = run_config
+    cfg.model = TextBridgeConfig(transformer=cfg.model.transformer, vocab_size=128)
+    cfg.model.transformer.max_seq_length_per_sample = 16
+    cfg.offline_distillation = OfflineDistillationConfig(
+        student_load=LogitsLoadConfig(directory="cache", inputs=True)
+    )
+    cfg.data.dataset = None
+    assert is_text_model_config(cfg.model)
+    validate_native_config(cfg)
+
+    monkeypatch.setattr(cfg, "validate", lambda: None)
+    monkeypatch.setattr(api, "set_run_config", lambda config: None)
+    loop = MagicMock()
+    monkeypatch.setattr(api, "pretrain_loop", loop)
+    monkeypatch.setattr(offline_kd_step, "build_loss_func", lambda config: object())
+    api.pretrain(cfg, llm_step.forward_step)
+    assert loop.call_args.args[3].func is offline_kd_step.forward_step
+
+    loaded = []
+
+    def load(path):
+        loaded.append(path)
+        return (lambda: cfg) if path == "test:recipe" else offline_kd_step.forward_step
+
+    monkeypatch.setattr(run_recipe, "_load_callable", load)
+    pretrain = MagicMock()
+    monkeypatch.setattr(api, "pretrain", pretrain)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    run_recipe.main(["--recipe", "test:recipe"])
+    assert loaded == ["test:recipe", "megatron.training.forward_steps.offline_kd_step:forward_step"]
+
+    vlm_model = VLMBridgeConfig(transformer=cfg.model.transformer, vocab_size=128)
+    assert not is_text_model_config(vlm_model)
+    cfg.model = vlm_model
+    with pytest.raises(ValueError, match="GPTModelConfig or HybridModelConfig"):
+        validate_native_config(cfg)
+
+
+def test_native_api_auto_enables_modelopt_transformations_before_validate(run_config, monkeypatch):
+    import sys
+    import types
+
+    from megatron.training.models import ModelTransformConfig
+
+    cfg = run_config
+    cfg.data.dataset = _dataset_config()
+    cfg.checkpoint.pretrained_checkpoint = "/ptq"
+    assert cfg.model.transformations is None
+
+    events = []
+
+    def fake_ensure(model_config, checkpoint):
+        events.append("ensure")
+        if model_config.transformations is None and checkpoint.pretrained_checkpoint == "/ptq":
+            model_config.transformations = ModelTransformConfig()
+            return True
+        return False
+
+    fake_utils = types.ModuleType("megatron.post_training.utils")
+    fake_utils.ensure_modelopt_transformations = fake_ensure
+    monkeypatch.setitem(sys.modules, "megatron.post_training.utils", fake_utils)
+    monkeypatch.setattr(cfg, "validate", lambda: events.append("validate"))
+    monkeypatch.setattr(api, "set_run_config", lambda config: None)
+    loop = MagicMock()
+    monkeypatch.setattr(api, "pretrain_loop", loop)
+
+    api.pretrain(cfg, llm_step.forward_step)
+    assert events == ["ensure", "validate"]
+    assert cfg.model.transformations == ModelTransformConfig()
+
+    # An explicit ModelTransformConfig from the recipe is preserved.
+    explicit = ModelTransformConfig(lsq_scale_lr=1e-4)
+    cfg.model.transformations = explicit
+    events.clear()
+    api.pretrain(cfg, llm_step.forward_step)
+    assert events == ["ensure", "validate"]
+    assert cfg.model.transformations is explicit
+
+    # Without modelopt installed, a normal checkpoint path leaves transformations unset cleanly.
+    monkeypatch.delitem(sys.modules, "megatron.post_training.utils")
+    cfg.model.transformations = None
+    cfg.checkpoint.pretrained_checkpoint = None
+    cfg.checkpoint.load = "/plain_ckpt"
+    events.clear()
+    api.pretrain(cfg, llm_step.forward_step)
+    assert events == ["validate"]
+    assert cfg.model.transformations is None
 
 
 def test_teacher_validation_skips_tp0_capture_and_handles_missing_dataset(run_config, monkeypatch):

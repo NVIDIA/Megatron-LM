@@ -22,10 +22,9 @@ def validate_native_config(cfg: Any) -> None:
     if not (saving or loading):
         return
 
-    from megatron.training.models.gpt import GPTModelConfig
-    from megatron.training.models.hybrid import HybridModelConfig
+    from megatron.training.models import is_text_model_config
 
-    if type(cfg.model) not in (GPTModelConfig, HybridModelConfig):
+    if not is_text_model_config(cfg.model):
         raise ValueError("Offline KD V3 requires a text GPTModelConfig or HybridModelConfig")
     transformer, dataset = cfg.model.transformer, cfg.data.dataset
     if transformer.sequence_packing_scheduler or transformer.dynamic_context_parallel:

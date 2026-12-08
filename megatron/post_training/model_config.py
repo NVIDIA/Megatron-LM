@@ -209,22 +209,8 @@ def apply_modelopt_model_config(
     """
     if args.spec is not None:
         raise ValueError("ModelOpt integration does not support custom args.spec.")
-    if args.pipeline_model_parallel_size > 1 and args.virtual_pipeline_model_parallel_size is not None:
-        raise ValueError("ModelOpt integration does not currently support virtual pipeline parallel.")
     _check_model_type(model_config, args)
 
-    original_num_layers = None
-    if not isinstance(model_config, HybridModelConfig) and getattr(
-        args, "export_offline_model", False
-    ):
-        transformer_config = model_config.transformer
-        # Record the original num_layers. This is needed for _set_default_aux_hidden_state_layers
-        original_num_layers = transformer_config.num_layers
-        # Set num_layers to 0 for base model in offline mode
-        transformer_config.num_layers = 0
-        # SP is not used for offline
-        # TODO: DSR1 MTP may require SP
-        transformer_config.sequence_parallel = False
     qad_train_target = getattr(args, 'qad_train_target', None)
     if getattr(args, "freeze_base_for_mtp", False):
         if qad_train_target not in (None, 'mtp'):
@@ -233,15 +219,28 @@ def apply_modelopt_model_config(
                 f"conflicts with --qad-train-target {qad_train_target}"
             )
         qad_train_target = 'mtp'
-    model_config.transformations = ModelTransformConfig(
+    is_offline = not isinstance(model_config, HybridModelConfig) and getattr(
+        args, "export_offline_model", False
+    )
+    transforms = ModelTransformConfig(
         default_te_spec=getattr(args, "export_default_te_spec", False),
         force_local_attention=getattr(args, "export_force_local_attention", False),
         real_quant_cfg=getattr(args, "export_real_quant_cfg", "None"),
         moe_grouped_gemm=not disable_moe_grouped_gemm,
         qad_train_target=qad_train_target,
         lsq_scale_lr=getattr(args, "lsq_scale_lr", None),
-        original_num_layers=original_num_layers,
+        original_num_layers=model_config.transformer.num_layers if is_offline else None,
     )
+    transforms.validate(model_config.transformer)
+    if is_offline:
+        transformer_config = model_config.transformer
+        # Set num_layers to 0 for base model in offline mode; original_num_layers above
+        # preserves the layer count for _set_default_aux_hidden_state_layers.
+        transformer_config.num_layers = 0
+        # SP is not used for offline
+        # TODO: DSR1 MTP may require SP
+        transformer_config.sequence_parallel = False
+    model_config.transformations = transforms
     return model_config
 
 
