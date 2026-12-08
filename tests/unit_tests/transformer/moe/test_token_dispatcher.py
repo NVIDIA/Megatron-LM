@@ -787,6 +787,7 @@ def _ncclep_manager_stub(**config_overrides):
     manager._recv_capacity_override = None
     manager._bootstrapped = False
     manager._is_thd = False
+    manager.micro_batch_size = None
     cfg = dict(
         moe_ncclep_zero_copy=False,
         fp8=None,
@@ -845,7 +846,8 @@ def test_ncclep_padding_mask_marks_routes_invalid(routing_mode):
 @pytest.mark.parametrize(
     "is_thd,num_local_tokens,config_overrides,expected",
     [
-        # BSHD: the first dispatch's count, rounded up to the HT chunk.
+        # BSHD without a known micro batch size: the first dispatch's count, rounded up to the HT
+        # chunk.
         (False, 100, dict(max_seq_length_per_sample=4096), 128),
         # THD: max_seqlen_per_dp_cp_rank wins over max_seq_length_per_sample; SP slice.
         (
@@ -904,6 +906,90 @@ def test_ncclep_bootstrap_token_bound(
     assert bootstrap_kwargs["max_tokens_per_rank"] == expected
 
 
+@pytest.mark.parametrize(
+    "micro_batch_size,config_overrides,expected",
+    [
+        # Sequence length 4096 at micro batch 2: a later, longer microbatch still fits.
+        (2, dict(max_seq_length_per_sample=4096), 8192),
+        # Split over CP and the sequence-parallel TP slice, rounded up per sequence.
+        (
+            2,
+            dict(
+                max_seq_length_per_sample=4100,
+                context_parallel_size=2,
+                tensor_model_parallel_size=2,
+                sequence_parallel=True,
+            ),
+            2112,  # 2 x ceil(4100 / 4) = 2050, rounded up to the HT chunk
+        ),
+        # Without max_seq_length_per_sample: the first dispatch's count, as before.
+        (2, dict(), 128),
+    ],
+)
+def test_ncclep_bshd_bound_comes_from_max_seq_length_per_sample(
+    monkeypatch, micro_batch_size, config_overrides, expected
+):
+    bootstrap_kwargs = {}
+    monkeypatch.setattr(token_dispatcher, "is_nccl_ep_bootstrapped", lambda: False)
+    monkeypatch.setattr(
+        token_dispatcher,
+        "ensure_nccl_ep_bootstrapped",
+        lambda *args, **kwargs: bootstrap_kwargs.update(kwargs),
+    )
+    manager = _ncclep_manager_stub(**config_overrides)
+    manager.num_local_tokens = 100
+    manager.micro_batch_size = micro_batch_size
+
+    manager._ensure_bootstrap()
+
+    assert manager._max_tokens_per_rank == expected
+    assert bootstrap_kwargs["max_tokens_per_rank"] == expected
+
+
+def test_ncclep_bshd_fixed_length_bound_equals_the_first_microbatch(monkeypatch):
+    """With max_seq_length_per_sample equal to the run's sequence length, as the training config
+    sets it for fixed-length data, the bound is the first microbatch's own count."""
+    monkeypatch.setattr(token_dispatcher, "is_nccl_ep_bootstrapped", lambda: False)
+    monkeypatch.setattr(token_dispatcher, "ensure_nccl_ep_bootstrapped", lambda *a, **kw: None)
+    measured = _ncclep_manager_stub()
+    measured.num_local_tokens = 4 * 1024
+    measured._ensure_bootstrap()
+    configured = _ncclep_manager_stub(max_seq_length_per_sample=1024)
+    configured.num_local_tokens = 4 * 1024
+    configured.micro_batch_size = 4
+    configured._ensure_bootstrap()
+    assert configured._max_tokens_per_rank == measured._max_tokens_per_rank == 4096
+
+
+def test_ncclep_bshd_rejects_first_microbatch_above_the_bound(monkeypatch):
+    bootstrap_calls = []
+    monkeypatch.setattr(token_dispatcher, "is_nccl_ep_bootstrapped", lambda: False)
+    monkeypatch.setattr(
+        token_dispatcher, "ensure_nccl_ep_bootstrapped", lambda *a, **kw: bootstrap_calls.append(kw)
+    )
+    manager = _ncclep_manager_stub(max_seq_length_per_sample=1024)
+    manager.num_local_tokens = 3000
+    manager.micro_batch_size = 2
+    with pytest.raises(RuntimeError, match="per-rank bound from max_seq_length_per_sample"):
+        manager._ensure_bootstrap()
+    assert not bootstrap_calls
+
+
+def test_flex_dispatcher_hands_ncclep_the_micro_batch_size():
+    manager = _ncclep_manager_stub()
+    dispatcher = MoEFlexTokenDispatcher.__new__(MoEFlexTokenDispatcher)
+    dispatcher.config = SimpleNamespace(moe_virtual_expert_load_balance=True)
+    dispatcher._comm_manager = manager
+    seq_len, batch = 3, 2
+    routing_map = torch.tensor([[0, 1]] * (seq_len * batch), dtype=torch.int32)
+    probs = torch.full((seq_len * batch, manager.router_topk), 0.5)
+    dispatcher.dispatch_preprocess(
+        torch.zeros(seq_len, batch, manager.hidden_dim), routing_map, probs
+    )
+    assert manager.micro_batch_size == batch
+    assert manager.num_local_tokens == seq_len * batch
+
+
 def test_ncclep_thd_requires_a_sequence_length_bound(monkeypatch):
     monkeypatch.setattr(token_dispatcher, "is_nccl_ep_bootstrapped", lambda: False)
     manager = _ncclep_manager_stub()
@@ -953,7 +1039,7 @@ def test_ncclep_dispatch_guard_names_the_right_remedy(monkeypatch, is_thd):
     with pytest.raises(RuntimeError, match="sized for") as excinfo:
         manager.dispatch(torch.zeros(192, manager.hidden_dim))
     message = str(excinfo.value)
-    assert ("max_seq_length_per_sample" in message) is is_thd
+    assert "max_seq_length_per_sample" in message
     assert ("first microbatch" in message) is not is_thd
 
 
