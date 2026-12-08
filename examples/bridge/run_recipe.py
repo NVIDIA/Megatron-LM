@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> None:
     options = parser.parse_args(argv)
 
     # Direct script execution must also find the source-checkout package.
-    root = str(Path(__file__).resolve().parents[1])
+    root = str(Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
 
