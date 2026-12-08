@@ -15,5 +15,5 @@
 """Nemotron Omni modeling: the Parakeet sound encoder.
 
 The model class, the RADIO vision encoder and the projectors are those of Nemotron 3.5 Super VL in
-``megatron.bridge.models.nemotron.nemotron_3``.
+``megatron.bridge.models.nemotron.nemotron_3_5_super_vl``.
 """
