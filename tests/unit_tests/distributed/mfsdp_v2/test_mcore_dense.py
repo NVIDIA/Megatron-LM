@@ -559,11 +559,7 @@ def test_prepare_distributed_model_matches_unsharded_losses(
         baseline, lambda: baseline(inputs).square().mean(), num_microbatches=2
     )
     [model] = prepare_existing_model_chunks_for_distributed_training(
-        [layer],
-        config,
-        process_group_collection,
-        ddp_config=ddp_config,
-        use_megatron_fsdp=True,
+        [layer], config, process_group_collection, ddp_config=ddp_config, use_megatron_fsdp=True
     )
     actual = run_forward_backward_on_microbatches(
         model, lambda: model(inputs).square().mean(), num_microbatches=2

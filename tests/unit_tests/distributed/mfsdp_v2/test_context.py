@@ -127,7 +127,7 @@ def test_recorded_execution_order(distributed_setup):
     inputs = torch.ones(2, 4, device=device)
     assert context.is_recording_execution_order
     # Recording ends after this microbatch even while outer reduction is skipped.
-    with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(inputs).sum().backward()
     for parameter in model.parameters():
         assert parameter.grad.placements == (Partial("avg"), Shard(0))
