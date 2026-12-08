@@ -783,7 +783,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replayed both for one token per request and for a speculative step of several draft "
         "tokens, where the recurrence also writes per-draft-token state snapshots for rollback; "
         "prefill-prepare is replayed for a single token and for a full 4096-token step. "
-        "decode_fused.py runs a decode step of one token per request as one launch."
+        "decode_fused.py runs a decode step of one token per request as one launch.",
     ),
     KernelEntry(
         name="gated_delta_net",

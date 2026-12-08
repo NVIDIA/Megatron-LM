@@ -1052,15 +1052,22 @@ def test_gdp_decode_fused_replays():
 
 
 @pytest.mark.parametrize(
-    "g_clamp, conv_state_dtype",
-    [(None, torch.bfloat16), (0.05, torch.bfloat16), (None, torch.float32)],
-    ids=["no_clamp", "clamp_bites", "fp32_conv_state"],
+    "g_clamp, conv_state_dtype, ssm_state_dtype",
+    [
+        (None, torch.bfloat16, torch.float32),
+        (0.05, torch.bfloat16, torch.float32),
+        (None, torch.float32, torch.float32),
+        (None, torch.bfloat16, torch.bfloat16),
+    ],
+    ids=["no_clamp", "clamp_bites", "fp32_conv_state", "bf16_ssm_state"],
 )
 @pytest.mark.single_rank
-def test_gdp_decode_fused_stays_within_three_steps_of_the_chain(g_clamp, conv_state_dtype):
-    """Against the kernels it fuses, on a conv state of activation values: the conv state bit
-    for bit, the SSM state to the last fp32 places, and each output within three bfloat16
-    steps or 1e-4 of its head's RMS (the chain rounds the recurrence's output before the norm)."""
+def test_gdp_decode_fused_stays_within_three_steps_of_the_chain(
+    g_clamp, conv_state_dtype, ssm_state_dtype
+):
+    """Against the kernels it fuses, on a conv state of activation values: the conv state bit for
+    bit, the SSM state to the last fp32 places or one step of a bfloat16 state, and each output
+    within three bfloat16 steps or 1e-4 of its head's RMS (the chain rounds before the norm)."""
     from megatron.core.ssm import gated_delta_product as gdp
 
     if not gdp.HAVE_MAMBA_SSM:
@@ -1080,7 +1087,7 @@ def test_gdp_decode_fused_stays_within_three_steps_of_the_chain(g_clamp, conv_st
     norm = gdp.ExtendedRMSNorm(H * V, eps=1e-5, group_size=V, norm_before_gate=False, **bf16)
     torch.nn.init.normal_(norm.weight, mean=1.0, std=0.1)
     conv_init = torch.randn(slots, conv_dim, W, **bf16).to(conv_state_dtype)
-    ssm_init = 0.1 * torch.randn(slots, H, K, V, device="cuda")
+    ssm_init = (0.1 * torch.randn(slots, H, K, V, device="cuda")).to(ssm_state_dtype)
     (conv_c, ssm_c), (conv_f, ssm_f) = [(conv_init.clone(), ssm_init.clone()) for _ in range(2)]
     geometry = dict(num_householder=M, num_heads=H, head_dim=V, state_dim=K)
 
@@ -1110,8 +1117,17 @@ def test_gdp_decode_fused_stays_within_three_steps_of_the_chain(g_clamp, conv_st
             small = gap <= 1e-4 * by_head.pow(2).mean(-1, keepdim=True).sqrt()
             assert bool(((steps.reshape(n, H, V) <= 3) | small).all())
             assert not out[-1].any()  # the padding request
+            if ssm_state_dtype == torch.bfloat16:
+                # A bfloat16 state turns a last-place gap into a whole step that the next token
+                # reads, so every token starts the chain from the fused kernel's state.
+                steps = (ssm_f.view(torch.int16).int() - ssm_c.view(torch.int16).int()).abs()
+                gap = (ssm_f.float() - ssm_c.float()).abs()
+                small = gap <= 1e-4 * ssm_c.float().pow(2).mean((-2, -1), keepdim=True).sqrt()
+                assert bool(((steps <= 1) | small).all())
+                ssm_c.copy_(ssm_f)
     assert torch.equal(conv_f, conv_c)
-    assert (ssm_f - ssm_c).abs().max() <= 1e-5 * ssm_c.abs().max()
+    if ssm_state_dtype == torch.float32:
+        assert (ssm_f - ssm_c).abs().max() <= 1e-5 * ssm_c.abs().max()
     # The slots of no request are untouched.
     assert torch.equal(conv_f[free], conv_init[free]) and torch.equal(ssm_f[free], ssm_init[free])
 
