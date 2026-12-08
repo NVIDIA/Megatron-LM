@@ -329,10 +329,6 @@ class InferenceSetupConfig:
                 raise ValueError(
                     "Shortcut MoE overlap requires dynamic batching without the legacy static engine"
                 )
-            if self.num_speculative_tokens:
-                raise ValueError(
-                    "Shortcut MoE overlap with speculative decoding requires further testing"
-                )
 
         mode = self.kv_cache_management_mode
         static_pointers = self.static_kv_memory_pointers

@@ -8,6 +8,11 @@ stream, together with every TP sequence-parallel collective. The kernels and the
 are the same as in the serial schedule, so the generated tokens and their log-probs must
 match it exactly, in eager mode and with CUDA graphs, for expert-tensor-parallel and
 expert-parallel layouts.
+
+The same holds with speculative decoding: the verify step, the MTP draft-KV commit pass and the
+draft depths run the same kernels whichever schedule the shortcut pairs take, whether the MTP
+block is itself a shortcut pair or (`moe_shortcut_disable_mtp`) an ordinary attention + MoE
+stack, and whether an expert-parallel peer is idle and only issues dummy forwards.
 """
 
 import gc
@@ -17,8 +22,13 @@ import types
 import pytest
 import torch
 
+from megatron.core import parallel_state
 from megatron.core.activations import squared_relu
-from megatron.core.inference.config import InferenceConfig, MambaInferenceStateConfig
+from megatron.core.inference.config import (
+    InferenceConfig,
+    MambaInferenceStateConfig,
+    mtp_layer_types_from_model,
+)
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.engines import DynamicInferenceEngine
 from megatron.core.inference.inference_request import DynamicInferenceRequest
@@ -73,6 +83,21 @@ LAYOUTS = [
     pytest.param(2, 1, "nvls", "ME*E", id="tp2_etp2_gdp"),
 ]
 
+# (expert TP, EP, MTP block is a shortcut pair, speculative tokens, repeated MTP layer, idle rank)
+# at TP 2 with the decoder "*E*E" and one "*E" MTP depth per layer. A repeated layer drafts
+# through the MTP KV cache (the commit pass, then one forward per depth); separate layers draft
+# without it and so without an inference context, which keeps the MTP pairs serial. "idle"
+# leaves the second data-parallel rank without requests, so it only issues EP dummy forwards.
+MTP_LAYOUTS = [
+    pytest.param(1, 2, True, 2, True, False, id="tp2_ep2_shortcut_mtp_k2"),
+    pytest.param(2, 1, True, 1, True, False, id="tp2_etp2_shortcut_mtp_k1"),
+    pytest.param(1, 2, False, 1, True, False, id="tp2_ep2_disable_shortcut_mtp_k1"),
+    pytest.param(2, 1, False, 2, True, False, id="tp2_etp2_disable_shortcut_mtp_k2"),
+    pytest.param(1, 2, True, 2, False, False, id="tp2_ep2_shortcut_mtp_no_kv_cache_k2"),
+    pytest.param(1, 2, True, 2, True, True, id="tp2_ep2_shortcut_mtp_k2_idle_rank"),
+    pytest.param(1, 2, False, 1, True, True, id="tp2_ep2_disable_shortcut_mtp_k1_idle_rank"),
+]
+
 
 @pytest.mark.internal
 @pytest.mark.skipif(not is_fa_min_version("2.7.3"), reason="need flash attn")
@@ -100,9 +125,10 @@ class TestShortcutMoEOverlapTP:
         SymmetricMemoryManager.destroy()
         Utils.destroy_model_parallel()
 
-    def _create_model(self, expert_tp, ep, pattern):
+    def _create_model(self, expert_tp, ep, pattern, **mtp_config):
         torch.manual_seed(1234)
         config = TransformerConfig(
+            **mtp_config,
             params_dtype=torch.bfloat16,
             num_layers=4,
             hidden_size=256,
@@ -159,7 +185,7 @@ class TestShortcutMoEOverlapTP:
         model.eval()
         return model
 
-    def _build_engine(self, model, num_cuda_graphs, overlap):
+    def _build_engine(self, model, num_cuda_graphs, overlap, num_speculative_tokens=0):
         _GDPGraphTest._reset_cuda_graph_state(model)
         context = DynamicInferenceContext(
             model_config=model.config,
@@ -173,6 +199,10 @@ class TestShortcutMoEOverlapTP:
                 use_cuda_graphs_for_non_decode_steps=True,
                 sampling_backend="torch",
                 inference_shortcut_moe_overlap=overlap,
+                num_speculative_tokens=num_speculative_tokens,
+                mtp_layer_type_list=(
+                    mtp_layer_types_from_model(model) if num_speculative_tokens else None
+                ),
             ),
         )
         wrapper = GPTInferenceWrapper(model, context)
@@ -198,16 +228,27 @@ class TestShortcutMoEOverlapTP:
             ),
         )
 
-    def _run(self, engine, prompts):
+    def _run(self, engine, prompts, idle=False):
         """Run to completion, adding half of the requests once the first half decodes.
 
-        The late arrivals force mixed prefill+decode steps.
+        The late arrivals force mixed prefill+decode steps. An idle rank adds no requests and,
+        like the engine loop, runs a dummy forward on every step an expert-parallel peer runs.
         """
-        for i, prompt in enumerate(prompts[:2]):
-            engine._add_request(self._make_request(i, prompt))
-        pending = list(enumerate(prompts))[2:]
+        if not idle:
+            for i, prompt in enumerate(prompts[:2]):
+                engine._add_request(self._make_request(i, prompt))
+        pending = [] if idle else list(enumerate(prompts))[2:]
         finished, graphed = {}, []
-        while engine.has_unfinished_requests() or pending:
+        while True:
+            local_work = int(engine.has_unfinished_requests() or bool(pending))
+            global_work = torch.tensor([local_work], device="cuda")
+            torch.distributed.all_reduce(global_work)
+            if not global_work.item():
+                break
+            if not local_work:
+                engine.controller.dummy_forward()
+                engine.context.step_count += 1
+                continue
             dims = engine.context.batch_dimensions
             if pending and graphed and dims.decode_req_count > 0:
                 for i, prompt in pending:
@@ -219,8 +260,34 @@ class TestShortcutMoEOverlapTP:
                 finished[request.request_id] = (
                     list(request.generated_tokens),
                     [float(x) for x in request.generated_log_probs],
+                    list(request.acceptance_step_lengths),
                 )
         return finished, graphed
+
+    def _count_overlap_calls(self, monkeypatch):
+        """Record (layer number, is MTP) for every block that takes the overlap schedule."""
+        calls = []
+        overlap_forward = ShortcutMoEBlock._forward_inference_overlap
+
+        def counting_overlap_forward(block, *args, **kwargs):
+            calls.append((block.layer_number, block.is_mtp_layer))
+            return overlap_forward(block, *args, **kwargs)
+
+        monkeypatch.setattr(
+            ShortcutMoEBlock, "_forward_inference_overlap", counting_overlap_forward
+        )
+        return calls
+
+    def _compare(self, serial, overlapped, num_prompts, idle):
+        if idle:
+            assert not serial and not overlapped
+            return
+        assert sorted(serial) == list(range(num_prompts))
+        for req_id, (tokens, log_probs, accepted) in serial.items():
+            assert overlapped[req_id][0] == tokens, f"request {req_id}: tokens differ"
+            # Bitwise: both schedules run the same kernels on the same inputs.
+            assert overlapped[req_id][1] == log_probs, f"request {req_id}: log-probs differ"
+            assert overlapped[req_id][2] == accepted, f"request {req_id}: acceptance differs"
 
     @pytest.mark.parametrize("expert_tp,ep,tp_comm,pattern", LAYOUTS)
     @torch.inference_mode()
@@ -243,16 +310,7 @@ class TestShortcutMoEOverlapTP:
         )
         if tp_comm == "nccl":
             monkeypatch.setattr(inference_layers, "are_tensors_nvls_eligible", lambda *t: False)
-        overlap_calls = []
-        overlap_forward = ShortcutMoEBlock._forward_inference_overlap
-
-        def counting_overlap_forward(block, *args, **kwargs):
-            overlap_calls.append(block.layer_number)
-            return overlap_forward(block, *args, **kwargs)
-
-        monkeypatch.setattr(
-            ShortcutMoEBlock, "_forward_inference_overlap", counting_overlap_forward
-        )
+        overlap_calls = self._count_overlap_calls(monkeypatch)
 
         model = self._model = self._create_model(expert_tp, ep, pattern)
         device = torch.cuda.current_device()
@@ -272,10 +330,62 @@ class TestShortcutMoEOverlapTP:
             assert overlap_calls, "the overlap schedule never ran"
             overlap_calls.clear()
 
-            assert sorted(serial) == list(range(len(prompts)))
-            for req_id, (tokens, log_probs) in serial.items():
-                assert overlapped[req_id][0] == tokens, f"request {req_id}: tokens differ"
-                # Bitwise: both schedules run the same kernels on the same inputs.
-                assert overlapped[req_id][1] == log_probs, f"request {req_id}: log-probs differ"
+            self._compare(serial, overlapped, len(prompts), idle=False)
             assert any(overlap_graphed) == (num_cuda_graphs is not None), overlap_graphed
             assert serial_graphed == overlap_graphed
+
+    @pytest.mark.parametrize(
+        "expert_tp,ep,shortcut_mtp,num_speculative_tokens,repeated,idle", MTP_LAYOUTS
+    )
+    @torch.inference_mode()
+    def test_overlap_matches_serial_with_mtp(
+        self, monkeypatch, expert_tp, ep, shortcut_mtp, num_speculative_tokens, repeated, idle
+    ):
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=2,
+            expert_model_parallel_size=ep,
+            expert_tensor_parallel_size=expert_tp,
+        )
+        random.seed(123)
+        torch.manual_seed(123)
+        model_parallel_cuda_manual_seed(
+            seed=123, inference_rng_tracker=True, use_cudagraphable_rng=False, force_reset_rng=True
+        )
+        overlap_calls = self._count_overlap_calls(monkeypatch)
+        mtp_num_layers = 1 if repeated else num_speculative_tokens
+        model = self._model = self._create_model(
+            expert_tp,
+            ep,
+            "*E*E" + "/*E" * mtp_num_layers,
+            mtp_num_layers=mtp_num_layers,
+            mtp_use_repeated_layer=repeated,
+            moe_shortcut_disable_mtp=not shortcut_mtp,
+        )
+        mtp_blocks = [m for m in model.mtp.modules() if isinstance(m, ShortcutMoEBlock)]
+        assert len(mtp_blocks) == (mtp_num_layers if shortcut_mtp else 0)
+        # Without requests on the second data-parallel rank, its EP peers step alone.
+        idle_rank = idle and parallel_state.get_data_parallel_rank() == 1
+        device = torch.cuda.current_device()
+        prompts = [
+            torch.randint(0, VOCAB_SIZE, (n,), dtype=torch.int64, device=device)
+            for n in (70, 129, 33, 200)
+        ]
+        for num_cuda_graphs in (None, NUM_CUDA_GRAPHS):
+            runs = {}
+            for overlap in (False, True):
+                engine = self._build_engine(model, num_cuda_graphs, overlap, num_speculative_tokens)
+                assert engine.context.enable_mtp_kv_cache == repeated
+                runs[overlap] = self._run(engine, prompts, idle=idle_rank)
+                if not overlap:
+                    assert not overlap_calls
+            (serial, serial_graphed), (overlapped, overlap_graphed) = runs[False], runs[True]
+            # Every rank, idle or not, runs the decoder pairs with overlap; the MTP pairs take it
+            # exactly when the draft forwards carry the inference context (the MTP KV cache).
+            assert {is_mtp for _, is_mtp in overlap_calls} == (
+                {False, True} if shortcut_mtp and repeated else {False}
+            ), sorted(set(overlap_calls))
+            overlap_calls.clear()
+            self._compare(serial, overlapped, len(prompts), idle=idle_rank)
+            if not idle_rank:
+                assert any(overlap_graphed) == (num_cuda_graphs is not None), overlap_graphed
+                assert serial_graphed == overlap_graphed

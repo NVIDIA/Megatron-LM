@@ -737,10 +737,16 @@ def test_shortcut_overlap_setup_validation():
     InferenceSetupConfig(
         inference_shortcut_moe_overlap=True, inference_dynamic_batching=True
     ).validate()
+    # Speculative decoding (MTP) composes with the overlap.
+    InferenceSetupConfig(
+        inference_shortcut_moe_overlap=True,
+        inference_dynamic_batching=True,
+        num_speculative_tokens=2,
+    ).validate()
+    InferenceConfig(inference_shortcut_moe_overlap=True, num_speculative_tokens=2, verbose=False)
     for overrides in (
         {"inference_dynamic_batching": False},
         {"use_legacy_static_engine": True},
-        {"num_speculative_tokens": 1},
     ):
         settings = dict(inference_shortcut_moe_overlap=True, inference_dynamic_batching=True)
         settings.update(overrides)

@@ -1021,10 +1021,6 @@ class InferenceConfig:
 
     def __post_init__(self, verbose: bool):
         self._verbose = verbose
-        if self.inference_shortcut_moe_overlap and self.num_speculative_tokens:
-            raise ValueError(
-                "Shortcut MoE overlap with speculative decoding requires further testing"
-            )
         self.async_sched_mode = AsyncScheduleMode(self.async_sched_mode)
         # Not capped at 1: alpha stopped being a blend weight when the score became
         # cache_score - alpha * relative_load, and values above 1 are meaningful --
