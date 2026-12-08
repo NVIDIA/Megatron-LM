@@ -13,8 +13,13 @@ from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, 
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
-from megatron.core.shared_prefix import capturing_cuda_graph, get_shared_prefix_plan
-from megatron.core.ssm.mamba_context_parallel import _redo_attention_load_balancing
+from megatron.core.shared_prefix import (
+    capturing_cuda_graph,
+    check_shared_prefix_rows,
+    ensure_shared_prefix_support,
+    get_rank_major_rows,
+    get_shared_prefix_plan,
+)
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
@@ -462,6 +467,7 @@ class TopKRouter(Router):
         logits: torch.Tensor,
         dense_output: bool = False,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        token_weights: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply quantile-balancing (QB) routing to the logits tensor.
 
@@ -475,6 +481,8 @@ class TopKRouter(Router):
             dense_output (bool): Return selected probabilities and expert IDs as
                 ``[num_tokens, topk]`` tensors.
             packed_seq_params: Context-parallel metadata for the current pack.
+            token_weights: Segments that read each row of a shared-prefix pack. The
+                ``global_batch`` histogram counts a row that often.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]: Routing probabilities and either a boolean
@@ -512,6 +520,7 @@ class TopKRouter(Router):
                 dense_output=dense_output and not fused,
                 qb_histogram=self.qb_histogram if accumulate_histogram else None,
                 qb_bin_bounds=self.qb_bin_bounds if accumulate_histogram else None,
+                qb_token_weights=token_weights if accumulate_histogram else None,
                 # The histogram is only supplied while accumulating, so every pass must
                 # use the reference router to stay bitwise identical across passes.
                 allow_batch_invariant_sigmoid_topk=False,
@@ -1390,11 +1399,16 @@ class TopKRouter(Router):
         elif self.routing_type == "sinkhorn":
             probs, routing_map = self.sinkhorn_load_balancing(logits)
         elif self.routing_type == "quantile_balancing":
+            # On a shared-prefix pack the mask marks the rows of weight 0, which the histogram
+            # does not count.
             assert (
-                padding_mask is None
+                padding_mask is None or token_weights is not None
             ), "Quantile balancing routing does not support padding masks yet."
             probs, routing_map = self.quantile_balancing(
-                logits, dense_output=dense_output, packed_seq_params=packed_seq_params
+                logits,
+                dense_output=dense_output,
+                packed_seq_params=packed_seq_params,
+                token_weights=token_weights,
             )
         else:
             # TE capability controls the implementation, not the requested output format.
@@ -1529,39 +1543,63 @@ class TopKRouter(Router):
 
         return probs, routing_map
 
-    def _token_weights(
-        self, packed_seq_params: Optional[PackedSeqParams], padding_mask, logits: torch.Tensor
-    ) -> Optional[torch.Tensor]:
-        """Segments reading each of this rank's rows of a shared-prefix batch, else None."""
-        if packed_seq_params is None or packed_seq_params.seq_prefix is None:
-            return None
+    def shared_prefix_unsupported(self) -> list[str]:
+        """The router settings that a shared-prefix batch does not support."""
         config = self.config
-        cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
-        cp_size = cp_group.size() if cp_group is not None else 1
-        unsupported = [
+        return [
             reason
             for hit, reason in (
                 # These balance or drop over the rows present, not the tokens they stand for.
-                (
-                    self.routing_type in ("sinkhorn", "quantile_balancing"),
-                    f"{self.routing_type} routing",
-                ),
+                (self.routing_type == "sinkhorn", "sinkhorn routing"),
                 (config.moe_expert_capacity_factor is not None, "expert capacity"),
                 (config.moe_expert_rank_capacity_factor is not None, "expert-rank capacity"),
+                # This estimator needs tokens times top-k to be a multiple of the experts. The
+                # tokens of a shared-prefix batch are the sum of its sequence lengths.
+                # `quantile_balancing` runs it for every scope other than global_batch.
+                (
+                    self.routing_type == "quantile_balancing"
+                    and self.qb_estimation_scope != "global_batch",
+                    "quantile balancing with the micro_batch estimator",
+                ),
                 # Every segment reading a row would share its one random draw.
                 (config.moe_input_jitter_eps is not None, "input jitter"),
                 (config.moe_router_force_load_balancing, "forced load balancing"),
                 (config.moe_router_force_biased is not None, "forced biased routing"),
                 # A chunk's offset into the rows does not reach the router.
                 (config.mlp_chunks_for_training > 1, "chunked MLPs"),
+            )
+            if hit
+        ]
+
+    def _token_weights(
+        self, packed_seq_params: Optional[PackedSeqParams], padding_mask, logits: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """Segments reading each of this rank's rows of a shared-prefix batch, else None.
+
+        Without a padding mask the result is a view of the counts the plan stores. Do not
+        write it in place."""
+        if packed_seq_params is None or packed_seq_params.seq_prefix is None:
+            return None
+        # A router whose model no producer checked is checked on its first shared-prefix batch.
+        ensure_shared_prefix_support(self, packed_seq_params)
+        config = self.config
+        cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
+        cp_size = cp_group.size() if cp_group is not None else 1
+        unsupported = [
+            reason
+            for hit, reason in (
                 # The batch dimension it restores puts the rows in another order.
                 (packed_seq_params.tokens_per_sample is not None, "tokens_per_sample"),
+                # A batch can carry a context-parallel size of its own.
                 (
                     cp_size > 1
                     and "contiguous" in (config.attention_cp_layout, config.linear_cp_layout),
                     "the contiguous context-parallel layout",
                 ),
                 (capturing_cuda_graph(), "CUDA graphs"),
+                # `set_decode_expert_padding` writes this field between forwards, after the
+                # set-up check has read it.
+                (config.moe_expert_capacity_factor is not None, "expert capacity"),
             )
             if hit
         ]
@@ -1571,14 +1609,17 @@ class TopKRouter(Router):
             )
         tp_size = self.tp_group.size() if config.sequence_parallel else 1
         plan = get_shared_prefix_plan(packed_seq_params, device=logits.device)
-        num_tokens = logits.numel() // logits.shape[-1] * cp_size * tp_size
-        weights = torch.bincount(plan.kv_index, minlength=num_tokens)
-        if cp_size > 1:
-            weights = _redo_attention_load_balancing(weights, cp_size, packed_seq_params)
-        # This rank's context-parallel shard, then its sequence-parallel chunk of that.
-        weights = weights.view(cp_size, tp_size, -1)[
-            cp_group.rank() if cp_size > 1 else 0, self.tp_group.rank() if tp_size > 1 else 0
-        ]
+        check_shared_prefix_rows(
+            plan,
+            logits.numel() // logits.shape[-1] * cp_size * tp_size,
+            cp_size,
+            consumer="the MoE router",
+        )
+        # This rank's context-parallel shard, then its sequence-parallel chunk of that. The
+        # plan holds the counts: nothing is counted here.
+        weights = get_rank_major_rows(plan, packed_seq_params, cp_size).read_counts.view(
+            cp_size, tp_size, -1
+        )[cp_group.rank() if cp_size > 1 else 0, self.tp_group.rank() if tp_size > 1 else 0]
         if padding_mask is not None:
             weights = weights * ~padding_mask.reshape(-1)
         return weights

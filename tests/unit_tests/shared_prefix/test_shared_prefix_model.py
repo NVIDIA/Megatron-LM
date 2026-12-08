@@ -13,11 +13,15 @@ from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
 from megatron.core.shared_prefix import check_shared_prefix_support
 from megatron.core.transformer.attention import Attention, _GatherRows
+from megatron.core.transformer.moe.router import TopKRouter
 from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
+    ALIGNED_BATCH,
+    HIDDEN,
     Row,
     assert_parity,
     build_batch,
     build_model,
+    model_inputs,
     model_parallel,
     run_pack,
     skip_unless_runnable,
@@ -47,6 +51,43 @@ def case(name: str, row: Row, *values):
 CORE_ATTENTION = dict(recompute_granularity="selective", recompute_modules=["core_attn"])
 EVERY_LAYER = dict(recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1)
 TWO_HEADS = dict(num_attention_heads=2, num_query_groups=1, kv_channels=64)
+# The MoE settings of the rows with E layers. Every loss coefficient is 1, the z-loss
+# included, so that a wrong scale of an auxiliary gradient is above the fp32 tolerance.
+MOE = dict(
+    num_moe_experts=8,
+    moe_router_topk=2,
+    moe_ffn_hidden_size=2 * HIDDEN,
+    moe_router_score_function="sigmoid",
+    moe_router_enable_expert_bias=True,
+    moe_token_dispatcher_type="alltoall",
+    moe_grouped_gemm=False,
+    moe_router_dtype="fp32",
+    moe_router_load_balancing_type="aux_loss",
+    moe_aux_loss_coeff=1.0,
+    moe_z_loss_coeff=1.0,
+)
+GLOBAL_LOSS = dict(
+    moe_router_load_balancing_type=["aux_loss", "global_aux_loss"], moe_aux_loss_coeff=[1.0, 1.0]
+)
+PER_TOKEN = dict(moe_router_load_balancing_type="seq_aux_loss", calculate_per_token_loss=True)
+# With two bins and a bias of 0 the only bin edge is a tie of two scores, so the histograms of
+# the two packs are equal entry by entry.
+QUANTILE = dict(
+    moe_router_load_balancing_type="quantile_balancing",
+    moe_router_quantile_balancing_estimation_scope="global_batch",
+    moe_router_enable_expert_bias=False,
+    moe_aux_loss_coeff=0.0,
+    moe_router_qb_num_bins=2,
+)
+# The base of the MoE rows above context-parallel size 1. Neither pack of its batch has a pad
+# row, which a flat router would count. It has one router, in front of the attention layers: the
+# router reads the embeddings, which are equal in both packs, so its expert counts depend on
+# the token weights only. Behind an attention layer the two packs round differently in bf16,
+# and a token with two nearly tied scores can go to another expert. The parameters are bf16:
+# under bf16 autocast the gating of an fp32 router fails, on a flat pack too.
+MOE_CP2_ROW = Row(
+    pattern="E*-*", mode="bf16", cp=2, config=MOE, tolerance=dict(scalars=1e-3), batch=ALIGNED_BATCH
+)
 
 # One row per case, sorted by id. The comment of a row says what the row is for.
 PARITY = [
@@ -76,6 +117,18 @@ PARITY = [
     case("recompute_core_attention", Row(config=CORE_ATTENTION, gathered_calls=4)),
     # A recomputed layer runs its checks, its rotation and the gathered call again in the backward.
     case("recompute_layers", Row(config=EVERY_LAYER, gathered_calls=4)),
+    # The context-parallel shard of the token weights on real ranks, and the group of a pack
+    # that carries cp_group and local_cp_size.
+    case("router_cp2", replace(MOE_CP2_ROW, runtime_cp=True)),
+    # A caller's padding mask on a real row, and the weighted inputs of global_aux_loss.
+    case("router_mask", Row(pattern="*E*E", config=MOE | GLOBAL_LOSS, mask=True)),
+    # The weighted margin histogram of quantile balancing.
+    case("router_quantile", Row(pattern="*E*E", config=MOE | QUANTILE)),
+    # The order of the context-parallel shard and the sequence-parallel chunk.
+    case("router_tp2_cp2", replace(MOE_CP2_ROW, tp=2)),
+    # The per-token scale of the z-loss and of the sequence loss, on the unequal shares of two
+    # ranks, with pad rows that weigh 0 without a mask.
+    case("router_tp2_per_token", Row(pattern="*E*E", tp=2, config=MOE | PER_TOKEN)),
     # A rank holds 4 of 8 query heads and the one key-value head, repeated before the head exchange.
     case("tp2_cp2_one_kv_group", Row(mode="autocast", tp=2, cp=2, config=dict(num_query_groups=1))),
     # Sequence parallelism.
@@ -122,6 +175,8 @@ def _four_more_rows(model, inputs):
 #   forward   a function of the model and its forward arguments; it returns arguments to replace
 #   module    the path of a submodule, an attribute and its value
 #   at_setup  True: check_shared_prefix_support refuses the built model as the forward does
+#   layer     a module class. The model refuses before this check of the layer can run, so the
+#             row calls the first such layer on the embeddings of this rank's rows.
 # A changed config field is in the row.
 REFUSALS = [
     # The halo against the MTP depth.
@@ -176,6 +231,22 @@ REFUSALS = [
         ValueError,
         "the rotary table covers 228 positions",
     ),
+    # The router refuses a contiguous linear_cp_layout itself, at context-parallel size 2.
+    case(
+        "router_contiguous_cp2",
+        Row(pattern="E*-*", mode="bf16", cp=2, config=dict(MOE, linear_cp_layout="contiguous")),
+        dict(layer=TopKRouter),
+        NotImplementedError,
+        "shared-prefix routing does not support the contiguous context-parallel layout",
+    ),
+    # A stack whose first layer is an MoE layer gets the row check from the router.
+    case(
+        "router_rows_after_the_last_slot",
+        Row(pattern="E*-*", config=MOE),
+        dict(forward=_four_more_rows),
+        ValueError,
+        "spans 492 rows but the MoE router received 496 tokens",
+    ),
     # The rows of the tensor against the layout: four rows after the last slot.
     case(
         "rows_after_the_last_slot",
@@ -227,6 +298,14 @@ def test_refusal(row, change, error, message):
         if change.get("at_setup"):
             with pytest.raises(error, match=message):
                 check_shared_prefix_support(model)
+        if "layer" in change:
+            layer = next(m for m in model.modules() if isinstance(m, change["layer"]))
+            inputs, _ = model_inputs(row, build_batch(row.mtp + 1, row.cp)[1])
+            edit(model, inputs)
+            hidden = _decoder_input(model, inputs)["decoder_input"]
+            with pytest.raises(error, match=message):
+                layer(hidden, None, packed_seq_params=inputs["packed_seq_params"])
+            return
         with pytest.raises(error, match=message):
             run_pack(model, row, build_batch(row.mtp + 1, row.cp)[1], backward=False, change=edit)
 

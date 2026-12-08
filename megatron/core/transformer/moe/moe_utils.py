@@ -831,15 +831,47 @@ def pad_routing_map(routing_map: torch.Tensor, pad_multiple: int) -> torch.Tenso
     return routing_map
 
 
-def _accumulate_qb_logit_span(logits: torch.Tensor, span: torch.Tensor) -> None:
-    """Accumulate a shift-invariant range locally, including repeated router invocations."""
+def _accumulate_qb_logit_span(
+    logits: torch.Tensor, span: torch.Tensor, token_weights: Optional[torch.Tensor] = None
+) -> None:
+    """Accumulate a shift-invariant range locally, including repeated router invocations.
+
+    With ``token_weights``, a row of weight 0 stands for no token and does not enter the range.
+    """
     if logits.shape[0] == 0:
         return
     with torch.no_grad():
         lower, upper = torch.aminmax(logits.detach().float(), dim=-1)
+        ranges = upper - lower
+        if token_weights is not None:
+            ranges = ranges.masked_fill(token_weights == 0, 0.0)
         # Infinity survives MAX collectives reliably, unlike NaN, and suppresses the update.
-        observed = torch.nan_to_num((upper - lower).amax(), nan=float("inf"), posinf=float("inf"))
+        observed = torch.nan_to_num(ranges.amax(), nan=float("inf"), posinf=float("inf"))
         span.copy_(torch.maximum(span, observed))
+
+
+def _add_qb_margins(
+    qb_histogram: torch.Tensor,
+    qb_bin_bounds: torch.Tensor,
+    margins: torch.Tensor,
+    token_weights: Optional[torch.Tensor] = None,
+) -> None:
+    """Add the Quantile Balancing margins ``[num_tokens, num_experts]`` to the histogram.
+
+    A row adds one sample per expert. With ``token_weights``, row ``r`` adds
+    ``token_weights[r]`` samples per expert, as that many copies of the row would.
+    """
+    num_experts, num_bins = qb_histogram.shape
+    lower, upper = qb_bin_bounds.unbind()
+    bin_indices = torch.floor((margins - lower) * (num_bins / (upper - lower))).to(torch.int64)
+    bin_indices.clamp_(0, num_bins - 1)
+    expert_offsets = torch.arange(num_experts, device=margins.device, dtype=torch.int64) * num_bins
+    flat_indices = (bin_indices + expert_offsets).reshape(-1)
+    if token_weights is None:
+        counts = torch.ones_like(flat_indices, dtype=torch.int32)
+    else:
+        counts = token_weights.to(torch.int32)[:, None].expand_as(bin_indices).reshape(-1)
+    qb_histogram.view(-1).scatter_add_(0, flat_indices, counts)
 
 
 class _BatchInvariantSigmoidTopK(torch.autograd.Function):
@@ -923,6 +955,7 @@ def topk_routing_with_score_function(
     allow_batch_invariant_sigmoid_topk: bool = True,
     qb_bias_space: str = "score",
     qb_logit_span: Optional[torch.Tensor] = None,
+    qb_token_weights: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute the routing probabilities and map for top-k selection with score function.
 
@@ -964,6 +997,10 @@ def topk_routing_with_score_function(
             logits plus bias ("logit"). Contribution weights always use unbiased scores.
         qb_logit_span (torch.Tensor, optional): FP32 scalar collecting the maximum within-token
             logit range for a logit-space histogram, without a forward-pass collective.
+        qb_token_weights (torch.Tensor, optional): Integer tensor [num_tokens]. The Quantile
+            Balancing histogram counts row r that many times, and the logit range skips a row
+            of weight 0. A shared-prefix pack passes the number of segments that read each row.
+            Defaults to None: every row counts once.
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]:
@@ -1031,6 +1068,12 @@ def topk_routing_with_score_function(
             raise ValueError("qb_histogram must have dtype torch.int32.")
         if qb_bin_bounds.shape != (2,) or qb_bin_bounds.dtype != torch.float32:
             raise ValueError("qb_bin_bounds must be an FP32 tensor with shape [2].")
+    if qb_token_weights is not None and (
+        not use_quantile_balancing or qb_token_weights.shape != (num_tokens,)
+    ):
+        raise ValueError(
+            "qb_token_weights needs a Quantile Balancing histogram and one entry per token."
+        )
     assert not (
         fused and precomputed_indices is not None
     ), "precomputed_indices is not supported with the fused top-k score function."
@@ -1068,11 +1111,13 @@ def topk_routing_with_score_function(
                     "Balancing histogram outputs. Upgrade Transformer Engine or disable "
                     "moe_router_fusion."
                 )
-            kwargs.update(
-                qb_histogram=qb_histogram,
-                qb_bin_bounds=qb_bin_bounds,
-                qb_histogram_mode="fused_atomic",
-            )
+            # The fused kernel counts every row once. Weighted rows are counted after it.
+            if qb_token_weights is None:
+                kwargs.update(
+                    qb_histogram=qb_histogram,
+                    qb_bin_bounds=qb_bin_bounds,
+                    qb_histogram_mode="fused_atomic",
+                )
         if fused_topk_with_score_function_supports_topk_indices and topk_indices is not None:
             kwargs["topk_indices"] = topk_indices
         if dense_output:
@@ -1083,8 +1128,20 @@ def topk_routing_with_score_function(
                     (num_tokens, topk), device=logits.device, dtype=torch.int64
                 )
         probs, routing_output = fused_topk_with_score_function(**kwargs)
+        if qb_token_weights is not None:
+            # The margins of the unfused path below, from the same formula.
+            with torch.no_grad():
+                selection_scores = logits.detach().float()
+                if qb_bias_space != "logit":
+                    selection_scores = torch.sigmoid(selection_scores)
+                cutoff = torch.topk(
+                    selection_scores + expert_bias.float(), topk + 1, dim=1, sorted=True
+                ).values[:, -1:]
+                _add_qb_margins(
+                    qb_histogram, qb_bin_bounds, cutoff - selection_scores, qb_token_weights
+                )
         if qb_logit_span is not None:
-            _accumulate_qb_logit_span(logits, qb_logit_span)
+            _accumulate_qb_logit_span(logits, qb_logit_span, qb_token_weights)
         if dense_output:
             probs = probs.gather(1, routing_output.long())
         return probs, routing_output
@@ -1192,22 +1249,14 @@ def topk_routing_with_score_function(
                 cutoff = topk_result.values[:, -1:]
                 top_indices = topk_result.indices[:, :-1]
                 with torch.no_grad():
-                    num_bins = qb_histogram.shape[1]
-                    lower, upper = qb_bin_bounds.unbind()
-                    bin_indices = torch.floor(
-                        (cutoff - selection_scores.detach() - lower) * (num_bins / (upper - lower))
-                    ).to(torch.int64)
-                    bin_indices.clamp_(0, num_bins - 1)
-                    expert_offsets = (
-                        torch.arange(num_experts, device=logits.device, dtype=torch.int64)
-                        * num_bins
-                    )
-                    flat_indices = (bin_indices + expert_offsets).reshape(-1)
-                    qb_histogram.view(-1).scatter_add_(
-                        0, flat_indices, torch.ones_like(flat_indices, dtype=torch.int32)
+                    _add_qb_margins(
+                        qb_histogram,
+                        qb_bin_bounds,
+                        cutoff - selection_scores.detach(),
+                        qb_token_weights,
                     )
                     if qb_logit_span is not None:
-                        _accumulate_qb_logit_span(logits, qb_logit_span)
+                        _accumulate_qb_logit_span(logits, qb_logit_span, qb_token_weights)
             else:
                 _, top_indices = compute_topk(scores_for_routing, topk, num_groups, group_topk)
             scores = torch.gather(scores, dim=1, index=top_indices)
