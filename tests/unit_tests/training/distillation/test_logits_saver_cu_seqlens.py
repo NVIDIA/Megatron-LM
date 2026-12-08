@@ -116,7 +116,7 @@ def test_idm_saver_restores_logical_tokens_and_discards_physical_padding(monkeyp
     saver.cp_group = object()
     saver._cp_dst_rank_global = 0
     full = torch.arange(8).reshape(8, 1, 1)
-    source_indices = torch.tensor([[0, 2, 3, 4, -1, -1], [1, -1, 5, 6, 7, -1]])
+    source_indices = torch.tensor([[0, -1, 3, 4, -1, -1], [1, 2, 5, 6, 7, -1]])
     layout = PackedLogitsLayout(source_indices, torch.tensor([0, 3, 8]), 8, 1)
     shards = [
         full[row.clamp_min(0)].masked_fill((row < 0).view(-1, 1, 1), 999) for row in source_indices

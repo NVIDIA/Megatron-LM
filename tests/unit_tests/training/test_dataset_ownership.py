@@ -1134,7 +1134,12 @@ def test_get_batch_ignores_the_poisoned_data_arguments(monkeypatch, entry_point)
     assert tp["micro_batch_size"] == 5 and tp["seq_length"] == 16
     assert (tp["cp_size"], tp["pipeline_model_parallel_size"]) == (1, 3)
     assert tp["dynamic_cp"] is False
-    assert cp_calls.pop()["use_per_sequence_balancing"] is True  # masking without SFT
+    cp = cp_calls.pop()
+    if entry_point == "hybrid_flex":
+        assert cp["use_per_sequence_balancing"] is True  # Legacy CP1 tuple adapter.
+    else:
+        assert cp["boundary_layout"] == cfg.model.transformer.global_cp_layout
+        assert cp["tokens_per_sample"] == 16
 
 
 @pytest.mark.parametrize("scheduler_at_construction", [True, False])

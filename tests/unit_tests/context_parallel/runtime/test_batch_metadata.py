@@ -45,8 +45,9 @@ def test_inter_document_batch_uses_sequence_zigzag_and_marks_padding():
         )
     assert result.get_batch()["tokens"].shape == (1, 6)
     assert result.get_packed_seq_params().total_tokens == 12
-    assert result.get_batch()["tokens"].tolist() == [[0, 2, 3, 4, 0, 0]]
-    assert result.get_batch()["padding_mask"].tolist() == [[False] * 4 + [True] * 2]
+    # The first document is [0, 1, 2, pad]; rank 0 owns chunks 0 and 3.
+    assert result.get_batch()["tokens"].tolist() == [[0, 0, 3, 4, 0, 0]]
+    assert result.get_batch()["padding_mask"].tolist() == [[False, True, False, False, True, True]]
     assert result.get_packed_seq_params().cu_seqlens_q.tolist() == [0, 3, 8]
     assert result.get_packed_seq_params().cu_seqlens_q_padded.tolist() == [0, 4, 12]
     assert result.thd_plan is None

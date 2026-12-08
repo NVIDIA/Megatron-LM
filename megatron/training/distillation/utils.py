@@ -322,7 +322,7 @@ class PackedLogitsLayout:
         return pad_and_stack_cu_seqlens(rows)
 
 
-def prepare_cached_logits_batch(cp_batch, *, cp_group, packed_seq_params=None) -> None:
+def prepare_cached_logits_batch(cp_batch, *, pg_collection, packed_seq_params=None) -> None:
     """Pair teacher/student IO with the current producer view before model forward."""
     from megatron.training.distillation.cached_logits_loss import get_student_logits_capture
     from megatron.training.distillation.logits_saver import get_logits_saver
@@ -334,6 +334,9 @@ def prepare_cached_logits_batch(cp_batch, *, cp_group, packed_seq_params=None) -
     params = cp_batch.get_packed_seq_params() if cp_batch is not None else packed_seq_params
     layout = None
     if uses_logical_idm_cache(cfg):
+        if pg_collection is None:
+            raise ValueError("Cached IDM requires the model's process-group collection")
+        cp_group = pg_collection.cp
         if params is None or cp_batch is None or cp_batch.source_token_indices is None:
             raise ValueError("Cached IDM requires source indices from the canonical batch producer")
         indices = cp_batch.source_token_indices[cp_batch.boundary_layout]

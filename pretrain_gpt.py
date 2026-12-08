@@ -310,7 +310,7 @@ def forward_step(
 
         prepare_cached_logits_batch(
             batch if isinstance(batch, ContextParallelBatch) else None,
-            cp_group=get_attr_wrapped_model(model, "pg_collection").cp,
+            pg_collection=get_attr_wrapped_model(model, "pg_collection"),
             packed_seq_params=packed_seq_params,
         )
 

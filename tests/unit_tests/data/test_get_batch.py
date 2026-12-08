@@ -1,5 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import itertools
+import math
 import os
 import sys
 from types import SimpleNamespace
@@ -58,6 +60,7 @@ def initialize_test_environment(
     max_seqlen_per_cp_rank: int = 1024,
     create_attention_mask: bool = False,
     inter_document_masking: bool = False,
+    global_cp_layout: str | None = None,
 ):
     destroy_global_vars()
     destroy_num_microbatches_calculator()
@@ -81,6 +84,8 @@ def initialize_test_environment(
     args.hidden_size = 512
     args.num_attention_heads = 8
     args.max_position_embeddings = seq_length
+    if global_cp_layout is not None:
+        args.global_cp_layout = global_cp_layout
 
     os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] = '1'
     os.environ['NCCL_NVLS_ENABLE'] = '0'  # NOTE(asolergi-nv): Without this, NCCL crashes
@@ -101,7 +106,7 @@ def initialize_test_environment(
     return args
 
 
-def create_sft_data_iterator(max_seq_length: int = 1024):
+def create_sft_data_iterator(max_seq_length: int = 1024, padding_alignment: int = 1):
     """Create a mock SFT data iterator matching the old SFTDataset output after DataLoader collation.
 
     The old SFTDataset (megatron/training/datasets/sft_dataset.py) returns per-sample dicts with
@@ -115,6 +120,9 @@ def create_sft_data_iterator(max_seq_length: int = 1024):
     lengths = []
     total = 0
     for l in candidate_lengths:
+        # SFTDataset aligns every document before concatenation. IDM callers keep
+        # alignment=1 so the batch producer must handle their unaligned boundaries.
+        l = math.ceil(l / padding_alignment) * padding_alignment
         if total + l >= max_seq_length:
             break
         lengths.append(l)
@@ -208,7 +216,9 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
     data_iterator = None
     num_real_tokens = 0
     if mpu.get_tensor_model_parallel_rank() == 0:
-        data_iterator, num_real_tokens = create_sft_data_iterator(seq_length)
+        data_iterator, num_real_tokens = create_sft_data_iterator(
+            seq_length, padding_alignment=(2 * cp_size if cp_size > 1 else 1) * tp_size
+        )
 
     cp_batch = get_batch(data_iterator)
     assert set(cp_batch.batches_by_layout) == {
@@ -231,6 +241,12 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
     is_first = mpu.is_pipeline_first_stage()
     is_last = mpu.is_pipeline_last_stage()
     seq_len_per_rank = seq_length // cp_size
+    if cp_size > 1:
+        # The source was already aligned, so per-sequence partitioning must not
+        # enlarge the fixed PP tensor. Explicit physical metadata is now retained.
+        torch.testing.assert_close(cu_seqlens_padded, cu_seqlens)
+    else:
+        assert cu_seqlens_padded is None
 
     if pp_size == 1:
         # Single pipeline stage: all tensors present
@@ -243,7 +259,6 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
         assert attention_mask is None
         assert dynamic_cp_group is None
         assert local_cp_size is None
-        assert cu_seqlens_padded is None
 
         assert tokens.shape == (
             1,
@@ -291,7 +306,6 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
         assert attention_mask is None
         assert dynamic_cp_group is None
         assert local_cp_size is None
-        assert cu_seqlens_padded is None
 
         assert tokens.shape == (
             1,
@@ -327,7 +341,6 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
         assert attention_mask is None
         assert dynamic_cp_group is None
         assert local_cp_size is None
-        assert cu_seqlens_padded is None
 
         assert labels.shape == (
             1,
@@ -366,7 +379,6 @@ def test_sft_batch(tp_size, pp_size, cp_size, seq_length):
 
         assert cu_seqlens is not None
         assert max_seqlen is not None
-        assert cu_seqlens_padded is None
 
         assert cu_seqlens.dim() == 2
         assert cu_seqlens.shape[0] == 1
@@ -575,6 +587,7 @@ def test_inter_document_masking_batch(tp_size, pp_size, cp_size, seq_length):
         global_batch_size=global_batch_size,
         sft=False,
         inter_document_masking=True,
+        global_cp_layout="contiguous" if pp_size > 1 else "zigzag",
     )
 
     data_iterator = None
@@ -599,10 +612,28 @@ def test_inter_document_masking_batch(tp_size, pp_size, cp_size, seq_length):
     is_first = mpu.is_pipeline_first_stage()
     is_last = mpu.is_pipeline_last_stage()
 
-    # Inter-document masking keeps the fixed row width used by pipeline receives.
-    # Deriving the expected width from new padding would hide a producer/P2P mismatch.
-    assert cu_seqlens_padded is None
-    partitioned_seq_length = seq_length // cp_size
+    if cp_size > 1 and pp_size == 1:
+        # Independent scalar reference: each document owns two chunks per CP
+        # rank, then the complete local shard must also divide over SP ranks.
+        boundaries = cu_seqlens.flatten().tolist()
+        lengths = [
+            math.ceil((end - start) / (2 * cp_size)) * (2 * cp_size)
+            for start, end in zip(boundaries, boundaries[1:])
+        ]
+        local_length = sum(lengths) // cp_size
+        lengths[-1] += (-local_length % math.lcm(2, tp_size)) * cp_size
+        expected_cu = torch.tensor(
+            [list(itertools.accumulate([0, *lengths]))],
+            device=cu_seqlens.device,
+            dtype=cu_seqlens.dtype,
+        )
+        torch.testing.assert_close(cu_seqlens_padded, expected_cu)
+        partitioned_seq_length = sum(lengths) // cp_size
+    else:
+        # PP uses the supported contiguous boundary and retains its fixed width.
+        # Do not derive this receive shape from the producer's padded output.
+        assert cu_seqlens_padded is None
+        partitioned_seq_length = seq_length // cp_size
 
     if pp_size == 1:
         assert tokens is not None

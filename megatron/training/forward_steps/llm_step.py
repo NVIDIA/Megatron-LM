@@ -225,7 +225,7 @@ def forward_step(
                 else None
             ),
         )
-        prepare_cached_logits_batch(cp_batch, cp_group=pg_collection.cp)
+        prepare_cached_logits_batch(cp_batch, pg_collection=pg_collection)
         batch = cp_batch.get_batch()
         # The scheduler already supplies global totals. Otherwise each physical rank
         # counts a logical microbatch only once, not once per virtual model chunk.

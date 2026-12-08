@@ -268,7 +268,7 @@ def forward_step(data_iterator, model: HybridModel, *, loss_func=language_model_
         from megatron.training.distillation.utils import prepare_cached_logits_batch
 
         prepare_cached_logits_batch(
-            cp_batch, cp_group=get_attr_wrapped_model(model, "pg_collection").cp
+            cp_batch, pg_collection=get_attr_wrapped_model(model, "pg_collection")
         )
 
     timers('batch-generator').stop()
