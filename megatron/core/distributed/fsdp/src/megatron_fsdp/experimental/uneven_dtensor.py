@@ -191,6 +191,8 @@ def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
         )
 
     main_weight = parameter_group.main_weight
+    # TODO: All-gather only this parameter, not the whole buffer, to avoid redundant communication
+    # when gathering every parameter of a group.
     replicated = main_weight.redistribute((Replicate(),) * main_weight.mesh.ndim)
     return replicated.get_tensor_view(index).clone()
 
