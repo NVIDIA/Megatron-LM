@@ -17,8 +17,10 @@ pytest.importorskip("modelopt", reason="modelopt is not installed")
 import modelopt.torch.opt as mto
 import modelopt.torch.utils.distributed as mdist
 
+from megatron.core.post_training.modelopt import checkpointing as core_checkpointing
 from megatron.core.post_training.modelopt.checkpointing import (
     _load_extra_state_from_sharded_checkpoint,
+    forget_modelopt_checkpoint_layout,
     remove_per_module_state,
     restore_sharded_modelopt_state,
     save_modelopt_state,
@@ -125,6 +127,64 @@ class TestSaveShardedModeloptState:
         assert mock_save.call_args.args[1] == f"{tmp_path}/modelopt_state"
 
 
+@pytest.fixture
+def hooks(monkeypatch):
+    """ModelOpt's checkpoint hooks, mocked."""
+    hooks = mock.MagicMock()
+    monkeypatch.setattr(core_checkpointing, "_modelopt_hooks", lambda: hooks)
+    return hooks
+
+
+@pytest.fixture
+def no_hooks(monkeypatch):
+    """A ModelOpt version without checkpoint hooks."""
+    monkeypatch.setattr(core_checkpointing, "_modelopt_hooks", lambda: None)
+
+
+class TestModelOptHooks:
+    def test_restore_delegates(self, hooks, tmp_path):
+        model = [mock.MagicMock()]
+        with mock.patch.object(mto, "restore_from_modelopt_state") as mock_restore:
+            restore_sharded_modelopt_state(model, tmp_path, prefix="model.")
+        hooks.restore_sharded.assert_called_once_with(model, str(tmp_path), prefix="model.")
+        mock_restore.assert_not_called()
+
+    def test_save_strips_through_hooks(self, hooks, tmp_path):
+        with (
+            mock.patch.object(mto.ModeloptStateManager, "is_converted", return_value=True),
+            mock.patch.object(mto, "modelopt_state", return_value={"modelopt_state_dict": []}),
+            mock.patch.object(mdist, "is_master", return_value=True),
+            mock.patch.object(core_checkpointing, "save"),
+        ):
+            save_sharded_modelopt_state([mock.MagicMock()], str(tmp_path))
+        hooks.strip_per_module_state.assert_called_once_with({"modelopt_state_dict": []})
+
+    def test_forget_layout(self, hooks, monkeypatch):
+        model = [mock.MagicMock()]
+        forget_modelopt_checkpoint_layout(model)
+        hooks.forget_checkpoint_layout.assert_called_once_with(model)
+        monkeypatch.setattr(core_checkpointing, "_modelopt_hooks", lambda: None)
+        forget_modelopt_checkpoint_layout(model)  # No-op without the hooks.
+
+    def test_load_checkpoint_forgets_layout_even_on_failure(self, monkeypatch):
+        from megatron.training import checkpointing
+
+        forget = mock.Mock()
+        monkeypatch.setattr(checkpointing, "has_nvidia_modelopt", True)
+        monkeypatch.setattr(checkpointing, "forget_modelopt_checkpoint_layout", forget)
+        model = [mock.MagicMock()]
+
+        @checkpointing._forget_modelopt_checkpoint_layout_after
+        def load(ddp_model, optimizer):
+            raise RuntimeError("load failed")
+
+        with pytest.raises(RuntimeError, match="load failed"):
+            load(model, None)
+        forget.assert_called_once_with(model)
+        assert checkpointing.load_checkpoint.__wrapped__.__name__ == "load_checkpoint"
+
+
+@pytest.mark.usefixtures("no_hooks")
 class TestRestoreShardedModeloptState:
     def test_multiple_models_raises(self):
         with pytest.raises(ValueError, match="virtual pipeline"):
