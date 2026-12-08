@@ -84,8 +84,15 @@ class FsdpModule:
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
+        all_planes_in_backward = schedule_policy.all_planes_in_backward_parameters
+        if unknown := sorted(all_planes_in_backward - owned_parameters.keys()):
+            raise ValueError(
+                f"all_planes_in_backward_parameters names parameters this module does not own: "
+                f"{unknown}."
+            )
         parameter_groups = []
-        for group_parameters in _group_parameters(owned_parameters):
+        groups_with_all_planes_in_backward = []
+        for group_parameters in _group_parameters(owned_parameters, all_planes_in_backward):
             first_parameter = next(iter(group_parameters.values()))
             group_dtype = effective_dtype(first_parameter)
             parameter_groups.append(
@@ -107,7 +114,11 @@ class FsdpModule:
                     shard_layout=shard_layout,
                 )
             )
+            groups_with_all_planes_in_backward.append(
+                not all_planes_in_backward.isdisjoint(group_parameters)
+            )
         self._parameter_groups = tuple(parameter_groups)
+        self._groups_with_all_planes_in_backward = tuple(groups_with_all_planes_in_backward)
         self._trainable_parameter_countdown = Countdown(
             schedule_policy.grad_accumulation_count
             if schedule_policy.grad_accumulation_count is not None
@@ -375,8 +386,12 @@ class FsdpModule:
         if phase is Phase.FORWARD and self._schedule_policy.unshard_all_planes_in_forward:
             phase = None
         with torch.cuda.stream(self.context.allgather_stream):
-            for group in self._parameter_groups:
-                group.unshard_parameters(phase)
+            for group, all_planes_in_backward in zip(
+                self._parameter_groups, self._groups_with_all_planes_in_backward
+            ):
+                group.unshard_parameters(
+                    None if phase is Phase.BACKWARD and all_planes_in_backward else phase
+                )
 
     def post_forward(self) -> None:
         """Return parameters to their sharded resting state after forward compute."""
@@ -576,10 +591,12 @@ def _collect_owned_parameters(root_module: nn.Module) -> dict[str, nn.Parameter]
     return parameters
 
 
-def _group_parameters(parameters: dict[str, nn.Parameter]) -> list[dict[str, nn.Parameter]]:
-    grouped: dict[tuple[torch.dtype, bool], dict[str, nn.Parameter]] = {}
+def _group_parameters(
+    parameters: dict[str, nn.Parameter], all_planes_in_backward: frozenset[str] = frozenset()
+) -> list[dict[str, nn.Parameter]]:
+    grouped: dict[tuple[torch.dtype, bool, bool], dict[str, nn.Parameter]] = {}
     for name, parameter in parameters.items():
-        key = (effective_dtype(parameter), parameter.requires_grad)
+        key = (effective_dtype(parameter), parameter.requires_grad, name in all_planes_in_backward)
         grouped.setdefault(key, {})[name] = parameter
     return [grouped[key] for key in grouped]
 

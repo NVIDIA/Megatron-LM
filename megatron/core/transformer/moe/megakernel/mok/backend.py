@@ -165,10 +165,12 @@ class MoKMegakernel(MegakernelBackend):
             # Megatron-FSDP swaps the routed experts' Parameter objects between their sharded
             # and gathered forms, and a parameter has one owning FSDP unit, so keep no aliases.
             self._routed_experts_ref = ref(routed_experts)
-            # A split MXFP8 weight view needs both planes when MOK builds it, in forward and
-            # again in backward after FSDP regathers the weights.
-            routed_experts.needs_all_weight_planes_in_forward = True
-            routed_experts.needs_all_weight_planes_in_backward = True
+            # MOK's forward reads only rowwise planes, which FSDP gathers for forward by default.
+            # Its backward reads FC1's rowwise and columnwise planes and FC2's columnwise ones,
+            # which FSDP gathers for backward by default; ask it for FC1's rowwise planes too.
+            routed_experts.parameters_needing_all_weight_planes_in_backward = tuple(
+                f"linear_fc1.weight{index}" for index in range(num_local_experts)
+            )
         elif self.native_single_grouped_weights:
             # Register aliases of the same Parameter objects so DDP's MOK forward
             # pre-hook waits for their overlap-param-gather buckets. named_parameters
@@ -449,7 +451,7 @@ class MoKMegakernel(MegakernelBackend):
         self._weight_views_captured = False
 
     @torch.no_grad()
-    def quantized_routed_weights(self):
+    def quantized_routed_weights(self, *, columnwise: bool = True):
         """Alias native payloads and refresh the converted scales after parameter sync.
 
         With overlapped parameter gathering, DDP's pre-hook on our aliases finishes
@@ -460,18 +462,23 @@ class MoKMegakernel(MegakernelBackend):
         so descriptors keep their addresses. It does not requantize the weights.
         """
         if self.runs_in_routed_experts:
-            # FSDP gathers the routed weights into new storage for each forward and backward.
+            # FSDP gathers the routed weights into new storage for each forward and backward,
+            # only the planes each phase reads: rowwise ones for forward, FC1's two planes and
+            # FC2's columnwise ones for backward.
             fc1_weight_view = self._routed_weight_view(
                 self.routed_fc1_parameters,
                 rows=2 * self.intermediate_size,
                 columns=self.hidden_size,
                 cached_view=None,
+                columnwise=columnwise,
             )
             fc2_weight_view = self._routed_weight_view(
                 self.routed_fc2_parameters,
                 rows=self.hidden_size,
                 columns=self.intermediate_size,
                 cached_view=None,
+                rowwise=not columnwise,
+                columnwise=columnwise,
             )
             return fc1_weight_view, fc2_weight_view
         if (
@@ -510,9 +517,12 @@ class MoKMegakernel(MegakernelBackend):
         self.is_first_microbatch = False
         return self._routed_weight_view_cache
 
-    def _routed_weight_view(self, parameters, *, rows, columns, cached_view):
+    def _routed_weight_view(
+        self, parameters, *, rows, columns, cached_view, rowwise=True, columnwise=True
+    ):
         """Select the storage adapter using this backend's layout and precision."""
         if self.native_single_grouped_weights:
+            assert rowwise and columnwise, "Single grouped MOK weight views always hold both planes"
             return _native_single_grouped_weight_view(
                 parameters[0],
                 num_experts=self.num_local_experts,
@@ -527,6 +537,8 @@ class MoKMegakernel(MegakernelBackend):
             columns=columns,
             use_mxfp8=self.use_mxfp8_weights,
             cached_view=cached_view,
+            rowwise=rowwise,
+            columnwise=columnwise,
         )
 
     # Checkpoint contract: native MCore expert modules own the canonical parameters,

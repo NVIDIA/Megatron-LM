@@ -264,3 +264,74 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype):
         functional.clear_workspace_cache()
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+def test_split_mxfp8_forward_view_needs_only_rowwise_planes():
+    """MFSDP v2 gathers only rowwise MXFP8 planes for forward, which is all MoK's forward reads."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("MoK is not supported on this GPU")
+    pytest.importorskip("mok.functional")
+    tex = pytest.importorskip("transformer_engine_torch")
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    from megatron.core.transformer.moe.megakernel.mok.weights import _native_split_weight_view
+
+    rows, columns = 256, 128
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    params = [quantizer(torch.randn(rows, columns, device="cuda")) for _ in range(2)]
+    view = dict(rows=rows, columns=columns, use_mxfp8=True)
+    full = _native_split_weight_view(params, **view)
+    rowwise = _native_split_weight_view(params, **view, columnwise=False)
+    assert rowwise.transposed_data is None and rowwise.transposed_storage_table is None
+    torch.testing.assert_close(rowwise.storage_table, full.storage_table, rtol=0, atol=0)
+    for actual, expected in zip(rowwise.scale_tensors, full.scale_tensors, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    for param in params:
+        param.update_usage(columnwise_usage=False)
+    _native_split_weight_view(params, **view, columnwise=False)
+    with pytest.raises(RuntimeError, match="columnwise_data"):
+        _native_split_weight_view(params, **view)
+
+
+@pytest.mark.launch_on_gb200
+def test_split_mxfp8_fc2_backward_view_needs_only_columnwise_planes():
+    """MFSDP v2 gathers only FC2's columnwise MXFP8 planes for backward, which MoK reads."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("MoK is not supported on this GPU")
+    pytest.importorskip("mok.functional")
+    tex = pytest.importorskip("transformer_engine_torch")
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    from megatron.core.transformer.moe.megakernel.mok.weights import _native_split_weight_view
+
+    rows, columns = 256, 128
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    params = [quantizer(torch.randn(rows, columns, device="cuda")) for _ in range(2)]
+    view = dict(rows=rows, columns=columns, use_mxfp8=True)
+    full = _native_split_weight_view(params, **view)
+    columnwise = _native_split_weight_view(params, **view, rowwise=False)
+    assert columnwise.native_columnwise
+    torch.testing.assert_close(
+        columnwise.transposed_storage_table, full.transposed_storage_table, rtol=0, atol=0
+    )
+    for actual, expected in zip(
+        columnwise.transposed_scale_tensors, full.transposed_scale_tensors, strict=True
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    # MoK requires the rowwise fields, which repeat the columnwise ones it reads.
+    assert columnwise.storage_table is columnwise.transposed_storage_table
+    assert columnwise.scale_storage_table is columnwise.transposed_scale_storage_table
+
+    for param in params:
+        param.update_usage(rowwise_usage=False)
+    _native_split_weight_view(params, **view, rowwise=False)
+    with pytest.raises(RuntimeError, match="rowwise_data"):
+        _native_split_weight_view(params, **view)

@@ -44,6 +44,12 @@ class SchedulePolicy:
             a module's forward needs both orientations of its MXFP8 weights, e.g. an
             operation that saves the weight for backward and validates both planes up
             front. Backward still re-gathers the columnwise planes into the same storage.
+        all_planes_in_backward_parameters: Names of parameters, relative to the module, whose
+            backward unshards gather MXFP8 rowwise planes along with columnwise ones. They form
+            their own parameter groups, so the module's other MXFP8 weights still gather only
+            columnwise planes in backward. Use it when a backward reads both orientations of
+            some weights, e.g. to recompute a projection, and only the transpose of others.
+            ``unshard_all_planes_in_backward`` applies to every parameter.
     """
 
     forward_prefetch_size: int | None = None
@@ -52,6 +58,7 @@ class SchedulePolicy:
     grad_accumulation_count: int | None = None
     unshard_all_planes_in_backward: bool = False
     unshard_all_planes_in_forward: bool = False
+    all_planes_in_backward_parameters: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         """Validate non-negative prefetch budgets."""
