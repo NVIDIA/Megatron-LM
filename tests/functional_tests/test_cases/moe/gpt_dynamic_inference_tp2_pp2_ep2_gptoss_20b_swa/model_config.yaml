@@ -50,7 +50,6 @@ MODEL_ARGS:
   --moe-router-load-balancing-type: aux_loss
   --moe-aux-loss-coeff: 0.0
   --untie-embeddings-and-output-weights: true
-  --disable-bias-linear: true
   --normalization: RMSNorm
   --position-embedding-type: yarn
   --rotary-base: 150000
