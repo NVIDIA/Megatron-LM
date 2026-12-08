@@ -2,10 +2,8 @@
 
 """Qwen3.5 text recipes build, serialize and finalize as native MLM configs, offline."""
 
-import importlib.util
 import inspect
 from copy import deepcopy
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -254,11 +252,9 @@ def test_deterministic_recipe_meets_determinism_contract():
 
 @pytest.mark.parametrize("recipe", RECIPES)
 def test_run_recipe_dry_run(recipe, capsys):
-    script = Path(__file__).resolve().parents[4] / "scripts" / "run_recipe.py"
-    spec = importlib.util.spec_from_file_location("run_recipe", script)
-    runner = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(runner)
-    runner.main(
+    from examples.bridge.recipes import run_recipe
+
+    run_recipe.main(
         [
             "--recipe",
             f"megatron.bridge.recipes.qwen35:{recipe.__name__}",

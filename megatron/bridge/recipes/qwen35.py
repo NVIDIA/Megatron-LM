@@ -10,10 +10,9 @@ downloaded: constructing a recipe reads the text model config of
 Qwen/Qwen3.5-9B-Base or Qwen/Qwen3.5-35B-A3B-Base at a pinned revision, and
 training startup loads the same repository's tokenizer.
 
-MLM's scripts/run_recipe.py does not yet select the text forward step for these
-configs by default, so name it explicitly:
+Launch a recipe from the repository root with MLM's recipe runner:
 
-    python -m torch.distributed.run --nproc-per-node=8 scripts/run_recipe.py \\
+    python -m torch.distributed.run --nproc-per-node=8 examples/bridge/recipes/run_recipe.py \\
         --recipe megatron.bridge.recipes.qwen35:qwen35_text_9b_pretrain_8gpu_gb200_bf16_config \\
         --forward-step megatron.training.forward_steps.llm_step:forward_step
 
