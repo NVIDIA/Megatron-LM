@@ -57,3 +57,29 @@ convolution mask would also have to be implemented by an integration that consum
 left-padded sequences. BF16 embedding gradients on repeatedly accessed rows can differ
 in their last bits because the canonical per-head and HF fused layouts sum repeats in
 different orders.
+
+## Import the PLE weights
+
+With the Qwen conversion tool installed, run this from the Megatron checkout.
+
+```bash
+python tools/engram/convert_qwen_ple.py --hf-checkpoint "$HF_CHECKPOINT" \
+    --hf-layer-indices 1 --output "$PLE_BUNDLES"
+```
+
+The converter reads the checkpoint index and the model's PLE layer order. The released
+128 `ngram_embedding.shard_N.weight` tensors are consecutive row ranges of the fused table
+and must be assembled in numerical order. Allow about 95.4 GiB of host memory for the BF16
+output tables of this layer, plus the current input shard and dense weights.
+
+After constructing the matching production-width module, load the bundle before training.
+
+```python
+from tools.engram.convert_qwen_ple import load_bundle_into_engram
+
+bundle = torch.load(bundle_dir / "ple_layer_0_hf1.pt", map_location="cpu", weights_only=True)
+load_bundle_into_engram(ple, bundle)
+```
+
+The bundle covers the selected PLE layer. The host's checkpoint workflow owns the rest of
+the model and its optimizer state.
