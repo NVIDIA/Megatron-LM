@@ -419,7 +419,7 @@ class SimplifiedDSGQAIndexer(MegatronModule):
                 skip_weight_param_allocation=False,
                 parallel_mode="duplicated",
             )
-        if self.pg_collection.tp.size() > 1:
+        if self.pg_collection.tp is not None and self.pg_collection.tp.size() > 1:
             for param in self.parameters():
                 # Indexer inputs are gathered to the full sequence on every TP rank, so these
                 # duplicated weights compute full gradients (averaged across TP, not SP-summed).
@@ -436,7 +436,12 @@ class SimplifiedDSGQAIndexer(MegatronModule):
         else:
             # forward_qk gathers SP shards before calling _apply_rope, so q.size(0) is already
             # the full TP sequence length rather than S // TP.
-            rotary_seq_len = q.size(0) * self.pg_collection.cp.size()
+            cp_size = (
+                self.pg_collection.cp.size()
+                if self.pg_collection.cp is not None
+                else self.config.context_parallel_size
+            )
+            rotary_seq_len = q.size(0) * cp_size
         if _dsa_rope_setting(self.config, "rope_type") == "rope":
             rotary_pos_emb = self.rotary_pos_emb(rotary_seq_len, packed_seq=False)
             mscale = 1.0
@@ -463,10 +468,9 @@ class SimplifiedDSGQAIndexer(MegatronModule):
         gather_sp: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Project the indexer's Q and its separately learned K from the layer input."""
+        tp_size = self.pg_collection.tp.size() if self.pg_collection.tp is not None else 1
         should_gather_sp = (
-            self.config.sequence_parallel and self.pg_collection.tp.size() > 1
-            if gather_sp is None
-            else gather_sp
+            self.config.sequence_parallel and tp_size > 1 if gather_sp is None else gather_sp
         )
         if should_gather_sp:
             hidden_states = gather_from_sequence_parallel_region(
@@ -692,7 +696,8 @@ class DSGQACoreAttention(MegatronModule):
         assert attention_bias is None, "attention_bias is not supported for DSA-GQA."
         assert packed_seq_params is None, "Packed sequence is not supported for DSA-GQA."
         pg_collection = getattr(self.indexer, "pg_collection", None)
-        tp_size = pg_collection.tp.size() if pg_collection is not None else 1
+        tp_group = getattr(pg_collection, "tp", None)
+        tp_size = tp_group.size() if tp_group is not None else 1
         sp_sharded = (
             getattr(self.config, "sequence_parallel", False)
             and tp_size > 1
@@ -876,7 +881,8 @@ class DSGQACoreAttention(MegatronModule):
                 "fixed-length batches."
             )
         pg_collection = getattr(self.indexer, "pg_collection", None)
-        tp_size = pg_collection.tp.size() if pg_collection is not None else 1
+        tp_group = getattr(pg_collection, "tp", None)
+        tp_size = tp_group.size() if tp_group is not None else 1
         expected_hidden_len = key.size(0) // tp_size if sequence_parallel else key.size(0)
         if query.size(0) != key.size(0) or hidden_states.size(0) != expected_hidden_len:
             raise NotImplementedError(
