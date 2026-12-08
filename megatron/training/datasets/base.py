@@ -29,7 +29,7 @@ class DatasetConfig(ABC):
     loader compatibility checks; the run container owns model/data consistency.
     """
 
-    allowed_dataloader_types = ("single", "cyclic", "batch", "external")
+    allowed_dataloader_types = ("single", "cyclic", "external")
     requires_drop_last = False
     is_sft = False
     has_cu_seqlens = False

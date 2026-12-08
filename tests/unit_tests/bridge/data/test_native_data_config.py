@@ -21,7 +21,6 @@ from megatron.training.config import (
     TokenizerConfig,
 )
 from megatron.training.datasets import data_samplers
-from megatron.training.datasets.batch_utils import iter_microbatches
 from megatron.training.datasets.providers import build_gpt_datasets
 from megatron.training.models import GPTModelConfig
 from megatron.training.recipes.sft import _sft_common
@@ -58,7 +57,7 @@ def test_sft_recipe_edits_validate_without_mutation_and_roundtrip():
 
 
 @pytest.mark.parametrize("packing", ["enable_in_batch_packing", "enable_global_batch_packing"])
-def test_packing_sampler_compatibility_is_checked_by_data_container(packing):
+def test_global_batch_loader_is_rejected_before_building_packed_data(packing):
     data = DataConfig(
         dataset=GPTSFTDatasetConfig(seq_length=32, dataset_root="/data", **{packing: True}),
         dataloader=DataloaderConfig(dataloader_type="batch"),
@@ -88,7 +87,7 @@ def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monke
     assert len(train[0]["input_ids"]) <= 17
 
 
-def test_packed_sft_native_loader_splits_batches_and_resumes_exactly(tmp_path, monkeypatch):
+def test_packed_sft_native_microbatch_loader_resumes_exactly(tmp_path, monkeypatch):
     # Two documents per packed row; each row has distinct token IDs.
     path = tmp_path / "train.idx.parquet"
     rows = [
@@ -129,12 +128,10 @@ def test_packed_sft_native_loader_splits_batches_and_resumes_exactly(tmp_path, m
         monkeypatch.setattr(data_samplers.mpu, "get_data_parallel_rank", lambda: rank)
         loader = data_samplers.build_pretraining_data_loader(dataset, 0)
         iterator = iter(loader)
-        first = next(iterator)
-        first_rows.extend(first["tokens"][:, 0].tolist())
-        microbatches = list(iter_microbatches(iter([first]), 1))
-        assert len(microbatches) == 2
+        # Two microbatches per DP rank consume one four-sample training batch.
+        microbatches = [next(iterator), next(iterator)]
+        first_rows.extend(micro["tokens"][0, 0].item() for micro in microbatches)
         assert all(micro["tokens"].shape == (1, 16) for micro in microbatches)
-        assert torch.equal(torch.cat([micro["tokens"] for micro in microbatches]), first["tokens"])
         assert all("cu_seqlens_q" in micro for micro in microbatches)
         assert all(micro["loss_mask"].dtype == torch.float32 for micro in microbatches)
         assert all(

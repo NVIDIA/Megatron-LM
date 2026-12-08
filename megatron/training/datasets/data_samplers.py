@@ -14,7 +14,6 @@ from torch.utils.data import Dataset
 from megatron.core import mpu
 from megatron.core.datasets.utils import Split
 from megatron.training.datasets.base import DatasetConfig
-from megatron.training.datasets.batch_sampler import MegatronPretrainingBatchSampler
 from megatron.training.dist_signal_handler import DistributedSignalHandler
 from megatron.training.global_vars import get_run_config
 
@@ -93,21 +92,6 @@ def build_pretraining_data_loader(dataset, consumed_samples):
             data_parallel_rank=mpu.get_data_parallel_rank(),
             data_parallel_size=mpu.get_data_parallel_world_size(),
             drop_last=dataloader_cfg.drop_last,
-        )
-    elif dataloader_type == 'batch':
-        batch_sampler = MegatronPretrainingBatchSampler(
-            total_samples=len(dataset),
-            consumed_samples=consumed_samples,
-            micro_batch_size=micro_batch_size,
-            global_batch_size=(
-                cfg.validation.eval_global_batch_size if is_eval else cfg.train.global_batch_size
-            ),
-            data_parallel_rank=mpu.get_data_parallel_rank(),
-            data_parallel_size=mpu.get_data_parallel_world_size(),
-            drop_last=dataloader_cfg.drop_last,
-            pad_samples_to_global_batch_size=not dataloader_cfg.drop_last,
-            seed=getattr(cfg.data.dataset, "seed", cfg.rng.seed),
-            shuffle=not is_eval,
         )
     elif dataloader_type == 'cyclic':
         batch_sampler = MegatronPretrainingRandomSampler(

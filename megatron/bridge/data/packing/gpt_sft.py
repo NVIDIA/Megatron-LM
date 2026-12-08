@@ -382,9 +382,8 @@ class GPTSFTPackedDataset(GPTSFTDataset):
         processed_batch["padding_mask"] = torch.BoolTensor(padding_masks)
 
         if self.return_cu_seqlen:
-            # The DataLoader collates every row assigned to this data-parallel rank before
-            # the training loop splits that global batch into MBS1 microbatches. Extend the
-            # boundary arrays with zero-length sequences so ragged rows form tensors while
+            # Extend the boundary arrays with zero-length sequences so ragged
+            # rows within a microbatch form tensors while
             # retaining the direct MCore/TE cumulative-offset contract.
             boundary_batches = [cu_seqlens]
             if cu_seqlens_padded is not None:

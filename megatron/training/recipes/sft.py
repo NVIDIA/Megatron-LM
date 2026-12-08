@@ -88,7 +88,7 @@ def _sft_common() -> PretrainConfigContainer:
                 seed=5678,
             ),
             dataloader=DataloaderConfig(
-                dataloader_type="batch", num_workers=1, persistent_workers=False
+                dataloader_type="cyclic", num_workers=1, persistent_workers=False
             ),
         ),
         tokenizer=TokenizerConfig(tokenizer_type="HuggingFaceTokenizer"),

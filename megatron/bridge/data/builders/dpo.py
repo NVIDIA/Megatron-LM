@@ -18,8 +18,8 @@
 
 ``DPODatasetConfig`` + ``DPODatasetBuilder`` + the registered
 ``dpo_train_valid_test_datasets_provider`` follow the config-and-builder dataset
-architecture (registered in ``data/utils.py``); loader construction is the DPO
-branch of ``data/loaders.py``.
+architecture (registered in ``data/utils.py``). Pair-aware native loader and
+training integration are separate follow-up work.
 """
 
 import json
@@ -60,7 +60,7 @@ class DPODatasetConfig(DatasetConfig):
     validation split is built only when the run actually validates
     (``validation.eval_iters``/``eval_interval`` > 0).
 
-    Batch sizes stay row-denominated; pair halving happens only in the loader builder.
+    The dataset yields pairs; its collator expands each pair into two model rows.
     """
 
     seq_length: int
@@ -82,7 +82,8 @@ class DPODatasetConfig(DatasetConfig):
     """Extra chat-template kwargs for every row, e.g. ``{"truncate_history_thinking": false}`` so multi-turn
     trajectories keep the reasoning of turns before the last user message (Nemotron 3 / Qwen3 strip it)."""
     num_pairs: int = 0
-    allowed_dataloader_types = ("batch",)
+    # Pair-aware loader integration is not part of this dataset port.
+    allowed_dataloader_types = ()
     is_sft = False
     pad_seq_length_to_mult: int = 1
     """Round each batch's padded row length up to this multiple. Sequence parallelism needs

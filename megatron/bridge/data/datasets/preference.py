@@ -15,16 +15,15 @@
 # limitations under the License.
 
 import json
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import Dataset
 
 from megatron.bridge.data.collators.sequence_padding import _ceil_to_multiple
-from megatron.bridge.data.samplers import build_pretraining_data_loader
 from megatron.core.msc_utils import MultiStorageClientFeature
 
 SCORING_METADATA_FILENAME = "scoring_metadata.json"
@@ -250,52 +249,3 @@ def preference_collate_fn(
         collated["ref_logprob_sum"] = torch.tensor(ref_sums, dtype=torch.float32)
         collated["ref_num_tokens"] = torch.tensor(ref_counts, dtype=torch.long)
     return collated
-
-
-def build_preference_data_loader(
-    dataset: Dataset,
-    micro_batch_size: int,
-    global_batch_size: int,
-    data_parallel_rank: int,
-    data_parallel_size: int,
-    consumed_samples: int,
-    num_workers: int = 0,
-    pin_memory: bool = True,
-    worker_init_fn: Callable[[int], None] | None = None,
-    shuffle: bool = True,
-    seed: int | None = None,
-) -> DataLoader:
-    """Build a DPO loader from row-denominated sizes (one pair == two rows), halved here for the stock loader."""
-    if micro_batch_size % 2 != 0 or global_batch_size % 2 != 0:
-        raise ValueError(
-            f"DPO batch sizes are row-denominated and must be even (one pair == two rows); "
-            f"got micro_batch_size={micro_batch_size}, global_batch_size={global_batch_size}."
-        )
-    if consumed_samples % 2 != 0:
-        raise ValueError(f"consumed_samples must be even for DPO, got {consumed_samples}.")
-    # The sampler checks this too, but reports the halved pair counts, which do not
-    # match the row-denominated numbers the user configured.
-    if global_batch_size % (micro_batch_size * data_parallel_size) != 0:
-        raise ValueError(
-            f"global_batch_size={global_batch_size} must be divisible by "
-            f"micro_batch_size*data_parallel_size={micro_batch_size * data_parallel_size}."
-        )
-
-    return build_pretraining_data_loader(
-        dataset,
-        consumed_samples=consumed_samples // 2,
-        dataloader_type="batch",
-        micro_batch_size=micro_batch_size // 2,
-        global_batch_size=global_batch_size // 2,
-        num_workers=num_workers,
-        data_sharding=False,  # unused by the 'batch' sampler
-        worker_init_fn=worker_init_fn,
-        collate_fn=dataset.collate_fn,
-        pin_memory=pin_memory,
-        persistent_workers=num_workers > 0,
-        data_parallel_rank=data_parallel_rank,
-        data_parallel_size=data_parallel_size,
-        drop_last=True,
-        shuffle=shuffle,
-        seed=seed,
-    )

@@ -44,7 +44,7 @@ from megatron.training.datasets.base import DatasetConfig
 from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDataset, SFTDatasetConfig
 from megatron.training.datasets.varlen_dataset import MockVarlenDataset, VarlenDataset
 
-DataloaderType = Literal["single", "cyclic", "batch", "external"]
+DataloaderType = Literal["single", "cyclic", "external"]
 """The loader kinds; the CLI choices of ``--dataloader-type`` come from this annotation."""
 DATALOADER_TYPES = get_args(DataloaderType)
 # Family -> (dataset class, mock dataset class or None): the legacy family flags select the class
@@ -93,7 +93,7 @@ class DataloaderConfig:
     """Keep DataLoader workers alive between epochs. Forced to False when num_workers == 0."""
 
     drop_last: bool = True
-    """Drop the last incomplete batch (single and batch samplers)."""
+    """Drop the last incomplete batch (single sampler)."""
 
     prefetch_factor: int | None = None
     """Batches prefetched per worker; None keeps PyTorch's default. Ignored without workers."""

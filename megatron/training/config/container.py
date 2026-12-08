@@ -844,13 +844,6 @@ class PretrainConfigContainer(ConfigContainerBase):
         ``finalize()``.
         """
         transformer = getattr(self.model, "transformer", None)
-        if self.data.dataloader.dataloader_type == "batch":
-            if self.train.rampup_batch_size or self.train.step_batch_size_schedule:
-                raise ValueError("The batch sampler requires a constant global batch size.")
-            if self.validation.full_validation:
-                raise ValueError(
-                    "Full validation requires the single loader, not the batch sampler."
-                )
         if transformer is not None:
             loader_type = self.data.dataloader.dataloader_type
             if getattr(transformer, "dynamic_context_parallel", False) and loader_type not in (

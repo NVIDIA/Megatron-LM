@@ -40,16 +40,7 @@ class DatasetConfig(NativeDatasetConfig):
         specs = getattr(self, "offline_packing_specs", None)
         return specs.packed_sequence_size if specs is not None else self.seq_length
 
-    @property
-    def allowed_dataloader_types(self) -> tuple[str, ...]:
-        """Online packing and MIMO routing consume microbatches, not global batches."""
-        if (
-            getattr(self, "enable_in_batch_packing", False)
-            or getattr(self, "enable_global_batch_packing", False)
-            or getattr(self, "megatron_mimo_scalable_dp", False)
-        ):
-            return ("single", "cyclic")
-        return ("single", "cyclic", "batch")
+    allowed_dataloader_types = ("single", "cyclic")
 
     @property
     def requires_drop_last(self) -> bool:

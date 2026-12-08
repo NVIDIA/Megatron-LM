@@ -14,12 +14,18 @@ compatibility is checked by `DataConfig.validate()` without changing the config.
 `megatron.training.recipes.sft._sft_common()` supplies an editable, argument-free
 SQuAD SFT template. Model-specific recipes must set the model and tokenizer.
 The native dataset provider can dispatch these builders, and the native loader
-supports the global-batch sampler, dataset collation, and subsequent microbatch
-splitting. Existing indexed GPT/FIM/SFT/Varlen selection is unchanged.
+collates one microbatch at a time. Bridge's global-batch sampler and subsequent
+microbatch splitting are not ported. The SFT template uses the native cyclic
+sampler and fixed-width offline packs. Variable-width PP requires Core's
+dynamic-shape communication and a compatible batch path. Core's online
+global-batch packing scheduler is separate and remains supported by the data
+interfaces. Existing indexed GPT/FIM/SFT/Varlen selection is unchanged.
 
 This remains a preparatory port, not end-to-end model recipe validation. Model-specific
 forward steps (VLM/MIMO/DPO), distributed packing integration and automatic external
-loader-state checkpoint/resume integration remain follow-up work. Unused loader-state
+loader-state checkpoint/resume integration remain follow-up work. DPO's unused
+global-batch loader helper is omitted; native loading is rejected until a
+pair-aware loader is integrated. Unused loader-state
 path fields are not copied into the native loader config.
 
 For direct use, construct a builder with its dataset config and call
