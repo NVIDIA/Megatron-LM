@@ -68,9 +68,9 @@ def collect_linked_event_groups(
     for event in events:
         if event.device_type != DeviceType.CUDA:
             continue
-        group = groups_by_correlation.get(event.linked_correlation_id)
-        if group is None:
+        linked_group = groups_by_correlation.get(event.linked_correlation_id)
+        if linked_group is None:
             continue
-        group.append(event)
+        linked_group.append(event)
 
     return list(groups_by_operation.values())
