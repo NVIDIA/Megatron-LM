@@ -82,8 +82,8 @@ QUANTILE = dict(
 # The base of the MoE rows above context-parallel size 1. Neither pack of its batch has a pad
 # row, which a flat router would count. It has one router, in front of the attention layers: the
 # router reads the embeddings, which are equal in both packs, so its expert counts depend on
-# the token weights only. Behind an attention layer the two packs round differently in bf16,
-# and a token with two nearly tied scores can go to another expert. The parameters are bf16:
+# the token weights only. Behind an attention layer, the expert counts of a second router
+# differed between the two packs in a run at context-parallel size 2. The parameters are bf16:
 # under bf16 autocast the gating of an fp32 router fails, on a flat pack too.
 MOE_CP2_ROW = Row(
     pattern="E*-*", mode="bf16", cp=2, config=MOE, tolerance=dict(scalars=1e-3), batch=ALIGNED_BATCH

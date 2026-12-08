@@ -257,7 +257,7 @@ It needs `--rl-use-sequence-packing`.
   rounding, not bit for bit.
 - An MoE router behind a Mamba layer gets inputs that agree with the flat pack to rounding
   only. A token with two nearly tied router scores can then go to another expert.
-- No test runs a model with pipeline parallelism above 1, dynamic context parallelism
-  (`local_cp_size`), fine-grained activation offloading or the HybridEP dispatcher. No test
-  runs a shared-prefix pack through a schedule plan (`GPTModel.build_schedule_plan`) or a pack
-  that is all padding.
+- No test runs a model with pipeline parallelism above 1, a `local_cp_size` that differs from
+  the context-parallel size of the model, fine-grained activation offloading or the HybridEP
+  dispatcher. No test runs a shared-prefix pack through a schedule plan
+  (`GPTModel.build_schedule_plan`) or a pack that is all padding.
