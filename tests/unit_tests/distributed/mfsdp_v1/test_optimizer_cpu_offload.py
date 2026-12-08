@@ -71,7 +71,7 @@ def _step(model, optimizer, inputs):
     torch.cuda.synchronize()
 
 
-def _snapshot(optimizer):
+def _snapshot(optimizer, include_master=False):
     hdo = optimizer.optimizer
     return [
         {
@@ -79,7 +79,7 @@ def _snapshot(optimizer):
             **{
                 key: to_local_if_dtensor(value).detach().cpu().clone()
                 for key, value in hdo.state.get(param, {}).items()
-                if key in ("exp_avg", "exp_avg_sq")
+                if key in ("exp_avg", "exp_avg_sq") or (include_master and key == "master_param")
             },
         }
         for group in hdo.param_groups
@@ -137,7 +137,7 @@ def test_fsdp_v1_cpu_offload_update_and_checkpoint(
             _step(ref_model, ref_optimizer, batch)
             _step(model, optimizer, batch)
             assert_close(_snapshot(optimizer), _snapshot(ref_optimizer), rtol=2e-3, atol=5e-6)
-        trained = _snapshot(optimizer)
+        trained = _snapshot(optimizer, include_master=True)
         updated = any(
             not torch.equal(before["param"], after["param"])
             for before, after in zip(initial, trained)
@@ -160,10 +160,7 @@ def test_fsdp_v1_cpu_offload_update_and_checkpoint(
         restored_model, restored_optimizer = _build(
             1.0, overlap, pin_memory, decoupled_grad, seed=294
         )
-        _step(restored_model, restored_optimizer, inputs[2])
-        # The warmup step starts gathering its next forward's weights. Drain
-        # that gather before overwriting the destination's checkpoint buffers.
-        restored_model.synchronize_param_gather()
+        assert not restored_optimizer.optimizer.state
         restore_state = _checkpoint_state(restored_model, restored_optimizer, is_loading=True)
         dcp.load(restore_state, checkpoint_id=path[0])
         # DCP fills the DTensor views. The adapter's load hook then installs
@@ -173,10 +170,15 @@ def test_fsdp_v1_cpu_offload_update_and_checkpoint(
             {name.removeprefix("module."): value for name, value in restore_state["model"].items()}
         )
         restored_optimizer.load_state_dict(restore_state["optimizer"])
-        assert_close(_snapshot(restored_optimizer), trained, rtol=0, atol=0)
+        assert_close(_snapshot(restored_optimizer, include_master=True), trained, rtol=0, atol=0)
 
         _step(model, optimizer, inputs[2])
         _step(restored_model, restored_optimizer, inputs[2])
-        assert_close(_snapshot(restored_optimizer), _snapshot(optimizer), rtol=0, atol=0)
+        assert_close(
+            _snapshot(restored_optimizer, include_master=True),
+            _snapshot(optimizer, include_master=True),
+            rtol=0,
+            atol=0,
+        )
     finally:
         Utils.destroy_model_parallel()
