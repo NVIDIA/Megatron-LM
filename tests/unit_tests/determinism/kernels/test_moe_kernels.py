@@ -918,6 +918,7 @@ def _aux_loss_and_grad(probs, tokens_per_expert, total_num_tokens, topk, coeff, 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.bfloat16])
 @pytest.mark.parametrize("coeff", [1e-3, 0.0123, 1.0])
 @pytest.mark.parametrize("total", [1, 3, 4096, 1_000_003, 50_331_648])
+@pytest.mark.single_rank
 def test_switch_load_balancing_loss_tensor_count_matches_int(dtype, coeff, total):
     """A 0-d device token count gives the same loss and gradient bits as the equal int."""
     seeded()
@@ -934,6 +935,7 @@ def test_switch_load_balancing_loss_tensor_count_matches_int(dtype, coeff, total
 @pytest.mark.skipif(not HAVE_TE_ROUTER, reason="TE>=2.7 needed")
 @pytest.mark.parametrize("tensor_count_api", [False, True])
 @pytest.mark.parametrize("total_int", [65536, 65535, 1_000_003, 50_331_648])
+@pytest.mark.single_rank
 def test_fused_aux_loss_tensor_count(tensor_count_api, total_int, monkeypatch):
     """Fused aux loss with a device token count matches the int count, eager and in a graph.
 

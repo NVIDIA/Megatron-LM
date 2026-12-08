@@ -122,8 +122,9 @@ def mul_by_token_count(value: torch.Tensor, count: Union[int, torch.Tensor]) -> 
 
     A CUDA multiply takes a Python int as a float32 scalar (float64 for float64 values), but casts
     a 0-d integer tensor to the dtype of ``value`` first, so a bf16 or fp16 ``value`` would see
-    the count rounded (1540 becomes 1536 in bf16). Multiplying in the Python-scalar dtype keeps
-    the exact count without reading it back to the host.
+    the count rounded (1540 becomes 1536 in bf16). Multiplying in the Python-scalar dtype gives
+    the int's scalar without reading the count back to the host: exact up to 2**24 in float32,
+    and rounded the same way as the int above that.
     """
     if not isinstance(count, torch.Tensor):
         return value * count

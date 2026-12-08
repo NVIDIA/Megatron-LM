@@ -445,7 +445,7 @@ def test_mul_by_token_count_matches_python_int(dtype):
     """A 0-d count tensor gives the bits of the equal Python int, in forward and backward.
 
     A CUDA multiply would cast the tensor count to the value dtype first (1540 is 1536 in bf16),
-    while a Python int stays exact in the float32 (or float64) scalar.
+    while a Python int becomes a float32 (or float64) scalar: exact up to 2**24 in float32.
     """
     generator = torch.Generator().manual_seed(0)
     values = (torch.rand(256, generator=generator, dtype=torch.float64) + 0.5).to(dtype).cuda()
