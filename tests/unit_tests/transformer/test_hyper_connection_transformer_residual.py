@@ -31,6 +31,8 @@ from megatron.core.transformer.wide_residual_config import WideResidualConfig
 from megatron.core.transformer.wide_residual_transformer_layer import WideResidualTransformerLayer
 from tests.unit_tests.test_utilities import Utils
 
+pytestmark = pytest.mark.single_rank
+
 
 class _NormContext(nullcontext):
     def group_offload(self, value, **kwargs):

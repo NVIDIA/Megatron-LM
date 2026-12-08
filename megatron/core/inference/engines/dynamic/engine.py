@@ -11,6 +11,10 @@ import torch
 
 from megatron.core.inference.config import AsyncScheduleMode, KVCacheManagementMode
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+from megatron.core.inference.cpu_affinity import (
+    cpu_affinity_check_enabled,
+    validate_inference_cpu_affinity,
+)
 from megatron.core.inference.disaggregation.coordinator_setup import NativeDisaggregationConfig
 from megatron.core.inference.engines.abstract_engine import AbstractEngine
 from megatron.core.inference.inference_request import (
@@ -192,6 +196,13 @@ class DynamicInferenceEngine(
 
         model_config = controller.inference_wrapped_model.model.config
         inference_config = context.config
+
+        check_cpu_affinity = cpu_affinity_check_enabled(
+            inference_config.require_gpu_local_cpu_affinity
+        )
+        if check_cpu_affinity:
+            validate_inference_cpu_affinity()
+
         if inference_config.inference_shortcut_moe_overlap:
             inference_config.validate_shortcut_moe_model(model_config)
             from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
@@ -227,6 +238,7 @@ class DynamicInferenceEngine(
         self.unified_memory_level = inference_config.unified_memory_level
         start_suspended = inference_config.start_suspended
         self.use_synchronous_zmq_collectives = inference_config.use_synchronous_zmq_collectives
+        self.coordinator_host = inference_config.coordinator_host
         self.ep_consensus_interval = inference_config.ep_consensus_interval
         self.gc_mode = inference_config.gc_mode
         self.vision_embedding_cache_max_bytes = int(
@@ -237,7 +249,9 @@ class DynamicInferenceEngine(
         )
         if self.vision_embedding_cache_max_bytes < 0:
             raise ValueError("vision_embedding_cache_max_bytes must be non-negative.")
-        self._vision_embedding_cache: OrderedDict[str, _VisionCacheEntry] = OrderedDict()
+        self._vision_embedding_cache: OrderedDict[tuple[str, ...], _VisionCacheEntry] = (
+            OrderedDict()
+        )
         self._vision_embedding_cache_bytes = 0
         self.cuda_graph_impl = model_config.cuda_graph_impl
         self.inference_cuda_graph_scope = model_config.inference_cuda_graph_scope
@@ -314,6 +328,10 @@ class DynamicInferenceEngine(
 
             # Create cuda graphs.
             self.create_cuda_graphs()
+
+            if check_cpu_affinity:
+                # Library threads may set their own affinity, so only warn for those.
+                validate_inference_cpu_affinity(all_threads=True, warn_for_helper_threads=True)
 
             self._enter_custom_gc_mode()
 
@@ -1045,12 +1063,14 @@ class DynamicInferenceEngine(
                 or request.request_id == self.context.chunked_prefill_request_id
             ):
                 continue
-            # Same scoping as add_request: VLM requests are image-bearing, so
-            # they are salted by their media identity as well.
-            media_cache_key = (
-                request.media_cache_key if isinstance(request, DynamicVLMInferenceRequest) else None
+            media_block_hash_index = (
+                request.media_block_hash_index
+                if isinstance(request, DynamicVLMInferenceRequest)
+                else None
             )
-            request.resalt_block_hashes(_weight_scoped_salt(self._weight_epoch, media_cache_key))
+            request.resalt_block_hashes(
+                _weight_scoped_salt(self._weight_epoch, media_block_hash_index)
+            )
 
     def _validate_async_sched_support_for_config(self) -> None:
         """Validate config-level restrictions for async scheduling.
