@@ -85,7 +85,7 @@ class MambaInferenceStateConfig:
 
         decoder = get_attr_wrapped_model(model, "decoder")
         layer_type_list = getattr(decoder, "layer_type_list", None)
-        recurrent_symbols = (Symbols.MAMBA, Symbols.GDN)
+        recurrent_symbols = Symbols.RECURRENT_STATE_LAYERS
         if layer_type_list is not None and any(
             symbol in layer_type_list for symbol in recurrent_symbols
         ):
@@ -147,6 +147,21 @@ class MambaInferenceStateConfig:
                 gdp_num_householder=gdp_num_householder,
             )
         return None
+
+
+def layer_types_from_model(model: MegatronModule) -> Optional[List[str]]:
+    """Layer types of this pipeline stage's main decoder, or None for a non-hybrid model or a
+    model without a `decoder`.
+
+    Lets `DynamicInferenceContext` give KV-cache planes to the attention layers of every hybrid
+    model, including one without Mamba or GDN layers, which has no `MambaInferenceStateConfig`.
+    """
+    try:
+        decoder = get_attr_wrapped_model(model, "decoder")
+    except RuntimeError:
+        return None
+    layer_type_list = getattr(decoder, "layer_type_list", None)
+    return list(layer_type_list) if layer_type_list is not None else None
 
 
 def mtp_layer_types_from_model(model: MegatronModule) -> Optional[List[str]]:
@@ -498,6 +513,12 @@ class InferenceConfig:
     NOTE: Must remain mutually exclusive with the `TransformerConfig`.
     """
 
+    require_gpu_local_cpu_affinity: Optional[bool] = None
+    """Raise at dynamic engine init if the engine thread may run on non-GPU-local CPUs, and
+    warn about other such threads after warmup. None enables it on Grace (aarch64) hosts only.
+    Skipped where the GPU's NUMA node is unknown. Disable with
+    --no-require-gpu-local-cpu-affinity."""
+
     # =================================
     # KV cache and Mamba states config
     # =================================
@@ -524,6 +545,12 @@ class InferenceConfig:
 
     mamba_inference_state_config: Optional[MambaInferenceStateConfig] = None
     """The Mamba inference state config if the model is a hybrid model."""
+
+    layer_type_list: Optional[List[str]] = None
+    """Layer types of this pipeline stage's main decoder, one symbol per layer, for a hybrid
+    model, or None for a non-hybrid model. Read by `DynamicInferenceContext` to give KV-cache
+    planes to the attention layers only. Defaults to the list in `mamba_inference_state_config`
+    when that is set."""
 
     mtp_layer_type_list: Optional[List[str]] = None
     """Layer types of one MTP draft-head depth, one symbol per layer, or None for a non-hybrid
@@ -870,6 +897,20 @@ class InferenceConfig:
     consisting of the string label and the target dtype.
     """
 
+    coordinator_host: str = "127.0.0.1"
+    """Address that the coordinator and engine ZMQ sockets bind to: the inference coordinator and
+    the sockets the engine ranks open among themselves (collectives, request fan-out and
+    KV-handoff completion). It does not affect the HTTP frontend, which has its own address
+    (`ServeConfig.host`, or `--host` in the launch scripts).
+
+    The default is loopback, so nothing is reachable from another machine. Multi-node inference
+    or RL has to opt in with a wider address, typically ``0.0.0.0`` (every interface). Peers are
+    then given this machine's hostname to connect to.
+
+    WARNING: only use ``0.0.0.0`` on an isolated or secure network. The sockets have no
+    authentication or encryption, so anyone who can reach them can control the engines.
+    """
+
     use_synchronous_zmq_collectives: bool = False
     """Whether to use synchronous ZMQ collectives for inference. If True, the
     all_reduce_max operation will be performed synchronously, which can help reduce
@@ -956,10 +997,9 @@ class InferenceConfig:
                 "inference_shortcut_moe_overlap requires "
                 "fine_grained_activation_offloading=False"
             )
-        if model_config.batch_invariant_mode or model_config.gdp_cutedsl_kernel:
+        if model_config.batch_invariant_mode:
             raise ValueError(
-                "inference_shortcut_moe_overlap requires further testing with batch-invariant mode "
-                "or CuTeDSL GDP kernels"
+                "inference_shortcut_moe_overlap requires further testing with batch-invariant mode"
             )
 
     def resolve_pg_collection(self) -> ProcessGroupCollection:

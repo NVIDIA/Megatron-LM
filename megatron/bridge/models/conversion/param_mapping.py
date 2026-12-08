@@ -248,17 +248,32 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
                     return {"custom_weight": gathered[0].t()}
     """
 
-    def __init__(self, megatron_param: str, hf_param: Union[str, Dict[str, str]]):
+    # Class default for subclasses whose __init__ does not call this one.
+    export_if_missing_from_source: bool = False
+
+    def __init__(
+        self,
+        megatron_param: str,
+        hf_param: Union[str, Dict[str, str]],
+        *,
+        export_if_missing_from_source: bool = False,
+    ):
         """Initialize the weight mapping.
 
         Args:
             megatron_param (str): Megatron parameter name pattern (supports *
                 wildcards).
             hf_param (Union[str, Dict[str, str]]): External format name pattern(s).
+            export_if_missing_from_source (bool): Save the exported weight even when the
+                source checkpoint has no such key, such as a buffer that import synthesizes
+                and training then updates. Saving writes those weights to their own shard.
         """
         self.megatron_param = megatron_param
         self.hf_param = hf_param
         self._validate_patterns()
+        # Saving otherwise rejects (strict) or skips a weight the source checkpoint lacks.
+        # Wildcard resolution keeps this setting (see MegatronMappingRegistry.resolve_mapping).
+        self.export_if_missing_from_source = export_if_missing_from_source
 
         # Cache for metadata and tensor_spec_output
         self._broadcast_obj_cache = {}
@@ -595,7 +610,9 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
             MegatronParamMapping: A new mapping instance with resolved names.
         """
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
-        return type(self)(resolved_megatron_param, resolved_hf_param)
+        resolved = type(self)(resolved_megatron_param, resolved_hf_param)
+        resolved.export_if_missing_from_source = self.export_if_missing_from_source
+        return resolved
 
     @abstractmethod
     def hf_to_megatron(self, hf_weights: WeightType, megatron_module: nn.Module) -> torch.Tensor:
@@ -1861,7 +1878,12 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
         cls._MODULE_TYPE_REGISTRY[parallelism_type].add(module_name)
 
     def __init__(
-        self, megatron_param: str, hf_param: str, permute_dims: Optional[Tuple[int, ...]] = None
+        self,
+        megatron_param: str,
+        hf_param: str,
+        permute_dims: Optional[Tuple[int, ...]] = None,
+        *,
+        export_if_missing_from_source: bool = False,
     ):
         """Initialize TP-aware mapping.
 
@@ -1870,8 +1892,12 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
             hf_param (str): HuggingFace parameter name pattern.
             permute_dims (Optional[Tuple[int, ...]]): Dimension permutation to apply.
                 If provided, the tensor will be permuted and made contiguous during conversion.
+            export_if_missing_from_source (bool): Save the exported weight even when the
+                source checkpoint has no such key (see MegatronParamMapping).
         """
-        super().__init__(megatron_param, hf_param)
+        super().__init__(
+            megatron_param, hf_param, export_if_missing_from_source=export_if_missing_from_source
+        )
 
         # Cache for detected parallelism type and delegate mapping
         self._detected_type: Optional[str] = None
@@ -2111,7 +2137,9 @@ class AutoMapping(MegatronParamMapping[torch.Tensor]):
     def resolve(self, captures: Tuple[str, ...]) -> "MegatronParamMapping":
         """Create a new mapping with resolved wildcards, preserving permute_dims."""
         resolved_megatron_param, resolved_hf_param = self._resolve_names(captures)
-        return type(self)(resolved_megatron_param, resolved_hf_param, self.permute_dims)
+        resolved = type(self)(resolved_megatron_param, resolved_hf_param, self.permute_dims)
+        resolved.export_if_missing_from_source = self.export_if_missing_from_source
+        return resolved
 
 
 class QKVMapping(MegatronParamMapping[Dict[str, torch.Tensor]]):
