@@ -10,7 +10,6 @@ from torch import nn
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
     ExecutionEvent,
-    ExecutionEventKind,
     ExecutionOrder,
 )
 
@@ -19,14 +18,14 @@ def test_cursor_wraps_across_phases():
     """One cursor follows the complete trace, including adjacent repeated calls."""
     first, second = nn.Module(), nn.Module()
     events = [
-        ExecutionEvent(first, ExecutionEventKind.PRE_FORWARD),
-        ExecutionEvent(first, ExecutionEventKind.PRE_FORWARD),
-        ExecutionEvent(second, ExecutionEventKind.PRE_FORWARD),
-        ExecutionEvent(first, ExecutionEventKind.PRE_BACKWARD),
-        ExecutionEvent(second, ExecutionEventKind.PRE_BACKWARD),
-        ExecutionEvent(second, ExecutionEventKind.POST_ACCUMULATE_GRAD),
-        ExecutionEvent(first, ExecutionEventKind.PRE_BACKWARD),
-        ExecutionEvent(first, ExecutionEventKind.POST_ACCUMULATE_GRAD),
+        ExecutionEvent(first, ExecutionEvent.Kind.PRE_FORWARD),
+        ExecutionEvent(first, ExecutionEvent.Kind.PRE_FORWARD),
+        ExecutionEvent(second, ExecutionEvent.Kind.PRE_FORWARD),
+        ExecutionEvent(first, ExecutionEvent.Kind.PRE_BACKWARD),
+        ExecutionEvent(second, ExecutionEvent.Kind.PRE_BACKWARD),
+        ExecutionEvent(second, ExecutionEvent.Kind.POST_ACCUMULATE_GRAD),
+        ExecutionEvent(first, ExecutionEvent.Kind.PRE_BACKWARD),
+        ExecutionEvent(first, ExecutionEvent.Kind.POST_ACCUMULATE_GRAD),
     ]
     order = ExecutionOrder(events)
     for _ in range(2):
@@ -44,7 +43,7 @@ def test_empty_order_can_be_populated():
     assert order.peek() is None
     with pytest.raises(RuntimeError, match="empty"):
         order.advance()
-    event = ExecutionEvent(nn.Module(), ExecutionEventKind.PRE_FORWARD)
+    event = ExecutionEvent(nn.Module(), ExecutionEvent.Kind.PRE_FORWARD)
     order.append(event)
     assert order.peek() == event
     for _ in range(2):
@@ -58,13 +57,13 @@ def test_order_does_not_keep_modules_alive():
     first, second = nn.Module(), nn.Module()
     order = ExecutionOrder(
         [
-            ExecutionEvent(first, ExecutionEventKind.PRE_FORWARD),
-            ExecutionEvent(second, ExecutionEventKind.PRE_FORWARD),
+            ExecutionEvent(first, ExecutionEvent.Kind.PRE_FORWARD),
+            ExecutionEvent(second, ExecutionEvent.Kind.PRE_FORWARD),
         ]
     )
     second_ref = ref(second)
     del second
     gc.collect()
     assert second_ref() is None
-    assert list(order) == [ExecutionEvent(first, ExecutionEventKind.PRE_FORWARD)]
+    assert list(order) == [ExecutionEvent(first, ExecutionEvent.Kind.PRE_FORWARD)]
     assert list(order.successors()) == []

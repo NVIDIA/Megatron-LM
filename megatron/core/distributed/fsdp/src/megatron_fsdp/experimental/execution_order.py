@@ -15,44 +15,31 @@
 """Weak hook trace with one sequential cursor."""
 
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from enum import Enum, auto
-from typing import NamedTuple
 from weakref import ref
 
 from torch import nn
 
-from .phase import Phase
 
-
-class ExecutionEventKind(Enum):
-    """Hooks recorded on one execution trace."""
-
-    PRE_FORWARD = auto()
-    """This module is about to run forward."""
-
-    PRE_BACKWARD = auto()
-    """This module is about to run backward."""
-
-    POST_ACCUMULATE_GRAD = auto()
-    """This module has accumulated its parameter gradients."""
-
-
-class ExecutionEvent(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class ExecutionEvent:
     """One recorded hook on a module."""
 
-    module: nn.Module
-    kind: ExecutionEventKind
+    class Kind(Enum):
+        """Hooks recorded on one execution trace."""
 
-    @property
-    def phase(self) -> Phase:
-        """Parameter phase gathered for this hook."""
-        if self.kind is ExecutionEventKind.PRE_FORWARD:
-            return Phase.FORWARD
-        if self.kind is ExecutionEventKind.PRE_BACKWARD:
-            return Phase.BACKWARD
-        raise ValueError(
-            f"Weight prefetch requires PRE_FORWARD or PRE_BACKWARD, got {self.kind!r}."
-        )
+        PRE_FORWARD = auto()
+        """This module is about to run forward."""
+
+        PRE_BACKWARD = auto()
+        """This module is about to run backward."""
+
+        POST_ACCUMULATE_GRAD = auto()
+        """This module has accumulated its parameter gradients."""
+
+    module: nn.Module
+    kind: Kind
 
 
 class ExecutionOrder:
@@ -60,7 +47,7 @@ class ExecutionOrder:
 
     def __init__(self, items: Iterable[ExecutionEvent] = ()) -> None:
         """Create a weak sequence, preserving every repeated occurrence."""
-        self._items: list[tuple[ref[nn.Module], ExecutionEventKind]] = []
+        self._items: list[tuple[ref[nn.Module], ExecutionEvent.Kind]] = []
         self._position = 0
         for item in items:
             self.append(item)

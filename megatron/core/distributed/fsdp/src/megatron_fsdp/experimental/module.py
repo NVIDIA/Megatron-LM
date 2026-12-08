@@ -32,7 +32,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
-from .execution_order import ExecutionEvent, ExecutionEventKind, ExecutionOrder
+from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
     FsdpParameter,
@@ -290,7 +290,7 @@ class FsdpModule:
             # The first iteration is training. Include recomputation so replay
             # prefetches its forward weight planes.
             context.execution_order.append(
-                ExecutionEvent(cast(nn.Module, self), ExecutionEventKind.PRE_FORWARD)
+                ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD)
             )
 
         def should_prefetch() -> bool:
@@ -349,20 +349,26 @@ class FsdpModule:
         """Prefetch successors of the current event and advance once."""
         order = self.context.execution_order
         kind = (
-            ExecutionEventKind.PRE_FORWARD
+            ExecutionEvent.Kind.PRE_FORWARD
             if phase is Phase.FORWARD
-            else ExecutionEventKind.PRE_BACKWARD
+            else ExecutionEvent.Kind.PRE_BACKWARD
         )
         order.expect(ExecutionEvent(cast(nn.Module, self), kind))
         prefetched_size = 0
         for next_event in order.successors():
             if prefetch_size is not None and prefetched_size >= prefetch_size:
                 break
-            # Gradient hooks share this trace. Weight prefetch only follows weight hooks.
-            if next_event.kind is ExecutionEventKind.POST_ACCUMULATE_GRAD:
-                continue
+            match next_event.kind:
+                case ExecutionEvent.Kind.PRE_FORWARD:
+                    phase = Phase.FORWARD
+                case ExecutionEvent.Kind.PRE_BACKWARD:
+                    phase = Phase.BACKWARD
+                case ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
+                    continue
+                case _:
+                    raise ValueError(f"Unexpected execution event kind: {next_event.kind!r}.")
             fsdp_module = cast(FsdpModule, next_event.module)
-            fsdp_module.unshard(next_event.phase, wait=False)
+            fsdp_module.unshard(phase, wait=False)
             if prefetch_size is None:
                 break
             prefetched_size += fsdp_module.num_parameter_elements
@@ -457,7 +463,7 @@ class FsdpModule:
         context = self.context
         if context.is_recording_execution_order:
             context.execution_order.append(
-                ExecutionEvent(cast(nn.Module, self), ExecutionEventKind.PRE_BACKWARD)
+                ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_BACKWARD)
             )
         if self.is_root():
             context.register_post_backward_hook()
@@ -483,10 +489,10 @@ class FsdpModule:
             order = context.execution_order
             offset = 0
             while (next_event := order.peek(offset)) is not None:
-                if next_event.kind is not ExecutionEventKind.POST_ACCUMULATE_GRAD:
+                if next_event.kind is not ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
                     break
                 offset += 1
-            if next_event is not None and next_event.kind is ExecutionEventKind.PRE_BACKWARD:
+            if next_event is not None and next_event.kind is ExecutionEvent.Kind.PRE_BACKWARD:
                 cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
 
     def post_backward(self) -> None:
@@ -504,9 +510,7 @@ class FsdpModule:
     def post_accumulate_grad(self) -> None:
         """Pack completed gradients and immediately launch their reductions."""
         context = self.context
-        event = ExecutionEvent(
-            cast(nn.Module, self), ExecutionEventKind.POST_ACCUMULATE_GRAD
-        )
+        event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.POST_ACCUMULATE_GRAD)
         if context.is_recording_execution_order:
             context.execution_order.append(event)
         elif context.prefetch_order is PrefetchOrder.RECORDED:
