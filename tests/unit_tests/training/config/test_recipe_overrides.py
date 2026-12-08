@@ -129,8 +129,8 @@ def test_invalid_override_cannot_create_phantom_fields(run_config, override):
 
 
 def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_config, monkeypatch):
+    from examples.bridge.recipes import run_recipe
     from megatron.training import api
-    from scripts import run_recipe
 
     def fail_training(*args, **kwargs):
         raise RuntimeError("rank-local dataset failure")
@@ -158,10 +158,10 @@ def launch_recipe(run_config, monkeypatch):
     The returned function takes the arguments after ``--recipe`` and returns the forward steps
     that reached the training loop.
     """
+    from examples.bridge.recipes import run_recipe
     from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
     from megatron.training import api, global_vars
     from megatron.training.config import DataConfig
-    from scripts import run_recipe
 
     run_config.data = DataConfig(
         dataset=GPTDatasetConfig(
