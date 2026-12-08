@@ -171,6 +171,12 @@ def build_inference_pg_collection(
         # *training* GTP layout and build a GTP-sharded inference model.
         gtp_remat=gtp_remat_group,
         expt_gtp_remat=expt_gtp_remat_group,
+        # With GTP_remat axes of size 1, the full data-distribution groups are the
+        # data-parallel groups. Left unset they read as None, and checkpointing would give
+        # every expert-DP replica the same replica id for its expert extra state.
+        dp_gtp_remat=dp_group,
+        dp_cp_gtp_remat=dp_cp_group,
+        expt_dp_gtp_remat=expt_dp_group,
     )
 
 
