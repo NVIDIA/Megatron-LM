@@ -266,13 +266,8 @@ _seqlen_stats_in_iteration: Optional[torch.Tensor] = None
 _seqlen_stats_active: bool = False
 _seqlen_stats_are_global: bool = False
 
-# Gate for packed-sequence FLOPs accumulation. Interleaved (virtual) pipelining
-# re-runs ``forward_step`` once per virtual model chunk on the SAME micro-batch,
-# and ``evaluate`` runs ``forward_step`` without draining the accumulator.
-# ``_gate_seqlen_stats_by_vp_stage`` (installed by ``train_step``) and
-# ``_suspend_seqlen_stats_recording`` (used by ``evaluate``) flip this to
-# ``False`` for the duration of non-primary chunks and evaluation and restore it
-# afterwards, so outside those scopes it stays ``True``.
+# Suspend packed-sequence stat recording during non-primary virtual chunks,
+# in-place replays, and evaluation.
 _seqlen_stats_recording_enabled: bool = True
 
 # Only report memory for first 3 checkpoint saves.
@@ -736,14 +731,9 @@ def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
             metric reports useful work only, not work on CP-alignment or
             end-of-sequence padding tokens.
 
-    This records ONCE per logical training micro-batch. Callers do not have to
-    arrange that themselves: under interleaved (virtual) pipeline parallelism
-    the forward step runs once per virtual model chunk for the same micro-batch
-    and ``_gate_seqlen_stats_by_vp_stage`` -- installed by ``train_step`` around
-    the user ``forward_step`` -- turns this function into a no-op for every
-    chunk except the primary one. ``evaluate`` suspends recording completely so
-    validation batches cannot leak into the next training iteration. Outside
-    those scopes the gate is open, so a direct call always records.
+    ``train_step`` records each logical micro-batch once, on the primary virtual
+    pipeline chunk during the first forward/backward attempt. ``evaluate``
+    suspends recording so validation batches do not enter the training totals.
 
     Every rank in the same data-parallel group sees the same ``cu_seqlens`` (it is
     broadcast across TP/CP/PP). The per-micro-batch reduction stays on device --
@@ -3241,7 +3231,7 @@ def train_step(
 
     rerun_state_machine = get_rerun_state_machine()
     packed_data_iterator = None
-    has_wrapped_data_iterator = False
+    first_attempt = True
     scheduled_num_microbatches = get_num_microbatches()
     rerun_data_iterator = data_iterator
     checkpoint = cfg.checkpoint
@@ -3310,7 +3300,7 @@ def train_step(
                     optim_instance._copy_main_params_to_param_buffer()
 
         if getattr(config, "sequence_packing_scheduler", None) is not None:
-            if not has_wrapped_data_iterator:
+            if first_attempt:
                 (
                     packed_data_iterator,
                     scheduled_num_microbatches,
@@ -3326,7 +3316,6 @@ def train_step(
                     total_real_tokens_in_batch,
                     seqlen_squared_sum_in_batch,
                 )
-                has_wrapped_data_iterator = True
                 rerun_data_iterator = packed_data_iterator
             forward_backward_data_iterator = packed_data_iterator
         else:
@@ -3363,7 +3352,14 @@ def train_step(
             if isinstance(model[0], FullyShardedDataParallelV2)
             else nullcontext()
         )
-        with grad_context, tensor_metric_context, _fb_cm, gradient_finalization_context:
+        seqlen_stats_context = nullcontext() if first_attempt else _suspend_seqlen_stats_recording()
+        with (
+            grad_context,
+            tensor_metric_context,
+            _fb_cm,
+            gradient_finalization_context,
+            seqlen_stats_context,
+        ):
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
                 data_iterator=forward_backward_data_iterator,
@@ -3377,6 +3373,7 @@ def train_step(
                 p2p_communicator=p2p_communicator,
                 pg_collection=pg_collection,
             )
+        first_attempt = False
         if save_activations_in_this_iteration:
             save_activations(iteration + 1)
             disable_activation_logging()
