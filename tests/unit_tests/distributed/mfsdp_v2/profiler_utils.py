@@ -47,7 +47,7 @@ def collect_linked_event_groups(
     # not by each leaf correlation, or those calls inflate the collective count.
     events = prof.events()
     operation_by_correlation: dict[int, int] = {}
-    groups_by_operation: dict[int, EventGroup] = {}
+    group_by_operation: dict[int, EventGroup] = {}
     for event in events:
         if event.device_type != DeviceType.CPU or not event.linked_correlation_id:
             continue
@@ -63,7 +63,7 @@ def collect_linked_event_groups(
         # event record). Preserve those groups, but ignore uncorrelated async
         # backend annotations that would otherwise count the operation twice.
         operation_by_correlation[event.linked_correlation_id] = operation.id
-        groups_by_operation.setdefault(operation.id, EventGroup())
+        group_by_operation.setdefault(operation.id, EventGroup())
 
     for event in events:
         if event.device_type != DeviceType.CUDA:
@@ -71,6 +71,6 @@ def collect_linked_event_groups(
         operation_id = operation_by_correlation.get(event.linked_correlation_id)
         if operation_id is None:
             continue
-        groups_by_operation[operation_id].append(event)
+        group_by_operation[operation_id].append(event)
 
-    return list(groups_by_operation.values())
+    return list(group_by_operation.values())
