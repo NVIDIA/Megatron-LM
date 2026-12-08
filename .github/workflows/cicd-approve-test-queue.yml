@@ -430,6 +430,10 @@ jobs:
           print(f"Total workflows: {total_workflows}")
           print(f"Max concurrency: {MAX_CONCURRENCY}")
 
+          if total_workflows >= MAX_CONCURRENCY:
+              print("Maximum concurrency reached, no new approvals will be made")
+              exit(0)
+
           # Get waiting CI workflows for test environment
           print("Fetching deployments...")
           waiting_resp = get_workflow_runs("waiting")
@@ -454,6 +458,10 @@ jobs:
           # Process each deployment
           print(f"Processing {len(pending_workflows)} pending workflows...")
           for workflow in pending_workflows:
+              if total_workflows >= MAX_CONCURRENCY:
+                  print("Maximum concurrency reached, stopping approvals")
+                  break
+
               workflow_id = workflow["id"]
               workflow_name = workflow["display_title"]
               workflow_labels = get_pr_labels(workflow)
@@ -462,9 +470,6 @@ jobs:
                   pr_info.get("user", {}).get("login") == "svcnemo-autobot"
                   and "Batch PR" in workflow_labels
               )
-              if not auto_approve_batch and total_workflows >= MAX_CONCURRENCY:
-                  print("Maximum concurrency reached, skipping ordinary PR")
-                  continue
               if not auto_approve_batch and not ALLOW_PR_RUN_ALL_TESTS and workflow_labels & RUN_ALL_TESTS_LABELS:
                   blocked_labels = sorted(workflow_labels & RUN_ALL_TESTS_LABELS)
                   print(

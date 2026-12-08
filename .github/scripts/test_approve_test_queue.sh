@@ -372,17 +372,24 @@ for label in ("Run functional tests", "Run Merge-Queue jobs"):
         labels = {5: [label], 4: [other_label]}
         assert approvals(prs, queued=[5], waiting=[4], labels=labels) == []
         assert approvals(prs, running=[5], waiting=[4], labels=labels) == []
-# Service batches receive actual test deployment approvals even when ordinary slots are full.
+# Service batches receive actual approvals, but still consume global queue capacity.
 batch_prs = {1: ("svcnemo-autobot", "main"), 2: ("svcnemo-autobot", "main"),
              3: ("svcnemo-autobot", "main"), 4: ("alice", "main")}
 for label in ("Run functional tests", "Run Merge-Queue jobs"):
     labels = {1: [label], 3: ["Batch PR", label], 4: ["Batch PR", label]}
     assert approvals(batch_prs, running=[1, 2], waiting=[4, 3], labels=labels,
-                     limit=0, allow_full=False) == [3]
+                     limit=3, allow_full=False) == [3]
+    # Full and paused queues also block matching batches.
+    for limit in (0, 2):
+        assert approvals(batch_prs, running=[1, 2], waiting=[3], labels=labels,
+                         limit=limit, allow_full=False) == []
+    # A successful batch approval fills the final slot and stops the loop.
+    assert approvals(batch_prs, waiting=[1, 3], labels={1: ["Batch PR"], 3: ["Batch PR"]},
+                     limit=1) == [1]
     # Author alone and label alone do not receive the exception.
-    assert approvals(batch_prs, waiting=[1, 4], labels=labels, limit=0) == []
-    assert approvals(batch_prs, waiting=[3], labels=labels, held={3}, limit=0) == []
-    assert approvals(batch_prs, waiting=[3], labels=labels, refetch={3: []}, limit=0) == []
+    assert approvals(batch_prs, waiting=[1, 4], labels=labels, allow_full=False) == []
+    assert approvals(batch_prs, waiting=[3], labels=labels, held={3}) == []
+    assert approvals(batch_prs, waiting=[3], labels=labels, refetch={3: []}) == []
 print("Approve Test Queue limits each author to two active PRs per base branch")
 PY
 
