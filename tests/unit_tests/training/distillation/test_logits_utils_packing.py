@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from megatron.training.distillation.utils import (
+    MAX_CACHED_LOGITS_VOCAB_SIZE,
     pad_and_stack_cu_seqlens,
     reassemble_cp_sequence,
     slice_tensor_for_cp_rank,
@@ -69,6 +70,92 @@ def test_unpack_indices_v1_legacy():
     bit_17 = (indices >> 16).bool()
     restored = unpack_indices(low_bits, bit_17)
     assert torch.equal(restored, indices)
+
+
+# ---------------------------------------------------------------------------
+# v2 index packing for vocabularies above 2**17
+# ---------------------------------------------------------------------------
+
+
+def test_v2_pack_indices_single_plane_matches_original_layout():
+    """Indices < 2**17 must keep the original 1-D v2 bit_17 layout byte for byte."""
+    torch.manual_seed(3)
+    indices = torch.randint(0, 2**17, (5, 3, 7), dtype=torch.long)
+    indices[0, 0, 0] = -1  # CACHED_LOGITS_INDEX_SENTINEL
+    low_bits, packed = v2_pack_indices(indices)
+    legacy_packed = torch.from_numpy(
+        np.packbits((indices >> 16).to(torch.uint8).reshape(-1).numpy())
+    )
+    assert packed.ndim == 1
+    assert torch.equal(low_bits, (indices & 0xFFFF).to(torch.uint16))
+    assert torch.equal(packed, legacy_packed)
+
+
+def test_v2_pack_indices_all_sentinel_uses_single_plane():
+    """All-sentinel (-1) tensors should pack cleanly into the 1-D single-plane layout."""
+    sentinels = torch.full((2, 2, 4), -1, dtype=torch.long)
+    low_bits, packed = v2_pack_indices(sentinels)
+    assert packed.ndim == 1
+    assert torch.all(v2_unpack_indices(low_bits, packed) == (2**17 - 1))
+
+
+@pytest.mark.parametrize(
+    "vocab_size,expected_planes",
+    [
+        (2**17 + 1, 2),
+        (151_936, 2),
+        (248_320, 2),
+        (262_144, 2),
+        (2**18 + 1, 3),
+        (2**20, 4),
+        (2**24, 8),
+    ],
+)
+def test_v2_pack_unpack_round_trip_large_vocab(vocab_size, expected_planes):
+    torch.manual_seed(4)
+    indices = torch.randint(0, vocab_size, (6, 2, 33), dtype=torch.long)
+    indices[0, 0, :4] = torch.tensor([0, 2**16 - 1, 2**17, vocab_size - 1])
+    low_bits, packed = v2_pack_indices(indices)
+    assert packed.shape == (expected_planes, (indices.numel() + 7) // 8)
+    assert torch.equal(v2_unpack_indices(low_bits, packed), indices)
+
+
+def test_v2_pack_unpack_empty_tensor():
+    empty = torch.empty((0, 1, 4), dtype=torch.long)
+    low_bits, packed = v2_pack_indices(empty)
+    assert low_bits.shape == (0, 1, 4)
+    assert packed.shape == (0,)
+    assert v2_unpack_indices(low_bits, packed).shape == (0, 1, 4)
+    # 2-D empty high planes are also self-describing and accepted on unpack.
+    assert v2_unpack_indices(low_bits, torch.empty((2, 0), dtype=torch.uint8)).shape == (0, 1, 4)
+
+
+def test_v2_pack_indices_rejects_out_of_range_indices():
+    """Indices >= 2**24 or below -1 must raise instead of silently truncating."""
+    with pytest.raises(ValueError, match="exceeds the maximum"):
+        v2_pack_indices(torch.tensor([[[MAX_CACHED_LOGITS_VOCAB_SIZE]]], dtype=torch.long))
+    with pytest.raises(ValueError, match="below sentinel"):
+        v2_pack_indices(torch.tensor([[[-2]]], dtype=torch.long))
+
+
+@pytest.mark.parametrize("bad_planes", [0, 9])
+def test_v2_unpack_indices_rejects_invalid_plane_count(bad_planes):
+    low_bits = torch.zeros((2, 1, 4), dtype=torch.uint16)
+    bad = torch.zeros((bad_planes, 1), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="plane count"):
+        v2_unpack_indices(low_bits, bad)
+
+
+def test_v2_unpack_indices_rejects_bad_shape_or_byte_length():
+    indices = torch.randint(0, 262_144, (4, 1, 9), dtype=torch.long)
+    indices[0, 0, 0] = 262_143
+    low_bits, packed = v2_pack_indices(indices)
+    with pytest.raises(ValueError, match="expected"):
+        v2_unpack_indices(low_bits, packed[:, :-1])
+    with pytest.raises(ValueError, match="expected"):
+        v2_unpack_indices(low_bits, packed.reshape(-1))
+    with pytest.raises(ValueError, match="1-D or 2-D"):
+        v2_unpack_indices(low_bits, packed.unsqueeze(0))
 
 
 # ---------------------------------------------------------------------------

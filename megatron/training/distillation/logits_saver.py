@@ -19,10 +19,15 @@ For efficient global top-K log-prob computation across TP ranks:
 - TP rank 0 saves the full top-K log-probabilities (unsharded)
 
 Index storage optimization:
-- Global vocab requires 17 bits, so we store lower 16 bits as uint16
-- The 17th bit is stored separately, bit-packed 1 bit/element (not torch.bool,
-  which is 1 byte/element) via v2_pack_indices/v2_unpack_indices
-- To reconstruct: global_index = (bit_17 << 16) | low_16_bits
+- The lower 16 bits of each global vocab index are stored as uint16
+- The remaining high bits are stored separately, bit-packed 1 bit/element per
+  bit plane (not torch.bool, which is 1 byte/element) via
+  v2_pack_indices/v2_unpack_indices
+- When all indices fit in 17 bits (< 2**17), a single 1-D plane is stored as
+  ``bit_17`` exactly as before; when any index is >= 2**17 (up to 2**24),
+  a self-describing 2-D ``(num_high_bits, plane_bytes)`` tensor is stored as
+  ``index_high_planes`` instead of ``bit_17``
+- To reconstruct: global_index = (high_bits << 16) | low_16_bits
 """
 
 import io
@@ -55,6 +60,7 @@ from megatron.training.distillation.utils import (
     CACHED_LOGITS_LOGPROB_SENTINEL,
     LOGPROBS_FORMAT_VERSION,
     LOGPROBS_TAR_MEMBER_SUFFIX,
+    MAX_CACHED_LOGITS_VOCAB_SIZE,
     META_TAR_MEMBER,
     batched_tar_prefix,
     compute_dataset_hash,
@@ -108,8 +114,6 @@ def check_logits_saver_failure() -> None:
             "with a stalled logits-saver worker."
         )
 
-
-_MAX_VOCAB_SIZE = 2 ** 17  # 131072 - maximum supported vocab size
 
 class LogitsSaverHooks:
     """
@@ -450,12 +454,12 @@ class LogitsSaverHooks:
 
         if all_values:
             values_tensor = torch.cat(all_values, dim=1)
-            # v2_pack_indices bit-packs the 17th bit, which must happen on the
+            # v2_pack_indices bit-packs the high index bits, which must happen on the
             # full per-iteration monolith (see its docstring) -- so indices are
             # concatenated across microbatches *before* splitting/packing here,
             # rather than packed per-microbatch and concatenated after.
             indices_tensor = torch.cat(all_indices, dim=1)
-            indices_low_tensor, bit_17_tensor = v2_pack_indices(indices_tensor)
+            indices_low_tensor, high_bits_tensor = v2_pack_indices(indices_tensor)
             # Document boundaries, if this run has any (--sft), stacked into
             # one (samples_per_dp_per_iter, max_boundaries) tensor matching
             # the values/indices monolith's sample dim. --sft is a run-wide
@@ -473,7 +477,10 @@ class LogitsSaverHooks:
             else:
                 cu_seqlens_padded_tensor = None
             self._buffer_iteration(
-                values_tensor, indices_low_tensor, bit_17_tensor, cu_seqlens_padded_tensor
+                values_tensor,
+                indices_low_tensor,
+                high_bits_tensor,
+                cu_seqlens_padded_tensor,
             )
 
         if self._topp_kept_counts:
@@ -509,9 +516,11 @@ class LogitsSaverHooks:
         local_vocab_size = logits.shape[-1]
         global_vocab_size = local_vocab_size * self.tp_size
 
-        assert global_vocab_size <= _MAX_VOCAB_SIZE, (
-            f"Global vocab size {global_vocab_size} exceeds maximum supported {_MAX_VOCAB_SIZE} (17 bits)"
-        )
+        if global_vocab_size > MAX_CACHED_LOGITS_VOCAB_SIZE:
+            raise ValueError(
+                f"Global vocab size {global_vocab_size} exceeds maximum supported "
+                f"{MAX_CACHED_LOGITS_VOCAB_SIZE} (24 bits)"
+            )
 
         effective_k = min(self.k, global_vocab_size)
         local_k = min(effective_k, local_vocab_size)
@@ -633,7 +642,8 @@ class LogitsSaverHooks:
 
         # Pack logits, log-probs, and indices into a single tensor.
         # fp32 can exactly represent integers up to 2^24, sufficient for
-        # 17-bit vocab indices.  Shape: (seq, batch, local_k, 3)
+        # up to 24-bit vocab indices (MAX_INDEX_HIGH_BITS = 8).
+        # Shape: (seq, batch, local_k, 3)
         combined = torch.stack(
             [local_logit_vals,
              local_logprob_vals.float(),
@@ -734,7 +744,7 @@ class LogitsSaverHooks:
         self,
         values_tensor: torch.Tensor,
         indices_low_tensor: torch.Tensor,
-        bit_17_tensor: torch.Tensor,
+        high_bits_tensor: torch.Tensor,
         cu_seqlens_padded_tensor: Optional[torch.Tensor] = None,
     ) -> None:
         """Serialize a per-iteration monolith and buffer for async flush.
@@ -745,9 +755,16 @@ class LogitsSaverHooks:
           log-probabilities in ``self._save_dtype`` (default ``torch.float16``)
         - ``indices_low``: ``(seq, samples_per_dp_per_iter, K_max)`` uint16
           tensor (lower 16 bits of vocab indices)
-        - ``bit_17``: 1-D uint8 tensor, the 17th bit of every index in
-          ``indices_low`` bit-packed via ``numpy.packbits`` (see
-          :func:`~megatron.training.distillation.utils.v2_pack_indices`)
+        - ``bit_17``: 1-D ``(plane_bytes,)`` uint8 tensor, the 17th bit of every
+          index in ``indices_low`` bit-packed via ``numpy.packbits`` (see
+          :func:`~megatron.training.distillation.utils.v2_pack_indices`).
+          Written whenever ``high_bits_tensor`` is 1-D (all indices < 2**17), so
+          existing caches and vocabularies <= 2**17 remain unchanged.
+        - ``index_high_planes``: written instead of ``bit_17`` when any index in
+          the iteration is >= 2**17: a 2-D ``(num_high_bits, plane_bytes)`` uint8
+          tensor whose rows hold bit planes above the lower 16 (bit 16 at row 0).
+          Readers without this support fail fast on the missing ``bit_17`` key
+          instead of decoding truncated indices.
         - ``cu_seqlens_padded``: optional ``(samples_per_dp_per_iter,
           max_boundaries)`` int tensor of per-sample document boundaries
           (only present for ``--sft`` / packed runs); ``None`` otherwise.
@@ -769,14 +786,23 @@ class LogitsSaverHooks:
         free.  ``end_sample`` matches how ``training.py`` itself computes
         the current global batch size.
         """
-        buffer = io.BytesIO()
-        torch.save({
+        payload = {
             'values': values_tensor,
             'indices_low': indices_low_tensor,
-            'bit_17': bit_17_tensor,
             'cu_seqlens_padded': cu_seqlens_padded_tensor,
             'format_version': LOGPROBS_FORMAT_VERSION,
-        }, buffer)
+        }
+        if high_bits_tensor.ndim == 1:
+            payload['bit_17'] = high_bits_tensor
+        elif high_bits_tensor.ndim == 2:
+            payload['index_high_planes'] = high_bits_tensor
+        else:
+            raise ValueError(
+                "Expected 1-D or 2-D packed high-bit tensor, "
+                f"got shape {tuple(high_bits_tensor.shape)}."
+            )
+        buffer = io.BytesIO()
+        torch.save(payload, buffer)
         data = buffer.getvalue()
         start_sample = get_consumed_train_samples()
         end_sample = start_sample + get_num_microbatches() * self.dp_size * self._micro_batch_size

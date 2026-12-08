@@ -536,9 +536,36 @@ def unpack_indices(low_bits: torch.Tensor, bit_17: torch.Tensor) -> torch.Tensor
     return (bit_17.long() << 16) | low_bits.long()
 
 
+INDEX_LOW_BITS = 16
+"""Number of index bits stored in the ``indices_low`` uint16 tensor."""
+
+MAX_INDEX_HIGH_BITS = 8
+"""Upper bound on bit-packed high-bit planes (global vocab sizes up to ``2**24``).
+
+Matches the exact integer range of ``float32``, which ``LogitsSaverHooks._compute_global_topk``
+uses to pack and gather candidate indices across tensor-parallel ranks.
+"""
+
+MAX_CACHED_LOGITS_VOCAB_SIZE = 1 << (INDEX_LOW_BITS + MAX_INDEX_HIGH_BITS)
+"""Maximum global vocab size supported by v2 cached-logits index encoding (``2**24``)."""
+
+
 def v2_pack_indices(indices: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Split full-iteration v2 monolith indices into uint16 lower bits +
-    bit-packed 17th bit.
+    bit-packed high bits.
+
+    The number of bit planes above the lower 16 is inferred automatically from
+    the maximum index in ``indices`` (up to ``MAX_INDEX_HIGH_BITS = 8``, i.e.
+    vocab sizes up to ``2**24``):
+
+    - When every index fits in 17 bits (``max < 2**17``, or empty), returns a
+      **1-D** ``(plane_bytes,)`` uint8 tensor matching the original v2
+      ``bit_17`` layout byte for byte.
+    - When any index is ``>= 2**17``, returns a **2-D** ``(num_high_bits,
+      plane_bytes)`` uint8 tensor whose rows are individually ``numpy.packbits``
+      bit planes ordered from least- to most-significant bit (bit 16 at row 0).
+      The shape itself records ``num_high_bits``, so no separate side-channel
+      metadata is needed.
 
     Must be called on the already-concatenated per-iteration monolith, not
     per-microbatch: splitting off ``low_bits`` is elementwise and would
@@ -547,29 +574,87 @@ def v2_pack_indices(indices: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     concatenating the packed bytes would *not* reproduce the same bytes as
     packing the concatenated monolith once. Both steps are therefore done
     together here, at the monolith level, to match :func:`v2_unpack_indices`.
+
+    Raises ``ValueError`` if any index is below :data:`CACHED_LOGITS_INDEX_SENTINEL`
+    or ``>= MAX_CACHED_LOGITS_VOCAB_SIZE``, instead of silently truncating.
     """
+    if indices.numel() > 0:
+        min_index = int(indices.min())
+        if min_index < CACHED_LOGITS_INDEX_SENTINEL:
+            raise ValueError(f"Index {min_index} is below sentinel {CACHED_LOGITS_INDEX_SENTINEL}.")
+        max_index = int(indices.max())
+        if max_index >= MAX_CACHED_LOGITS_VOCAB_SIZE:
+            raise ValueError(
+                f"Index {max_index} exceeds the maximum supported vocab size "
+                f"{MAX_CACHED_LOGITS_VOCAB_SIZE} ({INDEX_LOW_BITS + MAX_INDEX_HIGH_BITS} bits)."
+            )
+        num_high_bits = max(1, max(0, max_index).bit_length() - INDEX_LOW_BITS)
+    else:
+        num_high_bits = 1
     low_bits = (indices & 0xFFFF).to(torch.uint16)
-    bit_17 = (indices >> 16).to(torch.uint8)
-    packed_bit_17 = torch.from_numpy(np.packbits(bit_17.reshape(-1).numpy()))
-    return low_bits, packed_bit_17
+    high = (indices >> INDEX_LOW_BITS).reshape(-1)
+    if num_high_bits == 1:
+        packed_high = np.packbits((high & 1).to(torch.uint8).numpy())
+    else:
+        planes = [
+            np.packbits(((high >> bit) & 1).to(torch.uint8).numpy()) for bit in range(num_high_bits)
+        ]
+        packed_high = np.stack(planes, axis=0)
+    return low_bits, torch.from_numpy(packed_high)
 
 
-def v2_unpack_indices(low_bits: torch.Tensor, packed_bit_17: torch.Tensor) -> torch.Tensor:
-    """Reconstruct v2 monolith indices from uint16 lower bits + bit-packed 17th bit.
+def v2_unpack_indices(low_bits: torch.Tensor, packed_high_bits: torch.Tensor) -> torch.Tensor:
+    """Reconstruct v2 monolith indices from uint16 lower bits + bit-packed high bits.
 
-    ``packed_bit_17`` is a 1-D uint8 tensor produced by ``numpy.packbits`` over
-    the flattened 17th-bit flags (1 bit/element, instead of ``torch.bool``'s
-    1 byte/element). Unlike v1's list-of-microbatches payload, v2 stores one
-    monolith per iteration, so ``low_bits`` already carries the full
-    ``(seq, samples_per_dp_per_iter, K)`` shape needed to reshape the unpacked
-    bits -- no separate shape field is required.
+    Accepts either:
+
+    - A **1-D** ``(plane_bytes,)`` uint8 tensor (original single-plane ``bit_17``
+      layout for indices ``< 2**17``), or
+    - A **2-D** ``(num_high_bits, plane_bytes)`` uint8 tensor (``index_high_planes``
+      layout with ``1 <= num_high_bits <= MAX_INDEX_HIGH_BITS``), produced by
+      :func:`v2_pack_indices`.
+
+    Each plane is ``numpy.packbits`` over the flattened elements (1 bit/element,
+    instead of ``torch.bool``'s 1 byte/element). Unlike v1's list-of-microbatches
+    payload, v2 stores one monolith per iteration, so ``low_bits`` already carries
+    the full ``(seq, samples_per_dp_per_iter, K)`` shape needed to reshape the
+    unpacked bits -- no separate shape field is required.
     """
-    bit_17 = (
-        torch.from_numpy(np.unpackbits(packed_bit_17.numpy(), count=low_bits.numel()))
-        .reshape(low_bits.shape)
-        .long()
-    )
-    return (bit_17 << 16) | low_bits.long()
+    numel = low_bits.numel()
+    plane_bytes = (numel + 7) // 8
+    packed = packed_high_bits.numpy()
+    if packed.ndim == 1:
+        if packed.shape[0] != plane_bytes:
+            raise ValueError(
+                f"Packed high bits hold {packed.shape[0]} bytes, expected "
+                f"{plane_bytes} for {numel} indices."
+            )
+        high_u8 = np.unpackbits(packed, count=numel)
+    elif packed.ndim == 2:
+        num_high_bits, got_bytes = packed.shape
+        if not 1 <= num_high_bits <= MAX_INDEX_HIGH_BITS:
+            raise ValueError(
+                f"Packed high-bit plane count must be in [1, {MAX_INDEX_HIGH_BITS}], "
+                f"got {num_high_bits}."
+            )
+        if got_bytes != plane_bytes:
+            raise ValueError(
+                f"Packed high-bit planes hold {got_bytes} bytes/plane, expected "
+                f"{plane_bytes} for {numel} indices."
+            )
+        # Accumulate bit planes in uint8 (safe while MAX_INDEX_HIGH_BITS <= 8) to avoid
+        # allocating a full int64 tensor per plane on large per-iteration monoliths.
+        high_u8 = np.unpackbits(packed[0], count=numel)
+        for bit in range(1, num_high_bits):
+            plane_bits = np.unpackbits(packed[bit], count=numel)
+            plane_bits <<= bit
+            high_u8 |= plane_bits
+    else:
+        raise ValueError(
+            f"Expected 1-D or 2-D packed high-bit tensor, got shape {tuple(packed.shape)}."
+        )
+    high = torch.from_numpy(high_u8).long()
+    return (high.reshape(low_bits.shape) << INDEX_LOW_BITS) | low_bits.long()
 
 
 class LogprobsTarEntry(NamedTuple):
@@ -848,7 +933,11 @@ def decode_logprobs_payload(data: bytes) -> Tuple[Any, Any, Optional[torch.Tenso
     tensors = torch.load(io.BytesIO(data), weights_only=True)
     if tensors.get("format_version", 1) >= 2:
         values = tensors["values"]
-        indices = v2_unpack_indices(tensors["indices_low"], tensors["bit_17"])
+        if "index_high_planes" in tensors:
+            # Payloads containing indices >= 2**17 (see LogitsSaverHooks._buffer_iteration).
+            indices = v2_unpack_indices(tensors["indices_low"], tensors["index_high_planes"])
+        else:
+            indices = v2_unpack_indices(tensors["indices_low"], tensors["bit_17"])
         return values, indices, tensors.get("cu_seqlens_padded")
     # ---- v1 LEGACY (remove with LegacyTeacherTarDataset) ----
     indices_list = [

@@ -133,10 +133,22 @@ Shards are named `dp{D}__{start}-{end}.tar`, keyed by the **global sample index 
 `[start, end)` they cover (not by iteration number), so shard identity is independent of
 global batch size. Each tar's first member is a JSON metadata blob (`_meta.json`,
 including a dataset-identity hash used to catch teacher/student data mismatches) followed
-by one compressed payload per saved iteration. Vocab indices are stored as 16 low bits
-(`uint16`) plus a separately bit-packed 17th bit (1 bit/element via
-`numpy.packbits`/`unpackbits`, not `torch.bool`'s 1 byte/element), reconstructed as
-`(bit_17 << 16) | low_16_bits`.
+by one compressed payload per saved iteration. Vocab indices (up to `2**24 = 16,777,216`,
+matching the exact `float32` integer range used during TP top-K gathering) are split into
+16 low bits (`indices_low`, `uint16`) plus `n` separately bit-packed high-bit planes
+(1 bit/element per plane via `numpy.packbits`/`unpackbits`, not `torch.bool`'s
+1 byte/element), where `n = max(1, max(0, max_index).bit_length() - 16)` is inferred per
+iteration automatically:
+
+- When all indices in an iteration fit in 17 bits (`< 2**17`, i.e. `131,072`, `n == 1`),
+  the single 1-D `(plane_bytes,)` `uint8` plane is stored under `bit_17` and reconstructed
+  as `(bit_17 << 16) | indices_low` (byte-identical to existing v2 caches and readable by
+  older readers).
+- When any index is `>= 2**17` (`n` in `2..8`, e.g. Qwen3/Qwen4/Gemma3), the `n` packed
+  planes are stacked into a self-describing 2-D `(n, plane_bytes)` `uint8` tensor ordered
+  from least- to most-significant bit (bit 16 at row 0) and stored under
+  `index_high_planes`. The `bit_17` key is intentionally omitted so older readers fail fast
+  with `KeyError` instead of silently decoding truncated indices.
 
 Superseded shards from a crash-and-resume are quarantined (renamed with a `.stale`
 suffix, not deleted) rather than overwritten in place, so a crash mid-write never leaves
