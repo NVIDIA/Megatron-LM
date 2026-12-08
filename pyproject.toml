@@ -247,6 +247,7 @@ override-dependencies = [
     "torch; sys_platform == 'never'",
     "torchvision; sys_platform == 'never'",
     "triton; sys_platform == 'never'",
+    "anyio>=4.14.2",  # CVE-2026-63374; leptonai 0.27.3 caps anyio at 4.9.0
     "filelock>=4.2.1",  # CVE-2026-112940; multi-storage-client 0.51 caps filelock below 4
     "tilelang==0.1.13",
     "apache-tvm-ffi==0.1.12",
