@@ -858,41 +858,31 @@ def test_chunk_gated_delta_product_varlen_replays(M):
     )
 
 
+@pytest.mark.single_rank
 def test_gdp_shared_prefix_states_replays():
     """A shared-prefix pack hands each prefix head's end state to the sequences that continue it.
 
-    Two forks on one head gather its rows twice and every dependent of a fork gathers the same
+    Two forks on one holder gather its rows twice and every dependent of a fork gathers the same
     state, so both gathers accumulate duplicates in backward. A sum per sequence stands in for
     the FLA kernel, whose own replays differ.
     """
-    from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.shared_prefix import get_shared_prefix_plan
     from megatron.core.ssm.gated_delta_product import _shared_prefix_states
+    from tests.unit_tests.shared_prefix.shared_prefix_test_utils import build_pack
 
     seeded()
     M, H, K, V = 2, 4, 32, 32
-    head, dependent, dependents = 1024, 32, 64
-    T = 2 * head + dependents * dependent
+    # Three forks: 32 dependents read 1000 tokens of the first holder, 16 read 500 tokens of it
+    # and 16 read 700 tokens of the second holder.
+    lengths, holders = [1024, 1024] + [32] * 64, [-1, -1] + [0] * 48 + [1] * 16
+    heads = [0, 0] + [1000] * 32 + [500] * 16 + [700] * 16
+    pack = build_pack(lengths, None, holders, heads, 1, on="cuda")
+    cu_seqlens, forks, T = pack.cu_seqlens_q, get_shared_prefix_plan(pack).forks, sum(lengths)
     q = torch.randn(1, T, H, K, device="cuda", requires_grad=True)
     k = torch.randn(1, T * M, H, K, device="cuda", requires_grad=True)
     v = torch.randn(1, T * M, H, V, device="cuda", requires_grad=True)
     g = (-torch.rand(1, T, H, device="cuda") * 0.1).requires_grad_(True)
     beta = torch.rand(1, T * M, H, device="cuda", requires_grad=True)
-    cu_seqlens = torch.tensor(
-        [0, head, *range(2 * head, T + 1, dependent)], dtype=torch.int32, device="cuda"
-    )
-    # Three forks: 32 dependents read 1000 tokens of the first head, 16 read 500 tokens of it
-    # and 16 read 700 tokens of the second head.
-    pack = PackedSeqParams(
-        qkv_format="thd",
-        cu_seqlens_q=cu_seqlens,
-        seq_prefix=torch.tensor([-1, -1] + [0] * 48 + [1] * 16, dtype=torch.int32, device="cuda"),
-        seq_prefix_len=torch.tensor(
-            [0, 0] + [1000] * 32 + [500] * 16 + [700] * 16, dtype=torch.int32, device="cuda"
-        ),
-        seq_prefix_halo=1,
-    )
-    forks = get_shared_prefix_plan(pack).forks
 
     def end_states(q, k, v, g, beta, num_householder, cu_seqlens, **_):
         states = []

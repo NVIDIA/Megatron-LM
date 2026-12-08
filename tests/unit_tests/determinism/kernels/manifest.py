@@ -1083,8 +1083,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_ssm_conv1d.py::TestMambaMixerDeterminism; "
         "kernels replayed piecewise in test_ssm_kernels.py. Runtime helper projections, "
         "convolution and CP collectives are replayed in runtime/test_ssm_replay.py. A "
-        "shared-prefix pack replays through the mixer in TestMambaMixerDeterminism under torch "
-        "deterministic algorithms.",
+        "shared-prefix pack is a packed layout of test_mixer_replays_bit_exactly in "
+        "TestMambaMixerDeterminism, under torch deterministic algorithms.",
     ),
     KernelEntry(
         name="ssm_runtime_cp_collectives",

@@ -25,13 +25,15 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_mtp_block_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec, hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.ssm.gated_delta_product import HAVE_FLA, HAVE_FLA_GDP_CP
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler, MTPLossLoggingHelper
+from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.context_parallel.runtime.replay_test_utils import _zigzag_shard
 from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
@@ -56,6 +58,7 @@ class Row:
 
     model: type = HybridModel  # GPTModel or HybridModel
     pattern: str = "*-*-"  # the main stack: * is an attention layer, - an MLP layer
+    stack: ModuleSpec | None = None  # stack spec of a HybridModel; with None an M is a Mamba layer
     mtp: int = 0  # MTP depths, each one attention and one MLP layer; the halo is mtp + 1
     mode: str = "fp32"  # a key of TOLERANCES
     tp: int = 1  # tensor-parallel ranks; above 1 the model runs with sequence parallelism
@@ -77,6 +80,11 @@ def skip_unless_runnable(row: Row) -> None:
         pytest.skip(f"needs a world size divisible by {row.tp * row.cp}")
     if ("*" in row.pattern or row.mtp) and not is_te_min_version("2.15.0"):
         pytest.skip("the gathered attention call requires Transformer Engine >= 2.15")
+    if "M" in row.pattern:
+        pytest.importorskip("mamba_ssm")
+        pytest.importorskip("causal_conv1d")
+    if row.stack is gdp_stack_spec and not (HAVE_FLA and (row.cp == 1 or HAVE_FLA_GDP_CP)):
+        pytest.skip("needs the flash-linear-attention kernels of the gated delta product")
 
 
 def build_model(row: Row) -> torch.nn.Module:
@@ -148,7 +156,7 @@ def build_model(row: Row) -> torch.nn.Module:
         )
     else:
         model = HybridModel(
-            hybrid_stack_spec=hybrid_stack_spec,
+            hybrid_stack_spec=row.stack or hybrid_stack_spec,
             hybrid_layer_pattern=row.pattern + "/*-" * row.mtp,
             **common,
         )

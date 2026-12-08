@@ -3,11 +3,14 @@
 """A shared-prefix pack against the flat pack of the same sequences, on a built model: the
 parity table, the refusal table and the regression test of the key-value gather."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
 from megatron.core.shared_prefix import check_shared_prefix_support
 from megatron.core.transformer.attention import Attention, _GatherRows
 from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
@@ -21,6 +24,17 @@ from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
 )
 
 pytestmark = pytest.mark.launch_on_gb200
+
+# The Mamba and gated delta product sizes of the rows with M layers.
+MAMBA = dict(mamba_state_dim=32, mamba_head_dim=32, mamba_num_groups=4, mamba_num_heads=8)
+# The scan of a dependent starts from an empty state and gets the state of its head as a
+# separate term, so its rows round differently from the flat pack.
+MAMBA_FP32 = dict(logits=2e-3)
+# The gated delta product row. Only the flash-linear-attention backend takes a shared-prefix
+# pack, and its kernel refuses fp32 tensors.
+GDP_ROW = Row(
+    pattern="M-M-", stack=gdp_stack_spec, mode="bf16", config=dict(MAMBA, gdp_backend="fla")
+)
 
 
 def case(name: str, row: Row, *values):
@@ -42,12 +56,23 @@ PARITY = [
     # The head exchange, fused RoPE with a rank and start positions, the MTP roll across ranks.
     # Transformer Engine has no fp32 attention backend under context parallelism.
     case("cp2", Row(GPTModel, mtp=2, mode="autocast", cp=2)),
+    # The gated delta product: its convolution redo, the scan of the heads, the initial states.
+    case("gdp", GDP_ROW),
+    # Its headwise context-parallel helper, which is separate code from Mamba's.
+    case("gdp_cp2", replace(GDP_ROW, cp=2)),
     # GPTModel with MTP on one rank, at the fp32 tolerance.
     case("gpt", Row(GPTModel, mtp=2)),
     # The MTP loss as a sum over tokens, scaled by the weighted token count of the main loss.
     case("gpt_per_token_loss", Row(GPTModel, mtp=2, config=dict(calculate_per_token_loss=True))),
     # The entry of HybridModel and its MTP stacks.
     case("hybrid_mtp", Row(mtp=2)),
+    # Mamba at its fp32 tolerance: the convolution masks of a head and a dependent of 2 tokens.
+    case("mamba", Row(pattern="M-M-", config=MAMBA, tolerance=MAMBA_FP32)),
+    # The casts between bf16 rows and fp32 scan steps; Mamba, attention and MTP on one plan.
+    case("mamba_attn_mtp2_bf16", Row(pattern="M-*-", mtp=2, mode="bf16", config=MAMBA)),
+    # The layout conversions around the scan. The local projection width is 388, which is not
+    # a multiple of 8, so the scan takes the stride copy.
+    case("mamba_cp2", Row(pattern="M-M-", cp=2, config=MAMBA, tolerance=MAMBA_FP32)),
     # The flag that tells the checkpointed core attention that the checks passed.
     case("recompute_core_attention", Row(config=CORE_ATTENTION, gathered_calls=4)),
     # A recomputed layer runs its checks, its rotation and the gathered call again in the backward.
@@ -118,6 +143,22 @@ REFUSALS = [
         ),
         NotImplementedError,
         "attention dropout of the core attention module",
+    ),
+    # A stack without attention layers converts no layout, so nothing else refuses this one.
+    case(
+        "linear_contiguous_cp2",
+        Row(pattern="M-M-", cp=2, config=dict(MAMBA, linear_cp_layout="contiguous")),
+        dict(at_setup=True),
+        NotImplementedError,
+        "the contiguous context-parallel layout",
+    ),
+    # A stack without attention layers gets the slot check from the mixer.
+    case(
+        "mixer_slot_not_a_multiple",
+        Row(pattern="M-M-", cp=2, config=MAMBA),
+        dict(pack=dict(cu_seqlens_q_padded=[0, 194, 264, 268, 300, 336, 416, 492])),
+        ValueError,
+        "multiple of 4 tokens",
     ),
     # The one row of a consumer whose refusal is a require_flat call.
     case(
