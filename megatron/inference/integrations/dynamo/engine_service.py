@@ -20,7 +20,7 @@ from megatron.post_training.arguments import add_modelopt_args
 from megatron.training import get_args
 from megatron.training.argument_utils import inference_cfg_container_from_args
 from megatron.training.arguments import parse_and_validate_args
-from megatron.training.global_vars import initialize_runtime_services, set_run_config
+from megatron.training.global_vars import set_run_config
 from megatron.training.initialize import initialize_megatron
 
 
@@ -90,7 +90,7 @@ def main() -> None:
     args.return_log_probs = True
     args.skip_prompt_log_probs = True
     set_run_config(inference_cfg_container_from_args(args))
-    initialize_runtime_services(args)
+    # initialize_megatron() finalizes the config and then builds the runtime services.
     initialize_megatron()
     try:
         asyncio.run(_serve())

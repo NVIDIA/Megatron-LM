@@ -143,16 +143,14 @@ def test_engine_service_initializes_config_before_megatron(monkeypatch):
         return config
 
     build_config = MagicMock(side_effect=snapshot_config)
-    set_config, runtime_services = MagicMock(), MagicMock()
+    set_config = MagicMock()
     monkeypatch.setattr(engine_service, "parse_and_validate_args", lambda **kwargs: args)
     monkeypatch.setattr(engine_service, "inference_cfg_container_from_args", build_config)
     monkeypatch.setattr(engine_service, "set_run_config", set_config)
-    monkeypatch.setattr(engine_service, "initialize_runtime_services", runtime_services)
 
     def initialize():
         build_config.assert_called_once_with(args)
         set_config.assert_called_once_with(config)
-        runtime_services.assert_called_once_with(args)
         raise RuntimeError("initialization reached")
 
     monkeypatch.setattr(engine_service, "initialize_megatron", initialize)
@@ -160,11 +158,9 @@ def test_engine_service_initializes_config_before_megatron(monkeypatch):
         engine_service.main()
 
 
-def test_engine_service_accepts_mxfp8_param_gather_inference_args(monkeypatch):
-    """--fp8-param-gather (MCore MXFP8 inference) needs no distributed optimizer in inference mode."""
-    from megatron.training import arguments, global_vars
-
-    argv = [
+def _engine_service_mxfp8_argv():
+    """Engine-service argv for MCore MXFP8 inference (no distributed optimizer)."""
+    return [
         "engine_service",
         "--dynamo-parent-event-address",
         "tcp://127.0.0.1:5556",
@@ -181,6 +177,9 @@ def test_engine_service_accepts_mxfp8_param_gather_inference_args(monkeypatch):
         "--max-position-embeddings",
         "32",
         "--bf16",
+        "--normalization",
+        "RMSNorm",
+        "--disable-bias-linear",
         "--transformer-impl",
         "inference_optimized",
         "--fp8-format",
@@ -189,6 +188,13 @@ def test_engine_service_accepts_mxfp8_param_gather_inference_args(monkeypatch):
         "mxfp8",
         "--fp8-param-gather",
     ]
+
+
+def test_engine_service_accepts_mxfp8_param_gather_inference_args(monkeypatch):
+    """--fp8-param-gather (MCore MXFP8 inference) needs no distributed optimizer in inference mode."""
+    from megatron.training import arguments, global_vars
+
+    argv = _engine_service_mxfp8_argv()
     observed = {}
 
     def initialize():
@@ -201,7 +207,6 @@ def test_engine_service_accepts_mxfp8_param_gather_inference_args(monkeypatch):
     monkeypatch.setattr(arguments, "is_flashinfer_min_version", lambda version: True)
     monkeypatch.setattr(engine_service, "inference_cfg_container_from_args", MagicMock())
     monkeypatch.setattr(engine_service, "set_run_config", MagicMock())
-    monkeypatch.setattr(engine_service, "initialize_runtime_services", MagicMock())
     monkeypatch.setattr(engine_service, "initialize_megatron", initialize)
     global_vars.unset_global_variables()
     try:
@@ -217,6 +222,47 @@ def test_engine_service_accepts_mxfp8_param_gather_inference_args(monkeypatch):
     assert args.transformer_impl == "inference_optimized"
     assert not observed["grad_enabled"]
     assert torch.is_grad_enabled()
+
+
+def test_engine_service_startup_builds_runtime_services_once(monkeypatch):
+    """main() runs the real config, runtime-service and initialize_megatron startup path."""
+    from megatron.core import tuning
+    from megatron.training import arguments, global_vars, initialize
+
+    argv = _engine_service_mxfp8_argv() + [
+        "--tokenizer-type",
+        "NullTokenizer",
+        "--vocab-size",
+        "128",
+    ]
+    distributed = MagicMock()
+    observed = {}
+
+    async def serve():
+        observed["grad_enabled"] = torch.is_grad_enabled()
+        observed["tokenizer"] = global_vars.get_tokenizer()
+
+    monkeypatch.setattr("sys.argv", argv)
+    # The FlashInfer version gate for MXFP8 inference layers is not under test here.
+    monkeypatch.setattr(arguments, "is_flashinfer_min_version", lambda version: True)
+    # Only process-wide setup is stubbed: distributed groups, RNG seeding, logging, Triton tuning.
+    monkeypatch.setattr(initialize, "_initialize_distributed", distributed)
+    monkeypatch.setattr(initialize, "_set_random_seed", MagicMock())
+    monkeypatch.setattr(initialize, "setup_logging", MagicMock())
+    monkeypatch.setattr(initialize, "set_default_log_ranks", MagicMock())
+    monkeypatch.setattr(tuning, "install", MagicMock())
+    monkeypatch.setattr(engine_service, "_serve", serve)
+    monkeypatch.setattr(engine_service, "dist", SimpleNamespace(is_initialized=lambda: False))
+    global_vars.unset_global_variables()
+    try:
+        engine_service.main()
+        assert global_vars.get_run_config()._finalized
+    finally:
+        global_vars.unset_global_variables()
+
+    distributed.assert_called_once()
+    assert observed["tokenizer"] is not None
+    assert not observed["grad_enabled"]
 
 
 @pytest.mark.asyncio
