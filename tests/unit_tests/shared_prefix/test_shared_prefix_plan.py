@@ -94,6 +94,16 @@ def test_plan_geometry():
     [
         (dict(halo=0), "seq_prefix_halo >= 1"),
         (dict(holders=[-1, -1, 0, -1, 1]), "one entry per cu_seqlens_q segment"),
+        # One segment in rows 4 to 11 of a buffer: its slot starts at row 4.
+        (
+            dict(
+                holders=[-1],
+                heads=[0],
+                cu_seqlens_q=torch.tensor([0, 8]),
+                cu_seqlens_q_padded=torch.tensor([4, 12]),
+            ),
+            "must start at 0",
+        ),
         # The token count of one of two context-parallel ranks.
         (dict(total_tokens=18), "tokens of all context-parallel ranks"),
         (dict(slots={1: 6}), "segment 1 has 7 tokens in a slot of 6"),
