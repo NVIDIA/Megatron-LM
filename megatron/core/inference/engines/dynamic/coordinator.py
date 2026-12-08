@@ -3,12 +3,17 @@
 import asyncio
 import logging
 import multiprocessing
-import socket
 import time
 from typing import Dict, List, Optional
 
 import torch
 
+from megatron.core.inference.bind_address import (
+    advertised_endpoint,
+    advertised_host,
+    exposed_bind_host_warning,
+    resolve_bind_host,
+)
 from megatron.core.inference.config import KVCacheManagementMode, MediaCacheCoordinatorPolicy
 from megatron.core.inference.data_parallel_inference_coordinator import (
     CoordinatorState,
@@ -178,9 +183,12 @@ class CoordinatorMixin:
             launch_inference_coordinator (bool, optional): If True, the global rank 0
                 process will spawn and manage the `InferenceCoordinator`
                 process. Defaults to True.
-            hostname (str | None): Hostname or IP address to use for ZMQ socket binding.
-                If None, defaults to `socket.gethostname()`. Should be set to a routable
-                address in multi-node settings where gethostname() may return 127.0.0.1.
+            hostname (str | None): Address to bind the coordinator and engine ZMQ sockets to.
+                If None, uses the engine's `coordinator_host` (loopback by default), which only
+                accepts connections from the same machine. Set it to ``0.0.0.0`` for
+                multi-node inference; the addresses handed to peers then use this machine's
+                hostname. Only use ``0.0.0.0`` on an isolated or secure network: the sockets
+                have no authentication or encryption. See `megatron.core.inference.bind_address`.
 
         Returns:
             inference_coordinator_addresss (str): The network address of the central
@@ -222,7 +230,12 @@ class CoordinatorMixin:
         self.is_mp_coordinator = tp_rank == 0 and pp_rank == 0
         self.is_dp_coordinator = (dp_rank == 0) and self.is_mp_coordinator
 
-        local_ip = hostname or socket.gethostname()
+        # Every socket below, and the coordinator process, binds to this address.
+        hostname = resolve_bind_host(hostname or getattr(self, "coordinator_host", None))
+        local_ip = advertised_host(hostname)
+        exposed_warning = exposed_bind_host_warning(hostname)
+        if exposed_warning is not None and torch.distributed.get_rank() == 0:
+            logger.warning(exposed_warning)
 
         coordinator_initial_state = (
             CoordinatorState.SUSPENDED
@@ -304,8 +317,10 @@ class CoordinatorMixin:
         # Find available ports for MP and bind to them.
         if self.is_mp_coordinator:
             mp_req_sock = dp_replica_mp_request_broadcast.create_publisher(self.zmq_context)
-            mp_req_sock.bind_to_random_port(f"tcp://{local_ip}")
-            mp_req_addr = mp_req_sock.getsockopt_string(zmq.LAST_ENDPOINT)
+            mp_req_sock.bind_to_random_port(f"tcp://{hostname}")
+            mp_req_addr = advertised_endpoint(
+                mp_req_sock.getsockopt_string(zmq.LAST_ENDPOINT), hostname
+            )
         else:
             mp_req_addr = None
 
