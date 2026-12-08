@@ -9,7 +9,7 @@ import os
 import time
 from collections import defaultdict
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
 from enum import Enum
@@ -30,6 +30,8 @@ from megatron.core.parallel_state import TeardownStage, register_model_parallel_
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CudaRNGStatesTracker,
+    _get_all_rng_states,
+    _set_all_rng_states,
     cudagraph_needs_generator_registration,
     get_all_rng_states,
     get_cuda_rng_tracker,
@@ -2809,6 +2811,33 @@ def _is_mtp_te_graph_layer(layer, chunk_with_decoder) -> bool:
     return False
 
 
+def _fsdp_units_inside_graph(layer) -> tuple:
+    """FSDP units nested in the part of ``layer`` that its TE graph captures.
+
+    Their module hooks do not run on replay, so ``layer`` gathers their weights instead.
+    """
+    units = {}
+    for submodule in layer._get_submodules_under_cudagraphs():
+        for module in submodule.modules():
+            if module is not layer and hasattr(module, "fsdp_cuda_graph_capture"):
+                units[module] = None
+    return tuple(units)
+
+
+def _assign_fsdp_cuda_graph_weight_slots(fsdp_modules) -> list:
+    """Share gathered-weight storage between captured FSDP units, alternating two slots.
+
+    Captured units otherwise keep a full copy of their gathered weights each.
+    """
+    if not fsdp_modules:
+        return []
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import (
+        assign_cuda_graph_weight_slots,
+    )
+
+    return assign_cuda_graph_weight_slots(fsdp_modules)
+
+
 class TECudaGraphHelper:
     """
     Helper class to capture CUDA Graphs using TE make_graphed_callables().
@@ -3578,65 +3607,166 @@ class TECudaGraphHelper:
 
         self._capture_finished = True
 
+    def _validate_fsdp_capture(self):
+        """Reject unsupported v2 compositions before changing global capture state."""
+        partial_modules = {
+            CudaGraphModule.attn,
+            CudaGraphModule.mlp,
+            CudaGraphModule.moe_router,
+            CudaGraphModule.moe_preprocess,
+        }
+        requested_modules = set(self.config.cuda_graph_modules or [])
+        uses_fsdp_v2 = any(
+            hasattr(module, "fsdp_cuda_graph_capture")
+            for chunk in self.model
+            for module in chunk.modules()
+        )
+        if uses_fsdp_v2 and any(
+            isinstance(layer, _TECudaGraphLayerPair) for layer in self.flattened_callables
+        ):
+            raise ValueError("MFSDP v2 partial CUDA graphs do not support Hybrid layer pairing.")
+        if uses_fsdp_v2 and not is_te_min_version("2.10.0"):
+            raise ValueError("MFSDP v2 partial CUDA graphs require TE >= 2.10 for graph reset.")
+        if uses_fsdp_v2 and (
+            not self.config.bf16
+            or (self.config.fp8 and self.config.fp8_recipe != "mxfp8")
+            or self.config.fp4
+            or not requested_modules
+            or not requested_modules <= partial_modules
+            or self.config.pipeline_model_parallel_size != 1
+            or self.config.tensor_model_parallel_size != 1
+            or self.config.overlap_moe_expert_parallel_comm
+            or self.config.delay_wgrad_compute
+            or self.config.recompute_granularity == "full"
+            or self.config.fine_grained_activation_offloading
+        ):
+            raise ValueError(
+                "MFSDP v2 partial CUDA graphs currently support fixed-shape BF16 or MXFP8 "
+                "attention, dense MLP, and MoE router/preprocess capture with TP=PP=1, "
+                "without FP4, full recompute, offload, or delayed/overlapped expert backward."
+            )
+
     def create_cudagraphs(self):
         """
         Capture CUDA Graphs per TransformerLayer per microbatch.
         """
         from transformer_engine.pytorch.graph import make_graphed_callables
 
-        start_time = self._start_capturing()
+        self._validate_fsdp_capture()
+        fsdp_modules = [
+            layer for layer in self.flattened_callables if hasattr(layer, "fsdp_cuda_graph_capture")
+        ]
+        if fsdp_modules and is_graph_capturing():
+            raise RuntimeError("FSDP CUDA graph capture must be serialized.")
+        if any(layer.te_cuda_graphs for layer in fsdp_modules):
+            raise RuntimeError("Delete existing CUDA graphs before recapturing FSDP modules.")
+        rng_states = None
+        if fsdp_modules:
+            # Graph-safe RNG states are mutable Generators. A shallow snapshot
+            # advances with TE warmup and cannot restore a failed capture.
+            def clone_rng_state(state):
+                return state.clone_state() if isinstance(state, torch.Generator) else state.clone()
 
-        if not self.flattened_callables:
-            # Check if there are any graphable layers. If not, log a warning and skip capture,
-            # but still call _finish_capturing to ensure all ranks complete the capture phase.
-            logger.warning(
-                'TECudaGraphHelper: No graphable layers found. Skipping CUDA graph capture.'
+            cpu_rng, cuda_rng, tracker_rng = _get_all_rng_states()
+            rng_states = (
+                cpu_rng,
+                clone_rng_state(cuda_rng),
+                {name: clone_rng_state(state) for name, state in tracker_rng.items()},
             )
-        else:
-            # Prepare CUDA Graph capturing input data and call `make_graphed_callables`.
-            sample_args, kwargs = self._get_cuda_graph_input_data()
-            if self.config.sequence_parallel:
-                rng_context = get_cuda_rng_tracker().fork()
-            else:
-                rng_context = nullcontext()
-            with (
-                rng_context,
-                capture_constants(self),
-                _keep_class_calls(self.flattened_callables),
-                no_gc_during_capture(freeze=True),
-            ):
-                graphs = make_graphed_callables(
-                    tuple(self.flattened_callables), sample_args, **kwargs
+        graphs = ()
+        te_capture_started = False
+        try:
+            start_time = self._start_capturing()
+            if not self.flattened_callables:
+                # Check if there are any graphable layers. If not, log a warning and skip capture,
+                # but still call _finish_capturing to ensure all ranks complete the capture phase.
+                logger.warning(
+                    'TECudaGraphHelper: No graphable layers found. Skipping CUDA graph capture.'
                 )
-
-            # The returned callables can outlive this helper. Share the capture's
-            # constants with those actual graph owners instead of retaining them here.
-            constants = _CudagraphGlobalRecord.capture_constants.pop(self)
-            for graph in graphs:
-                _CudagraphGlobalRecord.capture_constants[graph] = constants
-
-            # Push the captured graphs to the corresponding TransformerBlock.
-            num_layers_accumulated = 0
-            for layers in self.callables_per_chunk:
-                for layer_number, layer in enumerate(layers):
-                    layer.te_cuda_graphs = []
-                    for batch_number in range(self.num_microbatches):
-                        if self.config.overlap_moe_expert_parallel_comm:
-                            graph_idx = (
-                                num_layers_accumulated + layer_number
-                            ) * self.num_microbatches + batch_number
-                        else:
-                            graph_idx = (
-                                num_layers_accumulated * self.num_microbatches
-                                + batch_number * len(layers)
-                                + layer_number
+            else:
+                # Prepare CUDA Graph capturing input data and call `make_graphed_callables`.
+                sample_args, kwargs = self._get_cuda_graph_input_data()
+                if self.config.sequence_parallel:
+                    rng_context = get_cuda_rng_tracker().fork()
+                else:
+                    rng_context = nullcontext()
+                with ExitStack() as stack:
+                    for layer, weight_slot in zip(
+                        fsdp_modules, _assign_fsdp_cuda_graph_weight_slots(fsdp_modules)
+                    ):
+                        stack.enter_context(
+                            layer.fsdp_cuda_graph_capture(
+                                _fsdp_units_inside_graph(layer), weight_slot=weight_slot
                             )
-                        layer.te_cuda_graphs.append(graphs[graph_idx])
-                num_layers_accumulated += len(layers)
+                        )
+                    with (
+                        rng_context,
+                        capture_constants(self),
+                        _keep_class_calls(self.flattened_callables),
+                        no_gc_during_capture(freeze=True),
+                    ):
+                        te_capture_started = True
+                        graphs = make_graphed_callables(
+                            tuple(self.flattened_callables), sample_args, **kwargs
+                        )
+                        te_capture_started = False
 
-            self._graphs_created = True
+                # The returned callables can outlive this helper. Share the capture's
+                # constants with those actual graph owners instead of retaining them here.
+                constants = _CudagraphGlobalRecord.capture_constants.pop(self)
+                for graph in graphs:
+                    _CudagraphGlobalRecord.capture_constants[graph] = constants
 
-        self._finish_capturing(start_time)
+                # Push the captured graphs to the corresponding TransformerBlock.
+                num_layers_accumulated = 0
+                for layers in self.callables_per_chunk:
+                    for layer_number, layer in enumerate(layers):
+                        layer.te_cuda_graphs = []
+                        for batch_number in range(self.num_microbatches):
+                            if self.config.overlap_moe_expert_parallel_comm:
+                                graph_idx = (
+                                    num_layers_accumulated + layer_number
+                                ) * self.num_microbatches + batch_number
+                            else:
+                                graph_idx = (
+                                    num_layers_accumulated * self.num_microbatches
+                                    + batch_number * len(layers)
+                                    + layer_number
+                                )
+                            layer.te_cuda_graphs.append(graphs[graph_idx])
+                    num_layers_accumulated += len(layers)
+
+                self._graphs_created = True
+
+            self._finish_capturing(start_time)
+        except BaseException as error:
+            if fsdp_modules:
+                try:
+                    with ExitStack() as cleanup:
+                        # Restore global/RNG state even if resource cleanup raises.
+                        cleanup.callback(_set_all_rng_states, *rng_states)
+                        cleanup.callback(self._reset_after_capture)
+                        cleanup.callback(_set_capture_end)
+                        if te_capture_started:
+                            te_set_capture_end()
+                        # TE warmup may have submitted work on its private stream.
+                        torch.cuda.synchronize()
+                        # If reset fails, leave graph-referenced storage alive.
+                        for graph in graphs:
+                            graph.reset()
+                            release_capture_constants(graph)
+                        for layer in fsdp_modules:
+                            layer.te_cuda_graphs = []
+                            layer._after_te_cuda_graphs_deleted()
+                            layer.release_cuda_graph_buffers()
+                        release_capture_constants(self)
+                        self._graphs_created = False
+                except BaseException as cleanup_error:
+                    error.add_note(
+                        f"FSDP CUDA graph cleanup also failed: {cleanup_error!r}. "
+                        "Restart the process before continuing."
+                    )
+            raise
 
     def cuda_graph_set_manual_hooks(self):
         """
@@ -3670,6 +3800,8 @@ class TECudaGraphHelper:
                 layer.te_cuda_graphs = []
                 layer.te_cuda_graph_manual_hooks = []
                 layer._after_te_cuda_graphs_deleted()
+                if hasattr(layer, "release_cuda_graph_buffers"):
+                    layer.release_cuda_graph_buffers()
 
         log_on_each_pipeline_stage(
             logger=logger,
