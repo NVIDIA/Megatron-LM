@@ -50,6 +50,15 @@ recipe is not modified. Explicit `fp8_param: false` or
 and other backends retain their existing storage defaults. The inference exception
 does not depend on gradient mode or `model.eval()`.
 
+With `transformer_impl="inference_optimized"`, a linear whose local (tensor-parallel)
+weight shard TE cannot store in MXFP8, because a dimension is not a multiple of 32, is
+built in BF16 instead. If the MXFP8 storage policy selects it, it is quantized to MCore
+MXFP8 storage when the checkpoint is converted for inference
+(`quantize_model_to_mxfp8`), with its rows zero-padded for the GEMM, so the selected
+module scope does not depend on the tensor-parallel size. See
+`examples/quantization/mxfp8_moe_experts_and_ssm_in_proj.yaml` for an inference scope
+that quantizes only the MoE experts and the SSM input projection.
+
 The validation precision configurations rely on self.training. They have not
 yet been verified compatible with cuda-graphs and/or activation recompute.
 

@@ -1376,3 +1376,145 @@ def test_model_conversion_rejects_mixed_expert_precision():
 
     assert model.linear_fc1.weight0 is original_weights[0]
     assert model.linear_fc2.weight0 is original_weights[1]
+
+
+requires_blackwell_scaled_mm = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="MXFP8 GEMMs require Blackwell",
+)
+
+
+class TestRowPaddedMXFP8Weights:
+    """Weights whose output dimension is not a multiple of the GEMM alignment.
+
+    A tensor-parallel shard of a fused projection can have any row count, e.g. an SSM
+    in_proj of 18528 rows split 8 ways gives 2316 rows, which torch scaled_mm rejects.
+    """
+
+    @pytest.mark.parametrize("rows", [2316, 72, 1])
+    def test_from_bf16_pads_rows_into_shared_storage(self, rows):
+        from megatron.core.inference.quantization.mxfp8_tensor import (
+            MXFP8_GEMM_ROW_ALIGNMENT,
+            validate_mxfp8_tensor,
+        )
+
+        torch.manual_seed(0)
+        weight = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16)
+        padded = MXFP8Tensor.from_bf16(
+            weight, backend="triton", row_alignment=MXFP8_GEMM_ROW_ALIGNMENT
+        )
+        plain = MXFP8Tensor.from_bf16(weight, backend="triton")
+        padded_rows = ceil_div(rows, MXFP8_GEMM_ROW_ALIGNMENT) * MXFP8_GEMM_ROW_ALIGNMENT
+
+        assert padded.shape == plain.shape == (rows, 256)
+        assert padded.padded_data.shape == (padded_rows, 256)
+        assert padded.data.data_ptr() == padded.padded_data.data_ptr()
+        assert padded.data.is_contiguous()
+        assert torch.equal(padded.data.view(torch.uint8), plain.data.view(torch.uint8))
+        assert torch.count_nonzero(padded.padded_data[rows:].view(torch.uint8)) == 0
+        # Same swizzled scale geometry as the unpadded tensor, same scales for the real rows.
+        assert padded.scale.numel() == plain.scale.numel()
+        assert torch.equal(
+            padded.scale_2d()[:rows].view(torch.uint8), plain.scale_2d()[:rows].view(torch.uint8)
+        )
+        validate_mxfp8_tensor(padded, expected_backend="triton")
+
+    def test_aligned_rows_are_not_padded(self):
+        weight = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
+        quantized = MXFP8Tensor.from_bf16(weight, backend="triton", row_alignment=16)
+        assert quantized.padded_data is None
+
+    def test_row_alignment_must_divide_scale_block(self):
+        weight = torch.randn(10, 64, device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="must divide"):
+            MXFP8Tensor.from_bf16(weight, backend="triton", row_alignment=48)
+
+    @requires_blackwell_scaled_mm
+    @pytest.mark.parametrize("tokens", [1, 7, 128])
+    @pytest.mark.parametrize("use_out", [False, True])
+    def test_mm_mxfp8_with_unaligned_output_dim(self, tokens, use_out):
+        from megatron.core.inference.quantization.utils import HAVE_TORCH_SCALED_MM, mm_mxfp8
+
+        if not HAVE_TORCH_SCALED_MM:
+            pytest.skip("torch scaled_mm with block scaling is unavailable")
+        torch.manual_seed(0)
+        rows, k = 2316, 3072
+        weight = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * 0.02
+        x = torch.randn(tokens, 1, k, device="cuda", dtype=torch.bfloat16)
+        padded = MXFP8Tensor.from_bf16(weight, backend="triton", row_alignment=16)
+        # Reference: the same GEMM on an explicitly zero-padded, aligned weight.
+        aligned = MXFP8Tensor.from_bf16(
+            torch.nn.functional.pad(weight, (0, 0, 0, 4)), backend="triton"
+        )
+        expected = mm_mxfp8(x, aligned)[..., :rows]
+
+        out = torch.empty(tokens, rows, device="cuda", dtype=torch.bfloat16) if use_out else None
+        result = mm_mxfp8(x, padded, out=out)
+
+        assert result.shape == (tokens, 1, rows)
+        assert result.is_contiguous()
+        if use_out:
+            assert result.data_ptr() == out.data_ptr()
+        assert torch.equal(result, expected)
+        reference = x.squeeze(1).float() @ weight.float().t()
+        rel = (result.squeeze(1).float() - reference).norm() / reference.norm()
+        assert rel < 0.08
+
+    @requires_blackwell_scaled_mm
+    def test_in_place_update_keeps_padded_storage(self):
+        from megatron.core.inference.quantization.utils import HAVE_TORCH_SCALED_MM, mm_mxfp8
+
+        if not HAVE_TORCH_SCALED_MM:
+            pytest.skip("torch scaled_mm with block scaling is unavailable")
+        torch.manual_seed(0)
+        rows, k = 2316, 256
+        padded = MXFP8Tensor.from_bf16(
+            torch.randn(rows, k, device="cuda", dtype=torch.bfloat16),
+            backend="triton",
+            row_alignment=16,
+        )
+        storage = (padded.padded_data.data_ptr(), padded.scale.data_ptr())
+        update = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
+
+        padded.copy_(update)
+
+        assert (padded.padded_data.data_ptr(), padded.scale.data_ptr()) == storage
+        assert padded.data.data_ptr() == padded.padded_data.data_ptr()
+        fresh = MXFP8Tensor.from_bf16(update, backend="triton", row_alignment=16)
+        assert torch.equal(padded.data.view(torch.uint8), fresh.data.view(torch.uint8))
+        assert torch.count_nonzero(padded.padded_data[rows:].view(torch.uint8)) == 0
+        x = torch.randn(5, 1, k, device="cuda", dtype=torch.bfloat16)
+        assert torch.equal(mm_mxfp8(x, padded), mm_mxfp8(x, fresh))
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="MXFP8 GEMMs require Blackwell",
+)
+@pytest.mark.parametrize("converter", ["quantize_model_to_mxfp8", "quantize_params_to_mxfp8"])
+def test_model_conversion_quantizes_deferred_weights(converter):
+    """A weight TE could not store in MXFP8 (2316 rows) is marked and quantized at load."""
+    from megatron.core.inference.quantization import utils
+
+    model = torch.nn.Module()
+    model.in_proj = torch.nn.Module()
+    checkpoint = torch.randn(2316, 128, device="cuda", dtype=torch.bfloat16)
+    model.in_proj.weight = torch.nn.Parameter(checkpoint.clone(), requires_grad=False)
+    setattr(model.in_proj.weight, utils.MCORE_MXFP8_DEFERRED_ATTR, True)
+    model.out_proj = torch.nn.Module()
+    model.out_proj.weight = torch.nn.Parameter(
+        torch.randn(128, 1152, device="cuda", dtype=torch.bfloat16), requires_grad=False
+    )
+    original_out_proj = model.out_proj.weight
+
+    getattr(utils, converter)(model, backend="triton")
+
+    weight = model.in_proj.weight
+    assert isinstance(weight, MXFP8Tensor)
+    assert weight.shape == (2316, 128)
+    assert weight.padded_data.shape == (2320, 128)
+    expected = MXFP8Tensor.from_bf16(checkpoint, backend="triton")
+    assert torch.equal(weight.data.view(torch.uint8), expected.data.view(torch.uint8))
+    # Unmarked BF16 weights stay untouched.
+    assert model.out_proj.weight is original_out_proj

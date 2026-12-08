@@ -1,0 +1,44 @@
+# Per-module precision for MXFP8 inference of a hybrid (SSM + attention) MoE model: the MoE routed
+# and shared experts and the SSM mixer input projection run in MXFP8; every other TE linear
+# (attention QKV and output projections, the SSM output projection, dense MLPs, MoE latent
+# projections, the LM head) stays BF16. This is the module scope of the common offline MXFP8
+# checkpoint exports that quantize MoE linears plus the Mamba in_proj.
+#
+# Pass with --te-precision-config-file, together with
+#   --transformer-impl inference_optimized --fp8-format e4m3 --fp8-recipe mxfp8 --fp8-param-gather
+# and --keep-mtp-in-bf16 to keep the MTP layers in BF16 too. The mxfp8 entry sets no parameter
+# storage option, so with inference_optimized it inherits the global MXFP8 storage (and with it
+# --first-last-layers-bf16); the bf16 entry stores BF16 parameters. Quantized linears run the MCore
+# MXFP8 GEMMs and BF16 linears the regular BF16 path. The router, the DSA indexer and the
+# embeddings are not affected by this file and stay BF16.
+#
+# Matchers are tried in order; the first match wins.
+configs:
+  mxfp8:
+    transformer_engine_config_type: TEQuantizationParams
+    training_recipe:
+      fp8_quantization_recipe: mxfp8
+  bf16:
+    transformer_engine_config_type: TEQuantizationParams
+    training_recipe: {}
+matchers:
+  routed_experts:
+    type: glob
+    pattern: "*.mlp.experts.linear_fc*"
+    config: mxfp8
+    enabled: true
+  shared_experts:
+    type: glob
+    pattern: "*.shared_experts.linear_fc*"
+    config: mxfp8
+    enabled: true
+  ssm_in_proj:
+    type: glob
+    pattern: "*.mixer.in_proj"
+    config: mxfp8
+    enabled: true
+  other_linears:
+    type: glob
+    pattern: "*"
+    config: bf16
+    enabled: true
