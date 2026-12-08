@@ -265,14 +265,14 @@ class TopKRouter(Router):
                 'global_tokens_per_expert',
                 torch.zeros(
                     self.config.num_moe_experts,
-                    dtype=torch.float32,
+                    dtype=torch.int64,
                     device=torch.cuda.current_device(),
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 'ga_steps',
-                torch.tensor(0, dtype=torch.float32, device=torch.cuda.current_device()),
+                torch.tensor(0, dtype=torch.int64, device=torch.cuda.current_device()),
                 persistent=False,
             )
         else:
@@ -814,6 +814,7 @@ class TopKRouter(Router):
                 reduce_group=self.tp_dp_cp_group,
                 with_padding_mask=with_padding_mask,
                 topk=self.topk,
+                require_exact_counts=True,
                 local_tokens_per_expert=local_tokens_per_expert,
                 num_local_tokens=scores_for_aux_loss.shape[0],
             )
@@ -821,11 +822,11 @@ class TopKRouter(Router):
 
         self.global_tokens_per_expert += global_tokens_per_expert
         self.ga_steps += 1
-        averated_tokens_per_expert = self.global_tokens_per_expert / self.ga_steps
+        mean_tokens_per_expert = self.global_tokens_per_expert.float() / self.ga_steps
 
         global_aux_loss = switch_load_balancing_loss_func(
             probs=scores_for_aux_loss,
-            tokens_per_expert=averated_tokens_per_expert,
+            tokens_per_expert=mean_tokens_per_expert,
             total_num_tokens=total_num_tokens,
             topk=self.topk,
             num_experts=self.config.num_moe_experts,
