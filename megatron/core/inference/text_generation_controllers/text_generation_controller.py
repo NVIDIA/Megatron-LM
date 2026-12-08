@@ -1790,12 +1790,18 @@ class TextGenerationController(MTPControllerMixin):
 
         self._run_dummy_serial_mtp_forward()
 
-    def _run_dummy_async_sched_step(self, input_ids: Tensor, position_ids: Tensor) -> None:
-        """Run an async-scheduling dummy step in MTP then base-forward order.
+    def _run_dummy_async_sched_mtp(self) -> None:
+        """Run the MTP half of an async-scheduling dummy step.
 
-        Args:
-            input_ids (Tensor): Dummy input token IDs.
-            position_ids (Tensor): Dummy input position IDs.
+        An async-scheduling step with a pending forward runs that forward's MTP passes before
+        this step's context initialization (``MTP -> init -> forward``). The initialization
+        can issue blocking host-side expert-parallel collectives: the batch-dimension sync
+        with the NCCL dispatcher, and the decode-only sync with
+        ``inference_flashinfer_mxfp8_token_capacity``. Every rank must reach those at the
+        same point relative to the MTP passes' MoE collectives, else a rank blocked in the
+        host sync never issues the MoE collectives a peer's MTP pass is waiting on. Dummy and
+        primer steps therefore run their MTP mirror before their context initialization too,
+        with the graph decision of the previous initialization, as the real ranks' MTP does.
         """
         context = self.inference_wrapped_model.inference_context
         if self.model_config.moe_pad_experts_for_cuda_graph_inference:
@@ -1803,18 +1809,24 @@ class TextGenerationController(MTPControllerMixin):
                 set_decode_expert_padding(self._unwrapped_model, False)
 
         self._run_dummy_serial_mtp_forward()
-        self._run_dummy_base_forward(input_ids, position_ids)
 
     @torch.inference_mode()
     def dummy_forward(self) -> None:
-        """Run the mode-specific dummy step used by idle expert-parallel ranks."""
+        """Run the mode-specific dummy step used by idle expert-parallel ranks.
+
+        Collective order matches the real steps of the same mode: legacy steps run
+        ``init -> forward -> MTP``, async-scheduling steps ``MTP -> init -> forward``.
+        """
         context = self.inference_wrapped_model.inference_context
+        async_sched = context.config.async_sched_mode == AsyncScheduleMode.ASYNC
+        if async_sched:
+            self._run_dummy_async_sched_mtp()
         input_ids, position_ids, _ = self._dynamic_step_context_init(is_dummy_forward=True)
 
         if context.config.async_sched_mode == AsyncScheduleMode.LEGACY:
             self._run_dummy_legacy_step(input_ids, position_ids)
-        elif context.config.async_sched_mode == AsyncScheduleMode.ASYNC:
-            self._run_dummy_async_sched_step(input_ids, position_ids)
+        elif async_sched:
+            self._run_dummy_base_forward(input_ids, position_ids)
         else:
             raise AssertionError(
                 f"Unexpected async scheduling mode: {context.config.async_sched_mode}"
@@ -2896,13 +2908,15 @@ class TextGenerationController(MTPControllerMixin):
         if self._async_sched_forward.is_valid:
             return False, None
 
-        # Initialize, forward, and record the pending logits state.
+        # Initialize, forward, and record the pending logits state. The MTP mirror runs
+        # before the initialization, in the order of a step with a pending forward
+        # (see `_run_dummy_async_sched_mtp`).
         with torch.inference_mode():
+            if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
+                self._run_dummy_serial_mtp_forward()
             input_ids_gpu_view, position_ids_gpu_view, bookkeeping_done_event = (
                 self._dynamic_step_context_init(record_bookkeeping_done_event=True)
             )
-            if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
-                self._run_dummy_serial_mtp_forward()
             self._run_async_sched_forward(input_ids_gpu_view, position_ids_gpu_view)
 
         return True, bookkeeping_done_event
