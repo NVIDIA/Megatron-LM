@@ -1070,18 +1070,25 @@ def validate_args(args, defaults={}):
     # MXFP8 params cannot be mapped into DDP's param buffer (TE has no replace_raw_data for
     # MXFP8Tensor), so their all-gather always goes through the grad buffer; FSDP keeps its own
     # buffers. The flag is therefore derived rather than chosen.
-    if args.reuse_grad_buf_for_mxfp8_param_ag:
+    use_fsdp = args.use_megatron_fsdp or args.use_torch_fsdp2
+    fp8_mxfp8_param_ag = (
+        args.fp8 is not None
+        and args.fp8_recipe == 'mxfp8'
+        and args.fp8_param_gather
+        and not use_fsdp
+    )
+    # In an FP4 model the MXFP8 params come from a quant_recipe entry (fp8_param) that args cannot
+    # see, so the explicit flag is honored there.
+    fp4_mxfp8_param_ag = (
+        args.fp4_param_gather and args.reuse_grad_buf_for_mxfp8_param_ag and not use_fsdp
+    )
+    if args.reuse_grad_buf_for_mxfp8_param_ag and not fp4_mxfp8_param_ag:
         warn_rank_0(
             '--reuse-grad-buf-for-mxfp8-param-ag is deprecated and ignored: the grad buffer is '
             'reused for the MXFP8 parameter all-gather whenever --fp8-param-gather is set.',
             args.rank,
         )
-    args.reuse_grad_buf_for_mxfp8_param_ag = (
-        args.fp8 is not None
-        and args.fp8_recipe == 'mxfp8'
-        and args.fp8_param_gather
-        and not (args.use_megatron_fsdp or args.use_torch_fsdp2)
-    )
+    args.reuse_grad_buf_for_mxfp8_param_ag = fp8_mxfp8_param_ag or fp4_mxfp8_param_ag
     if args.reuse_grad_buf_for_mxfp8_param_ag and args.overlap_param_gather_with_optimizer_step:
         raise ValueError(
             "--overlap-param-gather-with-optimizer-step is incompatible with "
@@ -2189,6 +2196,10 @@ def _add_inference_args(parser):
                        default=True,
                        help='Use the same inference sampling seed on every data-parallel rank. '
                             '--deterministic-mode also uses the same seed on every DP rank.')
+    group.add_argument('--require-gpu-local-cpu-affinity',
+                       action=argparse.BooleanOptionalAction, default=None,
+                       help='Check that each inference rank is bound to CPUs local to its GPU. '
+                            'Defaults to on for Grace (aarch64) hosts and off elsewhere.')
     group.add_argument('--inference-dynamic-batching-async-sched-mode',
                        type=str, default='async',
                        choices=['async', 'legacy'],
@@ -2228,6 +2239,22 @@ def _add_inference_args(parser):
     group.add_argument('--mamba-inference-ssm-states-dtype', type=str,
                        choices=['bf16', 'fp16', 'fp32'], default='bf16',
                        help='Dtype for the Mamba inference SSM states tensor')
+    group.add_argument('--host', type=str, default=None,
+                       help='Address that the HTTP frontend binds to. Defaults to 127.0.0.1 '
+                            '(loopback), which only accepts connections from the same machine. '
+                            'Use 0.0.0.0 to accept clients from other machines, only on an '
+                            'isolated or secure network: the server has no authentication. '
+                            'Does not affect the coordinator or engine sockets, see '
+                            '--coordinator-host.')
+    group.add_argument('--coordinator-host', type=str, default=None,
+                       help='Address that the inference coordinator and the engine ranks\' own '
+                            'ZMQ sockets bind to. Defaults to 127.0.0.1 (loopback), which only '
+                            'accepts connections from the same machine. Multi-node inference or '
+                            'RL must set this to a wider address, typically 0.0.0.0 (every '
+                            'interface); peers are then given this machine\'s hostname. The '
+                            'sockets have no authentication or encryption, so only use 0.0.0.0 '
+                            'on an isolated or secure network. Does not affect the HTTP '
+                            'frontend, see --host.')
     group.add_argument('--inference-use-synchronous-zmq-collectives', action=argparse.BooleanOptionalAction,
                        required=False, default=False, help='Use synchronous ZMQ collectives for inference. Helps in reducing performance variability for MoEs.')
     group.add_argument('--inference-shards', type=str, default=None, metavar='SPEC',
@@ -2806,10 +2833,6 @@ def _add_training_args(parser):
                        help="Use torch.optim.Optimizer instead of Megatron's optimizer in optimizer cpu offload mode.")
     group.add_argument('--overlap-cpu-optimizer-d2h-h2d', action='store_true', default=False,
                        help='Overlap CPU optimizer step, gradients D2H and updated parameters H2D.')
-    group.add_argument('--dump-param-to-param-group-map', type=str, default=None,
-                        help="Path to a file containing parameter-to-parameter-group mapping. "
-                        "Provide a JSON file that specifies which parameters belong to which "
-                        "parameter group for global coordination.")
     group.add_argument('--no-pin-cpu-grads', action='store_false', dest='pin_cpu_grads',
                        help='Disable pinning of CPU memory for gradients.')
     group.add_argument('--no-pin-cpu-params', action='store_false', dest='pin_cpu_params',
@@ -3151,9 +3174,6 @@ def _add_data_args(parser):
                        '(3) a list of prefixes e.g. prefix1 prefix2. '
                        'For (3), weights are inferred from the lengths of the contributing datasets. '
                        'This argument is exclusive to the other independent --*-data-path arguments.')
-    group.add_argument('--phase-transition-iterations', type=str, default=None,
-                       help='Comma-separated list of iterations where phase '
-                       'transitions occur. Requires fixed global batch size across phases.')
     group.add_argument('--split', type=str, default=None,
                        help='Comma-separated list of proportions for training,'
                        ' validation, and test split. For example the split '
