@@ -207,9 +207,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_runtime_cp_attention.py. The dynamic-inference flash_decode_and_prefill "
         "dispatch (FA2 and FA4 prefill/decode) is replayed there with a config-driven "
         "softmax_scale, at KV lengths past FA4's split-KV threshold (split only on SM100/SM110). "
-        "A shared-prefix pack is replayed there at CP1 and CP2 under torch deterministic "
-        "algorithms: the backward of its key/value gather is an index_add_ over repeated rows, "
-        "summed in fp32 and cast once.",
+        "A shared-prefix pack is a case of the runtime-CP replay at CP1 and CP2, with fused and "
+        "unfused RoPE, under torch deterministic algorithms: the backward of its key/value "
+        "gather is an index_add_ over repeated rows, summed in fp32 and cast once.",
     ),
     KernelEntry(
         name="fused_vocab_parallel_cross_entropy",
@@ -1119,7 +1119,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_te_wrappers.py", R + 'test_mla_replay.py', R + 'test_indexer_replay.py'),
         kind="dispatch",
         notes="apply_rotary_pos_emb selects TE fused RoPE (replayed in test_te_wrappers.py, also "
-        "with the start positions of a shared-prefix pack), "
+        "with the start positions of a shared-prefix pack: plain, strided and on the host), "
         "flash-attn apply_rotary_emb (not in the CI container) or the unfused torch path.",
     ),
     KernelEntry(

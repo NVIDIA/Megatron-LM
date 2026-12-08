@@ -50,6 +50,7 @@ from tests.unit_tests.determinism.kernels.harness import (
     assert_module_replays_bit_exact,
     assert_replays_bit_exact,
     bytes_equal,
+    run_once,
     seeded,
 )
 from tests.unit_tests.determinism.kernels.softmax_offset import (
@@ -1522,21 +1523,27 @@ def test_te_linear_fp8_inference_padding_sequence_parallel_replays(parallel_mode
 # --- fused RoPE --------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("layout", ["sbhd", "thd", "thd_per_token", "thd_start_positions"])
+@pytest.mark.parametrize(
+    "layout",
+    ["sbhd", "thd", "thd_per_token"]
+    + ["thd_start_positions" + given for given in ("", "_strided", "_other_device")],
+)
 @pytest.mark.parametrize("rotary_interleaved", [False, True])
 @pytest.mark.single_rank
 def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
     from megatron.core.models.common.embeddings import rope_utils
     from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 
-    # One table row per position of a sequence, read by the thd kernel.
-    shared_table = layout in ("thd", "thd_start_positions")
-    kernel_name = "fused_apply_rotary_pos_emb_thd" if shared_table else "fused_apply_rotary_pos_emb"
+    # The thd layout with the start positions of a shared-prefix pack, and how they are given.
+    layout, shared_prefix, given = layout.partition("_start_positions")
+    if shared_prefix and not is_te_min_version("2.10.0"):
+        pytest.skip("fused thd RoPE takes start positions from Transformer Engine 2.10")
+    kernel_name = (
+        "fused_apply_rotary_pos_emb_thd" if layout == "thd" else "fused_apply_rotary_pos_emb"
+    )
     kernel = getattr(rope_utils, kernel_name)
     if kernel is None:
         pytest.skip("TE fused RoPE unavailable")
-    if layout == "thd_start_positions" and not is_te_min_version("2.10.0"):
-        pytest.skip("fused thd RoPE takes start positions from Transformer Engine 2.10")
     calls = []
 
     def checked_kernel(t, *args, **kwargs):
@@ -1544,13 +1551,21 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         return kernel(t, *args, **kwargs)
 
     monkeypatch.setattr(rope_utils, kernel_name, checked_kernel)
+    te_kernel = te_ext.apply_rotary_pos_emb
+
+    def on_device(t, *args, **kwargs):
+        # A host pointer must not reach the kernel in the test process.
+        assert kwargs.get("start_positions", t).device == t.device
+        return te_kernel(t, *args, **kwargs)
+
+    monkeypatch.setattr(te_ext, "apply_rotary_pos_emb", on_device)
     Utils.initialize_model_parallel()
     try:
         seeded()
         config = _config(apply_rope_fusion=True, rotary_interleaved=rotary_interleaved)
         s, b, h, d = 4096, 2, 32, 128
         max_seqlen = None if layout == "sbhd" else 2048
-        freq_rows = max_seqlen if shared_table else s
+        freq_rows = max_seqlen if layout == "thd" else s
         freqs = RotaryEmbedding(
             kv_channels=d, rotary_percent=1.0, rotary_interleaved=rotary_interleaved
         )(freq_rows)
@@ -1561,28 +1576,25 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
             t = torch.randn(s, h, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
             cu_seqlens = torch.tensor([0, 1000, 1500, 2048, 4096], dtype=torch.int32, device="cuda")
         # The second and third sequences continue shared prefixes of 500 and 1500 tokens; the
-        # third ends on the last row of the table.
-        start_positions = (
-            torch.tensor([0, 500, 1500, 0], dtype=torch.int32, device="cuda")
-            if layout == "thd_start_positions"
-            else None
-        )
+        # third ends on the last row of the table. The kernel reads consecutive int32 values on
+        # the device of the tokens. Read that way, the strided view and the int64 tensor on the
+        # host both begin with [0, 0, 500, 0].
+        plain = torch.tensor([0, 500, 1500, 0], dtype=torch.int32, device="cuda")
+        strided = torch.stack([plain, torch.zeros_like(plain)], dim=1).flatten()[::2]
+        assert not strided.is_contiguous()
+        given = {"": plain, "_strided": strided, "_other_device": plain.cpu().long()}[given]
+        grad_outputs = {"out": torch.randn_like(t)}
 
-        def fn(t, start_positions=start_positions):
+        def fn(t, at=given if shared_prefix else None):
             return rope_utils.apply_rotary_pos_emb(
-                t,
-                freqs,
-                config,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-                start_positions=start_positions,
+                t, freqs, config, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, start_positions=at
             )
 
         outputs, gradients = assert_replays_bit_exact(
             fn,
             (t,),
             replays=3,
-            grad_outputs={"out": torch.randn_like(t)},
+            grad_outputs=grad_outputs,
             contention=True,
             what=f"TE fused RoPE[{layout}, interleaved={rotary_interleaved}]",
         )
@@ -1590,65 +1602,13 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         assert calls == [expected_shape] * 3
         assert outputs["out"].shape == t.shape
         assert gradients["in[0]"].shape == t.shape
-        if start_positions is not None:
-            # The start positions must reach the kernel: without them the rotation differs.
-            assert not bytes_equal(outputs["out"], fn(t, start_positions=None))
-    finally:
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.parametrize("given_as", ["strided_view", "other_device"])
-def test_te_fused_rope_takes_start_positions_of_any_layout(given_as, monkeypatch):
-    """The kernel reads consecutive int32 values from the data pointer of the start positions,
-    on the device of the tokens. A strided view and a tensor on another device give the output
-    and the gradient of the plain tensor."""
-    from megatron.core.models.common.embeddings import rope_utils
-    from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-
-    if rope_utils.fused_apply_rotary_pos_emb_thd is None:
-        pytest.skip("TE fused RoPE unavailable")
-    if not is_te_min_version("2.10.0"):
-        pytest.skip("fused thd RoPE takes start positions from Transformer Engine 2.10")
-    kernel = te_ext.apply_rotary_pos_emb
-
-    def checked_kernel(t, *args, start_positions, **kwargs):
-        # A host pointer must not reach the kernel in the test process.
-        assert start_positions.device == t.device
-        return kernel(t, *args, start_positions=start_positions, **kwargs)
-
-    monkeypatch.setattr(te_ext, "apply_rotary_pos_emb", checked_kernel)
-    Utils.initialize_model_parallel()
-    try:
-        seeded()
-        config = _config(apply_rope_fusion=True, rotary_interleaved=False)
-        heads, dim, max_seqlen = 4, 64, 256
-        freqs = RotaryEmbedding(kv_channels=dim, rotary_percent=1.0)(max_seqlen)
-        t = torch.randn(64, heads, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        cu_seqlens = torch.tensor([0, 16, 32, 48, 64], dtype=torch.int32, device="cuda")
-        plain = torch.tensor([0, 100, 200, 0], dtype=torch.int32, device="cuda")
-        if given_as == "strided_view":
-            # Every other entry of [0, 7, 100, 7, 200, 7, 0, 7]. Consecutive reads from its data
-            # pointer give [0, 7, 100, 7], which stays inside the table.
-            given = torch.stack([plain, torch.full_like(plain, 7)], dim=1).flatten()[::2]
-            assert not given.is_contiguous() and given.tolist() == plain.tolist()
-        else:
-            given = plain.cpu().long()
-
-        def run(start_positions):
-            out = rope_utils.apply_rotary_pos_emb(
-                t,
-                freqs,
-                config,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=max_seqlen,
-                start_positions=start_positions,
-            )
-            (grad,) = torch.autograd.grad(out, t, torch.ones_like(out))
-            return out, grad
-
-        expected, actual = run(plain), run(given)
-        assert bytes_equal(actual[0], expected[0])
-        assert bytes_equal(actual[1], expected[1])
+        if shared_prefix:
+            # The start positions must reach the kernel: without them the rotation differs. In
+            # every form they give the output and the gradient of the plain tensor.
+            assert not bytes_equal(outputs["out"], fn(t, None))
+            expected = run_once(lambda t: fn(t, plain), (t,), grad_outputs)
+            assert bytes_equal(outputs["out"], expected[0]["out"])
+            assert bytes_equal(gradients["in[0]"], expected[1]["in[0]"])
     finally:
         Utils.destroy_model_parallel()
 
