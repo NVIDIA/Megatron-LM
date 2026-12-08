@@ -39,6 +39,7 @@ from megatron.core.extensions.transformer_engine import (
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.gated_delta_net.common import conv_and_recurrence_macs_per_token
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 from megatron.core.tensor_parallel.mappings import (
     copy_to_tensor_model_parallel_region,
@@ -97,6 +98,45 @@ class KimiK3ShortConvolution(ShortConvolution):
 
 class KimiK3Attention(MegatronModule):
     """Select KDA or Kimi's no-RoPE MLA according to the global layer number."""
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Count global projections and attention, independent of TP/CP partitioning.
+
+        KDA uses Core's convolution/recurrent-state approximation, but Kimi has
+        one low-rank decay gate and one full-width output gate. MLA includes
+        its extra output gate and uses Core's continuous causal L²/2 convention.
+        Normalization and pointwise gates are excluded, as in Core's estimators.
+        """
+        cfg = self.config
+        hidden = cfg.hidden_size
+        tokens = total_real_tokens_in_batch
+        if self.is_kda:
+            heads, dim = cfg.kimi_linear_num_heads, cfg.kimi_linear_head_dim
+            channels = heads * dim
+            projections = hidden * (5 * channels + heads) + dim * (hidden + channels)
+            recurrent = conv_and_recurrence_macs_per_token(
+                cfg.kimi_linear_conv_kernel_size, 3 * channels, dim, channels
+            )
+            forward = 2 * tokens * (projections + recurrent)
+        else:
+            heads = cfg.num_attention_heads
+            query_dim = cfg.qk_head_dim + cfg.qk_pos_emb_head_dim
+            projections = (
+                hidden * cfg.q_lora_rank
+                + cfg.q_lora_rank * heads * query_dim
+                + hidden * (cfg.kv_lora_rank + cfg.qk_pos_emb_head_dim)
+                + cfg.kv_lora_rank * heads * (cfg.qk_head_dim + cfg.v_head_dim)
+                + 2 * hidden * heads * cfg.v_head_dim
+            )
+            forward = 2 * tokens * projections
+            forward += seqlen_squared_sum_in_batch * heads * (query_dim + cfg.v_head_dim)
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
