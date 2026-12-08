@@ -28,7 +28,7 @@ from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec, hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.ssm.gated_delta_product import HAVE_FLA, HAVE_FLA_GDP_CP
+from megatron.core.ssm.gated_delta_product import HAVE_FLA
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
@@ -81,7 +81,7 @@ def skip_unless_runnable(row: Row) -> None:
     if "M" in row.pattern:
         pytest.importorskip("mamba_ssm")
         pytest.importorskip("causal_conv1d")
-    if row.stack is gdp_stack_spec and not (HAVE_FLA and (row.cp == 1 or HAVE_FLA_GDP_CP)):
+    if row.stack is gdp_stack_spec and not HAVE_FLA:
         pytest.skip("needs the flash-linear-attention kernels of the gated delta product")
 
 
