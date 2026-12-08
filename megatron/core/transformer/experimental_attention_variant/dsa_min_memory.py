@@ -1518,7 +1518,27 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
             None,
             grad_linear_q_weight,
             grad_linear_k_weight,
-        ) + (None,) * 18
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def _simplified_dense_softmax_stats(
@@ -1764,7 +1784,7 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
             or ctx.loss_coeff <= 0
             or (grad_linear_q_weight is None and grad_linear_k_weight is None)
         ):
-            return (None, None, None, grad_linear_q_weight, grad_linear_k_weight) + (None,) * 14
+            return (None, None, None, grad_linear_q_weight, grad_linear_k_weight) + (None,) * 16
         with torch.no_grad():
             hidden_states = _gather_sequence_parallel_hidden_states(
                 hidden_states, ctx.pg_collection, ctx.sequence_parallel
@@ -1961,7 +1981,7 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
                     ctx.simplified_input_norm,
                     learned_k_norm_stats,
                 )
-        return (None, None, None, grad_linear_q_weight, grad_linear_k_weight) + (None,) * 14
+        return (None, None, None, grad_linear_q_weight, grad_linear_k_weight) + (None,) * 16
 
 
 def dsa_min_memory_gqa_forward_only(
