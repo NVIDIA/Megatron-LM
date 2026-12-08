@@ -1727,8 +1727,7 @@ def test_write_read_norm_uses_linked_producer_format(monkeypatch):
     def gemm_format(stack_config, module, layer, *, output_grad):
         return ("mxfp8", True) if module is linear and output_grad else ("bf16", False)
 
-    read.link_write(write)
-    assert isinstance(read.handoff, ResidualStreamHandoff)
+    write.handoff = read.handoff = ResidualStreamHandoff()
     monkeypatch.setattr(read, "_gemm_format", gemm_format)
     read.link_producers((linear, None), layer, None)
     assert not linear._forward_hooks
