@@ -22,8 +22,7 @@ from weakref import WeakKeyDictionary
 import torch
 from torch import nn
 
-from .execution_order import ExecutionEvent, ExecutionOrder
-from .phase import Phase
+from .execution_order import ExecutionEvent, ExecutionEventKind, ExecutionOrder
 from .runtime_policy import PrefetchOrder, RuntimePolicy
 
 
@@ -185,7 +184,9 @@ class FsdpContext:
                     continue
                 self._module_names[module] = name
                 if not self._recording_execution_order:
-                    self.execution_order.append(ExecutionEvent(module, Phase.FORWARD))
+                    self.execution_order.append(
+                        ExecutionEvent(module, ExecutionEventKind.PRE_FORWARD)
+                    )
 
         if not self._recording_execution_order:
             for root in reversed(list(self._roots)):
@@ -341,7 +342,7 @@ def _collect_backward_order(
 ) -> None:
     """Collect one root's static backward prefetch order."""
     if module in registered_modules:
-        order.append(ExecutionEvent(module, Phase.BACKWARD))
+        order.append(ExecutionEvent(module, ExecutionEventKind.PRE_BACKWARD))
 
     for child in reversed(list(module.children())):
         _collect_backward_order(child, registered_modules, order)

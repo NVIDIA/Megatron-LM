@@ -27,12 +27,12 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
     ExecutionEvent,
+    ExecutionEventKind,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
     current_fully_shard_context,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.phase import Phase
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
 from megatron.training.training import wrap_model_chunks_with_ddp
@@ -125,9 +125,17 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
 
     assert context.prefetch_order is PrefetchOrder.RECORDED
     inputs = torch.ones(2, 16, device=device, dtype=torch.bfloat16)
+    backward_events = []
+    for chunk in reversed(wrapped_chunks):
+        backward_events.append(
+            ExecutionEvent(chunk.module, ExecutionEventKind.PRE_BACKWARD)
+        )
+        backward_events.append(
+            ExecutionEvent(chunk.module, ExecutionEventKind.POST_ACCUMULATE_GRAD)
+        )
     expected = (
-        [ExecutionEvent(chunk.module, Phase.FORWARD) for chunk in wrapped_chunks]
-        + [ExecutionEvent(chunk.module, Phase.BACKWARD) for chunk in reversed(wrapped_chunks)]
+        [ExecutionEvent(chunk.module, ExecutionEventKind.PRE_FORWARD) for chunk in wrapped_chunks]
+        + backward_events
     ) * 2
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
         for _ in range(2):

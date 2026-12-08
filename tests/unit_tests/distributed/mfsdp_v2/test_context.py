@@ -28,8 +28,8 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
     ExecutionEvent,
+    ExecutionEventKind,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.phase import Phase
 
 
 class NestedModel(nn.Module):
@@ -133,8 +133,15 @@ def test_recorded_execution_order(distributed_setup):
         assert parameter.grad.placements == (Partial("avg"), Shard(0))
     assert not context.is_recording_execution_order
     assert list(context.execution_order) == [
-        ExecutionEvent(module, Phase.FORWARD) for module in [model, model.first, model.second]
-    ] + [ExecutionEvent(module, Phase.BACKWARD) for module in [model, model.second, model.first]]
+        ExecutionEvent(model, ExecutionEventKind.PRE_FORWARD),
+        ExecutionEvent(model.first, ExecutionEventKind.PRE_FORWARD),
+        ExecutionEvent(model.second, ExecutionEventKind.PRE_FORWARD),
+        ExecutionEvent(model, ExecutionEventKind.PRE_BACKWARD),
+        ExecutionEvent(model.second, ExecutionEventKind.PRE_BACKWARD),
+        ExecutionEvent(model.second, ExecutionEventKind.POST_ACCUMULATE_GRAD),
+        ExecutionEvent(model.first, ExecutionEventKind.PRE_BACKWARD),
+        ExecutionEvent(model.first, ExecutionEventKind.POST_ACCUMULATE_GRAD),
+    ]
 
     def check_prefetched(layer, _args):
         storage_bytes = unsharded_weights[layer].untyped_storage().nbytes()
@@ -299,8 +306,12 @@ def test_sibling_roots_share_context_and_cross_root_orders(distributed_setup):
     assert model.layers[0].is_root()
     assert model.layers[1].is_root()
     assert list(context.execution_order) == [
-        ExecutionEvent(module, Phase.FORWARD) for module in [model.layers[0], model.layers[1]]
-    ] + [ExecutionEvent(module, Phase.BACKWARD) for module in [model.layers[1], model.layers[0]]]
+        ExecutionEvent(module, ExecutionEventKind.PRE_FORWARD)
+        for module in [model.layers[0], model.layers[1]]
+    ] + [
+        ExecutionEvent(module, ExecutionEventKind.PRE_BACKWARD)
+        for module in [model.layers[1], model.layers[0]]
+    ]
 
 
 @pytest.mark.parametrize(
@@ -353,10 +364,10 @@ def test_nested_prefetch_orders_use_dfs(distributed_setup):
 
     context = model.context
     assert list(context.execution_order) == [
-        ExecutionEvent(module, Phase.FORWARD)
+        ExecutionEvent(module, ExecutionEventKind.PRE_FORWARD)
         for module in [model, model.left, model.left.inner, model.right]
     ] + [
-        ExecutionEvent(module, Phase.BACKWARD)
+        ExecutionEvent(module, ExecutionEventKind.PRE_BACKWARD)
         for module in [model, model.right, model.left, model.left.inner]
     ]
 
@@ -398,10 +409,10 @@ def test_nested_and_sibling_roots_use_cross_root_orders(distributed_setup):
     assert model.right.is_root()
     assert not model.left.inner.is_root()
     assert list(context.execution_order) == [
-        ExecutionEvent(module, Phase.FORWARD)
+        ExecutionEvent(module, ExecutionEventKind.PRE_FORWARD)
         for module in [model.left, model.left.inner, model.right]
     ] + [
-        ExecutionEvent(module, Phase.BACKWARD)
+        ExecutionEvent(module, ExecutionEventKind.PRE_BACKWARD)
         for module in [model.right, model.left, model.left.inner]
     ]
 
