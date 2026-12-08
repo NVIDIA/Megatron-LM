@@ -458,7 +458,7 @@ class FsdpModule:
                 "Delayed weight gradients require "
                 "context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER) "
                 "around backward and backward_dw(), then finish_grad_sync() before "
-                "the optimizer step. Use SKIP_OUTER for earlier accumulation calls."
+                "the optimizer step. Use REDUCE_INNER_ONLY for earlier accumulation calls."
             )
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
@@ -519,7 +519,7 @@ class FsdpModule:
                 else:
                     self._accumulate_local_gradients(group)
 
-                if context.gradient_finalization_mode is GradientFinalizationMode.SKIP_OUTER:
+                if context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_INNER_ONLY:
                     continue
                 # Finalize the DP-outer reduction. When overlap is enabled its stream is
                 # distinct, so it overlaps the following group's DP-inner reduce; the
