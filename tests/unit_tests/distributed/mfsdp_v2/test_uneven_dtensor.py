@@ -35,7 +35,7 @@ class _Model(nn.Module):
         self.fc2 = nn.Linear(10, 3)
 
 
-def _assert_gathers(model: nn.Module, expected: dict[str, torch.Tensor]) -> None:
+def _assert_full_parameters_equal(model: nn.Module, expected: dict[str, torch.Tensor]) -> None:
     """Assert every sharded parameter of ``model`` gathers to exactly ``expected[name]``."""
     for name, parameter in model.named_parameters():
         assert isinstance(parameter, DTensor), name
@@ -64,13 +64,13 @@ def test_zero3(distributed_setup, shard_layout):
             shard_layout=shard_layout,
         )
 
-    _assert_gathers(model, expected)
+    _assert_full_parameters_equal(model, expected)
 
     # An optimizer updates the sharded parameters in place; the gather must see the update.
     with torch.no_grad():
         for parameter in model.parameters():
             parameter.to_local().add_(1.0)
-    _assert_gathers(model, {name: tensor + 1.0 for name, tensor in expected.items()})
+    _assert_full_parameters_equal(model, {name: tensor + 1.0 for name, tensor in expected.items()})
 
 
 def test_zero1(distributed_setup):
@@ -93,7 +93,7 @@ def test_zero1(distributed_setup):
             ),
         )
 
-    _assert_gathers(model, expected)
+    _assert_full_parameters_equal(model, expected)
 
 
 def test_no_shard(distributed_setup):
@@ -116,7 +116,7 @@ def test_no_shard(distributed_setup):
             ),
         )
 
-    _assert_gathers(model, expected)
+    _assert_full_parameters_equal(model, expected)
 
 
 def test_tensor_atomic(distributed_setup):
@@ -141,7 +141,7 @@ def test_tensor_atomic(distributed_setup):
             ),
         )
 
-    _assert_gathers(model, expected)
+    _assert_full_parameters_equal(model, expected)
 
 
 def test_hsdp(distributed_setup):
@@ -167,7 +167,7 @@ def test_hsdp(distributed_setup):
             ),
         )
 
-    _assert_gathers(model, expected)
+    _assert_full_parameters_equal(model, expected)
 
 
 @pytest.mark.parametrize(
@@ -197,7 +197,7 @@ def test_hfsdp(distributed_setup, shard_layout):
             shard_layout=shard_layout,
         )
 
-    _assert_gathers(model, expected)
+    _assert_full_parameters_equal(model, expected)
 
 
 def test_rejects_tensors_not_sharded_by_megatron_fsdp(distributed_setup):
