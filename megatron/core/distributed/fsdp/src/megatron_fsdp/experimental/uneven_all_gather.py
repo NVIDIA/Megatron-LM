@@ -20,6 +20,8 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
+from .symm_mem_utils import has_full_lsa_coverage, view_offset
+
 
 class _DevicePointer:
     """Expose a raw device address to ``torch.as_tensor`` as a byte array without copying."""
@@ -37,14 +39,6 @@ class _DevicePointer:
         }
 
 
-def _view_offset(tensor: torch.Tensor) -> int:
-    """Element offset of ``tensor`` from the start of its storage.
-
-    A rendezvous handle describes the storage, so it ignores views into it.
-    """
-    return (tensor.data_ptr() - tensor.untyped_storage().data_ptr()) // tensor.element_size()
-
-
 def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
     """Write ``shard`` once to ``out[start:]``'s NVLS multicast address, reaching every peer.
 
@@ -58,9 +52,9 @@ def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: i
     # The handle maps a symmetric window: the registered memory block holding out's
     # torch storage. multicast_ptr already points at the storage:
     #
-    #   window start --handle.offset--> storage --_view_offset(out)--> out[0] --start--> shard
-    #   |<------ in multicast_ptr ------>|<----------- added here ------------------------>|
-    address = handle.multicast_ptr + (_view_offset(out) + start) * out.element_size()
+    #   window start --handle.offset--> storage --view_offset(out)--> out[0] --start--> shard
+    #   |<------ in multicast_ptr ------>|<----------- added here ----------------------->|
+    address = handle.multicast_ptr + (view_offset(out) + start) * out.element_size()
     # The symmetric-memory handle gives the NVLS multicast address only as an integer.
     # torch.as_tensor() wraps any object exposing the CUDA Array Interface as a tensor
     # over that memory without copying or allocating, so copy_() can write through it.
@@ -82,9 +76,9 @@ def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -
         return
     # get_buffer() offsets count from the window start, so all three offsets are added:
     #
-    #   window start --handle.offset--> storage --_view_offset(out)--> out[0] --start--> shard
-    #   |<--------------------------------- offset ------------------------------------->|
-    offset = handle.offset // out.element_size() + _view_offset(out) + start
+    #   window start --handle.offset--> storage --view_offset(out)--> out[0] --start--> shard
+    #   |<--------------------------------- offset ------------------------------------>|
+    offset = handle.offset // out.element_size() + view_offset(out) + start
     for peer in range(handle.world_size):
         if peer == handle.rank:
             dst = out.narrow(0, start, numel)
@@ -94,16 +88,6 @@ def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -
         else:
             dst = handle.get_buffer(peer, (numel,), out.dtype, offset)
         dst.copy_(shard)
-
-
-def _has_full_lsa_coverage(handle) -> bool:
-    """Whether every peer in ``handle``'s process group is LSA (Load/Store Accessible).
-
-    The handle maps a peer's buffer only if this rank can reach it with memory loads and
-    stores, as over NVLink; peers in another NVLink domain have a null ``buffer_ptrs`` entry.
-    """
-    peers = getattr(handle, "buffer_ptrs", None)
-    return peers is not None and len(peers) == handle.world_size and all(peers)
 
 
 def _allgather_uneven_staged(
@@ -157,7 +141,7 @@ def uneven_all_gather(
         return
 
     handle = symm_mem.rendezvous(out, group=group.group_name)
-    if not _has_full_lsa_coverage(handle):
+    if not has_full_lsa_coverage(handle):
         _allgather_uneven_staged(shard, peer_chunks(), group)
         return
     handle.barrier(channel=0)
