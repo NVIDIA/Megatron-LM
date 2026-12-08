@@ -430,10 +430,6 @@ jobs:
           print(f"Total workflows: {total_workflows}")
           print(f"Max concurrency: {MAX_CONCURRENCY}")
 
-          if total_workflows >= MAX_CONCURRENCY:
-              print("Maximum concurrency reached, no new approvals will be made")
-              exit(0)
-
           # Get waiting CI workflows for test environment
           print("Fetching deployments...")
           waiting_resp = get_workflow_runs("waiting")
@@ -458,14 +454,18 @@ jobs:
           # Process each deployment
           print(f"Processing {len(pending_workflows)} pending workflows...")
           for workflow in pending_workflows:
-              if total_workflows >= MAX_CONCURRENCY:
-                  print("Maximum concurrency reached, stopping approvals")
-                  break
-
               workflow_id = workflow["id"]
               workflow_name = workflow["display_title"]
               workflow_labels = get_pr_labels(workflow)
-              if not ALLOW_PR_RUN_ALL_TESTS and workflow_labels & RUN_ALL_TESTS_LABELS:
+              _, pr_info = get_pr_base_branch(workflow)
+              auto_approve_batch = (
+                  pr_info.get("user", {}).get("login") == "svcnemo-autobot"
+                  and "Batch PR" in workflow_labels
+              )
+              if not auto_approve_batch and total_workflows >= MAX_CONCURRENCY:
+                  print("Maximum concurrency reached, skipping ordinary PR")
+                  continue
+              if not auto_approve_batch and not ALLOW_PR_RUN_ALL_TESTS and workflow_labels & RUN_ALL_TESTS_LABELS:
                   blocked_labels = sorted(workflow_labels & RUN_ALL_TESTS_LABELS)
                   print(
                       f"Skipping full-test workflow {workflow_name} with Run Id: {workflow_id}; "
@@ -474,7 +474,7 @@ jobs:
                   continue
 
               runs_functional_tests = bool(FUNCTIONAL_TEST_LABELS & workflow_labels)
-              if runs_functional_tests and functional_test_workflow_running:
+              if not auto_approve_batch and runs_functional_tests and functional_test_workflow_running:
                   print(
                       f"Skipping functional-test workflow {workflow_name} with Run Id: {workflow_id}; "
                       "another functional-test workflow is active"
@@ -483,7 +483,7 @@ jobs:
 
               user_branch, pr_number = get_pr_queue_key(workflow)
               active_prs = active_prs_by_user_branch.setdefault(user_branch, set())
-              if pr_number not in active_prs and len(active_prs) >= MAX_PRS_PER_USER_PER_BRANCH:
+              if not auto_approve_batch and pr_number not in active_prs and len(active_prs) >= MAX_PRS_PER_USER_PER_BRANCH:
                   print(
                       f"Skipping workflow {workflow_name} with Run Id: {workflow_id}; "
                       f"{user_branch[0]} already has {len(active_prs)} active PRs targeting {user_branch[1]}"

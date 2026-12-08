@@ -12,7 +12,7 @@ readonly INTERNAL_SERVICE_ACCOUNT='          INTERNAL_SERVICE_ACCOUNTS = {"svcne
 readonly INTERNAL_SERVICE_ACCOUNT_CHECK='              return login in INTERNAL_SERVICE_ACCOUNTS or any('
 readonly RUN_ALL_TESTS_VARIABLE='          ALLOW_PR_RUN_ALL_TESTS: ${{ vars.ALLOW_PR_RUN_ALL_TESTS }}'
 readonly RUN_ALL_TESTS_LABELS='          RUN_ALL_TESTS_LABELS = FUNCTIONAL_TEST_LABELS | {RUN_TESTS_LABEL}'
-readonly RUN_ALL_TESTS_GUARD='              if not ALLOW_PR_RUN_ALL_TESTS and workflow_labels & RUN_ALL_TESTS_LABELS:'
+readonly RUN_ALL_TESTS_GUARD='              if not auto_approve_batch and not ALLOW_PR_RUN_ALL_TESTS and workflow_labels & RUN_ALL_TESTS_LABELS:'
 
 if [[ $(/usr/bin/grep -c -F "$EXTERNAL_QUEUE" "$WORKFLOW") -ne 1 ]]; then
   echo "Approve Test Queue must define exactly one global external worker" >&2
@@ -372,6 +372,17 @@ for label in ("Run functional tests", "Run Merge-Queue jobs"):
         labels = {5: [label], 4: [other_label]}
         assert approvals(prs, queued=[5], waiting=[4], labels=labels) == []
         assert approvals(prs, running=[5], waiting=[4], labels=labels) == []
+# Service batches receive actual test deployment approvals even when ordinary slots are full.
+batch_prs = {1: ("svcnemo-autobot", "main"), 2: ("svcnemo-autobot", "main"),
+             3: ("svcnemo-autobot", "main"), 4: ("alice", "main")}
+for label in ("Run functional tests", "Run Merge-Queue jobs"):
+    labels = {1: [label], 3: ["Batch PR", label], 4: ["Batch PR", label]}
+    assert approvals(batch_prs, running=[1, 2], waiting=[4, 3], labels=labels,
+                     limit=0, allow_full=False) == [3]
+    # Author alone and label alone do not receive the exception.
+    assert approvals(batch_prs, waiting=[1, 4], labels=labels, limit=0) == []
+    assert approvals(batch_prs, waiting=[3], labels=labels, held={3}, limit=0) == []
+    assert approvals(batch_prs, waiting=[3], labels=labels, refetch={3: []}, limit=0) == []
 print("Approve Test Queue limits each author to two active PRs per base branch")
 PY
 
