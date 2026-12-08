@@ -314,7 +314,7 @@ def test_fp8cs_recipe_sets_bridge_fp8_current_scaling(launch_size):
 
 @pytest.mark.parametrize("name", RECIPES)
 def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
-    from scripts import run_recipe
+    from examples.bridge.recipes import run_recipe
 
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
     run_recipe.main(

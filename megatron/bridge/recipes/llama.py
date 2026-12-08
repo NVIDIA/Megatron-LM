@@ -35,8 +35,8 @@ repositories, or their cached configs); no weights are downloaded. Like
 llama3_8b_pretrain_config, which is Bridge's llama3_8b_pretrain_2gpu_h100_bf16_config,
 they are from-scratch mock training presets with a 32000-token NullTokenizer.
 
-Run a recipe with MLM's scripts/run_recipe.py, launched with torch.distributed.run on
-the recipe's GPU count, and pass the text forward step:
+Run a recipe with MLM's examples/bridge/recipes/run_recipe.py, launched with
+torch.distributed.run on the recipe's GPU count, and pass the text forward step:
 
     --recipe megatron.bridge.recipes.llama:<recipe name>
     --forward-step megatron.training.forward_steps.llm_step:forward_step
