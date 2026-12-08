@@ -45,12 +45,9 @@ RECIPES = [
     ("nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config", 8),
     ("nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config", 8),
     ("nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_deterministic_config", 8),
-    ("nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_fsdp_config", 8),
     ("nemotron_3_super_pretrain_16gpu_h100_bf16_config", 16),
     ("nemotron_3_super_pretrain_64gpu_h100_bf16_config", 64),
     ("nemotron_3_super_pretrain_64gpu_gb200_bf16_config", 64),
-    ("nemotron_3_ultra_pretrain_24gpu_h100_bf16_config", 24),
-    ("nemotron_3_ultra_pretrain_256gpu_h100_bf16_fsdp_config", 256),
     ("nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config", 256),
     ("nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config", 256),
 ]
@@ -79,12 +76,9 @@ ARCHITECTURE = {
     "nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config": NANO,
     "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config": LIGHTNING,
     "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_deterministic_config": LIGHTNING,
-    "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_fsdp_config": LIGHTNING,
     "nemotron_3_super_pretrain_16gpu_h100_bf16_config": SUPER,
     "nemotron_3_super_pretrain_64gpu_h100_bf16_config": SUPER,
     "nemotron_3_super_pretrain_64gpu_gb200_bf16_config": SUPER,
-    "nemotron_3_ultra_pretrain_24gpu_h100_bf16_config": ULTRA,
-    "nemotron_3_ultra_pretrain_256gpu_h100_bf16_fsdp_config": ULTRA[:2] + (256,),
     "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config": ULTRA,
     "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config": ULTRA,
 }
@@ -115,10 +109,6 @@ def launch_size(monkeypatch):
 
     def set_size(world_size):
         monkeypatch.setattr(container, "safe_get_world_size", lambda: world_size)
-        # Async fsdp_dtensor saves need nvidia-resiliency-ext when training, not to build configs.
-        monkeypatch.setattr(
-            "megatron.training.utils.has_nvrx_checkpointing_async_support", lambda: True
-        )
 
     return set_size
 
@@ -170,12 +160,9 @@ SOURCE = {
     "nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config": (NANO_ID, True),
     "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config": (NANO_ID, True),
     "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_deterministic_config": (NANO_ID, True),
-    "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_fsdp_config": (NANO_ID, True),
     "nemotron_3_super_pretrain_16gpu_h100_bf16_config": (SUPER_ID, False),
     "nemotron_3_super_pretrain_64gpu_h100_bf16_config": (SUPER_ID, False),
     "nemotron_3_super_pretrain_64gpu_gb200_bf16_config": (SUPER_ID, False),
-    "nemotron_3_ultra_pretrain_24gpu_h100_bf16_config": (ULTRA_ID, False),
-    "nemotron_3_ultra_pretrain_256gpu_h100_bf16_fsdp_config": (ULTRA_ID, False),
     "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config": (ULTRA_ID, False),
     "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config": (ULTRA_ID, False),
 }
@@ -294,26 +281,6 @@ CONVERGENCE = {
         False,
         0.014,
     ),
-    "nemotron_3_ultra_pretrain_24gpu_h100_bf16_config": (
-        (3072, 1),
-        39735,
-        8192,
-        (2.5e-4, 2.5e-4),
-        ("constant", 0, 39735),
-        True,
-        False,
-        0.014,
-    ),
-    "nemotron_3_ultra_pretrain_256gpu_h100_bf16_fsdp_config": (
-        (512, 1),
-        39735,
-        8192,
-        (2.5e-4, 2.5e-4),
-        ("constant", 0, 39735),
-        True,
-        True,
-        0.014,
-    ),
     "nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config": (
         (256, 1),
         39735,
@@ -409,21 +376,9 @@ def test_super_64gpu_h100_recipe_pads_experts_to_capacity(launch_size):
     assert cfg.optimizer.main_params_dtype is torch.float16
 
 
-@pytest.mark.parametrize(
-    "variant,base",
-    [
-        (
-            "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config",
-            "nemotron_3_5_lightning_pretrain_config",
-        ),
-        (
-            "nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_fsdp_config",
-            "nemotron_3_5_lightning_pretrain_config",
-        ),
-    ],
-)
-def test_gb200_lightning_keeps_h100_convergence_contract(variant, base):
-    variant_cfg, base_cfg = getattr(nemotron_3, variant)(), getattr(nemotron_3, base)()
+def test_gb200_lightning_keeps_h100_convergence_contract():
+    variant_cfg = nemotron_3.nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config()
+    base_cfg = nemotron_3.nemotron_3_5_lightning_pretrain_config()
     for section, fields in {
         "train": ["global_batch_size", "train_iters"],
         "optimizer": ["lr", "min_lr", "weight_decay", "adam_beta1", "adam_beta2", "clip_grad"],

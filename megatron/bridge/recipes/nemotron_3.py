@@ -32,6 +32,13 @@ ownership. No separate Bridge package is required. Bridge's
 carry their hardware, and Bridge's private 64-GPU H100 Super recipe (public there
 as ``nemotron_3_super_pretrain_config``) is public here.
 
+Bridge's Megatron FSDP recipes (``nemotron_3_5_lightning_pretrain_8k_fsdp_config``
+and ``nemotron_3_ultra_pretrain_256gpu_h100_bf16_fsdp_config``) and its
+``nemotron_3_ultra_pretrain_24gpu_h100_bf16_config`` are not ported. Megatron FSDP
+needs fsdp_dtensor checkpoints, which MLM's config-only pretrain() does not accept
+yet, and the 24-GPU layout puts about 21.5B routed-expert parameters on each rank,
+more than an 80-GB H100 holds.
+
 As in Bridge, each model comes from its Hugging Face config through
 ``AutoBridge.get_model_config()``: constructing a recipe reads that config, not
 the model weights. Nemotron 3.5 Lightning is built, like Bridge's, from the
@@ -334,20 +341,6 @@ def nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_deterministic_config() ->
     return cfg
 
 
-def nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_fsdp_config() -> PretrainConfigContainer:
-    """Return the Nemotron 3.5 Lightning BF16 8K Megatron FSDP config for GB200.
-
-    Bridge names this recipe ``nemotron_3_5_lightning_pretrain_8k_fsdp_config``.
-    """
-    cfg = nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config()
-    cfg.ddp.use_megatron_fsdp = True
-    cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
-    cfg.ddp.megatron_fsdp_grad_comm_dtype = torch.bfloat16
-    cfg.checkpoint.load = None
-    cfg.checkpoint.ckpt_format = "fsdp_dtensor"
-    return cfg
-
-
 def nemotron_3_super_pretrain_16gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return a pre-training config for Nemotron 3 Super (120B-A12B LatentMoE).
 
@@ -521,116 +514,6 @@ def nemotron_3_super_pretrain_64gpu_gb200_bf16_config() -> PretrainConfigContain
     return cfg
 
 
-def nemotron_3_ultra_pretrain_24gpu_h100_bf16_config() -> PretrainConfigContainer:
-    """Return a pre-training config for Nemotron 3 Ultra on 24 H100 GPUs (TP1/PP3/EP8).
-
-    Besides the module's launch environment, Bridge also exports
-    NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN=8, NVLINK_DOMAIN_SIZE=8 and USE_MNNVL=0.
-
-    Returns:
-        Pre-training configuration for Nemotron 3 Ultra.
-    """
-    cfg = _pretrain_common()
-    cfg.model = AutoBridge.from_hf_pretrained(_NEMOTRON_3_ULTRA_HF_MODEL_ID).get_model_config()
-    cfg.model.seq_length = 8192
-    transformer = cfg.model.transformer
-    transformer.pipeline_model_parallel_size = 3
-    transformer.sequence_parallel = True
-    transformer.pipeline_dtype = torch.bfloat16
-    transformer.expert_tensor_parallel_size = 1
-    transformer.expert_model_parallel_size = 8
-    transformer.moe_token_dispatcher_type = "flex"
-    transformer.moe_flex_dispatcher_backend = "hybridep"
-    transformer.use_fused_weighted_squared_relu = True
-    transformer.init_method_std = 0.014
-    transformer.apply_rope_fusion = False
-    transformer.attention_backend = AttnBackend.fused
-    transformer.cross_entropy_fusion_impl = "te"
-    transformer.calculate_per_token_loss = True
-    # The Hugging Face config has one shared MTP block; it runs for two prediction depths.
-    transformer.mtp_num_layers = 2
-    cfg.train.train_iters = 39735
-    cfg.train.global_batch_size = 3072
-    cfg.train.micro_batch_size = 1
-    cfg.train.manual_gc = False
-    cfg.train.manual_gc_interval = 0
-    cfg.validation.eval_interval = 1000
-    cfg.optimizer.lr = 2.5e-4
-    cfg.optimizer.min_lr = 2.5e-4
-    cfg.scheduler.lr_warmup_iters = 0
-    cfg.scheduler.lr_decay_style = "constant"
-    cfg.ddp.average_in_collective = False
-    cfg.data.dataset.sequence_length = 8192
-    cfg.data.dataset.mmap_bin_files = False
-    cfg.data.dataloader.num_workers = 1
-    cfg.tokenizer.tokenizer_model = _NEMOTRON_3_ULTRA_HF_MODEL_ID
-    cfg.rng.te_rng_tracker = True
-    cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.async_save = True
-    # Asynchronous saves need the persistent checkpoint worker.
-    cfg.checkpoint.use_persistent_ckpt_worker = True
-    cfg.checkpoint.async_write_results_mp_mode = "spawn"
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
-    return cfg
-
-
-def nemotron_3_ultra_pretrain_256gpu_h100_bf16_fsdp_config() -> PretrainConfigContainer:
-    """Return a convergence-safe Nemotron 3 Ultra pretrain config for 256 H100 GPUs.
-
-    The execution policy adopts the memory-feasible TP4/PP1/EP64 Megatron-FSDP
-    shape derived from the performance configuration. It intentionally keeps
-    BF16 compute, natural expert routing, numerical checks, and the library
-    recipe's training objective.
-
-    Besides the module's launch environment, Bridge also exports
-    CUDA_DEVICE_MAX_CONNECTIONS=8, NCCL_BUFFSIZE=262144,
-    NVTE_FWD_LAYERNORM_SM_MARGIN=20 and NVTE_BWD_LAYERNORM_SM_MARGIN=20.
-
-    Returns:
-        H100 BF16 Megatron-FSDP pretraining configuration.
-    """
-    cfg = nemotron_3_ultra_pretrain_24gpu_h100_bf16_config()
-    cfg.model.mamba_chunk_size = 256
-    transformer = cfg.model.transformer
-    transformer.tensor_model_parallel_size = 4
-    transformer.pipeline_model_parallel_size = 1
-    transformer.expert_model_parallel_size = 64
-    # Stateful DeepEP/HybridEP dispatch cannot be replayed by the full-layer activation
-    # checkpoint used to fit Ultra on H100; use the stateless all-to-all dispatcher.
-    transformer.moe_token_dispatcher_type = "alltoall"
-    transformer.moe_flex_dispatcher_backend = None
-    transformer.moe_router_fusion = True
-    transformer.apply_rope_fusion = True
-    transformer.cross_entropy_fusion_impl = "native"
-    transformer.recompute_granularity = "full"
-    transformer.recompute_method = "block"
-    # Recompute every model layer: the 64-layer performance setting leaves too little
-    # headroom for naturally routed real-data batches on 80-GB H100s.
-    transformer.recompute_num_layers = 108
-    transformer.mlp_chunks_for_training = 64
-    transformer.init_model_with_meta_device = True
-    cfg.train.global_batch_size = 512
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
-    cfg.optimizer.use_precision_aware_optimizer = True
-    cfg.optimizer.exp_avg_dtype = torch.bfloat16
-    cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
-    cfg.ddp.use_megatron_fsdp = True
-    cfg.ddp.check_for_large_grads = True
-    cfg.ddp.megatron_fsdp_enable_fine_grained_param_gather = True
-    cfg.ddp.megatron_fsdp_grad_comm_dtype = torch.float32
-    cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
-    cfg.ddp.megatron_fsdp_use_decoupled_grad = True
-    cfg.ddp.suggested_communication_unit_size = 1
-    cfg.dist.distributed_timeout_minutes = 30
-    cfg.dist.high_priority_stream_groups = ["ep"]
-    cfg.logger.log_interval = 1
-    cfg.logger.log_throughput = True
-    cfg.checkpoint.ckpt_format = "fsdp_dtensor"
-    return cfg
-
-
 def nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config() -> PretrainConfigContainer:
     """Return a verified Nemotron 3 Ultra BF16 pretrain config for 256 GB200 GPUs.
 
@@ -651,20 +534,30 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config() -> PretrainConfigC
     Returns:
         GB200 BF16 distributed-optimizer pretraining configuration.
     """
-    cfg = nemotron_3_ultra_pretrain_24gpu_h100_bf16_config()
+    cfg = _pretrain_common()
+    cfg.model = AutoBridge.from_hf_pretrained(_NEMOTRON_3_ULTRA_HF_MODEL_ID).get_model_config()
+    cfg.model.seq_length = 8192
     transformer = cfg.model.transformer
     # TP4/PP4/EP16 fits naturally routed real-data batches while keeping each NCCL EP group
     # inside one NVLink domain.
     transformer.tensor_model_parallel_size = 4
     transformer.pipeline_model_parallel_size = 4
+    transformer.sequence_parallel = True
+    transformer.pipeline_dtype = torch.bfloat16
+    transformer.expert_tensor_parallel_size = 1
     transformer.expert_model_parallel_size = 16
+    transformer.moe_token_dispatcher_type = "flex"
     transformer.moe_flex_dispatcher_backend = "ncclep"
     transformer.moe_flex_dispatcher_num_sms = 32
     transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
     transformer.moe_router_fusion = True
+    transformer.use_fused_weighted_squared_relu = True
     transformer.use_transformer_engine_op_fuser = True
-    transformer.apply_rope_fusion = True
-    transformer.cross_entropy_fusion_impl = "native"
+    transformer.init_method_std = 0.014
+    transformer.attention_backend = AttnBackend.fused
+    transformer.calculate_per_token_loss = True
+    # The Hugging Face config has one shared MTP block; it runs for two prediction depths.
+    transformer.mtp_num_layers = 2
     transformer.fine_grained_activation_offloading = True
     transformer.min_offloaded_tensor_size = 350_000_000
     transformer.offload_modules = ["fused_group_mlp"]
@@ -674,16 +567,34 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config() -> PretrainConfigC
     # Engine's BF16 moe_act recompute.
     transformer.recompute_granularity = "selective"
     transformer.recompute_modules = ["core_attn", "layernorm"]
+    cfg.train.train_iters = 39735
     cfg.train.global_batch_size = 256
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 100
+    cfg.train.micro_batch_size = 1
+    cfg.validation.eval_interval = 1000
+    cfg.optimizer.lr = 2.5e-4
+    cfg.optimizer.min_lr = 2.5e-4
     cfg.optimizer.use_precision_aware_optimizer = True
+    cfg.scheduler.lr_warmup_iters = 0
+    cfg.scheduler.lr_decay_style = "constant"
+    cfg.ddp.average_in_collective = False
     cfg.ddp.check_for_large_grads = True
     cfg.ddp.num_buckets = 48
     cfg.dist.distributed_timeout_minutes = 30
     cfg.dist.high_priority_stream_groups = ["ep"]
+    cfg.data.dataset.sequence_length = 8192
+    cfg.data.dataset.mmap_bin_files = False
+    cfg.data.dataloader.num_workers = 1
+    cfg.tokenizer.tokenizer_model = _NEMOTRON_3_ULTRA_HF_MODEL_ID
+    cfg.rng.te_rng_tracker = True
     cfg.logger.log_interval = 1
     cfg.logger.log_throughput = True
+    cfg.checkpoint.save_interval = 200
+    cfg.checkpoint.async_save = True
+    # Asynchronous saves need the persistent checkpoint worker.
+    cfg.checkpoint.use_persistent_ckpt_worker = True
+    cfg.checkpoint.async_write_results_mp_mode = "spawn"
+    cfg.checkpoint.ckpt_assume_constant_structure = True
+    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     return cfg
 
 
