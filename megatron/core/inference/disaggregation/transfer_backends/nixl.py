@@ -63,6 +63,20 @@ _POLL_INTERVAL_S = 0.0005  # 0.5 ms
 _POLL_TIMEOUT_S = 30.0
 
 
+def _contiguous_block_runs(
+    src_block_ids: List[int], dst_block_ids: List[int]
+) -> List[tuple[int, int, int]]:
+    """Group block pairs into (src_start, dst_start, count) runs that are consecutive on both sides."""
+    runs: List[List[int]] = []
+    for src_b, dst_b in zip(src_block_ids, dst_block_ids):
+        src_b, dst_b = int(src_b), int(dst_b)
+        if runs and src_b == runs[-1][0] + runs[-1][2] and dst_b == runs[-1][1] + runs[-1][2]:
+            runs[-1][2] += 1
+        else:
+            runs.append([src_b, dst_b, 1])
+    return [(src_b, dst_b, count) for src_b, dst_b, count in runs]
+
+
 def _validate_ucx_transport_config(memory_buffer: torch.Tensor) -> None:
     """Configure safe UCX memory detection and reject host-only transports."""
     # Explicit registration makes the UCX memtype cache unnecessary and avoids
@@ -706,16 +720,32 @@ class NixlTransferBackend:
         dst_tuples: List[Any] = []
 
         if n_heads == 0:
-            # One descriptor per block and outer slice.
-            for src_b, dst_b in zip(src_block_ids, dst_block_ids):
+            # One descriptor per outer slice and run of blocks: within an outer slice,
+            # consecutive blocks are adjacent, so consecutive source blocks read into
+            # consecutive destination blocks are one contiguous range on each side.
+            # Fewer, larger descriptors cut per-descriptor transport cost (UCX cuda_ipc
+            # issues one copy per descriptor).
+            if peer_bps == bps:
+                runs = _contiguous_block_runs(src_block_ids, dst_block_ids)
+            else:
+                runs = [(int(s), int(d), 1) for s, d in zip(src_block_ids, dst_block_ids)]
+            for src_b, dst_b, count in runs:
                 for i in range(n_outer):
                     src_o = src_o_start + i
                     dst_o = dst_o_start + i
                     src_tuples.append(
-                        (peer_base + src_o * peer_os + src_b * peer_bps, peer_bps, peer_device_id)
+                        (
+                            peer_base + src_o * peer_os + src_b * peer_bps,
+                            count * peer_bps,
+                            peer_device_id,
+                        )
                     )
                     dst_tuples.append(
-                        (self._buf_ptr + dst_o * local_os + dst_b * bps, bps, self._device_id)
+                        (
+                            self._buf_ptr + dst_o * local_os + dst_b * bps,
+                            count * bps,
+                            self._device_id,
+                        )
                     )
             ctx = (
                 f"matched peer={peer_id} outer[{src_o_start}:+{n_outer}] "

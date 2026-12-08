@@ -2270,6 +2270,13 @@ def _add_inference_args(parser):
                        choices=['nccl', 'nixl'],
                        help='State transport for native disaggregated inference: '
                             '"nccl" uses two-sided transfers and "nixl" uses one-sided pulls.')
+    group.add_argument('--disagg-kv-transfer-fabric-memory', action=argparse.BooleanOptionalAction,
+                       default=None,
+                       help='Allocate the disaggregated transfer buffers (KV cache, DSA indexer '
+                            'keys, Mamba states) as CUDA VMM memory with FABRIC handles so NIXL '
+                            'reads between nodes of one NVLink domain (MNNVL) use NVLink instead '
+                            'of the network. Default: enabled for NIXL disaggregation when the GPU '
+                            'supports FABRIC handles and an IMEX channel is visible.')
     return parser
 
 

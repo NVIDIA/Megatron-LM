@@ -817,6 +817,16 @@ class InferenceConfig:
     kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for disaggregated KV and recurrent-state transfers."""
 
+    kv_transfer_fabric_memory: Optional[bool] = None
+    """Allocate the disaggregated transfer buffers (KV cache, DSA indexer keys, Mamba
+    states) as CUDA VMM memory with FABRIC handles, so NIXL/UCX can read them with
+    ``cuda_ipc`` over multi-node NVLink (e.g. prefill and decode on different nodes of
+    one NVL72 rack) instead of over the network. Legacy CUDA IPC handles of the default
+    allocator cannot be opened on another node. ``None`` enables it for NIXL
+    disaggregation when the device supports FABRIC handles and an IMEX channel is
+    visible; ``True`` requires it; ``False`` keeps the default allocator. Applies only
+    with ``kv_cache_management_mode='persist'``."""
+
     disaggregation_role: Optional[Literal["prefill", "decode"]] = None
     """This engine's side of a prefill/decode split, or None when not disaggregated.
 

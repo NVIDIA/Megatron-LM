@@ -19,6 +19,7 @@ from megatron.core.inference.batch_dimensions_utils import (
     InferenceBatchDimensions,
 )
 from megatron.core.inference.config import AsyncScheduleMode, InferenceConfig, KVCacheManagementMode
+from megatron.core.inference.disaggregation.transfer_memory import create_transfer_mem_pool
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.inference.moe.vllm_fused_moe import VllmFusedMoeBuffers
@@ -800,6 +801,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self._offloadable_cpu_backups: dict[str, torch.Tensor] = {}
         self._offloadable_storage_sizes: dict[str, int] = {}
         self._uses_torch_memory_saver: bool = False
+        # VMM pool for the disaggregated transfer buffers (see initialize_all_tensors).
+        self._transfer_mem_pool: Optional[torch.cuda.MemPool] = None
 
         # Initialize block allocator.
         buffer_size_bytes = int(inference_config.buffer_size_gb * 1024**3)
@@ -2028,6 +2031,24 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 enable_cpu_backup=(self.kv_cache_management_mode == KVCacheManagementMode.OFFLOAD),
             )
             self._uses_torch_memory_saver = True
+        elif self.kv_cache_management_mode == KVCacheManagementMode.PERSIST:
+            # Disaggregated peers read these buffers through CUDA IPC handles; FABRIC
+            # handles (VMM pool) are importable across nodes of one NVLink domain.
+            if self._transfer_mem_pool is None:
+                self._transfer_mem_pool = create_transfer_mem_pool(
+                    self.config.kv_transfer_fabric_memory,
+                    self.config.disaggregation_role,
+                    self.config.kv_transport_backend,
+                )
+                if self._transfer_mem_pool is not None and (
+                    not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+                ):
+                    logging.info(
+                        "Disaggregated transfer buffers use a CUDA VMM pool with FABRIC "
+                        "handles (cross-node NVLink reads)."
+                    )
+            if self._transfer_mem_pool is not None:
+                ctx_manager = torch.cuda.use_mem_pool(self._transfer_mem_pool)
         with ctx_manager:
             self._allocate_memory_buffer()
             self._allocate_mamba_states()

@@ -371,6 +371,73 @@ def test_nixl_begin_pull_blocks_uses_remote_metadata_with_fake_agent(monkeypatch
     assert backend._agent.transferred is True
 
 
+def test_nixl_pull_coalesces_consecutive_blocks_per_outer_slice(monkeypatch):
+    """Consecutive (src, dst) block runs become one descriptor per outer slice."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    class FakeAgent:
+        def __init__(self, name, config):
+            self.xfers = []
+
+        def get_agent_metadata(self):
+            return b"local"
+
+        def register_memory(self, tensor):
+            return ("reg", tuple(tensor.shape))
+
+        def add_remote_agent(self, metadata):
+            return "peer"
+
+        def get_xfer_descs(self, tuples, mem_type):
+            return list(tuples)
+
+        def initialize_xfer(self, op, local_desc, remote_desc, peer_id):
+            self.xfers.append((local_desc, remote_desc))
+            return len(self.xfers)
+
+        def transfer(self, xfer):
+            pass
+
+        def check_xfer_state(self, xfer):
+            return "DONE"
+
+    monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
+    monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
+
+    # [outer=2, blocks=12, slice=5 floats]: 20-byte slices, 240-byte outer stride.
+    buffer = torch.zeros(2, 12, 5, dtype=torch.float32)
+    backend = nixl_mod.NixlTransferBackend("decode", buffer, expected_num_blocks=12)
+    peer_base = 1 << 20
+    peer_meta = {
+        "agent_name": "prefill",
+        "agent_metadata_b64": "cmVtb3Rl",
+        "base_addr": peer_base,
+        "bytes_per_slice": 20,
+        "num_outer": 2,
+        "outer_stride_bytes": 240,
+        "num_blocks": 12,
+        "device_id": 0,
+        "blocks_axis": 1,
+    }
+    # Runs: 3,4,5 -> 7,8,9 (3 blocks); 9 -> 2; 10 -> 4 (src consecutive, dst not).
+    backend.begin_pull_blocks(peer_meta, [3, 4, 5, 9, 10], [7, 8, 9, 2, 4]).wait()
+
+    ((local, remote),) = backend._agent.xfers
+    local_base = buffer.data_ptr()
+    expected_runs = [(3, 7, 3), (9, 2, 1), (10, 4, 1)]
+    expected_remote = [
+        (peer_base + o * 240 + s * 20, n * 20, 0) for s, _, n in expected_runs for o in range(2)
+    ]
+    expected_local = [
+        (local_base + o * 240 + d * 20, n * 20, backend._device_id)
+        for _, d, n in expected_runs
+        for o in range(2)
+    ]
+    assert remote == expected_remote
+    assert local == expected_local
+
+
 def test_nixl_begin_pull_blocks_returns_pollable_handle(monkeypatch):
     from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
 
