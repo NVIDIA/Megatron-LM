@@ -552,7 +552,11 @@ class FsdpParameterGroup:
                 fsdp_parameter.unsharded.data = tensor_view
             else:
                 update_mxfp8_tensor(
-                    tensor_view, fsdp_parameter.unsharded, rowwise=rowwise, columnwise=columnwise
+                    tensor_view,
+                    fsdp_parameter.unsharded,
+                    rowwise=rowwise,
+                    columnwise=columnwise,
+                    keep_scale_addresses=True,
                 )
 
     def _allgather_model_weight(self, *, rowwise: bool = True, columnwise: bool = True) -> None:
