@@ -66,13 +66,16 @@ products:
   - test_case: [gpt_dynamic_inference_tp4_pp1_ep4_16B_logitsmatch]
     products:
       - environment: [dev]
-        scope: [mr-broken]
+        scope: [mr]
         platforms: [dgx_h100]
   - test_case: [gpt_dynamic_inference_cuda_graphs_pad_tp4_pp1_ep4_16B_logitsmatch]
     products:
       - environment: [dev]
         scope: [mr]
         platforms: [dgx_h100]
+  # Re-enabled to test the --disable-bias-linear fix in model_config.yaml. Before the fix the output was
+  # gibberish ('The capital of France is' -> '-13 ...') on every platform and H100 changed from night to
+  # night, so golden values could not fix it. If the output is still not sensible, set this back to mr-broken.
   - test_case: [gpt_dynamic_inference_tp2_pp2_ep2_gptoss_20b_swa]
     products:
       - environment: [dev]
