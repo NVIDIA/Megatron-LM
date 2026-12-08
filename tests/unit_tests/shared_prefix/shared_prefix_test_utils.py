@@ -170,7 +170,7 @@ def model_parallel(row: Row):
 
 # The head of a dependent that reads its whole prompt but the halo.
 WHOLE = "whole"
-# The one batch of the parity table. A sequence is (prompt, completion tokens, head): the
+# The default batch of `build_batch`. A sequence is (prompt, completion tokens, head): the
 # prompt is an index into ``prompts`` (prompt lengths), and the head is the number of prompt
 # tokens the sequence reads from the first sequence of its prompt, None if it is stored whole.
 # The sequences are listed in the segment order of both packs. The numbers are chosen so that:
@@ -345,7 +345,7 @@ def model_inputs(row: Row, pack: Pack) -> tuple[dict, torch.Tensor | None]:
     )
     if row.mtp and row.cp > 1:
         # Under context parallelism the MTP roll runs inside the slots, and without a mask a
-        # flat pack would count its pad rows. On one rank the model gets no mask.
+        # flat pack would count its pad rows. On one rank the model gets no loss mask.
         inputs["loss_mask"] = shard(pack.loss_mask)[None]
     if row.tp > 1:
         # The model gathers the vocabulary, so every TP rank computes the same loss.
