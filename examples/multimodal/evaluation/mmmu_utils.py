@@ -5,6 +5,7 @@
 
 """Utils for data load, save, and process (e.g., prompt construction)"""
 
+import ast
 import os
 import json
 import yaml
@@ -98,7 +99,13 @@ def process_single_sample(data):
 def construct_prompt(sample, config):
     question = sample['question'].strip()
 
-    options = eval(sample['options'])
+    # Parse with literal_eval: dataset content is untrusted and must never be executed.
+    try:
+        options = ast.literal_eval(sample['options'])
+    except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError) as e:
+        raise ValueError(f"Malformed 'options' in sample {sample.get('id')}") from e
+    if not isinstance(options, (list, tuple)) or not all(isinstance(o, str) for o in options):
+        raise ValueError(f"'options' must be a list of strings in sample {sample.get('id')}")
     example = ""
     if sample['question_type'] == 'multiple-choice':
         start_chr = 'A'
