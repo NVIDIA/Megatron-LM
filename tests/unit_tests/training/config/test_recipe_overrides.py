@@ -130,6 +130,7 @@ def test_invalid_override_cannot_create_phantom_fields(run_config, override):
 
 def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_config, monkeypatch):
     from examples.bridge.recipes import run_recipe
+    from megatron.core import parallel_state
     from megatron.training import api
 
     def fail_training(*args, **kwargs):
@@ -141,6 +142,7 @@ def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_con
     run_config.forward_step = LLM_STEP
     monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
     monkeypatch.setattr(api, "pretrain", fail_training)
+    monkeypatch.setattr(parallel_state, "destroy_model_parallel", fail_teardown)
     monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
     monkeypatch.setattr("torch.distributed.destroy_process_group", fail_teardown)
     with pytest.raises(RuntimeError, match="rank-local dataset failure"):
@@ -230,6 +232,27 @@ def test_a_recipe_can_allow_its_own_forward_step(run_config, launch_recipe):
         assert launch_recipe() == [json.dumps]
     finally:
         target_allowlist.remove_exact("json.dumps")
+
+
+def test_successful_run_releases_model_parallel_state_before_process_group(run_config, monkeypatch):
+    from examples.bridge.recipes import run_recipe
+    from megatron.core import parallel_state
+    from megatron.training import api
+
+    calls = []
+    monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
+    monkeypatch.setattr(api, "pretrain", lambda *args, **kwargs: calls.append("pretrain"))
+    # Model-parallel teardown finalizes NCCL EP, which borrows a communicator that
+    # destroying the process group first would leave dangling, hanging the exit.
+    monkeypatch.setattr(
+        parallel_state, "destroy_model_parallel", lambda: calls.append("model parallel")
+    )
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+    monkeypatch.setattr(
+        "torch.distributed.destroy_process_group", lambda: calls.append("process group")
+    )
+    run_recipe.main(["--recipe", "test:recipe", "--forward-step", "test:step"])
+    assert calls == ["pretrain", "model parallel", "process group"]
 
 
 @pytest.mark.parametrize(
