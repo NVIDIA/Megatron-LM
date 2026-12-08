@@ -828,7 +828,8 @@ For cuDNN grouped GEMM with canonical `[all gate | all up]` weights, enable
 `--moe-grouped-gemm --use-te-op-fuser` and leave both GLU interleave sizes unset.
 This requires matching Transformer Engine and cuDNN frontend versions that expose
 the `gate_then_up` grouped-GLU capability. BF16, MXFP8, and NVFP4 compute are
-supported; NVFP4 uses standard E4M3 block scales, not the UE5M3 custom variant.
+supported. NVFP4 scale formats follow the selected recipe; UE5M3 requires
+support from the installed backend and GPU.
 The frontend maps the canonical weight layout inside the kernel, so
 model parameters, FP32 master weights, and optimizer moments need no GLU permutation.
 The existing expert-token alignment requirements still apply.
@@ -836,17 +837,23 @@ The existing expert-token alignment requirements still apply.
 GTP and Megatron FSDP use **separate per-expert parameters**: leave
 `moe_single_grouped_weight=False` and `moe_single_grouped_bias=False`. Packed single
 grouped weights are a separate TE/cuDNN capability and are not supported by these
-MCore sharding paths. Grouped shared experts can also leave their interleave size
-unset; dense grouped MLPs use the canonical layout. Both singleton paths resolve
-the logical weight dimensions after TP and before GTP weight sharding.
+MCore sharding paths. Routed experts, grouped shared experts, and dense grouped
+MLPs default to canonical layout and retain an explicit interleave32 option.
+Dense grouped MLPs use `--mlp-glu-interleave-size`; their TP>1 path retains its
+existing implementation. Both singleton grouped paths resolve the logical weight
+dimensions after TP and before GTP weight sharding.
 
-Megatron FSDP V2 supports these compute recipes with BF16 parameter storage and
-gathers. It additionally supports MXFP8 parameter storage/gathers when both
-`fp8_param` and `fp8_param_gather` are enabled. NVFP4 parameter storage/gathers
-remain unsupported; NVFP4 **compute** uses high-precision parameters. Canonical
-checkpoints use the ordinary model/optimizer sharding mechanisms. These layout
-changes do not add general checkpoint-topology conversion or support converting
-an existing interleaved optimizer checkpoint on resume.
+Grouped shared and dense adapters honor the configured BF16, MXFP8, or NVFP4
+compute recipe and matching FC1/FC2 per-module precision overrides. They reuse
+the existing model parameters; choosing a compute recipe does not change parameter
+storage precision.
+
+Canonical layout retains the existing precision restrictions of each distributed
+backend; Megatron FSDP V2 does not support FP4. Canonical checkpoints use the
+ordinary model/optimizer sharding mechanisms. These changes do not add general
+checkpoint-topology conversion or automatic conversion of existing interleaved
+optimizer checkpoints, or infer the layout of older dense checkpoints written
+with an implicit interleave32 layout.
 
 `--moe-mlp-glu-interleave-size 32` makes routed expert activations interpret FC1
 channels as alternating blocks of 32 gate and 32 up channels. Native Megatron-LM
@@ -854,7 +861,8 @@ converts contiguous checkpoint FC1 weights and biases into that runtime layout
 before loading the model and initializing FP32 master weights. Both indexed
 per-expert weights and single grouped weights are supported. Shared experts use
 their separate `--moe-shared-expert-glu-interleave-size` setting when
-`--use-grouped-gemm-for-shared-expert` is enabled.
+`--use-grouped-gemm-for-shared-expert` is enabled. Dense grouped MLPs at TP=1
+use `--mlp-glu-interleave-size 32` to select the same runtime layout.
 
 GLU interleaving is unsupported with FP32 model parameters and is rejected during
 configuration validation. BF16 and FP16 model parameters remain supported,
@@ -862,7 +870,7 @@ including when the optimizer uses FP32 master weights.
 
 GLU interleaving also requires GTP weight sharding to be disabled for the affected
 FC1: routed experts require `expert_gtp_weight_remat_size=1`, and grouped shared
-experts require `gtp_weight_remat_size=1`. Configuration validation rejects these
+experts and dense MLPs require `gtp_weight_remat_size=1`. Configuration validation rejects these
 combinations even when optimizer state is not loaded. GTP on other modules and
 ordinary TP/ETP remain allowed.
 

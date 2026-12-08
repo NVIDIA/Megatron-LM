@@ -57,6 +57,12 @@ from tests.unit_tests.determinism.kernels.harness import (
 from tests.unit_tests.determinism.kernels.softmax_offset import (
     assert_softmax_offset_clipping_replays,
 )
+from tests.unit_tests.grouped_mlp_test_utils import (
+    assert_canonical_fused,
+    canonical_config,
+    canonical_experts,
+    canonical_recipe,
+)
 from tests.unit_tests.test_utilities import (
     Utils,
     clear_nvte_env_vars,
@@ -68,6 +74,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 if HAVE_TE:
+    import transformer_engine.pytorch as te
+
     from megatron.core.extensions.transformer_engine import (
         TEColumnParallelGroupedLinear,
         TEColumnParallelLinear,
@@ -370,14 +378,6 @@ class TestTEWrappers:
         the determinism request explicitly, rather than claim atomic dprob is exact.
         """
         require_canonical_grouped_glu(precision)
-        import transformer_engine.pytorch as te
-
-        from tests.unit_tests.generalized_tensor_parallel.test_gtp_canonical_grouped_mlp import (
-            assert_canonical_fused,
-            canonical_config,
-            canonical_experts,
-            canonical_recipe,
-        )
 
         monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
         monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")

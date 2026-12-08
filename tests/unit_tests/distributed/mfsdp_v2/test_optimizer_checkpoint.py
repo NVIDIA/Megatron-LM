@@ -15,10 +15,6 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataPa
 from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
     preprocess_state_dict_for_uneven_dtensor,
 )
-from megatron.core.extensions.transformer_engine import (
-    TEColumnParallelGroupedLinear,
-    TERowParallelGroupedLinear,
-)
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
@@ -26,11 +22,16 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP
 from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.distributed.mfsdp_v2.mcore_utils import destroy_model_parallel
+from tests.unit_tests.grouped_mlp_test_utils import (
+    assert_canonical_fused,
+    canonical_config,
+    canonical_experts,
+    requires_canonical_glu_hardware,
+)
 from tests.unit_tests.test_utilities import Utils, require_canonical_grouped_glu
 
 
@@ -280,12 +281,7 @@ class _CanonicalGroupedExperts(MegatronModule):
 
     def __init__(self, config, pg_collection):
         super().__init__(config=config)
-        self.experts = TEGroupedMLP(
-            3,
-            config,
-            GroupedMLPSubmodules(TEColumnParallelGroupedLinear, TERowParallelGroupedLinear),
-            pg_collection,
-        )
+        self.experts = canonical_experts(config, pg_collection)
 
     def forward(self, hidden_states, attention_mask=None):
         del attention_mask
@@ -294,28 +290,6 @@ class _CanonicalGroupedExperts(MegatronModule):
         probs = torch.ones(flat.shape[0], device=flat.device, dtype=torch.float32)
         output, _ = self.experts(flat, counts, probs)
         return output
-
-
-def _canonical_experts_config():
-    return TransformerConfig(
-        num_layers=1,
-        hidden_size=256,
-        num_attention_heads=4,
-        num_moe_experts=3,
-        moe_ffn_hidden_size=256,
-        moe_grouped_gemm=True,
-        moe_use_grouped_tensor=True,
-        moe_single_grouped_weight=False,
-        use_transformer_engine_op_fuser=True,
-        moe_mlp_glu_interleave_size=None,
-        activation_func=torch.nn.functional.silu,
-        gated_linear_unit=True,
-        add_bias_linear=False,
-        bias_activation_fusion=False,
-        gradient_accumulation_fusion=False,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-    )
 
 
 @pytest.mark.parametrize("precision_aware", [False, True], ids=["fp32_state", "bf16_state"])
@@ -485,16 +459,20 @@ def test_tied_parameter_roundtrip(process_group_collection, tmp_path_dist_ckpt: 
     _assert_optimizer_matches_snapshot(destination_optimizer, state_snapshot, param_group_snapshot)
 
 
+@requires_canonical_glu_hardware
 @pytest.mark.launch_on_gb200
 def test_canonical_grouped_experts_checkpoint_resume(
     process_group_collection, tmp_path_dist_ckpt, monkeypatch
 ):
     """Canonical FC1 weights, FP32 masters and Adam moments resume without permutation."""
-    import transformer_engine.pytorch as te
-
     require_canonical_grouped_glu("bf16")
     monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
-    config = _canonical_experts_config()
+    config = canonical_config(
+        "bf16",
+        num_attention_heads=4,
+        moe_use_grouped_tensor=True,
+        gradient_accumulation_fusion=False,
+    )
 
     def build(zero_init):
         module = _CanonicalGroupedExperts(config, process_group_collection).cuda()
@@ -505,9 +483,7 @@ def test_canonical_grouped_experts_checkpoint_resume(
     source, source_optimizer = build(False)
     for _ in range(2):
         _train_step(config, source, source_optimizer)
-    fused = source.module.experts._fused_ops[0]._module_groups[0]._forward_ops[0][0]
-    assert isinstance(fused, te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16)
-    assert fused._gate_then_up
+    assert_canonical_fused(source.module.experts, "bf16")
     model_snapshot = _snapshot_model_state(source)
     optimizer_snapshot = _snapshot_optimizer_state(source_optimizer)
     group_snapshot = _snapshot_param_group_hyperparameters(source_optimizer)

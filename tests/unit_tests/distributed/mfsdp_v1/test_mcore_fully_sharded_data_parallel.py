@@ -1,6 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import copy
-import functools
 import gc
 import random
 
@@ -18,10 +17,6 @@ from megatron.core.distributed.fsdp.mcore_adapter_v1 import FullyShardedDataPara
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import HAVE_TE_MXFP8TENSOR
 from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import find_megatron_fsdp
-from megatron.core.extensions.transformer_engine import (
-    TEColumnParallelGroupedLinear,
-    TERowParallelGroupedLinear,
-)
 from megatron.core.fp8_utils import HAVE_TE
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper, StaticBufferLoader
 from megatron.core.hyper_comm_grid import HyperCommGrid
@@ -33,7 +28,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP
+from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import is_te_min_version, is_torch_min_version
 from tests.unit_tests.distributed.mfsdp_v1.utils import (
@@ -42,7 +37,19 @@ from tests.unit_tests.distributed.mfsdp_v1.utils import (
     pretrain_forward_backward,
     set_manual_seed,
 )
+from tests.unit_tests.grouped_mlp_test_utils import (  # noqa: F401
+    assert_canonical_fused,
+    canonical_config,
+    canonical_experts,
+    canonical_recipe,
+    requires_canonical_glu_hardware,
+    traced_canonical_glu,
+)
 from tests.unit_tests.test_utilities import Utils
+
+if HAVE_TE:
+    import transformer_engine.pytorch as te
+    from transformer_engine.pytorch.optimizers import FusedAdam
 
 
 # Test model for testing FSDP
@@ -145,10 +152,11 @@ class TestFullyShardedDataParallel:
         ):
             FullyShardedOptimizer(None, config, None, None, model_chunks=[torch.nn.Linear(2, 2)])
 
+    @requires_canonical_glu_hardware
     @pytest.mark.launch_on_gb200
     @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
     def test_canonical_grouped_experts_reshard_and_update(
-        self, distributed_setup, monkeypatch, precision
+        self, distributed_setup, monkeypatch, precision, traced_canonical_glu
     ):
         """V1 canonical cuDNN experts retain gradients and updates across real reshard cycles.
 
@@ -156,88 +164,23 @@ class TestFullyShardedDataParallel:
         uses the same fused arithmetic to isolate FSDP communication and buffer lifetime.
         Native low-precision parameter storage is outside this integration contract.
         """
-        import transformer_engine.pytorch as te
-        from transformer_engine.common.recipe import Format, MXFP8BlockScaling, NVFP4BlockScaling
-        from transformer_engine.pytorch.optimizers import FusedAdam
-
         if distributed_setup.world_size < 2:
             pytest.skip("V1 canonical experts require at least two ranks for parameter sharding.")
-        if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-            pytest.skip("Canonical grouped GLU requires SM100/103.")
-        cudnn = pytest.importorskip("cudnn")
-        grouped_mlp = pytest.importorskip("transformer_engine.pytorch.ops.fused.grouped_mlp")
-        supports = getattr(grouped_mlp, "_cudnn_frontend_supports_gate_then_up", None)
-        if supports is None or not supports(precision):
-            pytest.skip(f"Installed TE/cuDNN does not advertise canonical {precision} GLU.")
         monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
-        fused_type = (
-            te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16
-            if precision == "bf16"
-            else te.ops.fused.GroupedMLP_CuTeGEMMGLU
-        )
-        calls = []
-        for direction, name in (
-            ("forward", "grouped_gemm_glu_wrapper_sm100"),
-            ("forward", "grouped_gemm_glu_hadamard_wrapper_sm100"),
-            ("forward", "grouped_gemm_glu_hadamard_quant_wrapper_sm100"),
-            ("backward", "grouped_gemm_dglu_wrapper_sm100"),
-        ):
-            original = getattr(cudnn, name, None)
-            if original is None:
-                continue
-
-            def trace(*args, _original=original, _direction=direction, **kwargs):
-                calls.append((_direction, kwargs.get("glu_layout"), kwargs.get("b_tensor") is None))
-                return _original(*args, **kwargs)
-
-            monkeypatch.setattr(cudnn, name, functools.wraps(original)(trace))
-        kernel_getters = [
-            getattr(fused_type, name)
-            for name in (
-                "grouped_gemm_activation_kernel",
-                "grouped_gemm_act_hadamard_kernel",
-                "grouped_gemm_act_hadamard_quant_kernel",
-                "grouped_gemm_dactivation_kernel",
-            )
-            if hasattr(fused_type, name)
-        ]
-        for get_kernel in kernel_getters:
-            get_kernel.cache_clear()
-        recipe = {
-            "bf16": None,
-            "mxfp8": MXFP8BlockScaling(fp8_format=Format.E4M3),
-            "nvfp4": NVFP4BlockScaling(disable_stochastic_rounding=True),
-        }[precision]
-        config = TransformerConfig(
-            num_layers=1,
-            hidden_size=256,
+        calls = traced_canonical_glu
+        recipe = canonical_recipe(precision)
+        config = canonical_config(
+            precision,
             num_attention_heads=4,
-            num_moe_experts=3,
-            moe_ffn_hidden_size=256,
-            moe_grouped_gemm=True,
             moe_use_grouped_tensor=True,
-            moe_single_grouped_weight=False,
-            use_transformer_engine_op_fuser=True,
-            moe_mlp_glu_interleave_size=None,
-            activation_func=torch.nn.functional.silu,
-            gated_linear_unit=True,
-            add_bias_linear=False,
-            bias_activation_fusion=False,
+            # These manually supplied expert counts need local quantization padding.
+            moe_router_padding_for_quantization=False,
             gradient_accumulation_fusion=False,
-            bf16=True,
-            params_dtype=torch.bfloat16,
-            fp8="e4m3" if precision == "mxfp8" else None,
-            fp8_recipe="mxfp8",
-            fp4="e2m1" if precision == "nvfp4" else None,
-            fp4_recipe="nvfp4",
         )
         pg = ProcessGroupCollection.use_mpu_process_groups()
-        submodules = GroupedMLPSubmodules(
-            linear_fc1=TEColumnParallelGroupedLinear, linear_fc2=TERowParallelGroupedLinear
-        )
         torch.manual_seed(125)
-        reference = TEGroupedMLP(3, config, submodules, pg).cuda()
-        module = TEGroupedMLP(3, config, submodules, pg).cuda()
+        reference = canonical_experts(config, pg).cuda()
+        module = canonical_experts(config, pg).cuda()
         module.load_state_dict(reference.state_dict())
         reference_weights = dict(reference.named_parameters())
         masters = {
@@ -297,8 +240,7 @@ class TestFullyShardedDataParallel:
                     output.backward(upstream)
                     results.append((output.detach(), x.grad, probs.grad))
                     experts = reference if current is reference else module
-                    fused = experts._fused_ops[0]._module_groups[0]._forward_ops[0][0]
-                    assert isinstance(fused, fused_type) and fused._gate_then_up
+                    assert_canonical_fused(experts, precision)
                 model.finish_grad_sync()
                 assert model.module.is_param_fsdp_distributed
                 for index, (expected, actual) in enumerate(zip(*results)):
@@ -335,12 +277,10 @@ class TestFullyShardedDataParallel:
                         )
                         with torch.no_grad():
                             reference_weights[name].copy_(masters[name])
-            assert {direction for direction, _, _ in calls} == {"forward", "backward"}
+            assert {direction for direction, _, _ in calls} == {"fwd", "bwd"}
             assert all(layout == "gate_then_up" and discrete for _, layout, discrete in calls)
         finally:
             model.stop_communication()
-            for get_kernel in kernel_getters:
-                get_kernel.cache_clear()
 
     def test_fsdp_mp_policy_with_default_args(self):
         """Test that FullyShardedDataParallel with default dtype args produces the expected policy."""

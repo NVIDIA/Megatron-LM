@@ -9,6 +9,7 @@ from dataclasses import replace
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.distributed.tensor import Replicate
 
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
@@ -18,6 +19,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_optimizer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
+from megatron.core.fp8_utils import HAVE_TE, get_fp8_context, is_mxfp8tensor
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
@@ -41,7 +43,19 @@ from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
     run_forward_backward_on_microbatches,
 )
 from tests.unit_tests.distributed.mfsdp_v2.mcore_utils import destroy_model_parallel
+from tests.unit_tests.grouped_mlp_test_utils import (  # noqa: F401
+    assert_canonical_fused,
+    canonical_config,
+    canonical_experts,
+    canonical_recipe,
+    requires_canonical_glu_hardware,
+    traced_canonical_glu,
+)
 from tests.unit_tests.test_utilities import Utils, require_canonical_grouped_glu
+
+if HAVE_TE:
+    import transformer_engine.pytorch as te
+    from transformer_engine.pytorch.optimizers import FusedAdam
 
 logger = logging.getLogger(__name__)
 
@@ -219,8 +233,6 @@ def test_canonical_moe_training_and_clipping(
     require_canonical_grouped_glu("bf16")
     if distributed_setup.world_size < 4:
         pytest.skip("Canonical EP=2 experts require EDP>=2 to exercise parameter sharding.")
-    import transformer_engine.pytorch as te
-
     monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
     process_group_collection, reference_process_group_collection = process_group_collections
     config = TransformerConfig(
@@ -634,14 +646,20 @@ def canonical_expert_process_groups(distributed_setup):
     destroy_model_parallel()
 
 
+@requires_canonical_glu_hardware
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize(
     ("precision", "native_parameters"),
-    [("bf16", False), ("mxfp8", False), ("nvfp4", False), ("mxfp8", True)],
-    ids=["bf16", "mxfp8", "nvfp4", "mxfp8_native_gather"],
+    [("bf16", False), ("mxfp8", False), ("mxfp8", True)],
+    ids=["bf16", "mxfp8", "mxfp8_native_gather"],
 )
 def test_canonical_grouped_experts_reshard_and_update(
-    canonical_expert_process_groups, distributed_setup, monkeypatch, precision, native_parameters
+    canonical_expert_process_groups,
+    distributed_setup,
+    monkeypatch,
+    precision,
+    native_parameters,
+    traced_canonical_glu,
 ):
     """Canonical cuDNN experts survive real gather/backward/Adam/reshard cycles.
 
@@ -651,98 +669,26 @@ def test_canonical_grouped_experts_reshard_and_update(
     the distributed parameter/gradient lifecycle from quantization error. Rank-local batches
     differ, and an empty expert becomes active on the next step.
     """
-    import functools
-
-    cudnn = require_canonical_grouped_glu(precision)
-    import transformer_engine.pytorch as te
-    from torch.distributed.tensor import Replicate
-    from transformer_engine.common.recipe import Format, MXFP8BlockScaling, NVFP4BlockScaling
-    from transformer_engine.pytorch.optimizers import FusedAdam
-
-    from megatron.core.extensions.transformer_engine import (
-        TEColumnParallelGroupedLinear,
-        TERowParallelGroupedLinear,
-    )
-    from megatron.core.fp8_utils import get_fp8_context
-    from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP
-
     monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
-    fused_type = (
-        te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16
-        if precision == "bf16"
-        else te.ops.fused.GroupedMLP_CuTeGEMMGLU
-    )
-    calls = []
-    for direction, name in (
-        ("forward", "grouped_gemm_glu_wrapper_sm100"),
-        ("forward", "grouped_gemm_glu_hadamard_wrapper_sm100"),
-        ("forward", "grouped_gemm_glu_hadamard_quant_wrapper_sm100"),
-        ("backward", "grouped_gemm_dglu_wrapper_sm100"),
-    ):
-        original = getattr(cudnn, name, None)
-        if original is None:
-            continue
-
-        def trace(*args, _original=original, _direction=direction, **kwargs):
-            calls.append((_direction, kwargs.get("glu_layout"), kwargs.get("b_tensor") is None))
-            return _original(*args, **kwargs)
-
-        monkeypatch.setattr(cudnn, name, functools.wraps(original)(trace))
-    kernel_getters = [
-        getattr(fused_type, name)
-        for name in (
-            "grouped_gemm_activation_kernel",
-            "grouped_gemm_act_hadamard_kernel",
-            "grouped_gemm_act_hadamard_quant_kernel",
-            "grouped_gemm_dactivation_kernel",
-        )
-        if hasattr(fused_type, name)
-    ]
-    for get_kernel in kernel_getters:
-        get_kernel.cache_clear()
-
-    recipe = {
-        "bf16": None,
-        "mxfp8": MXFP8BlockScaling(fp8_format=Format.E4M3),
-        "nvfp4": NVFP4BlockScaling(disable_stochastic_rounding=True),
-    }[precision]
-    config = TransformerConfig(
-        num_layers=1,
-        hidden_size=256,
+    calls = traced_canonical_glu
+    recipe = canonical_recipe(precision)
+    config = canonical_config(
+        precision,
         num_attention_heads=4,
-        num_moe_experts=3,
-        moe_ffn_hidden_size=256,
-        moe_grouped_gemm=True,
         moe_use_grouped_tensor=True,
-        moe_single_grouped_weight=False,
-        use_transformer_engine_op_fuser=True,
-        moe_mlp_glu_interleave_size=None,
-        activation_func=torch.nn.functional.silu,
-        gated_linear_unit=True,
-        add_bias_linear=False,
-        bias_activation_fusion=False,
+        # These manually supplied expert counts need local quantization padding.
+        moe_router_padding_for_quantization=False,
         gradient_accumulation_fusion=False,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        fp8="e4m3" if precision == "mxfp8" else None,
-        fp8_recipe="mxfp8",
         fp8_param=native_parameters,
-        fp4="e2m1" if precision == "nvfp4" else None,
-        fp4_recipe="nvfp4",
     )
     pg = canonical_expert_process_groups
-    submodules = GroupedMLPSubmodules(
-        linear_fc1=TEColumnParallelGroupedLinear, linear_fc2=TERowParallelGroupedLinear
-    )
     torch.manual_seed(125)
     with get_fp8_context(config, is_init=True):
-        reference = TEGroupedMLP(3, config, submodules, pg).cuda()
-        module = TEGroupedMLP(3, config, submodules, pg).cuda()
+        reference = canonical_experts(config, pg).cuda()
+        module = canonical_experts(config, pg).cuda()
     reference_weights = dict(reference.named_parameters())
     if native_parameters:
-        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
-
-        assert all(isinstance(parameter, MXFP8Tensor) for parameter in module.parameters())
+        assert all(is_mxfp8tensor(parameter) for parameter in module.parameters())
         # FSDP initializes its FP32 masters from preserved values, not the quantized bytes.
         with torch.no_grad():
             for name, parameter in module.named_parameters():
@@ -832,8 +778,7 @@ def test_canonical_grouped_experts_reshard_and_update(
             assert bias is None
             output.backward(upstream)
             results.append((output.detach(), x.grad, probs.grad))
-            ops = reference._fused_ops[0] if current is reference else module._fused_ops[0]
-            assert isinstance(ops._module_groups[0]._forward_ops[0][0], fused_type)
+            assert_canonical_fused(reference if current is reference else module, precision)
         model.finish_grad_sync()
         for index, (expected, actual) in enumerate(zip(*results)):
             # dprob uses a floating-point reduction; GEMM outputs and dgrad are exact.
@@ -878,14 +823,12 @@ def test_canonical_grouped_experts_reshard_and_update(
                         reference_weights[name].copy_(masters[name])
     if native_parameters:
         assert gathered_phases == ["forward", "backward"] * 2
-    assert {direction for direction, _, _ in calls} == {"forward", "backward"}
+    assert {direction for direction, _, _ in calls} == {"fwd", "bwd"}
     assert all(layout == "gate_then_up" and discrete for _, layout, discrete in calls)
-    for get_kernel in kernel_getters:
-        get_kernel.cache_clear()
 
 
 @pytest.mark.parametrize(
-    "unsupported", ["single_weight", "single_bias", "fp4_storage", "fp4_gather", "fp4_tensor"]
+    "unsupported", ["single_weight", "single_bias", "fp4_compute", "fp4_gather"]
 )
 def test_canonical_grouped_experts_reject_unsupported_storage(
     canonical_expert_process_groups, unsupported
@@ -902,8 +845,7 @@ def test_canonical_grouped_experts_reject_unsupported_storage(
         moe_single_grouped_weight=unsupported == "single_weight",
         moe_single_grouped_bias=unsupported == "single_bias",
         add_bias_linear=unsupported == "single_bias",
-        fp4="e2m1" if unsupported in ("fp4_storage", "fp4_gather") else None,
-        fp4_param=unsupported == "fp4_storage",
+        fp4="e2m1" if unsupported == "fp4_compute" else None,
         gradient_accumulation_fusion=False,
     )
     ddp_config = DistributedDataParallelConfig(
@@ -912,20 +854,11 @@ def test_canonical_grouped_experts_reject_unsupported_storage(
         fp4_param_gather=unsupported == "fp4_gather",
     )
     module = torch.nn.Linear(256, 256, device="cuda")
-    if unsupported == "fp4_tensor":
-        import transformer_engine.pytorch as te
-        from transformer_engine.common import recipe
-
-        if torch.cuda.get_device_capability()[0] < 10 or not hasattr(recipe, "NVFP4BlockScaling"):
-            pytest.skip("Native NVFP4 parameter construction requires Blackwell and NVFP4 TE.")
-        # A per-module/outer TE initialization override can create native FP4 while
-        # config.fp4_param and ddp_config.fp4_param_gather both remain False.
-        with te.quantized_model_init(recipe=recipe.NVFP4BlockScaling()):
-            module = te.Linear(256, 256, bias=False, params_dtype=torch.bfloat16, device="cuda")
-        assert not config.fp4_param and not ddp_config.fp4_param_gather
-    match = "per-expert weights and biases" if unsupported.startswith("single") else "FP4 parameter"
-    if unsupported == "fp4_tensor":
-        match += " 'weight'"
+    match = (
+        "per-expert weights and biases"
+        if unsupported.startswith("single")
+        else "MFSDP v2 does not currently support FP4"
+    )
     with pytest.raises(ValueError, match=match):
         FullyShardedDataParallel(
             config=config,

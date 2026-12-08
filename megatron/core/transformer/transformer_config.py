@@ -1138,9 +1138,17 @@ class TransformerConfig(ModelParallelConfig):
     Required when ``moe_num_hash_layers > 0``."""
 
     use_grouped_gemm_for_dense_mlp: bool = False
-    """Use GroupedLinear(num_groups=1) with canonical gate/up weights for dense MLP.
+    """Use GroupedLinear(num_groups=1) for dense MLP.
     Supports cuDNN BF16, MXFP8, and NVFP4 fusion on SM100+ with the matching TE/frontend.
     Requires ``use_transformer_engine_op_fuser=True`` and SwiGLU activation.
+    """
+
+    mlp_glu_interleave_size: Optional[int] = None
+    """FC1 weight layout for the dense grouped MLP at tensor-parallel size 1.
+    None uses contiguous gate/up halves; 32 uses interleaved blocks of 32 rows.
+    Model parameters and optimizer state use the selected layout, like routed/shared experts.
+    Only effective with ``use_grouped_gemm_for_dense_mlp=True`` and the Transformer Engine
+    op fuser. TP>1 keeps the ordinary dense MLP implementation and contiguous gate/up layout.
     """
 
     moe_grouped_gemm: bool = True
@@ -4066,13 +4074,31 @@ class TransformerConfig(ModelParallelConfig):
         if self.apply_query_key_layer_scaling:
             self.attention_softmax_in_fp32 = True
 
-        has_glu_interleave = self.moe_mlp_glu_interleave_size is not None or (
-            self.use_grouped_gemm_for_shared_expert
-            and self.moe_shared_expert_glu_interleave_size is not None
+        if self.mlp_glu_interleave_size not in (None, 32):
+            raise ValueError("mlp_glu_interleave_size must be None or 32.")
+        dense_glu_interleave = (
+            self.use_grouped_gemm_for_dense_mlp
+            and self.use_transformer_engine_op_fuser
+            and self.transformer_impl == "transformer_engine"
+            and self.tensor_model_parallel_size == 1
+            and self.mlp_glu_interleave_size is not None
+        )
+        has_glu_interleave = (
+            dense_glu_interleave
+            or self.moe_mlp_glu_interleave_size is not None
+            or (
+                self.use_grouped_gemm_for_shared_expert
+                and self.moe_shared_expert_glu_interleave_size is not None
+            )
         )
         if self.gated_linear_unit and has_glu_interleave and self.params_dtype == torch.float32:
             raise ValueError(
                 "GLU interleave is not supported with FP32 model parameters. Use BF16 or FP16."
+            )
+        if self.gated_linear_unit and dense_glu_interleave:
+            assert self.gtp_weight_remat_size == 1, (
+                "Dense MLP GLU interleave is not supported with GTP weight sharding. "
+                "Disable dense MLP GLU interleave or GTP weight sharding."
             )
         if self.gated_linear_unit and self.moe_mlp_glu_interleave_size is not None:
             assert self.expert_gtp_weight_remat_size == 1, (

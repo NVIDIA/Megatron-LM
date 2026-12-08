@@ -26,6 +26,7 @@ from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP, S
 from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.initialize import _set_random_seed
+from tests.unit_tests.grouped_mlp_test_utils import _assert_bf16_close
 from tests.unit_tests.test_utilities import Utils, require_canonical_grouped_glu
 
 
@@ -522,10 +523,6 @@ class TestSharedExperts:
         grad_output = torch.randn_like(output)
         output.backward(grad_output)
         if precision in ("bf16", "bf16_override") and glu_interleave_size is None:
-            from tests.unit_tests.generalized_tensor_parallel.test_gtp_grouped_mlp_precision import (
-                _assert_bf16_close,
-            )
-
             ref_input = hidden.detach().clone().requires_grad_()
             ref_fc1 = shared_expert.linear_fc1.weight.detach().clone().requires_grad_()
             ref_fc2 = shared_expert.linear_fc2.weight.detach().clone().requires_grad_()

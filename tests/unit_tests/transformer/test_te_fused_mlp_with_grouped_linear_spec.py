@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+import megatron.core.extensions.transformer_engine as te_ext
 from megatron.core.extensions.transformer_engine import (
     HAVE_TE,
     TEFusedMLP,
@@ -17,13 +18,19 @@ from megatron.core.extensions.transformer_engine import (
     TEQuantizationRecipe,
     TERowParallelLinear,
 )
+from megatron.core.fp4_utils import get_fp4_context, is_nvfp4tensor
+from megatron.core.fp8_utils import get_fp8_context, is_mxfp8tensor
 from megatron.core.models.backends import get_backend
 from megatron.core.models.gpt import gpt_layer_specs
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
+from tests.unit_tests.grouped_mlp_test_utils import _assert_bf16_close
 from tests.unit_tests.test_utilities import Utils, require_canonical_grouped_glu
+
+if HAVE_TE:
+    import transformer_engine.pytorch as te
 
 pytestmark = pytest.mark.single_rank
 
@@ -51,8 +58,6 @@ def _make_config(**overrides):
 
 
 def _patch_fake_te_ops(monkeypatch):
-    import megatron.core.extensions.transformer_engine as te_ext
-
     class FakeSequential(list):
         pass
 
@@ -126,6 +131,7 @@ def _make_fake_grouped_mlp(fake_te, normalization="LayerNorm"):
     fc2.fuse_wgrad_accumulation = False
     fc2.sequence_parallel = False
 
+    module.config = _make_config()
     module.linear_fc1 = fc1
     module.linear_fc2 = fc2
     module._grouped_linear_kwargs = {"split_alignment": 256}
@@ -137,8 +143,6 @@ def _make_fake_grouped_mlp(fake_te, normalization="LayerNorm"):
 class TestTEFusedMLPWithGroupedLinearControlFlow:
 
     def test_init_requires_te_214(self, monkeypatch):
-        import megatron.core.extensions.transformer_engine as te_ext
-
         def fake_base_init(self, config, submodules):
             self.config = config
 
@@ -162,8 +166,6 @@ class TestTEFusedMLPWithGroupedLinearControlFlow:
     def test_init_validates_supported_dense_swiglu_config(
         self, monkeypatch, config_overrides, match
     ):
-        import megatron.core.extensions.transformer_engine as te_ext
-
         def fake_base_init(self, config, submodules):
             self.config = config
 
@@ -174,8 +176,6 @@ class TestTEFusedMLPWithGroupedLinearControlFlow:
             TEFusedMLPWithGroupedLinear(_make_config(**config_overrides), _make_submodules())
 
     def test_make_fused_impl_falls_back_to_base_for_tensor_parallel(self, monkeypatch):
-        import megatron.core.extensions.transformer_engine as te_ext
-
         sentinel = object()
         module = TEFusedMLPWithGroupedLinear.__new__(TEFusedMLPWithGroupedLinear)
 
@@ -283,8 +283,6 @@ class TestTEFusedMLPWithGroupedLinearControlFlow:
         ]
 
     def test_grouped_forward_runs_fc1_hooks_before_norm(self, monkeypatch):
-        import megatron.core.extensions.transformer_engine as te_ext
-
         fake_te = _patch_fake_te_ops(monkeypatch)
         module = _make_fake_grouped_mlp(fake_te)
         module._fused_impl = None
@@ -365,8 +363,6 @@ class TestTEFusedMLPWithGroupedLinearControlFlow:
         assert module._norm_seq is None
 
     def test_forward_falls_back_to_base_for_tensor_parallel(self, monkeypatch):
-        import megatron.core.extensions.transformer_engine as te_ext
-
         hidden_states = object()
         module = TEFusedMLPWithGroupedLinear.__new__(TEFusedMLPWithGroupedLinear)
 
@@ -383,12 +379,14 @@ class TestTEFusedMLPWithGroupedLinearControlFlow:
 
     @pytest.mark.parametrize(
         ("fp4_recipe", "recipe_name"),
-        [("nvfp4", "NVFP4BlockScaling"), ("", "MXFP8BlockScaling"), ("nvfp4_ue5m3", None)],
+        [
+            ("nvfp4", "NVFP4BlockScaling"),
+            ("", "MXFP8BlockScaling"),
+            ("nvfp4_ue5m3", "CustomRecipe"),
+        ],
     )
     def test_forward_uses_recipe_and_drops_empty_bias(self, monkeypatch, fp4_recipe, recipe_name):
-        import megatron.core.extensions.transformer_engine as te_ext
-
-        recipe = object()
+        recipe = SimpleNamespace()
         recipe_calls = []
         fused_impl = lambda hidden_states, *args: hidden_states
         module = TEFusedMLPWithGroupedLinear.__new__(TEFusedMLPWithGroupedLinear)
@@ -424,12 +422,12 @@ class TestTEFusedMLPWithGroupedLinearControlFlow:
             lambda **kwargs: make_recipe("MXFP8BlockScaling"),
             raising=False,
         )
-        monkeypatch.setattr(
-            te_ext.te.pytorch,
-            "quantized_model_init",
-            lambda enabled, recipe: nullcontext(),
-            raising=False,
-        )
+
+        def make_custom_recipe(*, qfactory):
+            recipe.qfactory = qfactory
+            return make_recipe("CustomRecipe")
+
+        monkeypatch.setattr(te_ext.te.common.recipe, "CustomRecipe", make_custom_recipe)
         monkeypatch.setattr(
             te_ext.te.pytorch, "autocast", lambda enabled, recipe: nullcontext(), raising=False
         )
@@ -438,11 +436,6 @@ class TestTEFusedMLPWithGroupedLinearControlFlow:
         else:
             monkeypatch.delenv("FP4_RECIPE", raising=False)
 
-        if fp4_recipe == "nvfp4_ue5m3":
-            with pytest.raises(NotImplementedError, match="UE5M3"):
-                TEFusedMLPWithGroupedLinear.forward(module, torch.ones(2, 128, 4))
-            return
-
         out, bias = TEFusedMLPWithGroupedLinear.forward(module, torch.ones(2, 128, 4))
 
         assert out.shape == (2, 128, 4)
@@ -450,12 +443,22 @@ class TestTEFusedMLPWithGroupedLinearControlFlow:
         assert module._recipe is recipe
         assert recipe_calls == [recipe_name]
         assert registration_calls == [fused_impl]
+        if fp4_recipe == "nvfp4_ue5m3":
+            assert recipe.enable_cutedsl_fused_grouped_mlp
+            monkeypatch.setattr(te_ext.te.pytorch, "NVFP4Quantizer", lambda **kwargs: kwargs)
+            for role in ("input", "weight", "grad_output"):
+                quantizer = recipe.qfactory(SimpleNamespace(tensor_type=role))
+                assert quantizer["scale_dtype"] == te_ext.te.pytorch.DType.kFloat8UE5M3
+                assert quantizer["disable_second_level_scale"] == (role == "input")
+                assert quantizer["with_rht"] == (role != "weight")
+                assert quantizer["with_post_rht_amax"] == (role != "weight")
+                assert quantizer["with_2d_quantization"] == (role == "weight")
+                assert not quantizer["stochastic_rounding"]
+                assert not quantizer["with_random_sign_mask"]
 
     @pytest.mark.parametrize("matching", [True, False])
     def test_forward_quant_recipe_override(self, monkeypatch, matching):
         """Grouped ops apply matching overrides and reject inconsistent FC1/FC2 recipes."""
-        import megatron.core.extensions.transformer_engine as te_ext
-
         entered = []
 
         @contextmanager
@@ -528,10 +531,13 @@ class TestTEFusedMLPWithGroupedLinearSpec:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.internal
     @pytest.mark.launch_on_gb200
-    @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4", "bf16_override"])
-    def test_split_alignment_enables_fusion_without_env(self, monkeypatch, precision):
-        import transformer_engine.pytorch as te
-
+    @pytest.mark.parametrize(
+        "precision", ["bf16", "mxfp8", "nvfp4", "bf16_override", "mxfp8_native", "nvfp4_native"]
+    )
+    @pytest.mark.parametrize("glu_interleave_size", [None, 32])
+    def test_split_alignment_enables_fusion_without_env(
+        self, monkeypatch, precision, glu_interleave_size
+    ):
         if "split_alignment" not in inspect.signature(te.ops.GroupedLinear).parameters:
             pytest.skip("Installed TE op fuser GroupedLinear lacks split_alignment")
         monkeypatch.delenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", raising=False)
@@ -539,7 +545,12 @@ class TestTEFusedMLPWithGroupedLinearSpec:
         mxfp8_available, reason = te.is_mxfp8_available(return_reason=True)
         if not mxfp8_available:
             pytest.skip(reason)
-        require_canonical_grouped_glu("bf16" if precision == "bf16_override" else precision)
+        native_params = precision.endswith("_native")
+        compute_precision = precision.removesuffix("_native")
+        if glu_interleave_size is None:
+            require_canonical_grouped_glu(
+                "bf16" if precision == "bf16_override" else compute_precision
+            )
         fused_cls = (
             te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16
             if precision in ("bf16", "bf16_override")
@@ -554,12 +565,26 @@ class TestTEFusedMLPWithGroupedLinearSpec:
             bf16=True,
             params_dtype=torch.bfloat16,
             use_cpu_initialization=False,
-            fp8="e4m3" if precision in ("mxfp8", "bf16_override") else None,
+            use_grouped_gemm_for_dense_mlp=True,
+            use_transformer_engine_op_fuser=True,
+            mlp_glu_interleave_size=glu_interleave_size,
+            fp8="e4m3" if compute_precision in ("mxfp8", "bf16_override") else None,
             fp8_recipe="mxfp8",
-            fp4="e2m1" if precision == "nvfp4" else None,
+            fp4="e2m1" if compute_precision == "nvfp4" else None,
             fp4_recipe="nvfp4",
+            fp8_param=native_params and compute_precision == "mxfp8",
+            fp4_param=native_params and compute_precision == "nvfp4",
         )
-        mlp = TEFusedMLPWithGroupedLinear(config, _make_submodules()).cuda()
+        with get_fp8_context(config, is_init=True), get_fp4_context(config, is_init=True):
+            mlp = TEFusedMLPWithGroupedLinear(config, _make_submodules()).cuda()
+        weights = (mlp.linear_fc1.weight, mlp.linear_fc2.weight)
+        weight_values = [
+            weight.dequantize().detach().clone() if native_params else weight.detach().clone()
+            for weight in weights
+        ]
+        for weight in weights:
+            assert is_mxfp8tensor(weight) == (native_params and compute_precision == "mxfp8")
+            assert is_nvfp4tensor(weight) == (native_params and compute_precision == "nvfp4")
         if precision == "bf16_override":
             override = TEQuantizationParams(
                 training_recipe=TEQuantizationRecipe(), evaluation_recipe=None
@@ -573,10 +598,6 @@ class TestTEFusedMLPWithGroupedLinearSpec:
         grad_output = torch.randn_like(output)
         output.backward(grad_output)
         if precision in ("bf16", "bf16_override"):
-            from tests.unit_tests.generalized_tensor_parallel.test_gtp_grouped_mlp_precision import (
-                _assert_bf16_close,
-            )
-
             ref_input = hidden.detach().clone().requires_grad_()
             ref_fc1 = mlp.linear_fc1.weight.detach().clone().requires_grad_()
             ref_fc2 = mlp.linear_fc2.weight.detach().clone().requires_grad_()
@@ -587,7 +608,14 @@ class TestTEFusedMLPWithGroupedLinearSpec:
                 mlp.linear_fc1.layer_norm_bias.detach(),
                 mlp.linear_fc1.eps,
             )
-            gate, up = F.linear(normed, ref_fc1).chunk(2, dim=-1)
+            reference_fc1 = ref_fc1
+            if glu_interleave_size is not None:
+                # Undo runtime row ordering independently of the production adapter.
+                blocks = ref_fc1.reshape(-1, 2, glu_interleave_size, config.hidden_size)
+                reference_fc1 = torch.cat(
+                    (blocks[:, 0].flatten(0, 1), blocks[:, 1].flatten(0, 1)), dim=0
+                )
+            gate, up = F.linear(normed, reference_fc1).chunk(2, dim=-1)
             activated = (F.silu(gate.float()) * up.float()).to(gate.dtype)
             ref_output = F.linear(activated, ref_fc2)
             ref_output.backward(grad_output)
@@ -603,6 +631,12 @@ class TestTEFusedMLPWithGroupedLinearSpec:
                 _assert_bf16_close(actual.grad, reference.grad, "independent BF16 gradient")
 
         (sequential,) = mlp._fused_impl
+        assert sequential[0].weight0 is weights[0]
+        assert sequential[2].weight0 is weights[1]
+        for weight, initial_value in zip(weights, weight_values):
+            value = weight.dequantize() if native_params else weight
+            torch.testing.assert_close(value, initial_value, rtol=0, atol=0)
+        assert sequential[1].glu_interleave_size == glu_interleave_size
         assert sequential[0].split_alignment == 256
         assert sequential[2].split_alignment == 256
         (fuser,) = sequential._module_groups
@@ -633,8 +667,6 @@ class TestTEFusedMLPWithGroupedLinearSpec:
             TEFusedMLPWithGroupedLinear(config, _make_submodules())
 
     def test_tensor_parallel_falls_back_to_base_fused_mlp(self, monkeypatch):
-        import megatron.core.extensions.transformer_engine as te_ext
-
         calls = {}
 
         def fake_forward(self, hidden_states, **kwargs):

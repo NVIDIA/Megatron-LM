@@ -223,7 +223,7 @@ def _check_grouped_full_iteration_replay(
             gtp.register_prefetch_chain(role, [getattr(b.mlp.experts, role).weight0 for b in model])
     gtp.classify_gtp_remat_chains(model, cuda_graph_impl="full_iteration")
     assert all(hasattr(p, "_gtp_prefetch_chain_name") for p in model.parameters())
-    params = _initialize_grads(model)
+    params = list(model.parameters())
     assert len(params) == 16
     if mxfp8:
         assert all(getattr(p, "_gtp_native_fp8", False) for p in params)
@@ -236,8 +236,6 @@ def _check_grouped_full_iteration_replay(
     initial = [m.detach().clone() for m in masters]
     shape = (512, 256) if mxfp8 else (64, 128)
     x = torch.randn(*shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    # Keep AccumulateGrad alive across capture; this reference is load-bearing.
-    input_grad_node = x.expand_as(x).grad_fn.next_functions[0][0]
     inputs = [torch.randn_like(x) for _ in range(6)]
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -263,6 +261,10 @@ def _check_grouped_full_iteration_replay(
         return snapshots
 
     with torch.cuda.stream(stream):
+        # Fused wgrad returns None, so warmup may not move retained AccumulateGrad
+        # nodes off their creation stream. Create and retain them on the capture stream.
+        _initialize_grads(model)
+        input_grad_node = x.expand_as(x).grad_fn.next_functions[0][0]
         sync_params()
         for _ in range(3):
             _step(model, x, recipe)

@@ -481,7 +481,7 @@ class FusedSharedExpertMLP(SharedExpertMLP):
         # TE's scaled GLU kernels, fused or not, read interleaved blocks of a multiple of 32
         # columns that tile each rank's FFN shard.
         interleave = self.config.moe_shared_expert_glu_interleave_size
-        ffn_shard = self.linear_fc2.weight.size(1)
+        ffn_shard = get_te_weight_local_shape(self.linear_fc2.weight)[1]
         if interleave is not None and (interleave % 32 or ffn_shard % interleave):
             raise ValueError(
                 f"{self.__class__.__name__} requires moe_shared_expert_glu_interleave_size to be "

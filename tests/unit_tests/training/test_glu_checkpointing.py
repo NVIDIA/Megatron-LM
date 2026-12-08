@@ -20,14 +20,19 @@ pytestmark = pytest.mark.launch_on_gb200
 
 ROUTED = "decoder.layers.0.mlp.experts.linear_fc1."
 SHARED = "decoder.layers.0.mlp.shared_experts.linear_fc1."
+DENSE = "decoder.layers.0.mlp.linear_fc1."
 
 
-def _args(routed=None, shared=None, tp=1, etp=1):
+def _args(routed=None, shared=None, dense=None, tp=1, etp=1):
     return Namespace(
         swiglu=True,
         moe_mlp_glu_interleave_size=routed,
         moe_shared_expert_glu_interleave_size=shared,
         use_grouped_gemm_for_shared_expert=shared is not None,
+        mlp_glu_interleave_size=dense,
+        use_grouped_gemm_for_dense_mlp=dense is not None,
+        use_transformer_engine_op_fuser=dense is not None,
+        transformer_impl="transformer_engine",
         tensor_model_parallel_size=tp,
         expert_tensor_parallel_size=etp,
         ckpt_format="torch_dist",
@@ -248,6 +253,54 @@ def test_non_grouped_shared_expert_ignores_inactive_interleave_setting():
     validate_glu_optimizer_layout({"args": args}, _args(), loading_optimizer=True)
 
 
+@pytest.mark.parametrize("tp", [1, 2])
+def test_dense_grouped_layout_preserves_checkpoint_and_swiglu_output(tp):
+    """Explicit dense interleave32 converts FC1 rows only on the grouped TP=1 path."""
+    args = _args(dense=32, tp=tp)
+    canonical = torch.linspace(-0.4, 0.5, 128 * 3).reshape(128, 3)
+    hidden = torch.linspace(-0.7, 0.6, 15).reshape(5, 3)
+    fc2 = torch.linspace(-0.2, 0.3, 64 * 3).reshape(3, 64)
+    checkpoint = {"model": {DENSE + "weight": canonical}, "args": args}
+    loaded = prepare_glu_checkpoint_for_load(checkpoint, args)
+    weight = loaded["model"][DENSE + "weight"]
+    projected = torch.nn.functional.linear(hidden, weight)
+    if tp == 1:
+        torch.testing.assert_close(weight, _interleaved(canonical, 32), rtol=0, atol=0)
+        blocks = projected.reshape(5, 2, 2, 32)
+        gate, up = blocks[:, :, 0, :].flatten(1), blocks[:, :, 1, :].flatten(1)
+    else:
+        assert weight is canonical
+        gate, up = projected.chunk(2, dim=-1)
+    actual = torch.nn.functional.linear(torch.nn.functional.silu(gate) * up, fc2)
+    ref_gate, ref_up = torch.nn.functional.linear(hidden, canonical).chunk(2, dim=-1)
+    expected = torch.nn.functional.linear(torch.nn.functional.silu(ref_gate) * ref_up, fc2)
+    torch.testing.assert_close(actual, expected)
+    saved = prepare_glu_checkpoint_for_save(loaded, args)
+    torch.testing.assert_close(saved["model"][DENSE + "weight"], canonical, rtol=0, atol=0)
+    validate_glu_optimizer_layout(checkpoint, args, loading_optimizer=True)
+    if tp == 1:
+        with pytest.raises(ValueError, match="dense GLU optimizer"):
+            validate_glu_optimizer_layout(checkpoint, _args(), loading_optimizer=True)
+
+
+@pytest.mark.parametrize(
+    "inactive_setting", [{"use_transformer_engine_op_fuser": False}, {"transformer_impl": "local"}]
+)
+def test_dense_checkpoint_ignores_layout_without_grouped_adapter(inactive_setting):
+    args = _args(dense=32)
+    for name, value in inactive_setting.items():
+        setattr(args, name, value)
+    canonical = _canonical((128, 3))
+    checkpoint = {"model": {DENSE + "weight": canonical}, "args": args}
+    for converted in (
+        prepare_glu_checkpoint_for_load(checkpoint, args),
+        prepare_glu_checkpoint_for_save(checkpoint, args),
+    ):
+        assert converted["model"][DENSE + "weight"] is canonical
+    validate_glu_optimizer_layout(checkpoint, _args(), loading_optimizer=True)
+    validate_glu_checkpoint_backend(args, ckpt_format="fsdp_dtensor")
+
+
 @pytest.mark.parametrize("single_weight", [False, True])
 @pytest.mark.parametrize("single_bias", [False, True])
 def test_non_glu_checkpoint_keeps_fc1_rows_despite_inactive_sizes(single_weight, single_bias):
@@ -396,7 +449,7 @@ def test_model_layout_is_contiguous_regardless_of_saved_args(target_size):
 
 
 @pytest.mark.parametrize("source_size,target_size", [(None, 2), (2, None), (2, 4)])
-@pytest.mark.parametrize("component", ["routed", "shared"])
+@pytest.mark.parametrize("component", ["routed", "shared", "dense"])
 def test_optimizer_layout_switch_requires_weights_only_load(source_size, target_size, component):
     source = {component: source_size}
     target = {component: target_size}
