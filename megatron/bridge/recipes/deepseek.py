@@ -10,11 +10,11 @@ with a 32000-token NullTokenizer, not the pretrained checkpoint's vocabulary. Mo
 weights are not downloaded. Constructing a recipe reads the Hugging Face model config of
 deepseek-ai/DeepSeek-V3 (or its cached copy).
 
-MLM's scripts/run_recipe.py does not yet select the text forward step for these
-configs by default, so name it explicitly. On each of the 128 nodes, for example:
+MLM's examples/bridge/recipes/run_recipe.py does not yet select the text forward step for
+these configs by default, so name it explicitly. On each of the 128 nodes, for example:
 
     python -m torch.distributed.run --nnodes=128 --nproc-per-node=8 --node-rank=<rank> \\
-        --master-addr=<first node> --master-port=<port> scripts/run_recipe.py \\
+        --master-addr=<first node> --master-port=<port> examples/bridge/recipes/run_recipe.py \\
         --recipe megatron.bridge.recipes.deepseek:deepseek_v3_pretrain_1024gpu_h100_bf16_config \\
         --forward-step megatron.training.forward_steps.llm_step:forward_step
 
