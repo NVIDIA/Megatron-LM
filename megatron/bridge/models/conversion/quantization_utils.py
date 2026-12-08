@@ -352,7 +352,7 @@ def dequantize_mxfp4(
     scales: torch.Tensor,
     *,
     dtype: torch.dtype = torch.bfloat16,
-    rows_per_chunk: int = 32768 * 1024,
+    rows_per_chunk: int = 256 * 1024,
 ) -> torch.Tensor:
     """Dequantize GPT-OSS MXFP4 block/scales tensors.
 
@@ -369,8 +369,9 @@ def dequantize_mxfp4(
         Dequantized tensor with shape ``(*prefix, groups * bytes_per_group * 2)``.
     """
     assert blocks.shape[:-1] == scales.shape, f"{blocks.shape=} does not match {scales.shape=}"
-    scales = scales.to(torch.int32) - 127
     lut = torch.tensor(_FP4_E2M1_TABLE_VALUES, dtype=dtype, device=blocks.device)
+    codes = torch.arange(256, device=blocks.device)
+    pairs = torch.stack((lut[codes & 0x0F], lut[codes >> 4]), dim=-1)
 
     *prefix_shape, G, B = blocks.shape
     rows_total = math.prod(prefix_shape) * G
@@ -384,17 +385,11 @@ def dequantize_mxfp4(
         r1 = min(r0 + rows_per_chunk, rows_total)
 
         blk = blocks[r0:r1]
-        exp = scales[r0:r1]
-
-        idx_lo = (blk & 0x0F).to(torch.long)
-        idx_hi = (blk >> 4).to(torch.long)
-
+        exp = scales[r0:r1].to(torch.int32) - 127
         sub = out[r0:r1]
-        sub[:, 0::2] = lut[idx_lo]
-        sub[:, 1::2] = lut[idx_hi]
-
+        # A packed byte selects both adjacent BF16/FP values in one lookup.
+        torch.index_select(pairs, 0, blk.reshape(-1).int(), out=sub.view(-1, 2))
         torch.ldexp(sub, exp, out=sub)
-        del idx_lo, idx_hi, blk, exp
 
     return out.reshape(*prefix_shape, G, B * 2).view(*prefix_shape, G * B * 2)
 

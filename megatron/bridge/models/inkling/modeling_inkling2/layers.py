@@ -169,6 +169,29 @@ class Inkling2AttentionLayer(_Inkling2HybridLayer):
 class Inkling2MoELayer(_Inkling2HybridLayer):
     """MoE layer of an Inkling2 decoder block (Hybrid symbol ``E``)."""
 
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+    ) -> float:
+        """Include the output short convolution after the inherited expert work."""
+        flops = super().estimate_flops(
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+            include_backward=include_backward,
+            forward_grad_enabled=forward_grad_enabled,
+        )
+        convolution = (
+            2
+            * total_real_tokens_in_batch
+            * self.config.hidden_size
+            * self.config.inkling2_sconv_kernel_size
+        )
+        return flops + (3 if include_backward else 1) * convolution
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         config = self.config
