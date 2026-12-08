@@ -263,6 +263,16 @@ class NGramEmbedding(MegatronModule):
             if config.ple_freeze_ngram_embeddings:
                 self.ngram_embedding.weight.requires_grad_(False)
 
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Integer hashing and table lookups have no projection FLOPs."""
+        return 0.0
+
     def compute_ngram_ids(self, token_ids: Tensor, cu_seqlens: Optional[Tensor] = None) -> Tensor:
         """Hashed table rows for every token and head.
 
@@ -376,6 +386,31 @@ class PerLayerEmbedding(MegatronModule):
         self._ngram_ids: Optional[Tensor] = None
         self._position_in_segment: Optional[Tensor] = None
         self._position_in_sequence: Optional[Tensor] = None
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Count key/value projections, the gate dot product and depthwise convolution.
+
+        Frozen embeddings need no input-gradient matmul for the two projections;
+        their weight gradients and the rest of the PLE backward still run.
+        Hashing, lookups, normalization and pointwise activation are excluded.
+        """
+        width = self.n * self.hidden_size
+        projections = self.embed_dim * (width + self.hidden_size)
+        other = width * (self.conv_kernel_size + 1)
+        projection_factor = 1
+        if include_backward:
+            projection_factor += 1 + int(not self.config.ple_freeze_ngram_embeddings)
+        return (
+            2
+            * total_real_tokens_in_batch
+            * (projection_factor * projections + (3 if include_backward else 1) * other)
+        )
 
     # ------------------------------------------------------------------ inputs
     def prepare(self, token_ids: Tensor, cu_seqlens: Optional[Tensor] = None) -> None:
