@@ -107,6 +107,39 @@ class TestIntegrity:
             with pytest.raises(CheckpointingException):
                 verify_integrity_manifest(ckpt_dir)
 
+    def test_distributed_save_and_verify_cover_all_files(
+        self, init_model_parallel, tmp_path_dist_ckpt
+    ):
+        # Hashing is split round-robin across ranks: use more files than ranks so every rank
+        # (not just rank 0) owns some, and corrupt the last one, which lands on a non-zero rank.
+        world_size = torch.distributed.get_world_size()
+        names = [f"file_{i:03d}.bin" for i in range(2 * world_size + 1)]
+        with TempNamedDir(
+            tmp_path_dist_ckpt / 'test_distributed_integrity_multi_file', sync=True
+        ) as ckpt_dir:
+            if torch.distributed.get_rank() == 0:
+                for name in names:
+                    Path(ckpt_dir / name).write_bytes(name.encode())
+            torch.distributed.barrier()
+
+            validation.save_integrity_manifest_distributed(ckpt_dir)
+            torch.distributed.barrier()
+
+            with open(Path(ckpt_dir / "integrity.json")) as f:
+                files = json.load(f)["files"]
+            assert sorted(files) == names
+            assert files[names[-1]] == validation._compute_file_hash(str(ckpt_dir / names[-1]))
+
+            verify_integrity_manifest(ckpt_dir)
+            torch.distributed.barrier()
+
+            if torch.distributed.get_rank() == 0:
+                Path(ckpt_dir / names[-1]).write_bytes(b"corrupted")
+            torch.distributed.barrier()
+
+            with pytest.raises(CheckpointingException, match=names[-1]):
+                verify_integrity_manifest(ckpt_dir)
+
     @pytest.mark.parametrize(
         "manifest_content",
         [
@@ -152,7 +185,7 @@ class TestIntegrity:
             def _raise_runtime_error(file_path):
                 raise RuntimeError("simulated hashing failure")
 
-            # Only rank 0 reads the manifest and hashes files, so the patch matters there.
+            # Hashing is split across ranks, so the patch applies on every rank.
             monkeypatch.setattr(validation, "_compute_file_hash", _raise_runtime_error)
 
             with pytest.raises(CheckpointingException, match="simulated hashing failure"):
