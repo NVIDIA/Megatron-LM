@@ -843,6 +843,7 @@ def test_chunk_gated_delta_product_varlen_is_pinned(monkeypatch):
     _assert_pinned(*(tuners[1:] if chunk_h.IS_NVIDIA_BLACKWELL else tuners))
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.single_rank
 def test_gdp_inter_chunk_launch_config(monkeypatch):
     """A Blackwell launch takes four warps up to 288 programs, to the bits of two warps."""
@@ -850,7 +851,7 @@ def test_gdp_inter_chunk_launch_config(monkeypatch):
 
     def config(sequences, key_dim=128, dtype=torch.bfloat16):
         chosen = chunk_h._launch_config(sequences, 12, 48, key_dim, dtype)
-        return chosen['BV'], chosen['num_warps']
+        return chosen["BV"], chosen["num_warps"]
 
     four_warps = chunk_h._FOUR_WARPS
     monkeypatch.setattr(chunk_h, "_FOUR_WARPS", True)

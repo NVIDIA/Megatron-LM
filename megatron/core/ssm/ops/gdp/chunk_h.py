@@ -43,8 +43,8 @@ def _launch_config(sequences: int, heads: int, value_dim: int, key_dim: int, key
     if _FOUR_WARPS and key_dim in (64, 128, 192, 256) and key_dtype == torch.bfloat16:
         for BV in (16, 32):
             if sequences * heads * ((value_dim + BV - 1) // BV) <= 288:
-                return {'BV': BV, 'num_warps': 4, 'num_stages': 3}
-    return {'BV': 32, 'num_warps': 2, 'num_stages': 2}
+                return {"BV": BV, "num_warps": 4, "num_stages": 3}
+    return {"BV": 32, "num_warps": 2, "num_stages": 2}
 
 
 _with_flags = triton.heuristics(
