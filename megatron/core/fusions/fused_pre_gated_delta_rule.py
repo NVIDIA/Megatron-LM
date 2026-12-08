@@ -1566,6 +1566,10 @@ class FusedPreGatedDeltaRuleFunction(torch.autograd.Function):
     ):
         """Run the fused pre-GDR forward path and stash tensors for backward."""
 
+        # The beta/alpha backward kernel uses the input strides for its output,
+        # which is allocated by empty_like. Make sliced inputs dense so those
+        # layouts agree; contiguous projections retain their existing storage.
+        qkvzba = qkvzba.contiguous()
         ctx.num_key_heads = num_key_heads
         ctx.num_value_heads = num_value_heads
         ctx.key_head_dim = key_head_dim

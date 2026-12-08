@@ -529,12 +529,26 @@ class TestFusedPreGatedDeltaRule:
         )
 
     @pytest.mark.parametrize(
-        "num_key_heads,num_value_heads,head_dim,batch,seq_len",
-        [(4, 8, 64, 2, 32), (2, 6, 128, 1, 32), (2, 6, 128, 2, 32), (2, 6, 128, 1, 1)],
-        ids=["aligned", "unaligned", "unaligned-batch2", "unaligned-single-token"],
+        "num_key_heads,num_value_heads,head_dim,batch,seq_len,channel_padding",
+        [
+            (4, 8, 64, 2, 32, 0),
+            (2, 6, 128, 1, 32, 0),
+            (2, 6, 128, 2, 32, 0),
+            (2, 6, 128, 1, 1, 0),
+            (4, 8, 64, 2, 32, 4),
+            (2, 6, 128, 1, 32, 4),
+        ],
+        ids=[
+            "aligned",
+            "unaligned",
+            "unaligned-batch2",
+            "unaligned-single-token",
+            "aligned-channel-slice",
+            "unaligned-channel-slice",
+        ],
     )
     def test_fused_and_unfused_pre_gated_delta_rule_backward_match(
-        self, num_key_heads, num_value_heads, head_dim, batch, seq_len
+        self, num_key_heads, num_value_heads, head_dim, batch, seq_len, channel_padding
     ):
         # Two key heads and six value heads give projection width 2060: its
         # convolution slice is aligned in size, but its batch/token strides are not.
@@ -562,7 +576,13 @@ class TestFusedPreGatedDeltaRule:
             dtype=torch.bfloat16,
         )
         qkvzba_unfused = qkvzba.detach().clone().requires_grad_(True)
-        qkvzba_fused = qkvzba.detach().clone().requires_grad_(True)
+        if channel_padding:
+            # Keep the wider row stride: cloning this view would hide the bug.
+            qkvzba_fused = F.pad(qkvzba, (0, channel_padding))[..., : qkvzba.shape[-1]]
+            qkvzba_fused = qkvzba_fused.detach().requires_grad_(True)
+            assert not qkvzba_fused.is_contiguous()
+        else:
+            qkvzba_fused = qkvzba.detach().clone().requires_grad_(True)
 
         reference_gdn.zero_grad(set_to_none=True)
         fused_gdn.zero_grad(set_to_none=True)
