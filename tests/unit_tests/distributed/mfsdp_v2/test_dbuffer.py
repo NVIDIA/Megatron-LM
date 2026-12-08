@@ -1231,7 +1231,8 @@ def test_sharded_allgather_into_existing_buffer_with_tensor_atomic(
     _assert_dbuffer_local_tensors_close(destination, tensors)
 
 
-def test_allgather_into_symmetric_view_keeps_surrounding_data(distributed_setup):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_allgather_into_symmetric_view_keeps_surrounding_data(distributed_setup, dtype):
     """Uneven shards gather into a DBuffer whose local buffer is a view inside a larger
     symmetric tensor, and nowhere else."""
     if distributed_setup.world_size < 2:
@@ -1240,7 +1241,7 @@ def test_allgather_into_symmetric_view_keeps_surrounding_data(distributed_setup)
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     _init_symmetric_memory(distributed_setup, mesh)
-    tensors = _same_tensors_on_all_ranks(device)
+    tensors = [tensor.to(dtype) for tensor in _same_tensors_on_all_ranks(device)]
     layout = _row_atomic_layout(tensors, mesh, ShardLayout.UNPADDED)
     assert not layout.has_equal_shard_sizes
     sharded_buffer = DBuffer.distribute_tensors(tensors, mesh, [RowAtomic()], layout=layout)
