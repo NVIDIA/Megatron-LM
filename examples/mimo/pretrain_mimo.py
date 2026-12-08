@@ -104,6 +104,7 @@ def main() -> None:
     provider = resolve_provider(args)
 
     prefetch_loader = None
+    training_stream = None
     initialize_distributed()
     # The grid/rank-layout args model a single encoder region; the builder itself is
     # generic over any number of encoder grids in the topology.
@@ -156,6 +157,12 @@ def main() -> None:
             depth=args.mimo_encoder_prefetch_depth,
             debug=args.mimo_encoder_prefetch_debug,
         )
+        if args.mimo_encoder_prefetch_prioritize_training_stream:
+            # Everything this thread launched so far is on the default stream.
+            torch.cuda.synchronize()
+            nonlocal training_stream
+            training_stream = torch.cuda.Stream(priority=-1)
+            torch.cuda.set_stream(training_stream)
         if args.mimo_encoder_prefetch_stream_timer:
             # The consumer stream waits on each feature-ready event before use.
             # Do not make interval logging drain unrelated future image encodes.
