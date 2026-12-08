@@ -266,6 +266,11 @@ class NGramEmbedding(MegatronModule):
             if config.ple_freeze_ngram_embeddings:
                 self.ngram_embedding.weight.requires_grad_(False)
 
+    @property
+    def weight(self) -> Tensor:
+        """Expose the local backing weight for device selection during HF buffer import."""
+        return self.ngram_embedding.weight
+
     def compute_ngram_ids(self, token_ids: Tensor, cu_seqlens: Optional[Tensor] = None) -> Tensor:
         """Hashed table rows for every token and head.
 

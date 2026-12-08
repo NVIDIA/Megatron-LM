@@ -22,6 +22,8 @@ from dataclasses import fields
 from functools import partial
 from typing import TYPE_CHECKING
 
+import torch
+
 from megatron.bridge.models.qwen.modeling_qwen4_exp.gated_residual import (
     GatedResidualHyperConnection,
     GatedResidualOutputMixer,
@@ -49,12 +51,28 @@ from megatron.core.models.hybrid.hybrid_block import HybridStackSubmodules
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
 from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
 
 if TYPE_CHECKING:
     from megatron.bridge.models.qwen.qwen4_exp_config import Qwen4ExpTransformerConfig
+
+
+class Qwen4ExpSharedExpertMLP(SharedExpertMLP):
+    """Expose the shared gate's initializer to MFSDPv2 meta materialization."""
+
+    @torch.no_grad()
+    def reset_parameters(self):
+        if self.use_shared_expert_gate and self.config.perform_initialization:
+            # Core initializes this gate at the default dtype on CPU before
+            # casting it to params_dtype. Its FC projections reset independently.
+            gate = torch.empty(
+                self.gate_weight.shape, dtype=torch.get_default_dtype(), device="cpu"
+            )
+            self.config.init_method(gate)
+            self.gate_weight.copy_(gate)
 
 
 def get_qwen4_exp_block_spec(
@@ -136,6 +154,14 @@ def get_qwen4_exp_block_spec(
             mlp_submodules = sub.mlp.keywords.get("submodules")
         if mlp_submodules is not None and hasattr(mlp_submodules, "linear_fc1"):
             mlp_submodules.linear_fc1 = backend.column_parallel_linear()
+        elif (
+            getattr(config, "qwen4_long_context", False)
+            and getattr(mlp_submodules, "shared_experts", None) is not None
+            and not config.use_grouped_gemm_for_shared_expert
+        ):
+            mlp_submodules.shared_experts = partial(
+                Qwen4ExpSharedExpertMLP, **mlp_submodules.shared_experts.keywords
+            )
 
     return TransformerBlockSubmodules(layer_specs=layer_specs, layer_norm=GatedResidualOutputMixer)
 

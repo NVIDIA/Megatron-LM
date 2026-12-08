@@ -24,6 +24,7 @@ class Qwen4ExpContextParallelTransformerConfig(Qwen4ExpTransformerConfig):
 class Qwen4ExpContextParallelVLModelConfig(Qwen4ExpVLModelConfig):
     """Released VLM architecture with static headwise CP and expert-parallel PLE."""
 
+    builder = "megatron.bridge.models.qwen.modeling_qwen4_exp.sft_builder.Qwen4ExpSFTBuilder"
     transformer_config_class = Qwen4ExpContextParallelTransformerConfig
 
     @classmethod
@@ -40,6 +41,7 @@ class Qwen4ExpContextParallelVLModelConfig(Qwen4ExpVLModelConfig):
             raise TypeError("A Qwen4-Exp vision-language checkpoint is required.")
         data = config.as_dict()
         data["_target_"] = f"{cls.__module__}.{cls.__name__}"
+        data["_builder_"] = cls.builder
         nested = cls.transformer_config_class
         data["transformer"]["_target_"] = f"{nested.__module__}.{nested.__name__}"
         model = cls.from_dict(data)

@@ -4,19 +4,20 @@
 
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
+from megatron.bridge.models.qwen.modeling_qwen4_exp import vl_model
 from megatron.bridge.models.qwen.modeling_qwen4_exp.context_parallel import ContextParallelLayout
 from megatron.bridge.models.qwen.modeling_qwen4_exp.cp_config import (
     Qwen4ExpContextParallelVLModelConfig,
 )
 from megatron.bridge.models.qwen.qwen4_exp_bridge import Qwen4ExpBridge
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
-from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -62,25 +63,20 @@ def _build(hf, groups, seed, *, init_on_meta=False):
     cfg.gradient_accumulation_fusion = False
     cfg.moe_aux_loss_coeff = 0.0
     cfg.moe_grouped_gemm = True
-    model = cfg.get_builder_cls()(cfg).build_model(pg_collection=groups)
-    if not init_on_meta:
-        model = model.cuda()
-    for name, buf in model.named_buffers():
-        if name.endswith("ngram_embedding.weight"):
-            # Every owner has different rows, including across a strict restart.
-            buf.fill_((groups.ep.rank() + 1) * 0.03125)
-    wrapped = FullyShardedDataParallelV2(
-        config=cfg.transformer,
+    (wrapped,) = cfg.get_builder_cls()(cfg).build_distributed_models(
+        pg_collection=groups,
         ddp_config=DistributedDataParallelConfig(
             use_megatron_fsdp=True,
             megatron_fsdp_version=2,
             data_parallel_sharding_strategy="optim_grads_params",
             fsdp_all_gather_in_start_param_sync=False,
         ),
-        module=model,
-        pg_collection=groups,
-        device=torch.device("cuda", torch.cuda.current_device()),
+        use_megatron_fsdp=True,
     )
+    for name, buf in wrapped.named_buffers():
+        if name.endswith("ngram_embedding.weight"):
+            # Every owner has different rows, including across a strict restart.
+            buf.fill_((groups.ep.rank() + 1) * 0.03125)
     optim = get_megatron_optimizer(
         OptimizerConfig(
             lr=1e-3,
@@ -145,8 +141,21 @@ def _step(model, optim, groups, hf):
         image_grid_thw=ids.new_tensor([[1, 2, 2]]),
     )
     layout = ContextParallelLayout.from_global(256, cu, groups.cp, ids.device)
-    with torch.no_grad():
-        logits = layout.gather(model(**common).transpose(0, 1)).cpu()
+    logits = None
+    supervised_loss = vl_model._supervised_token_loss
+
+    def capture_logits(**kwargs):
+        # Inspect every position on the same forward that computes the supervised
+        # loss, while the head's unsharded weights are still available.
+        nonlocal logits
+        with torch.no_grad():
+            projected, _ = kwargs["output_layer"](
+                kwargs["hidden_states"],
+                weight=kwargs["output_weight"],
+                runtime_gather_output=kwargs["runtime_gather_output"],
+            )
+            logits = layout.gather(kwargs["scale_logits"](projected)).cpu()
+        return supervised_loss(**kwargs)
 
     def forward():
         losses, local_mask = model(**common, labels=labels, loss_mask=mask)
@@ -154,7 +163,9 @@ def _step(model, optim, groups, hf):
 
     model.zero_grad_buffer()
     optim.zero_grad()
-    (loss,) = run_forward_backward_on_microbatches(model, forward)
+    with patch.object(vl_model, "_supervised_token_loss", capture_logits):
+        (loss,) = run_forward_backward_on_microbatches(model, forward)
+    assert logits is not None
     dist.all_reduce(loss)
     grads = {
         name: value.grad.to_local().float().cpu().clone()

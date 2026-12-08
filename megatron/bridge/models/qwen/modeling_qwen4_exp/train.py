@@ -34,6 +34,13 @@ def _source_options(parser):
     return parser
 
 
+def _set_sft_schedule_horizon(args):
+    # The shipped train launcher stops at step 3 and resumes for step 4.
+    # Derive both phases' optimizer schedules from the complete run.
+    if args.max_steps is None and args.lr_decay_iters is None:
+        args.max_steps = max(4, args.train_iters)
+
+
 def build_run(*, prepare=False):
     # Resolve the release first. The legacy checkpoint reader needs architecture
     # fields on the registered CLI namespace, even with a native model builder.
@@ -95,6 +102,8 @@ def build_run(*, prepare=False):
         return parser
 
     args = parse_and_validate_args(extra_args_provider=options)
+    if not prepare:
+        _set_sft_schedule_horizon(args)
     if (
         args.micro_batch_size != 1
         or args.tensor_model_parallel_size != 1
