@@ -28,7 +28,7 @@ from . import layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
-from .uneven_all_gather import uneven_all_gather
+from .uneven_all_gather import symmetric_all_gather, uneven_all_gather
 
 
 @dataclasses.dataclass(frozen=True)
@@ -560,13 +560,14 @@ class DBuffer:
                 dist.all_gather_into_tensor(
                     output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
                 )
-            else:
+            elif not symmetric_all_gather(
+                inp.local_buffer, out.local_buffer, inp.offset - out.offset, group
+            ):
                 uneven_all_gather(
                     inp.local_buffer,
                     out.local_buffer,
-                    inp.offset - out.offset,
+                    self._peer_chunks(view, input_placements, axis),
                     group,
-                    lambda: self._peer_chunks(view, input_placements, axis),
                 )
             inp = view
         return out
