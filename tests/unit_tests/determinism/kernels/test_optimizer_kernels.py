@@ -51,6 +51,7 @@ class TestGradNormAndClip:
 
     @pytest.mark.parametrize("bf16", [False, True])
     @pytest.mark.parametrize("expert", [False, True])
+    @pytest.mark.single_rank
     def test_param_norm_uses_model_precision(self, run_config, bf16, expert):
         """Config-owned precision selects the same weights as the legacy norm path."""
         from megatron.training.utils import common_utils
@@ -105,6 +106,7 @@ class TestGradNormAndClip:
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.single_rank
 def test_tensor_metric_l2_replays(monkeypatch, dtype):
     """Replay TE's per-tensor norm outputs through the actual batched metric path."""
     if _fused_l2_norm_impl() is None:
@@ -131,6 +133,7 @@ def test_tensor_metric_l2_replays(monkeypatch, dtype):
 
 
 @pytest.mark.parametrize("rmsnorm_weight_decay_mult", [None, 0.0, 0.5, 1.0])
+@pytest.mark.single_rank
 def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
     """Replay params and moments with actual RMSNorm grouping and scheduled weight decay."""
     seeded()
@@ -202,6 +205,7 @@ def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
 
 
 @pytest.mark.parametrize("gradient_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.single_rank
 def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
     """Replay both owners, mixed dtypes and a skipped update with transfer overlap."""
     seeded()
@@ -249,6 +253,7 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
 
 
 @pytest.mark.parametrize("non_owner_has_main_param", [False, True])
+@pytest.mark.single_rank
 def test_sharded_param_norm_owner_selection_replays(non_owner_has_main_param):
     """Stale BF16 replicas must not change a norm sourced from owner FP32 masters."""
     owner = torch.nn.Parameter(torch.ones(257, device="cuda", dtype=torch.bfloat16))
@@ -283,6 +288,7 @@ def test_sharded_param_norm_owner_selection_replays(non_owner_has_main_param):
 
 
 @pytest.mark.parametrize("end_in_padding", [False, True], ids=["ends_in_row", "ends_in_padding"])
+@pytest.mark.single_rank
 def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     """The post-step input-embedding floor is bit-exact on a shard that splits rows.
 

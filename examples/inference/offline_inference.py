@@ -59,7 +59,6 @@ def add_offline_inference_args(parser: ArgumentParser) -> ArgumentParser:
     parser = add_inference_args(parser)
     group = parser.add_argument_group(title='Offline inference (high-level API)')
     group.add_argument("--use-coordinator", action="store_true", default=False)
-    group.add_argument("--coordinator-host", type=str, default=None)
     group.add_argument("--coordinator-port", type=int, default=None)
     group.add_argument(
         "--async-mode",
