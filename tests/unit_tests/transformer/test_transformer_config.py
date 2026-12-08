@@ -404,6 +404,31 @@ def test_scheduled_tensor_release_rejects_ncclep_zero_copy():
         _make_scheduled_release_config(moe_ncclep_zero_copy=True)
 
 
+def test_ep_overlap_unpaired_layer_post_process_requires_ep_overlap():
+    with pytest.raises(AssertionError, match="overlap_moe_expert_parallel_comm must be enabled"):
+        _make_overlap_config(
+            None,
+            overlap_moe_expert_parallel_comm=False,
+            ep_overlap_unpaired_layer_post_process=True,
+        )
+
+
+def test_ep_overlap_unpaired_layer_post_process_accepts_eager_ep_overlap():
+    config = _make_overlap_config(None, ep_overlap_unpaired_layer_post_process=True)
+
+    assert config.ep_overlap_unpaired_layer_post_process
+
+
+def test_ep_overlap_unpaired_layer_post_process_rejects_te_cuda_graphs():
+    # TE partial CUDA graphs capture the layers in the paired 1F1B order; the flag reorders
+    # the unpaired layers, so a graph replay could reuse an input buffer still in use.
+    # EP overlap only admits TE graphs that leave the MoE/MLP part eager, so capture attention.
+    te_graph = dict(cuda_graph_impl="transformer_engine", cuda_graph_modules=["attn"])
+    assert _make_overlap_config(None, **te_graph)
+    with pytest.raises(AssertionError, match="not supported with cuda_graph_impl"):
+        _make_overlap_config(None, **te_graph, ep_overlap_unpaired_layer_post_process=True)
+
+
 def test_batch_invariant_backend_rejects_unknown_value_at_construction():
     # Programmatic construction bypasses argparse's Literal choices, so
     # __post_init__ must catch typos before model init.

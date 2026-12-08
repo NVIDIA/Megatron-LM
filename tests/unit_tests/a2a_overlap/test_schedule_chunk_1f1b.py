@@ -1,17 +1,22 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import gc
+from unittest import mock
 
 import pytest
 import torch
 
-from megatron.core.models.common.model_chunk_schedule_plan import TransformerModelChunkSchedulePlan
+from megatron.core.models.common.model_chunk_schedule_plan import (
+    TransformerLayerSchedulePlan,
+    TransformerModelChunkSchedulePlan,
+)
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_decoder_block_spec,
     get_gpt_mtp_block_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.pipeline_parallel.utils import get_comm_stream, get_comp_stream, set_streams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import float16_to_fp32
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
@@ -77,6 +82,7 @@ def build_model(config, use_padding_mask=False, use_mtp_input_mask=False, post_p
         pre_process=True,
         post_process=post_process,
         max_sequence_length=max_seq_len,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     f_schedule_plan = gpt_model.build_schedule_plan(**data)
     return gpt_model, f_schedule_plan, data
@@ -127,6 +133,7 @@ def run_two_chunk_parity(
     late_pp_recv_events=None,
     late_pp_recv_sleep_cycles=20_000_000,
     post_process=True,
+    chunk_kwargs=None,
 ):
     """Assert the a2a overlap schedule and the reference forward give the same grads.
 
@@ -143,7 +150,8 @@ def run_two_chunk_parity(
     ``pre_backward`` hook that makes the current stream wait for it. The stream each hook
     ran on is appended to the list, and with ``late_pp_recv_events`` (a list) a timing event
     recorded when each gradient becomes ready. ``post_process=False`` builds stages without
-    the output layer, like every pipeline stage but the last.
+    the output layer, like every pipeline stage but the last. ``chunk_kwargs`` (a list with
+    one dict per chunk) adds config kwargs to one chunk only, e.g. its ``moe_layer_freq``.
     """
     assert len(layers) == 2, "the 1F1B pattern below is written for exactly two chunks"
 
@@ -153,10 +161,13 @@ def run_two_chunk_parity(
     datas = []
 
     with deterministic_mode():
-        for layer_num in layers:
+        for chunk_idx, layer_num in enumerate(layers):
             output_tensors = []
             # build config
-            config = get_test_config(num_layers=layer_num, extra_kwargs=extra_kwargs)
+            config = get_test_config(
+                num_layers=layer_num,
+                extra_kwargs=_chunk_extra_kwargs(extra_kwargs, chunk_kwargs, chunk_idx),
+            )
             # build model
             gpt_model, schedule_plan, data = build_model(
                 config,
@@ -245,7 +256,14 @@ def run_two_chunk_parity(
         torch.cuda.empty_cache()
 
 
-def capture_overlap_grads(layers, extra_kwargs, use_mtp_input_mask=False):
+def _chunk_extra_kwargs(extra_kwargs, chunk_kwargs, chunk_idx):
+    """Config kwargs of one chunk: the shared ones plus ``chunk_kwargs[chunk_idx]``."""
+    if chunk_kwargs is None:
+        return extra_kwargs
+    return {**extra_kwargs, **chunk_kwargs[chunk_idx]}
+
+
+def capture_overlap_grads(layers, extra_kwargs, use_mtp_input_mask=False, chunk_kwargs=None):
     """Run the two-chunk 1F1B overlap pattern once; return one grad dict per chunk.
 
     Unlike ``run_two_chunk_parity`` this does not involve ``GPTModel.forward`` at all, so
@@ -257,8 +275,11 @@ def capture_overlap_grads(layers, extra_kwargs, use_mtp_input_mask=False):
     """
     with deterministic_mode():
         gpt_models, schedule_plans, datas = [], [], []
-        for layer_num in layers:
-            config = get_test_config(num_layers=layer_num, extra_kwargs=extra_kwargs)
+        for chunk_idx, layer_num in enumerate(layers):
+            config = get_test_config(
+                num_layers=layer_num,
+                extra_kwargs=_chunk_extra_kwargs(extra_kwargs, chunk_kwargs, chunk_idx),
+            )
             gpt_model, schedule_plan, data = build_model(
                 config, use_mtp_input_mask=use_mtp_input_mask
             )
@@ -714,6 +735,154 @@ class TestA2AOverlap(_A2AOverlapTestBase):
         # Negative: the paired forward pre-dispatch finished before the gradient arrived.
         fwd_after_recv_ms = recv_done[0].elapsed_time(fwd_done[0])
         assert fwd_after_recv_ms < 0, fwd_after_recv_ms
+
+    @staticmethod
+    def _check_unpaired_layer_post_process(layers, extra_kwargs, expected_fill, chunk_kwargs=None):
+        """Run the two-chunk 1F1B pattern with ep_overlap_unpaired_layer_post_process.
+
+        ``expected_fill`` is ``(direction, layer_number)`` of the layer whose comm window
+        must hold the post-process (``"f"``: a forward-only layer, ``"b"``: a backward-only
+        layer), or None if no layer may get it (the usual order is kept).
+
+        Checks that:
+        - the post-process runs in exactly that layer, after its dispatch forward
+          (forward-only layer) or its combine backward (backward-only layer), and before
+          its MLP starts, so it overlaps with the EP communication in flight;
+        - grads match the GPTModel.forward reference (layer parameters);
+        - all grads, the output layer and embedding included, are bit-identical to the
+          same schedule with the flag off.
+        """
+        on_kwargs = {**extra_kwargs, "ep_overlap_unpaired_layer_post_process": True}
+        off_kwargs = {**extra_kwargs, "ep_overlap_unpaired_layer_post_process": False}
+
+        layer_run = TransformerLayerSchedulePlan.run
+        fills = []
+
+        def spy_run(f_layer, b_layer, *args, fill_comm_window=None, **kwargs):
+            if fill_comm_window is None:
+                return layer_run(f_layer, b_layer, *args, **kwargs)
+            layer = f_layer if f_layer is not None else b_layer
+            log = []
+
+            def record(name, fn):
+                def wrapped(*a, **k):
+                    log.append(name)
+                    return fn(*a, **k)
+
+                return wrapped
+
+            if f_layer is not None:
+                spied = [(layer.moe_dispatch, "forward", "comm"), (layer.mlp, "forward", "mlp")]
+            else:
+                spied = [(layer.moe_combine, "backward", "comm"), (layer.mlp, "backward", "mlp")]
+            for node, method, name in spied:
+                setattr(node, method, record(name, getattr(node, method)))
+
+            def fill():
+                log.append("fill")
+                fill_comm_window()
+
+            try:
+                return layer_run(f_layer, b_layer, *args, fill_comm_window=fill, **kwargs)
+            finally:
+                for node, method, _ in spied:
+                    delattr(node, method)
+                direction = "f" if f_layer is not None else "b"
+                fills.append((direction, layer.layer.layer_number, layer.has_ep_comm(), log))
+
+        with mock.patch.object(TransformerLayerSchedulePlan, "run", staticmethod(spy_run)):
+            run_two_chunk_parity(layers, on_kwargs, chunk_kwargs=chunk_kwargs)
+            assert len(fills) == (1 if expected_fill is not None else 0), fills
+            if expected_fill is not None:
+                direction, layer_number, has_ep_comm, log = fills[0]
+                assert (direction, layer_number) == expected_fill, fills
+                assert has_ep_comm, fills
+                # The comm node runs once, then the fill, then the MLP of the same layer.
+                assert log == ["comm", "fill", "mlp"], log
+            on = capture_overlap_grads(layers, on_kwargs, chunk_kwargs=chunk_kwargs)
+        off = capture_overlap_grads(layers, off_kwargs, chunk_kwargs=chunk_kwargs)
+
+        for i in range(len(on)):
+            for name in ("output_layer.weight", "embedding.word_embeddings.weight"):
+                assert on[i].get(name) is not None, f"chunk {i}: {name} grad not captured"
+            comp_res = compare_captures(off[i], on[i], True, False)
+            assert comp_res[0], f"[rank {torch.distributed.get_rank()}] chunk {i}: {comp_res[1]}"
+
+    @pytest.mark.parametrize("mtp_layers", [0, 1])
+    @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
+    @pytest.mark.parametrize("layers", [[2, 1], [1, 2], [3, 1], [1, 3], [1, 1]])
+    def test_1f1b_schedule_model_chunk_unpaired_layer_post_process(
+        self, mtp_layers, dispatcher_type, flex_backend, layers
+    ):
+        """Filling an unpaired layer's comm window with the other microbatch's post-process
+        reorders the schedule only.
+
+        Chunk 0 runs backward and chunk 1 forward in the overlapped step; both have the
+        post-process. [2, 1]-style chunks make the forward chunk shorter, so its output-layer
+        forward moves into the first unpaired backward layer (the highest unpaired index, as
+        backward runs in reverse); [1, 2]-style chunks defer the backward chunk's
+        output-layer backward into the first forward layer, which runs before the paired
+        ones. Equal layer counts have no unpaired layer.
+        """
+        extra_kwargs = {"overlap_moe_expert_parallel_comm": True}
+        apply_flex_backend_kwargs(extra_kwargs, dispatcher_type, flex_backend)
+        if mtp_layers > 0:
+            extra_kwargs["mtp_num_layers"] = mtp_layers
+            extra_kwargs["mtp_loss_scaling_factor"] = 1.1
+        b_layers, f_layers = layers
+        if f_layers > b_layers:
+            expected_fill = ("f", 1)
+        elif b_layers > f_layers:
+            expected_fill = ("b", b_layers - f_layers)
+        else:
+            expected_fill = None
+        self._check_unpaired_layer_post_process(layers, extra_kwargs, expected_fill)
+
+    @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
+    @pytest.mark.parametrize(
+        "layers,moe_layer_freqs,expected_fill",
+        [
+            # Backward chunk MoE, dense, MoE and a one-layer forward chunk: layer 3 is paired,
+            # layer 2 (dense) runs first unpaired but has no combine, so layer 1 gets the fill.
+            ([3, 1], [[1, 0, 1], [1]], ("b", 1)),
+            # Backward chunk dense, MoE, MoE: layer 2 runs first unpaired and gets the fill.
+            ([3, 1], [[0, 1, 1], [1]], ("b", 2)),
+            # The unpaired backward layers are dense: the usual order, no fill.
+            ([3, 1], [[0, 0, 1], [1]], None),
+            # Forward chunk dense, MoE, MoE: forward layers 1-2 run before the paired one,
+            # layer 1 is dense, so layer 2 gets the fill.
+            ([1, 3], [[1], [0, 1, 1]], ("f", 2)),
+            # The forward layers that can run unpaired first are dense: the usual order.
+            ([1, 3], [[1], [0, 0, 1]], None),
+        ],
+    )
+    def test_1f1b_schedule_model_chunk_unpaired_layer_post_process_mixed_dense_moe(
+        self, dispatcher_type, flex_backend, layers, moe_layer_freqs, expected_fill
+    ):
+        """The post-process goes to the first unpaired layer with real EP communication;
+        a dense layer (no-op dispatch/combine) is skipped, and with no such layer the usual
+        order is kept."""
+        extra_kwargs = {"overlap_moe_expert_parallel_comm": True}
+        apply_flex_backend_kwargs(extra_kwargs, dispatcher_type, flex_backend)
+        chunk_kwargs = [{"moe_layer_freq": freq} for freq in moe_layer_freqs]
+        self._check_unpaired_layer_post_process(
+            layers, extra_kwargs, expected_fill, chunk_kwargs=chunk_kwargs
+        )
+
+    @pytest.mark.parametrize("layers", [[2, 1], [1, 2]])
+    def test_1f1b_schedule_model_chunk_unpaired_layer_post_process_scheduled_tensor_release(
+        self, layers
+    ):
+        """The early post-process exports its input to the scheduled tensor release like the
+        usual one, so unequal chunks finalize the forward phase with no unconsumed binding."""
+        extra_kwargs = {
+            "overlap_moe_expert_parallel_comm": True,
+            "ep_overlap_use_scheduled_tensor_release": True,
+        }
+        apply_flex_backend_kwargs(extra_kwargs, "alltoall", None)
+        b_layers, f_layers = layers
+        expected_fill = ("f", 1) if f_layers > b_layers else ("b", b_layers - f_layers)
+        self._check_unpaired_layer_post_process(layers, extra_kwargs, expected_fill)
 
     @pytest.mark.skipif(not is_te_min_version("1.9.0.dev0"), reason="Requires TE >= 1.9.0.dev0")
     @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
