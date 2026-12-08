@@ -119,7 +119,7 @@ PARITY = [
     case("gpt_per_token_loss", Row(GPTModel, mtp=2, config=dict(calculate_per_token_loss=True))),
     # The entry of HybridModel and its MTP stacks.
     case("hybrid_mtp", Row(mtp=2)),
-    # Mamba at its fp32 tolerance: the convolution masks of a head and a dependent of 2 tokens.
+    # Mamba at its fp32 tolerance: the convolution redo for a head and a dependent of 2 tokens.
     case("mamba", Row(pattern="M-M-", config=MAMBA, tolerance=MAMBA_FP32)),
     # The casts between bf16 rows and fp32 scan steps; Mamba, attention and MTP on one plan.
     case("mamba_attn_mtp2_bf16", Row(pattern="M-*-", mtp=2, mode="bf16", config=MAMBA)),
@@ -226,7 +226,7 @@ REFUSALS = [
         NotImplementedError,
         "attention dropout of the core attention module",
     ),
-    # With this layout a stack without attention layers converts none, so no layer refuses it.
+    # With this layout a stack of Mamba and MLP layers converts none, so no layer refuses it.
     case(
         "linear_contiguous_cp2",
         Row(pattern="M-M-", cp=2, config=dict(MAMBA, linear_cp_layout="contiguous")),

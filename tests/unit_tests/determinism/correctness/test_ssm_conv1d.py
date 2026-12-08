@@ -196,7 +196,7 @@ class TestMambaMixerDeterminism:
         """
         if backend == "cudnn":
             if packed_layout == "shared_prefix":
-                pytest.skip("the cuDNN scan module refuses a shared-prefix pack")
+                pytest.skip("the mixer refuses a shared-prefix pack on the cuDNN scan module")
             reason = cudnn_mamba2_unsupported_reason(64, 128)
             if reason is not None:
                 pytest.skip(reason)

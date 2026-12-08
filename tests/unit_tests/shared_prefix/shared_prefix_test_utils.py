@@ -30,7 +30,7 @@ from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec, hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.ssm.gated_delta_product import HAVE_FLA, HAVE_FLA_GDP_CP
+from megatron.core.ssm.gated_delta_product import HAVE_FLA
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
@@ -90,7 +90,7 @@ def skip_unless_runnable(row: Row) -> None:
     if "M" in row.pattern:
         pytest.importorskip("mamba_ssm")
         pytest.importorskip("causal_conv1d")
-    if row.stack is gdp_stack_spec and not (HAVE_FLA and (row.cp == 1 or HAVE_FLA_GDP_CP)):
+    if row.stack is gdp_stack_spec and not HAVE_FLA:
         pytest.skip("needs the flash-linear-attention kernels of the gated delta product")
 
 
@@ -193,7 +193,7 @@ def model_parallel(row: Row):
 
 # The head of a dependent that reads its whole prompt but the halo.
 WHOLE = "whole"
-# The one batch of the parity table. A sequence is (prompt, completion tokens, head): the
+# The default batch of `build_batch`. A sequence is (prompt, completion tokens, head): the
 # prompt is an index into ``prompts`` (prompt lengths), and the head is the number of prompt
 # tokens the sequence reads from the first sequence of its prompt, None if it is stored whole.
 # The sequences are listed in the segment order of both packs. The numbers are chosen so that:
@@ -397,7 +397,7 @@ def model_inputs(row: Row, pack: Pack) -> tuple[dict, torch.Tensor | None]:
     )
     if row.mtp and row.cp > 1:
         # Under context parallelism the MTP roll runs inside the slots, and without a mask a
-        # flat pack would count its pad rows. On one rank the model gets no mask.
+        # flat pack would count its pad rows. On one rank the model gets no loss mask.
         inputs["loss_mask"] = shard(pack.loss_mask)[None]
     if row.tp > 1:
         # The model gathers the vocabulary, so every TP rank computes the same loss.
