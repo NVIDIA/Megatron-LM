@@ -17,3 +17,13 @@ mappings:
         - tests/unit_tests/distributed/mfsdp_v2/**/*.py
       dgx_gb200:
         - tests/unit_tests/distributed/mfsdp_v2/**/*.py
+  - source_dirs:
+      - megatron/bridge/models
+      - megatron/core/models/hybrid
+      - megatron/core/transformer
+      - megatron/core/ssm/gated_delta_net
+    test_buckets:
+      dgx_h100:
+        - tests/unit_tests/bridge/test_layer_flops.py
+      dgx_gb200:
+        - tests/unit_tests/bridge/test_layer_flops.py

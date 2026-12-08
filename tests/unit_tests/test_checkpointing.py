@@ -1248,6 +1248,45 @@ def test_load_checkpoint(
             assert new_opt_param_scheduler.state_dict() == {"opt_param_scheduler": "dummy2"}
 
 
+@pytest.mark.parametrize("ckpt_format", ["torch", "torch_dcp"])
+def test_disabled_rng_is_not_collected_on_save_or_load(
+    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config, ckpt_format
+):
+    """With RNG saving and loading off, neither side collects RNG state (which needs CUDA), and a
+    checkpoint saved without it still loads, including through the torch_dcp template."""
+    if ckpt_format == "torch_dcp" and not is_torch_min_version("2.4.0"):
+        pytest.skip("torch_dcp requires torch >= 2.4.0")
+    args = create_ckpt_load_args
+    args.ckpt_format = ckpt_format
+    args.use_distributed_optimizer = ckpt_format != "torch_dcp"
+    args.use_dist_ckpt = ckpt_format != "torch"
+    args.fp16 = False
+    args.bf16 = False
+    args.no_save_rng = True
+    args.no_load_rng = True
+    args.save_tokenizer_assets = False
+    config = TransformerConfig(num_layers=1, kv_channels=1)
+
+    with TempNamedDir(tmp_path_dist_ckpt / "test_disabled_rng", sync=True) as ckpt_dir:
+        args.save = str(ckpt_dir)
+        args.load = str(ckpt_dir)
+        set_args(args)
+        sync_checkpoint_config(args)
+        optimizer = MockState({"optimizer": "optimizer_state"})
+        opt_param_scheduler = MockState({"opt_param_scheduler": "scheduler_state"})
+
+        with mock.patch("megatron.training.checkpointing.get_rng_state") as rng_state:
+            save_checkpoint(3, [MockModel(config)], optimizer, opt_param_scheduler, 0)
+            iteration, _ = load_checkpoint(
+                [MockModel(config)],
+                MockState({"optimizer": "dummy1"}),
+                MockState({"opt_param_scheduler": "dummy2"}),
+                strict=True,
+            )
+        rng_state.assert_not_called()
+        assert iteration == 3
+
+
 def test_adapter_only_save_and_resume(
     init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config
 ):

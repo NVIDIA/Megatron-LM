@@ -395,7 +395,7 @@ def test_local_accumulation_scaling_matches_reference(distributed_setup, grad_co
             mode=(
                 GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                 if index == len(inputs) - 1
-                else GradientFinalizationMode.SKIP_OUTER
+                else GradientFinalizationMode.REDUCE_INNER_ONLY
             )
         ):
             model(x).float().sum().backward()
@@ -457,7 +457,7 @@ def test_multiple_backward_calls_match_baseline(distributed_setup):
 
     # One layer contributes twice and the other once, in separate backward calls.
     nodes = (0, 1, 0)
-    modes = (GradientFinalizationMode.SKIP_OUTER, GradientFinalizationMode.REDUCE_OUTER)
+    modes = (GradientFinalizationMode.REDUCE_INNER_ONLY, GradientFinalizationMode.REDUCE_OUTER)
     torch.manual_seed(123 + setup.rank)
     steps = torch.randn(2, len(modes), len(nodes), 4, 16, device=setup.device)
 
@@ -521,7 +521,7 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
     optimizer.zero_grad(set_to_none=set_to_none)
 
     # 99840 overflows FP16 before scaling. The accumulated gradient is 49920 + 32.
-    with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(x.fill_(99840)).sum().backward()
     model(x.fill_(64)).sum().backward()
     actual = model.weight.grad.to_local()

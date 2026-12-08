@@ -21,7 +21,7 @@ it defers derived values until startup so your overrides are applied first.
 From the repository root, launch your recipe with:
 
 ```bash
-uv run python -m torch.distributed.run --nproc_per_node=8 scripts/run_recipe.py \
+uv run python -m torch.distributed.run --nproc_per_node=8 examples/bridge/recipes/run_recipe.py \
     --recipe my_recipes:pretrain_config train.train_iters=50
 ```
 

@@ -18,6 +18,7 @@ from megatron.bridge.models.conversion.param_mapping import (
 from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
 from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
 from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
+from megatron.bridge.models.diffusion_gemma.diffusion_gemma_bridge import DiffusionGemmaBridge
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_bridge import ExaoneMoeBridge
 from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge

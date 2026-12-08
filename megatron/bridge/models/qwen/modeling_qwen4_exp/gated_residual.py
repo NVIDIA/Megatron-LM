@@ -73,6 +73,18 @@ class GatedResidualHyperConnection(MegatronModule):
     reference checkpoints; the norm statistics run in fp32; gates retain activation-dtype operation boundaries.
     """
 
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Count the read-gate projections and optional write-gate projection."""
+        width = self.n * self.hidden_size
+        macs = 2 * width * self.rank + (width * self.n if self.use_combine else 0)
+        return (3 if include_backward else 1) * 2 * total_real_tokens_in_batch * macs
+
     def __init__(self, config: TransformerConfig, layer_number: int = 1, use_combine: bool = True):
         super().__init__(config)
         self.config = config

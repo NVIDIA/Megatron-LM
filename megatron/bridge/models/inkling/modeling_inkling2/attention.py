@@ -63,6 +63,7 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.utils import (
+    capped_causal_attention_fraction,
     ensure_metadata_has_dp_cp_group,
     make_sharded_tensors_for_checkpoint,
 )
@@ -372,6 +373,37 @@ class Inkling2Attention(MegatronModule):
     projections for its tensor-parallel heads on the full sequence, and returns
     its sequence-parallel slice of the output.
     """
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Count projections, relative logits, causal attention and short convolutions.
+
+        Use global head counts, including duplicated output convolutions only
+        once. Local attention uses Core's token-weighted mean-length window
+        approximation for packed batches. Pointwise clipping, normalization,
+        softmax and sink/gate operations follow Core's exclusions.
+        """
+        hidden = self.config.hidden_size
+        query_width = self.num_heads * self.head_dim
+        kv_width = self.num_kv_heads * self.head_dim
+        projections = hidden * (
+            3 * query_width + 2 * kv_width + self.num_heads * (self.rel_dim + 1)
+        )
+        projections += self.num_heads * self.rel_dim * self.rel_extent
+        if not self.is_local:
+            projections += 2 * hidden * self.num_kv_heads * self.conv_width
+        convolution = self.conv_width * (2 * kv_width + hidden)
+        support = capped_causal_attention_fraction(
+            total_real_tokens_in_batch, seqlen_squared_sum_in_batch, self.window
+        )
+        forward = 2 * total_real_tokens_in_batch * (projections + convolution)
+        forward += 2 * seqlen_squared_sum_in_batch * query_width * support
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,

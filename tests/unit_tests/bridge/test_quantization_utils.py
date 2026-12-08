@@ -26,6 +26,7 @@ from megatron.bridge.models.conversion.quantization_utils import (
     dequantize_fp8_e4m3fn_with_scale,
     dequantize_fp8_scale_inv,
     dequantize_fp8_scale_inv_weights,
+    dequantize_mxfp4,
     dequantize_mxfp4_e2m1_packed,
     fp8_weight_block_size,
     is_mxfp4_e2m1_scale_geometry,
@@ -34,6 +35,22 @@ from megatron.bridge.models.conversion.quantization_utils import (
     quantize_mxfp4_e2m1_like_scale,
     requantize_hf_weight_scale_pairs,
 )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_mxfp4_packed_codes_and_scale_chunks(dtype):
+    # Transposing the grid also checks a non-contiguous source and chunk boundaries.
+    blocks = torch.arange(256, dtype=torch.uint8).reshape(16, 16).T.unsqueeze(-1)
+    scales = torch.tensor([0, 125, 127, 130], dtype=torch.uint8).repeat(16, 4)
+    nibbles = torch.stack((blocks[..., 0] & 15, blocks[..., 0] >> 4), dim=-1)
+    magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=dtype)
+    values = torch.where(nibbles < 8, 1, -1) * magnitudes[(nibbles & 7).long()]
+    expected = torch.ldexp(values, scales.int().unsqueeze(-1) - 127).reshape(16, 32)
+
+    actual = dequantize_mxfp4(blocks, scales, dtype=dtype, rows_per_chunk=7)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert torch.equal(actual.signbit(), expected.signbit())
 
 
 def _quantize_fp8_blocks(weight, block_size):

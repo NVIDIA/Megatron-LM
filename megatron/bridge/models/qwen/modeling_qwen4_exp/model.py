@@ -31,6 +31,7 @@ from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.module import estimate_layer_flops
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_layer import (
     HyperConnectionTransformerLayer,
@@ -50,6 +51,20 @@ class Qwen4ExpLayerSubmodules(TransformerLayerSubmodules):
 
 class Qwen4ExpTransformerLayer(HyperConnectionTransformerLayer):
     """Inject PLE before reading the gated residual streams."""
+
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
+        """Add PLE and learned residual projections to the attention/MLP work."""
+        flops = super().estimate_flops(forward_grad_enabled=forward_grad_enabled, **kwargs)
+        for module in (
+            self.per_layer_embedding,
+            self.self_attention_hyper_connection,
+            self.mlp_hyper_connection,
+        ):
+            if module is not None:
+                flops += estimate_layer_flops(
+                    module, forward_grad_enabled=forward_grad_enabled, **kwargs
+                )
+        return flops
 
     def __init__(
         self,
@@ -92,6 +107,15 @@ class Qwen4ExpGatedDeltaNet(GatedDeltaNet):
 
 class Qwen4ExpHybridStack(HybridStack):
     """Core hybrid execution with Qwen4-Exp's learned output stream mixer."""
+
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
+        """Count the learned output mixer only on the stage that executes it."""
+        flops = super().estimate_flops(forward_grad_enabled=forward_grad_enabled, **kwargs)
+        if self.post_process and self.post_layer_norm:
+            flops += estimate_layer_flops(
+                self.final_norm, forward_grad_enabled=forward_grad_enabled, **kwargs
+            )
+        return flops
 
     def __init__(
         self,

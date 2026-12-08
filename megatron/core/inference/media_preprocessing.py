@@ -1,18 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Image preprocessing for multimodal inference servers.
-
-Shared between vlm_server.py and the coordinator/engine image dispatch in
-run_dynamic_text_generation_server.py. Lives in core/inference so the engine
-can import it without circular dependencies.
-"""
+"""Image and video preprocessing for multimodal inference."""
 
 import io
 import json
-import logging
 import math
 from dataclasses import replace
-from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -22,17 +15,152 @@ import torch
 from megatron.core.inference.config import ImageProcessingConfig, VideoProcessingConfig
 from megatron.core.models.vision.encoder_registry import REGISTRY as _ENCODER_REGISTRY
 
-logger = logging.getLogger(__name__)
+
+def resolve_media_token_id(tokenizer, model_token: str) -> Optional[int]:
+    """Resolve a compact media marker to one nonnegative tokenizer ID, or None if undefined."""
+    if not model_token:
+        return None
+    candidates = [
+        getattr(getattr(tokenizer, "_tokenizer", None), "tokenizer", None),
+        getattr(tokenizer, "_tokenizer", None),
+        getattr(tokenizer, "tokenizer", None),
+        tokenizer,
+    ]
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        resolved_id = None
+        if hasattr(candidate, "convert_tokens_to_ids"):
+            try:
+                resolved_id = candidate.convert_tokens_to_ids(model_token)
+            except (TypeError, ValueError):
+                resolved_id = candidate.convert_tokens_to_ids([model_token])
+            if isinstance(resolved_id, (list, tuple)):
+                resolved_id = resolved_id[0] if len(resolved_id) == 1 else None
+            if resolved_id == getattr(candidate, "unk_token_id", None):
+                resolved_id = None
+        if resolved_id is None and hasattr(candidate, "encode"):
+            try:
+                encoded = candidate.encode(model_token, add_special_tokens=False)
+            except TypeError:
+                encoded = candidate.encode(model_token)
+            if torch.is_tensor(encoded):
+                encoded = encoded.reshape(-1).tolist()
+            if isinstance(encoded, (list, tuple)) and len(encoded) == 1:
+                resolved_id = encoded[0]
+        if resolved_id is None and hasattr(candidate, "tokenize"):
+            encoded = candidate.tokenize(model_token)
+            if torch.is_tensor(encoded):
+                encoded = encoded.reshape(-1).tolist()
+            if isinstance(encoded, (list, tuple)) and len(encoded) == 1:
+                resolved_id = encoded[0]
+        try:
+            resolved_id = int(resolved_id) if resolved_id is not None else None
+        except (TypeError, ValueError):
+            resolved_id = None
+        if resolved_id is not None and resolved_id >= 0:
+            return resolved_id
+    return None
 
 
-@lru_cache(maxsize=1)
-def _warn_multi_image_patch_budget() -> None:
-    """Warn once per process about Nemotron's counter-intuitive image budget."""
-    logger.warning(
-        "Nemotron VL 3.5 may use more patches per image when given more images. "
-        "This is counter-intuitive and likely a processor bug, but users can set "
-        "dynamic_resolution_max_patches to cap the patches used per image."
-    )
+def get_media_token_ids(
+    tokenizer, multimodal_prompt_config, modalities=("image", "video")
+) -> set[int]:
+    """Token IDs of the compact media placeholders the engine expands, skipping undefined ones."""
+    if multimodal_prompt_config is None:
+        return set()
+    token_ids = {
+        resolve_media_token_id(tokenizer, multimodal_prompt_config.get_spec(modality).model_token)
+        for modality in modalities
+    }
+    token_ids.discard(None)
+    return token_ids
+
+
+def dynamic_media_embedding_counts(
+    imgs_sizes: torch.Tensor,
+    patch_dim: int,
+    *,
+    pixel_shuffle: bool,
+    pixel_shuffle_size: int = 2,
+    spatial_merge_size: int = 1,
+) -> list[int]:
+    """Return projected token counts for dynamic-resolution media frames.
+
+    Example: two ``448x576`` frames with ``patch_dim=16`` and 2x2 pixel shuffle
+    produce ``[252, 252]`` embeddings.
+    """
+    if patch_dim <= 0:
+        raise ValueError("patch_dim must be greater than 0.")
+    if imgs_sizes.ndim != 2 or imgs_sizes.shape[1] != 2:
+        raise ValueError(f"imgs_sizes must have shape [N, 2], got {tuple(imgs_sizes.shape)}.")
+    if pixel_shuffle and pixel_shuffle_size <= 0:
+        raise ValueError("pixel_shuffle_size must be greater than 0.")
+    if spatial_merge_size <= 0:
+        raise ValueError("spatial_merge_size must be greater than 0.")
+
+    counts = []
+    for height, width in imgs_sizes.tolist():
+        if height % patch_dim or width % patch_dim:
+            raise ValueError("Media dimensions must be divisible by patch_dim.")
+        patch_height = height // patch_dim
+        patch_width = width // patch_dim
+        if pixel_shuffle and (
+            patch_height % pixel_shuffle_size or patch_width % pixel_shuffle_size
+        ):
+            raise ValueError("Media patch grids must be divisible by pixel_shuffle_size.")
+        count = patch_height * patch_width
+        if pixel_shuffle:
+            count //= pixel_shuffle_size**2
+        merge_factor = spatial_merge_size**2
+        if count % merge_factor:
+            raise ValueError("Media token count must be divisible by the spatial merge factor.")
+        counts.append(count // merge_factor)
+
+    # Return number of embeddings for each image or video frame.
+    return counts
+
+
+def dynamic_media_embedding_count_groups(
+    frame_embedding_counts: list[int], *, num_frames, temporal_patch_size: int
+) -> list[list[int]]:
+    """Group embedding counts by logical image or video.
+
+    Example: ``[8, 8, 8, 8, 8, 8]`` with ``num_frames=[2, 4]`` and
+    ``temporal_patch_size=2`` produces ``[[8], [8, 8]]``: one tubelet for the
+    first video and two for the second.
+    """
+    if num_frames is None:
+        return [[count] for count in frame_embedding_counts]
+
+    if isinstance(num_frames, int):
+        frame_groups = [num_frames]
+    elif hasattr(num_frames, "tolist"):
+        values = num_frames.tolist()
+        frame_groups = (
+            [int(values)] if not isinstance(values, list) else [int(value) for value in values]
+        )
+    else:
+        frame_groups = [int(value) for value in num_frames]
+    if any(value <= 0 for value in frame_groups):
+        raise ValueError("num_frames entries must be positive.")
+    if sum(frame_groups) != len(frame_embedding_counts):
+        raise ValueError(
+            "num_frames must partition imgs_sizes exactly: "
+            f"sum(num_frames)={sum(frame_groups)}, "
+            f"imgs_sizes={len(frame_embedding_counts)}."
+        )
+    if temporal_patch_size <= 0:
+        raise ValueError("temporal_patch_size must be positive.")
+
+    media_embedding_count_groups = []
+    frame_offset = 0
+    for frame_count in frame_groups:
+        video_frame_counts = frame_embedding_counts[frame_offset : frame_offset + frame_count]
+        media_embedding_count_groups.append(video_frame_counts[::temporal_patch_size])
+        frame_offset += frame_count
+
+    return media_embedding_count_groups
 
 
 def _resolve_pixel_stats(vision_model_type: str):
@@ -342,17 +470,22 @@ def preprocess_image_bytes_list(
         )
 
     if config.dynamic_resolution_model_length is not None:
+        # NOTE(@cspades): When dynamic_resolution_model_length is set, it specifies how many
+        # image token embeddings (after spatial merging) can fit in your model. Because some
+        # requests can have a mixture of extremely large or small images, using a per-image
+        # patch budget based on the model budget divided by the number of images can shrink
+        # above-average images even though dynamic_resolution_model_length can support it.
+        # Instead, take the full budget for each image respecting dynamic_resolution_min_patches
+        # as a cumulative lower bound for the per-image dynamic_resolution_max_patches, and tune
+        # the dynamic_resolution_max_patches variable if the dynamic_resolution_model_length
+        # per-image maximum ends up producing a context length that is too large for your
+        # model. Refer to this NT3-Nano-Omni as an example model that uses this strategy:
+        # https://huggingface.co/nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16/blob/main/image_processing.py#L98
         model_length = int(config.dynamic_resolution_model_length)
         if model_length <= 4:
             raise ValueError("dynamic_resolution_model_length must be greater than 4.")
         merge_size = max(int(config.spatial_merge_size), 1)
         model_patch_budget = (model_length - 4) * (merge_size * merge_size)
-        # NOTE(@cspades): Oddly, Nemotron VL 3.5 uses more patches per image when given more images.
-        # This is counter-intuitive and likely a bug:
-        # https://huggingface.co/nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16/blob/main/image_processing.py#L98
-        # Until fixed, manually control patches per image using dynamic_resolution_max_patches.
-        if len(image_bytes_list) > 1:
-            _warn_multi_image_patch_budget()
         request_patch_budget = max(
             model_patch_budget, int(config.dynamic_resolution_min_patches) * len(image_bytes_list)
         )

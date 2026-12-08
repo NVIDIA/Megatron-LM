@@ -676,7 +676,7 @@ class FsdpParameterGroup:
                 # main_grad holds the scaled sum after each accumulation. Undo the scale
                 # before TE adds raw gradients, then rescale in accumulate_local_gradients().
                 # Scaling only on the last microbatch would require keeping main_grad
-                # unscaled across earlier SKIP_OUTER microbatches.
+                # unscaled across earlier REDUCE_INNER_ONLY microbatches.
                 buffer.local_buffer.div_(self.grad_scale)
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)

@@ -402,6 +402,16 @@ class AttentionOutputGateBias(MegatronModule):
     A dedicated module owns the bias so checkpoint converters can identify it by class name.
     """
 
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Pointwise gating adds no matrix work; SelfAttention counts the projection."""
+        return 0.0
+
     def __init__(
         self,
         config,

@@ -36,7 +36,7 @@ from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, 
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_layer_specs
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.tensor_parallel import checkpoint
-from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.module import MegatronModule, estimate_layer_flops
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.utils import make_viewless_tensor
 
@@ -57,6 +57,14 @@ def _residual_parameters(module: nn.Module, config: Any, branch: str) -> None:
 
 class KimiK3Layer(MegatronModule):
     """One attention or FFN layer, sharing the existing Kimi component implementations."""
+
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
+        """Count the executed branch once; residual mixing follows Core's exclusion."""
+        return estimate_layer_flops(
+            self.self_attention if self.attention else self.mlp,
+            forward_grad_enabled=forward_grad_enabled,
+            **kwargs,
+        )
 
     def __init__(
         self,
