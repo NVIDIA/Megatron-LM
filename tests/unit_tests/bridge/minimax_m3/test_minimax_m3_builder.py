@@ -328,6 +328,7 @@ class TestMiniMaxM3BlockSpec:
 def _router(num_experts: int = 4, hidden_size: int = 8) -> TopKRouter:
     router = TopKRouter.__new__(TopKRouter)
     torch.nn.Module.__init__(router)
+    router.qb_bias_space = "score"
     router.weight = torch.nn.Parameter(
         torch.randn(num_experts, hidden_size, dtype=torch.float32).bfloat16()
     )

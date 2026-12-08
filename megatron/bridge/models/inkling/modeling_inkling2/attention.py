@@ -64,6 +64,7 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.utils import (
+    capped_causal_attention_fraction,
     ensure_metadata_has_dp_cp_group,
     make_sharded_tensors_for_checkpoint,
 )
@@ -446,34 +447,29 @@ class Inkling2Attention(MegatronModule):
         seqlen_squared_sum_in_batch: float,
         include_backward: bool = False,
     ) -> float:
-        """Count attention matrix products, excluding norms and short-convolution reductions.
+        """Count projections, relative logits, causal attention and short convolutions.
 
-        Sliding-window work uses the token-weighted mean sequence length. This is an
-        approximation for unequal packed sequence lengths, as in the original Inkling2 estimate.
+        Use global head counts, including duplicated output convolutions only
+        once. Local attention uses Core's token-weighted mean-length window
+        approximation for packed batches. Pointwise clipping, normalization,
+        softmax and sink/gate operations follow Core's exclusions.
         """
-        tokens = total_real_tokens_in_batch
-        if not tokens:
-            return 0.0
-        config = self.config
-        heads, kv_heads, dim = (
-            config.num_attention_heads,
-            config.num_query_groups,
-            config.kv_channels,
+        hidden = self.config.hidden_size
+        query_width = self.num_heads * self.head_dim
+        kv_width = self.num_kv_heads * self.head_dim
+        projections = hidden * (
+            3 * query_width + 2 * kv_width + self.num_heads * (self.rel_dim + 1)
         )
-        query_width, kv_width = heads * dim, kv_heads * dim
-        mean_length = seqlen_squared_sum_in_batch / tokens
-        context = mean_length / 2
-        if self.is_local and config.inkling2_sliding_window < mean_length:
-            window = config.inkling2_sliding_window
-            context = window - window * (window - 1) / (2 * mean_length)
-        products = config.hidden_size * (
-            3 * query_width + 2 * kv_width + heads * config.inkling2_rel_dim + heads
-        )
-        extent = config.inkling2_sliding_window if self.is_local else config.inkling2_rel_extent
-        products += heads * config.inkling2_rel_dim * extent + 2 * query_width * context
+        projections += self.num_heads * self.rel_dim * self.rel_extent
         if not self.is_local:
-            products += 2 * config.hidden_size * kv_heads * config.inkling2_sconv_kernel_size
-        return (3 if include_backward else 1) * 2 * tokens * products
+            projections += 2 * hidden * self.num_kv_heads * self.conv_width
+        convolution = self.conv_width * (2 * kv_width + hidden)
+        support = capped_causal_attention_fraction(
+            total_real_tokens_in_batch, seqlen_squared_sum_in_batch, self.window
+        )
+        forward = 2 * total_real_tokens_in_batch * (projections + convolution)
+        forward += 2 * seqlen_squared_sum_in_batch * query_width * support
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
