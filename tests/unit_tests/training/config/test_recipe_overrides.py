@@ -151,9 +151,9 @@ def test_rank_local_failure_reaches_launcher_without_collective_teardown(run_con
 
 
 def test_successful_run_releases_model_parallel_state_before_process_group(run_config, monkeypatch):
+    from examples.bridge.recipes import run_recipe
     from megatron.core import parallel_state
     from megatron.training import api
-    from scripts import run_recipe
 
     calls = []
     monkeypatch.setattr(run_recipe, "_load_callable", lambda path: lambda: run_config)
