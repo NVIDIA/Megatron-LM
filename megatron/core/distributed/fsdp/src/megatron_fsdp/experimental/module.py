@@ -306,12 +306,11 @@ class FsdpModule:
             # A REGISTRATION order has no recomputation events.
             return not is_recomputing
 
-        with self._nvtx_range("unshard"):
-            self.unshard(Phase.FORWARD)
-            if should_prefetch():
-                self._prefetch_parameter_groups(
-                    Phase.FORWARD, self._schedule_policy.forward_prefetch_size
-                )
+        self.unshard(Phase.FORWARD)
+        if should_prefetch():
+            self._prefetch_parameter_groups(
+                Phase.FORWARD, self._schedule_policy.forward_prefetch_size
+            )
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
         """Enqueue this module's all-gather and optionally make compute wait for it.
@@ -323,25 +322,26 @@ class FsdpModule:
         External schedulers must order the root's all-gather stream after the current
         stream before issuing the gather.
         """
-        if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
-            raise ValueError(
-                f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
-            )
-        # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
-        # planes in backward, so gather them together with columnwise ones. Other dtype
-        # weights serve both phases already.
-        gather_phase = phase
-        if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
-            gather_phase = None
-        with torch.cuda.stream(self.context.allgather_stream):
-            for group in self._parameter_groups:
-                group.unshard_parameters(gather_phase)
+        with self._nvtx_range("unshard"):
+            if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
+                raise ValueError(
+                    f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
+                )
+            # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
+            # planes in backward, so gather them together with columnwise ones. Other dtype
+            # weights serve both phases already.
+            gather_phase = phase
+            if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
+                gather_phase = None
+            with torch.cuda.stream(self.context.allgather_stream):
+                for group in self._parameter_groups:
+                    group.unshard_parameters(gather_phase)
 
-        if not wait:
-            return
-        with torch.cuda.stream(self.context.current_stream()):
-            for group in self._parameter_groups:
-                group.wait_for_unshard(phase)
+            if not wait:
+                return
+            with torch.cuda.stream(self.context.current_stream()):
+                for group in self._parameter_groups:
+                    group.wait_for_unshard(phase)
 
     def _prefetch_parameter_groups(self, phase: Phase, prefetch_size: int | None) -> None:
         """Prefetch successors of the current event and advance once."""
@@ -457,12 +457,11 @@ class FsdpModule:
             context.pre_backward()
 
         prefetch = not context.is_recording_execution_order
-        with self._nvtx_range("unshard"):
-            self.unshard(Phase.BACKWARD)
-            if prefetch:
-                self._prefetch_parameter_groups(
-                    Phase.BACKWARD, self._schedule_policy.backward_prefetch_size
-                )
+        self.unshard(Phase.BACKWARD)
+        if prefetch:
+            self._prefetch_parameter_groups(
+                Phase.BACKWARD, self._schedule_policy.backward_prefetch_size
+            )
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's

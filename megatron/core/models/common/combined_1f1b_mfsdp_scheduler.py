@@ -14,8 +14,7 @@ def _make_unshard_forward_hook(owner: FsdpModule):
         if owner.is_root():
             context = owner.context
             context.allgather_stream.wait_stream(context.current_stream())
-        with owner._nvtx_range("unshard"):
-            owner.unshard()
+        owner.unshard()
 
     return hook
 
@@ -27,8 +26,7 @@ def _make_unshard_backward_hook(owner: FsdpModule):
     def hook(submodule, _grad_output):
         if owner.is_root():
             owner.context.pre_backward()
-        with owner._nvtx_range("unshard"):
-            owner.unshard()
+        owner.unshard()
 
     return hook
 
