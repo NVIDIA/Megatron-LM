@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Shared prefixes in megatron/rl: the packer on a sequence that ends inside its prompt, and the
-launch check. The bins of the packer train through a model in the rl_packer rows of
+"""Shared prefixes in megatron/rl: the packing order of the packer, and the launch check. The
+bins of the packer train through a model in the rl_packer rows of
 tests/unit_tests/shared_prefix/test_shared_prefix_model.py."""
 
 import pytest
@@ -20,20 +20,21 @@ from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
 )
 
 
-def test_sequence_that_ends_inside_its_prompt_shares_nothing():
-    """With a pad token that is also a real token, a prompt can end in it and the generation can
-    be it alone: the stored sequence is then shorter than its prompt."""
+def test_packer_keeps_the_sequences_of_a_prompt_together():
+    """The sequences of a prompt share it in one bin, and a token that equals the pad token is a
+    token of its sequence: the packer gets the lengths before padding."""
     # A prompt of 8 tokens with completions of 4, 2, 1 and 1 tokens. Ordered by length alone, the
     # 11 tokens of another prompt would end the bin of 22 rows between the holder and its dependent.
     sequences = ((0, 4, None), (0, 2, None), (0, 1, None), (0, 1, None), (1, 9, None))
-    trajs, masks = rl_trajectories(dict(prompts=(8, 2), sequences=sequences))
+    trajs, masks, lengths = rl_trajectories(dict(prompts=(8, 2), sequences=sequences))
+    # The prompt ends in the pad token, and the one generated token of two sequences is it too.
     trajs[:4, 7] = 0
     trajs[2:4, 8] = 0
-    _, _, _, info, params = rl_pack(trajs, masks, 1, 22)
+    _, _, _, info, params = rl_pack(trajs, masks, lengths, 1, 22)
 
-    # The two sequences that keep their generation share; the two cut to 7 tokens stay whole.
-    assert info.seq_prefix == {1: (0, 7)}
-    assert [info.seq_lengths[index] for index in (2, 3)] == [7, 7]
+    # Each dependent stores the last token of the prompt and its completion.
+    assert info.seq_prefix == {1: (0, 7), 2: (0, 7), 3: (0, 7)}
+    assert info.seq_lengths == [12, 3, 2, 2, 11] and lengths == [12, 10, 9, 9, 11]
     get_shared_prefix_plan(params[0])
     # Two prompts that differ in their last token share nothing. Without a prompt length every
     # row has the empty prefix of the first row.

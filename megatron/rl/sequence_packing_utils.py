@@ -284,35 +284,6 @@ def log_packing_efficiency(packing_context: PackingContext):
                 f"[Sequence Packing]  - Max deviation from average: {max_deviation:.0f} sequences ({max_deviation/avg_seqs_per_rank*100:.1f}%)",
             )
 
-def get_actual_sequence_lengths(sequences: torch.Tensor, pad_token: int) -> List[int]:
-    """Get actual sequence lengths for pre-padded sequences.
-
-    Args:
-        sequences: Tensor of shape [batch_size, seq_len] with pre-padded sequences
-        pad_token: The padding token ID
-
-    Returns:
-        List of actual sequence lengths (excluding padding)
-    """
-    if len(sequences.shape) != 2:
-        raise ValueError(f"Expected 2D tensor, got shape {sequences.shape}")
-
-    actual_lengths = []
-
-    # Find actual length of each sequence by locating where padding starts
-    for seq in sequences:
-        # Find the last non-padding token
-        non_pad_mask = seq != pad_token
-        if non_pad_mask.any():
-            # Get the position of the last non-padding token
-            actual_length = non_pad_mask.nonzero(as_tuple=True)[0][-1].item() + 1
-        else:
-            actual_length = 0  # All padding
-        actual_lengths.append(actual_length)
-
-    return actual_lengths
-
-
 def create_empty_bins(
     num_empty_bins : int,
     bin_size : int,
@@ -720,18 +691,16 @@ class SequencePacker:
         self.shared_prefix_halo = shared_prefix_halo
 
     def pack_sequences(
-        self, trajs: torch.Tensor, generation_masks: Optional[torch.Tensor] = None
+        self,
+        trajs: torch.Tensor,
+        generation_masks: Optional[torch.Tensor] = None,
+        *,
+        seq_lengths: List[int],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PackingInfo]:
-        """Pack sequences into bins using a greedy first-fit algorithm."""
-        # Convert trajectories to list for packing
-        sequences = [trajs[i] for i in range(trajs.shape[0])]
-
-        sequences_tensor = torch.stack(sequences)
-
-        seq_lengths = get_actual_sequence_lengths(sequences_tensor, self.pad_token)
-
-        # Trim sequences to actual lengths
-        sequences = [sequences_tensor[i, :length] for i, length in enumerate(seq_lengths)]
+        """Pack sequences into bins using their lengths before padding."""
+        if any(not 0 <= length <= trajs.size(1) for length in seq_lengths):
+            raise ValueError("Sequence lengths must be between zero and the padded width")
+        sequences = [row[:length] for row, length in zip(trajs, seq_lengths, strict=True)]
 
         sorted_indices = sorted(range(len(sequences)), key=lambda i: seq_lengths[i], reverse=True)
 
@@ -739,11 +708,8 @@ class SequencePacker:
         prefix, prefix_len = list(range(len(sequences))), [0] * len(sequences)
         if self.shared_prefix_halo and generation_masks is not None:
             prompt_lengths = generation_masks.int().argmax(dim=1)
-            # A sequence that ends inside its prompt (its last prompt tokens equal the pad token)
-            # can neither hold nor continue a prompt.
-            prompt_lengths[prompt_lengths > prompt_lengths.new_tensor(seq_lengths)] = 0
             prefix, prefix_len = find_shared_prefixes(
-                sequences_tensor, prompt_lengths, self.shared_prefix_halo
+                trajs, prompt_lengths, self.shared_prefix_halo
             )
             # Keep the sequences of a prompt together, ordered by their longest sequence.
             longest = {}
@@ -752,6 +718,7 @@ class SequencePacker:
             sorted_indices.sort(key=lambda i: (longest[prefix[i]], -prefix[i]), reverse=True)
         seq_prefix: Dict[int, Tuple[int, int]] = {}
         holders = {}  # In the current bin: the sequence stored whole for each prompt.
+        seq_lengths = list(seq_lengths)  # The stored lengths; the caller's list stays as it is.
 
         bins = []
         bin_seq_indices = []  # Track which sequences are in each bin
@@ -1067,7 +1034,18 @@ def distribute_packed_bins(
     return packed_trajs, packed_position_ids, packed_loss_mask, new_packing_info
 
 
-def pack_all_trajectories(trajs, generation_masks, inference_logprobs, global_advantages, bin_size, max_sequences_per_bin, packing_algo, shared_prefix_halo=0):
+def pack_all_trajectories(
+    trajs,
+    generation_masks,
+    inference_logprobs,
+    global_advantages,
+    bin_size,
+    max_sequences_per_bin,
+    packing_algo,
+    *,
+    seq_lengths: List[int],
+    shared_prefix_halo: int = 0,
+):
     tokenizer = get_tokenizer()
     data_parallel_world_size = mpu.get_data_parallel_world_size()
     data_parallel_group = mpu.get_data_parallel_group()
@@ -1082,6 +1060,8 @@ def pack_all_trajectories(trajs, generation_masks, inference_logprobs, global_ad
 
         trajs = _gather(trajs)
         generation_masks = _gather(generation_masks)
+        lengths = torch.tensor(seq_lengths, dtype=torch.long, device=trajs.device)
+        seq_lengths = _gather(lengths).tolist()
         if inference_logprobs is not None:
             inference_logprobs = _gather(inference_logprobs)
 
@@ -1100,12 +1080,9 @@ def pack_all_trajectories(trajs, generation_masks, inference_logprobs, global_ad
         )
 
         # Pack sequences with generation masks
-        (
-            packed_trajs,
-            packed_position_ids,
-            packed_loss_mask,
-            packing_info,
-        ) = packer.pack_sequences(trajs, generation_masks)
+        packed_trajs, packed_position_ids, packed_loss_mask, packing_info = packer.pack_sequences(
+            trajs, generation_masks, seq_lengths=seq_lengths
+        )
         packing_info.packing_algo = packing_algo
 
         # Distribute packed bins across the data parallel ranks

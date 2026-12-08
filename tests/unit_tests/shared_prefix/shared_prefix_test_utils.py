@@ -545,17 +545,19 @@ TAIL = 8  # pad rows behind the last slot of a row with one bin; its two runs ge
 ROOM = 12
 
 
-def rl_trajectories(batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
-    """The sequences of a batch as megatron/rl gets them: token rows padded with 0, and the
-    mask of the generated tokens."""
+def rl_trajectories(batch: dict) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+    """The sequences of a batch as megatron/rl gets them: token rows padded with 0, the mask of
+    the generated tokens and the lengths before padding."""
     flat = build_batch(1, batch=batch)[0]  # every sequence whole, back to back
     lengths = flat.lists["lengths"]
     # The row before a generated token has a label.
     generated = [F.pad(labels[:-1] >= 0, (1, 0)) for labels in flat.labels.split(lengths)]
-    return pad_sequence(flat.input_ids.split(lengths), True), pad_sequence(generated, True)
+    return pad_sequence(flat.input_ids.split(lengths), True), pad_sequence(generated, True), lengths
 
 
-def rl_pack(trajs, masks, halo: int, bin_size: int, multiple: int = 1, on: str = "cpu") -> tuple:
+def rl_pack(
+    trajs, masks, lengths, halo: int, bin_size: int, multiple: int = 1, on: str = "cpu"
+) -> tuple:
     """Pack with megatron/rl's SequencePacker and build the PackedSeqParams of every bin on
     ``on``. Returns the tokens, the position ids, the loss mask, the PackingInfo and the params."""
     # megatron.rl is imported where it is used: its agents and servers load with rl_utils, and
@@ -568,7 +570,8 @@ def rl_pack(trajs, masks, halo: int, bin_size: int, multiple: int = 1, on: str =
         patch.setattr(packing, "get_tokenizer", lambda: None)
         patch.setattr(packing.mpu, "get_data_parallel_rank", lambda: 0)
         patch.setattr(packing.mpu, "get_data_parallel_world_size", lambda: 1)
-        packed = packing.distribute_packed_bins(*packer.pack_sequences(trajs, masks))
+        packed = packer.pack_sequences(trajs, masks, seq_lengths=lengths)
+        packed = packing.distribute_packed_bins(*packed)
     params = [
         packing.create_packed_seq_params_for_bin(packed[3], index, bin_size, ROOM, on, multiple)
         for index in range(len(packed[0]))
@@ -600,14 +603,14 @@ def run_rl_bins(model: torch.nn.Module, row: Row, halo: int, control: bool = Fal
     from megatron.rl import rl_utils, sequence_packing_utils, training_setup
     from megatron.training.config import RLConfig
 
-    trajs, masks = rl_trajectories(row.batch or BATCH)
+    sequences = trajs, masks, _ = rl_trajectories(row.batch or BATCH)
     multiple = 2 * row.cp if row.cp > 1 else 1  # as megatron/rl packs under context parallelism
     bin_size = row.rl.get("bin_size")
     if bin_size is None:
         # The end of the last slot of a bin with room for every sequence whole, plus TAIL.
-        info = rl_pack(trajs, masks, halo, multiple * trajs.numel(), multiple)[3]
+        info = rl_pack(*sequences, halo, multiple * trajs.numel(), multiple)[3]
         bin_size = info.seq_starts[0][-1] + TAIL
-    tokens, positions, mask, info, params = rl_pack(trajs, masks, halo, bin_size, multiple, "cuda")
+    tokens, positions, mask, info, params = rl_pack(*sequences, halo, bin_size, multiple, "cuda")
     # The launch check of megatron/rl accepts the model that the row trains.
     training_setup.check_share_prefixes_model(model.config, [model])
     # Parity cannot see a packer that shares nothing.
