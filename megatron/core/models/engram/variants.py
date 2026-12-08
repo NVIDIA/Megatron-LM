@@ -2,7 +2,11 @@
 
 """Official conventions of each supported n-gram memory variant.
 
-The baseline memory follows the tokenizer-remapped DeepSeek variant.
+Engram-style n-gram memory exists in two published forms that share every distributed
+mechanism (EP-sharded tables, all-to-all routing, gating, causal convolution) and differ only
+in a handful of conventions. Those differences are described once here instead of being
+rediscovered through ``variant == "..."`` comparisons at each use site, so adding a third
+variant means adding one descriptor rather than auditing the package.
 """
 
 from __future__ import annotations
@@ -10,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 DEEPSEEK_VARIANT_NAME = "deepseek"
+QWEN_VARIANT_NAME = "qwen"
 
 
 @dataclass(frozen=True)
@@ -46,7 +51,16 @@ DEEPSEEK_VARIANT = EngramVariant(
     boundary_token_flag="engram_pad_token_id",
 )
 
-ENGRAM_VARIANTS = {DEEPSEEK_VARIANT_NAME: DEEPSEEK_VARIANT}
+QWEN_VARIANT = EngramVariant(
+    name=QWEN_VARIANT_NAME,
+    uses_tokenizer_artifact=False,
+    resets_windows_at_boundary_token=True,
+    projection_bias=False,
+    zero_centered_gamma=True,
+    boundary_token_flag="engram_eos_token_id",
+)
+
+ENGRAM_VARIANTS = {variant.name: variant for variant in (DEEPSEEK_VARIANT, QWEN_VARIANT)}
 
 
 def resolve_variant(name: str) -> EngramVariant:
