@@ -1642,8 +1642,10 @@ class TopKRouter(Router):
 
         Raw router observations exclude padding when a mask is supplied. Their shape is then
         `[valid_tokens, num_experts]`, with sequence and batch populations both on dimension zero.
-        Without a mask, observations retain the original sequence and batch dimensions. Routing
-        itself always receives the full logits and the original mask.
+        On a shared-prefix pack an observation has the same flat shape, with or without a mask.
+        It holds a row once for every segment that reads it. In every other call without a
+        mask, observations retain the original sequence and batch dimensions. Routing itself
+        always receives the full logits and the original mask.
 
         Args:
             input (torch.Tensor): Input tensor.

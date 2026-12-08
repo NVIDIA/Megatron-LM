@@ -158,10 +158,10 @@ does not fit; an attention mask, an attention bias or a mask type; a cross-atten
 that gets the pack; a core-attention variant with extra inputs; an attention class with a
 forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`; the
 head counts and the softmax type at the context-parallel size of the batch; chunkwise
-context parallelism and a convolution state in the gated delta product mixer; a CUDA graph
-capture or warm-up pass; an inference context; a `decoder_input` with MTP; and a consumer
-that the table lists with "Every shared-prefix batch" or in the row "Consumers that do not
-handle the fields".
+context parallelism and a convolution state in the gated delta product mixer;
+`tokens_per_sample` on a pack that reaches an MoE router; a CUDA graph capture or warm-up
+pass; an inference context; a `decoder_input` with MTP; and a consumer that the table lists
+with "Every shared-prefix batch" or in the row "Consumers that do not handle the fields".
 
 | Where | Refused |
 | --- | --- |
@@ -232,6 +232,9 @@ It needs `--rl-use-sequence-packing`.
   of `check_shared_prefix_support` reads the settings every time. After such a change, call
   it again on the model that receives the packs. If that call raises, the forward of that
   model runs the check again.
+- While `InferenceMode` is active, the forward of `InferenceTopKRouter` does not read the
+  pack. It routes each row and sums no statistic over tokens. It runs neither the set-up
+  check nor the checks of the row "MoE router".
 - `check_shared_prefix_support` does not look at CUDA graphs. Whether a graph runs in the
   training forward is a setting of the producer.
 - `check_shared_prefix_support` judges `linear_cp_layout="contiguous"` at the
@@ -258,6 +261,9 @@ It needs `--rl-use-sequence-packing`.
   rounding, not bit for bit.
 - An MoE router behind a Mamba layer gets inputs that agree with the flat pack to rounding
   only. A token with two nearly tied router scores can then go to another expert.
+- In a run with bf16 parameters at context-parallel size 2, the expert counts of an MoE router
+  behind an attention layer differed from those of the flat pack. No test has a router behind
+  an attention layer above context-parallel size 1.
 - No test runs a model with pipeline parallelism above 1, a `local_cp_size` that differs from
   the context-parallel size of the model, fine-grained activation offloading or the HybridEP
   dispatcher. No test runs a shared-prefix pack through a schedule plan
