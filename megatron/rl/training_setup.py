@@ -16,7 +16,6 @@ from megatron.core.num_microbatches_calculator import (
     update_num_microbatches,
 )
 from megatron.core.shared_prefix import check_shared_prefix_support
-from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.utils import get_model_config, log_single_rank
 from megatron.rl.inference.disagg import build_disagg_inference_model
@@ -205,17 +204,9 @@ def check_share_prefixes_model(config: Any, model: Any) -> None:
             core_errors.setdefault(str(error), error)
     messages = [f"{option}: {message}." for message in core_errors]
     partial_moe_graphs = {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess}
-    # The Mamba and gated delta product mixers refuse their cuDNN backends in the forward only.
-    # cuDNN is the default gated delta product backend, also in the config of a model without
-    # such a mixer.
-    cudnn_gdp = config.gdp_backend != "fla" and any(
-        isinstance(module, GatedDeltaProductMixer) for chunk in model for module in chunk.modules()
-    )
     unsupported = [
         reason
         for hit, reason in (
-            (config.mamba_kernel_backend == "cudnn", "the cuDNN Mamba backend"),
-            (cudnn_gdp, "the cuDNN gated delta product backend"),
             # An MoE layer built with these graphs calls its router without packed_seq_params.
             (
                 config.cuda_graph_impl == "local"
