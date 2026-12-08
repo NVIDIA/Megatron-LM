@@ -239,7 +239,7 @@ def test_fp8cs_recipe_changes_only_precision_settings(launch_size):
     ],
 )
 def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
-    from scripts import run_recipe
+    from examples.bridge.recipes import run_recipe
 
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
     run_recipe.main(

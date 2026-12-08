@@ -26,8 +26,8 @@ with a 32000-token NullTokenizer, not the released checkpoints' vocabulary.
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 
-Run a recipe with MLM's scripts/run_recipe.py, launched with torch.distributed.run on
-the recipe's GPU count, and pass the text forward step:
+Run a recipe with MLM's examples/bridge/recipes/run_recipe.py, launched with
+torch.distributed.run on the recipe's GPU count, and pass the text forward step:
 
     --recipe megatron.bridge.recipes.gpt_oss:<recipe name>
     --forward-step megatron.training.forward_steps.llm_step:forward_step
