@@ -3,11 +3,12 @@
 Several sequences of a packed batch can start with the same prompt. A shared-prefix batch
 stores that prompt once, and the other sequences read it. The batch is an ordinary THD pack:
 a `PackedSeqParams` with `qkv_format="thd"` and three more fields. Every consumer in
-`megatron/core` reads the fields through `get_shared_prefix_plan` in
-`megatron/core/shared_prefix.py`. A consumer in `megatron/core` that does not handle them
-refuses the batch through `require_flat` in `megatron/core/packed_seq_params.py`. Four model
-ports under `megatron/bridge` refuse it too. The other ports have no shared-prefix check of
-their own (see [Limits](#limits)).
+`megatron/core` reads the values of `seq_prefix` and `seq_prefix_len` through
+`get_shared_prefix_plan` in `megatron/core/shared_prefix.py`. `check_shared_prefix_mtp` reads
+`seq_prefix_halo` from the pack and compares it with the MTP depth. A consumer in
+`megatron/core` that does not handle the fields refuses the batch through `require_flat` in
+`megatron/core/packed_seq_params.py`. Four model ports under `megatron/bridge` refuse it too.
+The other ports have no shared-prefix check of their own (see [Limits](#limits)).
 
 ## The three fields
 
