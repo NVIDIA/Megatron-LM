@@ -1763,9 +1763,9 @@ def validate_args(args, defaults={}):
             args.no_load_rng = True
             warn_rank_0('enabling --no-load-rng for upcycling.')
 
-    # --skip-train and --rl-skip-optimizer build no optimizer.
-    rl_skips_optimizer = rl_cfg.perform_rl_step and rl_cfg.rl_skip_optimizer
-    if (args.skip_train or rl_skips_optimizer) and not args.no_load_optim:
+    # --skip-train builds no optimizer. An algorithm that builds none either
+    # (--rl-skip-optimizer) is derived by the run's root container: its flags are not parsed here.
+    if args.skip_train and not args.no_load_optim:
         args.no_load_optim = True
         warn_rank_0('enabling --no-load-optim: the run builds no optimizer.')
 

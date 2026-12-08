@@ -2594,7 +2594,7 @@ def setup_model_and_optimizer(
     timers = get_timers()
     one_logger = get_one_logger()
 
-    build_optimizer = cfg.builds_optimizer()
+    build_optimizer = get_root_config_container().builds_optimizer()
     wrap_with_ddp = build_optimizer
 
     # A typed model config owns inputs without replacing an explicit application callback.

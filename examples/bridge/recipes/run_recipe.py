@@ -2,8 +2,10 @@
 
 """Launch a native MLM recipe under torch.distributed.run.
 
-Select a zero-argument Python config factory with --recipe module:function.
-Trailing dotted KEY=VALUE overrides update existing config fields. Dataset
+Select a zero-argument Python config factory with --recipe module:function. It returns
+the training container, or the run's root container when the run has algorithm sections.
+Trailing dotted KEY=VALUE overrides update existing config fields of what the recipe
+returns (a root's start at its member: training.train.train_iters=100). Dataset
 selection belongs to the recipe's cfg.data; this runner does not synchronize
 sequence lengths or finalize configs. Python recipes must be trusted code.
 """
@@ -72,14 +74,17 @@ def main(argv: list[str] | None = None) -> None:
     from megatron.core._rank_utils import safe_get_rank
     from megatron.core.parallel_state import destroy_model_parallel
     from megatron.training.api import pretrain
-    from megatron.training.config import PretrainConfigContainer
+    from megatron.training.config import PretrainConfigContainer, RootConfigContainer
     from megatron.training.config.utils import apply_config_overrides
 
     config = _load_callable(options.recipe)()
-    if not isinstance(config, PretrainConfigContainer):
-        raise TypeError("Recipe must return an MLM PretrainConfigContainer")
+    if not isinstance(config, (PretrainConfigContainer, RootConfigContainer)):
+        raise TypeError("Recipe must return an MLM PretrainConfigContainer or RootConfigContainer")
     apply_config_overrides(config, options.overrides)
-    forward_step = _load_callable(options.forward_step or _default_forward_step(config.model))
+    training = RootConfigContainer.wrap(config).training
+    if training is None:
+        raise TypeError("Recipe must describe a training run")
+    forward_step = _load_callable(options.forward_step or _default_forward_step(training.model))
     if options.dry_run:
         config.validate()
         if safe_get_rank() == 0:

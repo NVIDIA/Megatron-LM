@@ -2769,11 +2769,11 @@ def prepare_data_for_update(
                         samples_ratio_per_step=samples_ratio_per_step,
                         num_bins_this_rank = len(packing_context.packed_trajs),
                         bin_seq_indices = packing_context.packing_info.bin_seq_indices,
-                        global_batch_size=cfg.train.global_batch_size,
-                        micro_batch_size=cfg.train.micro_batch_size,
-                        decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
+                        global_batch_size=train_cfg.global_batch_size,
+                        micro_batch_size=train_cfg.micro_batch_size,
+                        decrease_batch_size_if_needed=train_cfg.decrease_batch_size_if_needed,
                    )
-                    return get_microbatch_dataloader(len(packing_context.packed_trajs), cfg.train.micro_batch_size)
+                    return get_microbatch_dataloader(len(packing_context.packed_trajs), train_cfg.micro_batch_size)
                 # Because of multiturn, our batch sizes for non-sequence packed trajectories are not fixed anymore.
                 # As in sequence packing above, we need to reconfigure it too.
                 runtime_state.packing_context = None
@@ -2781,16 +2781,16 @@ def prepare_data_for_update(
                 reconfigure_num_microbatches_calculator(
                     rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
                     global_batch_size=math.ceil(samples_ratio_per_step*total_rows),
-                    micro_batch_size=cfg.train.micro_batch_size,
-                    decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
+                    micro_batch_size=train_cfg.micro_batch_size,
+                    decrease_batch_size_if_needed=train_cfg.decrease_batch_size_if_needed,
                     data_parallel_size=mpu.get_data_parallel_world_size(),
                 )
                 data = TensorDataset(
                     compute_trajs, advantages, original_loss_mask, original_position_ids, *logprob_columns
                 )
-                return DataLoader(data, batch_size=cfg.train.micro_batch_size)
+                return DataLoader(data, batch_size=train_cfg.micro_batch_size)
 
-        if cfg.rl.rl_skip_trainer_logprobs:
+        if rl_cfg.rl_skip_trainer_logprobs:
             # No passes: the batch carries no log-probs.
             return RerunDataIterator(itertools.cycle(create_loader())), group_stats, example_groups
 

@@ -16,11 +16,13 @@ from megatron.training.config import LogitsLoadConfig, LogitsSaveConfig, Offline
 
 
 def _config(offline=None):
+    """A run's root container, as far as the loss selection reads it."""
     return SimpleNamespace(
-        offline_distillation=offline,
-        distillation=None,
-        rerun_state_machine=SimpleNamespace(
-            check_for_nan_in_loss=False, check_for_spiky_loss=False, spiky_loss_factor=10
+        algorithm=SimpleNamespace(offline_distillation=offline, distillation=None),
+        training=SimpleNamespace(
+            rerun_state_machine=SimpleNamespace(
+                check_for_nan_in_loss=False, check_for_spiky_loss=False, spiky_loss_factor=10
+            )
         ),
     )
 
@@ -116,7 +118,7 @@ def test_online_kd_uses_actual_model_and_preserves_eval_behavior(monkeypatch):
     monkeypatch.setattr(online, 'is_distillation_model', utils.is_distillation_model)
     model = Model()
     cfg = _config()
-    cfg.distillation = object()
+    cfg.algorithm.distillation = object()
     callback = losses.build_loss_func(cfg)
     mask, output = torch.tensor([1.0, 0.0]), torch.tensor([2.0, 4.0])
     loss, tokens, report = callback(mask, output, model=model)
@@ -148,9 +150,9 @@ def test_shared_checks_validate_the_selected_loss(monkeypatch, value, algorithm)
         offline = OfflineDistillationConfig(student_load=LogitsLoadConfig(directory='/cache'))
     cfg = _config(offline)
     if algorithm == 'online':
-        cfg.distillation = object()
-    cfg.rerun_state_machine.check_for_nan_in_loss = True
-    cfg.rerun_state_machine.check_for_spiky_loss = True
+        cfg.algorithm.distillation = object()
+    cfg.training.rerun_state_machine.check_for_nan_in_loss = True
+    cfg.training.rerun_state_machine.check_for_spiky_loss = True
     checks = []
 
     def validate_result(*, result, rejection_func, fatal, **kwargs):

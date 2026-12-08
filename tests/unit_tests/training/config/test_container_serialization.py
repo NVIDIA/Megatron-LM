@@ -15,6 +15,7 @@ from megatron.training.config import (
     LogitsLoadConfig,
     LogitsSaveConfig,
     OfflineDistillationConfig,
+    PretrainConfigContainer,
     RootConfigContainer,
 )
 from megatron.training.config.mixed_precision import MixedPrecisionConfig, bf16_mixed

@@ -63,11 +63,7 @@ from megatron.core.utils import (
     unwrap_model,
 )
 from megatron.training.argument_utils import checkpoint_config_from_args, project_checkpoint_policy
-from megatron.training.config import (
-    CheckpointConfig,
-    PretrainConfigContainer,
-    TokenizerConfig,
-)
+from megatron.training.config import CheckpointConfig, PretrainConfigContainer, TokenizerConfig
 from megatron.training.global_vars import (
     get_root_config_container,
     get_run_config,

@@ -57,11 +57,7 @@ from megatron.training.arguments import add_logits_distillation_args, parse_and_
 from megatron.training.config import AlgorithmConfigContainer, RootConfigContainer
 from megatron.training.datasets.providers import build_gpt_datasets, is_dataset_built_on_rank
 from megatron.training.datasets.utils import get_dataset_input_length
-from megatron.training.global_vars import (
-    get_offline_distillation_config,
-    get_run_config,
-    set_run_config,
-)
+from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.initialize import _get_embedding_ranks as get_embedding_ranks
 from megatron.training.losses import build_loss_func, language_model_loss
 from megatron.training.training import update_seqlen_stats_from_cu_seqlens
@@ -396,11 +392,12 @@ if __name__ == "__main__":
         algorithm = AlgorithmConfigContainer(
             distillation=distillation, offline_distillation=offline_distillation
         )
-    set_run_config(RootConfigContainer(training=full_config, algorithm=algorithm))
+    root_config = RootConfigContainer(training=full_config, algorithm=algorithm)
+    set_run_config(root_config)
     pretrain(
         full_config,
         train_valid_test_datasets_provider,
         ModelType.encoder_or_decoder,
-        partial(forward_step, loss_func=build_loss_func(full_config)),
+        partial(forward_step, loss_func=build_loss_func(root_config)),
         store=store,
     )

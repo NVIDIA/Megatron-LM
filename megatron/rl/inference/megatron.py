@@ -21,7 +21,7 @@ from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.utils import get_pg_size, log_single_rank
 from megatron.rl.config import get_rl_config
 from megatron.training.config import InferenceConfigContainer
-from megatron.training.global_vars import get_container_tokenizer
+from megatron.training.global_vars import get_args, get_container_tokenizer
 from megatron.training.utils import print_rank_0
 
 from ..server.api import InferenceServer
@@ -148,7 +148,7 @@ class MegatronLocal(MegatronChatInterface, InferenceServer):
                 tokenizer=inference_engine.controller.tokenizer,
                 rank=dist.get_rank(),
                 server_port=kwargs.get('port', 8294),
-                hostname=args.host,
+                hostname=get_args().host,
                 parsers=rl_cfg.rl_inference_parsers,
                 verbose=kwargs.get('verbose', False),
                 multimodal_prompt_config=getattr(

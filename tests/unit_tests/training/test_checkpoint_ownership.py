@@ -10,8 +10,10 @@ from unittest.mock import Mock, patch
 import pytest
 
 from megatron.core.distributed import TorchFullyShardedDataParallelConfig
+from megatron.rl.config import add_rl_args, rollout_inference_container_from_args
 from megatron.training import async_utils, global_vars, training
 from megatron.training.argument_utils import (
+    _default_config_from_args,
     checkpoint_config_from_args,
     inference_cfg_container_from_args,
     pretrain_cfg_container_from_args,
@@ -19,10 +21,12 @@ from megatron.training.argument_utils import (
 )
 from megatron.training.arguments import parse_args, validate_args
 from megatron.training.config import (
+    AlgorithmConfigContainer,
     CheckpointConfig,
     InferenceConfigContainer,
     InferenceSetupConfig,
     RLConfig,
+    RootConfigContainer,
 )
 from megatron.training.utils import common_utils
 
@@ -53,6 +57,15 @@ def _inference_container(**checkpoint_kwargs):
         model=None,
         checkpoint=CheckpointConfig(**checkpoint_kwargs),
         inference=InferenceSetupConfig(),
+    )
+
+
+def _rl_root(training, **rl):
+    """An RL run's root container around `training`."""
+    return RootConfigContainer(
+        training=training,
+        inference=_inference_container(),
+        algorithm=AlgorithmConfigContainer(rl=RLConfig(perform_rl_step=True, **rl)),
     )
 
 
@@ -436,12 +449,14 @@ def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, 
     zero_jump.finalize()
     assert zero_jump.checkpoint.replication_jump == 0
     # A run that builds no optimizer has no optimizer state to load: --skip-train (under an RL
-    # step too) and --rl-skip-optimizer disable the load, once.
+    # step too) and --rl-skip-optimizer disable the load, once. The training container derives it
+    # for skip_train; the RL section's skip is the root container's to derive.
     run_config.validation.skip_train = skip == "skip_train"
-    run_config.rl.rl_skip_optimizer = skip == "rl_skip_optimizer"
+    root = _rl_root(run_config, rl_skip_optimizer=skip == "rl_skip_optimizer")
     run_config.train.micro_batch_size = 1
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", Namespace(batch_parallel_size=1))
-    run_config.finalize()
+    monkeypatch.setattr(type(root), "_validate_rl", lambda *a, **k: None)
+    root.finalize()
     assert run_config.checkpoint.load_optim is False
     assert warnings_log == ['enabling --no-load-optim: the run builds no optimizer.']
 
@@ -449,30 +464,42 @@ def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, 
 @pytest.mark.parametrize("cli", [False, True], ids=["native", "cli"])
 def test_a_run_without_an_optimizer_accepts_the_streaming_load(run_config, warnings_log, cli):
     """--stream-ckpt-dequant requires load_optim off; it is left unset here. A rollout-only run is
-    rejected while it builds its optimizer and accepted under --rl-skip-optimizer: validate() checks
-    the load policy finalize() derives, which validate_args has already derived on the CLI."""
+    rejected while it builds its optimizer and accepted under --rl-skip-optimizer: the root
+    container tells the training container's validation that the run builds no optimizer, and
+    its finalize() derives the load policy. validate_args does not parse the RL flags, so a CLI
+    run and a native root take the same path."""
 
-    def container(**skips):
+    def run(**skips):
         rl = dict(perform_rl_step=True, rl_rollout_only=True, **skips)
         if cli:
             flags = ["--" + name.replace("_", "-") for name in rl]
-            args = _validated("--stream-ckpt-dequant", "--train-iters", "10", *flags)
-            return pretrain_cfg_container_from_args(args)
+            argv = ["--stream-ckpt-dequant", "--train-iters", "10", *flags]
+            with patch("sys.argv", ["test_checkpoint_ownership.py", *MODEL_ARGV, *argv]):
+                args = validate_args(parse_args(extra_args_provider=add_rl_args), {})
+            training = pretrain_cfg_container_from_args(args)
+            return RootConfigContainer(
+                training=training,
+                inference=rollout_inference_container_from_args(args, training),
+                algorithm=AlgorithmConfigContainer(rl=_default_config_from_args(RLConfig, args)),
+            )
         run_config.checkpoint = CheckpointConfig(stream_ckpt_dequant=True)
-        run_config.rl = RLConfig(**rl)
         run_config.train.micro_batch_size, run_config.train.train_iters = 1, 10
-        return run_config
+        return _rl_root(run_config, **{k: v for k, v in rl.items() if k != "perform_rl_step"})
 
     with pytest.raises(AssertionError, match="requires --no-load-optim"):
-        container(rl_skip_trainer_logprobs=True).validate()
-    cfg = container(rl_skip_optimizer=True, rl_skip_trainer_logprobs=True)
-    before = asdict(cfg.checkpoint)
-    cfg.validate()
-    assert asdict(cfg.checkpoint) == before and cfg.checkpoint.load_optim is (not cli)
-    cfg.finalize()
-    cfg.finalize()
-    assert cfg.checkpoint.load_optim is False
-    assert len(warnings_log) == (0 if cli else 1)
+        run(rl_skip_trainer_logprobs=True).validate()
+    root = run(rl_skip_optimizer=True, rl_skip_trainer_logprobs=True)
+    checkpoint = root.training.checkpoint
+    before = asdict(checkpoint)
+    root.validate()
+    assert asdict(checkpoint) == before and checkpoint.load_optim is True
+    # The training container on its own does not know of the RL section's skip.
+    with pytest.raises(AssertionError, match="requires --no-load-optim"):
+        root.training.validate()
+    root.finalize()
+    root.finalize()
+    assert checkpoint.load_optim is False
+    assert len(warnings_log) == 1
 
 
 def test_set_global_variables_finalizes_an_inference_container(monkeypatch):

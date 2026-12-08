@@ -198,6 +198,7 @@ class RLSetupCallback(Callback):
     def on_data_init_start(self, context: CallbackContext) -> None:
         args = get_args()
         cfg = get_run_config()
+        rl_config = get_rl_config()
         self.model = context.model
         self.optimizer = context.optimizer
         self.inference_model = build_rollout_inference_model(
@@ -209,12 +210,12 @@ class RLSetupCallback(Callback):
         if not cfg.validation.skip_train:
             # GRPO loop state; eval-only runs (--skip-train) evaluate the loaded weights directly.
             # Only the reference log-prob pass reads the reference weights.
-            if not self._rl_config.rl_skip_trainer_logprobs:
+            if not rl_config.rl_skip_trainer_logprobs:
                 self.ref_state_dict = load_reference_state_dict(
                     self.model,
                     context.checkpointing_context,
                     args,
-                    rollout_only=get_rl_config().rl_rollout_only,
+                    rollout_only=rl_config.rl_rollout_only,
                 )
             # RL runs on the plain MPU groups: the loop's data-parallel size for them.
             reinitialize_grpo_microbatch_calculator(args, mpu.get_data_parallel_world_size())
@@ -222,7 +223,7 @@ class RLSetupCallback(Callback):
             logger,
             logging.INFO,
             describe_run_mode(
-                self._rl_config,
+                rl_config,
                 skip_train=cfg.validation.skip_train,
                 optimizer_built=self.optimizer is not None,
             ),
