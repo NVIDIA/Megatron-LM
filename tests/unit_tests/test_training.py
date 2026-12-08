@@ -475,7 +475,12 @@ class TestTraining:
 
     def _configure_dataloader_resume(self, run_config, tmp_path, iteration, strict=False):
         """Save a loader cursor of 100 at iteration 5, and resume at `iteration`."""
-        state_dir = str(tmp_path)
+        # pytest gives every rank its own tmp_path, but only data rank 0 creates the state
+        # directory (as on a shared filesystem). Use rank 0's path everywhere so the other
+        # ranks' saves do not fail and desynchronize the collectives that follow.
+        shared_dir = [str(tmp_path)]
+        torch.distributed.broadcast_object_list(shared_dir, src=0)
+        state_dir = shared_dir[0]
         maybe_save_dataloader_state(
             SimpleNamespace(iterable=_StatefulLoader(cursor=100)), 5, state_dir
         )
