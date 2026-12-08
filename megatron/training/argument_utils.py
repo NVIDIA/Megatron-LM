@@ -57,6 +57,7 @@ from megatron.training.config import (
 )
 from megatron.training.config.dataset_config import dataset_type_from_family
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
+from megatron.training.datasets.varlen_dataset import VarlenDatasetConfig
 from megatron.training.models import (
     BertModelConfig,
     GPTModelConfig,
@@ -1012,7 +1013,7 @@ def project_checkpoint_policy(
     return projected
 
 
-# args attribute -> Megatron Core GPTDatasetConfig field, as the legacy entry-point factories read
+# Dataset config field -> args attribute, as the legacy entry-point factories read
 # them. The fields the container writes (layout, validation flags) are listed separately.
 _DATASET_FIELD_SOURCES = {
     "random_seed": "seed",
@@ -1119,15 +1120,30 @@ def gpt_data_config_from_args(args: Namespace) -> DataConfig:
         "gpt": GPTDatasetConfig,
         "fim": GPTFIMDatasetConfig,
         "sft": SFTDatasetConfig,
-        "varlen": GPTDatasetConfig,
+        "varlen": VarlenDatasetConfig,
     }[family]
+    if family in ("sft", "varlen") and has_source:
+        for source in (
+            "reset_position_ids",
+            "reset_attention_mask",
+            "create_attention_mask_in_dataloader",
+        ):
+            if getattr(args, source):
+                raise ValueError(
+                    f"{dataset_type.__name__} builds its own positions and attention masks; "
+                    "use --no-create-attention-mask-in-dataloader without "
+                    "--reset-position-ids or --reset-attention-mask."
+                )
+    config_fields = {field.name for field in dataclasses.fields(config_cls)}
     kwargs: dict[str, Any] = {
         field_name: deepcopy(getattr(args, source))
         for field_name, source in _DATASET_FIELD_SOURCES.items()
+        if field_name in config_fields
     }
     kwargs["blend"] = blend
     kwargs["blend_per_split"] = blend_per_split
-    kwargs["sequences_per_dataset"] = sequences_per_dataset
+    if family in ("gpt", "fim"):
+        kwargs["sequences_per_dataset"] = sequences_per_dataset
     if family == "sft":
         kwargs["sft_loss_log_mode"] = args.sft_loss_log_mode
     if family == "fim":

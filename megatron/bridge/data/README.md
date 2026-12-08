@@ -21,6 +21,17 @@ dynamic-shape communication and a compatible batch path. Core's online
 global-batch packing scheduler is separate and remains supported by the data
 interfaces. Existing indexed GPT/FIM/SFT/Varlen selection is unchanged.
 
+Native SFT and Varlen now use separate configs derived from
+`OnlineTokenizedDatasetConfig`, not `GPTDatasetConfig`. Core keeps indexed GPT/FIM
+options; the online-tokenized base carries padding topology. Bridge's builder
+configs remain independent of this indexed/blended-data hierarchy. All families
+share the same `DataConfig` and native `DataloaderConfig`.
+
+For Bridge configs, `sequence_length` describes the content length before offline
+packing, and `output_sequence_length` describes the emitted row/pack width.
+The run container and token accounting use the output width, so selecting a
+larger offline pack does not increase the content truncation limit.
+
 This remains a preparatory port, not end-to-end model recipe validation. Model-specific
 forward steps (VLM/MIMO/DPO), distributed packing integration and automatic external
 loader-state checkpoint/resume integration remain follow-up work. DPO's unused

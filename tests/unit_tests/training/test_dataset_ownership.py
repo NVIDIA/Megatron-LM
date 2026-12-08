@@ -34,7 +34,11 @@ from megatron.training.config import DataConfig, DataloaderConfig, PretrainConfi
 from megatron.training.config import container as container_module
 from megatron.training.config.dataset_config import CONTAINER_WRITTEN_FIELDS
 from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDataset
-from megatron.training.datasets.varlen_dataset import MockVarlenDataset, VarlenDataset
+from megatron.training.datasets.varlen_dataset import (
+    MockVarlenDataset,
+    VarlenDataset,
+    VarlenDatasetConfig,
+)
 from megatron.training.models import GPTModelConfig, LLaVAModelConfig, T5ModelConfig
 from tests.unit_tests.test_utilities import Utils
 
@@ -54,7 +58,7 @@ CORE_DEFAULTS = {
 
 
 def _written_fields(dataset):
-    return {name: getattr(dataset, name) for name in CORE_DEFAULTS}
+    return {name: getattr(dataset, name) for name in CORE_DEFAULTS if hasattr(dataset, name)}
 
 
 @pytest.fixture(scope="module")
@@ -196,7 +200,8 @@ def test_container_from_args_builds_the_core_fields_from_every_data_argument(
     dataset = data.dataset
     assert type(dataset) is GPTDatasetConfig and data.dataset_type is GPTDataset
     for field_name, source in _DATASET_FIELD_SOURCES.items():
-        assert getattr(dataset, field_name) == getattr(args, source), field_name
+        if hasattr(dataset, field_name):
+            assert getattr(dataset, field_name) == getattr(args, source), field_name
     assert dataset.sequence_length == 64 and dataset.split == "9,1,0"
     assert dataset.blend == BLEND and dataset.blend_per_split is None
     assert dataset.sequences_per_dataset == {"prefix-a": [10, 2], "prefix-b": [20, 4]}
@@ -212,7 +217,9 @@ def test_container_from_args_builds_the_core_fields_from_every_data_argument(
     # Runtime state and the fields the container writes are not taken from the arguments by the
     # container factory.
     assert dataset.tokenizer is None
-    assert _written_fields(dataset) == CORE_DEFAULTS
+    assert _written_fields(dataset) == {
+        k: v for k, v in CORE_DEFAULTS.items() if hasattr(dataset, k)
+    }
     assert data.dataloader == DataloaderConfig(
         dataloader_type="cyclic", num_workers=0, data_sharding=False
     )
@@ -476,12 +483,9 @@ def test_online_dataset_cli_reports_unsupported_masks(family_flag, unsupported_f
     extra = [family_flag, *SOURCE, "--calculate-per-token-loss"]
     if unsupported_flag is not None:
         extra += ["--no-create-attention-mask-in-dataloader", unsupported_flag]
-    data = gpt_data_config_from_args(_validated(extra))
-    with pytest.raises(
-        ValueError,
-        match="--no-create-attention-mask-in-dataloader.*--reset-position-ids.*--reset-attention-mask",
-    ):
-        data.validate()  # the real SFT / varlen datasets assert these per sample
+    args = _validated(extra)
+    with pytest.raises(ValueError, match="builds its own positions and attention masks"):
+        gpt_data_config_from_args(args)
 
 
 def test_the_run_execution_length_matches_fixed_dataset_rows(container_factory, monkeypatch):
@@ -830,13 +834,7 @@ def test_varlen_datasets_and_the_packing_scheduler(container_factory, monkeypatc
     it); SBHD validation excludes one and emits fixed-width rows."""
     monkeypatch.setattr(container_module, "safe_get_world_size", lambda: 2)
     _, cfg = container_factory(["--seq-length", "64"])
-    plain = GPTDatasetConfig(
-        sequence_length=64,
-        random_seed=1,
-        reset_position_ids=False,
-        reset_attention_mask=False,
-        eod_mask_loss=False,
-    )
+    plain = VarlenDatasetConfig(sequence_length=64, random_seed=1)
     cfg.data = DataConfig(
         dataset=plain, dataset_type=MockVarlenDataset, dataloader=cfg.data.dataloader
     )
@@ -845,16 +843,12 @@ def test_varlen_datasets_and_the_packing_scheduler(container_factory, monkeypatc
         cfg.validate()
     cfg.model = _layout(sequence_packing_scheduler="dp_balanced", max_seq_length_per_sample=128)
     cfg.validate()
-    sbhd = GPTDatasetConfig(
+    sbhd = VarlenDatasetConfig(
         sequence_length=64,
         random_seed=1,
         blend=(["prefix-a"], None),
         split="9,1,0",
         varlen_sbhd_validation=True,
-        reset_position_ids=False,
-        reset_attention_mask=False,
-        create_attention_mask=False,
-        eod_mask_loss=False,
     )
     cfg.data = DataConfig(dataset=sbhd, dataset_type=VarlenDataset, dataloader=cfg.data.dataloader)
     cfg.model = _layout(sequence_packing_scheduler="dp_balanced")

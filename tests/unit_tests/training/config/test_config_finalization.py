@@ -431,9 +431,11 @@ def test_dataset_content_limit_and_execution_bound_are_distinct(run_config, pack
         dataset=(SFTDatasetConfig if packed else GPTDatasetConfig)(
             random_seed=1234,
             sequence_length=8,
-            reset_position_ids=False,
-            reset_attention_mask=False,
-            eod_mask_loss=False,
+            **(
+                {}
+                if packed
+                else dict(reset_position_ids=False, reset_attention_mask=False, eod_mask_loss=False)
+            ),
         ),
         dataset_type=MockSFTDataset if packed else MockGPTDataset,
     )
@@ -523,14 +525,7 @@ def test_sft_pack_validates_physical_shape(run_config, bound, capacity, error):
     cfg.model.transformer.max_seq_length_per_sample = bound
     cfg.model.transformer.context_parallel_size = 2
     cfg.data = DataConfig(
-        dataset=SFTDatasetConfig(
-            random_seed=1234,
-            sequence_length=9,
-            reset_position_ids=False,
-            reset_attention_mask=False,
-            eod_mask_loss=False,
-        ),
-        dataset_type=MockSFTDataset,
+        dataset=SFTDatasetConfig(random_seed=1234, sequence_length=9), dataset_type=MockSFTDataset
     )
     if error is None:
         # Conversation truncation need not align; the emitted pack must.
@@ -540,7 +535,7 @@ def test_sft_pack_validates_physical_shape(run_config, bound, capacity, error):
             cfg.validate()
 
 
-def test_legacy_sft_config_requires_matching_execution_width(run_config):
+def test_python_sft_requires_its_own_dataset_config(run_config):
     cfg = run_config
     cfg.model.transformer.max_seq_length_per_sample = 32
     cfg.data = DataConfig(
@@ -553,10 +548,8 @@ def test_legacy_sft_config_requires_matching_execution_width(run_config):
         ),
         dataset_type=MockSFTDataset,
     )
-    with pytest.raises(ValueError, match="Use SFTDatasetConfig"):
+    with pytest.raises(ValueError, match="requires the gpt dataset family"):
         cfg.validate()
-    cfg.model.transformer.max_seq_length_per_sample = 16
-    cfg.validate()
 
 
 @pytest.mark.parametrize("inference", [False, True])

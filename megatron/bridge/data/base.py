@@ -36,6 +36,11 @@ class DatasetConfig(NativeDatasetConfig):
 
     @property
     def sequence_length(self) -> int:
+        """Content length used by the dataset's tokenization/truncation."""
+        return self.seq_length
+
+    @property
+    def output_sequence_length(self) -> int:
         """Output row width, including offline packing when selected."""
         specs = getattr(self, "offline_packing_specs", None)
         return specs.packed_sequence_size if specs is not None else self.seq_length

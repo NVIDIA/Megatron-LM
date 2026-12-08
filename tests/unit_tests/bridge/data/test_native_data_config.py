@@ -22,6 +22,7 @@ from megatron.training.config import (
 )
 from megatron.training.datasets import data_samplers
 from megatron.training.datasets.providers import build_gpt_datasets
+from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import GPTModelConfig
 from megatron.training.recipes.sft import _sft_common
 
@@ -46,6 +47,8 @@ def test_sft_recipe_edits_validate_without_mutation_and_roundtrip():
     restored.finalize()
     assert isinstance(restored.data.dataset, GPTSFTDatasetConfig)
     assert type(restored.data.dataloader) is DataloaderConfig
+    assert restored.data.dataset.sequence_length == 64
+    assert get_training_data_sequence_length(restored) == 128
     assert restored.model.transformer.max_seq_length_per_sample == 128
     assert not restored.data.dataloader.persistent_workers
     # No loader settings leak into the saved dataset section, or tokenizer into either.

@@ -39,7 +39,12 @@ class DatasetConfig(ABC):
     @property
     @abstractmethod
     def sequence_length(self) -> int:
-        """Maximum output width used for model buffers and token accounting."""
+        """Content length before optional packing and padding."""
+
+    @property
+    def output_sequence_length(self) -> int:
+        """Maximum row width for model buffers and token accounting."""
+        return self.sequence_length
 
     @abstractmethod
     def validate(self) -> None:

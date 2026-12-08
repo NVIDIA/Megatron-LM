@@ -32,7 +32,11 @@ from megatron.training.config.instantiate_utils import (
 from megatron.training.config.utils import sanitize_dataclass_config, serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
 from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDataset, SFTDatasetConfig
-from megatron.training.datasets.varlen_dataset import MockVarlenDataset, VarlenDataset
+from megatron.training.datasets.varlen_dataset import (
+    MockVarlenDataset,
+    VarlenDataset,
+    VarlenDatasetConfig,
+)
 
 BOOLS = dict(reset_position_ids=False, reset_attention_mask=False, eod_mask_loss=False)
 BLEND = (["prefix-a", "prefix-b"], [0.3, 0.7])
@@ -127,7 +131,7 @@ def test_bind_tokenizer_runs_megatron_cores_checks(tokenizer):
         DataConfig(dataset=_dataset(reset_position_ids=None)).bind_tokenizer(tokenizer)
     sbhd = DataConfig(
         dataset=_dataset(
-            GPTDatasetConfig, varlen_sbhd_validation=True, dynamic_context_parallel=True
+            VarlenDatasetConfig, varlen_sbhd_validation=True, dynamic_context_parallel=True
         )
     )
     with pytest.raises(AssertionError, match="varlen-sbhd-validation"):
@@ -297,10 +301,11 @@ def test_implicit_class_resolution():
         (_dataset(), GPTDataset, "select MockGPTDataset"),
         (_dataset(), VarlenDataset, "select MockVarlenDataset"),
         (_fim(blend=None, split=None), GPTFIMDataset, "no mock dataset for the fim family"),
-        (_dataset(blend=BLEND, split="1,1,1"), GPTFIMDataset, "requires GPTFIMDatasetConfig"),
+        (_dataset(blend=BLEND, split="1,1,1"), GPTFIMDataset, "requires the gpt dataset family"),
         (_fim(), GPTDataset, "requires the fim dataset family"),
         (_fim(), SFTDataset, "requires the fim dataset family"),
-        (_dataset(GPTDatasetConfig, varlen_sbhd_validation=True), MockVarlenDataset, "requires real data"),
+        (_dataset(VarlenDatasetConfig, varlen_sbhd_validation=True), MockVarlenDataset, "requires real data"),
+        (_dataset(VarlenDatasetConfig, varlen_sbhd_validation=True), None, "requires real data"),
         (_dataset(), object, "must be one of the dataset classes"),
         (_dataset(), "GPTDataset", "must be one of the dataset classes"),
     ],
@@ -317,9 +322,9 @@ def test_selected_class_must_match_the_config(dataset, dataset_type, message):
         (_dataset(), MockGPTDataset),
         (_dataset(SFTDatasetConfig, blend=BLEND, split="1,1,1"), SFTDataset),
         (_dataset(SFTDatasetConfig), MockSFTDataset),
-        (_dataset(GPTDatasetConfig), MockVarlenDataset),
+        (_dataset(VarlenDatasetConfig), MockVarlenDataset),
         (
-            _dataset(GPTDatasetConfig, blend=BLEND, split="1,1,1", varlen_sbhd_validation=True),
+            _dataset(VarlenDatasetConfig, blend=BLEND, split="1,1,1", varlen_sbhd_validation=True),
             VarlenDataset,
         ),
         (_fim(), GPTFIMDataset),
@@ -329,33 +334,9 @@ def test_explicit_classes_accepted(dataset, dataset_type):
     assert resolve_dataset_class(dataset, dataset_type) is dataset_type
 
 
-@pytest.mark.parametrize(
-    ("dataset_type", "mock_type", "config_cls"),
-    [
-        (SFTDataset, MockSFTDataset, SFTDatasetConfig),
-        (VarlenDataset, MockVarlenDataset, GPTDatasetConfig),
-    ],
-)
-@pytest.mark.parametrize(
-    "option", ["reset_position_ids", "reset_attention_mask", "create_attention_mask"]
-)
-def test_sft_and_varlen_datasets_reject_the_gpt_position_and_mask_options(
-    dataset_type, mock_type, config_cls, option
-):
-    """They assert these per sample: the section reports them at validate(), for a Python
-    section and the CLI flags alike; the mock classes keep Megatron Core's defaults."""
-    dataset = _dataset(config_cls, blend=BLEND, split="1,1,1", create_attention_mask=False)
-    section = DataConfig(dataset=dataset, dataset_type=dataset_type)
-    section.validate()
-    setattr(dataset, option, True)
-    with pytest.raises(ValueError, match=f"{dataset_type.__name__}.*{option}"):
-        section.validate()
-    DataConfig(dataset=_dataset(config_cls), dataset_type=mock_type).validate()
-
-
 def test_varlen_sbhd_validation_excludes_dynamic_cp(tokenizer):
     cfg = _dataset(
-        GPTDatasetConfig,
+        VarlenDatasetConfig,
         tokenizer=tokenizer,
         varlen_sbhd_validation=True,
         dynamic_context_parallel=True,
@@ -376,11 +357,11 @@ def test_class_table_and_packedness():
         dataset_type_from_family("bert", mock=False)
     plain = _dataset()
     assert is_packed_sequence(SFTDataset, plain) and is_packed_sequence(MockSFTDataset, plain)
-    assert is_packed_sequence(VarlenDataset, _dataset(GPTDatasetConfig)) and is_packed_sequence(
-        MockVarlenDataset, _dataset(GPTDatasetConfig)
+    assert is_packed_sequence(VarlenDataset, _dataset(VarlenDatasetConfig)) and is_packed_sequence(
+        MockVarlenDataset, _dataset(VarlenDatasetConfig)
     )
     assert not is_packed_sequence(
-        VarlenDataset, _dataset(GPTDatasetConfig, varlen_sbhd_validation=True)
+        VarlenDataset, _dataset(VarlenDatasetConfig, varlen_sbhd_validation=True)
     )
     assert not is_packed_sequence(GPTDataset, plain) and not is_packed_sequence(
         GPTFIMDataset, plain
@@ -405,12 +386,20 @@ def test_sample_predicates_and_the_collate_term_per_family(
     """is_sft() is the SFT family exactly, is_packed_sequence the THD metadata (SFT and unpacked
     varlen), yields_unpacked_samples() the loader's identity-collate term (unpacked varlen only):
     SFT samples are packed but fixed-width and must go through the default collate."""
-    config_cls = SFTDatasetConfig if is_sft else GPTDatasetConfig
+    config_cls = (
+        SFTDatasetConfig
+        if is_sft
+        else (
+            VarlenDatasetConfig
+            if dataset_type in (VarlenDataset, MockVarlenDataset)
+            else GPTDatasetConfig
+        )
+    )
     data = DataConfig(dataset=_dataset(config_cls, **overrides), dataset_type=dataset_type)
     assert data.is_sft() is is_sft
     assert is_packed_sequence(dataset_type, data.dataset) is packed
     assert data.yields_unpacked_samples() is unpacked
-    assert data.creates_attention_mask() is (dataset_type in (GPTDataset, MockGPTDataset))
+    assert data.creates_attention_mask() is (config_cls is GPTDatasetConfig)
     assert data.has_cu_seqlens() is is_sft and data.use_per_sequence_balancing() is False
 
 
@@ -493,26 +482,40 @@ def test_dataloader_config_validation():
 
 
 @pytest.mark.parametrize(
-    "config_cls,dataset_type,owned_field,unused_field",
+    "config_cls,dataset_type,owned_field,unused_field,legacy_sft_target",
     [
         (
             SFTDatasetConfig,
             MockSFTDataset,
             "sft_mock_dataset_config_json",
             "varlen_mock_dataset_config_json",
+            False,
         ),
         (
-            GPTDatasetConfig,
+            SFTDatasetConfig,
+            MockSFTDataset,
+            "sft_mock_dataset_config_json",
+            "varlen_mock_dataset_config_json",
+            True,
+        ),
+        (
+            VarlenDatasetConfig,
             MockVarlenDataset,
             "varlen_mock_dataset_config_json",
             "sft_mock_dataset_config_json",
+            False,
         ),
     ],
 )
 def test_legacy_union_schema_loads_as_the_selected_family(
-    config_cls, dataset_type, owned_field, unused_field, caplog
+    config_cls, dataset_type, owned_field, unused_field, legacy_sft_target, caplog
 ):
     section = DataConfig(dataset=_dataset()).to_cfg_dict()
+    if legacy_sft_target:
+        # #9375's SFT subclass still inherits the full GPT field set.
+        section["dataset"][
+            "_target_"
+        ] = f"{SFTDatasetConfig.__module__}.{SFTDatasetConfig.__qualname__}"
     section["dataset_type"] = {
         "_target_": f"{dataset_type.__module__}.{dataset_type.__qualname__}",
         "_call_": False,
@@ -523,8 +526,8 @@ def test_legacy_union_schema_loads_as_the_selected_family(
     assert section == original  # loading does not mutate the checkpoint dictionary
     assert type(restored.dataset) is config_cls
     assert getattr(restored.dataset, owned_field) == '{"seed": 7}'
-    assert getattr(restored.dataset, unused_field) == "{}"
-    assert "Dropping legacy fields" not in caplog.text
+    assert not hasattr(restored.dataset, unused_field)
+    assert "Dropping legacy fields" in caplog.text
     restored.validate()
     saved = restored.to_cfg_dict()
     reloaded = instantiate(sanitize_dataclass_config(saved), mode=InstantiationMode.STRICT)
@@ -532,6 +535,20 @@ def test_legacy_union_schema_loads_as_the_selected_family(
     section["dataset"]["unknown_dataset_field"] = 1
     with pytest.raises(InstantiationException, match="unknown_dataset_field"):
         instantiate(sanitize_dataclass_config(section), mode=InstantiationMode.STRICT)
+
+
+def test_legacy_real_sft_cannot_silently_discard_unsupported_masking():
+    section = DataConfig(dataset=_dataset(blend=BLEND, split="9,1,0")).to_cfg_dict()
+    section["dataset_type"] = {
+        "_target_": f"{SFTDataset.__module__}.{SFTDataset.__qualname__}",
+        "_call_": False,
+    }
+    with pytest.raises(ValueError, match="does not support create_attention_mask=True"):
+        sanitize_dataclass_config(section)
+    section["dataset"]["create_attention_mask"] = False
+    restored = instantiate(sanitize_dataclass_config(section), mode=InstantiationMode.STRICT)
+    restored.validate()
+    assert type(restored.dataset) is SFTDatasetConfig
 
 
 def test_legacy_derived_keys_are_dropped_on_load():

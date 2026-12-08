@@ -10,8 +10,8 @@ import pytest
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.training.config import DataConfig
 from megatron.training.config.dataset_config import dataset_type_from_family
-from megatron.training.datasets.sft_dataset import MockSFTDataset
-from megatron.training.datasets.varlen_dataset import MockVarlenDataset
+from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDatasetConfig
+from megatron.training.datasets.varlen_dataset import MockVarlenDataset, VarlenDatasetConfig
 from megatron.training.distillation import utils as distillation_utils
 
 BOOLS = dict(reset_position_ids=False, reset_attention_mask=False, eod_mask_loss=False)
@@ -40,6 +40,10 @@ def test_packedness_follows_the_data_section(
             create_attention_mask=not inter_document_masking,
             **BOOLS,
         )
+        if dataset_type is MockSFTDataset:
+            dataset = SFTDatasetConfig(sequence_length=16, random_seed=1)
+        elif dataset_type is MockVarlenDataset:
+            dataset = VarlenDatasetConfig(sequence_length=16, random_seed=1)
         data = DataConfig(dataset=dataset, dataset_type=dataset_type)
     monkeypatch.setattr(distillation_utils, "get_run_config", lambda: SimpleNamespace(data=data))
     assert distillation_utils.is_packed_sequence_run() is expected
@@ -48,14 +52,18 @@ def test_packedness_follows_the_data_section(
 @pytest.mark.parametrize("sft,inter_document", [(True, False), (False, True), (False, False)])
 def test_packing_comes_from_the_dataset_config(sft, inter_document):
     data = DataConfig(
-        dataset=GPTDatasetConfig(
-            sequence_length=16,
-            random_seed=1234,
-            reset_position_ids=False,
-            reset_attention_mask=False,
-            eod_mask_loss=False,
-            inter_document_masking=inter_document,
-            create_attention_mask=not inter_document,
+        dataset=(
+            SFTDatasetConfig(sequence_length=16, random_seed=1234)
+            if sft
+            else GPTDatasetConfig(
+                sequence_length=16,
+                random_seed=1234,
+                reset_position_ids=False,
+                reset_attention_mask=False,
+                eod_mask_loss=False,
+                inter_document_masking=inter_document,
+                create_attention_mask=not inter_document,
+            )
         ),
         dataset_type=dataset_type_from_family("sft" if sft else "gpt", mock=True),
     )
