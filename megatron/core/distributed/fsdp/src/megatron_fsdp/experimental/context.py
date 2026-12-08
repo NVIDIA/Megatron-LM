@@ -32,7 +32,7 @@ class GradientFinalizationMode(enum.Enum):
 
     | Mode | Outer reduction | Automatic wait at autograd completion |
     | --- | --- | --- |
-    | SKIP_OUTER | Skip | No |
+    | REDUCE_INNER_ONLY | Skip | No |
     | REDUCE_OUTER | Launch as gradients become ready | No |
     | REDUCE_OUTER_AND_WAIT (default) | Launch as gradients become ready | Yes |
 
@@ -41,8 +41,8 @@ class GradientFinalizationMode(enum.Enum):
     ``finalize_gradients()`` scope.
     """
 
-    SKIP_OUTER = enum.auto()
-    """Skip outer reduction and the automatic completion wait during accumulation."""
+    REDUCE_INNER_ONLY = enum.auto()
+    """Accumulate with inner reduction only and no automatic completion wait."""
 
     REDUCE_OUTER = enum.auto()
     """Launch outer reduction; the caller must call ``finish_grad_sync()`` afterward."""
@@ -63,6 +63,7 @@ class FsdpContext:
     use_symmetric_memory: bool
     # Prefetch uses construction order unless execution-order recording is enabled.
     execution_order: ExecutionOrder
+    prefetch_order: PrefetchOrder
     # Topology metadata must not keep modules alive after construction.
     _roots: WeakKeyDictionary[nn.Module, None]
     # Names are relative to each FSDP root and absent until finalization.
@@ -107,6 +108,7 @@ class FsdpContext:
         self._gradient_finalization_mode = gradient_finalization_mode
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
         self.execution_order = ExecutionOrder()
+        self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
         self._post_backward_hook_registered = False
         self._delayed_post_backward_callbacks: list[
@@ -219,7 +221,7 @@ class FsdpContext:
     ) -> Iterator[None]:
         """Scope outer reduction and completion-wait behavior for backward calls.
 
-        Use SKIP_OUTER while accumulating gradients across backward calls. For the last
+        Use REDUCE_INNER_ONLY while accumulating gradients across backward calls. For the last
         backward before the optimizer step, use REDUCE_OUTER_AND_WAIT for automatic
         completion, or REDUCE_OUTER and call finish_grad_sync() after all backward work,
         including backward_dw(). Inner reduction and weight cleanup run in every mode.
@@ -265,8 +267,8 @@ class FsdpContext:
         and before reading or modifying gradients. This enqueues a stream dependency;
         it does not block the CPU or wait for reductions that have not yet been launched.
         """
-        # TODO(wujingyue): Support SKIP_OUTER even on the last microbatch by launching pending
-        # outer reductions here before waiting, instead of requiring backward to launch them.
+        # TODO(wujingyue): Support REDUCE_INNER_ONLY on the last microbatch by
+        # launching pending outer reductions here before waiting.
 
         # A backward prefetch may gather a frozen module that never runs backward.
         # Restore bindings and clear its gather state so the next iteration
