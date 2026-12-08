@@ -20,7 +20,8 @@
 Megatron Bridge for Ling MoE2 Model.
 
 This module provides the bridge implementation for converting between HuggingFace
-Bailing MoE2 models and Megatron-Core format.
+Bailing MoE2 models and Megatron-Core format. Transformers has no Ling 2.0 model; the checkpoints
+ship their config and model classes as remote code, so load them with ``trust_remote_code=True``.
 
 Supported models:
 - inclusionAI/Ling-mini-base-2.0-5T
@@ -36,14 +37,8 @@ Supported models:
 
 from typing import Any
 
-from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
+from transformers import PretrainedConfig
 
-from megatron.bridge.models.bailing.modeling_bailing_moe_v2.configuration_bailing_moe_v2 import (
-    BailingMoeV2Config,
-)
-from megatron.bridge.models.bailing.modeling_bailing_moe_v2.modeling_bailing_moe_v2 import (
-    BailingMoeV2ForCausalLM,
-)
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.models.conversion.param_mapping import (
@@ -54,15 +49,16 @@ from megatron.bridge.models.conversion.param_mapping import (
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
 from megatron.core.models.gpt.gpt_model import GPTModel
 
-# Register the Bailing MoE V2 config and model classes with transformers Auto classes.
-# This allows AutoConfig.from_pretrained and AutoModelForCausalLM to resolve "bailing_moe_v2"
-# without requiring hub access (works in offline CI environments).
-AutoConfig.register("bailing_moe_v2", BailingMoeV2Config, exist_ok=True)
-AutoModelForCausalLM.register(BailingMoeV2Config, BailingMoeV2ForCausalLM, exist_ok=True)
-
 # RoPE types the conversion maps: Megatron Core applies plain RoPE, or YaRN through the shared
 # config mapping.
 _SUPPORTED_ROPE_TYPES = (None, "default", "yarn")
+
+# The released checkpoints' remote config and model classes.
+_AUTO_MAP = {
+    "AutoConfig": "configuration_bailing_moe_v2.BailingMoeV2Config",
+    "AutoModel": "modeling_bailing_moe_v2.BailingMoeV2Model",
+    "AutoModelForCausalLM": "modeling_bailing_moe_v2.BailingMoeV2ForCausalLM",
+}
 
 
 def _check_supported_hf_config(hf_config: PretrainedConfig) -> None:
@@ -144,7 +140,7 @@ def _first_k_dense_replace(moe_layer_freq: int | list[int], num_layers: int) -> 
 
 
 @MegatronModelBridge.register_bridge(
-    source="BailingMoeV2ForCausalLM", target=GPTModel, model_type="bailing_moe_v2"
+    source="BailingMoeV2ForCausalLM", target=GPTModel, model_type="bailing_moe"
 )
 class BailingMoeV2Bridge(MegatronModelBridge):
     """
@@ -152,11 +148,35 @@ class BailingMoeV2Bridge(MegatronModelBridge):
 
     Example:
         >>> from megatron.bridge import AutoBridge
-        >>> bridge = AutoBridge.from_hf_pretrained("inclusionAI/Ling-mini-2.0")
+        >>> bridge = AutoBridge.from_hf_pretrained(
+        ...     "inclusionAI/Ling-mini-2.0", trust_remote_code=True
+        ... )
         >>> model_config = bridge.get_model_config()
     """
 
     MODEL_CONFIG_CLASS = BridgeGPTModelConfig
+
+    @property
+    def SUPPORTS_HF_PRETRAINED_EXPORT(self) -> bool:  # pylint: disable=invalid-name
+        """Allow a Hugging Face export only when it can include the releases' remote code.
+
+        Transformers has no Ling 2.0 classes, so an exported checkpoint loads only through the
+        remote code that its ``auto_map`` names. AutoBridge keeps that ``auto_map`` and copies the
+        code files only when it trusts remote code. It reads this flag on every rank before it
+        writes anything, so an export without that trust fails here.
+
+        Raises:
+            ValueError: If the bridge does not trust remote code.
+        """
+        if not self.trust_remote_code:
+            raise ValueError(
+                "A Ling 2.0 export loads only through the remote code of the released checkpoints, "
+                "which AutoBridge exports only when it trusts remote code. Export from a bridge "
+                "created with trust_remote_code=True from a checkpoint that has that code: "
+                "AutoBridge.from_hf_pretrained(path, trust_remote_code=True) or "
+                "AutoBridge.from_auto_config(megatron_path, hf_model_id, trust_remote_code=True)."
+            )
+        return True
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face Ling MoE V2 config to builder config kwargs.
@@ -202,7 +222,9 @@ class BailingMoeV2Bridge(MegatronModelBridge):
 
         The Hugging Face config describes the layer pattern by its number of leading dense
         layers, ``first_k_dense_replace``, and counts MTP layers in ``num_nextn_predict_layers``,
-        where 0 means none.
+        where 0 means none. Like the released checkpoints, it declares ``model_type``
+        ``bailing_moe`` and loads its config and model classes as remote code through
+        ``auto_map``.
 
         Raises:
             ValueError: If ``moe_layer_freq`` interleaves dense and MoE layers.
@@ -212,6 +234,7 @@ class BailingMoeV2Bridge(MegatronModelBridge):
             model_config.moe_layer_freq, model_config.num_layers
         )
         hf_config["num_nextn_predict_layers"] = model_config.mtp_num_layers or 0
+        hf_config["auto_map"] = dict(_AUTO_MAP)
         return hf_config
 
     def mapping_registry(self) -> MegatronMappingRegistry:
