@@ -67,6 +67,8 @@ def get_media_token_ids(
     tokenizer, multimodal_prompt_config, modalities=("image", "video")
 ) -> set[int]:
     """Token IDs of the compact media placeholders the engine expands, skipping undefined ones."""
+    if multimodal_prompt_config is None:
+        return set()
     token_ids = {
         resolve_media_token_id(tokenizer, multimodal_prompt_config.get_spec(modality).model_token)
         for modality in modalities

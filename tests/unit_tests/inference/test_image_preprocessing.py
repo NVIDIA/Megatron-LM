@@ -373,6 +373,7 @@ def test_get_media_token_ids_skips_undefined_tokens_and_honors_modalities():
     )
     assert get_media_token_ids(tokenizer, config) == {8, 9}
     assert get_media_token_ids(tokenizer, config, ["image"]) == {9}
+    assert get_media_token_ids(tokenizer, None) == set()
 
     config = MultimodalPromptConfig(
         image_spec=MediaPromptSpec(model_token="<image>"),

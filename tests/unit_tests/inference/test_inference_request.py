@@ -20,6 +20,7 @@ from megatron.core.inference.inference_request import (
     OffloadedRequestPayload,
     ResumedGeneration,
     Status,
+    _serialize_inference_value,
     compute_block_hashes_batched,
     compute_media_cache_key,
     deserialize_ndarray,
@@ -31,6 +32,7 @@ from megatron.core.inference.inference_request import (
     serialize_tensor,
     split_packed_media_items,
     unwrap_serialized_tensors,
+    update_inference_hash,
 )
 from megatron.core.inference.sampling_params import SamplingParams
 
@@ -126,6 +128,26 @@ def test_serialization_helpers_round_trip():
     binary_tensor = torch.tensor([4, 5, 6], dtype=torch.int64)
     out = unwrap_serialized_tensors({"tokens": ("tensor", serialize_tensor(binary_tensor))})
     assert out["tokens"] == [4, 5, 6]
+
+
+@pytest.mark.parametrize(
+    "value, python_value",
+    [
+        (np.int64(3), 3),
+        (np.float32(1.5), 1.5),
+        (np.bool_(True), True),
+        ([np.int64(0), np.int64(1)], [0, 1]),
+        ({"fps": [np.float32(30.0)]}, {"fps": [30.0]}),
+    ],
+)
+def test_numpy_scalars_hash_and_serialize_like_python_values(value, python_value):
+    def digest(data):
+        hash_obj = hashlib.sha256()
+        update_inference_hash(hash_obj, data)
+        return hash_obj.digest()
+
+    assert digest(value) == digest(python_value)
+    assert _serialize_inference_value(value) == _serialize_inference_value(python_value)
 
 
 def test_prepared_multimodal_data_protects_computed_identity():

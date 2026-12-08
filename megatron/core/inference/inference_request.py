@@ -95,8 +95,13 @@ def deserialize_ndarray(obj: dict) -> np.ndarray:
     return np.array(obj["data"], dtype=np.dtype(obj["dtype"]))
 
 
+_NUMPY_SCALAR_TYPES = (np.bool_, np.integer, np.floating)
+
+
 def _serialize_inference_value(value: Any) -> Any:
     """Recursively convert supported inference values to msgpack-safe values."""
+    if isinstance(value, _NUMPY_SCALAR_TYPES):
+        value = value.item()
     if isinstance(value, torch.Tensor):
         return ("tensor", serialize_tensor(value))
     if isinstance(value, np.ndarray):
@@ -224,6 +229,8 @@ def update_inference_hash(hash_obj, data: Any):
     values raise ``TypeError`` rather than relying on a potentially unstable
     string representation.
     """
+    if isinstance(data, _NUMPY_SCALAR_TYPES):
+        data = data.item()
     if isinstance(data, dict):
         if any(not isinstance(key, str) for key in data):
             raise TypeError(f"Cannot hash inference dictionary with non-string keys: {data!r}")
