@@ -236,7 +236,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
             or mscale != getattr(self, "mscale_cached", None)
         ):
             self._set_cos_sin_cache(seq_len, offset, dtype, packed_seq, cp_group, mscale)
-        return (self.cos_cached[:seq_len, ...], self.sin_cached[:seq_len, ...])
+        return self._cached_cos_sin_views(seq_len)
 
 
 setattr(YarnRotaryEmbedding.forward, "cache_clear", YarnRotaryEmbedding.clear_cache)
