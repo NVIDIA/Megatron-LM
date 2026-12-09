@@ -519,6 +519,10 @@ class MegatronLLMEngine(LLMEngine):
                 }
                 if params.return_log_probs:
                     chunk["log_probs"] = log_probs
+                if final.get("policy_epoch") is not None:
+                    chunk["engine_data"] = {
+                        "policy_epoch": [list(boundary) for boundary in final["policy_epoch"]]
+                    }
                 completed = True
                 yield chunk
                 return
