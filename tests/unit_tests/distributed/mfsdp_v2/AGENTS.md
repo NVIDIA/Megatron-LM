@@ -33,8 +33,8 @@ Follow https://testing.googleblog.com/2019/12/testing-on-toilet-tests-too-dry-ma
 A reader should understand a test without chasing helpers.
 
 - Put setup, action, and expected result in the test body. Share only
-  mechanical plumbing (model construction, the training loop in
-  `training_utils.py`), never the assertions or the scenario.
+  mechanical plumbing (such as the training loop in `training_utils.py`), never
+  the assertions or the scenario.
 - Do not hide the scenario behind a helper with many flags or a large
   `parametrize` matrix. A parameter should change one visible thing and address
   a distinct failure mode.
