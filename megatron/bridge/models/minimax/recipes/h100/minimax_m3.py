@@ -16,8 +16,7 @@ Launch with MLM's examples/bridge/recipes/run_recipe.py. On each of the 32 nodes
     python -m torch.distributed.run --nnodes=32 --nproc-per-node=8 --node-rank=<rank> \\
         --master-addr=<first node> --master-port=<port> \\
         examples/bridge/recipes/run_recipe.py \\
-        --recipe $MODULE:minimax_m3_pretrain_256gpu_h100_bf16_config \\
-        --forward-step megatron.training.forward_steps.llm_step:forward_step
+        --recipe $MODULE:minimax_m3_pretrain_256gpu_h100_bf16_config
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 
@@ -76,4 +75,5 @@ def minimax_m3_pretrain_256gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False)
     cfg.comm_overlap.delay_wgrad_compute = False
     cfg.comm_overlap.overlap_moe_expert_parallel_comm = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg

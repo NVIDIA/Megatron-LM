@@ -65,6 +65,8 @@ def test_recipe_validates_serializes_and_finalizes(tmp_path, monkeypatch):
     cfg = minimax_m3_pretrain_256gpu_h100_bf16_config()
     # As in Bridge, the language model alone, as MiniMax-M3's converter config describes it.
     assert type(cfg.model) is MiniMaxM3ModelConfig
+    # The recipe also names the step it trains with.
+    assert cfg.forward_step == "megatron.training.forward_steps.llm_step:forward_step"
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
