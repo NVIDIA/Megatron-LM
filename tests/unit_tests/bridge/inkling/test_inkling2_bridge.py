@@ -493,7 +493,7 @@ def test_finalize_accepts_default_zigzag_context_parallelism(bridge, hf_config, 
     config = bridge.hf_config_to_model_config(hf_config)
     config.transformer.context_parallel_size = 2
     monkeypatch.setattr(
-        "megatron.bridge.models.hybrid.model_config.BridgeHybridModelConfig.finalize",
+        "megatron.bridge.models.common.hybrid.model_config.BridgeHybridModelConfig.finalize",
         lambda self: None,
     )
     config.finalize()

@@ -200,7 +200,7 @@ def test_default_zigzag_context_parallelism_reaches_hybrid_finalize(hf_config):
     config = MuseSparkBridge().hf_config_to_model_config(hf_config)
     config.transformer.context_parallel_size = 2
     with patch(
-        "megatron.bridge.models.hybrid.model_config.BridgeHybridModelConfig.finalize"
+        "megatron.bridge.models.common.hybrid.model_config.BridgeHybridModelConfig.finalize"
     ) as finalize:
         config.finalize()
     finalize.assert_called_once()
