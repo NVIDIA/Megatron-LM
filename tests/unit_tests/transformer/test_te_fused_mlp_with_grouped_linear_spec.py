@@ -547,6 +547,15 @@ class TestTEFusedMLPWithGroupedLinearSpec:
             pytest.skip(reason)
         native_params = precision.endswith("_native")
         compute_precision = precision.removesuffix("_native")
+        # Older TE omits the probability tensor for unit activation scales, but the
+        # NVFP4 RHT-amax wrapper still requires it (fixed in TE #3851). Gate these
+        # cases on TE 3.0+, including development builds.
+        if (
+            glu_interleave_size == 32
+            and compute_precision == "nvfp4"
+            and not is_te_min_version("3.0.0.dev0")
+        ):
+            pytest.skip("NVFP4 unit-scale RHT-amax coverage requires TE >= 3.0.0.dev0")
         if glu_interleave_size is None:
             require_canonical_grouped_glu(
                 "bf16" if precision == "bf16_override" else compute_precision
