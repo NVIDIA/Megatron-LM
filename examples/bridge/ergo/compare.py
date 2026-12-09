@@ -35,7 +35,7 @@ def measurements(directory, stage, step, world):
     return rows
 
 
-def summarize(directory, stage, world):
+def summarize(directory, stage, world, *, released_checkpoint=False):
     step_one = measurements(directory / "control", stage, 1, world)
     summary = {
         "stage": stage,
@@ -60,10 +60,14 @@ def summarize(directory, stage, world):
     if stage == "sizing":
         return summary
     checkpoint = directory / "checkpoint"
-    if (checkpoint / "latest_checkpointed_iteration.txt").read_text().strip() != "1":
-        raise ValueError("Expected the step-1 optimizer and model checkpoint")
-    if not (checkpoint / "iter_0000001" / ".metadata").is_file():
-        raise ValueError("Missing DCP checkpoint metadata")
+    if released_checkpoint:
+        if stage != "full" or checkpoint.exists() or checkpoint.is_symlink():
+            raise ValueError("Expected the full job's native checkpoint to have been removed")
+    else:
+        if (checkpoint / "latest_checkpointed_iteration.txt").read_text().strip() != "1":
+            raise ValueError("Expected the step-1 optimizer and model checkpoint")
+        if not (checkpoint / "iter_0000001" / ".metadata").is_file():
+            raise ValueError("Missing DCP checkpoint metadata")
     control = measurements(directory / "control", stage, 2, world)
     resumed = measurements(directory / "resumed", stage, 2, world)
     for a, b in zip(control, resumed, strict=True):
@@ -96,7 +100,31 @@ def summarize(directory, stage, world):
             a["after_sha256"] == b["after_sha256"] for a, b in zip(control, resumed, strict=True)
         ),
     )
+    if released_checkpoint:
+        verified = json.loads((directory / "verified-replay.json").read_text())
+        if verified != summary:
+            raise ValueError(
+                "Rank metrics differ from the replay verified before checkpoint removal"
+            )
     return summary
+
+
+def prepare_full_export(directory, release, world, *, cleanup_job_id=None):
+    """Verify every replayed rank before relinquishing the job's native checkpoint."""
+    from examples.bridge.ergo.checkpoint_retention import remove_checkpoint
+    from examples.bridge.ergo.verify_export import preflight
+
+    export = directory / "hf-export"
+    if export.exists() or export.is_symlink():
+        raise FileExistsError(export)
+    replay = summarize(directory, "full", world)
+    if cleanup_job_id is not None:
+        with (directory / "verified-replay.json").open("x") as out:
+            json.dump(replay, out, sort_keys=True)
+        remove_checkpoint(directory, cleanup_job_id)
+    space = preflight(release, directory, "export")
+    with (directory / "space-before-export.json").open("x") as out:
+        json.dump(space, out, sort_keys=True)
 
 
 if __name__ == "__main__":
@@ -105,7 +133,9 @@ if __name__ == "__main__":
     parser.add_argument("stage", choices=("tiny", "sizing", "full"))
     parser.add_argument("world", type=int)
     args = parser.parse_args()
-    result = summarize(args.directory, args.stage, args.world)
+    released = args.stage == "full" and (args.directory / "verified-replay.json").is_file()
+    result = summarize(args.directory, args.stage, args.world, released_checkpoint=released)
     if args.stage == "full":
+        result["native_checkpoint_retained"] = not released
         result["hf_export"] = json.loads((args.directory / "export.json").read_text())
     print(json.dumps(result, indent=2))

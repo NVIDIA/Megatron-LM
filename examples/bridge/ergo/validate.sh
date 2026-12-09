@@ -86,7 +86,8 @@ if [[ $stage == full ]]; then
         for ((i=0; i<nodes; i++)); do wait_for_preflight "$parts/part-$i.json"; done
         "${verify[@]}" --merge-parts "$parts" > "$run/release.tmp"
         "${py[@]}" examples/bridge/ergo/verify_export.py "$release" "$run" \
-            --preflight checkpoint-and-export > "$run/space-before-training.json"
+            --preflight checkpoint-then-export > "$run/space-before-training.json"
+        "${py[@]}" examples/bridge/ergo/checkpoint_retention.py mark "$run" "$job"
         mv "$run/release.tmp" "$run/release.json"
     else
         wait_for_preflight "$run/release.json"
@@ -111,16 +112,7 @@ else
     # The new process loads optimizer, RNG, model, scheduler and data progress from step 1.
     hf_assets=()
     if [[ $stage == full ]]; then
-        if [[ $node == 0 ]]; then
-            trap 'echo "HF export space check failed" > "$rendezvous.failed"' ERR
-            "${py[@]}" examples/bridge/ergo/verify_export.py "$release" "$run" \
-                --preflight export > "$run/space-before-export.tmp"
-            mv "$run/space-before-export.tmp" "$run/space-before-export.json"
-            trap - ERR
-        else
-            wait_for_preflight "$run/space-before-export.json"
-        fi
-        hf_assets=(--ergo-export-source "$release")
+        hf_assets=(--ergo-export-source "$release" --ergo-remove-replayed-checkpoint)
     fi
     "${launch[@]}" --ergo-resume --load "$run/checkpoint" --exit-on-missing-checkpoint \
         --ergo-results "$run/resumed" "${hf_assets[@]}"

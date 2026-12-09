@@ -50,6 +50,11 @@ def options(parser):
         help="Original HF metadata and tokenizer for resumed export",
     )
     parser.add_argument("--ergo-resume", action="store_true")
+    parser.add_argument(
+        "--ergo-remove-replayed-checkpoint",
+        action="store_true",
+        help="Remove this full job's temporary native checkpoint after verifying step 2 on all ranks",
+    )
     return parser
 
 
@@ -136,6 +141,12 @@ def build_config():
         return parser
 
     args = parse_and_validate_args(extra_args_provider=add_args)
+    if args.ergo_remove_replayed_checkpoint and (
+        not args.ergo_export_source
+        or not args.load
+        or Path(args.load).absolute() != args.ergo_results.absolute().parent / "checkpoint"
+    ):
+        raise ValueError("Checkpoint removal requires a full replay from this run's checkpoint")
     if args.hybrid_layer_pattern != model.hybrid_layer_pattern or args.num_layers != tf.num_layers:
         raise ValueError("Hybrid layer pattern or physical depth disagrees with the Ergo release")
     world = int(os.environ["WORLD_SIZE"])
@@ -382,7 +393,7 @@ class Evidence(Callback):
     def on_train_end(self, context):
         if not self.args.ergo_export_source:
             return
-        from examples.bridge.ergo.compare import summarize
+        from examples.bridge.ergo.compare import prepare_full_export
 
         run = self.args.ergo_results.parent
         export = run / "hf-export"
@@ -392,11 +403,20 @@ class Evidence(Callback):
         error = [None]
         if dist.get_rank() == 0:
             try:
-                summarize(run, "full", dist.get_world_size())
-                if export.exists():
-                    raise FileExistsError(export)
-            except (OSError, ValueError, KeyError) as exc:
-                error[0] = str(exc)
+                cleanup_job = (
+                    os.environ["SLURM_JOB_ID"]
+                    if self.args.ergo_remove_replayed_checkpoint
+                    else None
+                )
+                prepare_full_export(
+                    run,
+                    self.args.ergo_export_source,
+                    dist.get_world_size(),
+                    cleanup_job_id=cleanup_job,
+                )
+            except Exception as exc:
+                # Every rank must leave the same broadcast, including on a filesystem error.
+                error[0] = f"{type(exc).__name__}: {exc}"
         dist.broadcast_object_list(error, src=0)
         if error[0] is not None:
             raise RuntimeError(f"Full-model export preflight failed: {error[0]}")

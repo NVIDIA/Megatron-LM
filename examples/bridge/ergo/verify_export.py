@@ -12,6 +12,8 @@ from pathlib import Path
 
 from safetensors import safe_open
 
+PREFLIGHT_MODES = ("checkpoint-and-export", "checkpoint-then-export", "export")
+
 
 def indexed_headers(directory):
     """Read the index and the declared shapes and dtypes, without reading tensor data."""
@@ -70,7 +72,7 @@ def export_tensor_bytes(layout):
 
 def preflight(release: Path, run_dir: Path, mode: str) -> dict:
     """Check available bytes for the tensor payloads written during the final job."""
-    if mode not in ("checkpoint-and-export", "export"):
+    if mode not in PREFLIGHT_MODES:
         raise ValueError(f"Unknown scratch preflight mode: {mode}")
     source, _, _ = indexed_headers(release)
     layout = export_layout(source)
@@ -81,7 +83,12 @@ def preflight(release: Path, run_dir: Path, mode: str) -> dict:
         math.prod(shape) * (4 if name.endswith(".feed_forward.router_bias") else 12)
         for name, (shape, _) in layout.items()
     )
-    required = hf_bytes + (checkpoint_bytes if mode == "checkpoint-and-export" else 0)
+    required = {
+        "checkpoint-and-export": checkpoint_bytes + hf_bytes,
+        # The native checkpoint is removed after replay, before the HF save.
+        "checkpoint-then-export": max(checkpoint_bytes, hf_bytes),
+        "export": hf_bytes,
+    }[mode]
     available = shutil.disk_usage(run_dir).free
     if available < required:
         raise ValueError(
@@ -165,7 +172,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "destination", type=Path, help="Exported checkpoint or preflight run directory"
     )
-    parser.add_argument("--preflight", choices=("checkpoint-and-export", "export"))
+    parser.add_argument("--preflight", choices=PREFLIGHT_MODES)
     args = parser.parse_args()
     if args.preflight:
         report = preflight(args.release, args.destination, args.preflight)

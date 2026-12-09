@@ -142,6 +142,7 @@ class TestScratchPreflight(unittest.TestCase):
             for mode, required in (
                 ("export", export_size),
                 ("checkpoint-and-export", native_size + export_size),
+                ("checkpoint-then-export", native_size),
             ):
                 with self.subTest(mode=mode), patch("shutil.disk_usage") as disk_usage:
                     disk_usage.return_value = SimpleNamespace(free=required)
