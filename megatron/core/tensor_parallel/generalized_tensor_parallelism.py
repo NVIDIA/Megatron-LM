@@ -657,9 +657,6 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     gather buffers' contents are forgotten and the recorded prefetch plans are built. Shards may
     therefore change only after it (finalize_model_grads calls it before the optimizer step).
     """
-    # Whole-step capture finalizes the accumulation too: it is part of the captured step, and
-    # skipping it would drop a wgrad that the accumulation window left for the fence to flush.
-    run_accum_fence = _FULL_ITERATION or not torch.cuda.is_current_stream_capturing()
     # Before wait_async_comms(), which waits without adding; also while capturing, or an in-flight
     # RS would be lost. The adds run on this stream, so they precede any DP collective that their
     # grad-ready dispatches.
@@ -671,8 +668,10 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     # The optimizer changes the shards next: no gather buffer holds a current weight after this.
     _end_gather_iteration()
     # AFTER the joins: this fires grad-ready, which can dispatch a DP collective that would
-    # race peers' main_grad.add_ still queued on rs_stream.
-    if run_accum_fence:
+    # race peers' main_grad.add_ still queued on rs_stream. Whole-step capture finalizes the
+    # accumulation too: it is part of the captured step, and skipping it would drop a wgrad that
+    # the accumulation window left for the fence to flush.
+    if _FULL_ITERATION or not torch.cuda.is_current_stream_capturing():
         _finalize_wgrad_accumulation()
     # The per-layer CG runner replay streams exist only in the eager / per-layer-CG path; under
     # whole-step capture there are no runners, so stop here while capturing.
