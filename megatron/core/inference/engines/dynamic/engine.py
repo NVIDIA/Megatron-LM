@@ -514,6 +514,13 @@ class DynamicInferenceEngine(
         self.rank = torch.distributed.get_rank()
         self.step_start_event = torch.cuda.Event(enable_timing=True)
         self.step_end_event = torch.cuda.Event(enable_timing=True)
+        # Two (start, end) pairs, indexed by step parity, so a logging step can read the step
+        # before it while timing itself; `_timed_steps[i]` is the step the pair i last timed.
+        self._step_timing_events = [
+            (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+            for _ in range(2)
+        ]
+        self._timed_steps = [None, None]
         self.capture_stats = None
 
         # Runtime state.

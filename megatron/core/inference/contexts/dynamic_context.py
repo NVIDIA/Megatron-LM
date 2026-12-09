@@ -3522,11 +3522,17 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self._pending_mamba_restores.clear()
 
         # Batch-zero newly allocated Mamba slots.
+        # Sync-free: the slot list is staged in pinned memory and copied asynchronously, and
+        # `index_fill_` passes the zero as a kernel argument. Building the index on the device
+        # from a Python list, or assigning a Python scalar through an index tensor, is a blocking
+        # H2D that synchronizes the host with all queued work (every EP dummy step zeroes its
+        # dummy request's slot here).
         if self._pending_mamba_zeros:
             device = self.mamba_conv_states.device
-            indices = torch.tensor(self._pending_mamba_zeros, dtype=torch.long, device=device)
-            self.mamba_conv_states[:, indices] = 0.0
-            self.mamba_ssm_states[:, indices] = 0.0
+            indices = torch.tensor(self._pending_mamba_zeros, dtype=torch.long, pin_memory=True)
+            indices = indices.to(device, non_blocking=True)
+            self.mamba_conv_states.index_fill_(1, indices, 0.0)
+            self.mamba_ssm_states.index_fill_(1, indices, 0.0)
             self._pending_mamba_zeros.clear()
 
     def transfer_bookkeeping_to_gpu(

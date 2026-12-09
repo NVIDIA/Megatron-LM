@@ -14,6 +14,7 @@ GEMMs must stay within MXFP8's error of BF16.
 """
 
 import types
+import warnings
 from dataclasses import astuple, dataclass
 
 import pytest
@@ -535,6 +536,173 @@ def test_parallel_layout_matches_one_rank(tmp_path_dist_ckpt, dsa_backend, cuda_
         f"{layout} vs TP1",
         outlier_fraction=MOE_OUTLIERS if layout.moe else 0.0,
         **budgets,
+    )
+
+
+@torch.inference_mode()
+def _decode_host_syncs(model, config, layout: Layout):
+    """Serve two greedy requests (an idle EP rank joins with dummy forwards) with every step under
+    ``torch.cuda.set_sync_debug_mode("warn")``; returns the number of steady decode steps and the
+    synchronization warnings raised in them."""
+    context = DynamicInferenceContext(
+        model_config=config,
+        inference_config=InferenceConfig(
+            max_sequence_length=2048,
+            max_requests=8,
+            max_tokens=2048,
+            block_size_tokens=256,
+            buffer_size_gb=0.2,
+            unified_memory_level=0,
+            num_cuda_graphs=4,
+            cuda_graph_max_tokens=CUDA_GRAPH_MAX_TOKENS,
+            use_flashinfer_fused_rope=False,
+            dsa_backend="flashinfer",
+            num_speculative_tokens=2,
+        ),
+    )
+    controller = TextGenerationController(
+        inference_wrapped_model=GPTInferenceWrapper(model, context),
+        tokenizer=types.SimpleNamespace(
+            vocab_size=VOCAB_SIZE, detokenize=lambda tokens, **kwargs: str(tokens[0])
+        ),
+    )
+    if layout.accept_drafts:
+        _favor_token_zero(controller)
+    delete_cuda_graphs()
+    engine = DynamicInferenceEngine(controller, context)
+    generator = torch.Generator().manual_seed(11)
+    # Short prompts (the prefill fits the graphs too), then a long greedy decode.
+    if _owned(layout, 0):
+        for request_id, length in enumerate((40, 90)):
+            engine._add_request(
+                DynamicInferenceRequest(
+                    request_id=request_id,
+                    prompt_tokens=torch.randint(VOCAB_SIZE, (length,), generator=generator),
+                    sampling_params=SamplingParams(
+                        num_tokens_to_generate=48, termination_id=-1, top_k=1
+                    ),
+                )
+            )
+
+    group = parallel_state.get_expert_model_parallel_group() if layout.ep > 1 else None
+    violations, checked, step = [], 0, 0
+    while True:
+        work = torch.tensor([int(engine.has_unfinished_requests())], device="cuda")
+        if group is not None:
+            torch.distributed.all_reduce(work, op=torch.distributed.ReduceOp.MAX, group=group)
+        if not work.item():
+            break
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            torch.cuda.set_sync_debug_mode("warn")
+            try:
+                serving = engine.has_unfinished_requests()
+                if serving:
+                    finished = engine.step_modern()["finished_requests"]
+                else:
+                    controller.dummy_forward()  # Join the EP peer's step.
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
+        # A steady step: past the prefill and first decode, decode-only, graphed, and no
+        # request finished. The serving rank decides; an idle rank mirrors its step.
+        steady = torch.tensor(
+            [
+                int(
+                    not serving
+                    or (
+                        step >= 3
+                        and not finished
+                        and context.using_cuda_graph_this_step()
+                        and context.is_decode_only()
+                    )
+                )
+            ],
+            device="cuda",
+        )
+        if group is not None:
+            torch.distributed.all_reduce(steady, op=torch.distributed.ReduceOp.MIN, group=group)
+        if steady.item():
+            checked += 1
+            violations += [
+                f"step {step}: {w.filename}:{w.lineno}: {w.message}"
+                for w in caught
+                if "synchroniz" in str(w.message)
+            ]
+        step += 1
+    # Sync-debug mode does not see a D2H copy into pageable memory, which blocks the host until
+    # the copy runs: the samples' CPU destinations must be pinned and contiguous (a strided
+    # pinned view is staged through pageable memory).
+    for n in (1, 2):
+        views = controller._copy_async_sched_sample_to_cpu(
+            torch.zeros(n, dtype=torch.int64, device="cuda"),
+            controller._sampled_mtp_tokens_cuda[:, :n],
+            controller._accepted_tokens_per_request[:n],
+        )[:3]
+        violations += [
+            f"{n} rows: sample destination {i} is not a contiguous pinned tensor"
+            for i, view in enumerate(views)
+            if not (view.is_pinned() and view.is_contiguous())
+        ]
+    torch.cuda.synchronize()
+    return checked, violations
+
+
+SYNC_CHECK_LAYOUTS = [
+    pytest.param(
+        Layout(moe=True, ep=2, idle_ep_rank=True, mtp=True), False, id="ep2-idle-rejected"
+    ),
+    pytest.param(
+        Layout(moe=True, ep=2, idle_ep_rank=True, mtp=True, accept_drafts=True),
+        False,
+        id="ep2-idle-accepted",
+    ),
+    pytest.param(
+        Layout(moe=True, ep=2, idle_ep_rank=True, mtp=True, accept_drafts=True),
+        True,
+        id="ep2-idle-accepted-mxfp8",
+    ),
+    pytest.param(
+        Layout(tp=2, sequence_parallel=True, moe=True, etp=2, mtp=True, accept_drafts=True),
+        False,
+        id="tp2-etp2-sp-accepted",
+    ),
+]
+
+
+@pytest.mark.parametrize("layout, mxfp8", SYNC_CHECK_LAYOUTS)
+def test_graphed_mtp_decode_steps_do_not_synchronize(layout, mxfp8):
+    """Steady CUDA-graphed decode steps with MTP never block the host on the GPU.
+
+    A blocking call inside a step (a scalar copied to the device through an index, a host list
+    turned into a device tensor, a stream synchronize) stalls the host until all queued kernels
+    finish, so it cannot prepare the next step while the GPU runs this one's MTP forwards. The
+    serving rank and an idle EP rank (dummy forwards) run every step under
+    ``torch.cuda.set_sync_debug_mode("warn")``; the steady steps (both prompts prefilled, decode
+    only, CUDA-graphed, no request finishing) must raise no synchronization warning, and the
+    samples' D2H copies must land in contiguous pinned memory. Event waits on queued copies
+    (accepted counts, samples, bookkeeping H2D) are expected and not flagged.
+    """
+    _skip_without_backend("flashinfer")
+    if Utils.world_size % max(layout.tp, layout.ep):
+        pytest.skip(f"{Utils.world_size} ranks do not split into the layout")
+    Utils.initialize_model_parallel(
+        layout.tp, 1, expert_model_parallel_size=layout.ep, expert_tensor_parallel_size=layout.etp
+    )
+    model_parallel_cuda_manual_seed(
+        123, inference_rng_tracker=True, use_cudagraphable_rng=False, force_reset_rng=True
+    )
+    torch.manual_seed(123)
+    config = _config(layout, cuda_graphs=True, mxfp8=mxfp8)
+    model = _model(config)
+    if mxfp8:
+        quantize_model_to_mxfp8(model, backend="triton")
+    checked, violations = _decode_host_syncs(model, config, layout)
+    del model
+    _release_inference_buffers()
+    Utils.destroy_model_parallel()
+    assert checked >= 5, f"only {checked} steady decode steps were checked"
+    assert not violations, "host synchronizations in graphed decode steps:\n" + "\n".join(
+        violations
     )
 
 
