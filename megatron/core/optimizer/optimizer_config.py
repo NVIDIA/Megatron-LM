@@ -492,7 +492,8 @@ class OptimizerConfig:
     RL post-training, see arXiv:2611.13545). It changes training numerics and adds zero-mean
     noise of up to one BF16 ULP to the model weights. Requires BF16 training with the
     distributed optimizer, with or without optimizer CPU offload; not supported with FP8/FP4
-    parameters, Megatron FSDP, or the precision-aware optimizer without CPU offload."""
+    parameters, Megatron FSDP, the layer-wise distributed optimizer (e.g., Muon), or the
+    precision-aware optimizer without CPU offload."""
 
     main_params_rounding_seed: int = 0
     """Seed for stochastic main params rounding. Rounding is a deterministic function of
@@ -558,6 +559,13 @@ class OptimizerConfig:
                 f"got {self.main_params_rounding!r}"
             )
         if self.main_params_rounding == 'stochastic':
+            if self.uses_layer_wise_distributed_optimizer():
+                # LayerWiseDistributedOptimizer writes back matrix weights via
+                # Float16OptimizerWithFloat16Params._copy_main_params_to_model_params (nearest).
+                raise ValueError(
+                    "main_params_rounding='stochastic' is not supported with the "
+                    "layer-wise distributed optimizer"
+                )
             if not self.use_distributed_optimizer:
                 raise ValueError(
                     "main_params_rounding='stochastic' requires the distributed optimizer"
