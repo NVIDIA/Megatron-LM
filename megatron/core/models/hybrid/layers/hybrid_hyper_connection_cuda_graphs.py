@@ -126,15 +126,13 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
             return (output,) if bias is None else (output, bias)
         _validate_mhc_te_graph_inputs(kwargs)
         if self._is_partial_moe_graph():
-            # Temporary: partial MoE graphs call the mHC owner directly, here and in
-            # _te_cuda_graph_finish_replay, rather than through the residual adapters (#7888).
-            # They never receive a recompute manager.
-            aggregated, h_res, h_post, residual = self.hyper_connection(
-                hidden_states, return_residual=True
+            aggregated, (residual, h_res, h_post) = apply_module(self.residual_read)(
+                hidden_states,
+                execution_context=HyperConnectionExecutionContext(self.hyper_connection),
             )
             outputs = self.inner_layer._te_cuda_graph_capture_forward(aggregated, *args, **kwargs)
-            # The residual must cross the graph boundary as an output so that
-            # its gradient participates in the captured backward graph.
+            # The eager write needs the read state as flat graph outputs. Returning the
+            # owner-selected residual lets its gradient flow into the captured backward pass.
             return (*outputs, h_res, h_post, residual)
         hidden_states, context = self.forward(hidden_states, *args, **kwargs)
         if context is not None:
@@ -162,14 +160,14 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
         self.inner_layer._unpack_mlp_cuda_graph_state(outputs)
         # The non-split TE graph rejects padding_mask, so the eager experts run unmasked.
         output_with_bias = self.inner_layer.mlp._te_cuda_graph_resume(outputs, None)
-        hidden_states = self.hyper_connection.fused_h_res_h_post_bda(
-            h_res,
-            residual,
-            h_post,
+        hidden_states = apply_module(self.residual_write)(
             output_with_bias,
-            dropout_prob=self.inner_layer.hidden_dropout,
+            state=(residual, h_res, h_post),
+            dropout_probability=self.inner_layer.hidden_dropout,
             training=self.training,
-            fused=self.inner_layer.config.bias_dropout_fusion,
+            execution_context=HyperConnectionExecutionContext(
+                self.hyper_connection, self.inner_layer.config.bias_dropout_fusion
+            ),
         )
         return hidden_states, None
 

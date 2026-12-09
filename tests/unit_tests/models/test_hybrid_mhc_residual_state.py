@@ -4,7 +4,7 @@
 import copy
 from collections.abc import Callable, Iterator
 from functools import partial
-from typing import NamedTuple
+from typing import NamedTuple, NoReturn
 
 import pytest
 import torch
@@ -61,6 +61,40 @@ class _SplitLayer(TransformerLayer):
         return (value, self.mlp.bias), hidden_states
 
 
+class _RouterGraphExperts(nn.Linear):
+    """MoE experts that resume after a router graph, returning its projection and their bias."""
+
+    def _te_cuda_graph_resume(
+        self, graph_outputs: list[Tensor], _padding_mask: None
+    ) -> tuple[Tensor, Tensor]:
+        (projection,) = graph_outputs
+        return projection, self.bias
+
+
+class _RouterGraphLayer(_SplitLayer):
+    """An MoE branch that runs only as a TE router graph followed by eager experts.
+
+    Together they compute the eager MLP branch of _SplitLayer. The eager MoE path fails, so a
+    case whose router graph never replays cannot pass.
+    """
+
+    def __init__(self, config: TransformerConfig) -> None:
+        super().__init__(config, attention=False)
+        self.is_moe_layer = True
+        self.mlp = _RouterGraphExperts(
+            config.hidden_size, config.hidden_size, dtype=config.params_dtype
+        )
+
+    def _te_cuda_graph_capture_forward(
+        self, hidden_states: Tensor, **_kwargs: object
+    ) -> tuple[Tensor, Tensor]:
+        # The router intermediates, then this layer's own single-stream residual.
+        return nn.functional.linear(hidden_states, self.mlp.weight), hidden_states
+
+    def _forward_mlp_output_with_bias(self, *_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("the wrapper ran the MoE branch eagerly instead of its router graph")
+
+
 class _LinearMixer(nn.Linear):
     def __init__(self, config: TransformerConfig, d_model: int, **_kwargs: object) -> None:
         super().__init__(d_model, d_model, dtype=config.params_dtype)
@@ -69,7 +103,9 @@ class _LinearMixer(nn.Linear):
         return super().forward(value), None
 
 
-def _block(backend: str, *, attention_graph_split: bool = False) -> nn.ModuleList:
+def _block(
+    backend: str, *, attention_graph_split: bool = False, router_graph: bool = False
+) -> nn.ModuleList:
     dtype = torch.bfloat16 if backend == "triton" else torch.float32
     # The split graphs only attention, between an eager mHC read and write.
     split_options = (
@@ -81,6 +117,17 @@ def _block(backend: str, *, attention_graph_split: bool = False) -> nn.ModuleLis
             mhc_recompute_attn_cuda_graph_split=True,
         )
         if attention_graph_split
+        else {}
+    )
+    # The router graph starts with the mHC read; the experts and the mHC write stay eager.
+    # Its scope requires an MoE config.
+    router_options = (
+        dict(
+            cuda_graph_impl="transformer_engine",
+            cuda_graph_modules=[CudaGraphModule.moe_router],
+            num_moe_experts=2,
+        )
+        if router_graph
         else {}
     )
     config = TransformerConfig(
@@ -98,6 +145,7 @@ def _block(backend: str, *, attention_graph_split: bool = False) -> nn.ModuleLis
         use_fused_mhc=backend == "triton",
         mhc_fused_backend="triton" if backend == "triton" else "auto",
         **split_options,
+        **router_options,
     )
     mamba = MambaLayer(
         config=config,
@@ -105,7 +153,8 @@ def _block(backend: str, *, attention_graph_split: bool = False) -> nn.ModuleLis
         layer_number=2,
         pg_collection=ProcessGroupCollection(tp=None),
     )
-    inners = [_SplitLayer(config, attention=True), mamba, _SplitLayer(config, attention=False)]
+    mlp = _RouterGraphLayer(config) if router_graph else _SplitLayer(config, attention=False)
+    inners = [_SplitLayer(config, attention=True), mamba, mlp]
     if attention_graph_split:
         # A final attention layer ends the recompute block, so its write must stay live.
         inners.append(_SplitLayer(config, attention=True))
@@ -254,30 +303,39 @@ def model_parallel() -> Iterator[None]:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Uses CUDA RNG and output-discard replay")
 @pytest.mark.usefixtures("model_parallel")
 @pytest.mark.parametrize(
-    "backend,replay,training,attention_graph_split",
+    "backend,replay,training,attention_graph_split,router_graph",
     [
-        pytest.param("native", False, True, False, id="native-train"),
-        pytest.param("native", False, False, False, id="native-eval"),
-        pytest.param("native", True, True, False, id="native-replay"),
+        pytest.param("native", False, True, False, False, id="native-train"),
+        pytest.param("native", False, False, False, False, id="native-eval"),
+        pytest.param("native", True, True, False, False, id="native-replay"),
         # Check the BF16 branch input and replay Triton aggregation and the Mamba h_post_bda write.
-        pytest.param("triton", True, True, False, id="triton-bf16-replay"),
+        pytest.param("triton", True, True, False, False, id="triton-bf16-replay"),
         # Replay attention graphs mid-block and at the block end, between eager mHC operations.
-        pytest.param("native", True, True, True, id="native-attention-graph-split-replay"),
+        pytest.param("native", True, True, True, False, id="native-attention-graph-split-replay"),
+        # Replay a router graph that starts with the mHC read and returns the read state for the
+        # eager mHC write. Partial MoE graphs reject mHC recompute.
+        pytest.param("native", False, True, False, True, id="native-moe-router-graph"),
     ],
 )
 @torch.compiler.set_stance("force_eager")
 def test_wrapper_matches_direct_owner(
-    backend: str, replay: bool, training: bool, attention_graph_split: bool
+    backend: str, replay: bool, training: bool, attention_graph_split: bool, router_graph: bool
 ) -> None:
     if backend == "triton" and not is_triton_available():
         pytest.skip("Triton mHC kernels unavailable")
-    block = _block(backend, attention_graph_split=attention_graph_split).train(training)
+    block = _block(
+        backend, attention_graph_split=attention_graph_split, router_graph=router_graph
+    ).train(training)
     reference = copy.deepcopy(block)
     for layer in block:
         if _is_split_attention(layer):
             # Replace the graph replay step; the wrapper still runs its eager mHC read and write.
             layer.te_cuda_graphs = [None]  # Any captured graph makes the wrapper replay.
             layer._te_cuda_graph_replay_graph = partial(_replay_attention_without_te, layer)
+        elif isinstance(layer.inner_layer, _RouterGraphLayer):
+            # A replay reruns what the wrapper captured: its mHC read and the router.
+            layer.te_cuda_graphs = [None]
+            layer._te_cuda_graph_replay_graph = layer._te_cuda_graph_capture_forward
     for layer in (*reference, *block):
         layer.hyper_connection.register_forward_hook(_negate_owner_residual)
     # Hooks catch wrappers that bypass either adapter's module call.
