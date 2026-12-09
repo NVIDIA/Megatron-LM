@@ -6,6 +6,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
 
+import numpy as np
 import pytest
 import torch
 
@@ -118,13 +119,20 @@ def test_embedding_min_norm_projects_split_master_shard(monkeypatch):
     assert torch.count_nonzero(embedding) == 0
 
 
-def test_embedding_min_norm_leaves_zero_at_and_above_threshold_unchanged(monkeypatch):
+@pytest.mark.parametrize(
+    "min_norm",
+    [1.0, np.float64(1.0), np.float32(1.0)],
+    ids=["float", "numpy-float64", "numpy-float32"],
+)
+def test_embedding_min_norm_leaves_zero_at_and_above_threshold_unchanged(
+    monkeypatch, min_norm: float | np.floating
+):
     full_master = torch.tensor(
         [[0.0, 0.0], [0.6, 0.8], [0.3, 0.4], [1.5, 0.0]], dtype=torch.float32
     )
     embedding = torch.nn.Parameter(torch.zeros_like(full_master, dtype=torch.bfloat16))
     embedding.main_param = full_master.flatten().clone()
-    optimizer = _fake_distributed_optimizer(embedding, min_norm=1.0)
+    optimizer = _fake_distributed_optimizer(embedding, min_norm=min_norm)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
@@ -424,6 +432,12 @@ def test_overflow_skips_optimizer_step_and_post_transform():
 def test_embedding_min_norm_rejects_nonpositive_or_nonfinite_values(value):
     with pytest.raises(ValueError, match="finite positive"):
         OptimizerConfig(embedding_min_norm=value).validate()
+
+
+def test_embedding_min_norm_rejects_tensor_threshold():
+    """Tensor thresholds are rejected; every projection step would read them from the device."""
+    with pytest.raises(TypeError, match="threshold must be a real number, not Tensor"):
+        EmbeddingMinNorm(torch.tensor(1.0)).validation_key()
 
 
 def test_embedding_min_norm_rejects_optimizer_cuda_graph():
