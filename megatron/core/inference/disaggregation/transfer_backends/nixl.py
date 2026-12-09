@@ -191,6 +191,10 @@ class NixlPullHandle:
     timeout_s: float = _POLL_TIMEOUT_S
     done: bool = False
     error: Optional[str] = None
+    # xfers[:settled] reached a terminal state and were released; the engine polls every
+    # step, so a poll re-checks only the transfers that are still in flight.
+    settled: int = 0
+    failed_contexts: Optional[List[str]] = None
 
     @property
     def storage_safe(self) -> bool:
@@ -204,32 +208,33 @@ class NixlPullHandle:
             if self.error is not None:
                 raise RuntimeError(self.error)
             return True
-        if not self.xfers:
-            self.done = True
-            return True
 
-        errors: List[str] = []
-        pending: List[str] = []
-        for xfer, ctx in zip(self.xfers, self.contexts):
+        while self.settled < len(self.xfers):
+            xfer = self.xfers[self.settled]
             state = self.agent.check_xfer_state(xfer)
-            if state == "DONE":
-                continue
+            if state not in ("DONE", "ERR"):
+                # Stop at the first transfer in flight; later ones are checked once it settles.
+                if time.perf_counter() - self.submitted_at > self.timeout_s:
+                    pending = [f"{ctx}: in flight" for ctx in self.contexts[self.settled :]]
+                    raise TimeoutError(
+                        f"NIXL transfer timed out after {self.timeout_s}s; pending={pending}"
+                    )
+                return False
             if state == "ERR":
-                errors.append(ctx)
-                continue
-            pending.append(f"{ctx}: {state}")
+                self.failed_contexts = (self.failed_contexts or []) + [self.contexts[self.settled]]
+            self.settled += 1
+            try:
+                self.agent.release_xfer_handle(xfer)
+            except Exception:  # noqa: BLE001 - the transfer itself is terminal
+                logger.exception(
+                    "NIXL release_xfer_handle failed (%s)", self.contexts[self.settled - 1]
+                )
 
-        if not pending:
-            self.done = True
-            if errors:
-                self.error = f"NIXL transfer failed ({', '.join(errors)})"
-                raise RuntimeError(self.error)
-            return True
-        if time.perf_counter() - self.submitted_at > self.timeout_s:
-            raise TimeoutError(
-                f"NIXL transfer timed out after {self.timeout_s}s; pending={pending}"
-            )
-        return False
+        self.done = True
+        if self.failed_contexts:
+            self.error = f"NIXL transfer failed ({', '.join(self.failed_contexts)})"
+            raise RuntimeError(self.error)
+        return True
 
     def wait(self) -> None:
         """Block until the transfer completes; NIXL has no blocking wait, so

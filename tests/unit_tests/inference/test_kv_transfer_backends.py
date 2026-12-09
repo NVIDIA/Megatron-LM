@@ -348,6 +348,9 @@ def test_nixl_begin_pull_blocks_uses_remote_metadata_with_fake_agent(monkeypatch
             assert self.transferred
             return "DONE"
 
+        def release_xfer_handle(self, xfer):
+            pass
+
     monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
     monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
     monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
@@ -400,6 +403,9 @@ def test_nixl_pull_coalesces_consecutive_blocks_per_outer_slice(monkeypatch):
 
         def check_xfer_state(self, xfer):
             return "DONE"
+
+        def release_xfer_handle(self, xfer):
+            pass
 
     monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
     monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
@@ -473,6 +479,9 @@ def test_nixl_begin_pull_blocks_returns_pollable_handle(monkeypatch):
             self.polls += 1
             return "DONE" if self.polls >= 2 else "PENDING"
 
+        def release_xfer_handle(self, xfer):
+            pass
+
     monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
     monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
     monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
@@ -498,6 +507,60 @@ def test_nixl_begin_pull_blocks_returns_pollable_handle(monkeypatch):
     assert backend._agent.polls == 0
     assert handle.poll() is False
     assert handle.poll() is True
+
+
+@pytest.mark.parametrize("fail_index", [None, 0, 2], ids=["all-done", "first-err", "last-err"])
+def test_nixl_handle_polls_only_in_flight_transfers_and_releases_settled_ones(fail_index):
+    """Each poll checks transfers in order up to the first one in flight, releases
+    every settled transfer exactly once, and reports errors after all settle."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    # Transfer i stays in flight for i + 1 checks, then settles.
+    class Agent:
+        def __init__(self):
+            self.checks = [0, 0, 0]
+            self.released = []
+
+        def check_xfer_state(self, xfer):
+            assert xfer not in self.released, "a released transfer was checked again"
+            self.checks[xfer] += 1
+            if self.checks[xfer] <= xfer + 1:
+                return "PROC"
+            return "ERR" if xfer == fail_index else "DONE"
+
+        def release_xfer_handle(self, xfer):
+            self.released.append(xfer)
+
+    agent = Agent()
+    handle = nixl_mod.NixlPullHandle(
+        agent=agent,
+        xfers=[0, 1, 2],
+        contexts=["a", "b", "c"],
+        submitted_at=0,
+        timeout_s=float("inf"),
+    )
+    results = []
+    error = None
+    while error is None and not (results and results[-1]):
+        try:
+            results.append(handle.poll())
+        except RuntimeError as exc:
+            error = exc
+    # Seven polls, but each transfer is checked only while it is the first in flight
+    # (checking all three on every poll would take 21 checks).
+    assert len(results) + (error is not None) == 7
+    assert agent.released == [0, 1, 2]
+    assert agent.checks == [2, 3, 4]
+    assert handle.done and handle.storage_safe
+    assert handle.xfers == [0, 1, 2]
+    if fail_index is None:
+        assert error is None and results[-1] is True
+        assert handle.poll() is True
+    else:
+        assert "abc"[fail_index] in str(error)
+        with pytest.raises(RuntimeError):
+            handle.poll()
+    assert agent.checks == [2, 3, 4]
 
 
 def test_nixl_pull_skips_a_pipeline_stage_without_kv_layers(monkeypatch):
@@ -533,6 +596,9 @@ def test_nixl_pull_skips_a_pipeline_stage_without_kv_layers(monkeypatch):
 
         def check_xfer_state(self, xfer):
             return "DONE"
+
+        def release_xfer_handle(self, xfer):
+            pass
 
     monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
     monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
