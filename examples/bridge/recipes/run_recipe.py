@@ -9,11 +9,33 @@ sequence lengths or finalize configs. Python recipes must be trusted code.
 """
 
 import argparse
+import dataclasses
 import importlib
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from pprint import pformat
+
+
+def _default_forward_step(model_config: object) -> str:
+    """Name the forward step for a model config when --forward-step is not given.
+
+    GPT and Hybrid configs, including the converter subclasses that AutoBridge's
+    get_model_config() returns, train with the text step. Vision-language configs
+    subclass the same types, so the type alone cannot tell them apart; they declare
+    vision-encoder fields, which text configs do not, and get the VLM step, as does
+    any other model config.
+    """
+    from megatron.training.models.gpt import GPTModelConfig
+    from megatron.training.models.hybrid import HybridModelConfig
+
+    # Match a whole word of the field name, so that a field such as ``source_revision`` does not.
+    declares_vision = dataclasses.is_dataclass(model_config) and any(
+        "vision" in field.name.split("_") for field in dataclasses.fields(model_config)
+    )
+    if isinstance(model_config, (GPTModelConfig, HybridModelConfig)) and not declares_vision:
+        return "megatron.training.forward_steps.llm_step:forward_step"
+    return "megatron.training.forward_steps.vlm_step:forward_step"
 
 
 def _load_callable(path: str) -> Callable:
@@ -41,33 +63,23 @@ def main(argv: list[str] | None = None) -> None:
     options = parser.parse_args(argv)
 
     # Direct script execution must also find the source-checkout package.
-    root = str(Path(__file__).resolve().parents[1])
+    root = str(Path(__file__).resolve().parents[3])
     if root not in sys.path:
         sys.path.insert(0, root)
 
     import torch
 
     from megatron.core._rank_utils import safe_get_rank
+    from megatron.core.parallel_state import destroy_model_parallel
     from megatron.training.api import pretrain
     from megatron.training.config import PretrainConfigContainer
     from megatron.training.config.utils import apply_config_overrides
-    from megatron.training.models.gpt import GPTModelConfig
-    from megatron.training.models.hybrid import HybridModelConfig
 
     config = _load_callable(options.recipe)()
     if not isinstance(config, PretrainConfigContainer):
         raise TypeError("Recipe must return an MLM PretrainConfigContainer")
     apply_config_overrides(config, options.overrides)
-    step = options.forward_step
-    if step is None:
-        # Temporary default: exact GPT/Hybrid configs use the text step; all others
-        # use the VLM step. VLM configs inherit from HybridModelConfig, so isinstance
-        # would select the wrong step. Expand this logic as recipes and steps are added.
-        if type(config.model) in (GPTModelConfig, HybridModelConfig):
-            step = "megatron.training.forward_steps.llm_step:forward_step"
-        else:
-            step = "megatron.training.forward_steps.vlm_step:forward_step"
-    forward_step = _load_callable(step)
+    forward_step = _load_callable(options.forward_step or _default_forward_step(config.model))
     if options.dry_run:
         config.validate()
         if safe_get_rank() == 0:
@@ -77,6 +89,9 @@ def main(argv: list[str] | None = None) -> None:
     # On failure, let torchrun report the exception and terminate peer ranks.
     # Collective teardown in a finally block can hang before the traceback is printed.
     if torch.distributed.is_initialized():
+        # Release model-parallel resources while their groups exist. NCCL EP borrows a
+        # communicator that must be released first, or the process hangs at exit.
+        destroy_model_parallel()
         torch.distributed.destroy_process_group()
 
 
