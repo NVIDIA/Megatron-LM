@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Restored LoRA backends preserve the unfused calculation and routing."""
+"""Restored LoRA backends preserve the unfused calculation."""
 
 import pytest
 import torch
@@ -20,8 +20,8 @@ from tests.unit_tests.test_utilities import Utils
 
 
 @pytest.fixture
-def groups(request):
-    Utils.initialize_model_parallel(getattr(request, "param", 1), 1)
+def groups():
+    Utils.initialize_model_parallel()
     model_parallel_cuda_manual_seed(123)
     precision = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
@@ -162,49 +162,11 @@ def test_grouped_bf16_matches_per_expert_math(groups, monkeypatch):
         torch.testing.assert_close(actual_grad, param.grad, atol=0.02, rtol=0.02)
 
 
-@pytest.mark.parametrize("groups", [1, 2], indirect=True, ids=["tp1", "tp2_sp"])
-def test_router_lora_preserves_routing_and_updates_adapters(groups):
+def test_router_lora_not_supported(groups):
     config = TransformerConfig(
-        num_layers=1,
-        hidden_size=32,
-        num_attention_heads=4,
-        num_moe_experts=4,
-        add_bias_linear=False,
-        moe_router_topk=2,
-        moe_router_load_balancing_type="none",
-        tensor_model_parallel_size=groups.tp.size(),
-        sequence_parallel=groups.tp.size() > 1,
+        num_layers=1, hidden_size=32, num_attention_heads=4, num_moe_experts=4
     )
     model = nn.Module()
-    model.router = TopKRouter(config=config, pg_collection=groups).cuda()
-    x = torch.randn(8, 2, 32, device="cuda", requires_grad=True)
-    padding_mask = torch.zeros(8, 2, device="cuda", dtype=torch.bool)
-    padding_mask[-1] = True
-    expected = model.router(x, padding_mask=padding_mask)
-    apply_lora(model, LoRAConfig(target_modules=["router"], dim=4), pg_collection=groups)
-    model.cuda()
-    actual = model.router(x, padding_mask=padding_mask)
-    for output, reference in zip(actual, expected):
-        torch.testing.assert_close(output, reference, rtol=0, atol=0)
-    actual[0].square().sum().backward()
-    assert model.router.to_wrap.weight.grad is None
-    assert model.router.adapter.linear_out.weight.grad.abs().sum() > 0
-    torch.optim.SGD(model.router.adapter.parameters(), lr=1).step()
-    # Different token shards must never be mixed by TP collectives inside the
-    # router adapter. Compare its replicated projection with explicit local math.
-    probe = (torch.randint_like(x, -2, 3) + groups.tp.rank()) / 4
-    adapter = model.router.adapter
-    with torch.no_grad():
-        adapter.linear_in.weight.fill_(0.125)
-        adapter.linear_out.weight.copy_(
-            torch.arange(1, 5, device="cuda").unsqueeze(1).expand(4, 4) / 4
-        )
-    logits = model.router.to_wrap.gating(probe)
-    delta = probe.sum(-1, keepdim=True) * torch.arange(1, 5, device="cuda")
-    reference = model.router.to_wrap.forward_from_logits(logits + delta)
-    for output, expected_output in zip(model.router(probe), reference):
-        torch.testing.assert_close(output, expected_output)
-    model.router.disable_adapter_layers()
-    disabled = model.router(x, padding_mask=padding_mask)
-    for output, reference in zip(disabled, expected):
-        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+    model.router = TopKRouter(config=config, pg_collection=groups)
+    with pytest.raises(NotImplementedError, match="Router LoRA is not yet supported"):
+        apply_lora(model, LoRAConfig(target_modules=["router"]), pg_collection=groups)

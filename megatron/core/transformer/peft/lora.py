@@ -79,33 +79,6 @@ class LoRALinear(AdapterWrapper):
         return combined_output, bias
 
 
-class LoRATopKRouter(AdapterWrapper):
-    """Apply a low-rank update before the router's observation and routing logic."""
-
-    def __getattr__(self, name):
-        # MoE callers still access router metadata and runtime statistics through
-        # this wrapper. Parameters remain registered only on the original router.
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            return getattr(super().__getattr__("to_wrap"), name)
-
-    def forward(self, x: torch.Tensor, *args, **kwargs):
-        """Preserve the router forward contract while adapting its gating logits."""
-        self.to_wrap._maintain_float32_expert_bias()
-        x = self.to_wrap.apply_input_jitter(x)
-        logits = self.to_wrap.gating(x)
-        if self._adapter_enabled:
-            # Router projections need not satisfy FP8 GEMM alignment (the
-            # output width is the number of experts), even in an FP8 model.
-            import transformer_engine.pytorch as te
-
-            with te.fp8_autocast(enabled=False):
-                delta = self.adapter_forward(self.adapter, x.contiguous())
-            logits = logits + delta.to(dtype=logits.dtype)
-        return self.to_wrap.forward_from_logits(logits, *args, **kwargs)
-
-
 class ModuleDict(nn.ModuleDict):
     """
     nn.ModuleDict with a sharded_state_dict implementation for checkpointing

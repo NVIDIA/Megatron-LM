@@ -132,10 +132,7 @@ Set `normalize_moe_lora=True` to use rank `dim // moe_router_topk` for expert
 layers while retaining the full rank for non-expert layers. In this mode,
 `dim` must be divisible by `moe_router_topk`.
 
-Target `router` to adapt the MoE gating logits before the existing routing and
-load-balancing logic. Router adapters are replicated across tensor-parallel
-ranks and run outside FP8 autocast; the number of experts need not meet FP8
-matrix alignment requirements.
+Router LoRA is not yet supported; targeting the MoE router raises an error.
 
 ### FP8 and grouped execution
 
@@ -148,7 +145,7 @@ dtypes use the ordinary per-expert implementation.
 The FP8 path supports current and delayed scaling, and MXFP8 on compatible
 Blackwell hardware. Token batches are padded separately for each expert; empty
 experts retain their FP8 slot so changing routing does not mix scaling history.
-Router and shared-outer grouped projections retain their non-FP8 computation.
+Shared-outer grouped adapter projections retain their non-FP8 computation.
 
 Delayed-scaling checkpoints also retain FP8 history for the frozen base and
 the adapter helpers. Keep the same expert-parallel layout when resuming grouped

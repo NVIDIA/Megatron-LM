@@ -576,7 +576,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="moe_router",
         sources=("megatron/core/transformer/moe/router.py",),
         tests=(
-            K + "test_peft_backends.py",
             K + "test_moe_kernels.py",
             "tests/unit_tests/transformer/moe/test_virtual_experts.py",
             "tests/unit_tests/transformer/moe/test_aux_loss.py",

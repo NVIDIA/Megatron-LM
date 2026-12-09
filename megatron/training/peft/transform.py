@@ -17,7 +17,6 @@ from megatron.core.transformer.peft.lora import (
     LoRALinear,
     LoRALinearSplitFC1UpGate,
     LoRALinearSplitQKV,
-    LoRATopKRouter,
     ModuleDict,
 )
 from megatron.core.transformer.peft.shared_outer import SharedOuterGroupedExpertAdapter
@@ -37,6 +36,8 @@ from .utils import matches, selected_components
 
 
 def _wrap(module, path, components, config, pg_collection):
+    if isinstance(module, TopKRouter):
+        raise NotImplementedError("Router LoRA is not yet supported")
     if isinstance(module, nn.Linear):
         adapter = LinearAdapter(
             module,
@@ -175,8 +176,6 @@ def _wrap(module, path, components, config, pg_collection):
                 adapter.split_output_for_checkpoint = False
         return LoRALinearSplitFC1UpGate(module, adapters)
     adapter = make(attrs.out_features)
-    if isinstance(module, TopKRouter):
-        return LoRATopKRouter(module, adapter, pg_collection=pg_collection)
     use_fuser = config.use_transformer_engine_op_fuser or getattr(
         module.config, "use_transformer_engine_op_fuser", False
     )
