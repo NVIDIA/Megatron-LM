@@ -109,6 +109,7 @@ def test_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, monkey
     cfg = kimi_k3.kimi_k3_pretrain_512gpu_gb300_bf16_config()
     # The conversion bridge's config for the Hugging Face architecture, as in Bridge.
     assert type(cfg.model) is KimiK3ModelConfig
+    assert cfg.forward_step == TEXT_FORWARD_STEP
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
@@ -283,22 +284,14 @@ def test_runner_dry_run_validates_recipe(rank, launch_size, monkeypatch, capsys)
 
     # Every rank validates the recipe and only rank 0 prints it; pin the rank the runner sees.
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: rank)
-    # The module docstring's launch line names the text forward step explicitly.
-    run_recipe.main(
-        [
-            "--recipe",
-            f"{kimi_k3.__name__}:{RECIPE}",
-            "--forward-step",
-            TEXT_FORWARD_STEP,
-            "--dry-run",
-        ]
-    )
+    run_recipe.main(["--recipe", f"{kimi_k3.__name__}:{RECIPE}", "--dry-run"])
     printed = "Recipe config (not finalized)" in capsys.readouterr().out
     assert printed == (rank == 0)
 
 
-def test_runner_selects_the_text_step():
+def test_runner_trains_with_the_text_step():
     from examples.bridge.recipes import run_recipe
+    from megatron.training.forward_steps import llm_step
 
     cfg = kimi_k3.kimi_k3_pretrain_512gpu_gb300_bf16_config()
-    assert run_recipe._default_forward_step(cfg.model) == TEXT_FORWARD_STEP
+    assert run_recipe._resolve_forward_step(cfg.forward_step) is llm_step.forward_step

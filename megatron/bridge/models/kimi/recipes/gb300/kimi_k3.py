@@ -20,8 +20,7 @@ Launch with MLM's examples/bridge/recipes/run_recipe.py. On each of the 128 node
     python -m torch.distributed.run --nnodes=128 --nproc-per-node=4 --node-rank=<rank> \\
         --master-addr=<first node> --master-port=<port> \\
         examples/bridge/recipes/run_recipe.py \\
-        --recipe $MODULE:kimi_k3_pretrain_512gpu_gb300_bf16_config \\
-        --forward-step megatron.training.forward_steps.llm_step:forward_step
+        --recipe $MODULE:kimi_k3_pretrain_512gpu_gb300_bf16_config
 
 Replace cfg.data and cfg.checkpoint to train on tokenized data from a chosen checkpoint.
 
@@ -103,6 +102,7 @@ def kimi_k3_pretrain_512gpu_gb300_bf16_config() -> PretrainConfigContainer:
     cfg.logger.log_memory_interval = 1
     cfg.logger.log_throughput = True
     cfg.logger.log_device_memory_used = True
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
