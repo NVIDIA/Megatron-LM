@@ -565,3 +565,91 @@ def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_hi
     finally:
         embedding_type.clear_cache()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("embedding_type", [RotaryEmbedding, YarnRotaryEmbedding])
+@pytest.mark.parametrize("use_cpu_initialization", [True, False])
+def test_inference_mode_init_and_cpu_to_gpu_migration(embedding_type, use_cpu_initialization):
+    """Constructing and migrating frequencies under inference_mode keeps cache sharing intact."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        embedding_type.clear_cache()
+        with torch.inference_mode():
+            first = embedding_type(32, 1.0, use_cpu_initialization=use_cpu_initialization)
+            second = embedding_type(32, 1.0, use_cpu_initialization=use_cpu_initialization)
+            if embedding_type is RotaryEmbedding:
+                cos_raw, sin_raw = first.get_cos_sin(16)
+                assert cos_raw.device.type == "cuda"
+                assert sin_raw.device.type == "cuda"
+                assert not first.inv_freq.is_inference()
+            emb_first = _embedding_tensor(first, 16)
+            emb_second = _embedding_tensor(second, 16)
+            cos_first, sin_first = first.get_cached_cos_sin(16, dtype=torch.bfloat16)
+            cos_second, sin_second = second.get_cached_cos_sin(16, dtype=torch.bfloat16)
+
+        assert emb_first is emb_second
+        assert cos_first is cos_second
+        assert sin_first is sin_second
+        assert not emb_first.is_inference()
+        assert not cos_first.is_inference()
+        assert not sin_first.is_inference()
+    finally:
+        embedding_type.clear_cache()
+        Utils.destroy_model_parallel()
+
+
+class _FakeCPGroup:
+    """Minimal ProcessGroup stub exposing size() and rank() for zigzag CP sharding."""
+
+    def __init__(self, size: int, rank: int) -> None:
+        self._size = size
+        self._rank = rank
+
+    def size(self) -> int:
+        return self._size
+
+    def rank(self) -> int:
+        return self._rank
+
+
+@pytest.mark.parametrize("embedding_type", [RotaryEmbedding, YarnRotaryEmbedding])
+def test_cp_cos_sin_shrink_and_regrow_uses_exact_seq_len(embedding_type):
+    """CP-sharded cos/sin entries must key on exact seq_len across 8 -> 4 -> 8 transitions."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        expected_positions = {
+            (0, 8): [0, 1, 6, 7],
+            (1, 8): [2, 3, 4, 5],
+            (0, 4): [0, 3],
+            (1, 4): [1, 2],
+        }
+        for rank in (0, 1):
+            embedding_type.clear_cache()
+            cp_group = _FakeCPGroup(size=2, rank=rank)
+            first = embedding_type(32, 1.0, cp_group=cp_group)
+            second = embedding_type(32, 1.0, cp_group=cp_group)
+
+            for seq_len in (8, 4, 8):
+                cos_0, sin_0 = first.get_cached_cos_sin(
+                    seq_len, dtype=torch.bfloat16, packed_seq=False
+                )
+                cos_1, sin_1 = second.get_cached_cos_sin(
+                    seq_len, dtype=torch.bfloat16, packed_seq=False
+                )
+                assert cos_1 is cos_0
+                assert sin_1 is sin_0
+
+                full_emb, scale = first._get_emb_and_scale(seq_len, 0)
+                idx = torch.tensor(expected_positions[(rank, seq_len)], device=full_emb.device)
+                sharded_emb = full_emb.index_select(0, idx)
+                expected_cos, expected_sin = first._compute_cos_sin(
+                    sharded_emb, scale, torch.bfloat16
+                )
+                torch.testing.assert_close(cos_0, expected_cos, rtol=0, atol=0)
+                torch.testing.assert_close(sin_0, expected_sin, rtol=0, atol=0)
+
+            assert len(embedding_type._cos_sin_cache) == 2
+            assert len(embedding_type._embedding_cache) == 0
+    finally:
+        embedding_type.clear_cache()
+        Utils.destroy_model_parallel()
