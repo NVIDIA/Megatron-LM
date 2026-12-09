@@ -495,11 +495,12 @@ class LanguageModule(MegatronModule):
                 draft-attention KV writes and reads, when the MTP KV cache is enabled.
             compute_logits (bool): Run the output layer. The speculative-decoding commit pass
                 passes False: it needs only the MTP layer's KV writes, so the output layer and its
-                logits are skipped.
+                logits are skipped, and the hidden states are not returned either.
 
         Returns:
-            tuple: (new_hidden_states, logits [N, 1, vocab_size]), with logits None when
-            `compute_logits` is False.
+            tuple: (new_hidden_states, logits [N, 1, vocab_size]), or (None, None) when
+            `compute_logits` is False. A CUDA graph keeps the tensors its function returns
+            alive, one set per graph, so the commit pass returns none.
         """
         # CudaGraphManager consumes these args, if it exists
         del eager, cache_key
@@ -512,7 +513,7 @@ class LanguageModule(MegatronModule):
             inference_context=mtp_inference_context,
         )
         if not compute_logits:
-            return mtp_hidden, None
+            return None, None
 
         output_weight = None
         if self.share_embeddings_and_output_weights:

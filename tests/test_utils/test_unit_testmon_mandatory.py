@@ -99,6 +99,30 @@ def test_repository_gb200_mapping_respects_recipe_and_marker_filtering(monkeypat
     ]
 
 
+@pytest.mark.parametrize("platform", ["h100", "gb200"])
+def test_bridge_flops_mapping_survives_platform_filtering(platform, monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    recipe = yaml.safe_load(
+        (ROOT / f"tests/test_utils/recipes/{platform}/unit-tests.yaml").read_text()
+    )
+    buckets = [case for product in recipe["products"] for case in product["test_case"]]
+    bucket = "tests/unit_tests/**/*.py"
+    assert bucket in buckets
+    finder = sys.modules["find_test_cases"]
+    monkeypatch.setattr(finder, "get_test_cases", lambda _: buckets)
+    monkeypatch.setattr(sys, "argv", ["find_test_cases.py", bucket, platform])
+    finder.main()
+    ignored = {line.removeprefix("--ignore=") for line in capsys.readouterr().out.splitlines()}
+    _, patterns = mandatory.triggered_patterns(
+        mandatory.load_mappings(CONFIG_PATH),
+        ["megatron/bridge/models/kimi/kimi_k3/modeling/layers.py"],
+        f"dgx_{platform}",
+    )
+    assert "tests/unit_tests/bridge/test_layer_flops.py" in mandatory.mandatory_files(
+        patterns, bucket, ignored
+    )
+
+
 @pytest.mark.parametrize(
     "document",
     [

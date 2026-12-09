@@ -21,9 +21,9 @@
 from dataclasses import dataclass
 from typing import ClassVar, Optional
 
-from megatron.bridge.models.beam.modeling_beam.model import validate_beam_config
-from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
-from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.models.beam.modeling.model import validate_beam_config
+from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 
 
@@ -31,7 +31,7 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 class BeamTransformerConfig(TransformerConfig):
     """Bridge ``TransformerConfig`` plus the Beam fields Megatron-Core does not declare.
 
-    The modules in :mod:`~megatron.bridge.models.beam.modeling_beam` read them.
+    The modules in :mod:`~megatron.bridge.models.beam.modeling` read them.
     """
 
     attention_output_gate_bias: bool = False
