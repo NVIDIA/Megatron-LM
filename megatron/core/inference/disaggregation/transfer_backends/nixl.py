@@ -17,7 +17,7 @@ import importlib.metadata as importlib_metadata
 import logging
 import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -33,6 +33,7 @@ from megatron.core.inference.disaggregation.transfer_backends.base import (
     compute_buffer_geometry,
 )
 from megatron.core.inference.disaggregation.utils import transfer_peer_records
+from megatron.core.nixl_transfers import NixlTransfers, post_xfer
 
 logger = logging.getLogger(__name__)
 
@@ -60,12 +61,6 @@ except ImportError:
     nixl_agent_config = None  # type: ignore[assignment]
     _NIXL_VARIANT = None
     _HAVE_NIXL = False
-
-
-# NIXL exposes polling, not a blocking wait. A long stall usually means peer or
-# fabric failure, so cap the wait.
-_POLL_INTERVAL_S = 0.0005  # 0.5 ms
-_POLL_TIMEOUT_S = 30.0
 
 
 def _contiguous_block_runs(
@@ -180,67 +175,17 @@ def _validate_nixl_cuda_support(agent: Any, memory_buffer: torch.Tensor) -> None
         )
 
 
-@dataclass
-class NixlPullHandle:
-    """Pollable handle for one logical pull made of one or more NIXL transfers."""
+class NixlPullHandle(NixlTransfers):
+    """Pollable handle for one logical pull made of one or more NIXL transfers.
 
-    agent: Any
-    xfers: List[Any]
-    contexts: List[str]
-    submitted_at: float
-    timeout_s: float = _POLL_TIMEOUT_S
-    done: bool = False
-    error: Optional[str] = None
-    # xfers[:settled] reached a terminal state and were released; the engine polls every
-    # step, so a poll re-checks only the transfers that are still in flight.
-    settled: int = 0
-    failed_contexts: Optional[List[str]] = None
+    Transfers settle in order and are released once each (see ``NixlTransfers``).
+    """
 
     @property
     def storage_safe(self) -> bool:
         """Whether every operation has stopped accessing its buffers."""
 
         return self.done
-
-    def poll(self) -> bool:
-        """Return True if every transfer has settled, without blocking."""
-        if self.done:
-            if self.error is not None:
-                raise RuntimeError(self.error)
-            return True
-
-        while self.settled < len(self.xfers):
-            xfer = self.xfers[self.settled]
-            state = self.agent.check_xfer_state(xfer)
-            if state not in ("DONE", "ERR"):
-                # Stop at the first transfer in flight; later ones are checked once it settles.
-                if time.perf_counter() - self.submitted_at > self.timeout_s:
-                    pending = [f"{ctx}: in flight" for ctx in self.contexts[self.settled :]]
-                    raise TimeoutError(
-                        f"NIXL transfer timed out after {self.timeout_s}s; pending={pending}"
-                    )
-                return False
-            if state == "ERR":
-                self.failed_contexts = (self.failed_contexts or []) + [self.contexts[self.settled]]
-            self.settled += 1
-            try:
-                self.agent.release_xfer_handle(xfer)
-            except Exception:  # noqa: BLE001 - the transfer itself is terminal
-                logger.exception(
-                    "NIXL release_xfer_handle failed (%s)", self.contexts[self.settled - 1]
-                )
-
-        self.done = True
-        if self.failed_contexts:
-            self.error = f"NIXL transfer failed ({', '.join(self.failed_contexts)})"
-            raise RuntimeError(self.error)
-        return True
-
-    def wait(self) -> None:
-        """Block until the transfer completes; NIXL has no blocking wait, so
-        poll with a short sleep to avoid monopolizing a CPU core."""
-        while not self.poll():
-            time.sleep(_POLL_INTERVAL_S)
 
 
 class _NixlAgentContext:
@@ -865,7 +810,7 @@ class NixlTransferBackend:
         # READ pulls remote -> local. Signature is (op, local, remote, peer).
         xfer = self._agent.initialize_xfer("READ", dst_descs, src_descs, peer_id)
         try:
-            self._agent.transfer(xfer)
+            post_xfer(self._agent, xfer, ctx)
         except Exception as exc:
             # The transport may have accepted the operation before surfacing an
             # error, so its destination cannot be proven safe for immediate reuse.

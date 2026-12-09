@@ -382,3 +382,81 @@ class TestNCCLTaskWindows:
             service.submit_send(_t(), dest_rank=1, task_id=task_id)
         service.run()
         assert calls == [600]
+
+
+class _WriteAgent:
+    """NIXL agent stub for a source rank: each WRITE handle reports scripted states."""
+
+    def __init__(self, states):
+        self.states = {peer: list(seq) for peer, seq in states.items()}
+        self.released = []
+        self._ready = {peer: [b"R0"] for peer in states}
+
+    def register_memory(self, tensors):
+        return "registration"
+
+    def get_xfer_descs(self, descs, mem_type=None):
+        return descs
+
+    def initialize_xfer(self, op, local, remote, peer, notif_msg):
+        assert op == "WRITE" and notif_msg == b"D0"
+        return peer  # the handle names its destination agent
+
+    def transfer(self, handle):
+        return "PROC"
+
+    def check_xfer_state(self, handle):
+        assert handle not in self.released, "a released WRITE was checked again"
+        seq = self.states[handle]
+        return seq.pop(0) if len(seq) > 1 else seq[0]
+
+    def release_xfer_handle(self, handle):
+        self.released.append(handle)
+
+    def get_new_notifs(self):
+        ready, self._ready = self._ready, {}
+        return ready
+
+    def send_notif(self, peer, msg):
+        raise AssertionError("a pure source sends no ready notification")
+
+
+def _nixl_source_service(agent, write_timeout_s):
+    """Rank 0 of a handshaken 3-rank group that WRITEs one tensor to ranks 1 and 2."""
+    service = object.__new__(NixlCopyService)
+    service.rank, service.world_size = 0, 3
+    service.agent = agent
+    service.write_timeout_s = write_timeout_s
+    service.send_ops = [
+        SendOp(task_id=dst, tensor=torch.ones(4, device="cuda"), dest_rank=dst) for dst in (1, 2)
+    ]
+    service.recv_ops = []
+    service._copy_stream = torch.cuda.Stream()
+    service._remote_agent_names = {1: "peer1", 2: "peer2"}
+    service._gathered = {dst: (f"peer{dst}", b"", {dst: (0, 16, 0)}) for dst in (1, 2)}
+    service._recv_descs = {}
+    service._reg = {}
+    service._seq = 0
+    service._future_notifs = {}
+    return service
+
+
+def test_nixl_refit_write_error_releases_every_handle():
+    """An errored WRITE is raised only after every WRITE has settled and been released."""
+    agent = _WriteAgent({"peer1": ["ERR"], "peer2": ["PROC", "PROC", "DONE"]})
+    service = _nixl_source_service(agent, write_timeout_s=60.0)
+
+    with pytest.raises(RuntimeError, match="WRITE to dst 1"):
+        service.run()
+    assert sorted(agent.released) == ["peer1", "peer2"]
+
+
+def test_nixl_refit_stuck_write_times_out():
+    """A WRITE that never reaches a terminal state raises instead of hanging the refit."""
+    agent = _WriteAgent({"peer1": ["DONE"], "peer2": ["PROC"]})
+    service = _nixl_source_service(agent, write_timeout_s=0.2)
+
+    with pytest.raises(TimeoutError, match=r"timed out after 0\.2s.*WRITE to dst 2"):
+        service.run()
+    # The settled WRITE is released; the one still in flight may still access its buffers.
+    assert agent.released == ["peer1"]
