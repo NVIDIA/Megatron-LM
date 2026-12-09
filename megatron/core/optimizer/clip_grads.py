@@ -56,6 +56,19 @@ from ..transformer.module import param_is_not_shared
 from ..utils import get_data_parallel_group_if_dtensor, to_local_if_dtensor
 
 
+def _group_by_dtype(tensors: List[torch.Tensor]) -> List[List[torch.Tensor]]:
+    """Split tensors into one list per dtype, in first-seen order.
+
+    The fused multi-tensor kernels read every tensor of a list as the first tensor's dtype, so a
+    list that mixes dtypes (for example BF16 and FP32 decoupled gradients of the precision-aware
+    optimizer) must be processed one dtype at a time.
+    """
+    groups = {}
+    for tensor in tensors:
+        groups.setdefault(tensor.dtype, []).append(tensor)
+    return list(groups.values())
+
+
 def get_grad_norm_fp32(
     grads_for_norm: Union[List[torch.Tensor], torch.Tensor],
     norm_type: Union[int, float] = 2,
@@ -117,12 +130,13 @@ def get_grad_norm_fp32(
             # Use apex's multi-tensor applier for efficiency reasons.
             # Multi-tensor applier takes a function and a list of list
             # and performs the operation on that list all in one kernel.
-            grad_norm, _ = multi_tensor_applier(
-                l2_norm_impl, dummy_overflow_buf, [grads_for_norm], False  # no per-parameter norm
-            )
-            # Since we will be summing across data parallel groups,
-            # we need the pow(norm-type).
-            total_norm = grad_norm**norm_type
+            for grads in _group_by_dtype(grads_for_norm):
+                grad_norm, _ = multi_tensor_applier(
+                    l2_norm_impl, dummy_overflow_buf, [grads], False  # no per-parameter norm
+                )
+                # Since we will be summing across data parallel groups,
+                # we need the pow(norm-type).
+                total_norm += grad_norm**norm_type
         else:
             for grad in grads_for_norm:
                 grad_norm = torch.norm(grad, norm_type)
@@ -196,16 +210,18 @@ def clip_grad_by_total_norm_fp32(
         ), "clip_coeff is tensor type. But multi_tensor_scale_tensor not available."
         # The kernel reads a float32 scale. A float64 coefficient is rounded here, once, as a
         # Python float is when it is passed to the float-scalar kernel below.
-        multi_tensor_applier(
-            multi_tensor_scale_tensor_impl,
-            dummy_overflow_buf,
-            [grads, grads],
-            clip_coeff.to(torch.float32),
-        )
+        for group in _group_by_dtype(grads):
+            multi_tensor_applier(
+                multi_tensor_scale_tensor_impl,
+                dummy_overflow_buf,
+                [group, group],
+                clip_coeff.to(torch.float32),
+            )
     elif clip_coeff < 1.0:
-        multi_tensor_applier(
-            multi_tensor_scale_impl, dummy_overflow_buf, [grads, grads], clip_coeff
-        )
+        for group in _group_by_dtype(grads):
+            multi_tensor_applier(
+                multi_tensor_scale_impl, dummy_overflow_buf, [group, group], clip_coeff
+            )
 
 
 def _gtp_pad_zero_count(param: torch.Tensor, grad: torch.Tensor) -> int:
