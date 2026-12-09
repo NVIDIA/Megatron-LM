@@ -99,7 +99,7 @@ class PendingKvImport:
     # blocks from a declined cached match on stay private (see `_find_cached_handoff_prefix`).
     shared_block_count: int = 1 << 62
     ssm: PendingSSMImport | None = None
-    block_hash_salt: str | None = None
+    block_hash_salt: dict[int, str] | None = None
     request_metadata: HandoffRequestMetadata | None = None
     offload_params: dict | None = None
     resume_tokens: List[int] = field(default_factory=list)  # Sampled token, then MTP proposals.
