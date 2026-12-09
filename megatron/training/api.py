@@ -58,8 +58,8 @@ def pretrain(
             )
     config.validate()
     set_run_config(config)
-    provider = partial(build_gpt_datasets, data_config=config.data)
-    provider.is_distributed = True
+    dataset_provider = partial(build_gpt_datasets, data_config=config.data)
+    dataset_provider.is_distributed = True
     pretrain_loop(
-        config, provider, ModelType.encoder_or_decoder, forward_step_func, callbacks=callbacks
+        config, dataset_provider, ModelType.encoder_or_decoder, forward_step_func, callbacks=callbacks
     )
