@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Hashable
 from typing import TYPE_CHECKING, ClassVar, List, Optional
 
 if TYPE_CHECKING:
@@ -38,14 +39,38 @@ __all__ = ['RotaryEmbedding', 'MultimodalRotaryEmbedding']
 
 
 @dataclass(frozen=True)
+class _RotarySpec:
+    cls: type[RotaryEmbedding]
+    dim: int
+    rotary_interleaved: bool
+    seq_len_interpolation_factor: float | None
+    rotary_base: float
+    rope_scaling: bool
+    rope_scaling_factor: float | None
+
+
+@dataclass(frozen=True)
 class _RotaryCacheKey:
-    rotary_embedding: ReferenceType[RotaryEmbedding]
+    owner: Hashable
     seq_len: int
     offset: int
     packed_seq: bool
     cp_group: torch.distributed.ProcessGroup | None
     device: torch.device
     dtype: torch.dtype
+
+
+@dataclass(frozen=True)
+class _CosSinCacheKey:
+    owner: Hashable
+    offset: int
+    packed_seq: bool
+    cp_group: torch.distributed.ProcessGroup | None
+    device: torch.device
+    emb_dtype: torch.dtype
+    dtype: torch.dtype
+    mscale: float | None
+    exact_seq_len: int | None
 
 
 class RotaryEmbedding(nn.Module):
@@ -74,6 +99,10 @@ class RotaryEmbedding(nn.Module):
     # Maximum number of ordinary cached entries shared across instances of this class.
     CACHE_CAPACITY_FOR_NON_CG_EMBS = 32
     _embedding_cache: ClassVar[OrderedDict[_RotaryCacheKey, tuple[Tensor, float]]] = OrderedDict()
+    _cos_sin_cache: ClassVar[OrderedDict[_CosSinCacheKey, tuple[int, Tensor, Tensor]]] = (
+        OrderedDict()
+    )
+    _spec_owners: ClassVar[dict[Hashable, set[ReferenceType[RotaryEmbedding]]]] = {}
 
     def __init__(
         self,
@@ -108,17 +137,87 @@ class RotaryEmbedding(nn.Module):
             cp_group = parallel_state.get_context_parallel_group(check_initialized=False)
         self.cp_group = cp_group
 
+        self._track_inv_freq()
+        if type(self) is RotaryEmbedding:
+            self._register_cache_spec(
+                _RotarySpec(
+                    cls=RotaryEmbedding,
+                    dim=dim,
+                    rotary_interleaved=bool(rotary_interleaved),
+                    seq_len_interpolation_factor=(
+                        None
+                        if seq_len_interpolation_factor is None
+                        else float(seq_len_interpolation_factor)
+                    ),
+                    rotary_base=float(rotary_base),
+                    rope_scaling=bool(rope_scaling),
+                    rope_scaling_factor=float(rope_scaling_factor) if rope_scaling else None,
+                )
+            )
+
+    def _track_inv_freq(self) -> None:
+        self._tracked_inv_freq = self.inv_freq
+        self._tracked_inv_freq_version = self.inv_freq._version
+
+    def _register_cache_spec(self, spec: Hashable) -> None:
+        cls = type(self)
+
+        def _on_owner_gc(expired_ref: ReferenceType[RotaryEmbedding]) -> None:
+            owners = cls._spec_owners.get(spec)
+            if owners is None:
+                return
+            owners.discard(expired_ref)
+            if not owners:
+                cls._spec_owners.pop(spec, None)
+                cls._evict_owner_entries(spec)
+
+        owner_ref = ref(self, _on_owner_gc)
+        cls._spec_owners.setdefault(spec, set()).add(owner_ref)
+        self._cache_spec = spec
+        self._cache_owner_ref = owner_ref
+
+    def _get_cache_owner(self) -> Hashable:
+        # Only share across unmodified instances of the exact class; subclasses or
+        # instances with mutated inv_freq fall back to per-instance weakref keys.
+        if (
+            type(self) is RotaryEmbedding
+            and self.inv_freq is self._tracked_inv_freq
+            and self.inv_freq._version == self._tracked_inv_freq_version
+        ):
+            return self._cache_spec
+        return ref(self, type(self)._remove_expired_cache_entries)
+
+    def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
+        # CPU initialization defers frequency tensors' transfer until the first forward.
+        device = self.inv_freq.device
+        if device.type == "cpu":
+            device = torch.device("cuda", torch.cuda.current_device())
+        return device, self.inv_freq.dtype
+
+    @classmethod
+    def _evict_owner_entries(cls, owner: Hashable) -> None:
+        for key in list(cls._embedding_cache):
+            if key.owner == owner:
+                cls._embedding_cache.pop(key, None)
+        for key in list(cls._cos_sin_cache):
+            if key.owner == owner:
+                cls._cos_sin_cache.pop(key, None)
+
     @classmethod
     def _remove_expired_cache_entries(cls, _owner: ReferenceType[RotaryEmbedding]) -> None:
         """Release cached tensors when their embedding instance is destroyed."""
         for key in list(cls._embedding_cache):
-            if key.rotary_embedding() is None:
+            if isinstance(key.owner, ReferenceType) and key.owner() is None:
                 cls._embedding_cache.pop(key, None)
+        for key in list(cls._cos_sin_cache):
+            if isinstance(key.owner, ReferenceType) and key.owner() is None:
+                cls._cos_sin_cache.pop(key, None)
 
     @classmethod
     def clear_cache(cls) -> None:
-        """Clear this class's ordinary cache; live CUDA graphs retain their constants."""
+        """Clear this class's ordinary caches; live CUDA graphs retain their constants."""
         cls._embedding_cache.clear()
+        cls._cos_sin_cache.clear()
 
     @classmethod
     def cache_parameters(cls) -> dict[str, int | bool]:
@@ -139,19 +238,12 @@ class RotaryEmbedding(nn.Module):
         """Cache eager embeddings and transfer capture-time ownership to the graph manager."""
         if cp_group is None:
             cp_group = self.cp_group
-        # CPU initialization defers frequency tensors' transfer until the first forward.
-        device = self.inv_freq.device
-        if device.type == "cpu":
-            device = torch.device("cuda", torch.cuda.current_device())
+
+        device, emb_dtype = self._cache_device_and_dtype()
         key = _RotaryCacheKey(
-            ref(self, type(self)._remove_expired_cache_entries),
-            max_seq_len,
-            offset,
-            packed_seq,
-            cp_group,
-            device,
-            self.inv_freq.dtype,
+            self._get_cache_owner(), max_seq_len, offset, packed_seq, cp_group, device, emb_dtype
         )
+
         capturing = torch.cuda.is_current_stream_capturing()
         if key in self._embedding_cache:
             emb, scale = self._embedding_cache[key]
@@ -223,13 +315,22 @@ class RotaryEmbedding(nn.Module):
 
         return freqs
 
+    def _move_inv_freq_to_cuda(self) -> None:
+        if self.inv_freq.device.type != 'cpu':
+            return
+        was_unmodified = getattr(self, "_tracked_inv_freq", None) is self.inv_freq and (
+            self.inv_freq._version == getattr(self, "_tracked_inv_freq_version", -1)
+        )
+        self.inv_freq = self.inv_freq.to(device=torch.cuda.current_device())
+        if was_unmodified:
+            self._track_inv_freq()
+
     def get_cos_sin(self, max_seq_len: int, offset: int = 0) -> (Tensor, Tensor):
         """Cosine and sine values for RoPE are precomputed for all positions up to the maximum
         sequence length"""
-        if self.inv_freq.device.type == 'cpu':
-            # Match get_emb(): CPU initialization defers this persistent tensor's
-            # device transfer until its first inference forward.
-            self.inv_freq = self.inv_freq.to(device=torch.cuda.current_device())
+        # Match get_emb(): CPU initialization defers this persistent tensor's
+        # device transfer until its first inference forward.
+        self._move_inv_freq_to_cuda()
         freqs = self.get_freqs_non_repeated(max_seq_len, offset)
         cos = torch.cos(freqs)
         sin = torch.sin(freqs)
@@ -245,9 +346,8 @@ class RotaryEmbedding(nn.Module):
         Returns:
             Tensor: Embeddings after applying RoPE.
         """
-        if self.inv_freq.device.type == 'cpu':
-            # move `inv_freq` to GPU once at the first micro-batch forward pass
-            self.inv_freq = self.inv_freq.to(device=torch.cuda.current_device())
+        # move `inv_freq` to GPU once at the first micro-batch forward pass
+        self._move_inv_freq_to_cuda()
 
         freqs = self.get_freqs_non_repeated(max_seq_len, offset)
         # first part even vector components, second part odd vector components,
@@ -284,46 +384,88 @@ class RotaryEmbedding(nn.Module):
         """
         return self._get_cached_emb(max_seq_len, offset, packed_seq, cp_group)[0]
 
-    def _set_cos_sin_cache(self, seq_len, offset, dtype, packed_seq=False, cp_group=None):
-        """Materialize cached cos/sin tensors for ``[seq_len, ..., dim]``."""
-        self.max_seq_len_cached = seq_len
-        self.offset_cached = offset
-        self.dtype_cached = dtype
-        self.packed_seq_cached = packed_seq
+    def _normalize_cos_sin_mscale(self, mscale: Optional[float]) -> Optional[float]:
+        del mscale  # base class has no concentration factor
+        return None
 
-        emb = self.forward(seq_len, offset, packed_seq=packed_seq, cp_group=cp_group)
-        self.register_buffer("cos_cached", emb.cos().to(dtype).contiguous(), persistent=False)
-        self.register_buffer("sin_cached", emb.sin().to(dtype).contiguous(), persistent=False)
+    def _compute_cos_sin(
+        self, emb: Tensor, scale: float, dtype: torch.dtype, mscale: Optional[float] = None
+    ) -> tuple[Tensor, Tensor]:
+        del scale, mscale
+        return emb.cos().to(dtype).contiguous(), emb.sin().to(dtype).contiguous()
 
     def get_cached_cos_sin(
-        self,
-        seq_len,
-        offset=0,
-        dtype=torch.get_default_dtype(),
-        packed_seq=False,
-        cp_group=None,
-        mscale=None,
+        self, seq_len, offset=0, dtype=None, packed_seq=False, cp_group=None, mscale=None
     ):
         """Get cached cos and sin values.
 
-        The cache is rebuilt on first use or whenever ``seq_len`` grows
-        beyond the cached length, or any of ``offset`` / ``dtype`` /
-        ``packed_seq`` changes from the previous call.
-        ``YarnRotaryEmbedding`` overrides this to also bake its
-        concentration factor into the cached cos/sin (controlled by
-        ``mscale``); for the base class without a concentration
-        factor the argument is accepted-and-ignored for API uniformity.
+        The cache is shared across identically-configured instances of the class
+        and rebuilt on first use or whenever ``seq_len`` grows beyond the cached
+        length, or any of ``offset`` / ``dtype`` / ``packed_seq`` / ``cp_group``
+        changes. ``YarnRotaryEmbedding`` also bakes its concentration factor into
+        the cached cos/sin (controlled by ``mscale``); for the base class without
+        a concentration factor the argument is accepted-and-ignored for API
+        uniformity.
         """
-        del mscale  # base class has no concentration factor
-        if (
-            not hasattr(self, "max_seq_len_cached")
-            or seq_len > self.max_seq_len_cached
-            or offset != self.offset_cached
-            or dtype != self.dtype_cached
-            or packed_seq != self.packed_seq_cached
-        ):
-            self._set_cos_sin_cache(seq_len, offset, dtype, packed_seq, cp_group)
-        return (self.cos_cached[:seq_len, ...], self.sin_cached[:seq_len, ...])
+        if dtype is None:
+            dtype = torch.get_default_dtype()
+        if cp_group is None:
+            cp_group = self.cp_group
+
+        device, emb_dtype = self._cache_device_and_dtype()
+        cp_sharded = cp_group is not None and cp_group.size() > 1 and not packed_seq
+        owner = self._get_cache_owner()
+        normalized_mscale = self._normalize_cos_sin_mscale(mscale)
+        cos_sin_key = _CosSinCacheKey(
+            owner=owner,
+            offset=offset,
+            packed_seq=packed_seq,
+            cp_group=cp_group,
+            device=device,
+            emb_dtype=emb_dtype,
+            dtype=dtype,
+            mscale=normalized_mscale,
+            # Zigzag CP sharding depends on exact seq_len so entries cannot be sliced.
+            exact_seq_len=seq_len if cp_sharded else None,
+        )
+
+        capturing = torch.cuda.is_current_stream_capturing()
+        cached = self._cos_sin_cache.get(cos_sin_key)
+        if cached is not None and (cp_sharded or seq_len <= cached[0]):
+            cached_seq_len, cos, sin = cached
+            self._cos_sin_cache.move_to_end(cos_sin_key)
+        else:
+            emb_key = _RotaryCacheKey(
+                owner=owner,
+                seq_len=seq_len,
+                offset=offset,
+                packed_seq=packed_seq,
+                cp_group=cp_group,
+                device=device,
+                dtype=emb_dtype,
+            )
+            with torch.inference_mode(False), torch.no_grad():
+                cached_emb = self._embedding_cache.get(emb_key)
+                if cached_emb is not None:
+                    emb, scale = cached_emb
+                else:
+                    emb, scale = self._get_emb_and_scale(seq_len, offset)
+                    if cp_sharded:
+                        emb = get_pos_emb_on_this_cp_rank(emb, 0, cp_group)
+                cos, sin = self._compute_cos_sin(emb, scale, dtype, mscale=normalized_mscale)
+
+            cached_seq_len = seq_len
+            if not capturing:
+                self._cos_sin_cache[cos_sin_key] = (seq_len, cos, sin)
+                self._cos_sin_cache.move_to_end(cos_sin_key)
+                if len(self._cos_sin_cache) > self.CACHE_CAPACITY_FOR_NON_CG_EMBS:
+                    self._cos_sin_cache.popitem(last=False)
+
+        register_capture_constant(cos)
+        register_capture_constant(sin)
+        if cp_sharded or seq_len == cached_seq_len:
+            return cos, sin
+        return cos[:seq_len, ...], sin[:seq_len, ...]
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         state_dict.pop(f'{prefix}inv_freq', None)
