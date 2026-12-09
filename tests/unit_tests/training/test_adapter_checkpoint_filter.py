@@ -66,7 +66,7 @@ class TestApplyPeftAdapterFilter:
             "decoder.layers.0.mlp.router.expert_bias": 2,
         }
 
-    def test_extra_state_is_dropped_even_under_an_adapter(self):
+    def test_extra_state_selection_is_owned_by_the_caller(self):
         state_dict = {
             "model": {
                 "layer.adapter.lora_a": 1,
@@ -77,7 +77,10 @@ class TestApplyPeftAdapterFilter:
 
         filtered = apply_peft_adapter_filter_to_state_dict(state_dict, _is_adapter)
 
-        assert filtered["model"] == {"layer.adapter.lora_a": 1}
+        assert filtered["model"] == {
+            "layer.adapter.lora_a": 1,
+            "layer.adapter.linear_in._extra_state": 2,
+        }
 
     def test_input_state_dict_is_not_modified(self):
         model_section = {"layer.base.weight": 1, "layer.adapter.lora_a": 2}

@@ -246,6 +246,17 @@ class AdapterWrapper(nn.Module):
         )
         return destination
 
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # state_dict() deliberately keeps the base checkpoint's original keys.
+        # Route those entries to the registered child on load as well, including
+        # mutable FP8 history in an otherwise frozen base layer.
+        for key in list(state_dict):
+            if key.startswith(prefix):
+                name = key[len(prefix) :]
+                if not name.startswith(("adapter.", "to_wrap.")):
+                    state_dict[f"{prefix}to_wrap.{name}"] = state_dict.pop(key)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
     def sharded_state_dict(
         self,
         prefix: str = "",

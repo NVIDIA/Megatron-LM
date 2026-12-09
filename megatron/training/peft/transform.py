@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from megatron.core.distributed import finalize_model_grads
+from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.peft.adapters import LinearAdapter, ParallelLinearAdapter
@@ -16,6 +17,7 @@ from megatron.core.transformer.peft.lora import (
     LoRALinear,
     LoRALinearSplitFC1UpGate,
     LoRALinearSplitQKV,
+    LoRATopKRouter,
     ModuleDict,
 )
 from megatron.core.transformer.peft.shared_outer import SharedOuterGroupedExpertAdapter
@@ -35,8 +37,6 @@ from .utils import matches, selected_components
 
 
 def _wrap(module, path, components, config, pg_collection):
-    if isinstance(module, TopKRouter):
-        raise NotImplementedError("Router LoRA is outside this migration")
     if isinstance(module, nn.Linear):
         adapter = LinearAdapter(
             module,
@@ -56,7 +56,10 @@ def _wrap(module, path, components, config, pg_collection):
         return LoRALinear(module, adapter, pg_collection=pg_collection)
     expert = is_expert_linear(path)
     attrs = get_adapter_attributes_from_linear(
-        module, is_expert=expert, pg_collection=pg_collection
+        module,
+        is_expert=expert,
+        pg_collection=pg_collection,
+        sequence_parallel_input_regather=config.sequence_parallel_input_regather and not expert,
     )
     if (
         not expert
@@ -117,6 +120,8 @@ def _wrap(module, path, components, config, pg_collection):
     else:
         kwargs.update(
             is_expert=expert,
+            a2a_experimental=config.a2a_experimental,
+            sequence_parallel_input_regather=config.sequence_parallel_input_regather,
             disable_tensor_parallel_comm=attrs.disable_tensor_parallel_comm,
             disable_sequence_parallel_comm=attrs.disable_sequence_parallel_comm,
             replicate_adapter=attrs.replicate_adapter,
@@ -169,7 +174,25 @@ def _wrap(module, path, components, config, pg_collection):
             if adapter is not None:
                 adapter.split_output_for_checkpoint = False
         return LoRALinearSplitFC1UpGate(module, adapters)
-    return LoRALinear(module, make(attrs.out_features))
+    adapter = make(attrs.out_features)
+    if isinstance(module, TopKRouter):
+        return LoRATopKRouter(module, adapter, pg_collection=pg_collection)
+    use_fuser = config.use_transformer_engine_op_fuser or getattr(
+        module.config, "use_transformer_engine_op_fuser", False
+    )
+    if use_fuser and not (shared_outer or per_expert) and pg_collection.tp.size() == 1:
+        from megatron.core.transformer.peft.fused_lora import (
+            TEFusedLoRALinear,
+            TEFusedLoRAMergeLinear,
+        )
+
+        wrapper_type = (
+            TEFusedLoRAMergeLinear
+            if expert or isinstance(module, (ColumnParallelLinear, RowParallelLinear))
+            else TEFusedLoRALinear
+        )
+        return wrapper_type(module, adapter, pg_collection=pg_collection)
+    return LoRALinear(module, adapter, pg_collection=pg_collection)
 
 
 def _set_in_proj_splits(chunk):

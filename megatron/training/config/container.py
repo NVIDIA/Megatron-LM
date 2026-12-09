@@ -593,19 +593,14 @@ class PretrainConfigContainer(ConfigContainerBase):
                 or effective.ddp.use_megatron_fsdp
             ):
                 raise ValueError("PEFT with torch FSDP or Megatron FSDP is not compatible yet.")
-            if transformer.fp8 or transformer.fp4 or transformer.gtp_weight_remat_size > 1:
-                raise ValueError(
-                    "Native PEFT currently requires unquantized parameters "
-                    "without GTP weight rematerialization"
-                )
+            if transformer.fp4 or transformer.gtp_weight_remat_size > 1:
+                raise ValueError("Native PEFT does not support FP4 or GTP weight rematerialization")
             if transformer.init_model_with_meta_device:
                 raise ValueError("Native PEFT requires materialized base parameters before loading")
             if transformer.qk_clip:
                 raise ValueError(
                     "QK clipping modifies frozen base weights and is incompatible with PEFT"
                 )
-            if transformer.use_transformer_engine_op_fuser:
-                raise ValueError("Native PEFT does not support Transformer Engine op fusion")
             if (
                 transformer.delay_wgrad_compute
                 or transformer.overlap_dispatch_backward_with_experts_wgrad

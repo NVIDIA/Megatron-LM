@@ -7,6 +7,7 @@ from fnmatch import fnmatchcase
 
 import torch
 
+from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
 from megatron.core.utils import unwrap_model
 
 from .config import LoRAConfig
@@ -127,8 +128,25 @@ def checkpoint_kwargs(model, config):
         for name, parameter in chunk.named_parameters()
         if parameter.requires_grad
     }
+    fp8_modules = {
+        ".".join(part for part in name.split(".") if part != "to_wrap")
+        for chunk in chunks
+        for name, module in chunk.named_modules()
+        if hasattr(module, "fp8_meta") or isinstance(module, GroupedExpertLinearAdapter)
+    }
 
     def select(key):
+        # Frozen FP8 layers still update delayed-scaling history during the
+        # adapter run. Reloading that history from the base would reset it.
+        if "_extra_state" in key:
+            if config.model.transformer.fp8 is None:
+                return False
+            parent, _, leaf = key.rpartition(".")
+            # TE grouped linears use _extra_state, _extra_state1, ... . Do not
+            # include dummy Core-linear entries: their expert replicas can collide.
+            return (
+                parent in fp8_modules and leaf.startswith("_extra_state")
+            ) or leaf == "_fused_extra_state"
         return key in names or ".adapter." in key or key.startswith("adapter.")
 
     return {"adapter_key_filter": select}

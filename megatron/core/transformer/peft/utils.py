@@ -141,6 +141,9 @@ def get_adapter_attributes_from_linear(
         out_features = m.weight.shape[0]
         base_linear_is_parallel = False
         disable_sequence_parallel_comm = True
+        # Router tokens may be sequence-sharded; its projections are replicated,
+        # not TP-sharded linears operating on the same tokens across TP ranks.
+        replicate_adapter = True
     elif HAVE_TE and any(isinstance(m, te_column_parallel) for te_column_parallel in TECL):
         input_is_parallel = False
         # m.in_features and m.out_features are divided by tp_size already,

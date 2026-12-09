@@ -1521,6 +1521,16 @@ class TopKRouter(Router):
         # Apply input jitter
         input = self.apply_input_jitter(input)
         logits = self.gating(input)
+        return self.forward_from_logits(logits, padding_mask, input_ids, packed_seq_params)
+
+    def forward_from_logits(
+        self,
+        logits: torch.Tensor,
+        padding_mask: Optional[torch.Tensor] = None,
+        input_ids: Optional[torch.Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ):
+        """Observe and route gating logits, including any pre-routing adapter update."""
         observe_logits = is_observing_tensor("router_logits")
         observe_scores = is_observing_tensor("router_scores")
         if observe_logits or observe_scores:

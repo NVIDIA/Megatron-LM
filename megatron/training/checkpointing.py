@@ -4009,10 +4009,9 @@ def apply_peft_adapter_filter_to_state_dict(
     Takes a complete state dict (from ``generate_state_dict``) and filters its model sections
     to the keys selected by ``key_filter`` for adapter-only checkpoint saving and loading.
     MoE router expert biases are always kept: MCore updates these buffers during gradient
-    finalization even when every router parameter is frozen. Transformer Engine
-    ``._extra_state`` entries are excluded even under adapter modules, because adapter
-    checkpoint loading already tolerates missing extra-state keys and the objects can collide
-    under expert-parallel shared-adapter layouts.
+    finalization even when every router parameter is frozen. The caller also selects
+    any FP8 extra state needed for resume; it must distinguish real quantizer history
+    from dummy Core-linear entries whose expert replicas can collide.
 
     Args:
         state_dict: Complete state dict from generate_state_dict().
@@ -4033,7 +4032,6 @@ def apply_peft_adapter_filter_to_state_dict(
                     or parameter_name == "router.expert_bias"
                     or parameter_name.endswith(".router.expert_bias")
                 )
-                and "_extra_state" not in parameter_name
             }
             if _is_model_section(checkpoint_section_key)
             else checkpoint_section_value

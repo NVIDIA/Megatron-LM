@@ -60,6 +60,9 @@ constructing the optimizer. You do not need a separate PEFT training loop.
 | `lora_A_init_method` | `"xavier"` | Input projection initialization: `"xavier"`, `"normal"`, `"kaiming"`, or `"zero"`. |
 | `lora_B_init_method` | `"zero"` | Output projection initialization, using the same choices. Zero initialization leaves the initial model output unchanged. |
 | `lora_dtype` | `None` | Follow the base layer's dtype. An explicit dtype must match model precision or be `torch.float32`. |
+| `sequence_parallel_input_regather` | `False` | Reduce retained activation memory for eligible column-parallel adapters by gathering the input again during backward. Falls back when sequence parallelism or the required layout is unavailable. |
+| `a2a_experimental` | `False` | Enable the experimental all-to-all communication path for parallel adapters. |
+| `use_transformer_engine_op_fuser` | `False` | Fuse eligible LoRA branches with Transformer Engine operations at TP=1. Other layouts keep the ordinary adapter path. |
 
 ### Choose target modules
 
@@ -129,6 +132,31 @@ Set `normalize_moe_lora=True` to use rank `dim // moe_router_topk` for expert
 layers while retaining the full rank for non-expert layers. In this mode,
 `dim` must be divisible by `moe_router_topk`.
 
+Target `router` to adapt the MoE gating logits before the existing routing and
+load-balancing logic. Router adapters are replicated across tensor-parallel
+ranks and run outside FP8 autocast; the number of experts need not meet FP8
+matrix alignment requirements.
+
+### FP8 and grouped execution
+
+Set FP8 options on `cfg.model.transformer`, as for full-parameter training.
+Per-expert adapters use Transformer Engine's public `GroupedLinear` API with
+the original adapter-owned parameters; there is no second optimizer parameter
+set. Eligible BF16 inputs use PyTorch's grouped GEMM. Unsupported shapes or
+dtypes use the ordinary per-expert implementation.
+
+The FP8 path supports current and delayed scaling, and MXFP8 on compatible
+Blackwell hardware. Token batches are padded separately for each expert; empty
+experts retain their FP8 slot so changing routing does not mix scaling history.
+Router and shared-outer grouped projections retain their non-FP8 computation.
+
+Delayed-scaling checkpoints also retain FP8 history for the frozen base and
+the adapter helpers. Keep the same expert-parallel layout when resuming grouped
+delayed-scaling adapters. Loading TE's pickled extra state may require its
+`NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE=1` opt-in on some TE versions; enable that
+only for checkpoints you trust. Current-scaling and MXFP8 helpers do not need
+persistent scaling history.
+
 ## Save and resume training
 
 Adapter checkpoints contain adapter weights and training state, not a complete
@@ -149,14 +177,14 @@ if you need a complete training resume.
 ## Supported configurations
 
 Use a builder-backed model configuration and `torch_dist` checkpoints. Native
-LoRA training does not support FSDP, meta-device initialization, FP8/FP4 compute,
+LoRA training does not support FSDP, meta-device initialization, FP4 compute,
 GTP weight rematerialization, or ModelOpt transformations. DoRA and MultiLoRA
 are not supported. Adapter checkpoint import/export to Hugging Face and a
 checkpoint merge workflow are not provided.
 
 QK clipping is incompatible with a frozen base: it changes weights that an
-adapter-only checkpoint does not save. Transformer Engine op fusion and deferred
-weight-gradient computation are also not supported by the adapter wrappers.
+adapter-only checkpoint does not save. Deferred weight-gradient computation
+is also not supported by the adapter wrappers.
 For shared-expert adapters with TP greater than one, disable
 `moe_shared_expert_overlap` or exclude the shared-expert projections. Explicitly
 targeting `output_layer` is not supported with `mtp_detach_heads=True`.

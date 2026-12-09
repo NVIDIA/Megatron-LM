@@ -16,18 +16,25 @@
 # Source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/
 # c031e61d82dafbe4655a2e2d7e742b88f7e81c3a/src/megatron/bridge/peft/utils.py
 
+# Grouped compute backends ported from utils.py at
+# 1087066bf78ebd0e771f9ec7031f35a0a296b9e0 (same source URL and license).
+
 """Per-expert low-rank adapters and their checkpoint layouts."""
 
+import math
+from contextlib import nullcontext
+from inspect import signature
 from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 
 from megatron.core import ModelParallelConfig
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedStateDict
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import set_tensor_model_parallel_attributes
-from megatron.core.utils import get_pg_size
+from megatron.core.transformer.utils import make_sharded_object_for_checkpoint
+from megatron.core.utils import get_pg_rank, get_pg_size
 
 from .adapters import ParallelLinearAdapter
 from .checkpoint_utils import (
@@ -36,6 +43,16 @@ from .checkpoint_utils import (
     _make_grouped_expert_sharded_tensor,
 )
 from .utils import _require_process_groups, pad_seq_to_mult, unpad_seq_to_mult
+
+try:
+    from transformer_engine.pytorch import GroupedLinear as TEPytorchGroupedLinear
+    from transformer_engine.pytorch.fp8 import FP8GlobalStateManager as TEFP8GlobalStateManager
+
+    HAVE_TE_PYTORCH_GROUPED_LINEAR = True
+    HAVE_TE_FP8_GLOBAL_STATE_MANAGER = True
+except ImportError:
+    HAVE_TE_PYTORCH_GROUPED_LINEAR = False
+    HAVE_TE_FP8_GLOBAL_STATE_MANAGER = False
 
 
 class _GroupedExpertAdapterWeight(nn.Module):
@@ -84,6 +101,8 @@ class GroupedExpertLinearAdapter(nn.Module):
 
         super().__init__()
 
+        # Runtime-only helpers must not register a second copy of adapter parameters.
+        self._te_grouped_linear_helpers = {}
         self.base_linear_name = base_linear_name
         self.activation = ParallelLinearAdapter._get_activation_fn(self, activation)
         self.dim = dim
@@ -178,6 +197,11 @@ class GroupedExpertLinearAdapter(nn.Module):
         else:
             self.dropout = nn.Identity()
 
+    def _apply(self, fn, recurse: bool = True):
+        # Device/dtype changes invalidate the helper's FP8 state and weight views.
+        self._te_grouped_linear_helpers.clear()
+        return super()._apply(fn, recurse=recurse)
+
     def _extract_expert_splits(self, args: Tuple, kwargs: Dict) -> List[int]:
         """Extract grouped-expert token splits from wrapped-module call arguments."""
 
@@ -204,6 +228,28 @@ class GroupedExpertLinearAdapter(nn.Module):
             )
         return splits
 
+    def get_extra_state(self):
+        """Save the FP8 history, without registering duplicate TE parameters."""
+        return {
+            key[0]: helper.get_extra_state()
+            for key, helper in self._te_grouped_linear_helpers.items()
+        }
+
+    def set_extra_state(self, state):
+        """Restore the two projection helpers before their next forward."""
+        self._te_grouped_linear_helpers.clear()
+        for projection, extra_state in (state or {}).items():
+            weight = getattr(self, projection).weight
+            helper = self._get_te_grouped_linear_helper(
+                projection=projection,
+                num_gemms=self.num_local_experts,
+                in_features=weight.shape[-1],
+                out_features=weight.shape[-2],
+                params_dtype=weight.dtype,
+                device=weight.device,
+            )
+            helper.set_extra_state(extra_state)
+
     def _gather_along_last_dim(self, tensor: torch.Tensor) -> torch.Tensor:
         """Gather a tensor across expert TP ranks by concatenating its last dimension."""
 
@@ -219,6 +265,142 @@ class GroupedExpertLinearAdapter(nn.Module):
         gathered = [torch.empty_like(tensor) for _ in range(expert_tp_size)]
         torch.distributed.all_gather(gathered, tensor, group=expert_tp_group)
         return torch.cat(gathered, dim=-1)
+
+    def _can_use_grouped_mm(self, x: torch.Tensor) -> bool:
+        """Return whether the grouped GEMM fast path is supported for this input."""
+
+        if getattr(nn.functional, "grouped_mm", None) is None:
+            return False
+        if not x.is_cuda or x.dtype != torch.bfloat16:
+            return False
+        if (
+            self.linear_in.weight.dtype != torch.bfloat16
+            or self.linear_out.weight.dtype != torch.bfloat16
+        ):
+            return False
+        if (
+            not x.is_contiguous()
+            or not self.linear_in.weight.is_contiguous()
+            or not self.linear_out.weight.is_contiguous()
+        ):
+            return False
+        # grouped_mm forward and weight-gradient kernels require matrix strides
+        # to be multiples of 16 bytes, so every local matrix dimension in both
+        # projections must be divisible by eight for BF16 tensors.
+        grouped_mm_dimensions = self.linear_in.weight.shape[-2:] + self.linear_out.weight.shape[-2:]
+        if any(dimension % 8 != 0 for dimension in grouped_mm_dimensions):
+            return False
+        return torch.cuda.get_device_capability(x.device) >= (8, 0)
+
+    def _is_te_fp8_enabled(self) -> bool:
+        """Return whether Transformer Engine's FP8 autocast context is active."""
+
+        return HAVE_TE_FP8_GLOBAL_STATE_MANAGER and TEFP8GlobalStateManager.is_fp8_enabled()
+
+    def _can_use_te_grouped_linear_fp8(self, x: torch.Tensor) -> bool:
+        """Return whether TE can run the grouped adapter weights through FP8."""
+
+        if not HAVE_TE_PYTORCH_GROUPED_LINEAR:
+            return False
+        if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        # TE binds FP8 autocast state to the current CUDA device before this
+        # module runs. An input on another device must use the safe fallback.
+        if x.device.index != torch.cuda.current_device():
+            return False
+        if self.linear_in.weight.dtype != x.dtype or self.linear_out.weight.dtype != x.dtype:
+            return False
+        fp8_grouped_dimensions = (
+            self.linear_in.weight.shape[-2:] + self.linear_out.weight.shape[-2:]
+        )
+        return all(dimension % 16 == 0 for dimension in fp8_grouped_dimensions)
+
+    def _get_te_grouped_linear_helper(
+        self,
+        *,
+        projection: str,
+        num_gemms: int,
+        in_features: int,
+        out_features: int,
+        params_dtype: torch.dtype,
+        device: torch.device,
+    ) -> nn.Module:
+        """Create or reuse a meta-device TE helper that owns FP8 runtime state."""
+
+        # Each helper owns delayed-scaling state per GEMM slot. Keep one fixed
+        # slot per local expert and logical projection so routing changes cannot
+        # transfer FP8 history between weights or grow the helper cache.
+        key = (projection, num_gemms, in_features, out_features, params_dtype, device)
+        helper = self._te_grouped_linear_helpers.get(key)
+        if helper is None:
+            # Older public TE modules always use individual weights. Newer TE
+            # also offers grouped tensors; keep the original packed parameters
+            # owned here rather than registering a second optimizer parameter.
+            kwargs = {}
+            if "use_grouped_tensor" in signature(TEPytorchGroupedLinear).parameters:
+                kwargs["use_grouped_tensor"] = False
+            helper = TEPytorchGroupedLinear(
+                num_gemms=num_gemms,
+                in_features=in_features,
+                out_features=out_features,
+                bias=False,
+                params_dtype=params_dtype,
+                fuse_wgrad_accumulation=False,
+                device="meta",
+                **kwargs,
+            )
+            self._te_grouped_linear_helpers[key] = helper
+        helper.train(self.training)
+        return helper
+
+    def _forward_te_grouped_linear_fp8(
+        self, x: torch.Tensor, *, weight: torch.Tensor, m_splits: List[int], projection: str
+    ) -> torch.Tensor:
+        """Apply FP8 grouped linear through TE's public module with adapter-owned weights."""
+
+        device_context = torch.cuda.device(x.device) if x.is_cuda else nullcontext()
+        with device_context:
+            helper = self._get_te_grouped_linear_helper(
+                projection=projection,
+                num_gemms=self.num_local_experts,
+                in_features=weight.shape[-1],
+                out_features=weight.shape[-2],
+                params_dtype=weight.dtype,
+                device=x.device,
+            )
+            weights = {f"weight{i}": weight[i] for i in range(self.num_local_experts)}
+            # Keep split sizes on the host. The split-quantize backend consumes
+            # a Python list; a CUDA tensor would require a device-to-host sync.
+            return torch.func.functional_call(helper, weights, (x, m_splits), strict=True)
+
+    def _build_grouped_mm_offsets(
+        self, m_splits: List[int], *, device: torch.device
+    ) -> torch.Tensor:
+        """Build inclusive grouped_mm offsets from per-expert split sizes."""
+
+        return torch.tensor(m_splits, device=device, dtype=torch.int32).cumsum(
+            dim=0, dtype=torch.int32
+        )
+
+    def _forward_grouped_projection(
+        self,
+        x: torch.Tensor,
+        *,
+        weight: torch.Tensor,
+        m_splits: List[int],
+        use_te_fp8: bool,
+        projection: str,
+        offs: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Apply one grouped expert projection through the selected grouped backend."""
+
+        if use_te_fp8:
+            return self._forward_te_grouped_linear_fp8(
+                x, weight=weight, m_splits=m_splits, projection=projection
+            )
+        if offs is None:
+            offs = self._build_grouped_mm_offsets(m_splits, device=x.device)
+        return nn.functional.grouped_mm(x, weight.transpose(1, 2), offs=offs)
 
     def _forward_per_expert(
         self, x: torch.Tensor, *, expert_splits: List[int], expert_tp_size: int
@@ -285,9 +467,103 @@ class GroupedExpertLinearAdapter(nn.Module):
             grad_anchor = linear_in_weight.reshape(-1)[0] + linear_out_weight.reshape(-1)[0]
             return (x.new_empty((0, output_features)) + grad_anchor * 0.0) * (self.alpha / self.dim)
 
-        return self._forward_per_expert(
-            x, expert_splits=expert_splits, expert_tp_size=expert_tp_size
+        fp8_enabled = self._is_te_fp8_enabled()
+        use_te_fp8 = fp8_enabled and self._can_use_te_grouped_linear_fp8(x)
+        use_grouped_mm = not fp8_enabled and self._can_use_grouped_mm(x)
+        if not use_te_fp8 and not use_grouped_mm:
+            return self._forward_per_expert(
+                x, expert_splits=expert_splits, expert_tp_size=expert_tp_size
+            )
+
+        active_expert_indices = []
+        grouped_inputs = []
+        padded_splits = []
+        pad_lengths = []
+        fp8_alignment = 16
+        if use_te_fp8:
+            recipe = TEFP8GlobalStateManager.get_fp8_recipe()
+            if recipe.mxfp8() or recipe.nvfp4() or recipe.float8_block_scaling():
+                fp8_alignment = 128
+        grouped_padding_multiple = (
+            math.lcm(expert_tp_size, fp8_alignment) if use_te_fp8 else expert_tp_size
         )
+        start = 0
+        for expert_idx, split_size in enumerate(expert_splits):
+            if split_size == 0:
+                continue
+            expert_input = x.narrow(0, start, split_size)
+            start += split_size
+            expert_input, pad_len = pad_seq_to_mult(expert_input, grouped_padding_multiple)
+            active_expert_indices.append(expert_idx)
+            grouped_inputs.append(expert_input)
+            padded_splits.append(expert_input.shape[0])
+            pad_lengths.append(pad_len)
+
+        grouped_input = (
+            grouped_inputs[0] if len(grouped_inputs) == 1 else torch.cat(grouped_inputs, dim=0)
+        )
+        if self.config.cpu_offloading and self.config.cpu_offloading_activations:
+            grouped_input.activation_offloading = True
+
+        offs = (
+            None if use_te_fp8 else self._build_grouped_mm_offsets(padded_splits, device=x.device)
+        )
+
+        # Keep every expert in its original TE slot, including zero-token experts,
+        # so each expert retains its own FP8 history when routing changes.
+        te_splits = [0] * self.num_local_experts
+        for expert_idx, split_size in zip(active_expert_indices, padded_splits):
+            te_splits[expert_idx] = split_size
+        projection_splits = te_splits if use_te_fp8 else padded_splits
+        active_linear_in = self.linear_in() if use_te_fp8 else self.linear_in(active_expert_indices)
+        hidden = self._forward_grouped_projection(
+            grouped_input,
+            weight=active_linear_in,
+            m_splits=projection_splits,
+            use_te_fp8=use_te_fp8,
+            projection="linear_in",
+            offs=offs,
+        )
+        if not self.input_is_parallel:
+            hidden = self._gather_along_last_dim(hidden)
+        hidden = self.activation(hidden)
+        # Scale the rank-sized bottleneck rather than the full-width output. The
+        # grouped output projection is bias-free, so this is exact and avoids
+        # allocating a second output-sized temporary.
+        hidden = hidden * (self.alpha / self.dim)
+
+        if self.config.cpu_offloading and self.config.cpu_offloading_activations:
+            hidden.activation_offloading = True
+        active_linear_out = (
+            self.linear_out() if use_te_fp8 else self.linear_out(active_expert_indices)
+        )
+        expert_output = self._forward_grouped_projection(
+            hidden,
+            weight=active_linear_out,
+            m_splits=projection_splits,
+            use_te_fp8=use_te_fp8,
+            projection="linear_out",
+            offs=offs,
+        )
+        if self.input_is_parallel:
+            expert_output = self._gather_along_last_dim(expert_output)
+
+        if self.dropout_position == "post":
+            expert_output = self.dropout(expert_output)
+
+        if all(pad_len == 0 for pad_len in pad_lengths):
+            return expert_output
+
+        outputs = []
+        start = 0
+        for padded_size, pad_len in zip(padded_splits, pad_lengths):
+            output_chunk = expert_output.narrow(0, start, padded_size)
+            outputs.append(
+                unpad_seq_to_mult(output_chunk, pad_len) if pad_len > 0 else output_chunk
+            )
+            start += padded_size
+
+        return torch.cat(outputs, dim=0)
 
     def sharded_state_dict(
         self, prefix: str = "", sharded_offsets: Tuple = (), metadata: Optional[Dict] = None
@@ -325,4 +601,23 @@ class GroupedExpertLinearAdapter(nn.Module):
 
         sharded_state_dict.update(linear_in_sd)
         sharded_state_dict.update(linear_out_sd)
+        # A helper has one FP8 slot per local expert. Retain this local grouping
+        # on resume, just as TE's grouped-linear extra state does.
+        key = f"{prefix}_extra_state"
+        if hasattr(self.config, "fp8") and (
+            self.config.fp8 is None
+            or self.config.fp8_recipe in ("tensorwise", "mxfp8", "blockwise")
+        ):
+            sharded_state_dict[key] = LocalNonpersistentObject(self.get_extra_state())
+            return sharded_state_dict
+        offsets = (
+            *sharded_offsets,
+            (len(sharded_offsets), get_pg_rank(self.ep_group), get_pg_size(self.ep_group)),
+        )
+        sharded_state_dict[key] = make_sharded_object_for_checkpoint(
+            self.get_extra_state(),
+            key,
+            offsets,
+            replica_id=(0, get_pg_rank(self.expert_tp_group), get_pg_rank(self.expert_dp_group)),
+        )
         return sharded_state_dict

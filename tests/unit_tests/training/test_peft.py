@@ -40,7 +40,6 @@ def test_validation_does_not_modify_recipe():
     "feature,message",
     [
         ("qk_clip", "QK clipping"),
-        ("use_transformer_engine_op_fuser", "op fusion"),
         ("delay_wgrad_compute", "deferred weight-gradient"),
         ("overlap_dispatch_backward_with_experts_wgrad", "deferred weight-gradient"),
     ],
@@ -121,6 +120,9 @@ def test_peft_config_roundtrip_and_checkpoint_selection(run_config, model_cls):
     select = checkpoint_kwargs(model, run_config)["adapter_key_filter"]
     selected = {name for name in model.state_dict() if select(name)}
     assert selected == {"0.adapter.linear_in.weight", "0.adapter.linear_out.weight"}
+    assert not select("0._extra_state")
+    run_config.model.transformer.fp8 = "hybrid"
+    assert not select("0._extra_state")  # A plain linear has no FP8 history.
 
 
 @pytest.mark.parametrize("canonical", [False, True, "query_only", "gated_qkv", "gated_query"])

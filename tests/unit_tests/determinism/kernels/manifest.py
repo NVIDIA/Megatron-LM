@@ -110,6 +110,19 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="peft_grouped_and_fused",
+        sources=(
+            "megatron/core/transformer/peft/adapters.py",
+            "megatron/core/transformer/peft/expert_adapters.py",
+            "megatron/core/transformer/peft/fused_lora.py",
+            "megatron/core/transformer/peft/lora.py",
+            "megatron/core/transformer/peft/utils.py",
+        ),
+        tests=(K + "test_peft_backends.py",),
+        kind="dispatch",
+        notes="Public TE FP8, BF16 grouped GEMM and TE operation-fused LoRA forward/backward.",
+    ),
+    KernelEntry(
         name="peft_shared_outer",
         sources=("megatron/core/transformer/peft/shared_outer.py",),
         tests=(K + "test_peft_shared_outer.py",),
@@ -563,6 +576,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="moe_router",
         sources=("megatron/core/transformer/moe/router.py",),
         tests=(
+            K + "test_peft_backends.py",
             K + "test_moe_kernels.py",
             "tests/unit_tests/transformer/moe/test_virtual_experts.py",
             "tests/unit_tests/transformer/moe/test_aux_loss.py",
