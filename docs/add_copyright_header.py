@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
 """One-off script to add NVIDIA copyright header to all .mdx files under docs/."""
 
 from pathlib import Path
