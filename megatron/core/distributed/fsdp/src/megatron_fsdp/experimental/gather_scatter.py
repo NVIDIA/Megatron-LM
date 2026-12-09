@@ -9,7 +9,7 @@ Owner-compute P2P gather/scatter for MFSDP v2.
 
 The sharded side is a `DBuffer`, which supplies the data, mesh, layout, and placements.
 `tensor_to_owner` selects participating tensors and maps their indices to owner global ranks.
-Peers are the ranks that shard the buffer together with this rank; see `get_shard_ranks`.
+Peers are the ranks that shard the buffer together with this rank; see `mesh_utils.get_shard_ranks`.
 P2P uses the default process group, because HFSDP peers span several mesh axes.
 Each tensor's owner holds a shard, so any peer pair shares at most one tensor across their
 disjoint buffer ranges. Tensor traversal order therefore need not match across ranks.
@@ -23,48 +23,13 @@ each stream and for results to be ready before consuming them on another stream.
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import Shard
 
 from .dbuffer import DBuffer
-from .range import Range, intersect_ranges
-
-
-def get_shard_ranks(buffer: DBuffer) -> list[int]:
-    """Return the global ranks that shard ``buffer`` together with this rank.
-
-    Take every rank along the sharded mesh axes and only this rank's position along the
-    replicated ones: HSDP gives this rank's replica, HFSDP the whole mesh.
-    """
-    coordinate = buffer.mesh.get_coordinate()
-    index = []
-    for axis, placement in enumerate(buffer.placements):
-        if isinstance(placement, Shard):
-            index.append(slice(None))  # Every rank along a sharded axis holds a piece.
-        else:
-            index.append(coordinate[axis])  # Stay in this rank's replica.
-    return buffer.mesh.mesh[tuple(index)].flatten().tolist()
-
-
-def get_sorted_rank_ranges(buffer: DBuffer) -> dict[int, Range]:
-    """Return sharded buffer ranges keyed by global rank, in buffer offset order.
-
-    They depend only on the buffer's mesh, placements, and layout, so a caller that gathers or
-    scatters the same buffers every step computes them once and passes them as `rank_ranges`.
-    """
-    mesh = buffer.mesh
-    rank_ranges = [
-        (rank, buffer.layout.get_rank_range(mesh, buffer.placements, rank))
-        for rank in get_shard_ranks(buffer)
-    ]
-    return dict(sorted(rank_ranges, key=lambda item: item[1].start))
+from .range import intersect_ranges
 
 
 def gather(
-    source: DBuffer,
-    destination: dict[int, torch.Tensor],
-    *,
-    tensor_to_owner: dict[int, int],
-    rank_ranges: dict[int, Range],
+    source: DBuffer, destination: dict[int, torch.Tensor], *, tensor_to_owner: dict[int, int]
 ) -> list[dist.Work]:
     """Gather full tensors from local chunks to their owners via P2P.
 
@@ -85,7 +50,6 @@ def gather(
             does not own are never written to.
         tensor_to_owner: Participating tensor index to owner global rank. Each owner must
             hold a nonempty shard of its tensor; see `assign_owner_work`.
-        rank_ranges: `get_sorted_rank_ranges(source)`.
 
     Returns:
         The posted P2P works, empty if this rank has none. Wait on each before using the
@@ -94,6 +58,7 @@ def gather(
     mesh = source.mesh
     this_rank = mesh.get_rank()
     layout = source.layout
+    rank_ranges = layout.get_sorted_rank_ranges(mesh, source.placements)
 
     # Build the P2P ops: send non-owned chunks to their owners, receive owned ones.
     ops: list[dist.P2POp] = []
@@ -131,11 +96,7 @@ def gather(
 
 
 def scatter(
-    source: dict[int, torch.Tensor],
-    destination: DBuffer,
-    *,
-    tensor_to_owner: dict[int, int],
-    rank_ranges: dict[int, Range],
+    source: dict[int, torch.Tensor], destination: DBuffer, *, tensor_to_owner: dict[int, int]
 ) -> list[dist.Work]:
     """Scatter full result tensors from the owners to the other ranks via P2P.
 
@@ -157,7 +118,6 @@ def scatter(
             be a separate scratch DBuffer for updates the caller will apply later.
         tensor_to_owner: Participating tensor index to owner global rank. Each owner must
             hold a nonempty shard of its tensor; see `assign_owner_work`.
-        rank_ranges: `get_sorted_rank_ranges(destination)`.
 
     Returns:
         The posted P2P works, empty if this rank has none. Wait on each before using the
@@ -166,6 +126,7 @@ def scatter(
     mesh = destination.mesh
     this_rank = mesh.get_rank()
     layout = destination.layout
+    rank_ranges = layout.get_sorted_rank_ranges(mesh, destination.placements)
 
     # Build the P2P ops: send owned result chunks, receive the ones held here.
     ops: list[dist.P2POp] = []
