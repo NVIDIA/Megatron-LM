@@ -27,46 +27,6 @@ from megatron.core.utils import log_single_rank
 logger = logging.getLogger(__name__)
 
 
-@contextmanager
-def preserve_gtp_prefetch_state(params: Iterable[torch.nn.Parameter]):
-    """Preserve cross-graph AG handoffs while a local graph warms up.
-
-    A local graph's first GTP weight can be prefetched and drained by the preceding forward or
-    backward graph. Runner-local warmup consumes that readiness without rerunning the producer,
-    and can create outgoing readiness of its own. Capture must therefore see the same forward and
-    recompute-forward handoff state that existed before each warmup pass. Completed Work handles
-    are intentionally not restored; the producer's external event carries the device dependency.
-    """
-    prefetch_state = tuple(
-        (
-            param,
-            getattr(param, "_already_ag_drained", False),
-            getattr(param, "_recompute_already_drained", False),
-        )
-        for param in params
-        if getattr(param, "is_gtp_weight_remat", False)
-    )
-    completed = False
-    try:
-        yield
-        completed = True
-    finally:
-        leaked_params = []
-        for param, already_drained, recompute_already_drained in prefetch_state:
-            if (
-                getattr(param, "_prefetch_handle", None) is not None
-                or getattr(param, "_recompute_prefetch_handle", None) is not None
-            ):
-                leaked_params.append(getattr(param, "_debug_name", "") or f"id={id(param):#x}")
-            param._already_ag_drained = already_drained
-            param._recompute_already_drained = recompute_already_drained
-
-        # Do not replace an exception from the warmup body with a cleanup failure. On successful
-        # warmup, however, a live Work handle would make the restored host handoff state invalid.
-        if completed and leaked_params:
-            raise RuntimeError("GTP warmup left undrained AG work for: " + ", ".join(leaked_params))
-
-
 @dataclass
 class GraphWgradRingSlot:
     """One persistent wgrad slot guarded by its reduce-scatter completion event."""
@@ -274,6 +234,7 @@ def allocate_graph_wgrad_rings(
     async_reduction: bool,
     ring_size: int,
     chain_is_graphed: Callable[[str], bool],
+    is_chain_head: Callable[[object], bool],
     stream_key: Callable[[str, object], tuple],
 ) -> None:
     """Allocate bounded persistent inputs for cross-graph asynchronous reduce-scatter.
@@ -291,7 +252,8 @@ def allocate_graph_wgrad_rings(
     for chain_param in params:
         if not getattr(chain_param, "is_gtp_weight_remat", False):
             continue
-        if not chain_is_graphed(chain_param.chain_id) or chain_param.prev_w is None:
+        # A chain head reduce-scatters synchronously: it needs no persistent input.
+        if not chain_is_graphed(chain_param.chain_id) or is_chain_head(chain_param):
             continue
         for param in chain_param._weights:
             if id(param) in seen_params:

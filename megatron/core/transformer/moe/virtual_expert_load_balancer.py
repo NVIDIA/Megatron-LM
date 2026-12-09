@@ -380,7 +380,6 @@ class _GTPTEWeightBridge:
     def materialize(self, fc_layer: int, direction: WeightDirection):
         """TE API: consume GTP natives for forward/backward and append ready virtual slots."""
         leader = self.gtp_leaders[fc_layer]
-        initializing = direction == WeightDirection.FORWARD and not leader.prefetch_initialized
         sources = _as_tuple(
             leader.materialize_group_for_forward()
             if direction == WeightDirection.FORWARD
@@ -393,10 +392,6 @@ class _GTPTEWeightBridge:
                 f"FC{fc_layer + 1} {direction}: "
                 "GTP source storage moved between push and materialization."
             )
-        # First consume can replace its forward ticket while discovering the chain. The
-        # next push binds the established allocation without constraining GTP's cache setup.
-        if initializing:
-            self._tables[fc_layer].pop(WeightDirection.FORWARD)
         return (*sources, *self.storage.slot_weights[fc_layer])
 
     def _gtp_grad_buffer(self, fc_layer: int, index: int) -> torch.Tensor:
