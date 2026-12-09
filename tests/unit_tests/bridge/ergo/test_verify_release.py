@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from examples.bridge.ergo.verify_release import verify
@@ -107,3 +108,48 @@ class TestReleaseVerification(unittest.TestCase):
         with patch.object(hashlib, "file_digest", side_effect=AssertionError("premature read")):
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 verify(self.repo, True, part=1, parts=3)
+
+
+class TestScratchPreflight(unittest.TestCase):
+    def test_required_space_uses_unpacked_experts_and_excludes_router_bias_moments(self):
+        import numpy as np
+        from safetensors.numpy import save_file
+
+        from examples.bridge.ergo.verify_export import preflight
+
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            name = "layers.1.feed_forward.up_proj"
+            weights = {
+                name: np.zeros((2, 3, 16), dtype=np.uint8),
+                name + "_scale": np.zeros((2, 3, 1), dtype=np.uint8),
+                "tok_embeddings.weight": np.zeros((2, 3), dtype=np.float32),
+                "layers.1.feed_forward.router_bias": np.zeros(2, dtype=np.float32),
+            }
+            save_file(weights, directory / "model.safetensors")
+            (directory / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {
+                            "total_size": sum(weight.nbytes for weight in weights.values())
+                        },
+                        "weight_map": dict.fromkeys(weights, "model.safetensors"),
+                    }
+                )
+            )
+            export_size = 192 * 2 + (6 + 2) * 4
+            native_size = (192 + 6) * 12 + 2 * 4
+            for mode, required in (
+                ("export", export_size),
+                ("checkpoint-and-export", native_size + export_size),
+            ):
+                with self.subTest(mode=mode), patch("shutil.disk_usage") as disk_usage:
+                    disk_usage.return_value = SimpleNamespace(free=required)
+                    report = preflight(directory, directory, mode)
+                    self.assertEqual(report["required_free_bytes"], required)
+                    self.assertEqual(report["export_tensor_bytes"], export_size)
+                    self.assertEqual(report["checkpoint_tensor_bytes"], native_size)
+                    disk_usage.assert_called_once_with(directory)
+                    disk_usage.return_value = SimpleNamespace(free=required - 1)
+                    with self.assertRaisesRegex(ValueError, "Insufficient scratch space"):
+                        preflight(directory, directory, mode)

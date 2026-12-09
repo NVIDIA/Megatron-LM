@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import math
+import shutil
 from collections import defaultdict
 from pathlib import Path
 
@@ -33,10 +34,8 @@ def indexed_headers(directory):
     return headers, len(by_file), index["metadata"]["total_size"]
 
 
-def verify(release: Path, exported: Path) -> dict:
-    """Require a complete, unquantized export of the release shape and vocabulary."""
-    source, _, _ = indexed_headers(release)
-    actual, num_files, indexed_size = indexed_headers(exported)
+def export_layout(source):
+    """Return the tensor shapes and dtypes in the unquantized Ergo checkpoint."""
     expected = {}
     projections = (
         ".wqkv.weight",
@@ -62,15 +61,56 @@ def verify(release: Path, exported: Path) -> dict:
             shape = (experts, blocks * 32, rows)
         dtype = "BF16" if name == "output.weight" or name.endswith(projections) else "F32"
         expected[name] = (shape, dtype)
+    return expected
+
+
+def export_tensor_bytes(layout):
+    return sum(math.prod(shape) * (2 if dtype == "BF16" else 4) for shape, dtype in layout.values())
+
+
+def preflight(release: Path, run_dir: Path, mode: str) -> dict:
+    """Check available bytes for the tensor payloads written during the final job."""
+    if mode not in ("checkpoint-and-export", "export"):
+        raise ValueError(f"Unknown scratch preflight mode: {mode}")
+    source, _, _ = indexed_headers(release)
+    layout = export_layout(source)
+    hf_bytes = export_tensor_bytes(layout)
+    # MFSDPv2 writes FP32 main weights and two FP32 Adam moments per trainable
+    # parameter. The router bias is a persistent FP32 buffer with no moments.
+    checkpoint_bytes = sum(
+        math.prod(shape) * (4 if name.endswith(".feed_forward.router_bias") else 12)
+        for name, (shape, _) in layout.items()
+    )
+    required = hf_bytes + (checkpoint_bytes if mode == "checkpoint-and-export" else 0)
+    available = shutil.disk_usage(run_dir).free
+    if available < required:
+        raise ValueError(
+            f"Insufficient scratch space in {run_dir}: {mode} needs {required} tensor bytes, "
+            f"but {available} bytes are available."
+        )
+    return {
+        "mode": mode,
+        "run_directory": str(run_dir),
+        "available_bytes": available,
+        "required_free_bytes": required,
+        "checkpoint_tensor_bytes": checkpoint_bytes,
+        "export_tensor_bytes": hf_bytes,
+    }
+
+
+def verify(release: Path, exported: Path) -> dict:
+    """Require a complete, unquantized export of the release shape and vocabulary."""
+    source, _, _ = indexed_headers(release)
+    actual, num_files, indexed_size = indexed_headers(exported)
+    expected = export_layout(source)
     if set(actual) != set(expected):
         raise ValueError(
             f"HF export has missing={set(expected)-set(actual)}, extra={set(actual)-set(expected)}"
         )
-    total = 0
     for name, (shape, dtype) in actual.items():
         if (shape, dtype) != expected[name]:
             raise ValueError(f"{name}: got {(shape, dtype)}, expected {expected[name]}")
-        total += math.prod(shape) * (2 if dtype == "BF16" else 4)
+    total = export_tensor_bytes(actual)
     if total != indexed_size:
         raise ValueError(
             f"Index declares {indexed_size} tensor bytes, shard headers declare {total}"
@@ -122,6 +162,13 @@ def verify(release: Path, exported: Path) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("release", type=Path)
-    parser.add_argument("exported", type=Path)
+    parser.add_argument(
+        "destination", type=Path, help="Exported checkpoint or preflight run directory"
+    )
+    parser.add_argument("--preflight", choices=("checkpoint-and-export", "export"))
     args = parser.parse_args()
-    print(json.dumps(verify(args.release, args.exported), sort_keys=True, indent=2))
+    if args.preflight:
+        report = preflight(args.release, args.destination, args.preflight)
+    else:
+        report = verify(args.release, args.destination)
+    print(json.dumps(report, sort_keys=True, indent=2))
