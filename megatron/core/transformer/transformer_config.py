@@ -4736,6 +4736,17 @@ class TransformerConfig(ModelParallelConfig):
                     "dispatcher because it copies routing metadata to the CPU."
                 )
 
+            if (
+                self.moe_token_dispatcher_type == "flex"
+                and self.moe_flex_dispatcher_backend == "hybridep"
+                and self.moe_hybridep_pad_uneven_dispatch_inputs
+            ):
+                raise ValueError(
+                    "Full-iteration CUDA graphs do not support "
+                    "moe_hybridep_pad_uneven_dispatch_inputs=True, because HybridEP reads the "
+                    "group-wide token count on the CPU to pad uneven dispatch inputs."
+                )
+
             if self.moe_token_dispatcher_type == "alltoall" and not (
                 self.moe_expert_capacity_factor is not None
                 and self.moe_pad_expert_input_to_capacity
