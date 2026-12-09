@@ -38,7 +38,7 @@ they are from-scratch mock training presets with a 32000-token NullTokenizer.
 Run a recipe with MLM's examples/bridge/recipes/run_recipe.py, launched with
 torch.distributed.run on the recipe's GPU count, and pass the text forward step:
 
-    --recipe megatron.bridge.recipes.llama:<recipe name>
+    --recipe megatron.bridge.models.llama.recipes.h100.llama:<recipe name>
     --forward-step megatron.training.forward_steps.llm_step:forward_step
 
 Native configs carry no process environment. Bridge launches these recipes

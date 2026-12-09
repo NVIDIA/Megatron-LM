@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from transformers import LlamaConfig
 
-from megatron.bridge.recipes import llama
+from megatron.bridge.models.llama.recipes.h100 import llama
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training.config import PretrainConfigContainer, container
 from megatron.training.models.gpt import GPTModelConfig
@@ -113,7 +113,7 @@ HF_CONFIGS = {
 def offline_hf_configs(monkeypatch):
     """Keep the tests offline while exercising the real Bridge config conversion."""
     monkeypatch.setattr(
-        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry",
+        "megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry",
         lambda path, *args, **kwargs: LlamaConfig(**HF_CONFIGS[path]),
     )
 
@@ -320,7 +320,7 @@ def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
     run_recipe.main(
         [
             "--recipe",
-            f"megatron.bridge.recipes.llama:{name}",
+            f"megatron.bridge.models.llama.recipes.h100.llama:{name}",
             "--forward-step",
             "megatron.training.forward_steps.llm_step:forward_step",
             "--dry-run",
