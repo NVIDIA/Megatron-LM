@@ -15,18 +15,14 @@
 """Symmetric-memory addressing helpers shared by the uneven DBuffer collectives."""
 
 import torch
-import torch.distributed._symmetric_memory as symm_mem
 
 
 def view_offset(tensor: torch.Tensor) -> int:
-    """Element offset of ``tensor`` from the start of its storage.
-
-    A rendezvous handle describes the storage, so it ignores views into it.
-    """
+    """Element offset of ``tensor`` from the start of its storage."""
     return (tensor.data_ptr() - tensor.untyped_storage().data_ptr()) // tensor.element_size()
 
 
-def has_full_lsa_coverage(handle: symm_mem._SymmetricMemory) -> bool:
+def has_full_lsa_coverage(handle) -> bool:
     """Whether every peer in ``handle``'s process group is LSA (Load/Store Accessible).
 
     The handle maps a peer's buffer only if this rank can reach it with memory loads and

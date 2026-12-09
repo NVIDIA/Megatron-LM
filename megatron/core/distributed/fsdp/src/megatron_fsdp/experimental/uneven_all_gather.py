@@ -37,9 +37,7 @@ class _DevicePointer:
         }
 
 
-def _multicast_to_peers(
-    handle: symm_mem._SymmetricMemory, shard: torch.Tensor, out: torch.Tensor, start: int
-) -> None:
+def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
     """Write ``shard`` once to ``out[start:]``'s NVLS multicast address, reaching every peer.
 
     NVSwitch replicates the write into every peer's ``out``, including this rank's own, so
@@ -65,9 +63,7 @@ def _multicast_to_peers(
     multicast.view(out.dtype).copy_(shard)
 
 
-def _copy_to_peers(
-    handle: symm_mem._SymmetricMemory, shard: torch.Tensor, out: torch.Tensor, start: int
-) -> None:
+def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
     """Copy ``shard`` into ``out[start:]`` on every peer, one copy per peer buffer.
 
     Needs only each peer's buffer mapping, but this rank sends its shard over NVLink once
