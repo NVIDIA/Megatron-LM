@@ -147,21 +147,25 @@ class _MoKAutograd(torch.autograd.Function):
         schedule = functional.build_schedule(
             workspace, module.mok_config, physical_experts, num_local_experts=num_local_experts
         )
-        native_views = module.quantized_routed_weights()
-        fc1_weight_view, fc2_weight_view = native_views
-        if layout is not None:
-            fc1_forward, fc2_forward = layout.prepare_weights(
-                module, ctx.replica_plan, native_views, backward=False
-            )
-        elif module.use_mxfp8_weights and module.native_single_grouped_weights:
-            # Single-weight MXFP8 forward consumes only rowwise data and scale.
-            fc1_forward = fc1_weight_view[:2]
-            fc2_forward = fc2_weight_view[:2]
+        if module.egtp_routed_weights:
+            native_views = None
+            fc1_forward, fc2_forward = module.egtp_materialize_forward()
         else:
-            # Single-weight BF16 has no separate rowwise/columnwise physical tuple.
-            # Non-single BF16/MXFP8 use SplitRoutedWeight objects consumed directly by MOK.
-            fc1_forward = fc1_weight_view
-            fc2_forward = fc2_weight_view
+            native_views = module.quantized_routed_weights()
+            fc1_weight_view, fc2_weight_view = native_views
+            if layout is not None:
+                fc1_forward, fc2_forward = layout.prepare_weights(
+                    module, ctx.replica_plan, native_views, backward=False
+                )
+            elif module.use_mxfp8_weights and module.native_single_grouped_weights:
+                # Single-weight MXFP8 forward consumes only rowwise data and scale.
+                fc1_forward = fc1_weight_view[:2]
+                fc2_forward = fc2_weight_view[:2]
+            else:
+                # Single-weight BF16 has no separate rowwise/columnwise physical tuple.
+                # Non-single BF16/MXFP8 use SplitRoutedWeight objects consumed directly by MOK.
+                fc1_forward = fc1_weight_view
+                fc2_forward = fc2_weight_view
         weight_args = _MoKWeightArguments.from_combined(
             shared_fc1, shared_fc2, fc1_forward, fc2_forward, module.intermediate_size
         )
@@ -221,32 +225,46 @@ class _MoKAutograd(torch.autograd.Function):
         call_start = num_routed_parameters + 5
         x, router_weights, shared_output_gate_weight, *parameters = saved[:call_start]
         shared_fc1, shared_fc2 = parameters[num_routed_parameters:]
-        fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
         layout = ctx.module.virtual_layout
         owner_grads = None
-        if layout is not None:
-            # Other layers may already have overwritten the shared slots; re-push from the
-            # owners of this forward's logical experts, with both FC1 orientations available.
-            backward_fc1, backward_fc2 = layout.prepare_weights(
-                ctx.module, ctx.replica_plan, ctx.routed_weight_views, backward=True
+        egtp_fc1_wgrads = None
+        egtp_fc2_wgrads = None
+        if ctx.module.egtp_routed_weights:
+            backward_fc1, backward_fc2 = ctx.module.egtp_materialize_backward()
+            weight_args = _MoKWeightArguments.from_combined(
+                shared_fc1, shared_fc2, backward_fc1, backward_fc2, ctx.module.intermediate_size
             )
-        elif ctx.module.use_mxfp8_weights and ctx.module.native_single_grouped_weights:
-            # FC1 backward may need rowwise weights for recompute and columnwise weights for
-            # dgrad, while FC2 only needs columnwise weights for dgrad.
-            backward_fc1 = fc1_weight_view
-            backward_fc2 = fc2_weight_view[2:]
+            (
+                main_grads,
+                main_grad_storage_tables,
+                egtp_fc1_wgrads,
+                egtp_fc2_wgrads,
+            ) = ctx.module.egtp_wgrad_arguments()
         else:
-            backward_fc1 = fc1_weight_view
-            backward_fc2 = fc2_weight_view
-        weight_args = _MoKWeightArguments.from_combined(
-            shared_fc1, shared_fc2, backward_fc1, backward_fc2, ctx.module.intermediate_size
-        )
-        if layout is None:
-            main_grads, main_grad_storage_tables = ctx.module.main_grad_arguments()
-        else:
-            main_grads, main_grad_storage_tables, owner_grads = layout.main_grad_arguments(
-                ctx.module
+            fc1_weight_view, fc2_weight_view = ctx.routed_weight_views
+            if layout is not None:
+                # Other layers may already have overwritten the shared slots; re-push from the
+                # owners of this forward's logical experts, with both FC1 orientations available.
+                backward_fc1, backward_fc2 = layout.prepare_weights(
+                    ctx.module, ctx.replica_plan, ctx.routed_weight_views, backward=True
+                )
+            elif ctx.module.use_mxfp8_weights and ctx.module.native_single_grouped_weights:
+                # FC1 backward may need rowwise weights for recompute and columnwise weights for
+                # dgrad, while FC2 only needs columnwise weights for dgrad.
+                backward_fc1 = fc1_weight_view
+                backward_fc2 = fc2_weight_view[2:]
+            else:
+                backward_fc1 = fc1_weight_view
+                backward_fc2 = fc2_weight_view
+            weight_args = _MoKWeightArguments.from_combined(
+                shared_fc1, shared_fc2, backward_fc1, backward_fc2, ctx.module.intermediate_size
             )
+            if layout is None:
+                main_grads, main_grad_storage_tables = ctx.module.main_grad_arguments()
+            else:
+                main_grads, main_grad_storage_tables, owner_grads = layout.main_grad_arguments(
+                    ctx.module
+                )
         main_grads, main_grad_storage_tables = _gate_up_main_grad_arguments(
             main_grads, main_grad_storage_tables, ctx.module.intermediate_size
         )
@@ -277,10 +295,15 @@ class _MoKAutograd(torch.autograd.Function):
             **gate_kwargs,
         )
 
-        if layout is not None:
-            # Complete the replica sum before returning dummy owner gradients to DDP.
-            layout.transport.reduce_gradients(ctx.replica_plan, owner_grads)
-        routed_parameter_grads = ctx.module.finish_routed_weight_gradients()
+        if ctx.module.egtp_routed_weights:
+            routed_parameter_grads = ctx.module.egtp_finalize_routed_weight_gradients(
+                egtp_fc1_wgrads, egtp_fc2_wgrads
+            )
+        else:
+            if layout is not None:
+                # Complete the replica sum before returning dummy owner gradients to DDP.
+                layout.transport.reduce_gradients(ctx.replica_plan, owner_grads)
+            routed_parameter_grads = ctx.module.finish_routed_weight_gradients()
         d_shared_fc1 = (
             _finish_weight_gradient(ctx.module.shared_fc1_weight)
             if shared_fc1 is not None

@@ -410,3 +410,179 @@ def _native_split_weight_view(
         transposed_scale_tensors=tuple(column_scale_tensors),
         native_columnwise=True,
     )
+
+
+def _egtp_split_weight_view(
+    row_params: list[torch.Tensor] | tuple[torch.Tensor, ...] | None,
+    col_params: list[torch.Tensor] | tuple[torch.Tensor, ...] | None,
+    *,
+    rows: int,
+    columns: int,
+    use_mxfp8: bool,
+    cache_dict: dict,
+    cache_tag: str,
+):
+    """Build or refresh a SplitRoutedWeight view over EGTP-materialized per-expert tensors.
+
+    Keyed by payload data_ptr() tuples so GTP's pooled double-buffers retain fixed
+    storage-table and swizzled-scale addresses across CUDA graph capture/replay.
+    """
+    from mok import functional, ops
+
+    shape = (rows, columns)
+    if not use_mxfp8:
+        src = row_params if row_params is not None else col_params
+        if not src:
+            raise RuntimeError("MOK EGTP BF16 split weight list must not be empty")
+        payloads = []
+        for param in src:
+            storage = _parameter_storage_attr(param, "rowwise_data")
+            payload = param if storage is None else storage
+            payloads.append(
+                _storage_view(payload, shape, dtype=torch.bfloat16, name="EGTP split BF16")
+            )
+        key = (cache_tag, tuple(t.data_ptr() for t in payloads))
+        cached = cache_dict.get(key)
+        if cached is not None:
+            return cached
+        view = functional.SplitRoutedWeight(
+            data=payloads[0],
+            storage_table=ops.make_routed_weight_storage_table_bf16(payloads),
+        )
+        cache_dict[key] = view
+        return view
+
+    row_payloads = None
+    row_scales = None
+    if row_params is not None:
+        row_payloads = []
+        row_scales = []
+        for param in row_params:
+            rp = _parameter_storage_attr(param, "rowwise_data")
+            rs = _parameter_storage_attr(param, "_rowwise_scale_inv")
+            if rp is None or rs is None:
+                raise RuntimeError(
+                    f"MOK EGTP MXFP8 missing rowwise storage on {type(param).__name__} "
+                    f"(rp={rp is not None}, rs={rs is not None})"
+                )
+            row_payloads.append(
+                _storage_view(rp, shape, dtype=torch.float8_e4m3fn, name="EGTP split MXFP8 rowwise")
+            )
+            if tuple(rs.shape) != (rows, columns // 32):
+                raise RuntimeError(
+                    f"MOK EGTP MXFP8 rowwise scale shape mismatch: {tuple(rs.shape)} != {(rows, columns // 32)}"
+                )
+            row_scales.append(rs)
+
+    col_payloads = None
+    col_scales = None
+    if col_params is not None:
+        col_payloads = []
+        col_scales = []
+        for param in col_params:
+            cp = _parameter_storage_attr(param, "columnwise_data")
+            cs = _parameter_storage_attr(param, "_columnwise_scale_inv")
+            if cp is None or cs is None:
+                raise RuntimeError(
+                    f"MOK EGTP MXFP8 missing columnwise storage on {type(param).__name__} "
+                    f"(cp={cp is not None}, cs={cs is not None})"
+                )
+            col_payloads.append(
+                _storage_view(
+                    cp, shape, dtype=torch.float8_e4m3fn, name="EGTP split MXFP8 columnwise"
+                )
+            )
+            if tuple(cs.shape) != (rows // 32, columns):
+                raise RuntimeError(
+                    f"MOK EGTP MXFP8 colwise scale shape mismatch: {tuple(cs.shape)} != {(rows // 32, columns)}"
+                )
+            col_scales.append(cs.transpose(-2, -1))
+
+    row_ptrs = tuple(t.data_ptr() for t in row_payloads) if row_payloads is not None else ()
+    col_ptrs = tuple(t.data_ptr() for t in col_payloads) if col_payloads is not None else ()
+    key = (cache_tag, row_ptrs, col_ptrs)
+    cached = cache_dict.get(key)
+    if cached is not None:
+        if row_scales is not None:
+            for rs, out in zip(row_scales, cached.scale_tensors, strict=True):
+                _swizzle_mxfp8_scale(rs.unsqueeze(0), rows=rows, columns=columns, out=out)
+        if col_scales is not None:
+            for cs, out in zip(col_scales, cached.transposed_scale_tensors, strict=True):
+                _swizzle_mxfp8_scale(cs.unsqueeze(0), rows=columns, columns=rows, out=out)
+        return cached
+
+    row_scale_tensors = (
+        [_swizzle_mxfp8_scale(s.unsqueeze(0), rows=rows, columns=columns) for s in row_scales]
+        if row_scales is not None
+        else None
+    )
+    col_scale_tensors = (
+        [_swizzle_mxfp8_scale(s.unsqueeze(0), rows=columns, columns=rows) for s in col_scales]
+        if col_scales is not None
+        else None
+    )
+    row_table = (
+        ops.make_routed_weight_storage_table_mxfp8(row_payloads)
+        if row_payloads is not None
+        else None
+    )
+    col_table = (
+        ops.make_routed_weight_storage_table_mxfp8(col_payloads)
+        if col_payloads is not None
+        else None
+    )
+    row_scale_table = (
+        ops.make_routed_scale_storage_table(row_scale_tensors)
+        if row_scale_tensors is not None
+        else None
+    )
+    col_scale_table = (
+        ops.make_routed_scale_storage_table(col_scale_tensors)
+        if col_scale_tensors is not None
+        else None
+    )
+
+    if row_payloads is not None and col_payloads is not None:
+        view = functional.SplitRoutedWeight(
+            data=row_payloads[0],
+            storage_table=row_table,
+            scale=row_scale_tensors[0],
+            scale_storage_table=row_scale_table,
+            scale_tensors=tuple(row_scale_tensors),
+            transposed_data=col_payloads[0],
+            transposed_scale=col_scale_tensors[0],
+            transposed_storage_table=col_table,
+            transposed_scale_storage_table=col_scale_table,
+            transposed_scale_tensors=tuple(col_scale_tensors),
+            native_columnwise=True,
+        )
+    elif row_payloads is not None:
+        view = functional.SplitRoutedWeight(
+            data=row_payloads[0],
+            storage_table=row_table,
+            scale=row_scale_tensors[0],
+            scale_storage_table=row_scale_table,
+            scale_tensors=tuple(row_scale_tensors),
+            native_columnwise=True,
+        )
+    elif col_payloads is not None:
+        # MoK functional.backward validates non-None data/scale/storage_table on split_down
+        # even though FC2 backward only reads transposed_* fields. Alias columnwise handles.
+        view = functional.SplitRoutedWeight(
+            data=col_payloads[0],
+            storage_table=col_table,
+            scale=col_scale_tensors[0],
+            scale_storage_table=col_scale_table,
+            scale_tensors=tuple(col_scale_tensors),
+            transposed_data=col_payloads[0],
+            transposed_scale=col_scale_tensors[0],
+            transposed_storage_table=col_table,
+            transposed_scale_storage_table=col_scale_table,
+            transposed_scale_tensors=tuple(col_scale_tensors),
+            native_columnwise=True,
+        )
+    else:
+        raise RuntimeError("MOK EGTP split weight view requires row_params or col_params")
+
+    cache_dict[key] = view
+    return view

@@ -25,6 +25,7 @@ from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_m
 from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
 from megatron.core.transformer.moe.megakernel.mok.virtual_layout import MoKVirtualLayout
 from megatron.core.transformer.moe.megakernel.mok.weights import (
+    _egtp_split_weight_view,
     _native_single_grouped_weight_view,
     _native_split_weight_view,
 )
@@ -173,6 +174,17 @@ class MoKMegakernel(MegakernelBackend):
         # once per optimizer iteration while retaining graph-captured addresses.
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
+        self.egtp_routed_weights = bool(getattr(config, "expert_gtp_weight_remat_size", 1) > 1)
+        self._egtp_weight_view_cache = {}
+        self._egtp_wgrad_descriptor_cache = {}
+        if self.egtp_routed_weights:
+            if self.native_single_grouped_weights:
+                raise ValueError("MOK EGTP requires split per-expert routed weights")
+            for p in self.autograd_routed_parameters:
+                if not getattr(p, "is_gtp_weight_remat", False):
+                    raise RuntimeError(
+                        "MOK EGTP enabled but routed expert parameter is not GTP-sharded"
+                    )
         self.virtual_layout = (
             MoKVirtualLayout(config, ep_group, num_local_experts)
             if getattr(config, "moe_virtual_expert_load_balance", False)
@@ -257,6 +269,113 @@ class MoKMegakernel(MegakernelBackend):
             fc2_table = ops.make_routed_d_weight_storage_table(list(fc2_main_grads))
             self._split_main_grad_descriptor_cache = (fingerprint, (fc1_table, fc2_table))
         return main_grads, self._split_main_grad_descriptor_cache[1]
+
+    @torch.no_grad()
+    def egtp_materialize_forward(self):
+        """All-gather EGTP-sharded routed FC1/FC2 weights for forward and build MoK views."""
+        fc1_full = self.routed_fc1_parameters[0].materialize_group_for_forward()
+        fc2_full = self.routed_fc2_parameters[0].materialize_group_for_forward()
+        fc1_view = _egtp_split_weight_view(
+            fc1_full,
+            None,
+            rows=2 * self.intermediate_size,
+            columns=self.hidden_size,
+            use_mxfp8=self.use_mxfp8_weights,
+            cache_dict=self._egtp_weight_view_cache,
+            cache_tag="fc1_fwd",
+        )
+        fc2_view = _egtp_split_weight_view(
+            fc2_full,
+            None,
+            rows=self.hidden_size,
+            columns=self.intermediate_size,
+            use_mxfp8=self.use_mxfp8_weights,
+            cache_dict=self._egtp_weight_view_cache,
+            cache_tag="fc2_fwd",
+        )
+        return fc1_view, fc2_view
+
+    @torch.no_grad()
+    def egtp_materialize_backward(self):
+        """Re-materialize EGTP-sharded routed FC1/FC2 weights for backward and build MoK views."""
+        fc1_leader = self.routed_fc1_parameters[0]
+        fc2_leader = self.routed_fc2_parameters[0]
+        fc1_col = fc1_leader.materialize_group_for_backward(nvtx_label="mok.fc1.bwd")
+        fc2_col = fc2_leader.materialize_group_for_backward(nvtx_label="mok.fc2.bwd")
+        fc1_row = None
+        if self.use_mxfp8_weights:
+            fc1_row, _ = fc1_leader._all_gather_weight(
+                async_op=False, fwd=True, recompute=True, nvtx_label="mok.fc1.bwd.row"
+            )
+        fc1_view = _egtp_split_weight_view(
+            fc1_row,
+            fc1_col,
+            rows=2 * self.intermediate_size,
+            columns=self.hidden_size,
+            use_mxfp8=self.use_mxfp8_weights,
+            cache_dict=self._egtp_weight_view_cache,
+            cache_tag="fc1_bwd",
+        )
+        fc2_view = _egtp_split_weight_view(
+            None,
+            fc2_col,
+            rows=self.hidden_size,
+            columns=self.intermediate_size,
+            use_mxfp8=self.use_mxfp8_weights,
+            cache_dict=self._egtp_weight_view_cache,
+            cache_tag="fc2_bwd",
+        )
+        return fc1_view, fc2_view
+
+    def egtp_wgrad_arguments(self):
+        """Allocate zeroed full-shape EGTP wgrad scratch buffers and descriptor tables."""
+        from mok import ops
+
+        shared_fc1_grad = (
+            _main_grad_buffer(self.shared_fc1_weight)
+            if self.shared_fc1_weight is not None
+            else None
+        )
+        shared_fc2_grad = (
+            _main_grad_buffer(self.shared_fc2_weight)
+            if self.shared_fc2_weight is not None
+            else None
+        )
+        fc1_wgrads = [p.get_wgrad_tensor() for p in self.routed_fc1_parameters]
+        fc2_wgrads = [p.get_wgrad_tensor() for p in self.routed_fc2_parameters]
+        # MoK accumulates (+=) into main_grads; zero the pooled scratch buffers in one fused op.
+        torch._foreach_zero_(fc1_wgrads + fc2_wgrads)
+        main_grads = (shared_fc1_grad, fc1_wgrads[0], shared_fc2_grad, fc2_wgrads[0])
+        fingerprint = tuple(
+            (g.data_ptr(), g.dtype, tuple(g.shape)) for g in fc1_wgrads + fc2_wgrads
+        )
+        tables = self._egtp_wgrad_descriptor_cache.get(fingerprint)
+        if tables is None:
+            fc1_table = ops.make_routed_d_weight_storage_table(fc1_wgrads)
+            fc2_table = ops.make_routed_d_weight_storage_table(fc2_wgrads)
+            tables = (fc1_table, fc2_table)
+            self._egtp_wgrad_descriptor_cache[fingerprint] = tables
+        return main_grads, tables, fc1_wgrads, fc2_wgrads
+
+    def egtp_finalize_routed_weight_gradients(self, fc1_wgrads, fc2_wgrads) -> tuple:
+        """Reduce-scatter full-shape EGTP routed wgrads into sharded main_grad buffers."""
+        fc1_ret = self.routed_fc1_parameters[0].finalize_group_grads(
+            fc1_wgrads, nvtx_label="mok.fc1.rs"
+        )
+        fc2_ret = self.routed_fc2_parameters[0].finalize_group_grads(
+            fc2_wgrads, nvtx_label="mok.fc2.rs"
+        )
+        fc1_tuple = (
+            tuple(fc1_ret)
+            if isinstance(fc1_ret, (list, tuple))
+            else (fc1_ret,) * len(self.routed_fc1_parameters)
+        )
+        fc2_tuple = (
+            tuple(fc2_ret)
+            if isinstance(fc2_ret, (list, tuple))
+            else (fc2_ret,) * len(self.routed_fc2_parameters)
+        )
+        return fc1_tuple + fc2_tuple
 
     def finish_routed_weight_gradients(self) -> tuple[torch.Tensor, ...]:
         """Finalize and return routed weight gradients."""
@@ -390,6 +509,8 @@ class MoKMegakernel(MegakernelBackend):
         del missing_keys, unexpected_keys, error_msgs
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
+        self._egtp_weight_view_cache.clear()
+        self._egtp_wgrad_descriptor_cache.clear()
         if self.virtual_layout is not None:
             self.virtual_layout.clear()
         self.is_first_microbatch = True
@@ -428,6 +549,8 @@ class MoKMegakernel(MegakernelBackend):
         # Device/dtype conversion invalidates cached storage views and descriptors.
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
+        self._egtp_weight_view_cache.clear()
+        self._egtp_wgrad_descriptor_cache.clear()
         if self.virtual_layout is not None:
             self.virtual_layout.clear()
         self.is_first_microbatch = True

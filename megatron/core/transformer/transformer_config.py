@@ -5503,10 +5503,16 @@ class TransformerConfig(ModelParallelConfig):
                     "the megakernel never runs the native dispatch path"
                 )
             if self.expert_gtp_weight_remat_size != 1:
-                raise ValueError(
-                    "MOK requires expert GTP weight rematerialization size 1; "
-                    "routed experts bypass native expert weight-gather hooks"
-                )
+                if self.moe_single_grouped_weight:
+                    raise ValueError(
+                        "MOK with expert GTP weight rematerialization requires split per-expert "
+                        "weights (moe_single_grouped_weight=False)"
+                    )
+                if self.moe_virtual_expert_load_balance:
+                    raise ValueError(
+                        "MOK with expert GTP weight rematerialization does not support "
+                        "moe_virtual_expert_load_balance"
+                    )
             if self.expert_tensor_parallel_size != 1:
                 raise ValueError("MOK currently requires expert TP=1")
             # ETP=1 routed weights are unsharded; MOK consumes each rank's SP tokens.
