@@ -24,7 +24,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
-from megatron.core.tensor_observation import observe_tensor
+from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
@@ -1148,6 +1148,29 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
 
+        projection_indices = None
+        if (
+            self.config.project_only_supervised_tokens
+            and self.training
+            and not in_inference_mode
+            and inference_context is None
+            and labels is not None
+            and loss_mask is not None
+            and self.config.tensor_model_parallel_size == 1
+            and not self.config.mtp_num_layers
+            and not self.config.defer_embedding_wgrad_compute
+            and self.config.cuda_graph_impl == "none"
+            and hidden_states.size(1) == 1
+            and labels.shape == loss_mask.shape == (1, hidden_states.size(0))
+            and not is_observing_tensor("output_logits")
+        ):
+            indices = loss_mask[0].nonzero(as_tuple=True)[0]
+            # Keep the normal backward hooks when the entire row is masked.
+            if 0 < indices.numel() < labels.numel():
+                projection_indices = indices
+                hidden_states = hidden_states.index_select(0, indices)
+                labels = labels.index_select(1, indices)
+
         # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
         emit_fp32 = in_inference_mode and self.lm_head_can_emit_fp32
         logits, _ = self.output_layer(
@@ -1196,5 +1219,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             return logits.transpose(0, 1).contiguous()
 
         loss = self.compute_language_model_loss(labels, logits)
+        if projection_indices is not None:
+            loss = loss.new_zeros(loss_mask.shape).index_copy_(1, projection_indices, loss)
 
         return loss
