@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.minicpmo.modeling_minicpmo.model import MiniCPMOPerception
+from megatron.bridge.models.minicpmo.modeling.model import MiniCPMOPerception
 from tests.unit_tests.test_utilities import Utils
 
 HIDDEN = 4

@@ -32,6 +32,7 @@ from megatron.core.tensor_parallel.mappings import (
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
 from megatron.core.utils import (
+    get_pg_rank,
     get_pg_size,
     nvtx_range_pop,
     nvtx_range_push,
@@ -114,6 +115,21 @@ class MTPControllerMixin:
         etp_size = getattr(config, "expert_tensor_parallel_size", None) or 1
         return ep_size * etp_size > 1
 
+    def _reset_mtp_step_state(self) -> None:
+        """Return the per-step speculative-decoding buffers to their idle state.
+
+        A completed step leaves no accepted drafts behind: every row of
+        `_accepted_tokens_per_request` is -1 and every accepted count is 0. The other MTP
+        buffers (sampled tokens, draft tokens, last-accepted indices) are rewritten for the
+        active rows before every read, so they carry no idle state. Anything that runs the
+        verify path outside a real step, such as CUDA-graph warmup on dummy requests, must
+        call this afterwards so that the next real step starts from the same state.
+        """
+        if not self.num_speculative_tokens:
+            return
+        self._accepted_tokens_per_request.fill_(-1)
+        self._accepted_token_counts_per_request.fill_(0)
+
     def _init_mtp_sampling_tensors(self):
         """Pre-allocate MTP sampling tensors.
 
@@ -131,6 +147,7 @@ class MTPControllerMixin:
             self._async_sched_mtp_verification_gpu_ready_event = None
             self._async_sched_accepted_counts_cpu_ready_event = None
             self._mtp_commit_row_indices_buf = None
+            self._alloc_mtp_commit_graph_inputs(0)
             return
 
         context = self.inference_wrapped_model.inference_context
@@ -161,6 +178,7 @@ class MTPControllerMixin:
         self._mtp_commit_row_indices_buf = build_mtp_commit_row_indices(
             max_requests, self.num_speculative_tokens, device
         )
+        self._alloc_mtp_commit_graph_inputs(self._max_mtp_commit_graph_request_count(context))
         # Flat, so the `[num_speculative_tokens, active]` view the draft tokens are copied into is
         # contiguous. A strided pinned destination makes torch stage the copy through pageable
         # memory, which blocks the host until the copy stream reaches it (the end of the drafts).
@@ -181,6 +199,86 @@ class MTPControllerMixin:
         )
         self._async_sched_mtp_verification_gpu_ready_event = torch.cuda.Event()
         self._async_sched_accepted_counts_cpu_ready_event = torch.cuda.Event()
+
+    def _max_mtp_commit_graph_request_count(self, context) -> int:
+        """Largest request count a commit-pass CUDA graph is captured for, or 0 if none is.
+
+        The engine captures one ("mtp_commit", n) graph per decode-only CUDA-graph batch
+        dimension, with n its request count rounded up to a multiple of the TP size under
+        sequence parallelism (`DynamicInferenceEngine.create_cuda_graphs`).
+        """
+        if not (
+            getattr(context, "enable_mtp_kv_cache", False) and self._mtp_commit_graph_supported()
+        ):
+            return 0
+        batch_dimensions = getattr(context, "cuda_graph_batch_dimensions_list", None) or []
+        counts = [d.req_count for d in batch_dimensions if d.prefill_req_count == 0]
+        if not counts:
+            return 0
+        max_count = max(counts)
+        if self._sp_enabled:
+            max_count = round_up_to_nearest_multiple(max_count, self._tp_size)
+        return max_count
+
+    def _alloc_mtp_commit_graph_inputs(self, max_request_count: int) -> None:
+        """Allocate the static inputs shared by every commit-pass CUDA graph.
+
+        A graph captured by the CUDA graph manager keeps the tensors it was captured with as its
+        static inputs, for as long as the graph lives. Every ("mtp_commit", padded_count) capture
+        and replay therefore passes leading slices of these buffers (`_mtp_commit_graph_inputs`),
+        so all commit graphs share one allocation sized for the largest of them, rather than one
+        allocation per captured request count. Graphs replay one at a time on one stream, and
+        each commit pass writes its slice right before its replay. Under sequence parallelism
+        the hidden-state buffer holds this rank's shard of the rows.
+
+        Args:
+            max_request_count (int): Largest padded request count of a commit graph; 0
+                allocates nothing.
+        """
+        self._mtp_commit_hidden_buf = None
+        self._mtp_commit_token_ids_buf = None
+        self._mtp_commit_position_ids_buf = None
+        if max_request_count <= 0:
+            return
+        device = torch.cuda.current_device()
+        max_rows = max_request_count * self.num_speculative_tokens
+        hidden_rows = max_rows // self._tp_size if self._sp_enabled else max_rows
+        self._mtp_commit_hidden_buf = torch.zeros(
+            (hidden_rows, 1, self.model_config.hidden_size),
+            dtype=self.model_config.params_dtype,
+            device=device,
+        )
+        self._mtp_commit_token_ids_buf = torch.zeros(
+            (1, max_rows), dtype=torch.int64, device=device
+        )
+        # Positions are unused by the commit pass (its write positions come from the metadata),
+        # so this buffer stays zero.
+        self._mtp_commit_position_ids_buf = torch.zeros(
+            (1, max_rows), dtype=torch.int64, device=device
+        )
+
+    def _mtp_commit_graph_inputs(self, padded_count: int):
+        """Static inputs of the ("mtp_commit", padded_count) graph, as slices of shared buffers.
+
+        Returns:
+            (hidden_states, next_token_ids, position_ids): views of shape [rows (/ TP under SP), 1,
+            H], [1, rows] and [1, rows], with rows = padded_count * num_speculative_tokens.
+        """
+        rows = padded_count * self.num_speculative_tokens
+        hidden_rows = rows // self._tp_size if self._sp_enabled else rows
+        assert (
+            self._mtp_commit_hidden_buf is not None
+            and hidden_rows <= self._mtp_commit_hidden_buf.shape[0]
+        ), (
+            f"no commit-graph input buffer for padded_count {padded_count}: buffers hold "
+            f"{0 if self._mtp_commit_hidden_buf is None else self._mtp_commit_hidden_buf.shape[0]}"
+            " hidden rows"
+        )
+        return (
+            self._mtp_commit_hidden_buf[:hidden_rows],
+            self._mtp_commit_token_ids_buf[:, :rows],
+            self._mtp_commit_position_ids_buf[:, :rows],
+        )
 
     def _mtp_commit_graph_supported(self) -> bool:
         """Whether the commit pass can be CUDA-graphed at all for this model.
@@ -337,18 +435,23 @@ class MTPControllerMixin:
             last = token_row_indices.shape[0] - 1
             hidden_rows = token_row_indices[hidden_rows.clamp(max=last)]
             token_rows = token_row_indices[token_rows.clamp(max=last)]
-        hidden = gathered_hidden.index_select(
-            0, hidden_rows.clamp(max=gathered_hidden.shape[0] - 1)
+        # Gather straight into the graph's static inputs, so the replay copies nothing.
+        hidden, token_ids, position_ids = self._mtp_commit_graph_inputs(padded_count)
+        first_row = 0
+        if self._sp_enabled:
+            # This rank's shard of the rows, the one `scatter_to_sequence_parallel_region` keeps.
+            first_row = get_pg_rank(self.inference_wrapped_model.tp_group) * hidden.shape[0]
+            hidden_rows = hidden_rows[first_row : first_row + hidden.shape[0]]
+        torch.index_select(
+            gathered_hidden, 0, hidden_rows.clamp(max=gathered_hidden.shape[0] - 1), out=hidden
         )
         input_ids = context.gpu_view.token_to_input_ids
-        tokens = input_ids.index_select(0, token_rows.clamp(max=input_ids.shape[0] - 1))
+        torch.index_select(
+            input_ids, 0, token_rows.clamp(max=input_ids.shape[0] - 1), out=token_ids[0]
+        )
         # Rows past the real requests read padding (or clamped) main-forward rows.
-        hidden[real_rows:] = 0
-        tokens[real_rows:] = 0
-        if self._sp_enabled:
-            hidden = scatter_to_sequence_parallel_region(
-                hidden, group=self.inference_wrapped_model.tp_group
-            )
+        hidden[max(real_rows - first_row, 0) :] = 0
+        token_ids[0, real_rows:] = 0
 
         # Same rule as `_mtp_commit_pass`: drop the carried boundary hidden only when no chunked
         # request is in flight. The scheduler can hold a chunked request out of a step while
@@ -368,13 +471,12 @@ class MTPControllerMixin:
         # would otherwise carry stale attention output into the projection's amax.
         context.gpu_view.real_token_count.fill_(real_rows)
 
-        token_ids = tokens.view(1, -1)
         unwrapped_model.compute_mtp_single_step(
             hidden_states=hidden,
             next_token_ids=token_ids,
             # Positions are unused for attention (no RoPE); the write positions come from the
             # metadata.
-            position_ids=torch.zeros_like(token_ids),
+            position_ids=position_ids,
             eager=False,
             cache_key=("mtp_commit", padded_count),
             mtp_inference_context=context,
@@ -718,24 +820,18 @@ class MTPControllerMixin:
         """Replay the ("mtp_commit", padded_count) graph with every row on the dummy block.
 
         The EP-dummy counterpart of `_mtp_commit_pass_graphed`, issuing the same MoE collectives
-        with the same token count. Its KV writes and reads touch only the dummy block.
+        with the same token count. Its KV writes and reads touch only the dummy block. CUDA-graph
+        warmup captures the commit graphs through this method, on the same shared static inputs.
         """
-        num_rows = padded_count * self.num_speculative_tokens
-        dummy_hidden = torch.zeros(
-            (num_rows, 1, self.model_config.hidden_size),
-            device=torch.cuda.current_device(),
-            dtype=self.model_config.params_dtype,
-        )
-        if self._sp_enabled:
-            dummy_hidden = scatter_to_sequence_parallel_region(
-                dummy_hidden, group=self.inference_wrapped_model.tp_group
-            )
-        dummy_tokens = torch.zeros((1, num_rows), device=dummy_hidden.device, dtype=torch.long)
+        hidden, token_ids, position_ids = self._mtp_commit_graph_inputs(padded_count)
+        # A real commit pass may have left its rows in the shared inputs.
+        hidden.zero_()
+        token_ids.zero_()
         context._mtp_setup_commit_graphed(padded_count, padded_count)
         unwrapped_model.compute_mtp_single_step(
-            hidden_states=dummy_hidden,
-            next_token_ids=dummy_tokens,
-            position_ids=torch.zeros_like(dummy_tokens),
+            hidden_states=hidden,
+            next_token_ids=token_ids,
+            position_ids=position_ids,
             eager=False,
             cache_key=("mtp_commit", padded_count),
             mtp_inference_context=context,

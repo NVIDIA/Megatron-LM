@@ -22,9 +22,9 @@ from typing import Any
 import torch.nn.functional as F
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     ConcatenatedQKVMapping,
     GatedMLPMapping,
