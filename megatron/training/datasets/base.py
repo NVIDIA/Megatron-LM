@@ -13,9 +13,10 @@ from typing import Any
 class DatasetBuildContext:
     """Runtime inputs; none of these are serialized as dataset settings."""
 
-    train_samples: int
-    valid_samples: int
-    test_samples: int
+    # None requests the complete split; zero disables it.
+    train_samples: int | None
+    valid_samples: int | None
+    test_samples: int | None
     tokenizer: Any = None
     pg_collection: Any = None
     dataloader: Any = None

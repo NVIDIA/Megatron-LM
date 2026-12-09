@@ -47,6 +47,18 @@ task encoders, and recipes are not included. Supply a runtime collator through
 `EnergonDatasetBuilder(..., collate_fn=...)` with `HFEnergonTaskEncoderConfig`.
 Custom Energon task-encoder configs can instead implement `build_task_encoder`.
 There are no built-in model collator registrations in this port.
+
+Direct-HF SFT uses the prepared split length with the native cyclic loader, so
+reshuffling and consumed-sample resume follow dataset epochs. The single loader
+keeps the requested schedule length, repeating examples as needed. A `None`
+sample request selects the complete split (including native full validation);
+zero disables it. Use the native dataset-owned `build_datasets(context)` path or
+pass the native loader config in `DatasetBuildContext.dataloader` when calling
+the builder directly. Cyclic sampling drops incomplete distributed microbatches
+and requires at least one complete microbatch across DP ranks. Checkpoints made
+with the previous schedule-sized cyclic dataset retain their consumed count,
+but their future sample order changes when the corrected epoch length is used.
+
 Energon builders receive the native loader config and the run's microbatch size
 through `DatasetBuildContext` rather than storing them in the dataset config.
 

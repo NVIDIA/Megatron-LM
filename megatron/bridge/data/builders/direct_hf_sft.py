@@ -21,7 +21,7 @@ import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Literal
+from typing import Any
 
 import torch
 from transformers import AutoProcessor, AutoTokenizer
@@ -121,6 +121,10 @@ class DirectHFSFTDatasetConfig(DatasetConfig):
     megatron_mimo_reorder_language_cost_weight: float = 0.0
     megatron_mimo_reorder_overlap: bool = True
     megatron_mimo_reorder_window_size: int = 1
+
+    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
+        """Preserve the native loader context when dispatching this builder."""
+        return DirectHFSFTDatasetBuilder(self).build(context)
 
     def validate(self) -> None:
         """Validate declarative source and dataset settings."""
@@ -378,14 +382,14 @@ def load_direct_hf_sft_train_examples(config: DirectHFSFTDatasetConfig) -> Seque
 def build_direct_hf_sft_split(
     config: DirectHFSFTDatasetConfig,
     source: HFDatasetSourceConfig,
-    target_length: int,
+    target_length: int | None,
     processor: Any,
     *,
     collate_impl: CollateFunction | None = None,
     examples: Sequence[dict[str, Any]] | None = None,
 ) -> DirectSFTDataset | None:
-    """Build one requested direct-HF SFT split."""
-    if target_length <= 0:
+    """Build a split; None uses all prepared examples, zero disables it."""
+    if target_length is not None and target_length <= 0:
         return None
     from megatron.bridge.data.collators.registry import (
         always_use_model_collate,
@@ -394,6 +398,11 @@ def build_direct_hf_sft_split(
 
     if examples is None:
         examples = _load_split_examples(config, source)
+    if not len(examples):
+        raise ValueError("The requested direct-HF SFT split contains no examples.")
+    if target_length is None:
+        target_length = len(examples)
+    selected_collate: CollateFunction | None
     collate_key = _model_collate_key(processor)
     if collate_impl is None and always_use_model_collate(collate_key):
         if not isinstance(config.preprocessing, ChatSFTPreprocessingConfig):
@@ -445,9 +454,19 @@ class DirectHFSFTDatasetBuilder:
         self, context: DatasetBuildContext
     ) -> tuple[DirectSFTDataset | None, DirectSFTDataset | None, DirectSFTDataset | None]:
         """Build train, validation, and test datasets for requested sample counts."""
+        # Native cyclic loaders iterate finite splits. Single retains schedule lengths.
+        # None also carries the native full-validation request independently of loader type.
+        cyclic = getattr(context.dataloader, "dataloader_type", None) == "cyclic"
+
+        def requested(samples: int | None) -> bool:
+            return samples is None or samples > 0
+
+        def split_length(samples: int | None) -> int | None:
+            return None if cyclic and requested(samples) else samples
+
         if (
             self.config.do_validation
-            and context.valid_samples > 0
+            and requested(context.valid_samples)
             and self.config.validation_source is None
             and not hf_dataset_supports_split(self.config.split_source, "validation")
         ):
@@ -456,7 +475,7 @@ class DirectHFSFTDatasetBuilder:
             )
         if (
             self.config.do_test
-            and context.test_samples > 0
+            and requested(context.test_samples)
             and self.config.test_source is None
             and not hf_dataset_supports_split(self.config.split_source, "test")
         ):
@@ -471,11 +490,11 @@ class DirectHFSFTDatasetBuilder:
             split_source.with_split("test") if split_source is not None else None
         )
         requested_sources = []
-        if context.train_samples > 0:
+        if requested(context.train_samples):
             requested_sources.extend(self.config.training_sources)
-        if self.config.do_validation and context.valid_samples > 0:
+        if self.config.do_validation and requested(context.valid_samples):
             requested_sources.append(validation_source)
-        if self.config.do_test and context.test_samples > 0:
+        if self.config.do_test and requested(context.test_samples):
             requested_sources.append(test_source)
         prepare_hf_dataset_sources(requested_sources)
 
@@ -488,12 +507,14 @@ class DirectHFSFTDatasetBuilder:
         ):
             processor = normalize_direct_hf_sft_processor(context.tokenizer)
         train_examples = (
-            load_direct_hf_sft_train_examples(self.config) if context.train_samples > 0 else None
+            load_direct_hf_sft_train_examples(self.config)
+            if requested(context.train_samples)
+            else None
         )
         train_dataset = build_direct_hf_sft_split(
             self.config,
             self.config.training_sources[0],
-            context.train_samples,
+            split_length(context.train_samples),
             processor,
             collate_impl=self._collate_impl,
             examples=train_examples,
@@ -502,7 +523,7 @@ class DirectHFSFTDatasetBuilder:
             build_direct_hf_sft_split(
                 self.config,
                 validation_source,
-                context.valid_samples,
+                split_length(context.valid_samples),
                 processor,
                 collate_impl=self._collate_impl,
             )
@@ -513,7 +534,7 @@ class DirectHFSFTDatasetBuilder:
             build_direct_hf_sft_split(
                 self.config,
                 test_source,
-                context.test_samples,
+                split_length(context.test_samples),
                 processor,
                 collate_impl=self._collate_impl,
             )
@@ -524,7 +545,7 @@ class DirectHFSFTDatasetBuilder:
 
 
 def direct_hf_sft_train_valid_test_datasets_provider(
-    train_val_test_num_samples: list[int],
+    train_val_test_num_samples: list[int | None],
     dataset_config: DirectHFSFTDatasetConfig,
     tokenizer: MegatronTokenizer | None = None,
     pg_collection: ProcessGroupCollection | None = None,

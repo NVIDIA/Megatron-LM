@@ -363,6 +363,12 @@ class MegatronPretrainingRandomSampler:
 
     def __iter__(self):
         active_total_samples = self.total_samples - self.last_batch_size
+        if active_total_samples == 0:
+            raise ValueError(
+                "The cyclic sampler requires at least one complete distributed microbatch: "
+                f"got {self.total_samples} samples for micro_batch_size * data_parallel_size = "
+                f"{self.micro_batch_times_data_parallel_size}."
+            )
         self.epoch = self.consumed_samples // active_total_samples
         current_epoch_samples = self.consumed_samples % active_total_samples
         assert current_epoch_samples % self.micro_batch_times_data_parallel_size == 0
@@ -388,7 +394,8 @@ class MegatronPretrainingRandomSampler:
             g = torch.Generator()
             g.manual_seed(self.epoch)
             idx_range_total = torch.randperm(full_bucket_size, generator=g).tolist()
-            idx_range_active = idx_range_total[full_bucket_offset:]
+            # All ranks must consume the same number of complete microbatches.
+            idx_range_active = idx_range_total[full_bucket_offset:active_total_samples]
             idx_range = idx_range_active[self.data_parallel_rank :: self.data_parallel_size]
 
         batch = []
