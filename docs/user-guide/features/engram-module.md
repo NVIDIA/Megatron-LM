@@ -52,3 +52,5 @@ uses the DeepSeek tokenizer map and a gated projection without a short convoluti
 that adaptation, call `self.engram(hidden_states, input_ids, add_to_hidden_states=True)`
 for its FP32 residual addition and single final cast. Model-specific settings and weight
 conversion belong with the selected adaptation.
+
+To import pretrained DeepSeek V4.1 weights, follow the [Engram checkpoint guide](deepseek-v41-engram-weights.md).
