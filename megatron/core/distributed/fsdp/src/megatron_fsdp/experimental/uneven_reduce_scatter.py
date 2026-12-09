@@ -55,50 +55,24 @@ def _multimem_from_peers(handle, src: torch.Tensor, out: torch.Tensor, start: in
     _pull_from_peers(handle, src, out.narrow(0, hi, out.numel() - hi), start + hi)
 
 
-def _reduce_scatter_uneven_staged(
-    peer_chunks: list[torch.Tensor], out: torch.Tensor, group: dist.ProcessGroup
-) -> None:
-    """Sum each peer's ``peer_chunks`` entry into its ``out`` through a padded NCCL buffer.
-
-    ``peer_chunks`` are this rank's partials of each peer's range, in group-rank order. Works
-    for any group, including one spanning NVLink domains, at the cost of temporary buffers and
-    a copy-in and copy-out around the padded reduce-scatter.
-    """
-    sizes = [chunk.numel() for chunk in peer_chunks]
-    width = max(sizes, default=0)
-    if not width:
-        return
-    send = out.new_zeros(width * len(peer_chunks))
-    destinations = []
-    sources = []
-    for peer, (chunk, size) in enumerate(zip(peer_chunks, sizes, strict=True)):
-        if size:
-            destinations.append(send.narrow(0, peer * width, size))
-            sources.append(chunk)
-    torch._foreach_copy_(destinations, sources)
-    received = out.new_empty(width)
-    dist.reduce_scatter_tensor(received, send, op=dist.ReduceOp.SUM, group=group)
-    out.copy_(received.narrow(0, 0, out.numel()))
-
-
 def symmetric_reduce_scatter(
     src: torch.Tensor, out: torch.Tensor, start: int, group: dist.ProcessGroup
-) -> bool:
+) -> None:
     """Sum ``src[start:start + out.numel()]`` over every peer of ``group`` into ``out``.
 
     ``src`` is a symmetric-memory buffer holding each peer's partial at the same range, and
-    ``out`` may alias this rank's range of it. Returns False without communicating when
-    that is not possible. Uses one of:
+    ``out`` may alias this rank's range of it. Uses one of:
 
     - ``_multimem_from_peers``: NVSwitch sums the peers' partials, one 16-byte vector per
       ``multimem.ld_reduce``. Needs Triton and NVLS multicast.
     - ``_pull_from_peers``: copy every peer's partial of ``out``'s range, then sum locally.
     """
-    if not hasattr(symm_mem, "is_symm_mem_tensor") or not symm_mem.is_symm_mem_tensor(src):
-        return False
     handle = symm_mem.rendezvous(src, group=group.group_name)
     if not has_full_lsa_coverage(handle):
-        return False
+        raise NotImplementedError(
+            "Symmetric-memory uneven reduce_scatter() requires all peers in the process group "
+            "to be LSA-accessible (within one NVLink domain)."
+        )
     handle.barrier(channel=0)
     # Each rank reads every peer's partial of its own range and writes only that range,
     # so out may alias src. The second barrier keeps peers from overwriting src while
@@ -108,19 +82,3 @@ def symmetric_reduce_scatter(
     else:
         _pull_from_peers(handle, src, out, start)
     handle.barrier(channel=0)
-    return True
-
-
-def uneven_reduce_scatter(
-    src: torch.Tensor,
-    out: torch.Tensor,
-    peer_chunks: list[torch.Tensor],
-    group: dist.ProcessGroup,
-    op: dist.ReduceOp.RedOpType,
-) -> None:
-    """Reduce-scatter ``peer_chunks``, this rank's partials of each peer's range, into ``out``."""
-    if hasattr(symm_mem, "is_symm_mem_tensor") and symm_mem.is_symm_mem_tensor(src):
-        assert op == dist.ReduceOp.SUM, "Symmetric-memory uneven reduce-scatter only sums."
-        _reduce_scatter_uneven_staged(peer_chunks, out, group)
-    else:
-        dist.reduce_scatter(out, peer_chunks, op=op, group=group)

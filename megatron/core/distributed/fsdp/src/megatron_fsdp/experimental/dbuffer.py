@@ -31,7 +31,7 @@ from .mesh_utils import barrier_channel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
 from .uneven_all_gather import symmetric_all_gather
-from .uneven_reduce_scatter import symmetric_reduce_scatter, uneven_reduce_scatter
+from .uneven_reduce_scatter import symmetric_reduce_scatter
 
 if TYPE_CHECKING:
     from .quantized_dbuffer import QuantizedDBuffer
@@ -630,16 +630,13 @@ class DBuffer:
             dist.reduce_scatter_tensor(
                 output=out.local_buffer, input=self.local_buffer, op=reduce_op, group=group
             )
-        elif not symmetric_reduce_scatter(
-            self.local_buffer, out.local_buffer, out.offset - self.offset, group
-        ):
-            uneven_reduce_scatter(
-                self.local_buffer,
-                out.local_buffer,
-                self._peer_chunks(self, placements, axis),
-                group,
-                reduce_op,
+        elif symmetric:
+            symmetric_reduce_scatter(
+                self.local_buffer, out.local_buffer, out.offset - self.offset, group
             )
+        else:
+            chunks = self._peer_chunks(self, placements, axis)
+            dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
 
         if scale_after:
             out.local_buffer.div_(self.mesh.size(axis))
