@@ -54,7 +54,16 @@ pytestmark = [
 ]
 
 
-def _config(tp: int, cuda_graphs: bool, sequence_parallel: bool) -> TransformerConfig:
+def _config(
+    tp: int,
+    cuda_graphs: bool,
+    sequence_parallel: bool,
+    *,
+    dsa_kernel_backend: str = "min-memory-triton",
+    dsa_indexer_use_sparse_loss: bool = False,
+    dsa_fwd_use_dense_attn: bool = False,
+    topk: int = TOPK,
+) -> TransformerConfig:
     config = TransformerConfig(
         num_layers=4,
         hidden_size=512,
@@ -79,11 +88,14 @@ def _config(tp: int, cuda_graphs: bool, sequence_parallel: bool) -> TransformerC
             InferenceCudaGraphScope.block if cuda_graphs else InferenceCudaGraphScope.none
         ),
         experimental_attention_variant="dsa",
+        dsa_kernel_backend=dsa_kernel_backend,
         dsa_indexer_mode="simplified",
         dsa_indexer_n_heads=1,
         dsa_indexer_head_dim=128,
-        dsa_indexer_topk=TOPK,
+        dsa_indexer_topk=topk,
         dsa_indexer_loss_coeff=0.1,
+        dsa_indexer_use_sparse_loss=dsa_indexer_use_sparse_loss,
+        dsa_fwd_use_dense_attn=dsa_fwd_use_dense_attn,
     )
     # The model-wide RoPE settings that argument_utils passes to the indexer.
     config.rope_type = "rope"
@@ -245,17 +257,155 @@ def test_tensor_parallel_matches_one_rank(tmp_path_dist_ckpt, cuda_graphs, seque
     assert generated_deltas.max() < max_budget
 
 
-def test_training_rejects_sequence_parallelism():
-    """Only dynamic-batching inference gathers the indexer's sequence shards; the training
-    forward fails clearly instead of routing on a shard."""
+@pytest.mark.parametrize(
+    "backend, sparse_loss, dense_warmup",
+    [
+        pytest.param("min-memory-triton", True, False, id="min_mem_triton_sparse"),
+        pytest.param("min-memory-triton", False, False, id="min_mem_triton_dense_loss"),
+        pytest.param("min-memory-triton", False, True, id="min_mem_triton_dense_warmup"),
+        pytest.param("min-memory-torch", True, False, id="min_mem_torch_sparse"),
+        pytest.param("reference", True, False, id="reference_sparse"),
+    ],
+)
+def test_training_sequence_parallel_matches_non_sp(backend, sparse_loss, dense_warmup):
+    """TP2 + SP matches TP2 non-SP logits and parameter gradients across all DSA-GQA backends."""
     Utils.initialize_model_parallel(2, 1)
-    model_parallel_cuda_manual_seed(123)
-    model = _model(_config(tp=2, cuda_graphs=False, sequence_parallel=True)).train()
-    tokens = torch.randint(VOCAB_SIZE, (1, 64), device="cuda")
-    with pytest.raises(NotImplementedError, match="dynamic-batching inference only"):
-        model(
-            input_ids=tokens,
-            position_ids=torch.arange(64, device="cuda").unsqueeze(0),
-            attention_mask=None,
+    try:
+        model_parallel_cuda_manual_seed(123)
+        torch.manual_seed(123)
+        seq_len, batch_size, topk = 64, 2, 32
+        cfg_kwargs = dict(
+            tp=2,
+            cuda_graphs=False,
+            dsa_kernel_backend=backend,
+            dsa_indexer_use_sparse_loss=sparse_loss,
+            dsa_fwd_use_dense_attn=dense_warmup,
+            topk=topk,
         )
-    Utils.destroy_model_parallel()
+        baseline = _model(_config(**cfg_kwargs, sequence_parallel=False))
+        sp_model = _model(_config(**cfg_kwargs, sequence_parallel=True))
+
+        # Sync weights across DP peers (so every TP replica shares the same weights) and copy
+        # baseline weights into the SP model.
+        dp_group = parallel_state.get_data_parallel_group()
+        dp_src = torch.distributed.get_process_group_ranks(dp_group)[0]
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        tp_src = torch.distributed.get_process_group_ranks(tp_group)[0]
+        for param in baseline.parameters():
+            if getattr(param, "tensor_model_parallel", False):
+                torch.distributed.broadcast(param.data, src=dp_src, group=dp_group)
+            else:
+                torch.distributed.broadcast(param.data, src=tp_src, group=tp_group)
+                torch.distributed.broadcast(param.data, src=dp_src, group=dp_group)
+        sp_model.load_state_dict(baseline.state_dict())
+
+        gen = torch.Generator(device="cuda").manual_seed(77)
+        tokens = torch.randint(VOCAB_SIZE, (batch_size, seq_len), device="cuda", generator=gen)
+        positions = torch.arange(seq_len, device="cuda").unsqueeze(0).expand(batch_size, -1)
+        loss_weights = torch.randn(
+            batch_size, seq_len, VOCAB_SIZE // 2, device="cuda", generator=gen
+        )
+
+        # Eval (no-grad) forward parity.
+        baseline.eval()
+        sp_model.eval()
+        with torch.no_grad():
+            eval_ref = baseline(input_ids=tokens, position_ids=positions, attention_mask=None)
+            eval_sp = sp_model(input_ids=tokens, position_ids=positions, attention_mask=None)
+        torch.testing.assert_close(eval_sp.float(), eval_ref.float(), rtol=1e-2, atol=1e-2)
+
+        # Training forward + backward parity.
+        baseline.train()
+        sp_model.train()
+        ref_logits = baseline(input_ids=tokens, position_ids=positions, attention_mask=None)
+        sp_logits = sp_model(input_ids=tokens, position_ids=positions, attention_mask=None)
+        torch.testing.assert_close(sp_logits.float(), ref_logits.float(), rtol=1e-2, atol=1e-2)
+
+        (ref_logits.float() * loss_weights).sum().backward()
+        (sp_logits.float() * loss_weights).sum().backward()
+
+        for (name, ref_p), (sp_name, sp_p) in zip(
+            baseline.named_parameters(), sp_model.named_parameters()
+        ):
+            assert name == sp_name
+            assert (ref_p.grad is None) == (sp_p.grad is None), name
+            if ref_p.grad is None:
+                continue
+            sp_grad = sp_p.grad.float().clone()
+            if getattr(sp_p, "average_gradients_across_tp_domain", False):
+                torch.distributed.all_reduce(
+                    sp_grad, op=torch.distributed.ReduceOp.AVG, group=tp_group
+                )
+            elif getattr(sp_p, "sequence_parallel", False):
+                torch.distributed.all_reduce(sp_grad, group=tp_group)
+            ref_grad = ref_p.grad.float()
+            rel_err = (sp_grad - ref_grad).norm() / ref_grad.norm().clamp_min(1e-12)
+            assert (
+                torch.isfinite(sp_grad).all() and rel_err < 3e-2
+            ), f"{backend} {name}: rel_err={rel_err.item():.3e}"
+            # Duplicated indexer weights must not be SP-summed and must match across TP ranks.
+            if ".indexer.linear_" in name:
+                assert not getattr(sp_p, "sequence_parallel", False)
+                peer_grad = sp_grad.clone()
+                torch.distributed.broadcast(peer_grad, src=tp_src, group=tp_group)
+                torch.testing.assert_close(sp_grad, peer_grad, rtol=1e-3, atol=1e-3)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_training_tp_sp_matches_tp1(tmp_path_dist_ckpt):
+    """TP2 + SP training logits and duplicated indexer gradients match TP1."""
+    seq_len, batch_size, topk = 64, 2, 32
+    gen = torch.Generator(device="cuda").manual_seed(99)
+    tokens = torch.randint(VOCAB_SIZE, (batch_size, seq_len), device="cuda", generator=gen)
+    positions = torch.arange(seq_len, device="cuda").unsqueeze(0).expand(batch_size, -1)
+    loss_weights = torch.randn(batch_size, seq_len, VOCAB_SIZE, device="cuda", generator=gen)
+
+    Utils.initialize_model_parallel(1, 1)
+    results = {}
+    with TempNamedDir(tmp_path_dist_ckpt / "dsa_gqa_train_tp_sp") as checkpoint:
+        for tp in (1, 2):
+            Utils.initialize_model_parallel(tp, 1)
+            model_parallel_cuda_manual_seed(123)
+            torch.manual_seed(123)
+            cfg = _config(
+                tp=tp,
+                cuda_graphs=False,
+                sequence_parallel=tp > 1,
+                dsa_kernel_backend="min-memory-triton",
+                dsa_indexer_use_sparse_loss=True,
+                topk=topk,
+            )
+            model = _model(cfg).train()
+            if tp == 1:
+                dist_checkpointing.save(model.sharded_state_dict(), checkpoint)
+            else:
+                assert model.decoder.layers[0].self_attention.num_query_groups_per_partition == 1
+                model.load_state_dict(
+                    dist_checkpointing.load(model.sharded_state_dict(), checkpoint)
+                )
+            logits = model(
+                input_ids=tokens,
+                position_ids=positions,
+                attention_mask=None,
+                runtime_gather_output=True,
+            )
+            (logits.float() * loss_weights).sum().backward()
+            indexer_grads = {
+                name: p.grad.float().clone()
+                for name, p in model.named_parameters()
+                if ".indexer.linear_" in name and p.grad is not None
+            }
+            results[tp] = (logits.detach().float().clone(), indexer_grads)
+            Utils.destroy_model_parallel()
+
+    ref_logits, ref_grads = results[1]
+    sp_logits, sp_grads = results[2]
+    logit_delta = (sp_logits.log_softmax(-1) - ref_logits.log_softmax(-1)).abs()
+    assert logit_delta.mean() < 1e-2 and logit_delta.max() < 0.1
+    assert sp_grads.keys() == ref_grads.keys() and sp_grads
+    for name in ref_grads:
+        rel_err = (sp_grads[name] - ref_grads[name]).norm() / ref_grads[name].norm().clamp_min(
+            1e-12
+        )
+        assert rel_err < 3e-2, f"{name}: TP2+SP vs TP1 rel_err={rel_err.item():.3e}"

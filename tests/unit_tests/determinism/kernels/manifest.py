@@ -1405,7 +1405,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference.py",
             "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference_kernels.py",
         ),
-        tests=(K + "test_inference_kernels.py",),
+        tests=(K + "test_inference_kernels.py", K + "test_dsa_gqa_sp_replay.py"),
         kind="triton",
         training_path=False,
         notes="Deterministic mode routes decode rows, like prefill rows, through Triton scores "
@@ -1471,7 +1471,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="dsa_min_memory_torch",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa_min_memory.py",),
-        tests=("tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",),
+        tests=(
+            "tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",
+            K + "test_dsa_gqa_sp_replay.py",
+        ),
         kind="torch-op",
         notes="index_add_ accumulates the key, value and indexer-K gradients where top-k selects "
         "one key more than once, so the sum order follows kernel scheduling. The accumulation runs "

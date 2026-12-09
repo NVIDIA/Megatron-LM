@@ -5296,10 +5296,8 @@ class TransformerConfig(ModelParallelConfig):
                     "'tilelang' and 'cudnn' select fused kernels and are MLA-only."
                 )
                 # DSA over MLA supports CP/SP (upstream gates CP on cp_comm_type=allgather
-                # below). The GQA path has no CP support yet. Sequence parallelism is supported
-                # by dynamic-batching inference only: its indexer gathers the sequence shards.
-                # Training and static inference (DSGQACoreAttention.forward) reject it at run
-                # time, since the min-memory kernels have no sequence-parallel gather.
+                # below). The GQA path has no CP support yet; sequence parallelism is supported
+                # in both training (including min-memory backends) and dynamic-batching inference.
                 assert (
                     self.context_parallel_size == 1
                 ), "Context parallelism is not supported by DSA over GQA."
