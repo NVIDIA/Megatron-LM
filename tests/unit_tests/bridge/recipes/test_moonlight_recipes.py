@@ -7,9 +7,11 @@ from copy import deepcopy
 import pytest
 import torch
 
-from megatron.bridge.models.deepseek.attention import MLASelfAttentionWithoutQueryNorm
-from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig
-from megatron.bridge.recipes.moonlight import (
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConfig
+from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
+    MLASelfAttentionWithoutQueryNorm,
+)
+from megatron.bridge.models.deepseek.recipes.h100.moonlight import (
     moonlight_16b_pretrain_8gpu_h100_bf16_config,
     moonlight_16b_pretrain_16gpu_h100_bf16_config,
     moonlight_16b_pretrain_16gpu_h100_bf16_deterministic_config,

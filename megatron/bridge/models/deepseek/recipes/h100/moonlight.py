@@ -14,7 +14,7 @@ MLM's examples/bridge/recipes/run_recipe.py does not yet select the text forward
 these configs by default, so name it explicitly:
 
     python -m torch.distributed.run --nproc-per-node=8 examples/bridge/recipes/run_recipe.py \\
-        --recipe megatron.bridge.recipes.moonlight:moonlight_16b_pretrain_8gpu_h100_bf16_config \\
+        --recipe megatron.bridge.models.deepseek.recipes.h100.moonlight:moonlight_16b_pretrain_8gpu_h100_bf16_config \\
         --forward-step megatron.training.forward_steps.llm_step:forward_step
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
@@ -30,7 +30,7 @@ docstrings.
 import torch
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.recipes.common import _pretrain_common
+from megatron.bridge.models.common.recipes.common import _pretrain_common
 from megatron.training.config import PretrainConfigContainer
 
 

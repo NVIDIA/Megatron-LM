@@ -15,7 +15,7 @@ these configs by default, so name it explicitly. On each of the 128 nodes, for e
 
     python -m torch.distributed.run --nnodes=128 --nproc-per-node=8 --node-rank=<rank> \\
         --master-addr=<first node> --master-port=<port> examples/bridge/recipes/run_recipe.py \\
-        --recipe megatron.bridge.recipes.deepseek:deepseek_v3_pretrain_1024gpu_h100_bf16_config \\
+        --recipe megatron.bridge.models.deepseek.recipes.h100.deepseek_v3:deepseek_v3_pretrain_1024gpu_h100_bf16_config \\
         --forward-step megatron.training.forward_steps.llm_step:forward_step
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
@@ -33,7 +33,7 @@ NVLink domains on H100.
 import torch
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.recipes.common import _pretrain_common
+from megatron.bridge.models.common.recipes.common import _pretrain_common
 from megatron.training.config import PretrainConfigContainer
 
 

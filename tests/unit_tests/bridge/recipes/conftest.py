@@ -137,7 +137,7 @@ def offline_hf_configs(monkeypatch):
         return DeepseekV3Config(**HF_CONFIGS[str(path)])
 
     monkeypatch.setattr(
-        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry", load_config
+        "megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry", load_config
     )
 
 
