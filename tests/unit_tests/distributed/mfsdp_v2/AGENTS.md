@@ -7,6 +7,10 @@
 
 # MFSDP v2 test guidance
 
+These rules add to the general ones in
+[`skills/mcore-testing/SKILL.md`](../../../../skills/mcore-testing/SKILL.md)
+("Adding a Unit Test"); read that first.
+
 ## Test observable behavior, not implementation
 
 - Drive the public API (`fully_shard`, the optimizer, the training loop) and
@@ -47,9 +51,6 @@ A reader should understand a test without chasing helpers.
   not for the function it exercises.
 - Use the smallest model, world size, and step count that reproduce the behavior.
   GPU budget is limited.
-- Pick representative cases and boundaries, not the full cross product of
-  dtypes, mesh shapes, and flags. Extend an existing test when it covers the
-  same behavior.
 - Expected values must be independent of the code under test (a baseline run, a
   closed-form number, a documented bound). Never recompute the expectation with
   the production logic.
