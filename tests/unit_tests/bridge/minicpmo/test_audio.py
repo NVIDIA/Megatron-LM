@@ -9,7 +9,7 @@ import torch
 from transformers import WhisperConfig
 from transformers.models.whisper.modeling_whisper import WhisperAttention
 
-from megatron.bridge.models.minicpmo.modeling_minicpmo.audio import MiniCPMOAudioAttention
+from megatron.bridge.models.minicpmo.modeling.audio import MiniCPMOAudioAttention
 
 
 def test_attention_preserves_state_outputs_and_gradients():
