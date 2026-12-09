@@ -221,7 +221,7 @@ def test_finetune_reuses_registered_config(monkeypatch, run_config):
     assert global_vars.get_timers() is timers
 
 
-def test_tensorboard_metadata_uses_run_config(monkeypatch, run_config):
+def test_tensorboard_metadata_preserves_legacy_args(monkeypatch):
     from megatron.training import initialize
     from megatron.training.state import TrainState
 

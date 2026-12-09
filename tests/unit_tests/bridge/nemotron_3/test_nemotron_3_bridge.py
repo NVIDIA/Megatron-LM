@@ -25,15 +25,15 @@ import pytest
 import torch
 from transformers.configuration_utils import PretrainedConfig
 
+from megatron.bridge.conversion.auto_bridge import _drop_readonly_config_properties
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import AutoMapping, QKVMapping
+from megatron.bridge.conversion.quant_mapping import AmaxFanoutMapping, AmaxMapping
+from megatron.bridge.conversion.utils import conform_config_to_reference
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.conversion.auto_bridge import _drop_readonly_config_properties
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, QKVMapping
-from megatron.bridge.models.conversion.quant_mapping import AmaxFanoutMapping, AmaxMapping
-from megatron.bridge.models.conversion.utils import conform_config_to_reference
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hybrid import BridgeHybridModelConfig
-from megatron.bridge.models.nemotron_3.nemotron_3_bridge import (
+from megatron.bridge.models.common.hybrid import BridgeHybridModelConfig
+from megatron.bridge.models.nemotron.nemotron_3.nemotron_3_bridge import (
     Nemotron3Bridge,
     _MTPFlatteningMapping,
     _MTPFlatteningQKVMapping,
@@ -822,7 +822,7 @@ class TestAutoBridgeIntegration:
         with open(tokenizer_json_path, "w") as f:
             json.dump(tokenizer_data, f, indent=2)
 
-    @patch("megatron.bridge.models.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
+    @patch("megatron.bridge.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
     @patch("transformers.AutoConfig.from_pretrained")
     def test_from_pretrained_with_temp_dir(
         self, mock_autoconfig, mock_pretrained, nemotronh_config_dict, nemotronh_config
@@ -851,7 +851,7 @@ class TestAutoBridgeIntegration:
             mock_autoconfig.assert_called_once_with(temp_dir, trust_remote_code=False)
             mock_pretrained.assert_called_once_with(temp_dir)
 
-    @patch("megatron.bridge.models.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
+    @patch("megatron.bridge.conversion.auto_bridge.PreTrainedCausalLM.from_pretrained")
     @patch("transformers.AutoConfig.from_pretrained")
     def test_from_pretrained_with_kwargs(
         self, mock_autoconfig, mock_pretrained, nemotronh_config_dict, nemotronh_config
