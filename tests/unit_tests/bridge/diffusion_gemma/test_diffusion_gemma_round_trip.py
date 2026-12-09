@@ -19,8 +19,9 @@
 """GPU checks of the DiffusionGemma builder path on a two-layer toy checkpoint.
 
 The exact HF -> Megatron -> HF weight round trip, the block-diffusion forward (the encoder's
-hidden states and the decoder's logits) against Hugging Face in FP32, and the gradients with and
-without selective recompute outside core attention.
+hidden states and the decoder's logits) against Hugging Face in FP32, the gradients with and
+without activation recompute, and a training step's loss and gradients at TP=2 with sequence
+parallelism against TP=1.
 """
 
 from pathlib import Path
@@ -471,3 +472,125 @@ class TestDiffusionGemmaRecomputeGradients:
                 assert _relative_l2(grad, recomputed[name]) <= max_relative_l2, name
             else:
                 torch.testing.assert_close(recomputed[name], grad, rtol=0, atol=0, msg=name)
+
+
+def _sequence_parallel_batch(config) -> dict[str, torch.Tensor]:
+    """A training microbatch: image prompt, noisy canvas, self-conditioning, clean targets."""
+    image = _image_case(config)
+    noisy_ids = torch.tensor(
+        [[5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 102, 303, 707]]
+    )
+    clean_ids = torch.tensor(
+        [[31, 41, 59, 26, 53, 58, 97, 93, 238, 462, 643, 383, 279, 502, 884, 197]]
+    )
+    clean_mask = torch.ones_like(clean_ids, dtype=torch.bool)
+    clean_mask[:, -3:] = False  # targets the encoder loss leaves out
+    vocab_size = config.text_config.vocab_size
+    batch = {
+        "input_ids": image["input_ids"],
+        "decoder_input_ids": noisy_ids,
+        "pixel_values": image["pixel_values"],
+        "image_position_ids": image["image_position_ids"],
+        "mm_token_type_ids": image["mm_token_type_ids"],
+        "encoder_attention_mask": image["attention_mask"],
+        "self_conditioning_logits": torch.linspace(-2, 2, noisy_ids.numel() * vocab_size).reshape(
+            1, noisy_ids.shape[1], vocab_size
+        ),
+        "encoder_target_ids": clean_ids,
+        "encoder_target_mask": clean_mask,
+    }
+    return {key: value.cuda() for key, value in batch.items()}
+
+
+def _train_step_gradients(hf_path, tp: int, batch: dict[str, torch.Tensor]):
+    """One training step at TP=tp, with sequence parallelism when tp > 1.
+
+    Returns the loss, the names of the parameters that got a gradient, and the gradients in
+    Hugging Face layout.
+    """
+    from types import SimpleNamespace
+
+    from megatron.bridge.models import AutoBridge
+    from megatron.core import parallel_state
+    from megatron.core.distributed.finalize_model_grads import (
+        _allreduce_non_tensor_model_parallel_grads,
+    )
+    from megatron.core.transformer.enums import AttnBackend
+    from megatron.core.utils import unwrap_model
+
+    Utils.initialize_model_parallel(tp, 1)
+    model_parallel_cuda_manual_seed(0)
+    bridge = AutoBridge.from_hf_pretrained(hf_path, torch_dtype=torch.float32)
+    model_config = bridge.get_model_config()
+    model_config.tensor_model_parallel_size = tp
+    model_config.sequence_parallel = tp > 1
+    model_config.params_dtype = torch.float32
+    model_config.bf16 = False
+    model_config.attention_backend = AttnBackend.unfused
+    # Without a DDP wrapper, parameters have no main_grad for fused accumulation.
+    model_config.gradient_accumulation_fusion = False
+    models = bridge.get_model(model_config, wrap_with_ddp=False)
+    model = unwrap_model(models[0]).train()
+
+    output = model(**batch)
+    # The decoder denoises toward the clean canvas, which the encoder loss also scores.
+    decoder_loss = torch.nn.functional.cross_entropy(
+        output.logits.reshape(-1, output.logits.shape[-1]), batch["encoder_target_ids"].reshape(-1)
+    )
+    loss = decoder_loss + output.encoder_loss
+    loss.backward()
+    # As finalize_model_grads does in training, sum the sequence-parallel parameters' partial
+    # gradients over the tensor-parallel ranks.
+    model.ddp_config = SimpleNamespace(use_megatron_fsdp=False)
+    _allreduce_non_tensor_model_parallel_grads(
+        [model], model.config, tp_group=parallel_state.get_tensor_model_parallel_group()
+    )
+    graded = {name for name, param in model.named_parameters() if param.grad is not None}
+    # Export the gradients in place of the weights: the export gathers the tensor-parallel shards
+    # (query groups, gated halves, experts) into Hugging Face layout, as it does for weights.
+    with torch.no_grad():
+        for param in model.parameters():
+            param.copy_(param.grad if param.grad is not None else torch.zeros_like(param))
+    grads = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+    return loss.detach().cpu(), graded, grads
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
+class TestDiffusionGemmaSequenceParallelGradients:
+    """A training step at TP=2 with sequence parallelism matches TP=1 on the same weights.
+
+    Under sequence parallelism, the single pass scatters the joint sequence over the
+    tensor-parallel ranks, gathers it after the decoder, and re-scatters the noisy canvas and the
+    clean targets for its two output-head calls. The forward parity tests run without gradients;
+    this compares the loss and every gradient, after the training loop's tensor-parallel
+    reduction.
+    """
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def test_tp2_sequence_parallel_gradients_match_tp1(self, tmp_path_dist_ckpt):
+        from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+        if Utils.world_size % 2:
+            pytest.skip("Needs a world size divisible by TP=2.")
+        Utils.initialize_model_parallel(1, 1)
+        batch = _sequence_parallel_batch(_toy_config())
+        with TempNamedDir(tmp_path_dist_ckpt / "diffusion_gemma_sp_gradients") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                _toy_model(torch.float32).save_pretrained(hf_path)
+            torch.distributed.barrier()
+            weights = _saved_tensors(hf_path)
+            reference_loss, reference_graded, reference = _train_step_gradients(hf_path, 1, batch)
+            loss, graded, grads = _train_step_gradients(hf_path, 2, batch)
+
+        torch.testing.assert_close(loss, reference_loss, rtol=1e-3, atol=0)
+        assert graded == reference_graded
+        assert any(".self_attention." in name for name in graded), "no attention gradients"
+        assert set(grads) == set(reference)
+        # The export carries the gradients, not the checkpoint's weights.
+        assert not all(torch.equal(grad, weights[name]) for name, grad in reference.items())
+        # TP=1 and TP=2 run Transformer Engine's TF32 GEMMs in different shapes: on GB200 the
+        # gradients differ by up to 6e-3 (median 3e-3). A doubled reduction moves them by about 1.
+        for name, grad in reference.items():
+            assert _relative_l2(grad, grads[name]) <= 3e-2, name
