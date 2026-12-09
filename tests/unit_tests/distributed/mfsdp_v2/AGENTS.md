@@ -21,10 +21,11 @@
 - Do not call or assert on internals: no `_underscore` names, no internal
   buffers, streams, hooks, or call order. A refactor that keeps behavior must
   not break a test.
-- Do not use mocks, patches, or spies. Use real modules, real process groups,
+- Avoid mocks, patches, and spies. Prefer real modules, real process groups,
   and real tensors. To force a schedule (e.g. a slow reduce-scatter), perturb the
   real system, such as launching a sleep kernel on the stream, instead of
-  replacing a function.
+  replacing a function. Use one only when there is no observable alternative, and
+  keep it narrow.
 - Prefer an end-to-end comparison (sharded vs. baseline losses over a few
   steps) over many narrow assertions about intermediate state.
 
