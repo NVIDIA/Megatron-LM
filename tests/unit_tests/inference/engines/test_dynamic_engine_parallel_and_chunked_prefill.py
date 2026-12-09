@@ -466,16 +466,20 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
     def _check_commit_graph_replays(env):
         """Check every replay of the fixed-shape commit-pass graph against eager execution.
 
-        Before each replay: rows of accepted drafts target real (non-dummy) KV blocks, and
-        unused draft slots and padding requests target the dummy block. Each replay is then
-        repeated eagerly with the same inputs and the same live metadata, on the KV cache as
-        it was before the replay, and the MTP KV the two write must be bitwise equal. A replay
-        that wrote to capture-time targets (the dummy block) instead of this step's blocks
-        would leave the real requests' KV unrefreshed and differ from the eager write. The
-        written blocks must be exactly the accepted rows' blocks, plus the dummy block.
+        Before each replay, every commit row must target the KV slot computed here from the
+        commit's inputs, independently of the metadata kernel: request r's slot j < a_r (an
+        accepted draft) refreshes position `base_r - 1 - a_r + j` in request r's own KV blocks,
+        which are real blocks, and unused slots and padding requests target the dummy block.
+        This covers every row selected by `used`, so a replay that sends some or all accepted
+        rows to the dummy block fails here even though eager execution, which reads the same
+        metadata, would agree with it. Each replay is then repeated eagerly with the same inputs
+        and the same live metadata, on the KV cache as it was before the replay, and the MTP KV
+        the two write must be bitwise equal. The written blocks must be exactly the accepted
+        rows' blocks, plus the dummy block.
 
-        Returns per-run stats: the number of checked replays, the distinct (request ids,
-        positions) layouts seen, and the number of replays with padding requests.
+        Returns per-run stats: the number of replays with accepted rows, the distinct (request
+        ids, positions) layouts they saw, the number of those with padding requests, and the
+        number of all replays.
         """
         context = env.engine.context
         controller = env.engine.controller
@@ -484,14 +488,18 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         mtp = context.mtp_metadata
         real_write_metadata = mtp.write_commit_step_metadata
         dummy = context.kv_block_allocator.dummy_block_idx
+        block_size = context.block_size_tokens
         slots = controller.num_speculative_tokens
         published = {}
-        stats = {"replays": 0, "layouts": set(), "padded_replays": 0}
+        stats = {"replays": 0, "layouts": set(), "padded_replays": 0, "all_replays": 0}
 
         def write_metadata(gpu_view, accepted_counts, base_positions, num_slots):
-            # The accepted counts this commit actually publishes (dummy and capture commits
-            # publish all-dummy counts, not the controller's).
-            published["accepted"] = accepted_counts[: mtp.active_request_count].clone()
+            # The inputs this commit actually publishes. Dummy and capture commits publish the
+            # all-zero capture counts, not the controller's.
+            n = mtp.active_request_count
+            published["dummy"] = accepted_counts is mtp.capture_accepted_counts
+            published["accepted"] = accepted_counts[:n].clone()
+            published["base"] = base_positions[:n].clone()
             return real_write_metadata(gpu_view, accepted_counts, base_positions, num_slots)
 
         def checked_mtp(*args, **kwargs):
@@ -504,14 +512,28 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
                 : padded * slots
             ].view(padded, slots)
             accepted = published["accepted"]
-            used = torch.arange(slots, device=targets.device)[None, :] < accepted[:, None]
+            slot_ids = torch.arange(slots, device=targets.device)
+            used = slot_ids[None, :] < accepted[:, None]
+            if published["dummy"]:
+                assert not used.any(), "a dummy commit refreshes a request's drafts"
+            start = context.paused_request_count
+            table = context.request_to_kv_block_ids[start : start + num_real].to(targets.device)
+            expected_pos = (published["base"] - 1 - accepted)[:, None] + slot_ids[None, :]
+            columns = (expected_pos // block_size).clamp(0, table.shape[1] - 1)
+            expected_blocks = torch.where(used, table.gather(1, columns), dummy).to(targets.dtype)
+            expected_local = torch.where(used, expected_pos % block_size, 0).to(positions.dtype)
+            assert (expected_pos[used] >= 0).all(), "an accepted row precedes the request"
+            assert (expected_blocks[used] >= 0).all() and (
+                expected_blocks[used] != dummy
+            ).all(), "an accepted row's position is outside the request's KV blocks"
+            assert torch.equal(
+                targets[:num_real][used], expected_blocks[used]
+            ), "an accepted row targets the wrong KV block"
+            assert torch.equal(
+                positions[:num_real][used], expected_local[used]
+            ), "an accepted row targets the wrong position in its KV block"
             assert (targets[:num_real][~used] == dummy).all(), "an unused slot targets a real block"
             assert (targets[num_real:] == dummy).all(), "a padding request targets a real block"
-            real_rows = bool((targets[:num_real][used] != dummy).any())
-            if real_rows:
-                assert (
-                    targets[:num_real][used] != dummy
-                ).all(), "an accepted row targets the dummy block"
 
             kv = context.memory_buffer[:, context.mtp_kv_layer_slot]
             before = kv.clone()
@@ -528,15 +550,15 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             written = set(
                 (graphed != before).transpose(0, 1).flatten(1).any(1).nonzero().flatten().tolist()
             )
-            expected = set(targets[:num_real][used].tolist()) - {dummy}
+            expected = set(expected_blocks[used].tolist())
             assert expected <= written, "an accepted row's KV block was not written"
             assert written <= expected | {dummy}, "a block of no accepted row was written"
 
-            if real_rows:
+            stats["all_replays"] += 1
+            if used.any():
                 stats["replays"] += 1
-                start = context.paused_request_count
                 request_ids = tuple(context.request_ids[start : start + num_real].tolist())
-                stats["layouts"].add((request_ids, tuple(positions[:num_real][used].tolist())))
+                stats["layouts"].add((request_ids, tuple(expected_pos[used].tolist())))
                 stats["padded_replays"] += int(padded > num_real)
             return out
 
@@ -668,7 +690,9 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             ]
             assert experts and all(module._uses_mxfp8_weights for module in experts)
         if replay_stats is not None:
-            assert replay_stats["replays"] > 0, "the commit-pass graph was never replayed"
+            assert (
+                replay_stats["replays"] > 0
+            ), "the commit-pass graph was never replayed with accepted rows"
             assert len(replay_stats["layouts"]) > 1, "every replay saw the same batch layout"
             assert replay_stats["padded_replays"] > 0, "no replay had a padding request"
 
