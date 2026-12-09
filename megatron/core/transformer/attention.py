@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -30,12 +31,21 @@ from megatron.core.process_groups_config import (
 )
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
-from megatron.core.transformer.utils import is_layer_window_attention
+from megatron.core.transformer.module import (
+    MegatronModule,
+    TwoStageAttentionLayer,
+    estimate_layer_flops,
+)
+from megatron.core.transformer.utils import (
+    capped_causal_attention_fraction,
+    causal_window_max_keys,
+    is_layer_window_attention,
+)
 from megatron.core.typed_torch import apply_module, copy_signature, not_none
 from megatron.core.utils import (
     deprecate_inference_params,
     divide,
+    ensure_params_ready,
     get_pg_rank,
     get_pg_size,
     is_fa_min_version,
@@ -77,22 +87,15 @@ if not HAVE_FA3:
     except ImportError as e:
         pass
 
-# The FA4 version is tracked by the `flash-attn-4` distribution metadata,
-# not `flash_attn.__version__` (which reports the 2.x version) or
-# `flash_attn.cute.__version__` (which is 0.0.0), so we cannot use
-# `is_fa_min_version` here.
+# FA4 is its own flash-attn-4 distribution, installed into the flash_attn namespace;
+# family=4 reads its version (flash_attn.__version__ is FA2's).
 _MIN_FA4_VERSION = "4.0.0b20"
 flash_attn4_varlen_func = None
 try:
-    from importlib.metadata import PackageNotFoundError
-    from importlib.metadata import version as _get_dist_version
-
-    from packaging.version import Version as _Version
-
-    HAVE_FA4 = _Version(_get_dist_version("flash-attn-4")) >= _Version(_MIN_FA4_VERSION)
+    HAVE_FA4 = is_fa_min_version(_MIN_FA4_VERSION, family=4)
     if HAVE_FA4:
         from flash_attn.cute import flash_attn_varlen_func as flash_attn4_varlen_func
-except (ImportError, PackageNotFoundError):
+except ImportError:
     HAVE_FA4 = False
 
 try:
@@ -128,6 +131,29 @@ try:
     HAVE_FUSED_QKV_ROPE = True
 except ImportError:
     HAVE_FUSED_QKV_ROPE = False
+
+try:
+    from megatron.core.fusions.fused_qkv_qknorm_rope import (
+        HAVE_TRITON as HAVE_FUSED_QKV_QKNORM_ROPE,
+    )
+    from megatron.core.fusions.fused_qkv_qknorm_rope import fused_qkv_qknorm_rope
+except ImportError:
+    HAVE_FUSED_QKV_QKNORM_ROPE = False
+    fused_qkv_qknorm_rope = None
+
+
+@functools.lru_cache(maxsize=None)
+def _fa4_can_split_kv(device_index: Optional[int]) -> bool:
+    """Whether FlashAttention-4 can split the KV sequence on a device.
+
+    FA4 splits KV only on SM100/SM110 (flash-attn-4 4.0.0b36, flash_attn/cute/interface.py). Its
+    Hopper forward asserts against split-KV, which dynamic inference requests past ~512 KV tokens,
+    or at any length under CUDA graphs. Cached per device, so the attention forward does not query
+    the device.
+    """
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(device_index)[0] in (10, 11)
 
 
 class LinearQkvInterface(Protocol):
@@ -280,6 +306,32 @@ class CrossAttentionSubmodules:
     linear_proj: LinearProjBuilder
 
 
+def resolve_absorbed_mla_decode_kernel(config: MLATransformerConfig) -> Tuple[Optional[str], str]:
+    """Return the kernel that runs absorbed MLA decode over the cached latents on this device, and
+    why none does when it returns None.
+
+    ``"flash_mla"`` is FlashMLA's dense decode. It exists only for SM90, where it takes DeepSeek's
+    latent shape (``kv_lora_rank`` 512 plus a 64-dim RoPE part); on any other device it raises at
+    its first call, and upstream FlashMLA has removed it. With None, the layer's decode steps
+    up-project the cached latents and run unabsorbed attention, like every other step.
+    """
+    if (config.kv_lora_rank, config.qk_pos_emb_head_dim) != (512, 64):
+        return None, (
+            "FlashMLA's dense decode takes kv_lora_rank 512 with a 64-dim RoPE part, not "
+            f"{config.kv_lora_rank} with {config.qk_pos_emb_head_dim}"
+        )
+    if not torch.cuda.is_available():
+        return None, "CUDA is not available"
+    major, minor = torch.cuda.get_device_capability()
+    if (major, minor) != (9, 0):
+        return None, (
+            f"FlashMLA's dense decode runs only on SM90, not on compute capability {major}.{minor}"
+        )
+    if not HAVE_FMLA:
+        return None, "flash_mla is not installed"
+    return "flash_mla", ""
+
+
 class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
     """Attention layer abstract class.
 
@@ -315,6 +367,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         self.attention_type = attention_type
         self.batch_invariant_mode = config.batch_invariant_mode
         self.flash_attention_version = config.flash_attention_version
+        if torch.cuda.is_available() and not config.use_cpu_initialization:
+            # Read the device for FlashAttention-4's num_splits here, off the forward path. A layer
+            # built under CPU initialization must not query the CUDA device; its first forward
+            # reads it instead.
+            _fa4_can_split_kv(torch.cuda.current_device())
 
         # Cache the YaRN concentration factor (a.k.a. attention factor / mscale),
         # which is a pure function of the config and is reused on every forward
@@ -461,6 +518,27 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             # linear_proj to save the original input tensors to avoid the extra memory usage of
             # the quantized tensor.
             set_save_original_input(self.linear_proj)
+
+    def _has_qk_norm(self) -> bool:
+        return not all(
+            norm is None or isinstance(norm, IdentityOp)
+            for norm in (getattr(self, "q_layernorm", None), getattr(self, "k_layernorm", None))
+        )
+
+    def _can_fuse_qk_norm_rope(self) -> bool:
+        """fused_single_qkv_rope with TE RMSNorm Q/K norms: Triton split + QK-norm + RoPE."""
+        if not (HAVE_FUSED_QKV_QKNORM_ROPE and HAVE_TE and self._has_qk_norm()):
+            return False
+        import transformer_engine as te
+
+        return (
+            not self.config.qk_l2_norm
+            and self.config.normalization == "RMSNorm"
+            and all(type(n) is te.pytorch.RMSNorm for n in (self.q_layernorm, self.k_layernorm))
+            and not self.config.rotary_interleaved
+            and self._yarn_concentration_factor == 1.0
+            and self.config.num_query_groups >= self.world_size
+        )
 
     def _get_core_attention_extra_kwargs(
         self,
@@ -758,11 +836,10 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 self.layer_number - pp_layer_offset, key, value
             )
 
-            if (
-                getattr(self.config, "cache_mla_latents", None)
-                and not inference_context.is_decode_only()
-            ):
-                # Doing unabsorbed MLA Attention with cached mla latents (prefill/mixed mode)
+            cache_mla_latents = getattr(self.config, "cache_mla_latents", None)
+            if cache_mla_latents and not self._absorbs_cached_latents(inference_context):
+                # Doing unabsorbed MLA Attention with cached mla latents (prefill/mixed mode, and
+                # every step in batch-invariant mode)
                 kv_cache, _, block_table = inference_context.key_value_cache(
                     self.layer_number - pp_layer_offset
                 )
@@ -1089,6 +1166,14 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         # Auto: prefer the newest available generation.
         return HAVE_FA4, (HAVE_FA3 and not HAVE_FA4)
 
+    def _fa4_num_splits(self, device: torch.device) -> int:
+        """``num_splits`` for FlashAttention-4: 0 lets its heuristic split the KV sequence.
+
+        Split-KV stays off (1) in batch-invariant mode, which needs a fixed reduction order,
+        and where FA4 cannot split KV.
+        """
+        return 0 if _fa4_can_split_kv(device.index) and not self.batch_invariant_mode else 1
+
     def flash_decode_and_prefill(
         self,
         q: Tensor,
@@ -1168,7 +1253,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     softmax_scale=softmax_scale,
                     causal=True,
                     window_size=window_size,
-                    num_splits=0 if not self.batch_invariant_mode else 1,
+                    num_splits=self._fa4_num_splits(q.device),
                     return_lse=need_lse,
                     **softcap_kwargs,
                 )
@@ -1316,7 +1401,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                         softmax_scale=softmax_scale,
                         causal=True,
                         window_size=window_size,
-                        num_splits=0 if not self.batch_invariant_mode else 1,
+                        num_splits=self._fa4_num_splits(q.device),
                         return_lse=need_lse,
                         **softcap_kwargs,
                     )
@@ -1463,6 +1548,17 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         if no_rope:
             rotary_pos_emb = None
 
+        if (
+            self.config.attention_cp_layout == "contiguous"
+            and runtime_cp_group is not None
+            and runtime_cp_group.size() > 1
+            and any(
+                value is not None
+                for value in (rotary_pos_emb, rotary_pos_cos, rotary_pos_sin, rotary_pos_cos_sin)
+            )
+        ):
+            raise ValueError("Contiguous attention CP does not yet support rotary embeddings.")
+
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
         if inference_context and inference_context.is_dynamic_batching():
@@ -1510,9 +1606,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     and rotary_pos_emb[1] is not None
                 ),
                 not self.config.flash_decode,
-                HAVE_FUSED_QKV_ROPE,
-                self.q_layernorm is None or isinstance(self.q_layernorm, IdentityOp),
-                self.k_layernorm is None or isinstance(self.k_layernorm, IdentityOp),
+                (HAVE_FUSED_QKV_ROPE and not self._has_qk_norm()) or self._can_fuse_qk_norm_rope(),
             ]
         )
         # Check if fused_single_qkv_rope is requested but either unavailable or not
@@ -1672,6 +1766,20 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                         cp_group=runtime_cp_group,
                         max_seqlen=rope_freqs_max_seqlen,
                     )
+            elif self._has_qk_norm():
+                # The norm modules are not called, so their param pre-hooks don't run: publish
+                # their weights here (e.g. DDP overlap_param_gather) before the kernel reads them.
+                ensure_params_ready((self.q_layernorm.weight, self.k_layernorm.weight))
+                query, key, value = fused_qkv_qknorm_rope(
+                    mixed_qkv,
+                    q_pos_emb,
+                    k_pos_emb,
+                    self.q_layernorm.weight,
+                    self.k_layernorm.weight,
+                    qkv_split_arg_list[0] // self.hidden_size_per_attention_head,
+                    self.config.layernorm_epsilon,
+                    self.config.layernorm_zero_centered_gamma,
+                )
             else:
                 query, key, value = apply_fused_qkv_rotary_pos_emb(
                     mixed_qkv, q_pos_emb, k_pos_emb, qkv_split_arg_list
@@ -1850,6 +1958,41 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         raise NotImplementedError("clip_qk is not implemented.")
 
 
+def _self_attention_projection_flops(
+    config: TransformerConfig, total_real_tokens_in_batch: float
+) -> float:
+    """Count the QKV, output and optional gate projections."""
+    hidden = config.hidden_size
+    heads = config.num_attention_heads
+    projection_size = config.kv_channels * heads
+    projection_flops = (
+        4
+        * total_real_tokens_in_batch
+        * projection_size
+        * (hidden + hidden * config.num_query_groups / heads)
+    )
+    if config.attention_output_gate:
+        projection_flops += 2 * total_real_tokens_in_batch * hidden * projection_size
+    return projection_flops
+
+
+def self_attention_flops(
+    config: TransformerConfig,
+    *,
+    total_real_tokens_in_batch: float,
+    seqlen_squared_sum_in_batch: float,
+    layer_number: int | None = None,
+) -> float:
+    """Count projections and causal attention for a standard forward pass."""
+    window_keys = causal_window_max_keys(config, layer_number)
+    support = capped_causal_attention_fraction(
+        total_real_tokens_in_batch, seqlen_squared_sum_in_batch, window_keys
+    )
+    projection_size = config.kv_channels * config.num_attention_heads
+    core_flops = 2 * seqlen_squared_sum_in_batch * projection_size * support
+    return _self_attention_projection_flops(config, total_real_tokens_in_batch) + core_flops
+
+
 class SelfAttention(Attention):
     """Self-attention layer class
 
@@ -1857,28 +2000,33 @@ class SelfAttention(Attention):
     and returns output of the same size.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
     ) -> float:
-        """Estimate forward QKV/output projections and causal attention, including FMA x2."""
-        hidden = config.hidden_size
-        heads = config.num_attention_heads
-        projection_size = config.kv_channels * heads
-        flops = (
-            4
-            * total_real_tokens_in_batch
-            * projection_size
-            * (hidden + hidden * config.num_query_groups / heads)
-            + 2 * seqlen_squared_sum_in_batch * projection_size
+        """Estimate QKV/output projections and causal attention, including FMA x2."""
+        multiplier = 3 if include_backward else 1
+        batch_stats = dict(
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
         )
-        if config.attention_output_gate:
-            flops += 2 * total_real_tokens_in_batch * hidden * projection_size
-        return flops
+        core = getattr(self, "core_attention", None)
+        core_estimate = getattr(type(core), "estimate_flops", MegatronModule.estimate_flops)
+        if core_estimate is not MegatronModule.estimate_flops:
+            projections = _self_attention_projection_flops(self.config, total_real_tokens_in_batch)
+            return multiplier * projections + estimate_layer_flops(
+                core,
+                include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
+                **batch_stats,
+            )
+        return multiplier * self_attention_flops(
+            self.config, layer_number=getattr(self, "layer_number", None), **batch_stats
+        )
 
     def __init__(
         self,
