@@ -10,6 +10,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.
 
 import modelopt.torch.speculative as mtsp
 import torch
+from transformers import AutoConfig
 
 from megatron.core.parallel_state import destroy_model_parallel
 from megatron.core.utils import unwrap_model
@@ -130,6 +131,15 @@ if __name__ == "__main__":
             with open(args.eagle_config) as f:
                 eagle_config = json.load(f)
             mtsp_config["config"]["eagle_architecture_config"].update(eagle_config)
+        # Draft export reads max_position_embeddings here: the base model's, as in HF conversion.
+        arch_config = mtsp_config["config"]["eagle_architecture_config"]
+        if "max_position_embeddings" not in arch_config:
+            hf_config = AutoConfig.from_pretrained(
+                args.tokenizer_model, trust_remote_code=cfg.tokenizer.trust_remote_code
+            )
+            arch_config["max_position_embeddings"] = getattr(
+                hf_config, "text_config", hf_config
+            ).max_position_embeddings
 
         if args.export_offline_model:
             mtsp_config["config"]["eagle_offline"] = True
