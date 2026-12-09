@@ -158,9 +158,9 @@ class ParallelLinearAdapter(nn.Module):
         self.sequence_parallel_input_regather = sequence_parallel_input_regather
         self._sequence_parallel_input_regather_fallback_logged = False
         self.use_legacy_shared_expert_adapter_checkpoint = False
-        # Output sections of a GDN-family in_proj base layer: (sizes on this TP rank, names).
+        # Output sections of a Mamba/GDN-family in_proj base layer: (sizes on this TP rank, names).
         # Set by megatron.training.peft.transform.apply_lora.
-        self.gdn_in_proj_split: Optional[Tuple[Tuple[int, ...], Tuple[str, ...]]] = None
+        self.in_proj_split: Optional[Tuple[Tuple[int, ...], Tuple[str, ...]]] = None
 
         # megatron_gpt_peft_models will provide this arg, but deprecated ones do not.
         # in case this arg is not provided, use the dummy default config.
@@ -706,11 +706,7 @@ class ParallelLinearAdapter(nn.Module):
         )
 
     def sharded_state_dict(
-        self,
-        prefix: str = "",
-        sharded_offsets: Tuple = (),
-        metadata: Optional[Dict] = None,
-        mamba_dim_info: Optional[Dict] = None,
+        self, prefix: str = "", sharded_offsets: Tuple = (), metadata: Optional[Dict] = None
     ) -> ShardedStateDict:
         """Create sharded state dictionary for distributed checkpointing.
 
@@ -771,44 +767,14 @@ class ParallelLinearAdapter(nn.Module):
                 if k in (f"{prefix}linear_out.weight", f"{prefix}linear_out.bias"):
                     linear_out_sd[k] = apply_swiglu_sharded_factory(v, sharded_offsets)
 
-        # Special handling for Mamba in_proj layer which needs to be split into 5 tensors
-        if mamba_dim_info is not None:
-            from megatron.core.ssm.mamba_mixer import _split_tensor_factory
-
-            # Split linear_out.weight into 5 parts: z, x, B, C, dt
-            # The in_proj output dimension is: d_inner * 2 + 2 * ngroups * d_state + nheads
-            # After TP sharding:
-            # d_inner_local_tp * 2 + 2 * ngroups_local_tp * d_state + nheads_local_tp
-            for k, v in linear_out_sd.items():
-                if k == f"{prefix}linear_out.weight" and isinstance(v, ShardedTensor):
-                    in_proj_dim_local = (
-                        mamba_dim_info["d_inner_local_tp"] * 2
-                        + 2 * mamba_dim_info["ngroups_local_tp"] * mamba_dim_info["d_state"]
-                        + mamba_dim_info["nheads_local_tp"]
-                    )
-                    # Verify the dimension matches
-                    if v.data.size(0) == in_proj_dim_local:
-                        linear_out_sd[k] = _split_tensor_factory(
-                            v,
-                            [
-                                mamba_dim_info["d_inner_local_tp"],  # z
-                                mamba_dim_info["d_inner_local_tp"],  # x
-                                mamba_dim_info["ngroups_local_tp"] * mamba_dim_info["d_state"],  # B
-                                mamba_dim_info["ngroups_local_tp"] * mamba_dim_info["d_state"],  # C
-                                mamba_dim_info["nheads_local_tp"],  # dt
-                            ],
-                            ["z", "x", "B", "C", "dt"],
-                            0,  # split along dimension 0
-                        )
-
-        # GDN-family in_proj: Core saves the base in_proj.weight as one tensor per output
+        # Mamba/GDN-family in_proj: Core saves the base in_proj.weight as one tensor per output
         # section, so that checkpoint does not depend on the TP size. linear_out holds the
         # same rows on each rank, so save it the same way.
-        if self.gdn_in_proj_split is not None:
+        if self.in_proj_split is not None:
             key = f"{prefix}linear_out.weight"
             sharded_tensor = linear_out_sd.get(key)
             if isinstance(sharded_tensor, ShardedTensor):
-                sections, names = self.gdn_in_proj_split
+                sections, names = self.in_proj_split
                 if sharded_tensor.local_shape[0] != sum(sections):
                     raise ValueError(
                         f"{key} has {sharded_tensor.local_shape[0]} rows on this rank, but the "

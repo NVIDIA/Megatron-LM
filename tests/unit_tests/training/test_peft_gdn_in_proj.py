@@ -9,12 +9,18 @@ import pytest
 import torch
 from torch import nn
 
-from megatron.core import ModelParallelConfig
+from megatron.core import ModelParallelConfig, dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
+from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.mamba_mixer import MambaMixer
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.peft import adapters
 from megatron.core.transformer.peft.adapters import ParallelLinearAdapter
 from megatron.core.transformer.peft.lora import LoRALinear
 from megatron.training.peft import LoRAConfig, transform
+from tests.unit_tests.test_utilities import Utils
 
 # Global in_proj output sections of a GDN layer (q, k, v, z, beta, alpha); adapter rank 3.
 SECTIONS = (8, 8, 16, 16, 4, 4)
@@ -61,7 +67,7 @@ def _adapter(tp_size, tp_rank, data=None, split=True):
             pg_collection=SimpleNamespace(tp=_Group(tp_size, tp_rank), ep=None, expt_dp=None),
         )
     if split:
-        adapter.gdn_in_proj_split = (tuple(size // tp_size for size in SECTIONS), NAMES)
+        adapter.in_proj_split = (tuple(size // tp_size for size in SECTIONS), NAMES)
     return adapter
 
 
@@ -121,5 +127,61 @@ def test_apply_lora_gives_gdn_in_proj_adapters_their_sections(monkeypatch):
         model, LoRAConfig(target_modules=["in_proj"]), pg_collection=None, training=False
     )
 
-    assert built[0].gdn_in_proj_split == ((4, 4, 8, 8, 2, 2), NAMES)
-    assert built[1].gdn_in_proj_split is None
+    assert built[0].in_proj_split == ((4, 4, 8, 8, 2, 2), NAMES)
+    assert built[1].in_proj_split is None
+
+
+def test_mamba_adapter_checkpoint_uses_mixer_dimensions(tmp_path_dist_ckpt):
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        config = TransformerConfig(
+            num_layers=1, hidden_size=256, num_attention_heads=4, use_cpu_initialization=True
+        )
+        model = nn.Module()
+        model.mixer = MambaMixer(
+            config,
+            hybrid_stack_spec.submodules.mamba_layer.submodules.mixer.submodules,
+            config.hidden_size,
+            layer_number=1,
+            pg_collection=groups,
+        ).cuda()
+        assert config.mamba_num_heads is None
+        transform.apply_lora(
+            model, LoRAConfig(target_modules=["mixer.in_proj"], dim=4), pg_collection=groups
+        )
+        model.cuda()
+        wrapper = model.mixer.in_proj
+        with torch.no_grad():
+            wrapper.adapter.linear_out.weight.normal_()
+        expected = {name: p.detach().clone() for name, p in wrapper.adapter.named_parameters()}
+        state = wrapper.sharded_state_dict(
+            prefix="mixer.in_proj.", metadata={"dp_cp_group": groups.dp_cp}
+        )
+        state = {key: value for key, value in state.items() if ".adapter." in key}
+        factory = state["mixer.in_proj.adapter.linear_out.weight"]
+        assert isinstance(factory, ShardedTensorFactory)
+        assert {part.key.rsplit(".", 1)[-1] for part in factory.build()} == {
+            "z",
+            "x",
+            "B",
+            "C",
+            "dt",
+        }
+        dist_checkpointing.save(state, str(tmp_path_dist_ckpt))
+        with torch.no_grad():
+            for param in wrapper.adapter.parameters():
+                param.zero_()
+        state = wrapper.sharded_state_dict(
+            prefix="mixer.in_proj.", metadata={"dp_cp_group": groups.dp_cp}
+        )
+        state = {key: value for key, value in state.items() if ".adapter." in key}
+        loaded = dist_checkpointing.load(state, str(tmp_path_dist_ckpt))
+        for name, param in wrapper.adapter.named_parameters():
+            value = loaded[f"mixer.in_proj.adapter.{name}"]
+            torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
+            with torch.no_grad():
+                param.copy_(value)
+    finally:
+        Utils.destroy_model_parallel()

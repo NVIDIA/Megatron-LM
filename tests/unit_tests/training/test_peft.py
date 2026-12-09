@@ -104,7 +104,7 @@ def test_peft_config_roundtrip_and_checkpoint_selection(run_config, model_cls):
     assert selected == {"0.adapter.linear_in.weight", "0.adapter.linear_out.weight"}
 
 
-@pytest.mark.parametrize("canonical", [False, True, "query_only"])
+@pytest.mark.parametrize("canonical", [False, True, "query_only", "gated_qkv", "gated_query"])
 @pytest.mark.parametrize("tp_size", [1, 2])
 def test_parallel_qkv_adapter_matches_explicit_delta(canonical, tp_size):
     if Utils.world_size < tp_size:
@@ -121,11 +121,12 @@ def test_parallel_qkv_adapter_matches_explicit_delta(canonical, tp_size):
             use_cpu_initialization=True,
             tensor_model_parallel_size=tp_size,
             sequence_parallel=tp_size > 1,
+            attention_output_gate=canonical in ("gated_qkv", "gated_query"),
         )
         model = nn.Module()
         model.linear_qkv = ColumnParallelLinear(
             8,
-            16,
+            24 if transformer.attention_output_gate else 16,
             config=transformer,
             init_method=transformer.init_method,
             bias=False,
@@ -138,7 +139,9 @@ def test_parallel_qkv_adapter_matches_explicit_delta(canonical, tp_size):
         apply_lora(
             model,
             LoRAConfig(
-                target_modules=["linear_q" if canonical == "query_only" else "linear_qkv"],
+                target_modules=[
+                    "linear_q" if canonical in ("query_only", "gated_query") else "linear_qkv"
+                ],
                 dim=2,
                 alpha=2,
                 canonical_qkv_projections=bool(canonical),
@@ -161,8 +164,12 @@ def test_parallel_qkv_adapter_matches_explicit_delta(canonical, tp_size):
             assert isinstance(wrapper, LoRALinearSplitQKV)
             # Two GQA groups, each ordered Q0,Q1,K,V (two channels per head).
             group_scale = (
-                [1, 1, 1, 1, 0, 0, 0, 0] if canonical == "query_only" else [1, 1, 1, 1, 2, 2, 3, 3]
+                [1, 1, 1, 1, 0, 0, 0, 0]
+                if canonical in ("query_only", "gated_query")
+                else [1, 1, 1, 1, 2, 2, 3, 3]
             )
+            if transformer.attention_output_gate:
+                group_scale[4:4] = [0, 0, 0, 0]
             scale = x.new_tensor(group_scale * (2 // tp_size))
         else:
             scale = x.new_ones(16 // tp_size)
@@ -174,5 +181,76 @@ def test_parallel_qkv_adapter_matches_explicit_delta(canonical, tp_size):
         torch.testing.assert_close(output, baseline + delta)
         output.square().mean().backward()
         assert all(adapter.linear_out.weight.grad is not None for adapter in adapters)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("gather,runtime_gather", [(True, None), (False, True), (True, False)])
+@pytest.mark.parametrize("external_weight", [False, True], ids=["last_pp_stage", "embedding_stage"])
+def test_tied_output_adapter_matches_base_plus_one_delta(gather, runtime_gather, external_weight):
+    if Utils.world_size < 2:
+        pytest.skip("Requires two TP ranks")
+    Utils.initialize_model_parallel(2, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        cfg = TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=4,
+            tensor_model_parallel_size=2,
+            use_cpu_initialization=True,
+        )
+        model = nn.Module()
+        model.output_layer = ColumnParallelLinear(
+            8,
+            16,
+            config=cfg,
+            init_method=cfg.init_method,
+            bias=False,
+            gather_output=gather,
+            skip_weight_param_allocation=external_weight,
+            tp_group=groups.tp,
+        )
+        model.cuda()
+        base = torch.randn(8, 8, device="cuda") if external_weight else model.output_layer.weight
+        x = torch.randn(2, 1, 8, device="cuda", requires_grad=True)
+        expected_base = model.output_layer(x, weight=base, runtime_gather_output=runtime_gather)[
+            0
+        ].detach()
+        apply_lora(
+            model, LoRAConfig(target_modules=["output_layer"], dim=2, alpha=2), pg_collection=groups
+        )
+        model.cuda()
+        wrapper = model.output_layer
+        with torch.no_grad():
+            wrapper.adapter.linear_in.weight.fill_(0.125)
+            wrapper.adapter.linear_out.weight.fill_(0.25)
+        weight = base if external_weight else wrapper.weight
+        output = wrapper(x, weight=weight, runtime_gather_output=runtime_gather)[0]
+        expected_delta = x.sum(dim=-1, keepdim=True) * 0.0625
+        torch.testing.assert_close(output, expected_base + expected_delta)
+        output.sum().backward()
+        assert wrapper.adapter.linear_out.weight.grad.abs().sum() > 0
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("target", ["selected", "missing"])
+def test_pipeline_targets_are_checked_across_stages(target):
+    if Utils.world_size < 2:
+        pytest.skip("Requires two pipeline ranks")
+    Utils.initialize_model_parallel(1, 2)
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        name = "selected" if groups.pp.rank() == 0 else "other"
+        model = nn.ModuleDict({name: nn.Linear(4, 4).cuda()})
+        config = LoRAConfig(target_modules=[target], dim=2)
+        if target == "missing":
+            with pytest.raises(ValueError, match="No modules matched"):
+                apply_lora(model, config, pg_collection=groups)
+        else:
+            apply_lora(model, config, pg_collection=groups)
+            assert any(p.requires_grad for p in model.parameters()) == (groups.pp.rank() == 0)
     finally:
         Utils.destroy_model_parallel()

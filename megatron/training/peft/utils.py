@@ -2,6 +2,7 @@
 
 """Target matching, recompute, initialization, and checkpoint utilities for PEFT."""
 
+import os
 from fnmatch import fnmatchcase
 
 import torch
@@ -87,6 +88,24 @@ def prepare_lora_model(model, *, config):
 
 
 # ================= checkpoint utilities =================
+
+
+def adapter_checkpoint_exists(checkpoint, checkpointing_context):
+    """Check persistent and non-persistent resume sources, never the pretrained base."""
+    from megatron.training.checkpointing import (
+        _NON_PERSISTENT_CKPT_SUBDIR,
+        _get_non_persistent_iteration,
+        checkpoint_exists,
+    )
+
+    if checkpoint_exists(checkpoint.load):
+        return True
+    directory = checkpoint.non_persistent_global_ckpt_dir
+    if directory is None and checkpoint.load is not None:
+        directory = os.path.join(checkpoint.load, _NON_PERSISTENT_CKPT_SUBDIR)
+    if checkpoint.non_persistent_ckpt_type == "global" and directory is None:
+        return False
+    return _get_non_persistent_iteration(directory, checkpoint, checkpointing_context) != -1
 
 
 def checkpoint_kwargs(model, config):

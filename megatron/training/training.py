@@ -171,6 +171,7 @@ from megatron.training.logging.packed_sequence_stats import (
     update_packed_sequence_stats,
 )
 from megatron.training.models import ModelConfig, T5ModelConfig
+from megatron.training.peft.utils import adapter_checkpoint_exists
 from megatron.training.peft.utils import checkpoint_kwargs as peft_checkpoint_kwargs
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
@@ -2755,7 +2756,7 @@ def setup_model_and_optimizer(
     if (
         cfg.checkpoint.load is not None or cfg.checkpoint.pretrained_checkpoint is not None
     ) and not getattr(args, 'moe_use_upcycling', False) and (
-        peft_config is None or checkpoint_exists(cfg.checkpoint.load)
+        peft_config is None or adapter_checkpoint_exists(cfg.checkpoint, checkpointing_context)
     ):
         one_logger and one_logger.log_metrics(
             {'load_checkpoint_start_time': one_logger_utils.get_timestamp_in_ms()}
@@ -2771,6 +2772,11 @@ def setup_model_and_optimizer(
                 checkpointing_context=checkpointing_context,
                 restore_training_state=True,
                 record_finetune=True,
+                # The pre-wrap hook already loaded the base. Resume only adapter state,
+                # including non-persistent checkpoints before the first persistent save.
+                pretrained_checkpoint=(
+                    None if peft_config is not None else cfg.checkpoint.pretrained_checkpoint
+                ),
                 skip_load_to_model_and_opt=HAVE_FSDP2
                 and isinstance(cfg.ddp, TorchFullyShardedDataParallelConfig)
                 and cfg.checkpoint.ckpt_format == "torch_dist",

@@ -21,9 +21,9 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from megatron.core.tensor_parallel import ColumnParallelLinear
+from megatron.core.tensor_parallel.mappings import gather_from_tensor_model_parallel_region
 from megatron.core.utils import make_sharded_tensor_for_checkpoint
-
-from .adapters import ParallelLinearAdapter
 
 if TYPE_CHECKING:
     from megatron.core.dist_checkpointing.mapping import ShardedStateDict
@@ -63,44 +63,6 @@ def _plain_module_sharded_state_dict(
             dp_cp_group=pg_collection.dp_cp,
         )
     return sharded_state_dict
-
-
-def _compute_mamba_dim_info(wrapped_module: nn.Module) -> Dict[str, int]:
-    """Compute Mamba dimension information from a wrapped module's config.
-
-    This follows the same logic as mamba_mixer.py to derive local tensor parallel
-    dimensions from the TransformerConfig.
-
-    Args:
-        wrapped_module: The wrapped module (typically a linear projection in a Mamba layer).
-
-    Returns:
-        Dictionary containing d_inner_local_tp, ngroups_local_tp, d_state, and nheads_local_tp.
-    """
-    config = wrapped_module.config
-
-    # Get base dimensions from config
-    d_state = config.mamba_state_dim
-    headdim = config.mamba_head_dim
-    ngroups = config.mamba_num_groups
-
-    # Compute nheads and d_inner
-    if config.mamba_num_heads is not None:
-        nheads = config.mamba_num_heads
-        d_inner = nheads * headdim
-    else:
-        d_inner = wrapped_module.d_inner
-        nheads = d_inner // headdim
-
-    # Get tensor parallel size and compute local dimensions
-    tp_size = wrapped_module.tp_size
-
-    return {
-        "d_inner_local_tp": d_inner // tp_size,
-        "ngroups_local_tp": ngroups // tp_size,
-        "d_state": d_state,
-        "nheads_local_tp": nheads // tp_size,
-    }
 
 
 class AdapterWrapper(nn.Module):
@@ -232,6 +194,17 @@ class AdapterWrapper(nn.Module):
         parameter = next(adapter.parameters())
         return adapter(x.to(dtype=parameter.dtype), *args, **kwargs).to(dtype=x.dtype)
 
+    def gather_adapter_output(self, output: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        """Match a column-parallel base's static or runtime output gathering."""
+        if isinstance(self.to_wrap, ColumnParallelLinear):
+            runtime_gather = kwargs.get("runtime_gather_output", args[1] if len(args) > 1 else None)
+            gather = self.to_wrap.gather_output if runtime_gather is None else runtime_gather
+            if gather:
+                output = gather_from_tensor_model_parallel_region(
+                    output, group=self.to_wrap.tp_group
+                )
+        return output
+
     def state_dict(
         self,
         destination: Optional[Dict[str, Any]] = None,
@@ -284,15 +257,6 @@ class AdapterWrapper(nn.Module):
         Returns:
             The combined sharded state dictionary.
         """
-        adapter_sharded_state_dict_kwargs = {}
-        if (
-            isinstance(self.adapter, ParallelLinearAdapter)
-            and "mixer.in_proj" in self.adapter.base_linear_name
-        ):
-            adapter_sharded_state_dict_kwargs["mamba_dim_info"] = _compute_mamba_dim_info(
-                self.to_wrap
-            )
-
         sharded_state_dict = {}
         # The wrapped module may be a plain nn.Linear (simple, non-parallel path) that
         # does not implement distributed sharding. Fall back to wrapping each parameter
@@ -312,12 +276,7 @@ class AdapterWrapper(nn.Module):
         # the plain-adapter case so the trained LoRA matrices are not dropped.
         if hasattr(self.adapter, "sharded_state_dict"):
             sharded_state_dict.update(
-                self.adapter.sharded_state_dict(
-                    f"{prefix}adapter.",
-                    sharded_offsets,
-                    metadata,
-                    **adapter_sharded_state_dict_kwargs,
-                )
+                self.adapter.sharded_state_dict(f"{prefix}adapter.", sharded_offsets, metadata)
             )
         else:
             sharded_state_dict.update(

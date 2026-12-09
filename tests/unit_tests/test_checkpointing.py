@@ -57,6 +57,7 @@ from megatron.training.models import (
     MimoBuildConfig,
     T5ModelConfig,
 )
+from megatron.training.peft.utils import adapter_checkpoint_exists
 from megatron.training.state import TrainState
 from megatron.training.utils.checkpoint_utils import (
     get_checkpoint_run_config_filename,
@@ -1287,17 +1288,18 @@ def test_disabled_rng_is_not_collected_on_save_or_load(
         assert iteration == 3
 
 
+@pytest.mark.parametrize("non_persistent", [False, True])
 def test_adapter_only_save_and_resume(
-    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config
+    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config, non_persistent
 ):
     """With an adapter filter, a save keeps only the adapter weights and a resume restores only
     those, leaving the rest of the model untouched."""
     args = create_ckpt_load_args
     args.padded_vocab_size = None
     run_config.tokenizer.padded_vocab_size = 128
-    args.ckpt_format = "torch"
+    args.ckpt_format = "torch_dist" if non_persistent else "torch"
     args.use_distributed_optimizer = True
-    args.use_dist_ckpt = False
+    args.use_dist_ckpt = non_persistent
     args.fp16 = False
     args.bf16 = False
 
@@ -1320,11 +1322,21 @@ def test_adapter_only_save_and_resume(
         opt_param_scheduler = MockState({"opt_param_scheduler": "scheduler_state"})
 
         sync_checkpoint_config(args)
+        if non_persistent:
+            run_config.checkpoint.non_persistent_ckpt_type = "global"
         save_checkpoint(
-            123, [model], optimizer, opt_param_scheduler, 456, adapter_key_filter=is_adapter
+            123,
+            [model],
+            optimizer,
+            opt_param_scheduler,
+            456,
+            adapter_key_filter=is_adapter,
+            non_persistent_ckpt=non_persistent,
         )
 
-        sync_checkpoint_config(args)
+        assert adapter_checkpoint_exists(run_config.checkpoint, {})
+        if non_persistent:
+            assert not checkpointing.checkpoint_exists(args.load)
         saved, _, _, _ = _load_base_checkpoint(args.save, args, rank0=True)
         assert set(saved["model"]) == {"l.bias"}
 
@@ -1333,13 +1345,16 @@ def test_adapter_only_save_and_resume(
         with torch.no_grad():
             new_model.l.weight.zero_()
             new_model.l.bias.zero_()
-        sync_checkpoint_config(args)
+        # PEFT already loaded the base before creating adapters. Do not fall back to it
+        # when only a non-persistent adapter checkpoint exists.
+        run_config.checkpoint.pretrained_checkpoint = str(ckpt_dir / "unused_base")
         loaded_iter, loaded_flops = load_checkpoint(
             [new_model],
             MockState({"optimizer": "dummy1"}),
             MockState({"opt_param_scheduler": "dummy2"}),
             strict=True,
             adapter_key_filter=is_adapter,
+            pretrained_checkpoint=None,
         )
 
         assert (loaded_iter, loaded_flops) == (123, 456)

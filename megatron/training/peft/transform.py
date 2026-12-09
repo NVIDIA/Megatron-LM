@@ -156,8 +156,8 @@ def _wrap(module, path, components, config, pg_collection):
     return LoRALinear(module, make(attrs.out_features))
 
 
-def _set_gdn_in_proj_splits(chunk):
-    """Give each GDN-family in_proj adapter its layer's output sections.
+def _set_in_proj_splits(chunk):
+    """Give each Mamba/GDN in_proj adapter its owning layer's output sections.
 
     GatedDeltaNet, GatedDeltaNet2 and KimiDeltaAttention list their in_proj output sections
     (sizes on this TP rank) and names. ``ParallelLinearAdapter.sharded_state_dict`` uses them
@@ -167,12 +167,24 @@ def _set_gdn_in_proj_splits(chunk):
         sections = getattr(module, "in_proj_split_sections", None)
         names = getattr(module, "in_proj_split_names", None)
         adapter = getattr(getattr(module, "in_proj", None), "adapter", None)
+        if sections is None and all(
+            hasattr(module, name)
+            for name in ("d_inner_local_tp", "ngroups_local_tp", "d_state", "nheads_local_tp")
+        ):
+            sections = (
+                module.d_inner_local_tp,
+                module.d_inner_local_tp,
+                module.ngroups_local_tp * module.d_state,
+                module.ngroups_local_tp * module.d_state,
+                module.nheads_local_tp,
+            )
+            names = ("z", "x", "B", "C", "dt")
         if (
             sections is not None
             and names is not None
             and isinstance(adapter, ParallelLinearAdapter)
         ):
-            adapter.gdn_in_proj_split = (tuple(sections), tuple(names))
+            adapter.in_proj_split = (tuple(sections), tuple(names))
 
 
 def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
@@ -208,17 +220,19 @@ def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
                     visit(module, path)
 
         visit(chunk)
-        _set_gdn_in_proj_splits(chunk)
+        _set_in_proj_splits(chunk)
         chunk.train(training)
         if not training:
             chunk.requires_grad_(False)
-    # Pipeline stages need not contain every selected projection. Report absent targets
-    # across the full model separately; never reject a valid stage with no local adapters.
-    if not matched and (
-        pg_collection is None
-        or getattr(pg_collection, "pp", None) is None
-        or pg_collection.pp.size() == 1
-    ):
+    # A valid pipeline stage may have no local adapters, but the whole model must match.
+    has_match = bool(matched)
+    pp_group = getattr(pg_collection, "pp", None)
+    if pp_group is not None and pp_group.size() > 1:
+        device = "cuda" if torch.distributed.get_backend(pp_group) == "nccl" else "cpu"
+        found = torch.tensor(int(has_match), device=device)
+        torch.distributed.all_reduce(found, op=torch.distributed.ReduceOp.MAX, group=pp_group)
+        has_match = bool(found.item())
+    if not has_match:
         raise ValueError(f"No modules matched LoRA targets {config.target_modules}")
     if enable_expert_parallel_grad_sync_in_finalize(chunks):
         transformers = {id(chunk.config): chunk.config for chunk in chunks}

@@ -26,7 +26,6 @@ from torch import nn
 
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 
-from .merge import LoRAMerge
 from .wrappers import AdapterWrapper
 
 
@@ -40,28 +39,8 @@ class LoRALinear(AdapterWrapper):
 
     @property
     def weight(self) -> torch.Tensor:
-        """Return the effective base weight, including the LoRA delta when enabled."""
-        base_weight = self.to_wrap.weight
-        if not self._adapter_enabled:
-            return base_weight
-
-        linear_in_weight = self.adapter.linear_in.weight
-        linear_out_weight = self.adapter.linear_out.weight
-
-        merged_weight = LoRAMerge().merge(
-            base_weight,
-            linear_out_weight,
-            linear_in_weight,
-            self.adapter.alpha,
-            self.adapter.dim,
-            tp_group=getattr(self.adapter, "tp_group", None),
-        )
-        if merged_weight.shape != base_weight.shape:
-            raise RuntimeError(
-                "LoRA effective weight shape mismatch: "
-                f"base={tuple(base_weight.shape)}, merged={tuple(merged_weight.shape)}"
-            )
-        return merged_weight.to(device=base_weight.device, dtype=base_weight.dtype)
+        """Expose the base weight for tied heads; forward adds the adapter exactly once."""
+        return self.to_wrap.weight
 
     @property
     def bias(self) -> torch.Tensor | None:
@@ -92,6 +71,7 @@ class LoRALinear(AdapterWrapper):
         adapter_output = self.adapter_forward(
             self.adapter, layernorm_output.contiguous(), *args, **kwargs
         )
+        adapter_output = self.gather_adapter_output(adapter_output, *args, **kwargs)
         adapter_output = adapter_output.reshape(combined_output.shape)
         combined_output.add_(adapter_output)
         if not self._base_returns_tuple:
@@ -202,7 +182,11 @@ class LoRALinearSplitQKV(AdapterWrapper):
             q_group = query[:, i * heads_per_group : (i + 1) * heads_per_group, :]
             k_group = key[:, i : i + 1, :]
             v_group = value[:, i : i + 1, :]
-            qkv_chunks.extend([q_group, k_group, v_group])
+            qkv_chunks.append(q_group)
+            if config.attention_output_gate:
+                # Core packs each group as Q, gate, K, V. Canonical LoRA leaves gates unchanged.
+                qkv_chunks.append(torch.zeros_like(q_group))
+            qkv_chunks.extend([k_group, v_group])
 
         qkv = torch.cat(qkv_chunks, dim=1)
         return qkv.reshape(*leading_shape, -1)
@@ -231,7 +215,8 @@ class LoRALinearSplitQKV(AdapterWrapper):
         )
 
         if key is None and value is None:
-            kv_size = (linear_output.size(-1) - query.size(-1)) // 2
+            config = self.to_wrap.config
+            kv_size = query.size(-1) * config.num_query_groups // config.num_attention_heads
             key = value = query.new_zeros(*query.shape[:-1], kv_size)
         elif key is None:
             key = torch.zeros_like(value)
@@ -239,10 +224,12 @@ class LoRALinearSplitQKV(AdapterWrapper):
             value = torch.zeros_like(key)
 
         if query is None:
-            query_size = linear_output.size(-1) - 2 * key.size(-1)
+            config = self.to_wrap.config
+            query_size = key.size(-1) * config.num_attention_heads // config.num_query_groups
             query = key.new_zeros(*key.shape[:-1], query_size)
 
         adapter_output = self._interleave_qkv(query, key, value)
+        adapter_output = self.gather_adapter_output(adapter_output, *args, **kwargs)
 
         return linear_output + adapter_output, bias
 
@@ -278,4 +265,5 @@ class LoRALinearSplitFC1UpGate(AdapterWrapper):
         if adapter_output_up is None:
             adapter_output_up = torch.zeros_like(adapter_output_gate)
         adapter_output = torch.cat([adapter_output_gate, adapter_output_up], dim=-1)
+        adapter_output = self.gather_adapter_output(adapter_output, *args, **kwargs)
         return linear_output + adapter_output, bias
