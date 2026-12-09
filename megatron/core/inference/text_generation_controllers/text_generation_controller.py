@@ -864,7 +864,6 @@ class TextGenerationController(MTPControllerMixin):
 
         # Remove Float16Module wrapper if it exists
         unwrapped_model = unwrap_model(self.inference_wrapped_model.model)
-        model_config = get_model_config(unwrapped_model)
         set_moe_metadata_sync(unwrapped_model)
 
         # Initialize attention state and optionally publish CPU bookkeeping to GPU.
@@ -903,12 +902,9 @@ class TextGenerationController(MTPControllerMixin):
                 "moe_pad_experts_for_cuda_graph_inference cannot be True when "
                 "transformer_impl is 'inference_optimized'"
             )
-        if moe_pad_experts_for_cuda_graph_inference:
-            if context.using_cuda_graph_this_step():
-                capacity_factor = model_config.num_moe_experts / model_config.moe_router_topk
-                set_decode_expert_padding(unwrapped_model, True, capacity_factor=capacity_factor)
-            else:
-                set_decode_expert_padding(unwrapped_model, False)
+        self._set_expert_padding_for_graph_decision(
+            context.using_cuda_graph_this_step(), unwrapped_model
+        )
 
         if nccl_all_reduce_for_prefill and symmetric_ar_type is not None:
             if context.is_decode_only():
@@ -1790,6 +1786,28 @@ class TextGenerationController(MTPControllerMixin):
 
         self._run_dummy_serial_mtp_forward()
 
+    def _set_expert_padding_for_graph_decision(self, graphed: bool, unwrapped_model=None) -> None:
+        """Turn MoE expert padding on for a CUDA-graphed step and off for an eager one.
+
+        The graphs were captured with drop-and-pad on. The choice also changes the MoE
+        collectives (a dropless dispatcher gathers per-expert token counts, a padded one does
+        not), so every EP rank must take it from the same EP-synced graph decision.
+
+        Args:
+            graphed (bool): Whether the step the MoE passes belong to uses CUDA graphs.
+            unwrapped_model: The model whose MoE layers to update (default: this controller's).
+        """
+        if not self.model_config.moe_pad_experts_for_cuda_graph_inference:
+            return
+        if unwrapped_model is None:
+            unwrapped_model = self._unwrapped_model
+        if graphed:
+            model_config = get_model_config(unwrapped_model)
+            capacity_factor = model_config.num_moe_experts / model_config.moe_router_topk
+            set_decode_expert_padding(unwrapped_model, True, capacity_factor=capacity_factor)
+        else:
+            set_decode_expert_padding(unwrapped_model, False)
+
     def _run_dummy_async_sched_mtp(self) -> None:
         """Run the MTP half of an async-scheduling dummy step.
 
@@ -1802,12 +1820,15 @@ class TextGenerationController(MTPControllerMixin):
         host sync never issues the MoE collectives a peer's MTP pass is waiting on. Dummy and
         primer steps therefore run their MTP mirror before their context initialization too,
         with the graph decision of the previous initialization, as the real ranks' MTP does.
-        """
-        context = self.inference_wrapped_model.inference_context
-        if self.model_config.moe_pad_experts_for_cuda_graph_inference:
-            if not context.using_cuda_graph_this_step():
-                set_decode_expert_padding(self._unwrapped_model, False)
 
+        That decision is `_mtp_resolved_padded_count` (None iff the previous step was eager),
+        which also sizes the mirror. It sets the MoE expert padding too, as the previous
+        initialization did on every rank. The context's own graph flag cannot be used: an idle
+        rank's previous dummy step reset it, so it reads eager after a graphed step.
+        """
+        self._set_expert_padding_for_graph_decision(
+            getattr(self, "_mtp_resolved_padded_count", None) is not None
+        )
         self._run_dummy_serial_mtp_forward()
 
     @torch.inference_mode()
@@ -2913,7 +2934,7 @@ class TextGenerationController(MTPControllerMixin):
         # (see `_run_dummy_async_sched_mtp`).
         with torch.inference_mode():
             if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
-                self._run_dummy_serial_mtp_forward()
+                self._run_dummy_async_sched_mtp()
             input_ids_gpu_view, position_ids_gpu_view, bookkeeping_done_event = (
                 self._dynamic_step_context_init(record_bookkeeping_done_event=True)
             )
