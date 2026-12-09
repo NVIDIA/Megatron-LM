@@ -10,10 +10,14 @@
 ## Test observable behavior, not implementation
 
 - Drive the public API (`fully_shard`, the optimizer, the training loop) and
-  assert on what a user can observe: per-step losses and final weights compared
-  against a non-sharded or otherwise-equivalent baseline, peak memory
-  (`torch.cuda.max_memory_allocated`), and a profiler trace showing that
-  communication overlaps compute (see `profiler_utils.py`).
+  assert on what a user can observe. Examples:
+  - Per-step losses and final weights compared against a non-sharded or
+    otherwise-equivalent baseline:
+    `test_gradient_accumulation.py::test_grad_comm_dtype_losses_match_baseline`.
+  - Peak memory (`torch.cuda.max_memory_allocated`):
+    `test_memory.py::test_fully_shard_reduces_peak_training_memory`.
+  - A profiler trace showing that communication overlaps compute (helpers in
+    `profiler_utils.py`): `test_overlap.py::test_overlaps_communication_and_compute`.
 - Do not call or assert on internals: no `_underscore` names, no internal
   buffers, streams, hooks, or call order. A refactor that keeps behavior must
   not break a test.
