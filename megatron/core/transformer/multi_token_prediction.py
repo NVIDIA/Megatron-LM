@@ -2200,6 +2200,12 @@ class MultiTokenPredictionLayer(MegatronModule):
             Tensor: MTP hidden states [N, B, H].
         """
         decoder_input = embedding(input_ids=next_token_ids, position_ids=position_ids)
+        # As in the training forward: an embedding built without SP scatter (multimodal LMs)
+        # returns all N rows while hidden_states arrive sequence-parallel sharded.
+        if self.config.sequence_parallel and not getattr(
+            embedding, "scatter_to_sequence_parallel", True
+        ):
+            decoder_input = scatter_to_sequence_parallel_region(decoder_input, group=self.tp_group)
         hidden_states = make_viewless_tensor(
             inp=hidden_states, requires_grad=False, keep_graph=False
         )
