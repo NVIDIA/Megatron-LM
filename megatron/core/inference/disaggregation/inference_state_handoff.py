@@ -381,7 +381,6 @@ class InferenceStateHandoffMixin:
             layer_start=layer_start,
             layer_end=layer_end,
         )
-        kv_meta = self._kv_transfer_agent.export_meta()
 
         # DSA index keys share the KV block IDs. They are one TP-replicated head, so the
         # KV reshard planner reads each decode rank's keys from one prefill replica. Like the
@@ -407,11 +406,6 @@ class InferenceStateHandoffMixin:
                 layer_start=layer_start,
                 layer_end=layer_end,
             )
-            self._dsa_local_meta = self._dsa_transfer_agent.export_meta()
-            self._dsa_local_meta["index_key_dtype"] = getattr(
-                self.context, "dsa_indexer_key_dtype", "bf16"
-            )
-            kv_meta["dsa"] = self._dsa_local_meta
 
         # Both roles transfer directly between live recurrent-state slots. Prefill
         # detaches its source slot until decode acknowledges transfer completion.
@@ -491,6 +485,17 @@ class InferenceStateHandoffMixin:
             }
         else:
             ssm_peer_metas = {}
+
+        # The state buffers share one NIXL agent, and each descriptor carries a snapshot of
+        # that agent's registrations. A peer loads the agent once, from whichever descriptor
+        # it reads first, so export the KV and DSA descriptors after the last registration.
+        kv_meta = self._kv_transfer_agent.export_meta()
+        if self.context.cache_dsa_indexer_keys:
+            self._dsa_local_meta = self._dsa_transfer_agent.export_meta()
+            self._dsa_local_meta["index_key_dtype"] = getattr(
+                self.context, "dsa_indexer_key_dtype", "bf16"
+            )
+            kv_meta["dsa"] = self._dsa_local_meta
 
         # Transport descriptors do not change between requests. Collect each
         # stage's TP descriptors once and reuse them for every handoff.

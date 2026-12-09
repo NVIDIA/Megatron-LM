@@ -3,6 +3,7 @@
 """Cache ownership and capacity tests for disaggregated state handoff."""
 
 import asyncio
+import base64
 from collections import deque
 from functools import partial
 from types import SimpleNamespace
@@ -585,6 +586,76 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache(
     assert _Backend.instances[2].kwargs["memory_buffer"] is engine.context.mamba_ssm_states
     assert [backend.kwargs["expected_num_blocks"] for backend in _Backend.instances[1:]] == [9, 9]
     assert_ssm_layouts()
+
+
+def test_setup_exports_nixl_metadata_covering_every_registered_buffer(monkeypatch):
+    """The KV, DSA index-key and SSM buffers share one NIXL agent. A peer loads that agent
+    once, from whichever descriptor it reads first, so every descriptor must carry the
+    agent metadata of all four registrations."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    class FakeAgent:
+        def __init__(self, name, config):
+            self.registrations = []
+
+        def get_agent_metadata(self):
+            return f"registrations={len(self.registrations)}".encode()
+
+        def register_memory(self, tensor):
+            self.registrations.append(tensor)
+            return len(self.registrations)
+
+    monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
+    monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
+
+    engine = object.__new__(InferenceStateHandoffMixin)
+    engine._initialize_disaggregation_state()
+    engine.context = SimpleNamespace(
+        config=SimpleNamespace(kv_transport_backend="nixl", cuda_graph_all_prefills=False),
+        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
+        moe_enable_routing_replay=False,
+        cache_dsa_indexer_keys=True,
+        # [L, blocks, tokens, index-key dim]
+        dsa_memory_buffer=torch.zeros(1, 8, 4, 3),
+        num_speculative_tokens=0,
+        kv_block_allocator=SimpleNamespace(
+            enable_prefix_caching=True, enable_handoff_pinning=False, pool_size=8
+        ),
+        memory_buffer=torch.zeros(2, 1, 8, 4, 1, 1),
+        is_hybrid_model=True,
+        num_attention_layers=1,
+        num_mamba_layers=1,
+        num_attention_heads_per_partition=1,
+        hidden_size_per_attention_head=1,
+        block_size_tokens=4,
+        max_requests=8,
+        mamba_slot_allocator=object(),
+        mamba_conv_states=torch.zeros(1, 9, 18, 3),
+        mamba_ssm_states=torch.zeros(1, 9, 2, 4, 5),
+    )
+    model_config = SimpleNamespace(
+        num_query_groups=1, num_attention_heads=1, mamba_num_heads=2, mamba_num_groups=1
+    )
+    engine.controller = SimpleNamespace(
+        inference_wrapped_model=SimpleNamespace(model=SimpleNamespace(config=model_config))
+    )
+    engine.pg_collection = SimpleNamespace(tp=None, pp=None, mp=None)
+
+    handoff_module = "megatron.core.inference.disaggregation.inference_state_handoff"
+    with (
+        mock.patch(f"{handoff_module}.get_pg_size", return_value=1),
+        mock.patch(f"{handoff_module}.get_pg_rank", return_value=0),
+    ):
+        engine.setup_kv_transfer("prefill")
+
+    kv_meta = engine._pp_kv_peer_metas[0]
+    descriptors = [kv_meta, kv_meta["dsa"], *engine._pp_ssm_peer_metas[0].values()]
+    assert len(descriptors) == 4
+    assert {meta["agent_name"] for meta in descriptors} == {kv_meta["agent_name"]}
+    assert {base64.b64decode(meta["agent_metadata_b64"]) for meta in descriptors} == {
+        b"registrations=4"
+    }
 
 
 def test_setup_counts_no_kv_layer_for_a_stage_with_only_a_placeholder_plane():
