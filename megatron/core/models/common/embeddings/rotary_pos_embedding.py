@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Mapping
 from typing import TYPE_CHECKING, ClassVar, List, Optional
 
 if TYPE_CHECKING:
@@ -41,12 +41,14 @@ __all__ = ['RotaryEmbedding', 'MultimodalRotaryEmbedding']
 @dataclass(frozen=True)
 class _RotarySpec:
     cls: type[RotaryEmbedding]
-    dim: int
-    rotary_interleaved: bool
-    seq_len_interpolation_factor: float | None
-    rotary_base: float
-    rope_scaling: bool
-    rope_scaling_factor: float | None
+    params: tuple[tuple[str, Hashable], ...]
+
+    @classmethod
+    def from_params(
+        cls, owner_cls: type[RotaryEmbedding], params: Mapping[str, Hashable]
+    ) -> _RotarySpec:
+        """Build an immutable, order-independent cache spec from config parameters."""
+        return cls(owner_cls, tuple(sorted(params.items())))
 
 
 @dataclass(frozen=True)
@@ -140,18 +142,20 @@ class RotaryEmbedding(nn.Module):
         self._track_inv_freq()
         if type(self) is RotaryEmbedding:
             self._register_cache_spec(
-                _RotarySpec(
-                    cls=RotaryEmbedding,
-                    dim=dim,
-                    rotary_interleaved=bool(rotary_interleaved),
-                    seq_len_interpolation_factor=(
-                        None
-                        if seq_len_interpolation_factor is None
-                        else float(seq_len_interpolation_factor)
-                    ),
-                    rotary_base=float(rotary_base),
-                    rope_scaling=bool(rope_scaling),
-                    rope_scaling_factor=float(rope_scaling_factor) if rope_scaling else None,
+                _RotarySpec.from_params(
+                    RotaryEmbedding,
+                    {
+                        "dim": dim,
+                        "rotary_interleaved": bool(rotary_interleaved),
+                        "seq_len_interpolation_factor": (
+                            None
+                            if seq_len_interpolation_factor is None
+                            else float(seq_len_interpolation_factor)
+                        ),
+                        "rotary_base": float(rotary_base),
+                        "rope_scaling": bool(rope_scaling),
+                        "rope_scaling_factor": float(rope_scaling_factor) if rope_scaling else None,
+                    },
                 )
             )
 

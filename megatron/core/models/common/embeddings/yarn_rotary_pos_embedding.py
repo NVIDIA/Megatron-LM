@@ -6,7 +6,6 @@ import logging
 import math
 from collections import OrderedDict
 from collections.abc import Hashable
-from dataclasses import dataclass
 from functools import lru_cache
 from typing import ClassVar, Optional
 from weakref import ReferenceType, ref
@@ -18,26 +17,12 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import (
     RotaryEmbedding,
     _CosSinCacheKey,
     _RotaryCacheKey,
+    _RotarySpec,
 )
 from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import internal_api
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class _YarnRotarySpec:
-    cls: type[YarnRotaryEmbedding]
-    dim: int
-    rotary_interleaved: bool
-    rotary_base: float
-    scaling_factor: float
-    original_max_position_embeddings: int
-    beta_fast: float
-    beta_slow: float
-    mscale: float | None
-    mscale_all_dim: float | None
-    correction_range_round_to_int: bool
 
 
 class YarnRotaryEmbedding(RotaryEmbedding):
@@ -129,18 +114,20 @@ class YarnRotaryEmbedding(RotaryEmbedding):
         self._track_yarn_inv_freqs()
         if type(self) is YarnRotaryEmbedding:
             self._register_cache_spec(
-                _YarnRotarySpec(
-                    cls=YarnRotaryEmbedding,
-                    dim=int(self.dim),
-                    rotary_interleaved=bool(rotary_interleaved),
-                    rotary_base=float(rotary_base),
-                    scaling_factor=float(scaling_factor),
-                    original_max_position_embeddings=int(original_max_position_embeddings),
-                    beta_fast=float(beta_fast),
-                    beta_slow=float(beta_slow),
-                    mscale=None if mscale is None else float(mscale),
-                    mscale_all_dim=None if mscale_all_dim is None else float(mscale_all_dim),
-                    correction_range_round_to_int=bool(correction_range_round_to_int),
+                _RotarySpec.from_params(
+                    YarnRotaryEmbedding,
+                    {
+                        "dim": int(self.dim),
+                        "rotary_interleaved": bool(rotary_interleaved),
+                        "rotary_base": float(rotary_base),
+                        "scaling_factor": float(scaling_factor),
+                        "original_max_position_embeddings": int(original_max_position_embeddings),
+                        "beta_fast": float(beta_fast),
+                        "beta_slow": float(beta_slow),
+                        "mscale": None if mscale is None else float(mscale),
+                        "mscale_all_dim": None if mscale_all_dim is None else float(mscale_all_dim),
+                        "correction_range_round_to_int": bool(correction_range_round_to_int),
+                    },
                 )
             )
 
