@@ -1,10 +1,12 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from megatron.core.activations import squared_relu
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -856,3 +858,96 @@ def test_dynamic_cp_rejects_unsupported_config(overrides, message):
             sequence_packing_scheduler="default_dynamic_cp",
             **overrides,
         )
+
+
+def _fuse_input_grad_warnings(**overrides) -> list[str]:
+    """Build a MoE config with moe_fuse_input_grad and return its moe_fuse_input_grad warnings."""
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        num_moe_experts=2,
+        moe_router_topk=2,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        moe_fuse_input_grad=True,
+    )
+    kwargs.update(overrides)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        TransformerConfig(**kwargs)
+    return [str(w.message) for w in caught if "moe_fuse_input_grad" in str(w.message)]
+
+
+_VIRTUAL_EXPERT_OVERRIDES = dict(
+    moe_virtual_expert_load_balance=True,
+    moe_router_dtype="fp32",
+    expert_model_parallel_size=2,
+    moe_token_dispatcher_type="flex",
+    moe_flex_dispatcher_backend="hybridep",
+    moe_grouped_gemm=True,
+    use_transformer_engine_op_fuser=True,
+    gradient_accumulation_fusion=True,
+    add_bias_linear=False,
+    activation_func=F.silu,
+    gated_linear_unit=True,
+)
+
+
+@pytest.mark.parametrize(
+    "overrides,reasons",
+    [
+        ({"moe_router_dtype": "fp32"}, ["moe_router_dtype='fp32'"]),
+        ({"moe_router_dtype": "fp64"}, ["moe_router_dtype='fp64'"]),
+        ({"moe_input_jitter_eps": 0.01}, ["moe_input_jitter_eps"]),
+        (_VIRTUAL_EXPERT_OVERRIDES, ["moe_router_dtype='fp32'", "moe_virtual_expert_load_balance"]),
+        (
+            {
+                "moe_router_dtype": "fp32",
+                "moe_shared_expert_intermediate_size": 256,
+                "moe_shared_expert_overlap": True,
+            },
+            ["moe_router_dtype='fp32'"],
+        ),
+    ],
+)
+def test_moe_fuse_input_grad_warns_when_it_saves_no_work(overrides, reasons):
+    messages = _fuse_input_grad_warnings(**overrides)
+    assert len(messages) == 1, messages
+    assert "saves no work" in messages[0]
+    for reason in reasons:
+        assert reason in messages[0]
+
+
+def test_moe_fuse_input_grad_warns_when_only_shared_expert_joins():
+    messages = _fuse_input_grad_warnings(
+        moe_router_dtype="fp32", moe_shared_expert_intermediate_size=256
+    )
+    assert len(messages) == 1, messages
+    assert "moe_router_dtype='fp32'" in messages[0]
+    assert "Only the shared-expert fc1" in messages[0]
+
+
+def test_moe_fuse_input_grad_warns_with_moe_router_cuda_graph():
+    messages = _fuse_input_grad_warnings(
+        cuda_graph_impl="transformer_engine", cuda_graph_modules=["moe_router"]
+    )
+    assert len(messages) == 1, messages
+    assert "has no effect" in messages[0]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"moe_shared_expert_intermediate_size": 256},
+        # The router runs in the input dtype, so it still joins.
+        {"bf16": False, "params_dtype": torch.float32, "moe_router_dtype": "fp32"},
+    ],
+)
+def test_moe_fuse_input_grad_does_not_warn_when_supported(overrides):
+    assert _fuse_input_grad_warnings(**overrides) == []
+
+
+def test_no_moe_fuse_input_grad_warning_when_option_is_off():
+    assert _fuse_input_grad_warnings(moe_fuse_input_grad=False, moe_router_dtype="fp32") == []

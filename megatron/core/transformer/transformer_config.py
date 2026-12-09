@@ -930,6 +930,16 @@ class TransformerConfig(ModelParallelConfig):
     GEMM epilogue. This removes up to two [tokens, hidden] elementwise adds per MoE layer in
     backward. The sum is rounded once in the epilogue instead of once per add, so the input
     gradient is not bitwise identical to the default path.
+
+    The router gating GEMM joins only when the router runs in the input dtype. That is,
+    moe_router_dtype is None, or moe_router_dtype is 'fp32' and params_dtype is fp32.
+    With moe_router_dtype 'fp64', or 'fp32' with bf16/fp16 parameters, it does not join.
+    It also does not join with moe_input_jitter_eps or moe_virtual_expert_load_balance,
+    because then the router input is a different tensor from the layer input.
+    The shared-expert fc1 joins only with shared experts and without
+    moe_shared_expert_overlap. A transformer_engine CUDA graph of moe_router turns the
+    option off. If neither GEMM can join, the option saves no work.
+    __post_init__ warns in these cases.
     """
 
     use_grouped_gemm_for_shared_expert: bool = False
@@ -1921,6 +1931,51 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "Sequence-parallel CP layout conversion requires an even "
                 f"tensor-parallel size, got {self.tensor_model_parallel_size}."
+            )
+
+    def _warn_if_moe_fuse_input_grad_inactive(self) -> None:
+        """Warn when parts of moe_fuse_input_grad cannot take effect. Do not raise."""
+        if (
+            self.cuda_graph_impl == "transformer_engine"
+            and CudaGraphModule.moe_router in self.cuda_graph_modules
+        ):
+            warnings.warn(
+                "moe_fuse_input_grad has no effect: a transformer_engine CUDA graph of "
+                "moe_router splits the MoE input consumers between graph and eager code."
+            )
+            return
+
+        # The router gating GEMM can add into the sum only if the router runs in the input
+        # dtype and receives the layer input tensor itself.
+        router_reasons = []
+        if self.moe_router_dtype == "fp64" or (
+            self.moe_router_dtype == "fp32" and self.params_dtype != torch.float32
+        ):
+            router_reasons.append(
+                f"moe_router_dtype='{self.moe_router_dtype}' differs from the input dtype"
+            )
+        if self.moe_input_jitter_eps is not None:
+            router_reasons.append("moe_input_jitter_eps is set")
+        if self.moe_virtual_expert_load_balance:
+            router_reasons.append("moe_virtual_expert_load_balance is set")
+        if not router_reasons:
+            return
+
+        reasons = "; ".join(router_reasons)
+        if (
+            self.moe_shared_expert_intermediate_size is not None
+            and not self.moe_shared_expert_overlap
+        ):
+            warnings.warn(
+                "moe_fuse_input_grad: the router gating GEMM does not add into the MoE input "
+                f"gradient sum ({reasons}). Only the shared-expert fc1 can add into it."
+            )
+        else:
+            warnings.warn(
+                "moe_fuse_input_grad saves no work: the router gating GEMM does not add into "
+                f"the MoE input gradient sum ({reasons}), and no shared-expert fc1 adds into "
+                "it (no shared experts, or moe_shared_expert_overlap is set). Change these "
+                "settings, or disable moe_fuse_input_grad."
             )
 
     def __post_init__(self):
@@ -4785,6 +4840,9 @@ class TransformerConfig(ModelParallelConfig):
             self.pipeline_model_parallel_size > 0
         ), f"Pipeline model parallel size must be larger than 0 \
             when enable --standalone-embedding-stage and --standalone-loss-stage"
+
+        if self.moe_fuse_input_grad:
+            self._warn_if_moe_fuse_input_grad_inactive()
 
         if (
             self.num_moe_experts is not None
