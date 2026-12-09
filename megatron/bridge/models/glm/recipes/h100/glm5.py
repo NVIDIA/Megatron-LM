@@ -102,6 +102,7 @@ def glm52_pretrain_416gpu_h100_bf16_config() -> PretrainConfigContainer:
     # another, so the first stage waits in a pipeline send or receive for far longer than the
     # 10-minute default. Bridge sizes this for compilation well above what it measured.
     cfg.dist.distributed_timeout_minutes = 240
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 

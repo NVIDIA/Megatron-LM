@@ -85,6 +85,7 @@ def glm52_pretrain_192gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.tokenizer.tokenizer_model = "zai-org/GLM-5.2"
     cfg.checkpoint.save_interval = 50
     cfg.checkpoint.load = None
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -141,6 +142,7 @@ def glm5_pretrain_192gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.tokenizer.tokenizer_model = "zai-org/GLM-5"
     cfg.checkpoint.save_interval = 50
     cfg.checkpoint.load = None
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -210,6 +212,7 @@ def glm52_proxy_pretrain_16gpu_gb200_bf16_config() -> PretrainConfigContainer:
     # write about 0.9 TB.
     cfg.checkpoint.save = None
     cfg.checkpoint.load = None
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
