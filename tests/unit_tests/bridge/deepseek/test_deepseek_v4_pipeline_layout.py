@@ -22,13 +22,13 @@ from unittest.mock import patch
 import pytest
 from transformers import DeepseekV4Config
 
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge import (
     DeepSeekV4Bridge,
     set_deepseek_v4_pipeline_model_parallel_layout,
 )
-from megatron.bridge.models.deepseek.deepseek_v4_config import DeepSeekV4ModelConfig
-from megatron.bridge.models.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepSeekV4ModelConfig
 from megatron.core.models.hybrid import hybrid_layer_allocation as allocation
 from megatron.core.models.hybrid.hybrid_model import (
     _get_hash_moe_layer_threshold,
