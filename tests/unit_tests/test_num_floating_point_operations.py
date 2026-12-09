@@ -21,12 +21,17 @@ import torch
 import megatron.training.training as training_module
 from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    dsa_attention_flops,
+    dsa_indexer_flops,
+)
 from megatron.core.transformer.transformer_config import MLATransformerConfig
-from megatron.training.logging.dsa_flops import dsa_indexer_flops, dsa_layer_flops
-from megatron.training.models import GPTModelConfig, HybridModelConfig
+from megatron.training.models import GPTModelConfig, HybridModelConfig, T5ModelConfig
 from megatron.training.training import (
+    accumulate_seqlen_stats,
     consume_seqlen_stats_in_iteration,
     num_floating_point_operations,
+    set_seqlen_stats_in_iteration,
     update_seqlen_stats_from_cu_seqlens,
 )
 
@@ -35,6 +40,8 @@ def _reset_seqlen_accumulator():
     """Tear down the per-iteration accumulator between tests."""
     training_module._seqlen_stats_in_iteration = None
     training_module._seqlen_stats_active = False
+    training_module._seqlen_stats_are_global = False
+    training_module._seqlen_stats_recording_enabled = True
 
 
 def _make_gpt_config(
@@ -86,6 +93,21 @@ def _make_hybrid_config(*, num_layers=4, hidden_size=512, num_attention_heads=8,
 
 class TestBSHDBackwardCompat:
     """For unpacked BSHD, the new optional arg must not change the result."""
+
+    @pytest.mark.parametrize("decoder_length,expected_length", [(None, 32), (16, 16)])
+    def test_t5_preserves_decoder_length_estimate(self, decoder_length, expected_length):
+        reference = _make_gpt_config()
+        model = T5ModelConfig(
+            transformer=reference.transformer,
+            seq_length=reference.seq_length,
+            vocab_size=reference.vocab_size,
+            encoder_num_layers=4,
+            encoder_seq_length=32,
+            decoder_seq_length=decoder_length,
+        )
+        assert num_floating_point_operations(model, 2, sequence_length=32) == (
+            num_floating_point_operations(reference, 2, sequence_length=expected_length)
+        )
 
     def test_default_matches_explicit_bshd(self):
         args = _make_gpt_config()
@@ -536,13 +558,283 @@ class TestAccumulator:
         assert training_module._seqlen_stats_in_iteration.tolist() == [0.0, 0.0]
 
 
+class _FakeChunk:
+    """Stand-in for one virtual model chunk. Only ``vp_stage`` matters here."""
+
+    def __init__(self, vp_stage) -> None:
+        self.vp_stage = vp_stage
+
+
+class _FakeModuleWrapper:
+    """Stand-in for DDP / Float16Module: exposes the chunk through ``.module``.
+
+    ``get_attr_wrapped_model`` walks this chain, so the gate must find
+    ``vp_stage`` on the wrapped chunk exactly as it does in production.
+    """
+
+    def __init__(self, module) -> None:
+        self.module = module
+
+
+class _ChunkWithoutVpStage:
+    """A model class that defines no ``vp_stage`` and has no ``.module``.
+
+    ``MimoModel`` is the in-tree example; it only acquires a ``vp_stage`` when
+    ``Float16Module`` wraps it, which happens for fp16/bf16 runs only. The gate
+    must degrade to "not interleaved" instead of raising.
+    """
+
+
+def _make_unguarded_forward_step(cu_seqlens, seen=None):
+    """Build a user ``forward_step`` that records UNCONDITIONALLY.
+
+    This matches ``pretrain_gpt.py``: no ``vp_stage`` or ``model.training``
+    guard at the call site. The signature matches every shape the schedules
+    use -- ``(data_iterator, model)``,
+    ``(data_iterator, model, checkpoint_activations_microbatch)`` and
+    ``(data_iterator, model, return_schedule_plan=True)``.
+    """
+
+    def forward_step(data_iterator, model, *args, **kwargs):
+        if seen is not None:
+            seen.append((model, args, kwargs))
+        update_seqlen_stats_from_cu_seqlens(cu_seqlens)
+        return "output_tensor", "loss_func"
+
+    return forward_step
+
+
+def _record_like_forward_step(cu_seqlens, vp_stage, wrap=True):
+    """Drive the REAL gate over an unguarded user ``forward_step``.
+
+    This exercises the shipped mechanism rather than a copy of it:
+    ``train_step`` wraps the user callable with
+    ``_gate_seqlen_stats_by_vp_stage``, and the schedule then invokes it once
+    per (micro-batch, model chunk) with a SINGLE chunk as the second positional
+    argument. ``wrap=False`` reproduces the un-gated legacy behaviour.
+    """
+    forward_step = _make_unguarded_forward_step(cu_seqlens)
+    if wrap:
+        forward_step = training_module._gate_seqlen_stats_by_vp_stage(forward_step)
+    return forward_step(iter([]), _FakeModuleWrapper(_FakeChunk(vp_stage)))
+
+
+class TestAccumulatorVirtualPipeline:
+    """Interleaved (virtual) pipeline parallelism and evaluation must not inflate stats.
+
+    With ``virtual_pipeline_model_parallel_size = V``, the schedule calls the
+    user ``forward_step`` once per (micro-batch, model chunk) and every chunk
+    observes an identical micro-batch through its own data iterator. The
+    whole-model FLOPs formula already covers all layers, so only the primary
+    chunk may contribute -- otherwise reported FLOPs inflate by exactly ``V``.
+    The gate lives in ``megatron/training/training.py``: ``train_step`` wraps
+    ``forward_step_func`` with ``_gate_seqlen_stats_by_vp_stage`` and
+    ``evaluate`` suspends recording via ``_suspend_seqlen_stats_recording``.
+    """
+
+    def setup_method(self):
+        _reset_seqlen_accumulator()
+
+    def teardown_method(self):
+        _reset_seqlen_accumulator()
+
+    def test_only_virtual_stage_zero_records(self):
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+        # Simulate VPP=4: the same micro-batch is seen by four model chunks.
+        for vp_stage in range(4):
+            _record_like_forward_step(cu, vp_stage)
+        total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+        # Counted once, not four times.
+        assert total_real_tokens == 100 + 200
+        assert seqlen_squared_sum == 100**2 + 200**2
+
+    def test_none_vp_stage_means_no_interleaving(self):
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+        _record_like_forward_step(cu, None)
+        total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+        assert total_real_tokens == 100 + 200
+        assert seqlen_squared_sum == 100**2 + 200**2
+
+    def test_non_primary_chunk_alone_records_nothing(self):
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+        _record_like_forward_step(cu, 1)
+        assert training_module._seqlen_stats_active is False
+        total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+        assert total_real_tokens is None
+        assert seqlen_squared_sum is None
+
+    def test_accumulate_seqlen_stats_is_also_gated(self):
+        """Direct callers of ``accumulate_seqlen_stats`` obey the same VPP gate."""
+        stats = torch.tensor([7.0, 25.0], dtype=torch.float64)
+
+        def direct_step(data_iterator, model):
+            accumulate_seqlen_stats(stats)
+
+        gated = training_module._gate_seqlen_stats_by_vp_stage(direct_step)
+        for vp_stage in range(4):
+            gated(iter([]), _FakeModuleWrapper(_FakeChunk(vp_stage)))
+        assert consume_seqlen_stats_in_iteration() == (7.0, 25.0)
+
+    def test_multiple_microbatches_on_stage_zero_accumulate(self):
+        """VPP gating must not drop legitimate per-micro-batch accumulation."""
+        cu_a = torch.tensor([0, 100, 300], dtype=torch.int32)
+        cu_b = torch.tensor([0, 50], dtype=torch.int32)
+        for cu in (cu_a, cu_b):
+            for vp_stage in range(2):  # VPP=2
+                _record_like_forward_step(cu, vp_stage)
+        total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+        assert total_real_tokens == (100 + 200) + 50
+        assert seqlen_squared_sum == (100**2 + 200**2) + 50**2
+
+    def test_unwrapped_forward_step_keeps_legacy_behaviour(self):
+        """Without the wrapper the gate stays open, so direct callers still record."""
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+        for vp_stage in range(4):
+            _record_like_forward_step(cu, vp_stage, wrap=False)
+        total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+        assert total_real_tokens == 4 * (100 + 200)
+        assert seqlen_squared_sum == 4 * (100**2 + 200**2)
+
+    def test_gate_is_scoped_to_the_wrapped_call(self):
+        """The override must not leak past the forward step it applies to."""
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+        _record_like_forward_step(cu, 3)  # last chunk of a VPP=4 run
+        assert training_module._seqlen_stats_recording_enabled is True
+        update_seqlen_stats_from_cu_seqlens(cu)
+        total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+        assert total_real_tokens == 100 + 200
+        assert seqlen_squared_sum == 100**2 + 200**2
+
+    def test_gate_is_restored_when_forward_step_raises(self):
+        """The rerun state machine retries failed steps; a raise must not stick."""
+
+        def exploding_forward_step(data_iterator, model, *args, **kwargs):
+            raise RuntimeError("boom")
+
+        gated = training_module._gate_seqlen_stats_by_vp_stage(exploding_forward_step)
+        with pytest.raises(RuntimeError, match="boom"):
+            gated(iter([]), _FakeModuleWrapper(_FakeChunk(2)))
+        assert training_module._seqlen_stats_recording_enabled is True
+
+    def test_suspend_disables_recording_even_through_primary_chunk_gate(self):
+        """``evaluate`` suspends recording so validation cannot leak into training."""
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+        gated = training_module._gate_seqlen_stats_by_vp_stage(_make_unguarded_forward_step(cu))
+        with training_module._suspend_seqlen_stats_recording():
+            update_seqlen_stats_from_cu_seqlens(cu)
+            accumulate_seqlen_stats(torch.tensor([7.0, 25.0], dtype=torch.float64))
+            # Even a wrapped stage-0 chunk must stay suppressed during evaluation.
+            gated(iter([]), _FakeModuleWrapper(_FakeChunk(0)))
+        assert training_module._seqlen_stats_recording_enabled is True
+        assert consume_seqlen_stats_in_iteration() == (None, None)
+
+        # Exceptions inside the suspended scope also restore recording.
+        with pytest.raises(RuntimeError, match="eval boom"):
+            with training_module._suspend_seqlen_stats_recording():
+                raise RuntimeError("eval boom")
+        assert training_module._seqlen_stats_recording_enabled is True
+
+    def test_model_without_vp_stage_does_not_raise(self):
+        """``get_attr_wrapped_model`` raises when nothing in the chain has the
+        attribute (e.g. an fp32 ``MimoModel``, which only gets ``vp_stage`` from
+        ``Float16Module``). The gate must treat that as "not interleaved"
+        instead of failing training over a reporting metric."""
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+        gated = training_module._gate_seqlen_stats_by_vp_stage(_make_unguarded_forward_step(cu))
+        gated(iter([]), _ChunkWithoutVpStage())
+        total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+        assert total_real_tokens == 100 + 200
+        assert seqlen_squared_sum == 100**2 + 200**2
+
+    def test_vp_stage_is_read_through_the_module_chain(self):
+        """DDP / FSDP / Float16Module nest the chunk under ``.module``."""
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+        gated = training_module._gate_seqlen_stats_by_vp_stage(_make_unguarded_forward_step(cu))
+        # Two levels of wrapping around a non-primary chunk.
+        gated(iter([]), _FakeModuleWrapper(_FakeModuleWrapper(_FakeChunk(1))))
+        assert training_module._seqlen_stats_active is False
+
+    def test_wrapper_forwards_every_schedule_call_shape(self):
+        """The schedules call the user step with 2 or 3 positional args, or with
+        ``return_schedule_plan=True``. All must pass through untouched."""
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+        seen = []
+        gated = training_module._gate_seqlen_stats_by_vp_stage(
+            _make_unguarded_forward_step(cu, seen=seen)
+        )
+        chunk = _FakeModuleWrapper(_FakeChunk(0))
+        assert gated(iter([]), chunk) == ("output_tensor", "loss_func")
+        gated(iter([]), chunk, 0.5)  # checkpoint_activations_microbatch
+        gated(iter([]), chunk, return_schedule_plan=True)
+        assert [(a, k) for _, a, k in seen] == [
+            ((), {}),
+            ((0.5,), {}),
+            ((), {"return_schedule_plan": True}),
+        ]
+
+    def test_wrapper_preserves_identity_and_is_idempotent(self):
+        """``functools.wraps`` keeps the user step introspectable, and wrapping
+        an already-gated callable must not nest a second gate."""
+
+        def my_forward_step(data_iterator, model):
+            """Docstring."""
+            return None
+
+        gated = training_module._gate_seqlen_stats_by_vp_stage(my_forward_step)
+        assert gated.__name__ == "my_forward_step"
+        assert gated.__doc__ == "Docstring."
+        assert training_module._gate_seqlen_stats_by_vp_stage(gated) is gated
+
+    @pytest.mark.parametrize("vp_size", [1, 2, 4, 8])
+    def test_reported_flops_are_invariant_to_virtual_pipeline_size(self, vp_size):
+        """The reported FLOPs must not depend on how the model is chunked."""
+        cfg = _make_gpt_config()
+        num_microbatches = 3
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+
+        for _ in range(num_microbatches):
+            for chunk in range(vp_size):
+                _record_like_forward_step(cu, None if vp_size == 1 else chunk)
+        total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+
+        # Each micro-batch counted exactly once, whatever vp_size is.
+        assert total_real_tokens == num_microbatches * (100 + 200)
+        assert seqlen_squared_sum == num_microbatches * (100**2 + 200**2)
+
+        flops = num_floating_point_operations(
+            cfg,
+            num_microbatches,
+            sequence_length=cfg.seq_length,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum,
+            total_real_tokens_in_batch=total_real_tokens,
+        )
+
+        # ... and the user-visible number matches the unchunked reference.
+        _reset_seqlen_accumulator()
+        for _ in range(num_microbatches):
+            _record_like_forward_step(cu, None)
+        ref_tokens, ref_squared_sum = consume_seqlen_stats_in_iteration()
+        reference_flops = num_floating_point_operations(
+            cfg,
+            num_microbatches,
+            sequence_length=cfg.seq_length,
+            seqlen_squared_sum_in_batch=ref_squared_sum,
+            total_real_tokens_in_batch=ref_tokens,
+        )
+        assert flops == reference_flops
+
+
 class TestAccumulatorDistributed:
-    """All-reduce + ``TP*CP*PP`` deduplication.
+    """SUM all-reduce scoped to the pure data-parallel group (CP excluded).
 
     Each rank in a DP group sees identical ``cu_seqlens`` (broadcast across model
-    parallelism). The world all-reduce therefore overcounts by ``TP * CP * PP``,
-    which the consume helper divides back out. Run with at least 2 ranks via
-    ``torchrun --nproc_per_node=2``.
+    parallelism), so a sum over the pure-DP group -- ``TP``/``CP``/``PP`` peers
+    excluded -- visits each distinct micro-batch exactly once and yields the
+    global-batch total with no divisor. CP is excluded because CP ranks share the
+    same ``cu_seqlens`` and would double-count. When the DP group holds a single
+    rank, or stats were seeded globally, the collective is skipped entirely. Run
+    with at least 2 ranks via ``torchrun --nproc_per_node=2``; the mixed TP x DP
+    case needs >= 4.
     """
 
     def setup_method(self):
@@ -559,7 +851,8 @@ class TestAccumulatorDistributed:
 
         if Utils.world_size < 2:
             pytest.skip("requires >= 2 ranks")
-        # Pure DP: TP=CP=PP=1, world = DP. No deduplication, every rank's contribution sums.
+        # Pure DP: TP=CP=PP=1, so the DP group spans the world and every rank's
+        # contribution sums.
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=1, pipeline_model_parallel_size=1
         )
@@ -574,24 +867,113 @@ class TestAccumulatorDistributed:
         assert total_real_tokens == per_rank_sum * Utils.world_size
         assert seqlen_squared_sum == per_rank_sum_sq * Utils.world_size
 
-    def test_pure_tp_deduplicates(self):
-        """All TP ranks have the same cu_seqlens; deduplication divides the world sum."""
+    def test_mixed_tp_dp_reduces_over_the_dp_group(self):
+        """TP x DP: the sum spans the DP dim only, so TP replicas cannot inflate it.
+
+        Also pins the *scope*: exactly one all-reduce, issued on the pure-DP
+        group. A regression to a world reduce (even with a compensating divisor)
+        or to the CP-inclusive group changes the group identity and fails here.
+        """
+        from megatron.core import mpu
         from tests.unit_tests.test_utilities import Utils
 
-        if Utils.world_size < 2:
-            pytest.skip("requires >= 2 ranks")
+        if Utils.world_size < 4 or Utils.world_size % 2 != 0:
+            pytest.skip("requires an even world size >= 4")
         Utils.initialize_model_parallel(
-            tensor_model_parallel_size=Utils.world_size, pipeline_model_parallel_size=1
+            tensor_model_parallel_size=2, pipeline_model_parallel_size=1
         )
 
-        cu = torch.tensor([0, 100, 300], dtype=torch.int32, device='cuda')
+        dp_group = mpu.get_data_parallel_group(with_context_parallel=False)
+        dp_size = Utils.world_size // 2
+        assert dp_size == dp_group.size()
+
+        # Every rank contributes the same micro-batch; the two TP peers of each
+        # DP rank are duplicates and must be counted once, not twice.
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32, device="cuda")
         update_seqlen_stats_from_cu_seqlens(cu)
 
-        # All TP ranks updated the same value; after world all_reduce we get
-        # TP * (per_rank) and divide by TP -> per_rank.
-        total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
-        assert total_real_tokens == 100 + 200
-        assert seqlen_squared_sum == 100**2 + 200**2
+        original_all_reduce = torch.distributed.all_reduce
+        groups = []
+
+        def spy(tensor, *args, **kwargs):
+            groups.append(kwargs.get("group", args[1] if len(args) > 1 else None))
+            return original_all_reduce(tensor, *args, **kwargs)
+
+        torch.distributed.all_reduce = spy
+        try:
+            total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+        finally:
+            torch.distributed.all_reduce = original_all_reduce
+
+        per_rank_sum = 100 + 200
+        per_rank_sum_sq = 100**2 + 200**2
+        assert groups == [dp_group], "consume must reduce exactly once, over the pure-DP group"
+        assert total_real_tokens == per_rank_sum * dp_size
+        assert seqlen_squared_sum == per_rank_sum_sq * dp_size
+
+    @pytest.mark.launch_on_gb200
+    def test_hybrid_sft_flops_use_document_lengths_before_padding(self, run_config, monkeypatch):
+        from unittest.mock import Mock
+
+        import pretrain_hybrid
+        from megatron.core.datasets.data_schedule import wrap_data_iterator
+        from megatron.core.process_groups_config import ProcessGroupCollection
+        from megatron.training.datasets.sft_dataset import SFTDataset, SFTDatasetConfig
+        from tests.unit_tests.test_utilities import Utils
+
+        if Utils.world_size < 2 or Utils.world_size % 2:
+            pytest.skip("requires pairs of tensor-parallel ranks")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        run_config.train.micro_batch_size = 1
+        config = run_config.model.transformer
+        config.tensor_model_parallel_size = 2
+        config.max_seqlen_per_dp_cp_rank = 8
+        tokenizer = Mock(pad=0, eod=99)
+        documents = [torch.arange(1, 4), torch.arange(1, 5)]
+        tokenizer.tokenize_conversation.side_effect = [(doc, doc) for doc in documents]
+        dataset = object.__new__(SFTDataset)
+        dataset.config = run_config.data.dataset = SFTDatasetConfig(
+            sequence_length=12,
+            random_seed=1,
+            tokenizer=tokenizer,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+            create_attention_mask=False,
+        )
+        dataset.dataset = [[{"role": "system"}, {"role": "system"}]]
+        dataset.indices = [0]
+        dataset.padding_divisor = 4
+        sample = torch.utils.data.default_collate([dataset[0]])
+        # The two documents occupy 4 and 8 physical positions after padding.
+        assert sample["cu_seqlens"][0, :3].tolist() == [0, 4, 12]
+        model = Mock(vp_stage=None, pg_collection=pg, training=True)
+        monkeypatch.setattr(pretrain_hybrid, "get_timers", Mock())
+        for scheduler in (None, "dp_balanced"):
+            config.sequence_packing_scheduler = scheduler
+            iterator = iter([sample.copy()]) if pg.tp.rank() == 0 else None
+            count = 1
+            if scheduler is not None:
+                iterator, count, tokens, squares = wrap_data_iterator(iterator, config, count, pg)
+                set_seqlen_stats_in_iteration(tokens, squares)
+            for _ in range(count):
+                pretrain_hybrid.forward_step(iterator, model)
+            assert consume_seqlen_stats_in_iteration() == (7 * pg.dp.size(), 25 * pg.dp.size())
+
+        # Virtual stages read identical microbatches; only stage 0 may contribute.
+        config.sequence_packing_scheduler = None
+        for vp_stage in (0, 1):
+            stage_model = Mock(vp_stage=vp_stage, pg_collection=pg, training=True)
+            iterator = iter([sample.copy()]) if pg.tp.rank() == 0 else None
+            pretrain_hybrid.forward_step(iterator, stage_model)
+        assert consume_seqlen_stats_in_iteration() == (7 * pg.dp.size(), 25 * pg.dp.size())
+
+        # Evaluation passes must not record stats into the training accumulator.
+        eval_model = Mock(vp_stage=0, pg_collection=pg, training=False)
+        iterator = iter([sample.copy()]) if pg.tp.rank() == 0 else None
+        pretrain_hybrid.forward_step(iterator, eval_model)
+        assert consume_seqlen_stats_in_iteration() == (None, None)
 
     def test_bshd_path_skips_collective(self):
         """If no rank ever calls ``update_*``, ``consume_*`` must return
@@ -623,14 +1005,75 @@ class TestAccumulatorDistributed:
         assert result == (None, None)
         assert calls == [], "consume must not issue all_reduce when no update happened"
 
+    def test_single_rank_dp_group_skips_collective(self):
+        """With a 1-rank DP group the local value is already the global-batch
+        total, so ``consume_*`` must return it *without* any collective."""
+        from megatron.core import mpu
+        from tests.unit_tests.test_utilities import Utils
+
+        if Utils.world_size < 2:
+            pytest.skip("requires >= 2 ranks")
+        # TP spans the world -> the pure-DP group has exactly one member.
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=Utils.world_size, pipeline_model_parallel_size=1
+        )
+        assert mpu.get_data_parallel_world_size(with_context_parallel=False) == 1
+
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32, device="cuda")
+        update_seqlen_stats_from_cu_seqlens(cu)
+
+        original_all_reduce = torch.distributed.all_reduce
+        calls = []
+
+        def spy(tensor, *args, **kwargs):
+            calls.append(tensor)
+            return original_all_reduce(tensor, *args, **kwargs)
+
+        torch.distributed.all_reduce = spy
+        try:
+            total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
+        finally:
+            torch.distributed.all_reduce = original_all_reduce
+
+        assert calls == [], "consume must not issue all_reduce for a 1-rank DP group"
+        assert total_real_tokens == 100 + 200
+        assert seqlen_squared_sum == 100**2 + 200**2
+
+    def test_global_stats_skip_collective(self):
+        """Stats seeded by ``set_seqlen_stats_in_iteration`` are already global."""
+        from tests.unit_tests.test_utilities import Utils
+
+        if Utils.world_size < 2:
+            pytest.skip("requires >= 2 ranks")
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        set_seqlen_stats_in_iteration(300.0, 50000.0)
+
+        original_all_reduce = torch.distributed.all_reduce
+        calls = []
+
+        def spy(tensor, *args, **kwargs):
+            calls.append(tensor)
+            return original_all_reduce(tensor, *args, **kwargs)
+
+        torch.distributed.all_reduce = spy
+        try:
+            result = consume_seqlen_stats_in_iteration()
+        finally:
+            torch.distributed.all_reduce = original_all_reduce
+
+        assert calls == [], "consume must not issue all_reduce for pre-reduced global stats"
+        assert result == (300.0, 50000.0)
+
 
 # 8-GPU topology matrix. Each tuple is ``(tp, cp, pp)`` with ``dp = 8 / (tp*cp*pp)``.
 # The matrix covers every model-parallel dim in isolation and the pairwise /
 # three-way combinations that fit in 8 GPUs. This pins the contract that:
 #   - ``cu_seqlens`` is broadcast-replicated across the TP/CP/PP dims (every
 #     rank within one DP group accumulates the same value), and
-#   - ``consume_*`` recovers the global DP-summed value by all-reducing across
-#     the world and dividing by ``TP * CP * PP``.
+#   - ``consume_*`` recovers the global DP-summed value by summing over the
+#     pure-DP group, which visits each distinct micro-batch exactly once.
 _TOPOLOGY_8GPU_PARAMS = [
     # (tp, cp, pp)
     pytest.param(1, 1, 1, id="dp8"),
@@ -651,9 +1094,9 @@ class TestAccumulatorTopology:
     see the SAME ``cu_seqlens`` because it is broadcast across the
     model-parallel dimensions; across DP groups the data differs. The test
     simulates that by making every rank's contribution depend ONLY on its DP
-    rank, and asserts the deduplicated global sum matches the closed-form
-    expectation. Catches regressions where any of TP/CP/PP is dropped from the
-    dedup factor.
+    rank, and asserts the global sum matches the closed-form expectation.
+    Catches regressions where the reduction group picks up a replicated dim --
+    folding CP in, for instance, doubles every ``cp2`` row.
 
     Skipped unless launched with ``torchrun --nproc_per_node 8``.
     """
@@ -668,7 +1111,7 @@ class TestAccumulatorTopology:
         Utils.destroy_model_parallel()
 
     @pytest.mark.parametrize("tp,cp,pp", _TOPOLOGY_8GPU_PARAMS)
-    def test_dedup_across_topology(self, tp, cp, pp):
+    def test_dp_sum_across_topology(self, tp, cp, pp):
         from megatron.core import mpu
         from tests.unit_tests.test_utilities import Utils
 
@@ -688,7 +1131,7 @@ class TestAccumulatorTopology:
         # Per-DP-group ``cu_seqlens``: a 2-chunk packed sequence whose lengths
         # depend on ``dp_rank`` so that every DP group contributes a DIFFERENT
         # ``sum(L)`` AND ``sum(L^2)``. Every rank in the same DP group must
-        # produce the same value -- that's what the consume() dedup unwinds.
+        # produce the same value -- the replication consume() must not sum.
         len_a = 100 * (dp_rank + 1)
         len_b = 200 * (dp_rank + 1)
         cu = torch.tensor([0, len_a, len_a + len_b], dtype=torch.int32, device='cuda')
@@ -982,7 +1425,7 @@ class TestDSA:
         ``dsa_indexer_topk_freq=1`` makes ``is_dsa_skip_topk_layer``
         unconditionally False, so the layer-counting logic is only actually
         exercised with sharing on. Here ``freq=4, offset=1`` leaves layers 1 and
-        5 computing out of 8, and ``_num_dsa_indexer_layers`` has to stay in
+        5 computing out of 8, and the Training execution count has to stay in
         lockstep with the predicate in megatron.core.
         """
         args, cfg = _make_dsa_args()
@@ -1073,68 +1516,44 @@ class TestDSA:
 class TestDSAHelperEdgeCases:
     """Direct coverage of the helper guards and hybrid variant handling."""
 
-    def test_indexer_flops_zero_layers(self):
-        """No indexer layers contribute nothing."""
-        from megatron.training.logging.dsa_flops import _dsa_indexer_flops
+    @pytest.mark.parametrize(
+        "loss_coeff,sparse_loss,topk,expected",
+        [
+            (0.0, False, 16, 22_020_096),
+            (0.0, True, 16, 22_020_096),
+            (0.01, False, 16, 48_234_496),
+            (0.01, True, 16, 41_811_968),
+            (0.01, True, 128, 48_234_496),
+        ],
+    )
+    def test_indexer_flops_sparse_loss_expansion(self, loss_coeff, sparse_loss, topk, expected):
+        """Projections cost 69,632 FLOPs/token and scoring costs 128 FLOPs/pair.
 
-        assert _dsa_indexer_flops(
-            total_tokens=256,
-            seqlen_squared_sum=32768,
-            hidden_size=512,
-            q_lora_rank=128,
-            n_heads=4,
-            head_dim=32,
-            num_indexer_layers=0,
-            dsa_indexer_loss_enabled=True,
-        ) == (0, 0)
-
-    def test_indexer_flops_sparse_loss_expansion(self):
-        """Direct check of the fwd/bwd expansion factors on the scoring term:
-        dense KL pays 3x, sparse KL pays ``1 + 2 * sparse_core_scale``, and a
-        frozen indexer pays 1x regardless of the loss variant."""
-        from megatron.training.logging.dsa_flops import _dsa_indexer_flops
-
-        common = dict(
-            total_tokens=256,
-            seqlen_squared_sum=32768,
-            hidden_size=512,
-            q_lora_rank=128,
-            n_heads=4,
-            head_dim=32,
-            num_indexer_layers=1,
+        Loss doubles projections; scoring pays x3 for dense KL or x(1+2*15/64)
+        for top-k=16 at L=128. The sparse flag has no effect without the loss.
+        """
+        args, _ = _make_dsa_args(loss_coeff, sparse_loss)
+        args.dsa_indexer_topk = topk
+        assert (
+            dsa_indexer_flops(
+                args.transformer,
+                total_real_tokens_in_batch=256,
+                seqlen_squared_sum_in_batch=32768,
+                include_backward=True,
+            )
+            == expected
         )
-        fma = 2
-        core = 4 * 32 / 2
-        _, off = _dsa_indexer_flops(**common, dsa_indexer_loss_enabled=False)
-        _, dense = _dsa_indexer_flops(**common, dsa_indexer_loss_enabled=True)
-        _, sparse = _dsa_indexer_flops(
-            **common,
-            dsa_indexer_loss_enabled=True,
-            dsa_indexer_use_sparse_loss=True,
-            dsa_indexer_topk=16,
-        )
-        _, sparse_dense_scale = _dsa_indexer_flops(
-            **common,
-            dsa_indexer_loss_enabled=True,
-            dsa_indexer_use_sparse_loss=True,
-            dsa_indexer_topk=128,
-        )
-        assert off == 1 * fma * core
-        assert dense == 3 * fma * core
-        # L=128, top-k=16: the existing sparse-pair approximation is 15/64.
-        assert sparse == (1 + 2 * 15 / 64) * fma * core
-        assert sparse_dense_scale == dense
-        # The flag is a no-op without the loss.
-        assert _dsa_indexer_flops(
-            **common, dsa_indexer_loss_enabled=False, dsa_indexer_use_sparse_loss=True
-        ) == _dsa_indexer_flops(**common, dsa_indexer_loss_enabled=False)
 
     def test_sparse_core_scale_degenerate_inputs(self):
         """Zero tokens or an unset top-k fall back to the dense scale of 1.0."""
-        from megatron.training.logging.dsa_flops import _dsa_sparse_core_scale
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            _dsa_sparse_core_scale,
+        )
 
         assert _dsa_sparse_core_scale(0, 0, 2048) == 1.0
         assert _dsa_sparse_core_scale(512, 512 * 4096, None) == 1.0
+        # Packed lengths 1 and 2 both fit inside a 128-key window.
+        assert _dsa_sparse_core_scale(3, 5, 128) == 1.0
 
     def test_hybrid_dsa_variant_attribute_ignored(self):
         """Hybrid DSA accounting keys off the 'D' symbols in the layer
@@ -1190,74 +1609,49 @@ class TestDSAFlopsHelpers:
             args, total_tokens, sum_sq, num_dsa_layers=1, num_indexer_layers=0
         )
         expected = (total_tokens * token_term + sum_sq * core_term) / 3
-        assert dsa_layer_flops(
-            total_tokens=total_tokens,
-            seqlen_squared_sum=sum_sq,
-            hidden_size=args.hidden_size,
-            num_attention_heads=args.num_attention_heads,
-            q_lora_rank=q_lora_rank,
-            kv_lora_rank=args.kv_lora_rank,
-            qk_head_dim=args.qk_head_dim,
-            qk_pos_emb_head_dim=args.qk_pos_emb_head_dim,
-            v_head_dim=args.v_head_dim,
-            dsa_indexer_topk=args.dsa_indexer_topk,
+        assert dsa_attention_flops(
+            args.transformer,
+            total_real_tokens_in_batch=total_tokens,
+            seqlen_squared_sum_in_batch=sum_sq,
         ) == pytest.approx(expected, rel=1e-15)
 
     @pytest.mark.parametrize("pattern, num_indexer_layers", [(None, 2), ("D-D-|D-D-/D-/D-", 4)])
     @pytest.mark.parametrize("loss_coeff", [0.0, 0.01])
     @pytest.mark.parametrize("sparse_loss", [False, True])
     def test_indexer_training_terms(self, pattern, num_indexer_layers, loss_coeff, sparse_loss):
-        """Both models have six DSA layers but different indexer counts.
+        """Model-wide counting handles pipeline positions, index sharing, and MTP.
 
         Standard decoder layer 1 and MTP layer 1 compute an index. The hybrid
         main pattern computes at positions 1 and 5, plus position 1 in each MTP depth.
         Pipeline separators must not affect that numbering.
         """
-        args, _ = _make_hybrid_dsa_args(loss_coeff, sparse_loss)
+        args, cfg = _make_hybrid_dsa_args(loss_coeff, sparse_loss)
         args.hybrid_layer_pattern = pattern
+        args.experimental_attention_variant = "dsa" if pattern is None else None
         args.num_layers = 4 if pattern is None else 8
         args.mtp_num_layers = 2
         args.dsa_indexer_topk_freq = 4
         args.dsa_indexer_skip_topk_offset = 1
         total_tokens = 2 * args.seq_length
         sum_sq = 2 * args.seq_length**2
-        token_term, core_term = _dsa_golden_layer_terms(
-            args, total_tokens, sum_sq, num_dsa_layers=0, num_indexer_layers=num_indexer_layers
-        )
-        assert dsa_indexer_flops(
-            total_tokens=total_tokens,
-            seqlen_squared_sum=sum_sq,
-            hidden_size=args.hidden_size,
-            q_lora_rank=args.q_lora_rank,
-            dsa_indexer_n_heads=args.dsa_indexer_n_heads,
-            dsa_indexer_head_dim=args.dsa_indexer_head_dim,
-            dsa_indexer_topk=args.dsa_indexer_topk,
-            num_dsa_layers=6,
-            dsa_indexer_loss_coeff=loss_coeff,
-            dsa_indexer_use_sparse_loss=sparse_loss,
-            dsa_indexer_skip_topk_offset=args.dsa_indexer_skip_topk_offset,
-            dsa_indexer_topk_freq=args.dsa_indexer_topk_freq,
-            hybrid_layer_pattern=pattern,
-            mtp_num_layers=args.mtp_num_layers,
-        ) == (total_tokens * token_term + sum_sq * core_term)
+        actual = num_floating_point_operations(args, 2, sequence_length=args.seq_length)
+        if pattern is None:
+            expected = _dsa_golden_flops(
+                args, cfg, total_tokens, sum_sq, num_indexer_layers=num_indexer_layers
+            )
+        else:
+            # Removing only DSA positions leaves the MLPs and output heads unchanged.
+            args.hybrid_layer_pattern = pattern.replace("D", "")
+            actual -= num_floating_point_operations(args, 2, sequence_length=args.seq_length)
+            token_term, core_term = _dsa_golden_layer_terms(
+                args, total_tokens, sum_sq, num_dsa_layers=6, num_indexer_layers=num_indexer_layers
+            )
+            expected = total_tokens * token_term + sum_sq * core_term
+        assert actual == pytest.approx(expected, rel=1e-15)
 
     def test_no_dsa_layers(self):
-        """Zero indexers cost nothing; non-DSA models need no indexer configuration."""
-        assert (
-            dsa_indexer_flops(
-                total_tokens=512,
-                seqlen_squared_sum=131072,
-                hidden_size=512,
-                q_lora_rank=128,
-                dsa_indexer_n_heads=4,
-                dsa_indexer_head_dim=32,
-                dsa_indexer_topk=16,
-                num_dsa_layers=0,
-            )
-            == 0
-        )
-
-        args, cfg = _make_hybrid_dsa_args()
+        """Non-DSA models need no indexer configuration or estimates."""
+        args, _ = _make_hybrid_dsa_args()
         args.hybrid_layer_pattern = "--"
         expected = num_floating_point_operations(args, 2, sequence_length=args.seq_length)
         for name in list(vars(args.transformer)):
@@ -1393,8 +1787,10 @@ class TestDSAKPool:
     @pytest.mark.parametrize("length", [3, 4, 7, 17, 33])
     @pytest.mark.parametrize("select_tail", [False, True])
     def test_attention_pairs_match_runtime_selection(self, length, select_tail):
-        from megatron.core.transformer.experimental_attention_variant.dsa import fused_qk_topk_kpool
-        from megatron.training.logging.dsa_flops import _dsa_kpool_attention_scale
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            _dsa_kpool_attention_scale,
+            fused_qk_topk_kpool,
+        )
 
         _, indices = fused_qk_topk_kpool(
             q=torch.ones(length, 1, 2, 8),
@@ -1417,39 +1813,37 @@ class TestDSAKPool:
     @pytest.mark.parametrize("length", [1, 3, 4, 5, 8, 9, 16, 17, 33, 256, 5 / 3, 12.5])
     @pytest.mark.parametrize("select_tail", [False, True])
     def test_causal_pool_counts(self, pool_size, length, select_tail):
-        from megatron.training.logging.dsa_flops import (
-            _dsa_indexer_flops,
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
             _dsa_kpool_attention_scale,
         )
 
         attention, scoring, compression = _kpool_golden_scales(length, pool_size, 16, select_tail)
         actual = _dsa_kpool_attention_scale(2 * length, 2 * length**2, 16, pool_size, select_tail)
-        token_linear, core = _dsa_indexer_flops(
-            total_tokens=2 * length,
-            seqlen_squared_sum=2 * length**2,
-            hidden_size=512,
-            q_lora_rank=128,
-            n_heads=4,
-            head_dim=32,
-            num_indexer_layers=1,
-            dsa_indexer_loss_enabled=False,
-            dsa_indexer_topk=16,
-            dsa_indexer_kpool=pool_size,
-        )
+        args, _ = _make_dsa_args(dsa_indexer_loss_coeff=0)
+        args.dsa_indexer_kpool = pool_size
         projections = 2 * (128 * 4 * 32 + 512 * 32 + 512 * 4 + 512 * 32)
+        expected = 2 * length * (projections + 2 * 32 * compression) + 2 * length**2 * (
+            4 * 32 * scoring
+        )
+        flops = dsa_indexer_flops(
+            args.transformer,
+            total_real_tokens_in_batch=2 * length,
+            seqlen_squared_sum_in_batch=2 * length**2,
+        )
         assert actual == pytest.approx(attention)
-        assert token_linear == pytest.approx(projections + 2 * 32 * compression)
-        assert core == pytest.approx(4 * 32 * scoring)
+        assert flops == pytest.approx(expected)
         assert 0 <= actual <= 1
         if select_tail and length <= 16:
             assert actual == pytest.approx(1)
         if length < pool_size - 1:
-            assert (token_linear, core) == (projections, 0)
+            assert flops == 2 * length * projections
 
     @pytest.mark.parametrize("q_lora_rank", [None, 128])
     @pytest.mark.parametrize("length", [3, 4, 19, 256])
     def test_forward_indexer_cost(self, q_lora_rank, length):
         args, _ = _make_dsa_args(dsa_indexer_loss_coeff=0)
+        args.q_lora_rank = q_lora_rank
+        args.dsa_indexer_kpool = 4
         tokens, sum_sq = 2 * length, 2 * length**2
         _, scoring_scale, compression_scale = _kpool_golden_scales(length, 4, 16, True)
         # Ordinary Q/K/weight projections plus one extra hidden -> head_dim gate.
@@ -1466,16 +1860,8 @@ class TestDSAKPool:
         compression = 2 * tokens * compression_scale * args.dsa_indexer_head_dim
         scoring = sum_sq * index_dim * scoring_scale
         assert dsa_indexer_flops(
-            total_tokens=tokens,
-            seqlen_squared_sum=sum_sq,
-            hidden_size=args.hidden_size,
-            q_lora_rank=q_lora_rank,
-            dsa_indexer_n_heads=args.dsa_indexer_n_heads,
-            dsa_indexer_head_dim=args.dsa_indexer_head_dim,
-            dsa_indexer_topk=16,
-            num_dsa_layers=3,
-            dsa_indexer_kpool=4,
-        ) == pytest.approx(3 * (projections + compression + scoring))
+            args.transformer, total_real_tokens_in_batch=tokens, seqlen_squared_sum_in_batch=sum_sq
+        ) == pytest.approx(projections + compression + scoring)
 
     @pytest.mark.parametrize("pool_size", [2, 4, 8])
     @pytest.mark.parametrize("select_tail", [False, True])
@@ -1542,42 +1928,36 @@ class TestDSAKPool:
         assert after - before == pytest.approx(expected_delta, rel=0, abs=1)
 
     def test_invalid_indexer_loss(self):
+        args, _ = _make_dsa_args()
+        args.dsa_indexer_kpool = 4
         with pytest.raises(ValueError, match="indexer loss to be disabled"):
             dsa_indexer_flops(
-                total_tokens=512,
-                seqlen_squared_sum=131072,
-                hidden_size=512,
-                q_lora_rank=128,
-                dsa_indexer_n_heads=4,
-                dsa_indexer_head_dim=32,
-                dsa_indexer_topk=16,
-                num_dsa_layers=1,
-                dsa_indexer_loss_coeff=0.01,
-                dsa_indexer_kpool=4,
+                args.transformer,
+                total_real_tokens_in_batch=512,
+                seqlen_squared_sum_in_batch=131072,
+                include_backward=True,
             )
 
     @pytest.mark.parametrize("topk", [None, 0, 3])
     def test_invalid_pool_budget(self, topk):
-        from megatron.training.logging.dsa_flops import _dsa_kpool_attention_scale
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            _dsa_kpool_attention_scale,
+        )
 
         with pytest.raises(ValueError, match="positive top-k divisible"):
             _dsa_kpool_attention_scale(512, 131072, topk, 4, True)
 
     def test_empty_batch(self):
-        from megatron.training.logging.dsa_flops import _dsa_kpool_attention_scale
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            _dsa_kpool_attention_scale,
+        )
 
         assert _dsa_kpool_attention_scale(0, 0, 16, 4, True) == 0
+        args, _ = _make_dsa_args(dsa_indexer_loss_coeff=0)
+        args.dsa_indexer_kpool = 4
         assert (
             dsa_indexer_flops(
-                total_tokens=0,
-                seqlen_squared_sum=0,
-                hidden_size=512,
-                q_lora_rank=128,
-                dsa_indexer_n_heads=4,
-                dsa_indexer_head_dim=32,
-                dsa_indexer_topk=16,
-                num_dsa_layers=1,
-                dsa_indexer_kpool=4,
+                args.transformer, total_real_tokens_in_batch=0, seqlen_squared_sum_in_batch=0
             )
             == 0
         )
