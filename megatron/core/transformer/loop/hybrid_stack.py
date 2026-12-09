@@ -609,7 +609,11 @@ class LoopHybridStack(HybridStack):
                 tokens,
                 squared_lengths,
                 sequence,
-                recompute=self.config.loop_recompute_edges or _local_glm_full_recompute(self.config),
+                recompute=(
+                    (_local_glm_visit_stride(self.config, 0) > 0)
+                    if _local_glm_full_recompute(self.config)
+                    else self.config.loop_recompute_edges
+                ),
             )
             embedding = self._run_edge(hidden_states, 0, roles.core_start, ctx, label + "/prelude")
             if self._diagnostics_active():
@@ -659,7 +663,11 @@ class LoopHybridStack(HybridStack):
             tokens,
             squared_lengths,
             sequence,
-            recompute=self.config.loop_recompute_edges or _local_glm_full_recompute(self.config),
+            recompute=(
+                (_local_glm_visit_stride(self.config, self.config.loop_iterations + 1) > 0)
+                if _local_glm_full_recompute(self.config)
+                else self.config.loop_recompute_edges
+            ),
         )
         self._record_head(tokens, squared_lengths, sequence)
         return self._run_edge(state, roles.core_end, len(self.layers), ctx, label + "/coda")
@@ -1169,12 +1177,14 @@ class LoopHybridStack(HybridStack):
                 self.config.loop_recompute or self.config.loop_schedule == "rsbf"
             ) and self.config.loop_recompute_edges
             if (full or checkpoint_edges) and torch.is_grad_enabled():
+                stride = None
+                if full:
+                    lap = 0 if start == 0 else self.config.loop_iterations + 1
+                    stride = _local_glm_visit_stride(self.config, lap)
+                    if stride == 0:
+                        return self._run_range(x, start, end, ctx, label)
                 split = end - retain_sublayers
                 if start < split:
-                    stride = None
-                    if full:
-                        lap = 0 if start == 0 else self.config.loop_iterations + 1
-                        stride = _local_glm_visit_stride(self.config, lap)
                     x = self._checkpointed_blocks(
                         x, None, start, split, ctx, label,
                         block_stride=stride,
@@ -1607,6 +1617,7 @@ class LoopHybridStack(HybridStack):
                     break
                 continue
             pass_scope = CrossLoopPass(step, saved_attention) if reuse_attention else None
+            visit_stride = _local_glm_visit_stride(self.config, step + 1) if full else None
             self._record_range(
                 core_start,
                 core_end,
@@ -1614,7 +1625,7 @@ class LoopHybridStack(HybridStack):
                 tokens * sequence,
                 sequence,
                 backward=step >= first_grad,
-                recompute=self.config.loop_recompute or full,
+                recompute=(visit_stride > 0) if full else self.config.loop_recompute,
                 extra=self.round_extra_forward_flops(tokens),
                 cross_loop_pass=pass_scope,
             )
@@ -1673,7 +1684,8 @@ class LoopHybridStack(HybridStack):
             binned = forward_statistics_round(step + 1, rounds) if step < rounds else nullcontext()
             with context, binned:
                 if (
-                    full or (self.config.loop_recompute and self.config.loop_recompute_block_stride)
+                    (full and visit_stride > 0)
+                    or (not full and self.config.loop_recompute and self.config.loop_recompute_block_stride)
                 ) and torch.is_grad_enabled():
                     # Block checkpoints: the round body cut into blocks of the stride.
                     round_label = f"{label}/loop={step + 1}"
@@ -1688,11 +1700,9 @@ class LoopHybridStack(HybridStack):
                             step,
                             cross_loop_pass=pass_scope,
                             round_end=not separate_gate,
-                            block_stride=(
-                                _local_glm_visit_stride(self.config, step + 1) if full else None
-                            ),
+                            block_stride=visit_stride if full else None,
                         )
-                elif self.config.loop_recompute and torch.is_grad_enabled():
+                elif not full and self.config.loop_recompute and torch.is_grad_enabled():
                     # A residual round returns its last sublayer's output; an injection round
                     # ends in the loop norm, after its last layer.
                     updated = loop_round_checkpoint(

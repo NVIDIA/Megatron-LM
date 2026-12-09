@@ -3665,11 +3665,11 @@ class TransformerConfig(ModelParallelConfig):
             if (
                 not isinstance(sizes, (list, tuple))
                 or len(sizes) != self.loop_iterations + 2
-                or any(type(size) is not int or size <= 0 for size in sizes)
+                or any(type(size) is not int or size < 0 for size in sizes)
             ):
                 raise ValueError(
-                    "loop_ring_recompute_group_sizes requires one positive integer per visit "
-                    f"(prelude, {self.loop_iterations} core passes, coda)"
+                    "loop_ring_recompute_group_sizes requires one non-negative integer per visit "
+                    f"(0 disables recompute on that visit; prelude, {self.loop_iterations} core passes, coda)"
                 )
         if self.loop_schedule == "ring":
             # Imported lazily: the guards module imports model code.
