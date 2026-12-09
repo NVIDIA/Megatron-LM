@@ -150,14 +150,25 @@ class TestModelOptHooks:
         mock_restore.assert_not_called()
 
     def test_save_strips_through_hooks(self, hooks, tmp_path):
+        live = {"modelopt_state_dict": [("quantize", {"metadata": {"quantizer_state": {}}})]}
+
+        def strip(state):
+            for _, config in state["modelopt_state_dict"]:
+                config["metadata"].clear()
+
+        hooks.strip_per_module_state.side_effect = strip
         with (
             mock.patch.object(mto.ModeloptStateManager, "is_converted", return_value=True),
-            mock.patch.object(mto, "modelopt_state", return_value={"modelopt_state_dict": []}),
+            mock.patch.object(mto, "modelopt_state", return_value=live),
             mock.patch.object(mdist, "is_master", return_value=True),
-            mock.patch.object(core_checkpointing, "save"),
+            mock.patch.object(core_checkpointing, "save") as mock_save,
         ):
             save_sharded_modelopt_state([mock.MagicMock()], str(tmp_path))
-        hooks.strip_per_module_state.assert_called_once_with({"modelopt_state_dict": []})
+        # The stripped copy is saved; the model's own state keeps its metadata.
+        assert mock_save.call_args.args[0] == {
+            "modelopt_state_dict": [("quantize", {"metadata": {}})]
+        }
+        assert live["modelopt_state_dict"][0][1]["metadata"] == {"quantizer_state": {}}
 
     def test_forget_layout(self, hooks, monkeypatch):
         model = [mock.MagicMock()]
