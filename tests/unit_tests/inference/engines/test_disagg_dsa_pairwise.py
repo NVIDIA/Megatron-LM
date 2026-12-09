@@ -11,7 +11,9 @@ Sparse decode attention sums the selected keys in the order the top-k kernel ret
 varies between runs, so aggregated serving is itself not bit-reproducible. Only the FlashInfer
 backend in batch-invariant mode sorts the selection; there disaggregated serving must match
 aggregated serving exactly. Elsewhere the outputs must agree within the run-to-run noise of
-aggregated serving, which the test measures and reports.
+aggregated serving, which the test measures and reports. A different greedy token is allowed only
+where the reference has a near tie, and only if it is one of the tied tokens; the rest of the
+generation is then checked against an aggregated reference continued from that token.
 
 With MTP speculative decoding (one repeated DSA attention layer with the MTP KV cache) the handoff
 also carries the MTP layer's draft KV and index keys over the prompt; decode after the handoff
@@ -87,16 +89,16 @@ SHORT = 37
 # from itself (repeat run, other GPU) by up to ~4.4e-3 (BF16, Triton and FlashInfer); the budget
 # is ~5x that.
 LOGPROB_BUDGET = {"bf16": 2e-2}
+# Top log-probs the aggregated reference records per step: the candidates for a near tie.
+TOP_N = 4
 
-pytestmark = [
-    pytest.mark.launch_on_gb200,
-    pytest.mark.skipif(
-        not torch.cuda.is_available()
-        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-        reason="Dynamic DSA-over-GQA inference requires SM100/SM103",
-    ),
-    pytest.mark.skipif(Utils.world_size < 2, reason="Needs a prefill and a decode rank"),
-]
+pytestmark = pytest.mark.launch_on_gb200
+requires_dsa_pair = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+    or Utils.world_size < 2,
+    reason="Dynamic DSA-over-GQA inference requires SM100/SM103 and a prefill and a decode rank",
+)
 
 
 def _config(batch_invariant=False):
@@ -205,37 +207,107 @@ def _result(request):
     return (
         list(request.generated_tokens),
         list(request.generated_log_probs),
-        [sorted(top.values(), reverse=True) for top in tops],
+        # The stub tokenizer detokenizes a token to its id.
+        [{int(token): value for token, value in top.items()} for top in tops],
     )
 
 
-def _serve_aggregated(model, config, prompts, dsa_backend, index_key_dtype):
+def _serve_aggregated(model, config, prompts, dsa_backend, index_key_dtype, count=GENERATE):
     with _engine(model, config, dsa_backend, index_key_dtype) as engine:
         return {
             request_id: _result(
-                run_to_completion(engine, engine.add_request(request_id, tokens, _params(top_n=2)))
+                run_to_completion(
+                    engine, engine.add_request(request_id, tokens, _params(count, top_n=TOP_N))
+                )
             )
             for request_id, tokens in prompts.items()
         }
 
 
 def _divergence(actual, reference, budget):
-    """Max log-prob delta over the steps both runs agree on, and the first differing step.
+    """Max log-prob delta up to the first step whose token differs, and that step (or None).
 
-    A different token is allowed only where the reference's two best log-probs are within the
-    budget of each other (a near tie); later steps then follow another history.
+    A different token is allowed only at a near tie: it must be one of the reference's top-n
+    tokens within ``2 * budget`` of the reference's best log-prob. Its log-prob is then compared
+    with the reference's log-prob for that same token.
     """
-    deltas, flipped = [0.0], None
+    assert len(actual[0]) == len(reference[0]), (actual[0], reference[0])
+    deltas = [0.0]
     for step, (token, expected) in enumerate(zip(actual[0], reference[0])):
-        if token != expected:
-            top = reference[2][step]
-            assert (
-                top[0] - top[1] < 2 * budget
-            ), f"step {step}: {token} vs {expected}, reference top-2 log-probs {top}"
-            flipped = step
-            break
-        deltas.append(abs(actual[1][step] - reference[1][step]))
-    return max(deltas), flipped
+        if token == expected:
+            deltas.append(abs(actual[1][step] - reference[1][step]))
+            continue
+        top = reference[2][step]
+        best = max(top.values())
+        tied = sorted(candidate for candidate, value in top.items() if best - value < 2 * budget)
+        assert token in tied, (
+            f"step {step}: token {token} vs {expected}; the reference's near-tied tokens are "
+            f"{tied} (top-{len(top)} log-probs {top})"
+        )
+        deltas.append(abs(actual[1][step] - top[token]))
+        return max(deltas), step
+    return max(deltas), None
+
+
+def _compare(actual, reference, budget, reanchor):
+    """Check a whole generation with ``_divergence``; return the max log-prob delta and flips.
+
+    After an allowed flip at step k the reference's later tokens follow another history, so
+    ``reanchor(tokens[: k + 1])`` regenerates the reference for the remaining steps by aggregated
+    serving from the prompt plus the actual tokens so far. The rest of the actual generation is
+    checked against it under the same rules.
+    """
+    tokens, log_probs = actual[0], actual[1]
+    worst, flips, start = 0.0, [], 0
+    while True:
+        delta, flip = _divergence((tokens[start:], log_probs[start:]), reference, budget)
+        worst = max(worst, delta)
+        if flip is None:
+            return worst, flips
+        flips.append(start + flip)
+        start += flip + 1
+        if start == len(tokens):
+            return worst, flips
+        reference = reanchor(tokens[:start])
+
+
+def _reference(tokens, tops):
+    """A greedy reference (tokens, their log-probs, top-n per step) from top-n dicts."""
+    return tokens, [top[token] for token, top in zip(tokens, tops)], tops
+
+
+CLEAR, TIE = {5: -0.1, 6: -3.0}, {5: -1.0, 6: -1.01}
+
+
+def test_divergence_rejects_a_token_outside_the_reference_near_tie():
+    budget = LOGPROB_BUDGET["bf16"]
+    unrelated = ([9] * GENERATE, [-100.0] * GENERATE)
+    with pytest.raises(AssertionError, match=r"step 0: token 9 vs 5; .* \[5, 6\]"):
+        _divergence(unrelated, _reference([5] * GENERATE, [TIE] * GENERATE), budget)
+    # Without a near tie even a top-n token may not replace the reference's.
+    with pytest.raises(AssertionError, match=r"step 1: token 6 vs 5; .* \[5\]"):
+        _divergence(([5, 6], [-0.1, -3.0]), _reference([5, 5], [CLEAR, CLEAR]), budget)
+
+
+@pytest.mark.parametrize("continuation, passes", [(7, True), (8, False)])
+def test_tie_flip_is_checked_against_a_reanchored_reference(continuation, passes):
+    budget = LOGPROB_BUDGET["bf16"]
+    reference = _reference([5, 5, 5], [CLEAR, TIE, CLEAR])
+    # The actual run takes the tied alternative 6 at step 1, then continues with `continuation`.
+    actual = ([5, 6, continuation], [-0.1, -1.0, -0.5])
+    histories = []
+
+    def reanchor(history):
+        histories.append(history)
+        return _reference([7], [{7: -0.49, 8: -2.0}])
+
+    assert _divergence(actual, reference, budget) == (pytest.approx(0.01), 1)
+    if passes:
+        assert _compare(actual, reference, budget, reanchor) == (pytest.approx(0.01), [1])
+    else:
+        with pytest.raises(AssertionError, match=r"step 0: token 8 vs 7"):
+            _compare(actual, reference, budget, reanchor)
+    assert histories == [[5, 6]]
 
 
 @contextmanager
@@ -263,6 +335,7 @@ def transport_world():
     Utils.destroy_model_parallel()
 
 
+@requires_dsa_pair
 @pytest.mark.skipif(not _HAVE_NIXL, reason="NIXL is not installed")
 def test_disaggregated_dsa_over_nixl_matches_aggregated(transport_world):
     """One NIXL agent registers the KV and index-key caches; decode pulls both."""
@@ -271,6 +344,7 @@ def test_disaggregated_dsa_over_nixl_matches_aggregated(transport_world):
     )
 
 
+@requires_dsa_pair
 @pytest.mark.parametrize(
     "dsa_backend, index_key_dtype, batch_invariant",
     [
@@ -327,6 +401,7 @@ def test_disaggregated_dsa_matches_aggregated(
 
         source = dist.get_rank() % 2 == 0
         role = "prefill" if source else "decode"
+        actuals = {}
         with _engine(model, config, dsa_backend, index_key_dtype, role, transport) as engine:
             assert engine._dsa_local_meta["index_key_dtype"] == index_key_dtype
             for request_id, tokens in prompts.items():
@@ -352,21 +427,42 @@ def test_disaggregated_dsa_matches_aggregated(
                     assert_import_equal(engine, pending, state, len(tokens))
                     admit_import(engine)
                     actual = _result(run_to_completion(engine, future))
-                    delta, flipped = _divergence(actual, expected[request_id], budget)
-                    print(
-                        f"DSA_DISAGG {label} request={request_id} "
-                        f"cached_blocks={pending.cached_prefix_block_count} tokens={actual[0]} "
-                        f"expected={expected[request_id][0]} max_logprob_delta={delta:.3e} "
-                        f"first_flip={flipped}",
-                        flush=True,
-                    )
                     if batch_invariant:
                         # Tokens and log-probs; handoffs carry no top-n log-probs.
                         assert actual[:2] == expected[request_id][:2]
-                    else:
-                        assert delta < budget
+                    actuals[request_id] = actual
                 dist.barrier(group=transport_world)
             assert_released(engine)
+
+        # After the disaggregated engine closes: re-anchoring a reference serves aggregated.
+        failure = None
+        try:
+            for request_id, actual in actuals.items():
+                tokens = prompts[request_id]
+                delta, flips = _compare(
+                    actual,
+                    expected[request_id],
+                    budget,
+                    lambda history: _serve_aggregated(
+                        model,
+                        config,
+                        {request_id: tokens + history},
+                        dsa_backend,
+                        index_key_dtype,
+                        GENERATE - len(history),
+                    )[request_id],
+                )
+                print(
+                    f"DSA_DISAGG {label} request={request_id} tokens={actual[0]} "
+                    f"expected={expected[request_id][0]} max_logprob_delta={delta:.3e} "
+                    f"flips={flips}",
+                    flush=True,
+                )
+                assert delta < budget, f"request {request_id}: log-prob delta {delta:.3e}"
+        except AssertionError as error:
+            failure = f"rank {dist.get_rank()}: {error}"
+        failures = [failure, exchange(failure, transport_world)]
+        assert failures == [None, None], failures
 
 
 # --- DSA + MTP speculative decoding ------------------------------------------------------------
@@ -742,6 +838,7 @@ def mtp_world(request):
     Utils.destroy_model_parallel()
 
 
+@requires_dsa_pair
 @pytest.mark.parametrize("case", MTP_CASES)
 @torch.inference_mode()
 def test_disaggregated_dsa_mtp_matches_aggregated(monkeypatch, case, mtp_world):

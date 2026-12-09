@@ -183,13 +183,14 @@ def distributed_world():
     return dist.get_rank(), torch.device("cuda", local_rank), control_group
 
 
+# Ranks 0-3 transfer; any further ranks (CI's 8-rank launch) only join the control collectives.
 @pytest.mark.skipif(
     not (
         torch.cuda.is_available()
         and torch.cuda.device_count() >= 4
-        and int(os.environ.get("WORLD_SIZE", "1")) == 4
+        and int(os.environ.get("WORLD_SIZE", "1")) >= 4
     ),
-    reason="requires torchrun with exactly four CUDA ranks",
+    reason="requires torchrun with at least four CUDA ranks",
 )
 @pytest.mark.parametrize("dtype", ["bf16"])
 @pytest.mark.parametrize("src_topology,dst_topology,src_ranks,dst_ranks", TOPOLOGIES)
