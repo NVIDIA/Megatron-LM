@@ -129,7 +129,10 @@ def test_parallel_qkv_adapter_matches_explicit_delta(canonical, tp_size):
     if Utils.world_size < tp_size:
         pytest.skip("Requires two ranks")
     Utils.initialize_model_parallel(tp_size, 1)
+    previous_precision = torch.get_float32_matmul_precision()
     try:
+        # The explicit sum below assumes FP32, not TF32-rounded GEMM inputs.
+        torch.set_float32_matmul_precision("highest")
         model_parallel_cuda_manual_seed(123)
         groups = ProcessGroupCollection.use_mpu_process_groups()
         transformer = TransformerConfig(
@@ -201,6 +204,7 @@ def test_parallel_qkv_adapter_matches_explicit_delta(canonical, tp_size):
         output.square().mean().backward()
         assert all(adapter.linear_out.weight.grad is not None for adapter in adapters)
     finally:
+        torch.set_float32_matmul_precision(previous_precision)
         Utils.destroy_model_parallel()
 
 
@@ -322,7 +326,10 @@ def test_tied_output_adapter_matches_base_plus_one_delta(gather, runtime_gather,
     if Utils.world_size < 2:
         pytest.skip("Requires two TP ranks")
     Utils.initialize_model_parallel(2, 1)
+    previous_precision = torch.get_float32_matmul_precision()
     try:
+        # The explicit sum below assumes FP32, not TF32-rounded GEMM inputs.
+        torch.set_float32_matmul_precision("highest")
         model_parallel_cuda_manual_seed(123)
         groups = ProcessGroupCollection.use_mpu_process_groups()
         cfg = TransformerConfig(
@@ -364,6 +371,7 @@ def test_tied_output_adapter_matches_base_plus_one_delta(gather, runtime_gather,
         output.sum().backward()
         assert wrapper.adapter.linear_out.weight.grad.abs().sum() > 0
     finally:
+        torch.set_float32_matmul_precision(previous_precision)
         Utils.destroy_model_parallel()
 
 
