@@ -292,10 +292,17 @@ class FsdpContext:
         self.inner_reduction_stream.wait_stream(self.current_stream())
 
     def _finish_execution_order(self) -> None:
-        """Finish recording or validate replay at the execution-window boundary."""
-        if not self._recording_execution_order and self.execution_order.position != 0:
-            raise RuntimeError("FSDP execution ended before the recorded order was complete.")
+        """Finish recording, or rewind replay for the next execution window.
+
+        A replay window need not end where the trace does. With a varying number of
+        microbatches per step, for example from packing variable-length sequences,
+        a shorter window ends mid-trace and a longer one wraps past the trace's end.
+        Each microbatch of a non-pipelined schedule repeats the same hooks, so both
+        still follow the trace. Every hook is checked with ExecutionOrder.expect(),
+        so a window that does not follow the trace still fails.
+        """
         self._recording_execution_order = False
+        self.execution_order.rewind()
 
     def post_backward(self) -> None:
         """Complete the execution order after all backwards in this schedule."""

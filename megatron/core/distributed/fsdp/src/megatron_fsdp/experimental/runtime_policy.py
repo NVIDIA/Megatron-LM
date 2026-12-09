@@ -46,7 +46,10 @@ class RuntimePolicy:
     """Use registration order, or record execution until context.post_backward().
 
     Schedules call post_backward() once after all microbatch backwards. Subsequent
-    schedules must repeat the trace consistently across data-parallel ranks.
+    schedules must repeat the trace consistently across data-parallel ranks. A
+    schedule may stop before the trace ends or wrap past it, for example when it
+    runs a different number of non-pipelined microbatches; each hook must still
+    match the trace.
     The first iteration must be a training forward/backward pass.
     Evaluation mode is treated as forward-only and does not replay the training trace.
     Discard the context if recording fails.

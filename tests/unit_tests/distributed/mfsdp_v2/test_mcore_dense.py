@@ -556,19 +556,21 @@ def test_prepare_distributed_model_matches_unsharded_losses(
         data_parallel_sharding_strategy="optim_grads_params",
     )
     inputs = torch.randn(4, 16, device=device)
-    expected = run_forward_backward_on_microbatches(
-        baseline, lambda: baseline(inputs).square().mean(), num_microbatches=2
+    [expected] = run_forward_backward_on_microbatches(
+        baseline, lambda: baseline(inputs).square().mean()
     )
     [model] = prepare_existing_model_chunks_for_distributed_training(
         [layer], config, process_group_collection, ddp_config=ddp_config, use_megatron_fsdp=True
     )
-    for _ in range(2):
+    # The first step records two microbatches. Later steps replay the trace with
+    # more microbatches, wrapping past its end, and then fewer, stopping mid-trace.
+    for num_microbatches in (2, 3, 1):
         model.zero_grad(set_to_none=True)
         actual = run_forward_backward_on_microbatches(
-            model, lambda: model(inputs).square().mean(), num_microbatches=2
+            model, lambda: model(inputs).square().mean(), num_microbatches=num_microbatches
         )
         finalize_model_grads([model], pg_collection=process_group_collection)
-        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(actual, [expected] * num_microbatches)
 
 
 def test_joins_shared_context(process_group_collection, distributed_setup):
