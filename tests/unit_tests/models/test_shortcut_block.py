@@ -1189,7 +1189,9 @@ def test_fused_seams_training_matches_unfused(
     parameter gradients within BF16 noise. The kernels apply each norm's epsilon and run its
     forward pre-hooks (DDP's overlapped parameter all-gather waits there), and checkpoint replay
     every ``interval`` layers reproduces outputs and gradients bit for bit."""
-    options = dict(fp32_residual_connection=fp32_residual, layernorm_epsilon=1e-6)
+    options = dict(
+        fp32_residual_connection=fp32_residual, layernorm_epsilon=1e-6, gdp_backend="fla"
+    )
     options |= {} if shortcut else NO_SHORTCUT
     model = _hybrid_model(pattern, mixer, **options).train()
     twin = _unfused_twin(model, pattern, mixer, **options)
@@ -1671,6 +1673,7 @@ def test_gdp_dsa_fuses_residuals_with_shared_indexer_input(model_parallel, optim
         mamba_num_groups=2,
         mamba_state_dim=64,
         gdp_num_householder=3,
+        gdp_backend="fla",
         ffn_hidden_size=256,
         moe_router_dtype="fp32",
         experimental_attention_variant="dsa",
