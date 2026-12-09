@@ -489,10 +489,12 @@ class FsdpModule:
         context.current_stream().wait_event(self._partial_grad_preallocated)
 
         if not recording:
-            # Keep the existing strategy of preparing the next backward module's
-            # fused buffer before this module's reduce-scatter. Fused wgrad writes
-            # into the buffer before post_accumulate_grad runs. A follow-up could
-            # try post-accumulate order for buffers first needed during gradient packing.
+            # Allocate and zero the next module's fused buffer before queuing this module's
+            # reduce-scatter. Both run on the same stream, so allocating later would make
+            # the next backward wait for this reduce-scatter and lose the overlap.
+            # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
+            # Keep using backward order here. A follow-up could use the next
+            # post_accumulate_grad event to choose which module's buffer to allocate early.
             for next_event in order.successors():
                 phase = _weight_prefetch_phase(next_event.kind)
                 if phase is None:
