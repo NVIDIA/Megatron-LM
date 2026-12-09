@@ -54,6 +54,7 @@ from megatron.training.argument_utils import (
 from megatron.training.arguments import parse_and_validate_args
 from megatron.training.datasets.providers import build_gpt_datasets, is_dataset_built_on_rank
 from megatron.training.datasets.utils import get_dataset_input_length
+from megatron.training.distillation.v3_options import paired_phases
 from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.losses import build_loss_func, language_model_loss
 from megatron.training.training import update_seqlen_stats_from_cu_seqlens
@@ -154,7 +155,7 @@ def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroup
     batch = {}
     if tp_rank == 0:
         batch = next(data_iterator)
-        if get_args().logits_save_inputs or get_args().logits_load_inputs:
+        if any(paired_phases(cfg)):
             from megatron.training.distillation.v3_runtime import on_tp0_batch
 
             batch = on_tp0_batch(batch, hybrid=True, vp_stage=vp_stage)
@@ -221,7 +222,7 @@ def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroup
         ),
         tokens_per_sample=seq_length,
     )
-    if get_args().logits_load_inputs:
+    if paired_phases(cfg)[1]:
         from megatron.training.distillation.v3_runtime import stage_targets
 
         stage_targets(vp_stage=vp_stage)
@@ -296,7 +297,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     ``pretrain_gpt.py`` and ``pretrain_hybrid_flex.py``, called with the shared rank
     predicate.
     """
-    if get_args().logits_load_inputs:
+    if paired_phases(get_run_config())[1]:
         from megatron.training.distillation.v3_datasets import build_validation_datasets
 
         return build_validation_datasets(

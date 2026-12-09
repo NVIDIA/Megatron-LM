@@ -26,6 +26,18 @@ _LOAD_ALIASES = {
 }
 
 
+def paired_phases(config: Any) -> tuple[bool, bool]:
+    """Return whether a run dumps or reads a V3 paired cache, from its run configuration.
+
+    Teachers always dump V3; students read V3 unless their format is 1 or 2.
+    """
+    offline = getattr(config, "offline_distillation", None)
+    if offline is None:
+        return False, False
+    save, load = offline.teacher_save, offline.student_load
+    return save is not None, load is not None and load.paired_inputs
+
+
 class _RunOptions:
     def __init__(self, args: Any, config: Any, state: Any):
         object.__setattr__(self, "_args", args)
@@ -100,11 +112,10 @@ class _RunOptions:
             save, load = self._phase("teacher_save"), self._phase("student_load")
             if name == "logits_save_corpus_root":
                 return save.directory if save is not None and save.corpus_source else None
-            # Teachers always dump V3; students read V3 unless their format is 1 or 2.
             if name == "logits_save_inputs":
-                return save is not None
+                return paired_phases(self._config)[0]
             if name == "logits_load_inputs":
-                return load is not None and load.paired_inputs
+                return paired_phases(self._config)[1]
             if name in ("logits_load_corpus_blend", "logits_save_corpus_source"):
                 return None
             if name == "seq_length":
