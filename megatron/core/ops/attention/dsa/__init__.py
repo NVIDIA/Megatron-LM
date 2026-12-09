@@ -17,6 +17,7 @@ on every TP rank, average their gradients over TP and are checkpointed as replic
 * ``dsa_min_memory`` -- the tiled DSA-over-GQA training path, which keeps no full score or mask
   matrix for backward.
 * ``dsa_gqa_inference`` -- DSA over GQA in dynamic batching, over the paged caches.
+* ``dsa_gqa_flashinfer`` -- the same on FlashInfer's DSA kernels and FA4.
 * ``dsa_kernels`` -- the fused-kernel hooks, served by ``dsa_tilelang_kernels`` and
   ``dsa_cudnn_kernels``.
 * ``dsa_layout``, ``dsa_masking`` and ``dsa_indexer_loss`` -- the THD and context-parallel
@@ -46,9 +47,12 @@ batching. ``dsa_kernel_backend`` chooses ``min-memory-triton`` (``none`` resolve
 ``reference``, a dense-mask path; ``tilelang`` and ``cudnn`` are rejected.
 ``dsa_fwd_use_dense_attn`` runs dense attention and a dense KL loss to warm up the indexer.
 
-Only DSA over GQA runs dynamic-batching inference. The inference context allocates the paged
-KV and indexer-key caches and the ``DSAMetadata`` row plan; ``DSGQACoreAttention`` appends each
-step's indexer keys. Prefill rows score with Triton; decode rows score with Gluon and select
-with FlashInfer's GVR2 top-k, or take the prefill row path in deterministic mode. FlashInfer is
-imported at call.
+Only DSA over GQA runs dynamic-batching inference, on the kernels that
+``InferenceConfig.dsa_backend`` names. The inference context allocates the paged KV and
+indexer-key caches and the backend's step plan (``DSAMetadata`` or ``FlashInferDSAMetadata``);
+``DSGQACoreAttention`` appends each step's indexer keys. With ``"triton"`` (the default,
+``dsa_gqa_inference``), prefill rows score with Triton; decode rows score with Gluon and select
+with FlashInfer's GVR2 top-k, or take the prefill row path in deterministic mode.
+``"flashinfer"`` (``dsa_gqa_flashinfer``) runs FlashInfer's DSA kernels and FA4, and raises if
+they are missing. Each backend's module, and FlashInfer with it, is imported on first use.
 """

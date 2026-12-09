@@ -269,7 +269,7 @@ def test_frozen_weights_without_input_gradients(distributed_setup):
                 mode=(
                     GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                     if is_last
-                    else GradientFinalizationMode.SKIP_OUTER
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
                 )
             ):
                 model(torch.ones(2, 4, device=device)).sum().backward()

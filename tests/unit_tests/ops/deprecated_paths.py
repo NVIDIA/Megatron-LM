@@ -107,6 +107,9 @@ FORWARDED = {
     "megatron.core.transformer.experimental_attention_variant.dsa_gqa": (
         "megatron.core.ops.attention.dsa.dsa_gqa",
     ),
+    "megatron.core.transformer.experimental_attention_variant.dsa_gqa_flashinfer": (
+        "megatron.core.ops.attention.dsa.dsa_gqa_flashinfer",
+    ),
     "megatron.core.transformer.experimental_attention_variant.dsa_gqa_inference": (
         "megatron.core.ops.attention.dsa.dsa_gqa_inference",
     ),
