@@ -1,0 +1,440 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# The module structure follows DeepSeek's reference implementation of DeepSeek-V4.1:
+# https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/inference/model.py
+# Source license: MIT (Copyright (c) 2023 DeepSeek); see LICENSE.deepseek in this directory.
+
+"""DeepSeek-V4.1 attention sublayer and hyper-connection mixer as plain PyTorch modules.
+
+The attention is multi-latent attention over a sliding window of raw keys plus, on layers with a
+compression ratio, the top-scoring positions of a compressed key/value sequence (CSA2). Layers
+share that compressed sequence and the selection through a :class:`CSA2State`:
+
+* a *KV source* layer compresses its own input and publishes the compressed keys/values and the
+  index keys derived from them;
+* an *index source* layer runs its indexer over the published index keys and publishes the
+  selected positions (a "Full" layer is both; a "Reindex" layer is an index source only);
+* every other layer with a compression ratio reuses the last published selection ("Reuse").
+
+The parameter names match Megatron Core's DeepSeek-V4 attention and hyper-connection modules.
+All modules take batch-major tensors and treat every row as one causal document.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import ops
+
+
+@dataclass(frozen=True)
+class CSA2LayerRole:
+    """What one attention layer contributes to, and reads from, the shared CSA2 state."""
+
+    compress_ratio: int
+    """0 for sliding-window attention only; otherwise tokens per compressed position."""
+
+    is_kv_source: bool
+    """The layer compresses its input into the shared keys/values and index keys."""
+
+    is_index_source: bool
+    """The layer selects compressed positions with its own indexer."""
+
+    is_candidate_source: bool
+    """The layer's indexer also publishes the candidate blocks for later index sources."""
+
+    uses_candidates: bool
+    """The layer's indexer selects inside the candidate blocks of an earlier layer."""
+
+
+def csa2_layer_role(config: Any, layer_number: int) -> CSA2LayerRole:
+    """Read a layer's CSA2 role from the model config.
+
+    Args:
+        config: Config with ``csa_compress_ratios`` and the ``csa2_*`` layer lists, all indexed
+            by zero-based physical layer.
+        layer_number: One-based physical layer number of the attention layer.
+    """
+    index = layer_number - 1
+    candidate_source = config.csa2_candidate_source_layer
+    is_index_source = index in config.csa2_index_source_layers
+    return CSA2LayerRole(
+        compress_ratio=config.csa_compress_ratios[index],
+        is_kv_source=index in config.csa2_kv_source_layers,
+        is_index_source=is_index_source,
+        is_candidate_source=candidate_source is not None and index == candidate_source,
+        uses_candidates=(
+            is_index_source and candidate_source is not None and index > candidate_source
+        ),
+    )
+
+
+@dataclass
+class CSA2State:
+    """Tensors that attention layers hand down the stack during one forward pass."""
+
+    compressed_kv: Tensor | None = None
+    """``[batch, positions, head_dim]`` rotated compressed keys/values of the last KV source."""
+
+    index_keys: Tensor | None = None
+    """``[batch, positions, index_head_dim]`` rotated index keys of the last KV source."""
+
+    topk_indices: Tensor | None = None
+    """``[batch, sequence, slots]`` selection of the last index source."""
+
+    candidates: Tensor | None = None
+    """``[batch, sequence, positions]`` candidate mask of the candidate source."""
+
+    compress_ratio: int = 0
+    """Compression ratio of the published keys/values."""
+
+
+class V41RMSNorm(nn.Module):
+    """RMS normalization computed in FP32, with the epsilon inside the square root."""
+
+    def __init__(self, dim: int, eps: float) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Normalize the last dimension of ``x``."""
+        return ops.rms_norm(x, self.weight, self.eps)
+
+
+def _linear(
+    in_features: int, out_features: int, init_method: Callable[[Tensor], Any] | None
+) -> nn.Linear:
+    layer = nn.Linear(in_features, out_features, bias=False)
+    if init_method is not None:
+        init_method(layer.weight)
+    return layer
+
+
+class V41Compressor(nn.Module):
+    """Pool ``compress_ratio`` consecutive tokens into one key/value latent, before RoPE."""
+
+    def __init__(
+        self, config: Any, compress_ratio: int, init_method: Callable[[Tensor], Any] | None
+    ) -> None:
+        super().__init__()
+        self.compress_ratio = compress_ratio
+        self.linear_wkv = _linear(config.hidden_size, config.v_head_dim, init_method)
+        # One token per group needs no gate.
+        self.linear_wgate = (
+            _linear(config.hidden_size, config.v_head_dim, init_method)
+            if compress_ratio > 1
+            else None
+        )
+        self.norm = V41RMSNorm(config.v_head_dim, config.layernorm_epsilon)
+
+    def forward(self, x: Tensor) -> Tensor:
+        """``[batch, sequence, hidden]`` to ``[batch, sequence // compress_ratio, head_dim]``."""
+        if self.linear_wgate is None:
+            return self.norm(self.linear_wkv(x))
+        # The softmax pooling runs in FP32, as do the projections that feed it.
+        hidden = x.float()
+        kv = F.linear(hidden, self.linear_wkv.weight.float())
+        gate = F.linear(hidden, self.linear_wgate.weight.float())
+        return self.norm(ops.pool_compressed_kv(kv, gate, self.compress_ratio).to(x.dtype))
+
+
+class V41Indexer(nn.Module):
+    """Select the compressed positions each query attends to.
+
+    The selection is not differentiable and this port has no indexer objective, so the indexer
+    runs without gradients and its parameters are frozen.
+    """
+
+    def __init__(
+        self, config: Any, role: CSA2LayerRole, init_method: Callable[[Tensor], Any] | None
+    ) -> None:
+        super().__init__()
+        self.role = role
+        self.n_heads = config.dsa_indexer_n_heads
+        self.head_dim = config.dsa_indexer_head_dim
+        self.rope_dim = config.qk_pos_emb_head_dim
+        self.topk = config.dsa_indexer_topk
+        self.candidate_topk_blocks = config.csa2_candidate_topk_blocks
+        self.candidate_block_size = config.csa2_candidate_block_size
+        self.linear_wq_b = _linear(config.q_lora_rank, self.n_heads * self.head_dim, init_method)
+        self.linear_weights_proj = _linear(config.hidden_size, self.n_heads, init_method)
+        # Index keys derive from the compressor's latent, so only a KV source owns them.
+        self.linear_wk = self.k_norm = None
+        if role.is_kv_source:
+            self.linear_wk = _linear(config.v_head_dim, self.head_dim, init_method)
+            self.k_norm = V41RMSNorm(self.head_dim, config.layernorm_epsilon)
+        self.requires_grad_(False)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        x: Tensor,
+        query_latent: Tensor,
+        kv_latent: Tensor | None,
+        freqs: Tensor,
+        group_freqs: Tensor,
+        state: CSA2State,
+        offset: int,
+    ) -> Tensor:
+        """Return ``[batch, sequence, slots]`` rows of the selected compressed positions.
+
+        Args:
+            x: ``[batch, sequence, hidden]`` attention input.
+            query_latent: ``[batch, sequence, q_lora_rank]`` normalized query latent.
+            kv_latent: This layer's compressed latent before RoPE; required on a KV source.
+            freqs: ``[sequence, rope_dim // 2]`` rotations of the token positions.
+            group_freqs: Rotations of the first token of every compressed group.
+            state: Shared CSA2 state; a KV source publishes its index keys and a candidate
+                source its candidate blocks.
+            offset: Row of the first compressed position in the attention's key/value tensor.
+        """
+        ratio = self.role.compress_ratio
+        seq_len = x.size(1)
+        if self.linear_wk is not None:
+            if kv_latent is None:
+                raise ValueError("A CSA2 KV source must compress its input before indexing.")
+            keys = self.k_norm(self.linear_wk(kv_latent))
+            state.index_keys = ops.rotate_tail(keys, group_freqs, self.rope_dim)
+        if state.index_keys is None:
+            raise ValueError("A CSA2 index source needs index keys from an earlier KV source.")
+
+        query = self.linear_wq_b(query_latent).unflatten(-1, (self.n_heads, self.head_dim))
+        query = ops.rotate_tail(query, freqs, self.rope_dim)
+        head_weights = self.linear_weights_proj(x) * (self.head_dim**-0.5 * self.n_heads**-0.5)
+        visible = ops.visible_compressed_lengths(seq_len, ratio, x.device)
+        scores = ops.indexer_scores(
+            query, state.index_keys[:, : seq_len // ratio], head_weights, visible
+        )
+        if self.role.is_candidate_source:
+            state.candidates = ops.select_candidate_blocks(
+                scores, visible, self.candidate_topk_blocks, self.candidate_block_size
+            )
+        elif self.role.uses_candidates:
+            if state.candidates is None:
+                raise ValueError("The CSA2 candidate source must run before its consumers.")
+            scores = scores.masked_fill(~state.candidates, -torch.inf)
+        return ops.select_topk_positions(scores, visible, self.topk, offset)
+
+
+class V41CoreAttention(nn.Module):
+    """Sparse attention kernel inputs: the sink logits and the CSA2 compressor and indexer."""
+
+    def __init__(
+        self, config: Any, role: CSA2LayerRole, init_method: Callable[[Tensor], Any] | None
+    ) -> None:
+        super().__init__()
+        self.role = role
+        self.rope_dim = config.qk_pos_emb_head_dim
+        self.attn_sink = nn.Parameter(torch.zeros(config.num_attention_heads))
+        self.compressor = (
+            V41Compressor(config, role.compress_ratio, init_method) if role.is_kv_source else None
+        )
+        self.indexer = V41Indexer(config, role, init_method) if role.is_index_source else None
+
+    def compressed_inputs(
+        self, x: Tensor, query_latent: Tensor, freqs: Tensor, state: CSA2State, offset: int
+    ) -> tuple[Tensor, Tensor]:
+        """Return this layer's compressed keys/values and the rows its queries select from them.
+
+        Args:
+            x: ``[batch, sequence, hidden]`` attention input.
+            query_latent: ``[batch, sequence, q_lora_rank]`` normalized query latent.
+            freqs: ``[sequence, rope_dim // 2]`` rotations of the token positions.
+            state: Shared CSA2 state, read and updated according to the layer's role.
+            offset: Row of the first compressed position in the attention's key/value tensor.
+
+        Returns:
+            ``[batch, sequence // ratio, head_dim]`` keys/values and
+            ``[batch, sequence, slots]`` selected rows.
+        """
+        ratio = self.role.compress_ratio
+        batch, seq_len, _ = x.shape
+        positions = seq_len // ratio
+        # A latent stands for the first token of its group.
+        group_freqs = freqs[: seq_len - seq_len % ratio : ratio]
+
+        latent = self.compressor(x) if self.compressor is not None else None
+        # The indexer reads the latent before RoPE, so it runs before the latent is published.
+        if self.indexer is not None:
+            if positions:
+                selected = self.indexer(x, query_latent, latent, freqs, group_freqs, state, offset)
+            else:
+                selected = torch.empty(batch, seq_len, 0, dtype=torch.long, device=x.device)
+            state.topk_indices = selected
+        if latent is not None:
+            state.compressed_kv = ops.rotate_tail(latent, group_freqs, self.rope_dim)
+            state.compress_ratio = ratio
+
+        if state.compressed_kv is None or state.topk_indices is None:
+            raise ValueError(
+                "A CSA2 layer with a compression ratio needs an earlier KV source and index "
+                "source."
+            )
+        if state.compress_ratio != ratio:
+            raise ValueError(
+                f"A CSA2 layer with ratio {ratio} cannot read keys/values compressed with ratio "
+                f"{state.compress_ratio}."
+            )
+        return state.compressed_kv[:, :positions], state.topk_indices
+
+
+class V41SelfAttention(nn.Module):
+    """Multi-latent attention with low-rank queries and a grouped low-rank output projection."""
+
+    def __init__(
+        self, config: Any, role: CSA2LayerRole, init_method: Callable[[Tensor], Any] | None = None
+    ) -> None:
+        super().__init__()
+        self.role = role
+        self.n_heads = config.num_attention_heads
+        self.head_dim = config.v_head_dim
+        self.rope_dim = config.qk_pos_emb_head_dim
+        self.n_groups = config.output_projection_groups
+        self.o_lora_rank = config.output_projection_lora_rank
+        self.window = config.csa_window_size
+        self.scale = self.head_dim**-0.5
+        if self.n_heads % self.n_groups:
+            raise ValueError("The attention heads must divide evenly into output groups.")
+
+        # Sliding-window layers use the plain base; compressed layers the YaRN-scaled one.
+        if role.compress_ratio:
+            self._rope = dict(
+                base=config.csa_compress_rotary_base,
+                original_seq_len=config.original_max_position_embeddings,
+                factor=config.rotary_scaling_factor,
+                beta_fast=config.beta_fast,
+                beta_slow=config.beta_slow,
+            )
+        else:
+            self._rope = dict(base=config.attention_rotary_base)
+
+        hidden, eps = config.hidden_size, config.layernorm_epsilon
+        self.linear_q_down_proj = _linear(hidden, config.q_lora_rank, init_method)
+        self.q_layernorm = V41RMSNorm(config.q_lora_rank, eps)
+        self.linear_q_up_proj = _linear(
+            config.q_lora_rank, self.n_heads * self.head_dim, init_method
+        )
+        self.linear_kv_proj = _linear(hidden, self.head_dim, init_method)
+        self.kv_layernorm = V41RMSNorm(self.head_dim, eps)
+        # Block-diagonal over the groups: each projects only its own heads.
+        self.linear_o_group_proj = nn.Parameter(
+            torch.empty(
+                self.n_groups * self.o_lora_rank, self.n_heads * self.head_dim // self.n_groups
+            )
+        )
+        if init_method is not None:
+            init_method(self.linear_o_group_proj)
+        else:
+            nn.init.normal_(self.linear_o_group_proj, std=0.02)
+        self.linear_proj = _linear(self.n_groups * self.o_lora_rank, hidden, init_method)
+        self.core_attention = V41CoreAttention(config, role, init_method)
+
+    def forward(self, x: Tensor, state: CSA2State) -> Tensor:
+        """Attend within each row of ``x``.
+
+        Args:
+            x: ``[batch, sequence, hidden]`` normalized attention input.
+            state: Shared CSA2 state of this forward pass.
+
+        Returns:
+            ``[batch, sequence, hidden]``.
+        """
+        batch, seq_len, _ = x.shape
+        freqs = ops.rope_frequencies(self.rope_dim, seq_len, device=x.device, **self._rope)
+
+        query_latent = self.q_layernorm(self.linear_q_down_proj(x))
+        query = self.linear_q_up_proj(query_latent).unflatten(-1, (self.n_heads, self.head_dim))
+        query = ops.rotate_tail(query, freqs, self.rope_dim)
+
+        kv = self.kv_layernorm(self.linear_kv_proj(x))
+        kv = ops.rotate_tail(kv, freqs, self.rope_dim)
+        indices = ops.window_indices(seq_len, self.window, x.device).expand(batch, -1, -1)
+        if self.role.compress_ratio:
+            compressed, selected = self.core_attention.compressed_inputs(
+                x, query_latent, freqs, state, offset=seq_len
+            )
+            kv = torch.cat([kv, compressed], dim=1)
+            indices = torch.cat([indices, selected], dim=-1)
+
+        output = ops.sparse_attention(query, kv, self.core_attention.attn_sink, indices, self.scale)
+        # Remove the query's rotation again, so every position's output is in one frame.
+        output = ops.rotate_tail(output, freqs, self.rope_dim, inverse=True)
+        output = output.reshape(batch, seq_len, self.n_groups, -1)
+        group_weight = self.linear_o_group_proj.view(self.n_groups, self.o_lora_rank, -1)
+        output = torch.einsum("bsgd,grd->bsgr", output, group_weight)
+        return self.linear_proj(output.flatten(2))
+
+
+class V41AttentionBranch(nn.Module):
+    """Input normalization followed by attention; the residual belongs to the hyper connection."""
+
+    def __init__(
+        self, config: Any, role: CSA2LayerRole, init_method: Callable[[Tensor], Any] | None = None
+    ) -> None:
+        super().__init__()
+        self.input_layernorm = V41RMSNorm(config.hidden_size, config.layernorm_epsilon)
+        self.self_attention = V41SelfAttention(config, role, init_method)
+
+    def forward(self, x: Tensor, state: CSA2State) -> Tensor:
+        """``[batch, sequence, hidden]`` to ``[batch, sequence, hidden]``."""
+        return self.self_attention(self.input_layernorm(x), state)
+
+
+class V41HyperConnection(nn.Module):
+    """Single-pass hyper connection around one sublayer.
+
+    The residual is ``mhc_num_residual_streams`` parallel streams. Each sublayer computes one
+    set of mixing coefficients from the streams it reads: it writes back with its own ``post``
+    and ``comb`` and leaves its ``pre`` for the next sublayer, whose input it collapses.
+    """
+
+    def __init__(self, config: Any) -> None:
+        super().__init__()
+        self.n = config.mhc_num_residual_streams
+        self.norm_eps = config.layernorm_epsilon
+        self.eps = config.mhc_epsilon
+        self.sinkhorn_iterations = config.mhc_sinkhorn_iterations
+        num_mixes = self.n * self.n + 2 * self.n
+        self.mapping_proj = nn.Linear(self.n * config.hidden_size, num_mixes, bias=False)
+        nn.init.xavier_uniform_(self.mapping_proj.weight)
+        init_alpha = config.mhc_init_gating_factor
+        self.alpha_pre = nn.Parameter(torch.full((1,), init_alpha))
+        self.alpha_post = nn.Parameter(torch.full((1,), init_alpha))
+        self.alpha_res = nn.Parameter(torch.full((1,), init_alpha))
+        self.bias = nn.Parameter(torch.zeros(num_mixes))
+
+    def forward(
+        self, streams: Tensor, pre_mix: Tensor | None, branch: Callable[[Tensor], Tensor]
+    ) -> tuple[Tensor, Tensor]:
+        """Run ``branch`` on the collapsed streams and mix its output back.
+
+        Args:
+            streams: ``[..., streams * hidden]`` residual streams.
+            pre_mix: ``[..., streams]`` collapse weights left by the previous sublayer, or None
+                for the first sublayer.
+            branch: The sublayer, mapping ``[..., hidden]`` to ``[..., hidden]``.
+
+        Returns:
+            The updated streams and the collapse weights for the next sublayer.
+        """
+        if pre_mix is None:
+            pre_mix = ops.initial_pre_mix(streams, self.n)
+        next_pre, post, comb = ops.hyper_connection_mixes(
+            streams,
+            self.mapping_proj.weight,
+            self.bias,
+            self.alpha_pre,
+            self.alpha_post,
+            self.alpha_res,
+            self.n,
+            self.norm_eps,
+            self.eps,
+            self.sinkhorn_iterations,
+        )
+        output = branch(ops.aggregate_streams(streams, pre_mix, self.n))
+        return ops.mix_streams(output, streams, post, comb, self.n), next_pre

@@ -1,0 +1,446 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""Toy DeepSeek-V4.1 checkpoints in the released format, converted through the Bridge-local model.
+
+The expected logits come from ``deepseek_v41_reference``, a port of DeepSeek's reference forward
+pass, so these tests also cover Megatron Core's MoE layer under the DeepSeek-V4.1 settings.
+"""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from megatron.bridge.models import AutoBridge
+from megatron.bridge.models.deepseek.deepseek_v41.deepseek_v41_bridge import (
+    ENGRAM_TOKEN_MAP_FILENAME,
+    DeepSeekV41Bridge,
+)
+from megatron.bridge.models.deepseek.deepseek_v41.deepseek_v41_config import DeepSeekV41ModelConfig
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import (
+    checkpoint_io,
+    checkpoint_names,
+    engram_hash,
+    released_config,
+)
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.model import DeepSeekV41HybridModel
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from tests.unit_tests.bridge.deepseek import deepseek_v41_reference as reference
+from tests.unit_tests.dist_checkpointing import TempNamedDir
+from tests.unit_tests.test_utilities import Utils
+
+VOCAB = 64
+TOLERANCE = 5e-3
+
+# Six blocks that cover every CSA2 role: window only, Full with ratio 2, Reuse, Full with ratio 1
+# that is also the candidate source, Reuse, and Reindex inside the candidates. Engram precedes
+# blocks 1 and 3.
+_TOY_TEXT_CONFIG = {
+    "model_type": "deepseek_v41_text",
+    "vocab_size": VOCAB,
+    "hidden_size": 64,
+    "moe_intermediate_size": 32,
+    "num_hidden_layers": 6,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 1,
+    "head_dim": 32,
+    "qk_rope_head_dim": 8,
+    "q_lora_rank": 32,
+    "o_lora_rank": 16,
+    "o_groups": 2,
+    "hidden_act": "silu",
+    "swiglu_limit": 10.0,
+    "rms_norm_eps": 1e-20,
+    "initializer_range": 0.02,
+    "tie_word_embeddings": False,
+    "max_position_embeddings": 1024,
+    "rope_theta": 10000,
+    "rope_scaling": {
+        "rope_type": "yarn",
+        "factor": 4,
+        "beta_fast": 32,
+        "beta_slow": 1,
+        "original_max_position_embeddings": 16,
+    },
+    "n_routed_experts": 4,
+    "n_shared_experts": 1,
+    "num_experts_per_tok": 2,
+    "scoring_func": "sqrtsoftplus",
+    "routed_scaling_factor": 1.5,
+    "sliding_window": 4,
+    "compress_ratios": [0, 2, 2, 1, 1, 1],
+    "compress_rope_theta": 160000,
+    "kv_source_layer_ids": [1, 3],
+    "index_source_layer_ids": [1, 3, 5],
+    "index_n_heads": 16,
+    "index_head_dim": 32,
+    "index_topk": 3,
+    "candidate_source_layer_id": 3,
+    "candidate_topk_blocks": 2,
+    "candidate_block_size": 2,
+    "hc_mult": 4,
+    "hc_sinkhorn_iters": 20,
+    "hc_eps": 1e-06,
+    "engram_layer_ids": [1, 3],
+    "engram_max_ngram_size": 3,
+    "engram_vocab_size": 50,
+    "engram_n_heads": 2,
+    "engram_head_dim": 32,
+    "engram_pad_token_id": 2,
+    "engram_compressed_vocab_size": 32,
+    "num_nextn_predict_layers": 0,
+}
+
+# Tensors of the parts the text model does not build; export must return them untouched.
+_SOURCE_ONLY_SHAPES = {
+    "image_start": (64,),
+    "image_newline": (64,),
+    "vision.norm.weight": (16,),
+    "aligner.w1.bias": (64,),
+    "mtp.0.norm.weight": (64,),
+    "layers.0.ffn.gate.bias_vl": (4,),
+}
+
+# Unquantized tensors that Megatron keeps in FP32 whatever the parameter dtype is.
+_FP32_MARKERS = (".hc_attn_", ".hc_ffn_", ".attn.attn_sink", ".ffn.gate.bias")
+
+# Weight tensors that the release stores quantized, by the suffix of their name.
+_FP8_SUFFIXES = (
+    "attn.wq_a.weight",
+    "attn.wq_b.weight",
+    "attn.wkv.weight",
+    "attn.wo_a.weight",
+    "attn.wo_b.weight",
+    "attn.indexer.wq_b.weight",
+    "engram.wkv.weight",
+)
+
+
+def _fields() -> SimpleNamespace:
+    """The toy settings under Megatron's field names, as the reference reads them."""
+    return SimpleNamespace(**released_config.transformer_fields(_TOY_TEXT_CONFIG))
+
+
+def _token_map() -> torch.Tensor:
+    return torch.arange(VOCAB) % _TOY_TEXT_CONFIG["engram_compressed_vocab_size"]
+
+
+def _released_state() -> dict[str, torch.Tensor]:
+    torch.manual_seed(0)
+    fields = _fields()
+    state = reference.released_state(
+        fields, VOCAB, reference.engram_constants(fields, _token_map())
+    )
+    for name, shape in _SOURCE_ONLY_SHAPES.items():
+        state[name] = torch.randn(shape)
+    return state
+
+
+def _quantize(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Store the weights the release quantizes in its FP8 and packed FP4 layouts.
+
+    The other text tensors take the dtype a BF16 Megatron model holds them in, so an export of
+    that model can be compared with this state dtype for dtype.
+    """
+    e8m0 = torch.float8_e8m0fnu
+    quantized = {}
+    for name, tensor in state.items():
+        rows, cols = tensor.shape if tensor.ndim == 2 else (0, 0)
+        if ".experts." in name and name.startswith("layers."):
+            scale_shape = (rows, cols // 32)  # Packed FP4: one scale per 32 columns of a row.
+        elif checkpoint_names.is_engram_table(name):
+            scale_shape = (rows, cols // 32)
+        elif name.endswith(_FP8_SUFFIXES) or ".shared_experts." in name:
+            scale_shape = (-(-rows // 32), -(-cols // 32))
+        else:
+            keeps_dtype = checkpoint_names.is_source_only(name) or any(
+                marker in name for marker in _FP32_MARKERS
+            )
+            quantized[name] = tensor if keeps_dtype else tensor.bfloat16()
+            continue
+        template = {checkpoint_names.scale_name(name): torch.ones(scale_shape).to(e8m0)}
+        quantized.update(checkpoint_io.quantize_like_release(name, tensor, template))
+    return quantized
+
+
+def _dequantized(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Every tensor of ``state`` in FP32, with the scale companions folded into their weights."""
+    scales = {checkpoint_names.scale_name(name) for name in state} & set(state)
+    return {
+        name: checkpoint_io.dequantize_released_weight(name, state).float()
+        for name in state
+        if name not in scales
+    }
+
+
+def _toy_checkpoint(directory, *, quantized: bool = False):
+    """Save a released-format toy checkpoint with its Engram token map and return the path."""
+    checkpoint = directory / "checkpoint"
+    checkpoint.mkdir(parents=True, exist_ok=True)
+    table_sizes = engram_hash.engram_table_sizes(2, 3, 2, 50)
+    text_config = dict(
+        _TOY_TEXT_CONFIG, engram_num_embeddings=[sum(map(sum, layer)) for layer in table_sizes]
+    )
+    config = {
+        "architectures": [released_config.ARCHITECTURE],
+        "model_type": released_config.MODEL_TYPE,
+        "text_config": text_config,
+    }
+    if quantized:
+        config["quantization_config"] = {
+            "quant_method": "fp8",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4",
+        }
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    state = _released_state()
+    save_file(_quantize(state) if quantized else state, checkpoint / "model.safetensors")
+    torch.save(_token_map(), checkpoint / ENGRAM_TOKEN_MAP_FILENAME)
+    return checkpoint
+
+
+def _relative_max_diff(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return (actual - expected).abs().max().item() / max(1.0, expected.abs().max().item())
+
+
+def _bridge_for(text_config: dict) -> DeepSeekV41Bridge:
+    bridge = DeepSeekV41Bridge()
+    bridge.hf_config = SimpleNamespace(text_config=text_config)
+    return bridge
+
+
+class TestDeepSeekV41Config:
+    """The released config becomes a valid model config; unsupported settings are rejected."""
+
+    def _config(self) -> DeepSeekV41ModelConfig:
+        config = _bridge_for(_TOY_TEXT_CONFIG).hf_config_to_model_config(
+            SimpleNamespace(text_config=_TOY_TEXT_CONFIG)
+        )
+        config.engram_token_map_path = "engram_token_map.pt"
+        return config
+
+    def test_released_config_converts_and_validates(self):
+        config = self._config()
+        assert isinstance(config, DeepSeekV41ModelConfig)
+        assert config.num_layers == 12 and config.vocab_size == VOCAB
+        assert config.csa2_kv_source_layers == [2, 6]
+        assert config.engram_layers == [2, 6]
+        assert config.hybrid_layer_pattern is None
+        config.validate()
+
+    @pytest.mark.parametrize(
+        ("field", "value", "error"),
+        [
+            ("tensor_model_parallel_size", 2, NotImplementedError),
+            ("pipeline_model_parallel_size", 2, NotImplementedError),
+            ("context_parallel_size", 2, NotImplementedError),
+            ("recompute_granularity", "full", NotImplementedError),
+            ("enable_mhc_connections", True, ValueError),
+            ("expert_model_parallel_size", 2, NotImplementedError),
+            ("csa2_kv_source_layers", [2, 8], ValueError),
+            ("csa2_index_source_layers", [6, 10], ValueError),
+            ("csa2_candidate_source_layer", 4, ValueError),
+            ("csa2_candidate_topk_blocks", 1, ValueError),
+            ("csa_compress_ratios", [0, 0, 2, 0, 1, 0, 1, 0, 1, 0, 1, 0], ValueError),
+            ("engram_layers", [3], ValueError),
+            ("engram_token_map_path", None, ValueError),
+        ],
+    )
+    def test_unsupported_settings_are_rejected(self, field, value, error):
+        config = self._config()
+        setattr(config, field, value)
+        with pytest.raises(error):
+            config.validate()
+
+    def test_frozen_engram_tables_allow_expert_parallelism(self):
+        config = self._config()
+        config.expert_model_parallel_size = 2
+        config.engram_freeze_tables = True
+        config.validate()
+
+    def test_exported_config_restores_the_released_fields(self):
+        exported = DeepSeekV41Bridge.megatron_to_hf_config(self._config())
+        assert exported["model_type"] == "deepseek_v41"
+        text = exported["text_config"]
+        assert text.pop("max_position_embeddings") == 1024
+        assert text == {name: _TOY_TEXT_CONFIG.get(name, text[name]) for name in text}
+        assert text["engram_num_embeddings"] == [
+            sum(map(sum, layer)) for layer in engram_hash.engram_table_sizes(2, 3, 2, 50)
+        ]
+
+
+class TestDeepSeekV41CheckpointCoverage:
+    """Every text tensor of a released-format checkpoint maps to a Megatron parameter."""
+
+    def test_every_text_tensor_has_a_mapping(self):
+        registry = _bridge_for(_TOY_TEXT_CONFIG).mapping_registry()
+        state = _released_state()
+        unmapped = [
+            name
+            for name in state
+            if not checkpoint_names.is_source_only(name)
+            and not checkpoint_names.is_engram_table(name)
+            and registry.hf_to_megatron_lookup(name) is None
+        ]
+        assert unmapped == []
+        assert set(state) - set(_SOURCE_ONLY_SHAPES) == checkpoint_names.released_text_weight_names(
+            _TOY_TEXT_CONFIG
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds Megatron models on GPU.")
+class TestDeepSeekV41ToyConversion:
+    """Reference parity, gradients and export of random toy DeepSeek-V4.1 checkpoints."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @staticmethod
+    def _import(directory):
+        bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+        config = bridge.get_model_config()
+        config.params_dtype = torch.float32
+        config.bf16 = config.fp16 = False
+        config.pipeline_dtype = config.autocast_dtype = torch.float32
+        config.gradient_accumulation_fusion = False
+        models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
+        return bridge, models
+
+    @staticmethod
+    def _reference_logits(source: dict, input_ids: torch.Tensor) -> torch.Tensor:
+        fields = _fields()
+        constants = reference.engram_constants(fields, _token_map().to(input_ids.device))
+        hidden = reference.forward(source, fields, constants, input_ids)
+        return hidden @ source["head.weight"].float().T
+
+    @pytest.mark.parametrize("quantized", [False, True], ids=["fp32", "fp8-fp4"])
+    def test_logits_and_gradients_match_the_reference(self, tmp_path_dist_ckpt, quantized):
+        with TempNamedDir(
+            tmp_path_dist_ckpt / f"deepseek_v41_parity_{int(quantized)}"
+        ) as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory, quantized=quantized)
+            torch.distributed.barrier()
+            source = load_file(directory / "checkpoint" / "model.safetensors")
+            _, models = self._import(directory)
+        source = {name: tensor.cuda() for name, tensor in _dequantized(source).items()}
+        model = models[0].eval()
+        assert isinstance(model, DeepSeekV41HybridModel)
+
+        torch.manual_seed(7)
+        batch, seq = 2, 21
+        input_ids = torch.randint(0, VOCAB, (batch, seq), device="cuda")
+        position_ids = torch.arange(seq, device="cuda").unsqueeze(0).expand(batch, -1)
+        with torch.no_grad():
+            expected = self._reference_logits(source, input_ids)
+            logits = model(input_ids, position_ids, None, runtime_gather_output=True).float()
+        assert _relative_max_diff(logits, expected) < TOLERANCE
+
+        # Two packed documents: attention, compression groups and n-grams restart at the boundary.
+        lengths = [seq, seq - 8]
+        packed = torch.cat([input_ids[0], input_ids[1, : lengths[1]]]).unsqueeze(0)
+        cu_seqlens = torch.tensor([0, lengths[0], sum(lengths)], device="cuda", dtype=torch.int32)
+        packed_seq_params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            max_seqlen_q=max(lengths),
+            max_seqlen_kv=max(lengths),
+        )
+        packed_positions = torch.cat([torch.arange(n) for n in lengths]).unsqueeze(0).cuda()
+        with torch.no_grad():
+            packed_logits = model(
+                packed,
+                packed_positions,
+                None,
+                packed_seq_params=packed_seq_params,
+                runtime_gather_output=True,
+            ).float()[0]
+            second = self._reference_logits(source, input_ids[1:, : lengths[1]])[0]
+        assert _relative_max_diff(packed_logits, torch.cat([expected[0], second])) < TOLERANCE
+
+        model.train()
+        targets = torch.roll(input_ids, -1, dims=1).reshape(-1)
+        loss = torch.nn.functional.cross_entropy(
+            model(input_ids, position_ids, None, runtime_gather_output=True)
+            .float()
+            .reshape(-1, VOCAB),
+            targets,
+        )
+        embedding = source["embed.weight"].clone().requires_grad_(True)
+        reference_loss = torch.nn.functional.cross_entropy(
+            self._reference_logits(dict(source, **{"embed.weight": embedding}), input_ids).reshape(
+                -1, VOCAB
+            ),
+            targets,
+        )
+        loss.backward()
+        reference_loss.backward()
+        assert abs(loss.item() - reference_loss.item()) < TOLERANCE
+        gradient = model.embedding.word_embeddings.weight.grad.float()
+        assert _relative_max_diff(gradient, embedding.grad) < TOLERANCE
+        # The indexer selects without gradients, so its parameters are frozen.
+        for name, parameter in model.named_parameters():
+            assert parameter.requires_grad != (".indexer." in name), name
+
+    def test_fp32_checkpoint_round_trips_exactly(self, tmp_path_dist_ckpt):
+        with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_round_trip") as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            source = load_file(directory / "checkpoint" / "model.safetensors")
+            bridge, models = self._import(directory)
+            exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+
+        assert set(exported) == set(source)
+        for name, tensor in exported.items():
+            assert tensor.dtype == source[name].dtype, name
+            torch.testing.assert_close(tensor, source[name], rtol=0, atol=0, msg=name)
+
+    def test_quantized_checkpoint_round_trips_to_the_same_values(self, tmp_path_dist_ckpt):
+        with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_quantized_round_trip") as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory, quantized=True)
+            torch.distributed.barrier()
+            source = load_file(directory / "checkpoint" / "model.safetensors")
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            # BF16 parameters, as a real import holds them.
+            models = bridge.get_model(
+                bridge.get_model_config(), wrap_with_ddp=False, mixed_precision_wrapper=None
+            )
+            exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+
+        assert set(exported) == set(source)
+        for name, tensor in exported.items():
+            assert tensor.dtype == source[name].dtype and tensor.shape == source[name].shape, name
+        restored, expected = _dequantized(exported), _dequantized(source)
+        for name, tensor in restored.items():
+            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
+
+    def test_frozen_engram_tables_export_the_source_tensor(self, tmp_path_dist_ckpt):
+        with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_frozen_engram") as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            source = load_file(directory / "checkpoint" / "model.safetensors")
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            config = bridge.get_model_config()
+            config.engram_freeze_tables = True
+            models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
+            for layer in models[0].decoder.layers:
+                if getattr(layer, "engram", None) is not None:
+                    assert not any(
+                        table.weight.requires_grad for table in layer.engram.embedding.tables
+                    )
+            exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+
+        for name in ("layers.1.engram.embed.weight", "layers.3.engram.embed.weight"):
+            torch.testing.assert_close(exported[name], source[name], rtol=0, atol=0, msg=name)

@@ -1,0 +1,458 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""Megatron Bridge for the text backbone of DeepSeek-V4.1 (``deepseek-ai/DeepSeek-V4.1-Flash``).
+
+DeepSeek-V4.1 extends DeepSeek-V4 with
+
+* **CSA2** attention: every layer attends to a sliding window; layers with a compression ratio
+  also attend to the top-scoring positions of a compressed key/value sequence that a few *KV
+  source* layers produce and the layers after them share. *Index source* layers select those
+  positions with their own indexer, the others reuse the latest selection, and one index
+  source bounds the later ones to its candidate blocks;
+* **single-pass hyper connections**: each sublayer derives one set of stream-mixing
+  coefficients and hands its collapse weights to the next sublayer, with no learned output
+  contraction;
+* **Engram**: a gated lookup of hashed n-grams, added to the residual streams before two blocks;
+* learned MoE routing in every block (no hash-routed layers).
+
+The model is built from Bridge-local layers on Megatron Core's ``HybridModel`` (see
+``deepseek_v41.modeling``): each released block ``i`` is the attention layer
+``decoder.layers.<2i>`` followed by the MoE layer ``decoder.layers.<2i + 1>``.
+
+Checkpoint format: the release uses DeepSeek's own flat tensor names (``embed.weight``,
+``layers.<i>.attn.wq_a.weight``, ``layers.<i>.ffn.experts.<e>.w1.weight``,
+``layers.<i>.hc_attn_fn`` ...; see ``deepseek_v41.modeling.checkpoint_names``). Attention and
+shared-expert weights and the Engram tables are FP8, routed experts are packed MXFP4, each with
+a ``<name>.scale`` companion (see ``deepseek_v41.modeling.checkpoint_io``). Import dequantizes
+all of them to BF16. Export quantizes them back in the source layout, unless an export dtype is
+given.
+
+Not built: the vision tower and aligner, the image routing bias (``ffn.gate.bias_vl``), and the
+DSpark draft head (``mtp.*``). Export copies those tensors from the source checkpoint unchanged.
+
+Engram tables: a layer's tables are one tensor of about 384M rows in the release and one
+tensor per (n-gram order, hash head) in Megatron. Import reads each rank's rows straight from
+the safetensors file in bounded chunks. Export of frozen tables copies the source tensor; export
+of trainable tables assembles the fused tensor in memory, so it is meant for one
+expert-parallel rank and small models.
+
+The Engram hash needs the tokenizer-derived compressed token map as a ``.pt`` file; see
+:func:`write_engram_token_map`. A file named ``engram_token_map.pt`` in a local checkpoint
+directory is picked up automatically.
+"""
+
+import os
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch import nn
+from transformers import PretrainedConfig
+
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import (
+    HFSourcedWeightTuple,
+    HFWeightTuple,
+    MegatronModelBridge,
+    WeightConversionTask,
+)
+from megatron.bridge.conversion.param_mapping import (
+    AutoMapping,
+    GatedMLPMapping,
+    HCAlphaMapping,
+    MegatronParamMapping,
+    ReplicatedMapping,
+)
+from megatron.bridge.conversion.utils import unwrap_model
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.models.deepseek.deepseek_v41.deepseek_v41_config import (
+    DeepSeekV41ModelConfig,
+    DeepSeekV41TransformerConfig,
+)
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import checkpoint_io
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import checkpoint_names as names
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import engram_hash, released_config
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.model import DeepSeekV41HybridModel
+
+ENGRAM_TOKEN_MAP_FILENAME = "engram_token_map.pt"
+"""Name under which a local checkpoint directory may carry the compressed token map."""
+
+_ENGRAM_ROWS = "engram_rows"
+"""Key of the ``hf_param`` dict that marks a row-streamed Engram table."""
+
+# AutoConfig must know the model type before a checkpoint's config.json can be read.
+released_config.register_deepseek_v41_config()
+
+
+def write_engram_token_map(tokenizer: Any, path: str | os.PathLike) -> int:
+    """Build the Engram compressed token map from a tokenizer and save it for the model.
+
+    Args:
+        tokenizer: The checkpoint's Hugging Face fast tokenizer.
+        path: Destination ``.pt`` file; give it to the model config as
+            ``engram_token_map_path``.
+
+    Returns:
+        The size of the compressed token ID space, which must equal the checkpoint's
+        ``engram_compressed_vocab_size``.
+    """
+    token_map, compressed_vocab_size = engram_hash.build_compressed_token_map(tokenizer)
+    torch.save(torch.tensor(token_map, dtype=torch.int64), path)
+    return compressed_vocab_size
+
+
+class _EngramTableMapping(MegatronParamMapping[checkpoint_io.EngramRowSource]):
+    """One Megatron Engram table <- its row range of the released layer-wide table.
+
+    Import only: several tables share one released tensor, so the bridge writes that tensor
+    itself on export (see ``DeepSeekV41Bridge.stream_weights_megatron_to_hf``).
+    """
+
+    def __init__(self, megatron_param: str, hf_param: str | dict[str, str]) -> None:
+        if isinstance(hf_param, str):
+            hf_param = {_ENGRAM_ROWS: hf_param}
+        super().__init__(megatron_param, hf_param)
+        # All tables of a layer name the same released tensor.
+        self.allow_hf_name_mismatch = True
+
+    def hf_to_megatron(
+        self, hf_weights: checkpoint_io.EngramRowSource, megatron_module: nn.Module
+    ) -> None:
+        """Copy this rank's rows of the table in place; nothing is left for the caller to copy."""
+        hf_weights.copy_rows_into(
+            megatron_module.weight, megatron_module.fused_row_offset + megatron_module.row_start
+        )
+        return None
+
+    def megatron_to_hf(
+        self, megatron_weights: torch.Tensor | None, megatron_module: nn.Module | None
+    ) -> dict[str, torch.Tensor]:
+        """Emit nothing; the bridge exports the fused table."""
+        return {}
+
+
+class _FlattenedMapping(ReplicatedMapping):
+    """A replicated tensor that Megatron stores flat and the release as ``[streams, hidden]``."""
+
+    def hf_to_megatron(self, hf_weights: torch.Tensor, megatron_module: nn.Module) -> torch.Tensor:
+        """Flatten the released tensor."""
+        return super().hf_to_megatron(hf_weights.reshape(-1), megatron_module)
+
+    def megatron_to_hf(
+        self, megatron_weights: torch.Tensor | None, megatron_module: nn.Module | None
+    ) -> dict[str, torch.Tensor]:
+        """Restore the released ``[streams, hidden]`` shape."""
+        exported = super().megatron_to_hf(megatron_weights, megatron_module)
+        if megatron_module is None:
+            return exported
+        return {name: weight.reshape(megatron_module.n, -1) for name, weight in exported.items()}
+
+
+def _hyper_connection_mappings(megatron_prefix: str, hf_prefix: str) -> list:
+    """``hc_<kind>_fn`` / ``_base`` / ``_scale`` <-> the hyper-connection module's parameters."""
+    table = names.HYPER_CONNECTION_NAMES
+    mappings: list = [
+        ReplicatedMapping(f"{megatron_prefix}.{name}", f"{hf_prefix}_{table[name]}")
+        for name in ("mapping_proj.weight", "bias")
+    ]
+    # One released 3-vector <-> three scalar parameters.
+    return mappings + [
+        HCAlphaMapping(f"{megatron_prefix}.{name}", f"{hf_prefix}_{table[name]}", index)
+        for index, name in enumerate(("alpha_pre", "alpha_post", "alpha_res"))
+    ]
+
+
+def _attention_layer_mappings(
+    layer_prefix: str, ck: str, *, compress_ratio: int, is_kv_source: bool, is_index_source: bool
+) -> list:
+    """Mappings of one attention layer; the CSA2 tensors follow the layer's role."""
+    table = names.attention_names(compress_ratio, is_kv_source, is_index_source)
+    mappings = [
+        ReplicatedMapping(f"{layer_prefix}.inner_layer.{megatron_name}", f"{ck}.{hf_name}")
+        for megatron_name, hf_name in table.items()
+    ]
+    return mappings + _hyper_connection_mappings(
+        f"{layer_prefix}.hyper_connection", f"{ck}.hc_attn"
+    )
+
+
+def _moe_layer_mappings(layer_prefix: str, ck: str) -> list:
+    """Mappings of one MoE layer, for grouped and for sequential routed experts."""
+    inner = f"{layer_prefix}.inner_layer"
+    gate, up, down = (names.MOE_EXPERT_PROJECTIONS[role] for role in ("gate", "up", "down"))
+    mappings: list = [
+        AutoMapping(f"{inner}.{megatron_name}", f"{ck}.{hf_name}")
+        for megatron_name, hf_name in names.MOE_NAMES.items()
+    ]
+    for megatron_experts in (
+        "experts.linear_fc{}.weight*",
+        "experts.local_experts.*.linear_fc{}.weight",
+    ):
+        mappings += [
+            GatedMLPMapping(
+                megatron_param=f"{inner}.mlp.{megatron_experts.format(1)}",
+                gate=f"{ck}.ffn.experts.*.{gate}.weight",
+                up=f"{ck}.ffn.experts.*.{up}.weight",
+            ),
+            AutoMapping(
+                f"{inner}.mlp.{megatron_experts.format(2)}", f"{ck}.ffn.experts.*.{down}.weight"
+            ),
+        ]
+    mappings += [
+        GatedMLPMapping(
+            megatron_param=f"{inner}.mlp.shared_experts.linear_fc1.weight",
+            gate=f"{ck}.ffn.shared_experts.{gate}.weight",
+            up=f"{ck}.ffn.shared_experts.{up}.weight",
+        ),
+        AutoMapping(
+            f"{inner}.mlp.shared_experts.linear_fc2.weight",
+            f"{ck}.ffn.shared_experts.{down}.weight",
+        ),
+    ]
+    return mappings + _hyper_connection_mappings(f"{layer_prefix}.hyper_connection", f"{ck}.hc_ffn")
+
+
+def _engram_mappings(layer_prefix: str, ck: str, num_tables: int) -> list:
+    """Mappings of one Engram: the per-head tables, the projection and the gate weights."""
+    engram = f"{layer_prefix}.engram"
+    mappings: list = [
+        _EngramTableMapping(
+            f"{engram}.embedding.tables.{table}.weight", f"{ck}.{names.ENGRAM_TABLE_NAME}"
+        )
+        for table in range(num_tables)
+    ]
+    for megatron_name, hf_name in names.ENGRAM_NAMES.items():
+        # The projection matches the release; the gate weights are stored flat in Megatron.
+        mapping = ReplicatedMapping if megatron_name.endswith(".weight") else _FlattenedMapping
+        mappings.append(mapping(f"{engram}.{megatron_name}", f"{ck}.engram.{hf_name}"))
+    return mappings
+
+
+@MegatronModelBridge.register_bridge(
+    source=released_config.ARCHITECTURE,
+    target=DeepSeekV41HybridModel,
+    model_type=released_config.MODEL_TYPE,
+)
+class DeepSeekV41Bridge(MegatronModelBridge):
+    """Bridge for the text backbone of DeepSeek-V4.1.
+
+    Example:
+        >>> from megatron.bridge import AutoBridge
+        >>> bridge = AutoBridge.from_hf_pretrained("deepseek-ai/DeepSeek-V4.1-Flash")
+        >>> config = bridge.get_model_config()
+    """
+
+    MODEL_CONFIG_CLASS = DeepSeekV41ModelConfig
+    # A plain export (explicit weight dtype) writes no scale companions.
+    PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES = (".scale",)
+
+    def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
+        """The bridge builds the language model only, so the checkpoint needs no projection."""
+        return hf_pretrained
+
+    # ------------------------------------------------------------------ config
+    def _text_config(self) -> Any:
+        hf_config = getattr(self, "hf_config", None)
+        if hf_config is None:
+            hf_pretrained = self.hf_pretrained
+            hf_config = hf_pretrained.config if hasattr(hf_pretrained, "config") else hf_pretrained
+        return released_config.get_text_config(hf_config)
+
+    def _local_engram_token_map(self) -> str | None:
+        """Path of the token map shipped next to a local checkpoint, if there is one."""
+        model_path = getattr(getattr(self, "hf_pretrained", None), "model_name_or_path", None)
+        if model_path is None:
+            return None
+        candidate = Path(str(model_path)) / ENGRAM_TOKEN_MAP_FILENAME
+        return str(candidate) if candidate.is_file() else None
+
+    def hf_config_to_model_config(self, hf_config: PretrainedConfig) -> DeepSeekV41ModelConfig:
+        """Convert the released config into the Bridge-local model config."""
+        text = released_config.get_text_config(hf_config)
+        fields = released_config.transformer_fields(text)
+        transformer = DeepSeekV41TransformerConfig(
+            **fields,
+            engram_token_map_path=(
+                self._local_engram_token_map() if fields["engram_layers"] else None
+            ),
+        )
+        return DeepSeekV41ModelConfig(
+            transformer=transformer,
+            vocab_size=int(released_config.get_field(text, "vocab_size")),
+            seq_length=int(released_config.get_field(text, "max_position_embeddings")),
+            position_embedding_type="none",
+            share_embeddings_and_output_weights=False,
+            should_pad_vocab=False,
+        )
+
+    @classmethod
+    def megatron_to_hf_config(cls, provider: DeepSeekV41ModelConfig) -> dict:
+        """Rebuild the language-model section of the released config from a model config."""
+        return {
+            "architectures": [released_config.ARCHITECTURE],
+            "model_type": released_config.MODEL_TYPE,
+            "dtype": "bfloat16",
+            "text_config": released_config.released_text_config(provider),
+        }
+
+    # ------------------------------------------------------------------ mappings
+    def mapping_registry(self) -> MegatronMappingRegistry:
+        """Released tensors <-> the parameters of ``DeepSeekV41HybridModel``."""
+        text = self._text_config()
+
+        def get(name: str, default: Any = None) -> Any:
+            return released_config.get_field(text, name, default)
+
+        depth = int(get("num_hidden_layers"))
+        ratios = [int(ratio) for ratio in get("compress_ratios")][:depth]
+        kv_sources = {int(block) for block in get("kv_source_layer_ids") or []}
+        index_sources = {int(block) for block in get("index_source_layer_ids") or []}
+
+        mappings: list[MegatronParamMapping] = [
+            # The output norm is a Bridge-local module; the embedding and head are Core's.
+            (ReplicatedMapping if megatron_name.startswith("decoder.") else AutoMapping)(
+                megatron_name, hf_name
+            )
+            for megatron_name, hf_name in names.GLOBAL_NAMES.items()
+        ]
+        for block in range(depth):
+            ck = f"layers.{block}"
+            mappings += _attention_layer_mappings(
+                f"decoder.layers.{2 * block}",
+                ck,
+                compress_ratio=ratios[block],
+                is_kv_source=block in kv_sources,
+                is_index_source=block in index_sources,
+            )
+            mappings += _moe_layer_mappings(f"decoder.layers.{2 * block + 1}", ck)
+
+        num_tables = (int(get("engram_max_ngram_size", 4)) - 1) * int(get("engram_n_heads", 8))
+        for block in get("engram_layer_ids") or []:
+            mappings += _engram_mappings(
+                f"decoder.layers.{2 * int(block)}", f"layers.{int(block)}", num_tables
+            )
+        return MegatronMappingRegistry(*mappings)
+
+    # ------------------------------------------------------------------ import
+    def maybe_modify_loaded_hf_weight(
+        self, hf_param: str | dict[str, str], hf_state_dict: Mapping[str, torch.Tensor]
+    ) -> Any:
+        """Load a task's tensors, dequantizing FP8 and packed FP4 weights to BF16.
+
+        An Engram table is not loaded here: its mapping reads the rows it needs.
+        """
+        if isinstance(hf_param, dict):
+            if _ENGRAM_ROWS in hf_param:
+                return checkpoint_io.EngramRowSource(hf_state_dict, hf_param[_ENGRAM_ROWS])
+            return {
+                key: self.maybe_modify_loaded_hf_weight(name, hf_state_dict)
+                for key, name in hf_param.items()
+            }
+        return checkpoint_io.dequantize_released_weight(hf_param, hf_state_dict)
+
+    def _load_hf_weights(
+        self, hf_param: str | dict[str, str], hf_state_dict: Mapping[str, torch.Tensor]
+    ) -> Any:
+        """Keep the generic FP8 inspection away from the lazily read Engram tables."""
+        if isinstance(hf_param, dict) and _ENGRAM_ROWS in hf_param:
+            return self.maybe_modify_loaded_hf_weight(hf_param, hf_state_dict)
+        return super()._load_hf_weights(hf_param, hf_state_dict)
+
+    # ------------------------------------------------------------------ export
+    def maybe_modify_converted_hf_weight(
+        self,
+        task: WeightConversionTask,
+        converted_weights_dict: dict[str, torch.Tensor],
+        hf_state_dict: Mapping[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        """Restore the source checkpoint's quantized weight/scale pairs.
+
+        With an explicit export dtype the weights stay as they are; the generic export path
+        casts them.
+        """
+        if task.weight_dtype is not None:
+            return converted_weights_dict
+        result: dict[str, torch.Tensor] = {}
+        for name, weight in converted_weights_dict.items():
+            result.update(checkpoint_io.quantize_like_release(name, weight, hf_state_dict))
+        return result
+
+    @staticmethod
+    def _trainable_engram_tables(megatron_model: Any) -> dict[str, torch.Tensor]:
+        """Fused ``{released name: table}`` of every Engram whose tables are trainable."""
+        fused = {}
+        for model in unwrap_model(megatron_model):
+            for index, layer in enumerate(model.decoder.layers):
+                engram = getattr(layer, "engram", None)
+                if engram is None:
+                    continue
+                tables = engram.embedding.tables
+                if not any(table.weight.requires_grad for table in tables):
+                    continue
+                if engram.embedding.ep_size != 1:
+                    raise NotImplementedError(
+                        "Exporting trained Engram tables requires one expert-parallel rank."
+                    )
+                fused[f"layers.{index // 2}.{names.ENGRAM_TABLE_NAME}"] = torch.cat(
+                    [table.weight.detach() for table in tables], dim=0
+                )
+        return fused
+
+    @torch.no_grad()
+    def stream_weights_megatron_to_hf(
+        self,
+        megatron_model: Any,
+        hf_pretrained: PreTrainedCausalLM,
+        cpu: bool = True,
+        show_progress: bool = True,
+        conversion_tasks: list[WeightConversionTask] | None = None,
+        weight_dtype: torch.dtype | None = None,
+        with_megatron_names: bool = False,
+        current_pp_stage_only: bool = False,
+    ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
+        """Export the language model, the Engram tables and the untouched source-only tensors."""
+        yield from super().stream_weights_megatron_to_hf(
+            megatron_model,
+            hf_pretrained,
+            cpu=cpu,
+            show_progress=show_progress,
+            conversion_tasks=conversion_tasks,
+            weight_dtype=weight_dtype,
+            with_megatron_names=with_megatron_names,
+            current_pp_stage_only=current_pp_stage_only,
+        )
+        if not self._should_emit_hf_passthrough(
+            megatron_model, current_pp_stage_only=current_pp_stage_only
+        ):
+            return
+        # These tensors have no single Megatron parameter as their source.
+        sources = () if with_megatron_names else None
+        state = getattr(hf_pretrained, "state", None)
+        hf_state_dict: Mapping[str, torch.Tensor] = state if state is not None else {}
+
+        trained_tables = self._trainable_engram_tables(megatron_model)
+        for name, table in trained_tables.items():
+            if weight_dtype is not None:
+                exported = {name: table.to(weight_dtype)}
+            else:
+                exported = checkpoint_io.quantize_like_release(name, table, hf_state_dict)
+            for exported_name, tensor in exported.items():
+                yield from HFWeightTuple(exported_name, tensor).iter_finalized(
+                    cpu=cpu, megatron_param_names=sources
+                )
+
+        source = getattr(state, "source", None)
+        if source is None:
+            return
+        rewritten = set(trained_tables) | {names.scale_name(name) for name in trained_tables}
+        for name in source.get_all_keys():
+            # Frozen Engram tables are unchanged, so the source tensor is the export.
+            frozen_table = names.is_engram_table(name) and name not in rewritten
+            if names.is_source_only(name) or frozen_table:
+                yield from HFWeightTuple(name, state[name]).iter_finalized(
+                    cpu=cpu, megatron_param_names=sources
+                )
+
+
+__all__ = ["ENGRAM_TOKEN_MAP_FILENAME", "DeepSeekV41Bridge", "write_engram_token_map"]
