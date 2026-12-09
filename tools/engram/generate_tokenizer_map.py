@@ -13,8 +13,6 @@ import json
 from pathlib import Path
 
 import numpy as np
-from tokenizers import Regex, normalizers
-from transformers import AutoTokenizer
 
 # Keep the utility runnable in a tokenizer-only environment. Model code validates these stable
 # wire-format constants independently and does not need to be imported here.
@@ -24,6 +22,8 @@ TOKENIZER_MAP_VERSION = 1
 
 def build_normalizer():
     """Build the exact official Engram compressed-token normalizer."""
+    from tokenizers import Regex, normalizers
+
     sentinel = "\ue000"
     return normalizers.Sequence(
         [
@@ -107,6 +107,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     """Generate the artifact without importing tokenizer code in model execution."""
+    from transformers import AutoTokenizer
+
     args = parse_args()
     tokenizer = AutoTokenizer.from_pretrained(
         args.tokenizer, trust_remote_code=args.trust_remote_code, revision=args.revision
