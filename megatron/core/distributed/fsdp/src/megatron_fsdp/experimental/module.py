@@ -290,27 +290,23 @@ class FsdpModule:
         event = ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
         order = context.execution_order
         recording = context.is_recording_execution_order
-        # Evaluation needs a forward-only trace. Registration order does not
-        # include checkpoint recomputation.
-        follows_training_order = (
-            not recording
-            and module.training
-            and (not is_recomputing or context.prefetch_order is PrefetchOrder.RECORDED)
-        )
-        if recording:
-            order.append(event)
-        elif follows_training_order:
-            order.expect(event)
-
-        prefetch_size = self._schedule_policy.forward_prefetch_size
 
         def should_prefetch() -> bool:
-            return follows_training_order and prefetch_size != 0
+            # Evaluation needs a forward-only trace.
+            if recording or not module.training:
+                return False
+            # Registration order does not include checkpoint recomputation.
+            return not is_recomputing or context.prefetch_order is PrefetchOrder.RECORDED
+
+        prefetch = should_prefetch()
+        if recording:
+            order.append(event)
+        elif prefetch:
+            order.expect(event)
 
         self.unshard(Phase.FORWARD, wait=True)
-        if should_prefetch():
-            self._prefetch_parameter_groups(order, prefetch_size)
-        if follows_training_order:
+        if prefetch:
+            self._prefetch_parameter_groups(order, self._schedule_policy.forward_prefetch_size)
             order.advance()
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
