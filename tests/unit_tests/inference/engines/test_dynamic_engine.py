@@ -5136,6 +5136,49 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
     @pytest.mark.skipif(
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
+    def test_add_request_from_host_tokens_does_not_synchronize(self) -> None:
+        """Adding a request from host token IDs does not wait for the GPU, and the
+        request still generates normally."""
+        block_size = 64
+        test_config = DynamicEngineTestConfig(
+            model_provider="gpt",
+            num_requests=0,
+            num_tokens_to_generate=4,
+            context_max_tokens=512,
+            context_max_requests=4,
+            context_block_size_tokens=block_size,
+            max_sequence_length=512,
+            enable_prefix_caching=True,
+            use_cuda_graphs_for_non_decode_steps=False,
+        )
+        env = self._build_test_env(test_config)
+        model = env.engine.controller.inference_wrapped_model.model
+        model.forward = partial(mock_forward, vocab_size=test_config.vocab_size)
+        prompt = [token % 90 + 1 for token in range(3 * block_size + 5)]
+
+        previous = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            env.engine.add_request(
+                0, prompt, SamplingParams(num_tokens_to_generate=4, termination_id=-1)
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+
+        request = env.engine.get_request(0)
+        assert request.prompt_tokens.is_cuda
+        assert request.prompt_tokens.tolist() == prompt
+        assert request.precomputed_block_hashes == compute_block_hashes_batched(
+            torch.tensor(prompt), block_size=block_size
+        )
+        while env.engine.has_unfinished_requests():
+            env.engine.step_modern()
+        assert len(request.generated_tokens) == 4
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
     @pytest.mark.parametrize("model_provider", ["gpt", "hybrid"])
     @pytest.mark.parametrize("num_cuda_graphs", [None, 1, 4, -1])
     @pytest.mark.parametrize(
