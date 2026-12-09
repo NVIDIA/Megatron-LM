@@ -2760,9 +2760,9 @@ def validate_args(args, defaults={}):
                 "state is saved because the background writer can retain tensors backed by "
                 "reusable pinned CPU buffers"
             )
-        assert (
-            args.cuda_graph_impl != 'full_iteration'
-        ), "chunked optimizer state offload does not support full-iteration CUDA graphs"
+        # Full-iteration CUDA graphs capture only forward_backward_func; chunked optimizer state
+        # offload operates on FP32 masters/states outside the graph, so training.py skips wrapping
+        # finalize_model_grads_func with in-graph state prefetch when cuda_graph_impl == 'full_iteration'.
         if (
             args.optimizer in ('muon', 'dist_muon')
             and args.fp8_param_gather

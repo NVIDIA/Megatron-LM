@@ -5344,9 +5344,10 @@ def train_step(
         and args.reuse_grad_buf_for_mxfp8_param_ag
         and args.overlap_param_gather
     )
-    if chunked_optimizer_state_offload:
+    if chunked_optimizer_state_offload and args.cuda_graph_impl != 'full_iteration':
         # Prefetch masters and the first state chunk as late as possible so H2D overlaps
-        # gradient finalization. Preserve custom hooks and avoid wrapping more than once.
+        # gradient finalization. Skip under full_iteration CUDA graphs so dynamic H2D staging
+        # is never captured inside the forward-backward graph (optimizer.step() restores outside).
         finalize_model_grads_func = getattr(config, 'finalize_model_grads_func', None)
         if (
             getattr(
