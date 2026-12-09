@@ -5,20 +5,39 @@ from __future__ import annotations
 import logging
 import math
 from collections import OrderedDict
+from collections.abc import Hashable
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import ClassVar, Optional
+from weakref import ReferenceType, ref
 
 import torch
 from torch import Tensor
 
 from megatron.core.models.common.embeddings.rotary_pos_embedding import (
     RotaryEmbedding,
+    _CosSinCacheKey,
     _RotaryCacheKey,
 )
 from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import internal_api
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _YarnRotarySpec:
+    cls: type[YarnRotaryEmbedding]
+    dim: int
+    rotary_interleaved: bool
+    rotary_base: float
+    scaling_factor: float
+    original_max_position_embeddings: int
+    beta_fast: float
+    beta_slow: float
+    mscale: float | None
+    mscale_all_dim: float | None
+    correction_range_round_to_int: bool
 
 
 class YarnRotaryEmbedding(RotaryEmbedding):
@@ -53,6 +72,10 @@ class YarnRotaryEmbedding(RotaryEmbedding):
     # Use a separated cache rather than reusing base RotaryEmbedding for
     # a separated capacity counting
     _embedding_cache: ClassVar[OrderedDict[_RotaryCacheKey, tuple[Tensor, float]]] = OrderedDict()
+    _cos_sin_cache: ClassVar[OrderedDict[_CosSinCacheKey, tuple[int, Tensor, Tensor]]] = (
+        OrderedDict()
+    )
+    _spec_owners: ClassVar[dict[Hashable, set[ReferenceType[RotaryEmbedding]]]] = {}
 
     def __init__(
         self,
@@ -103,12 +126,46 @@ class YarnRotaryEmbedding(RotaryEmbedding):
                 cp_group=cp_group,
             )
 
-            self._set_cos_sin_cache(
-                self.original_max_position_embeddings, offset=0, dtype=torch.get_default_dtype()
+        self._track_yarn_inv_freqs()
+        if type(self) is YarnRotaryEmbedding:
+            self._register_cache_spec(
+                _YarnRotarySpec(
+                    cls=YarnRotaryEmbedding,
+                    dim=int(self.dim),
+                    rotary_interleaved=bool(rotary_interleaved),
+                    rotary_base=float(rotary_base),
+                    scaling_factor=float(scaling_factor),
+                    original_max_position_embeddings=int(original_max_position_embeddings),
+                    beta_fast=float(beta_fast),
+                    beta_slow=float(beta_slow),
+                    mscale=None if mscale is None else float(mscale),
+                    mscale_all_dim=None if mscale_all_dim is None else float(mscale_all_dim),
+                    correction_range_round_to_int=bool(correction_range_round_to_int),
+                )
             )
 
-            # The constructor only needs the cos/sin buffers, not the intermediate embedding.
-            self.clear_cache()
+    def _track_yarn_inv_freqs(self) -> None:
+        self._tracked_inv_freq_extra = self.inv_freq_extra
+        self._tracked_inv_freq_extra_version = self.inv_freq_extra._version
+        self._tracked_inv_freq_inter = self.inv_freq_inter
+        self._tracked_inv_freq_inter_version = self.inv_freq_inter._version
+
+    def _get_cache_owner(self) -> Hashable:
+        if (
+            type(self) is YarnRotaryEmbedding
+            and self.inv_freq_extra is self._tracked_inv_freq_extra
+            and self.inv_freq_extra._version == self._tracked_inv_freq_extra_version
+            and self.inv_freq_inter is self._tracked_inv_freq_inter
+            and self.inv_freq_inter._version == self._tracked_inv_freq_inter_version
+        ):
+            return self._cache_spec
+        return ref(self, type(self)._remove_expired_cache_entries)
+
+    def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
+        device = self.inv_freq_extra.device
+        if device.type == "cpu":
+            device = torch.device("cuda", torch.cuda.current_device())
+        return device, self.inv_freq_extra.dtype
 
     def get_emb(self, max_seq_len: int, offset: int = 0) -> tuple[Tensor, float]:
         """Forward pass of Yarn Rotary Embedding.
@@ -126,11 +183,27 @@ class YarnRotaryEmbedding(RotaryEmbedding):
 
         if self.inv_freq_extra.device.type == 'cpu':
             # move `inv_freq_extra` to GPU once at the first micro-batch forward pass
+            extra_unmodified = getattr(
+                self, "_tracked_inv_freq_extra", None
+            ) is self.inv_freq_extra and self.inv_freq_extra._version == getattr(
+                self, "_tracked_inv_freq_extra_version", -1
+            )
             self.inv_freq_extra = self.inv_freq_extra.to(device=torch.cuda.current_device())
+            if extra_unmodified:
+                self._tracked_inv_freq_extra = self.inv_freq_extra
+                self._tracked_inv_freq_extra_version = self.inv_freq_extra._version
 
         if self.inv_freq_inter.device.type == 'cpu':
             # move `inv_freq_inter` to GPU once at the first micro-batch forward pass
+            inter_unmodified = getattr(
+                self, "_tracked_inv_freq_inter", None
+            ) is self.inv_freq_inter and self.inv_freq_inter._version == getattr(
+                self, "_tracked_inv_freq_inter_version", -1
+            )
             self.inv_freq_inter = self.inv_freq_inter.to(device=torch.cuda.current_device())
+            if inter_unmodified:
+                self._tracked_inv_freq_inter = self.inv_freq_inter
+                self._tracked_inv_freq_inter_version = self.inv_freq_inter._version
 
         low, high = _yarn_find_correction_range(
             self.beta_fast,
@@ -188,55 +261,24 @@ class YarnRotaryEmbedding(RotaryEmbedding):
         """
         return self._get_cached_emb(max_seq_len, offset, packed_seq, cp_group)
 
-    def _set_cos_sin_cache(
-        self, seq_len, offset, dtype, packed_seq=False, cp_group=None, mscale=None
-    ):
-        self.max_seq_len_cached = seq_len
-        self.offset_cached = offset
-        self.dtype_cached = dtype
-        self.packed_seq_cached = packed_seq
-        self.mscale_cached = mscale
+    def _normalize_cos_sin_mscale(self, mscale: Optional[float]) -> Optional[float]:
+        if mscale is None:
+            return float(
+                _yarn_get_concentration_factor(
+                    self.scaling_factor, self.mscale, self.mscale_all_dim
+                )
+            )
+        return float(mscale)
 
-        emb, _mscale = self.forward(seq_len, offset, packed_seq=packed_seq, cp_group=cp_group)
+    def _compute_cos_sin(
+        self, emb: Tensor, scale: float, dtype: torch.dtype, mscale: Optional[float] = None
+    ) -> tuple[Tensor, Tensor]:
         if mscale is not None:
-            _mscale = mscale
-        self.register_buffer(
-            "cos_cached", (emb.cos() * _mscale).to(dtype).contiguous(), persistent=False
+            scale = mscale
+        return (
+            (emb.cos() * scale).to(dtype).contiguous(),
+            (emb.sin() * scale).to(dtype).contiguous(),
         )
-        self.register_buffer(
-            "sin_cached", (emb.sin() * _mscale).to(dtype).contiguous(), persistent=False
-        )
-
-    def get_cached_cos_sin(
-        self,
-        seq_len,
-        offset=0,
-        dtype=torch.get_default_dtype(),
-        packed_seq=False,
-        cp_group=None,
-        mscale=None,
-    ):
-        """Get cached cos and sin values.
-
-        Args:
-            mscale: when ``None`` (default), the cached cos/sin are
-                multiplied by yarn's internal concentration factor (the
-                normal long-context behaviour). When a float is supplied,
-                that value is used in place of the internal factor — e.g.
-                the DSv4 hybrid model passes ``mscale=1.0`` to enforce
-                its "pure rotation" contract and keep the fused /
-                unfused rope paths bit-equivalent.
-        """
-        if (
-            not hasattr(self, "max_seq_len_cached")
-            or seq_len > self.max_seq_len_cached
-            or offset != self.offset_cached
-            or dtype != self.dtype_cached
-            or packed_seq != self.packed_seq_cached
-            or mscale != getattr(self, "mscale_cached", None)
-        ):
-            self._set_cos_sin_cache(seq_len, offset, dtype, packed_seq, cp_group, mscale)
-        return (self.cos_cached[:seq_len, ...], self.sin_cached[:seq_len, ...])
 
 
 setattr(YarnRotaryEmbedding.forward, "cache_clear", YarnRotaryEmbedding.clear_cache)
