@@ -36,6 +36,7 @@ from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.inference.config import InferenceConfig
 from megatron.core.inference.contexts import DynamicInferenceContext
 from megatron.core.inference.disaggregation.engine import StateHandoffDynamicInferenceEngine
+from megatron.core.inference.disaggregation.transfer_backends.nixl import _HAVE_NIXL
 from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper import (
     GPTInferenceWrapper,
 )
@@ -156,7 +157,7 @@ def _model(config):
 
 
 @contextmanager
-def _engine(model, config, dsa_backend, index_key_dtype, role=None):
+def _engine(model, config, dsa_backend, index_key_dtype, role=None, transport="nccl"):
     context = DynamicInferenceContext(
         model_config=config,
         inference_config=InferenceConfig(
@@ -169,7 +170,7 @@ def _engine(model, config, dsa_backend, index_key_dtype, role=None):
             materialize_only_last_token_logits=False,
             use_flashinfer_fused_rope=False,
             enable_prefix_caching=True,
-            kv_transport_backend="nccl",
+            kv_transport_backend=transport,
             disaggregation_role=role,
             dsa_backend=dsa_backend,
             dsa_indexer_key_dtype=index_key_dtype,
@@ -263,6 +264,14 @@ def transport_world():
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.skipif(not _HAVE_NIXL, reason="NIXL is not installed")
+def test_disaggregated_dsa_over_nixl_matches_aggregated(transport_world):
+    """One NIXL agent registers the KV and index-key caches; decode pulls both."""
+    test_disaggregated_dsa_matches_aggregated(
+        transport_world, "flashinfer", "bf16", batch_invariant=True, transport="nixl"
+    )
+
+
 @pytest.mark.parametrize(
     "dsa_backend, index_key_dtype, batch_invariant",
     [
@@ -274,7 +283,7 @@ def transport_world():
 )
 @torch.inference_mode()
 def test_disaggregated_dsa_matches_aggregated(
-    transport_world, dsa_backend, index_key_dtype, batch_invariant
+    transport_world, dsa_backend, index_key_dtype, batch_invariant, transport="nccl"
 ):
     pytest.importorskip("cutlass.cute")
     if dsa_backend == "triton":
@@ -322,7 +331,7 @@ def test_disaggregated_dsa_matches_aggregated(
 
         source = dist.get_rank() % 2 == 0
         role = "prefill" if source else "decode"
-        with _engine(model, config, dsa_backend, index_key_dtype, role) as engine:
+        with _engine(model, config, dsa_backend, index_key_dtype, role, transport) as engine:
             assert engine._dsa_local_meta["index_key_dtype"] == index_key_dtype
             for request_id, tokens in prompts.items():
                 metadata = state = None
