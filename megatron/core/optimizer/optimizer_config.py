@@ -181,6 +181,41 @@ def resolve_layer_wise_distributed_optimizer(
     return optimizer, bool(use_layer_wise_distributed_optimizer or use_distributed_optimizer)
 
 
+def muon_effective_dense_mode(config) -> str:
+    """NS mode the dense weights run under: ``muon_tp_mode``.
+
+    Accepts any object carrying the attribute (an OptimizerConfig or the parsed training
+    args), so every reader shares one default.
+    """
+    return getattr(config, 'muon_tp_mode', 'duplicated')
+
+
+def muon_effective_expert_tp_mode(config) -> str:
+    """NS mode the routed MoE expert weights run under: ``muon_expert_tp_mode`` when set,
+    otherwise the dense mode (:func:`muon_effective_dense_mode`).
+
+    Accepts any object carrying the two attributes (an OptimizerConfig or the parsed training
+    args), so the CLI validation and the optimizer builders share this one definition.
+    """
+    return getattr(config, 'muon_expert_tp_mode', None) or muon_effective_dense_mode(config)
+
+
+def muon_modes_are_hybrid(config) -> bool:
+    """Whether dense and expert weights run DIFFERENT NS modes, so the Muon builder keeps the
+    two weight families in separate base optimizers (see
+    ``megatron.core.optimizer._get_megatron_emerging_optimizer``).
+
+    TensorParallelMuon's 'auto' already runs every expert weight 'duplicated' (its cost model
+    covers dense GTP weights only), so 'auto' with an explicit 'duplicated' expert mode is not
+    hybrid: it keeps the single optimizer of the unset default.
+    """
+    dense_mode = muon_effective_dense_mode(config)
+    expert_mode = muon_effective_expert_tp_mode(config)
+    if dense_mode == 'auto' and expert_mode == 'duplicated':
+        return False
+    return expert_mode != dense_mode
+
+
 @dataclass
 class OptimizerConfig:
     """Configuration object for Megatron optimizers."""
@@ -390,6 +425,28 @@ class OptimizerConfig:
     mode is lost; the default of 1 keeps the bit-exact path. Values > 1 require
     emerging-optimizers >= 0.3.0."""
 
+    muon_expert_tp_mode: str | None = None
+    """NS mode for the routed MoE expert weights. None (default): expert weights follow
+    muon_tp_mode. Any muon_tp_mode value gives the expert weights their own mode — e.g.
+    muon_tp_mode='auto' with muon_expert_tp_mode='layer_sharded' runs the per-weight
+    duplicated/distributed cost model on dense weights while layer-sharding the MoE expert
+    weights, where the layer-sharded win concentrates (many identically shaped matrices per
+    NS home). When the effective modes differ, the optimizer builder keys the param groups
+    by the routed-expert marker (``param.expert_tp``, the semantic marker TensorParallelMuon
+    already keys its expert process groups on; not the expert-parallel communication flag,
+    so EP=1 experts count too) and constructs one base optimizer per weight family, on the
+    layer-wise path and on the plain Float16/FP32 path alike. Only optimizer='muon'
+    implements it; validate() rejects an explicit value for every other optimizer, which
+    would silently apply muon_tp_mode to all weights. layer_sharded on either side needs the
+    layer-wise path; the split-QKV restriction is keyed to muon_tp_mode only, since expert
+    weights own no QKV. Requires num_experts when set explicitly (validate_args: a model
+    without expert weights has no expert bucket to route). 'auto' is rejected: its cost model
+    covers dense weights only, so on expert weights it would run duplicated. Switching this
+    setting on resume changes the optimizer's param-group layout (the routed experts move to
+    their own base optimizer), so resuming a checkpoint across that switch is not supported.
+    muon_tp_mode='auto' with muon_expert_tp_mode='duplicated' counts as equal modes ('auto'
+    already runs expert weights duplicated), so it builds no separate expert optimizer."""
+
     muon_concurrent_groups: bool = True
     """Run each param group's layer-sharded pipeline (exchange + Newton-Schulz + update)
     on its own CUDA stream so one group's compute fills another group's all_to_all stall.
@@ -483,6 +540,21 @@ class OptimizerConfig:
     pin_cpu_params: bool = True
     """If True, pin the optimizer parameters to CPU memory."""
 
+    main_params_rounding: str = 'nearest'
+    """How FP32 main params are rounded when copied back to BF16 model params after each
+    optimizer step: 'nearest' (round-to-nearest-even, the default) or 'stochastic'.
+
+    Stochastic rounding keeps the BF16 weights equal to the main params in expectation, so
+    updates smaller than half a BF16 ULP are not lost (useful at the small learning rates of
+    RL post-training, see arXiv:2611.13545). It changes training numerics and adds zero-mean
+    noise of up to one BF16 ULP to the model weights. Requires BF16 training with the
+    distributed optimizer, with or without optimizer CPU offload; not supported with FP8/FP4
+    parameters, Megatron FSDP, or the precision-aware optimizer without CPU offload."""
+
+    main_params_rounding_seed: int = 0
+    """Seed for stochastic main params rounding. Rounding is a deterministic function of
+    (main param value, element index, seed), so no RNG state needs to be checkpointed."""
+
     ################
     # Miscellaneous
     ################
@@ -537,6 +609,25 @@ class OptimizerConfig:
         ):
             raise ValueError("rmsnorm_weight_decay_mult must be a finite nonnegative value")
 
+        if self.main_params_rounding not in ('nearest', 'stochastic'):
+            raise ValueError(
+                f"main_params_rounding must be 'nearest' or 'stochastic', "
+                f"got {self.main_params_rounding!r}"
+            )
+        if self.main_params_rounding == 'stochastic':
+            if not self.use_distributed_optimizer:
+                raise ValueError(
+                    "main_params_rounding='stochastic' requires the distributed optimizer"
+                )
+            if not self.bf16 or self.fp16:
+                raise ValueError("main_params_rounding='stochastic' requires BF16 training")
+            if self.use_precision_aware_optimizer and not self.optimizer_cpu_offload:
+                # TE FusedAdam keeps the main params and writes the model params itself.
+                raise ValueError(
+                    "main_params_rounding='stochastic' is not supported with the precision-aware "
+                    "optimizer unless optimizer CPU offload is enabled"
+                )
+
         if self.optimizer == 'dist_muon':
             logger.warning(
                 "optimizer='dist_muon' is deprecated. "
@@ -584,24 +675,48 @@ class OptimizerConfig:
         if self.muon_split_mla_qkv and not self.muon_split_qkv:
             raise ValueError("muon_split_mla_qkv requires muon_split_qkv=True.")
 
-        if self.muon_tp_mode == 'layer_sharded':
+        if self.muon_expert_tp_mode is not None and self.optimizer not in ('muon', 'dist_muon'):
+            # Only the muon entry builds one base optimizer per weight family; every other
+            # optimizer applies muon_tp_mode to all weights and would ignore the override.
+            raise ValueError(
+                f"muon_expert_tp_mode is only implemented for optimizer='muon' (got "
+                f"{self.optimizer!r}); other optimizers, including adaptive_muon, apply "
+                "muon_tp_mode to every weight and would silently ignore it."
+            )
+        if self.muon_expert_tp_mode == 'auto':
+            # TensorParallelMuon applies the auto cost model to dense weights only; expert
+            # weights under 'auto' run duplicated, so an explicit 'auto' would build a separate
+            # expert optimizer that runs exactly what the default does.
+            raise ValueError(
+                "muon_expert_tp_mode='auto' is not supported: the auto cost model only covers "
+                "dense weights, so expert weights would run 'duplicated'. Set 'duplicated' "
+                "(or leave muon_expert_tp_mode unset) instead."
+            )
+        # Expert weights follow muon_tp_mode unless muon_expert_tp_mode overrides it.
+        muon_expert_tp_mode = muon_effective_expert_tp_mode(self)
+        if 'layer_sharded' in (self.muon_tp_mode, muon_expert_tp_mode):
+            selector = (
+                "muon_tp_mode" if self.muon_tp_mode == 'layer_sharded' else "muon_expert_tp_mode"
+            ) + "='layer_sharded'"
             # 'dist_muon' is the deprecated alias for muon + the layer-wise path.
             if self.optimizer not in ('muon', 'dist_muon'):
                 raise ValueError(
-                    f"muon_tp_mode='layer_sharded' requires optimizer='muon' (got "
-                    f"{self.optimizer!r}); other optimizers, including adaptive_muon, do not "
-                    "implement layer sharding."
+                    f"{selector} requires optimizer='muon' (got {self.optimizer!r}); other "
+                    "optimizers, including adaptive_muon, do not implement layer sharding."
                 )
             if not will_be_layer_wise:
                 raise ValueError(
-                    "muon_tp_mode='layer_sharded' requires the layer-wise distributed "
-                    "optimizer path (use_layer_wise_distributed_optimizer=True)."
+                    f"{selector} requires the layer-wise distributed optimizer path "
+                    "(use_layer_wise_distributed_optimizer=True)."
                 )
-            if self.muon_split_qkv:
-                raise ValueError(
-                    "muon_tp_mode='layer_sharded' does not implement split-QKV Newton-Schulz; "
-                    "set muon_split_qkv=False."
-                )
+        # Keyed to the dense side only: split-QKV lives on TensorParallelMuon's path and
+        # expert weights own no QKV, so muon_tp_mode='auto' with
+        # muon_expert_tp_mode='layer_sharded' keeps dense QKV splitting available.
+        if self.muon_tp_mode == 'layer_sharded' and self.muon_split_qkv:
+            raise ValueError(
+                "muon_tp_mode='layer_sharded' does not implement split-QKV Newton-Schulz; "
+                "set muon_split_qkv=False."
+            )
 
         # Dtypes may still be CLI strings here; finalize_optimizer_config maps them to torch.dtype.
         fp32 = (torch.float32, 'fp32')
@@ -676,6 +791,16 @@ class OptimizerConfig:
         ckpt_format: str | None,
     ) -> None:
         """Check settings shared with DDP and checkpointing without modifying them."""
+        if self.main_params_rounding == 'stochastic':
+            assert not (
+                ddp_config.use_megatron_fsdp
+                or ddp_config.fp8_param_gather
+                or ddp_config.fp4_param_gather
+            ), (
+                "main_params_rounding='stochastic' is not supported with Megatron FSDP or "
+                "FP8/FP4 parameters"
+            )
+
         if self.optimizer_cpu_offload:
             assert not ddp_config.fp8_param_gather or self.fp8_recipe == "delayed", (
                 "When `--fp8-param-gather` is enabled, the optimizer cpu offload "

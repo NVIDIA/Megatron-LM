@@ -20,7 +20,7 @@
 import pytest
 import torch
 
-from megatron.bridge.models.diffusion_gemma.joint_layout import (
+from megatron.bridge.models.gemma.diffusion_gemma.joint_layout import (
     joint_attention_mask,
     joint_position_index,
 )
