@@ -7,6 +7,7 @@ import os
 from typing import Optional, Union
 
 from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase
+from megatron.core.tokenizers.utils import check_if_safe_class
 
 TEXT_LIBRARIES = [
     "sentencepiece",
@@ -96,6 +97,7 @@ class MegatronTokenizer:
         chat_template: Optional[str] = None,
         overwrite: Optional[bool] = False,
         metadata_path: Optional[str] = None,
+        trust_remote_class: Optional[bool] = False,
     ) -> None:
         """
         Creates metadata file for tokenizer.
@@ -108,6 +110,8 @@ class MegatronTokenizer:
             overwrite (bool): overwrites existing metadata file if set to True.
             metadata_path (Optional[str]): path where metadata file will be saved. If not specified,
                 the metadata file will be stored in the same directory as the tokenizer.
+            trust_remote_class (Optional[bool]): whether or not to allow MegatronTokenizer
+                to execute remote class code.
 
         Usage:
             MegatronTokenizer.write_metadata(
@@ -115,6 +119,8 @@ class MegatronTokenizer:
                 tokenizer_library='sentencepiece',
             )
         """
+        # Check if tokenizer class is safe to use
+        check_if_safe_class(tokenizer_class, trust_remote_class)
 
         assert os.path.exists(
             tokenizer_path
@@ -168,13 +174,18 @@ def _get_metadata_path(tokenizer_path: str) -> str:
     return metadata_path
 
 
-def _get_tokenizer_model_class(library: str, metadata: dict) -> MegatronTokenizerBase:
+def _get_tokenizer_model_class(
+    library: str,
+    metadata: dict,
+    trust_remote_class: bool = False
+) -> MegatronTokenizerBase:
     """
     Returns a class which corresponds to choosen tokenizer model type.
 
     Args:
         library (str): tokenizer library.
         metadata (dict): tokenizer metadata.
+        trust_remote_class (bool): whether or not to allow MegatronTokenizer to execute remote class code.
 
     Returns:
         MegatronTokenizerBase: class for choosen tokenizer model type.

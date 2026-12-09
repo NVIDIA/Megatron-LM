@@ -2,7 +2,12 @@
 
 import logging
 
+from megatron.core.tokenizers.text import MegatronTokenizerText
+from megatron.core.tokenizers.vision import MegatronTokenizerVision
+
 logger = logging.getLogger(__name__)
+
+SAFE_CLASSES = [MegatronTokenizerText, MegatronTokenizerVision]
 
 
 def has_gigatoken_support() -> bool:
@@ -27,3 +32,15 @@ def init_gigatoken_from_hf(tokenizer: "AutoTokenizer", tokenizer_path: str) -> "
             "gigatoken library is not installed. "
             "Please, install gigatoken to use fast tokenizers: `pip install gigatoken`."
         )
+
+
+def check_if_safe_class(tokenizer_class: MegatronTokenizerBase, trust_remote_class: bool = False):
+    """Check if tokenizer class is safe to use."""
+    if tokenizer_class not in SAFE_CLASSES:
+        if not trust_remote_class:
+            raise ValueError(
+                f"Tokenizer class {tokenizer_class.__name__} is not safe to use. "
+                "Please, set `trust_remote_class=True` to allow using remote class code. "
+                "Or use one of the following classes: "
+                f"{', '.join([cls.__name__ for cls in SAFE_CLASSES])} "
+            )
