@@ -52,6 +52,11 @@ def test_recipe_validates_serializes_and_finalizes(
 
 
 @pytest.mark.parametrize("recipe,world_size", RECIPES)
+def test_recipe_names_the_text_forward_step(recipe, world_size):
+    assert recipe().forward_step == "megatron.training.forward_steps.llm_step:forward_step"
+
+
+@pytest.mark.parametrize("recipe,world_size", RECIPES)
 def test_rotary_base_reaches_mla_attention(recipe, world_size, launch_size):
     # The Hugging Face rope_theta, which MLA attention reads from its transformer config.
     launch_size(world_size)

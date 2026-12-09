@@ -56,6 +56,11 @@ def test_recipe_validates_serializes_and_finalizes(
 
 
 @pytest.mark.parametrize("recipe,world_size,stages", RECIPES)
+def test_recipe_names_the_text_forward_step(recipe, world_size, stages):
+    assert recipe().forward_step == "megatron.training.forward_steps.llm_step:forward_step"
+
+
+@pytest.mark.parametrize("recipe,world_size,stages", RECIPES)
 def test_recipe_keeps_bridge_convergence_settings(recipe, world_size, stages, launch_size):
     """Data, batch, optimizer, schedule, precision and routing match Bridge's recipe."""
     launch_size(world_size)

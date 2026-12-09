@@ -10,12 +10,10 @@ model's 163840-token vocabulary, as in Bridge. Model weights are not downloaded.
 Constructing a recipe reads the Hugging Face model config of moonshotai/Moonlight-16B-A3B
 at revision 476b36a473d4467f94469414bef6cee75c9c8172 (or its cached copy).
 
-MLM's examples/bridge/recipes/run_recipe.py does not yet select the text forward step for
-these configs by default, so name it explicitly:
+Launch with MLM's recipe runner, for example:
 
     python -m torch.distributed.run --nproc-per-node=8 examples/bridge/recipes/run_recipe.py \\
-        --recipe megatron.bridge.models.deepseek.recipes.h100.moonlight:moonlight_16b_pretrain_8gpu_h100_bf16_config \\
-        --forward-step megatron.training.forward_steps.llm_step:forward_step
+        --recipe megatron.bridge.models.deepseek.recipes.h100.moonlight:moonlight_16b_pretrain_8gpu_h100_bf16_config
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 
@@ -71,6 +69,7 @@ def moonlight_16b_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = cfg.model.vocab_size
     cfg.checkpoint.save_interval = 2000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -109,6 +108,7 @@ def moonlight_16b_pretrain_16gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.scheduler.lr_decay_iters = 100
     cfg.checkpoint.save_interval = 50
     cfg.checkpoint.load = None
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -124,6 +124,7 @@ def moonlight_16b_pretrain_16gpu_h100_bf16_deterministic_config() -> PretrainCon
     transformer.cross_entropy_loss_fusion = False
     # Only the MoE aux-loss fusion is non-deterministic; fused TopK routing stays on.
     transformer.moe_router_aux_loss_fusion = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 

@@ -10,13 +10,11 @@ with a 32000-token NullTokenizer, not the pretrained checkpoint's vocabulary. Mo
 weights are not downloaded. Constructing a recipe reads the Hugging Face model config of
 deepseek-ai/DeepSeek-V3 (or its cached copy).
 
-MLM's examples/bridge/recipes/run_recipe.py does not yet select the text forward step for
-these configs by default, so name it explicitly. On each of the 128 nodes, for example:
+Launch with MLM's recipe runner on each of the 128 nodes, for example:
 
     python -m torch.distributed.run --nnodes=128 --nproc-per-node=8 --node-rank=<rank> \\
         --master-addr=<first node> --master-port=<port> examples/bridge/recipes/run_recipe.py \\
-        --recipe megatron.bridge.models.deepseek.recipes.h100.deepseek_v3:deepseek_v3_pretrain_1024gpu_h100_bf16_config \\
-        --forward-step megatron.training.forward_steps.llm_step:forward_step
+        --recipe megatron.bridge.models.deepseek.recipes.h100.deepseek_v3:deepseek_v3_pretrain_1024gpu_h100_bf16_config
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 
@@ -84,6 +82,7 @@ def deepseek_v3_pretrain_1024gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
     cfg.checkpoint.save_interval = 2000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -140,6 +139,7 @@ def deepseek_v3_pretrain_256gpu_h100_bf16_32nodes_config() -> PretrainConfigCont
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
     cfg.checkpoint.save_interval = 2000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
