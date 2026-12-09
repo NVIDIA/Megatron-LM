@@ -27,18 +27,18 @@ import torch
 from transformers import Qwen3_5Config, Qwen3_5MoeConfig, Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.transformers_compat import full_attention_interval_from_hf
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
-from megatron.bridge.models.qwen.modeling_qwen35.hybrid import (
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.transformers_compat import full_attention_interval_from_hf
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
+from megatron.bridge.models.qwen.qwen35.modeling.hybrid import (
     qwen35_hybrid_mappings,
     qwen35_hybrid_stack_spec,
     qwen35_pipeline_pattern,
 )
-from megatron.bridge.models.qwen.modeling_qwen35.model_config import Qwen35HybridModelConfig
-from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
+from megatron.bridge.models.qwen.qwen35.modeling.model_config import Qwen35HybridModelConfig
+from megatron.bridge.models.qwen.qwen35.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.core.models.hybrid.hybrid_layer_allocation import select_pipeline_segment
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
