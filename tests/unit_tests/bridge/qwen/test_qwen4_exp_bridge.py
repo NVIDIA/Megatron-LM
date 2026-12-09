@@ -25,24 +25,24 @@ import torch
 import yaml
 from transformers import PretrainedConfig
 
+from megatron.bridge.conversion.checkpoint import load_model_config
+from megatron.bridge.conversion.param_mapping import AutoMapping
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models import qwen
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion.checkpoint import load_model_config
-from megatron.bridge.models.conversion.param_mapping import AutoMapping
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.qwen.modeling_qwen4_exp.model import Qwen4ExpGatedDeltaNet
-from megatron.bridge.models.qwen.qwen4_exp_bridge import (
+from megatron.bridge.models.qwen.qwen4_exp.modeling.model import Qwen4ExpGatedDeltaNet
+from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import (
     PLENGramEmbeddingMapping,
     Qwen4ExpBridge,
     Qwen4ExpTextBridge,
     linear_attention_pattern_from_hf,
     ple_local_rows_from_shards,
 )
-from megatron.bridge.models.qwen.qwen4_exp_builder import (
+from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_builder import (
     Qwen4ExpModelBuilder,
     Qwen4ExpVLModelBuilder,
 )
-from megatron.bridge.models.qwen.qwen4_exp_config import (
+from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import (
     Qwen4ExpModelConfig,
     Qwen4ExpTransformerConfig,
     Qwen4ExpVLModelConfig,
@@ -266,7 +266,7 @@ class TestQwen4ExpModelConfig:
 class TestMegatronBridgeCheckpointPaths:
     """Megatron Bridge keeps the configs and builders in ``modeling_qwen4_exp``; its checkpoints load."""
 
-    PACKAGE = "megatron.bridge.models.qwen.modeling_qwen4_exp"
+    PACKAGE = "megatron.bridge.models.qwen.qwen4_exp.modeling"
 
     @pytest.mark.parametrize("vl", [False, True], ids=("text", "vl"))
     def test_run_config_with_megatron_bridge_targets_loads(self, tmp_path, vl_config, vl):
@@ -306,7 +306,7 @@ class TestMegatronBridgeCheckpointPaths:
             assert restored.vision_config == config.vision_config
 
     def test_package_exports(self):
-        from megatron.bridge.models.qwen import modeling_qwen4_exp
+        from megatron.bridge.models.qwen.qwen4_exp import modeling as modeling_qwen4_exp
 
         assert modeling_qwen4_exp.Qwen4ExpModelBuilder is Qwen4ExpModelBuilder
         assert modeling_qwen4_exp.Qwen4ExpModelConfig is Qwen4ExpModelConfig
