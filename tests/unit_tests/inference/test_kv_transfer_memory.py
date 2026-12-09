@@ -5,7 +5,7 @@ import ctypes
 import pytest
 import torch
 
-from megatron.core.allocator import vmm_symm_allocator
+from megatron.core.allocator import fabric_memory, vmm_symm_allocator
 from megatron.core.inference.config import InferenceConfig, MambaInferenceStateConfig
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.disaggregation import transfer_memory
@@ -53,22 +53,22 @@ class TestCreateTransferMemPool:
             return "pool"
 
         monkeypatch.setattr(vmm_symm_allocator, "create_vmm_mem_pool", fake_pool)
-        monkeypatch.setattr(transfer_memory, "fabric_handles_available", lambda: True)
+        monkeypatch.setattr(fabric_memory, "fabric_handles_available", lambda: True)
         return builds
 
     @pytest.mark.parametrize(
-        "fabric_memory, role, backend",
+        "mode, role, backend",
         [(False, "prefill", "nixl"), (None, None, "nixl"), (True, "decode", "nccl")],
     )
-    def test_pool_only_for_nixl_disaggregation(self, pool_builds, fabric_memory, role, backend):
-        assert transfer_memory.create_transfer_mem_pool(fabric_memory, role, backend) is None
+    def test_pool_only_for_nixl_disaggregation(self, pool_builds, mode, role, backend):
+        assert transfer_memory.create_transfer_mem_pool(mode, role, backend) is None
         assert pool_builds == []
 
     def test_auto_requires_fabric_handles(self, pool_builds, monkeypatch):
         assert transfer_memory.create_transfer_mem_pool(None, "prefill", "nixl") == "pool"
         assert pool_builds == [False]  # a plain pool, not an NCCL-symmetric one
 
-        monkeypatch.setattr(transfer_memory, "fabric_handles_available", lambda: False)
+        monkeypatch.setattr(fabric_memory, "fabric_handles_available", lambda: False)
         assert transfer_memory.create_transfer_mem_pool(None, "prefill", "nixl") is None
         assert transfer_memory.create_transfer_mem_pool(True, "decode", "nixl") == "pool"
 
@@ -82,7 +82,7 @@ class TestCreateTransferMemPool:
             raise error
 
         monkeypatch.setattr(vmm_symm_allocator, "create_vmm_mem_pool", broken_pool)
-        monkeypatch.setattr(transfer_memory, "fabric_handles_available", lambda: True)
+        monkeypatch.setattr(fabric_memory, "fabric_handles_available", lambda: True)
         assert transfer_memory.create_transfer_mem_pool(None, "decode", "nixl") is None
         with pytest.raises(type(error)):
             transfer_memory.create_transfer_mem_pool(True, "decode", "nixl")
@@ -145,7 +145,7 @@ class TestTransferBuffersAllocation:
         assert _ipc_handles(default.memory_buffer)[0], "default allocator should be cudaMalloc"
 
         ctx = self._ctx(disaggregation_role="prefill", kv_transfer_fabric_memory=True)
-        fabric = transfer_memory.fabric_handles_available()
+        fabric = fabric_memory.fabric_handles_available()
         for name in ("memory_buffer", "mamba_conv_states", "mamba_ssm_states"):
             legacy, allowed = _ipc_handles(getattr(ctx, name))
             assert not legacy, name
