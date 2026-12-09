@@ -4,20 +4,16 @@ from __future__ import annotations
 
 import logging
 import math
-from collections import OrderedDict
 from collections.abc import Hashable
 from functools import lru_cache
-from typing import ClassVar, Optional
-from weakref import ReferenceType, ref
+from typing import Optional
 
 import torch
 from torch import Tensor
 
 from megatron.core.models.common.embeddings.rotary_pos_embedding import (
+    RotaryCacheSpec,
     RotaryEmbedding,
-    _CosSinCacheKey,
-    _RotaryCacheKey,
-    _RotarySpec,
 )
 from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import internal_api
@@ -53,14 +49,6 @@ class YarnRotaryEmbedding(RotaryEmbedding):
             Omitting it is deprecated: the global context-parallel group is used and a
             FutureWarning is emitted. It becomes required when the fallback is removed.
     """
-
-    # Use a separated cache rather than reusing base RotaryEmbedding for
-    # a separated capacity counting
-    _embedding_cache: ClassVar[OrderedDict[_RotaryCacheKey, tuple[Tensor, float]]] = OrderedDict()
-    _cos_sin_cache: ClassVar[OrderedDict[_CosSinCacheKey, tuple[int, Tensor, Tensor]]] = (
-        OrderedDict()
-    )
-    _spec_owners: ClassVar[dict[Hashable, set[ReferenceType[RotaryEmbedding]]]] = {}
 
     def __init__(
         self,
@@ -114,7 +102,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
         self._track_yarn_inv_freqs()
         if type(self) is YarnRotaryEmbedding:
             self._register_cache_spec(
-                _RotarySpec.from_params(
+                RotaryCacheSpec.from_params(
                     YarnRotaryEmbedding,
                     {
                         "dim": int(self.dim),
@@ -148,7 +136,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
             )
         ):
             return self._cache_spec
-        return ref(self, type(self)._remove_expired_cache_entries)
+        return type(self)._cache.instance_owner_key(self)
 
     def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
         device = self.inv_freq_extra.device
