@@ -152,8 +152,10 @@ class MegatronLocal(MegatronChatInterface, InferenceServer):
                 hostname=args.host,
                 parsers=cfg.rl.rl_inference_parsers,
                 verbose=kwargs.get('verbose', False),
-                multimodal_prompt_config=(
-                    inference_engine.controller.inference_wrapped_model.multimodal_prompt_config
+                multimodal_prompt_config=getattr(
+                    inference_engine.controller.inference_wrapped_model,
+                    "multimodal_prompt_config",
+                    None,
                 ),
             )
         else:
