@@ -14,15 +14,22 @@
   not, plus a check that the result does not
   depend on ``BLOCK_H`` at all -- a replay cannot see that, because Triton caches the config the
   first call chose.
+* Fused QKV split + Q/K RMSNorm + RoPE (``fused_qkv_qknorm_rope``): per-head ``tl.sum``
+  reductions in forward and backward, and the Q/K norm-weight grads reduced from per-program
+  partials; forward and backward replay at both backward warp settings, at the automatic and a
+  forced 16 tokens per backward program (a partial last block), and with a strided input.
 * mHC hyper-connection kernels (``fused_mhc_kernels``): Sinkhorn, h-aggregate and h-post-BDA
   contain real ``tl.sum`` reductions under autotune, on the Triton, native (``torch.compile``)
   and, when available, cuTile backends.
 """
 
 import contextlib
+from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from megatron.core import config as mcore_config
 from megatron.core.fusions import fused_mhc_kernels
@@ -33,8 +40,12 @@ from megatron.core.fusions.fused_row_copy import contiguous_rows
 from megatron.core.transformer.experimental_attention_variant.csa_utils.csa_teacher_lse import (
     fused_csa_teacher_lse,
 )
-from megatron.core.transformer.hyper_connection import native_h_aggregate_into
+from megatron.core.transformer.hyper_connection import (
+    HyperConnectionModule,
+    native_h_aggregate_into,
+)
 from megatron.core.transformer.moe.moe_utils import pad_routing_map
+from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
 from tests.unit_tests.determinism.kernels.harness import (
     assert_replays_bit_exact,
     bytes_equal,
@@ -49,15 +60,23 @@ except ImportError:
     HAVE_TRITON = False
 
 try:
+    from megatron.core.fusions import fused_qkv_qknorm_rope as fused_qkv_qknorm_rope_module
+    from megatron.core.fusions.fused_qkv_qknorm_rope import fused_qkv_qknorm_rope
+except ImportError:
+    fused_qkv_qknorm_rope = fused_qkv_qknorm_rope_module = None
+
+try:
     from megatron.core.fusions import fused_mla_yarn_rope_apply as fused_mla_rope_module
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
         fused_mla_rope_inplace,
         fused_mla_rope_kv_split,
+        fused_mla_rope_kv_split_emb_grad,
         fused_mla_rope_out_of_place,
     )
 except ImportError:
     fused_mla_rope_module = None
     fused_mla_rope_inplace = fused_mla_rope_kv_split = fused_mla_rope_out_of_place = None
+    fused_mla_rope_kv_split_emb_grad = None
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and HAVE_TRITON), reason="needs a GPU and Triton"
@@ -148,17 +167,29 @@ def test_dsa_weights_projection_replays():
     assert outputs["out"].dtype == torch.float32
 
 
-def test_dsa_kpool_chunked_selection_replays(monkeypatch):
-    """Replay the fixed-memory KPool score and top-k path across query chunks."""
+@pytest.mark.parametrize("left_padded_mask", [False, True], ids=["no_mask", "left_padded"])
+def test_dsa_kpool_chunked_selection_replays(monkeypatch, left_padded_mask):
+    """Replay the fixed-memory KPool score and top-k path across query chunks.
+
+    The left-padded case gives an explicit mask whose first valid key (2) is off the pool
+    grid, so the selection runs on the key axis shifted by its pool phase.
+    """
     from megatron.core.transformer.experimental_attention_variant import dsa
 
     seeded()
     monkeypatch.setattr(dsa, "_KPOOL_SCORE_CHUNK_BYTES", 128)
-    q = torch.randn(9, 1, 2, 8, device="cuda", dtype=torch.bfloat16)
+    rows = 16 if left_padded_mask else 9
+    q = torch.randn(rows, 1, 2, 8, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(16, 1, 8, device="cuda", dtype=torch.bfloat16)
-    weights = torch.randn(9, 1, 2, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(rows, 1, 2, device="cuda", dtype=torch.bfloat16)
     gate = torch.randn_like(k)
     ape = torch.randn(4, 8, device="cuda")
+    mask = None
+    if left_padded_mask:
+        positions = torch.arange(16, device="cuda")
+        valid = positions >= 2
+        visible = (positions[None, :] <= positions[:, None]) & valid[None, :] & valid[:, None]
+        mask = torch.zeros(16, 16, device="cuda").masked_fill(~visible, float("-inf"))
 
     def run(query, key, head_weights, gate_score, positional_bias):
         _, topk = dsa.fused_qk_topk_kpool(
@@ -169,17 +200,86 @@ def test_dsa_kpool_chunked_selection_replays(monkeypatch):
             pool_size=4,
             gate_score=gate_score,
             ape=positional_bias,
+            mask=mask,
             rotate_activation_enabled=False,
             return_index_scores=False,
         )
         return topk
 
-    assert_replays_bit_exact(
+    outputs, _ = assert_replays_bit_exact(
         run,
         (q, k, weights, gate, ape),
         backward=False,
         contention=True,
         what="DSA KPool chunked selection",
+    )
+    if left_padded_mask:
+        # Padded query rows see no key, so they select nothing.
+        assert torch.all(outputs["out"][:, :2] == -1)
+
+
+@pytest.mark.parametrize("with_attention_mask", [False, True])
+def test_dsa_index_share_support_replays_across_forward_scopes(with_attention_mask):
+    """Interleaved forwards must replay their own indices and optional lengths bit for bit."""
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.experimental_attention_variant import dsa
+
+    seeded()
+    config = SimpleNamespace(
+        dsa_indexer_topk=8, dsa_indexer_topk_freq=4, dsa_indexer_skip_topk_offset=1, kv_channels=16
+    )
+    attention = dsa.DSAttention(
+        config=config,
+        submodules=dsa.DSAttentionSubmodules(indexer=object()),
+        layer_number=2,
+        attn_mask_type=AttnMaskType.causal,
+        attention_type="self",
+        softmax_scale=1.0,
+        pg_collection=SimpleNamespace(),
+    )
+    attention_mask = torch.empty(1, device="cuda") if with_attention_mask else None
+    # Distinct candidate sets and lengths make cross-forward contamination visible.
+    supports = (
+        torch.arange(8, device="cuda", dtype=torch.int64).reshape(1, 2, 4),
+        torch.arange(8, 16, device="cuda", dtype=torch.int64).reshape(1, 2, 4),
+    )
+    lengths = (
+        torch.tensor([[1, 3]], device="cuda", dtype=torch.int32),
+        torch.tensor([[2, 4]], device="cuda", dtype=torch.int32),
+    )
+
+    def run():
+        carriers = (dsa._DSAIndexShareCarrier(), dsa._DSAIndexShareCarrier())
+        # F1 -> F2 -> replay F1 -> replay F2, sharing the same mask/config fallback.
+        for carrier, indices, valid_length in zip(carriers, supports, lengths):
+            with dsa._dsa_index_share_carrier_scope(carrier):
+                attention._get_index_share_topk_holder(None, attention_mask)[1] = indices
+                attention._get_index_share_topk_length_holder(None, attention_mask)[
+                    1
+                ] = valid_length
+
+        replayed = []
+        for carrier, indices, valid_length in zip(carriers, supports, lengths):
+            with dsa._dsa_index_share_carrier_scope(carrier):
+                actual_indices = attention._get_index_share_topk_holder(None, attention_mask)[1]
+                actual_length = attention._get_index_share_topk_length_holder(None, attention_mask)[
+                    1
+                ]
+                assert bytes_equal(actual_indices, indices)
+                assert bytes_equal(actual_length, valid_length)
+                replayed.extend((actual_indices.clone(), actual_length.clone()))
+
+        # Leaving the scope must restore the fallback without attaching holders to it.
+        fallback = attention_mask if attention_mask is not None else config
+        assert attention._get_index_share_carrier(None, attention_mask) is fallback
+        for owner in (config, attention_mask):
+            if owner is not None:
+                assert not hasattr(owner, dsa.DSAttention._HOLDER_ATTR)
+                assert not hasattr(owner, dsa.DSAttention._LENGTH_HOLDER_ATTR)
+        return tuple(replayed)
+
+    assert_replays_bit_exact(
+        run, (), backward=False, contention=True, what="DSA per-forward index-share support"
     )
 
 
@@ -279,6 +379,53 @@ def test_fused_moe_residual_add_replays_and_matches_unfused_adds(dtype):
     assert bytes_equal(outputs["out"], reference)
     assert len(grads) == 3
     assert all(bytes_equal(grad, grad_output) for grad in grads.values())
+
+
+# --- Fused QKV split + QK RMSNorm + RoPE ----------------------------------------------------
+
+
+@pytest.mark.skipif(fused_qkv_qknorm_rope is None, reason="fused QKV QK-norm RoPE unavailable")
+@pytest.mark.parametrize("num_query_heads_per_group", [8, 16])  # 1 and 2 backward warps
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("bwd_tokens", [None, 16])
+def test_fused_qkv_qknorm_rope_replays(num_query_heads_per_group, strided, bwd_tokens, monkeypatch):
+    monkeypatch.setattr(fused_qkv_qknorm_rope_module, "BWD_TOKENS", bwd_tokens)
+    seeded()
+    # 257 x 2 tokens: at 16 per program, the last backward program covers a partial block.
+    sq, b, ng, hn = 257, 2, 2, 128
+    row = (num_query_heads_per_group + 2) * hn
+    pad = 64 if strided else 0
+    mixed = torch.randn(sq, b, ng, row + pad, device="cuda", dtype=torch.bfloat16)[..., :row]
+    mixed.requires_grad_(True)
+    inv = 1.0 / (1e6 ** (torch.arange(0, hn, 2, device="cuda", dtype=torch.float32) / hn))
+    angles = torch.outer(torch.arange(sq, device="cuda", dtype=torch.float32), inv)
+    freqs = torch.cat((angles, angles), dim=-1)[:, None, None, :]
+    weights = [
+        (1 + 0.1 * torch.randn(hn, device="cuda")).to(torch.bfloat16).requires_grad_(True)
+        for _ in range(2)
+    ]
+    inputs = {
+        "mixed_qkv": mixed,
+        "q_freqs": freqs,
+        "k_freqs": freqs,
+        "q_weight": weights[0],
+        "k_weight": weights[1],
+        "num_query_heads_per_group": num_query_heads_per_group,
+        "eps": 1e-6,
+    }
+    shapes = ((sq, b, ng * num_query_heads_per_group, hn), (sq, b, ng, hn), (sq, b, ng, hn))
+    grad_outputs = {
+        f"out[{i}]": torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+        for i, shape in enumerate(shapes)
+    }
+    _, grads = assert_replays_bit_exact(
+        fused_qkv_qknorm_rope,
+        inputs,
+        grad_outputs=grad_outputs,
+        contention=True,
+        what="fused_qkv_qknorm_rope",
+    )
+    assert len(grads) == 3  # mixed_qkv and both norm weights
 
 
 # --- MLA YaRN RoPE --------------------------------------------------------------------------
@@ -400,6 +547,51 @@ def test_fused_mla_rope_kv_split_replays_fwd_bwd(layout, heads):
 
 
 @pytest.mark.skipif(fused_mla_rope_kv_split is None, reason="fused MLA RoPE unavailable")
+@pytest.mark.parametrize("heads", [32, 12])
+def test_fused_mla_rope_kv_split_emb_grad_replays(heads):
+    """The k_pos_emb-gradient-only launch of the key/value split backward kernel
+    (STORE_D_KV=False), used by the fused up-projection gradient path of
+    use_fused_mla_kv_rope_quant."""
+    seeded()
+    k_dim, v_dim, emb_dim = 128, 128, 64
+    dtype = torch.bfloat16
+    seqlen, batch = 2048, 2
+    dk = torch.randn(seqlen, batch, heads, k_dim + emb_dim, device="cuda", dtype=dtype)
+    cos, sin = _yarn_cos_sin(emb_dim, seqlen, dtype)
+
+    def run(dk):
+        return fused_mla_rope_kv_split_emb_grad(dk, cos, sin, emb_dim, k_dim, v_dim)
+
+    assert_replays_bit_exact(
+        run, (dk,), replays=3, backward=False, contention=True, what="kv_split_emb_grad"
+    )
+
+
+@pytest.mark.skipif(fused_mla_rope_kv_split is None, reason="fused MLA RoPE unavailable")
+@pytest.mark.parametrize("block_h", [4, 8, 128])
+def test_fused_mla_rope_kv_split_emb_grad_matches_full_backward(block_h):
+    """At a given BLOCK_H, the k_pos_emb gradient of the d_emb-only launch is the one of the full
+    key/value split backward, bit for bit (12 heads: BLOCK_H 8 leaves a partial head block)."""
+    seeded()
+    heads, k_dim, v_dim, emb_dim = 12, 128, 128, 64
+    dtype = torch.bfloat16
+    seqlen, batch = 512, 2
+    kv = torch.randn(seqlen, batch, heads, k_dim + v_dim, device="cuda", dtype=dtype)
+    k_pos_emb = torch.randn(seqlen, batch, 1, emb_dim, device="cuda", dtype=dtype)
+    grad_k = torch.randn(seqlen, batch, heads, k_dim + emb_dim, device="cuda", dtype=dtype)
+    grad_v = torch.randn(seqlen, batch, heads, v_dim, device="cuda", dtype=dtype)
+    cos, sin = _yarn_cos_sin(emb_dim, seqlen, dtype)
+    with _pinned_block_h(block_h):
+        kv.requires_grad_(True)
+        k_pos_emb.requires_grad_(True)
+        k_out, v_out = fused_mla_rope_kv_split(kv, k_pos_emb, cos, sin, emb_dim, k_dim, v_dim)
+        torch.autograd.backward((k_out, v_out), (grad_k, grad_v))
+        d_emb = fused_mla_rope_kv_split_emb_grad(grad_k, cos, sin, emb_dim, k_dim, v_dim)
+    assert d_emb.shape == k_pos_emb.shape
+    assert torch.equal(d_emb.view(torch.int16), k_pos_emb.grad.view(torch.int16))
+
+
+@pytest.mark.skipif(fused_mla_rope_kv_split is None, reason="fused MLA RoPE unavailable")
 @pytest.mark.parametrize("path", ["q", "kv_split"])
 def test_fused_mla_rope_is_independent_of_block_h(path):
     """One fixed input must give the same bits at both tilings.
@@ -497,6 +689,35 @@ def test_mhc_sinkhorn_replays_fwd_bwd(backend):
     )
 
 
+@pytest.mark.parametrize("compile_cache_limit", [1, 8])
+def test_native_mhc_sinkhorn_checkpoint_replays_with_limited_compile_cache(compile_cache_limit):
+    """Checkpointing must reuse the forward arithmetic even after compiler fallback."""
+    from megatron.core.transformer.hyper_connection import native_sinkhorn
+
+    torch._dynamo.reset()
+    try:
+        with torch._dynamo.config.patch(cache_size_limit=compile_cache_limit):
+            seeded()
+            logits = _mhc_rand(8, 2, 4, 4, dtype=torch.float32)
+            grad_output = torch.randn_like(logits)
+
+            def run(x):
+                # Mapping operations produce logits with requires_grad=False in the
+                # checkpoint's no-grad forward, unlike the original forward.
+                return native_sinkhorn(x * 1.0, 20, 1e-6)
+
+            expected = run(logits)
+            # At limit=1, this backward hits the recompile limit for a new grad-mode guard.
+            expected.backward(grad_output)
+            replay_logits = logits.detach().clone().requires_grad_(True)
+            actual = checkpoint(run, replay_logits, use_reentrant=True)
+            assert bytes_equal(actual, expected)
+            actual.backward(grad_output)
+            assert bytes_equal(replay_logits.grad, logits.grad)
+    finally:
+        torch._dynamo.reset()
+
+
 @pytest.mark.parametrize("backend", _MHC_BACKENDS)
 def test_mhc_h_aggregate_replays_fwd_bwd(backend):
     if backend == "triton" and not fused_mhc_kernels.is_triton_available():
@@ -575,6 +796,43 @@ def test_mhc_proj_rms_compute_h_replays_fwd_bwd(backend):
         what=f"mhc proj_rms_compute_h[{backend}]",
     )
 
+    def run_mapping(x, weight, alpha_pre, alpha_post, alpha_res, bias):
+        ready = False
+
+        def publish_weight():
+            nonlocal ready
+            ready = True
+
+        def projection(*args):
+            assert ready, "mapping projection must wait before reading the weight"
+            return fused_mhc_kernels.fused_proj_rms_compute_h(*args, backend=backend)
+
+        setattr(weight, PARAM_READY_CALLBACK_ATTR, publish_weight)
+        module = SimpleNamespace(
+            n=n,
+            hidden_size=C,
+            mapping_proj=SimpleNamespace(weight=weight),
+            alpha_pre=alpha_pre,
+            alpha_post=alpha_post,
+            alpha_res=alpha_res,
+            bias=bias,
+            norm_eps=1e-6,
+            compute_h_eps=1e-6,
+            sinkhorn_iterations=20,
+            sinkhorn_eps=1e-6,
+            _proj_rms_compute_h_op=projection,
+            _sinkhorn_op=partial(fused_mhc_kernels.fused_sinkhorn, backend=backend),
+            config=SimpleNamespace(mhc_keep_mappings_in_fp32=False),
+        )
+        return HyperConnectionModule.compute_mappings(module, x.view(S, B, n * C))
+
+    assert_replays_bit_exact(
+        run_mapping,
+        (x, weight, alpha_pre, alpha_post, alpha_res, bias),
+        contention=True,
+        what=f"mhc mappings with parameter readiness[{backend}]",
+    )
+
 
 def test_contiguous_thd_rope_and_teacher_replay():
     """Replay explicit packed positions and the packed streaming teacher LSE."""
@@ -629,3 +887,114 @@ def test_contiguous_thd_rope_and_teacher_replay():
         contention=True,
         what="packed CSA teacher",
     )
+
+
+@pytest.mark.parametrize("eps_inside_sqrt", [False, True])
+def test_native_mhc_dtype_casts_replay_fwd_bwd(eps_inside_sqrt):
+    """Native mHC reductions and FP32 mapping projections replay bit-exactly."""
+    from megatron.core.transformer.hyper_connection import (
+        _proj_rms_impl,
+        native_h_aggregate,
+        native_h_post_bda,
+        native_proj_rms,
+    )
+
+    seeded()
+    s, b, n, c = 128, 2, 4, 128
+    x = _mhc_rand(s, b, n, c)
+    h_pre = _mhc_rand(s, b, n)
+    assert_replays_bit_exact(
+        native_h_aggregate, (x, h_pre), replays=3, what="native mHC h_aggregate"
+    )
+
+    h_res = _mhc_rand(s, b, n, n)
+    original_residual = _mhc_rand(s, b, n, c)
+    h_post = _mhc_rand(s, b, n)
+    x_single = _mhc_rand(s, b, c)
+    bias = _mhc_rand(c)
+    assert_replays_bit_exact(
+        lambda h_res, residual, h_post, x, bias: native_h_post_bda(
+            h_res, residual, h_post, x, bias
+        ),
+        (h_res, original_residual, h_post, x_single, bias),
+        replays=3,
+        what="native mHC h_post_bda",
+    )
+
+    projection_input = _mhc_rand(s * b, n * c, dtype=torch.float32)
+    projection_weight = _mhc_rand(n * n + 2 * n, n * c, dtype=torch.float32)
+    assert_replays_bit_exact(
+        lambda x, weight: native_proj_rms(x, weight, eps_inside_sqrt=eps_inside_sqrt),
+        (projection_input, projection_weight),
+        replays=3,
+        what="native mHC proj_rms",
+    )
+    # The module uses eager FP32 projection for both the no-grad forward and replay.
+    assert_replays_bit_exact(
+        lambda x, weight: _proj_rms_impl(x, weight, eps_inside_sqrt=eps_inside_sqrt),
+        (projection_input.to(torch.bfloat16).detach().requires_grad_(True), projection_weight),
+        replays=3,
+        what="eager mHC proj_rms with BF16 saved input",
+    )
+
+
+@pytest.mark.parametrize("attention", ["ordinary", "absorbed"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_mla_elementwise_output_gate_dispatch_replays(attention, dtype):
+    """MLA's elementwise output-gate dispatch reaches the fused Triton kernels and replays.
+
+    ``attention_output_gate_fusion`` routes ``_apply_mla_output_gate`` of both MLA variants
+    through ``fused_elementwise_attention_output_gate_before_cast``; the result and both
+    input gradients must be byte-identical across replays and to the eager composition.
+    """
+    from types import SimpleNamespace
+
+    from megatron.core.fusions.fused_attention_output_gate import HAVE_TRITON
+    from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
+        AbsorbedMLASelfAttention,
+    )
+    from megatron.core.transformer.multi_latent_attention import MultiLatentAttention
+    from tests.unit_tests.determinism.kernels.harness import (
+        assert_replays_bit_exact,
+        bytes_equal,
+        seeded,
+    )
+
+    if not torch.cuda.is_available() or not HAVE_TRITON:
+        pytest.skip("needs a GPU and Triton")
+    attention_class = MultiLatentAttention if attention == "ordinary" else AbsorbedMLASelfAttention
+
+    def build(fusion):
+        return SimpleNamespace(
+            config=SimpleNamespace(
+                gated_attention_proj_granularity="elementwise", attention_output_gate_fusion=fusion
+            )
+        )
+
+    seeded()
+    core_attn_out = (torch.randn(6, 3, 1001, device="cuda") * 3).to(dtype).requires_grad_()
+    gate = (torch.randn(6, 3, 1001, device="cuda") * 4).float().requires_grad_()
+    grad_output = (torch.randn(6, 3, 1001, device="cuda") * 2).to(dtype)
+
+    def fused(core_attn_out, gate):
+        output = attention_class._apply_mla_output_gate(build(True), core_attn_out, gate)
+        assert type(output.grad_fn).__name__ == "_FusedElementwiseGateBeforeCastBackward"
+        return output
+
+    outputs, grads = assert_replays_bit_exact(
+        fused,
+        {"core_attn_out": core_attn_out, "gate": gate},
+        grad_outputs={"out": grad_output},
+        replays=3,
+        contention=True,
+        what=f"{attention_class.__name__} fused elementwise output gate",
+    )
+
+    x = core_attn_out.detach().clone().requires_grad_()
+    g = gate.detach().clone().requires_grad_()
+    eager = attention_class._apply_mla_output_gate(build(False), x, g)
+    assert type(eager.grad_fn).__name__ == "MulBackward0"
+    eager.backward(grad_output)
+    assert bytes_equal(outputs["out"], eager.detach())
+    assert bytes_equal(grads["in.core_attn_out"], x.grad)
+    assert bytes_equal(grads["in.gate"], g.grad)

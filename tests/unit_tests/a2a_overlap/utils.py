@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import torch
 
 from megatron.core import config
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.utils import is_te_min_version
 from megatron.training.initialize import _set_random_seed
@@ -313,6 +314,7 @@ def build_gpt_model(config, vocab_size=512, max_seq_len=300):
         post_process=True,
         max_sequence_length=max_seq_len,
         mtp_block_spec=mtp_block_spec,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     model.cuda()
     return model
@@ -425,25 +427,13 @@ def get_valid_fp8_flags():
     from megatron.core.enums import Fp8Recipe
     from megatron.training.utils import get_device_arch_version
 
-    fp8_types = ["e4m3", "hybrid"]
-    recipes = []
+    valid_flags = [None]
     arch = get_device_arch_version()
 
-    if is_te_min_version("2.3.0.dev0"):
-        recipes.append(Fp8Recipe.tensorwise)  # Hopper + Blackwell
-
     if is_te_min_version("2.4.0.dev0") and arch == 9:
-        recipes.append(Fp8Recipe.blockwise)  # Hopper only
+        valid_flags.append(("e4m3", Fp8Recipe.blockwise))  # Hopper only
 
     if is_te_min_version("2.3.0.dev0") and arch >= 10:
-        recipes.append(Fp8Recipe.mxfp8)  # Blackwell only
-
-    valid_flags = []
-    for fp8_type in fp8_types:
-        for recipe in recipes:
-            if fp8_type == "hybrid" and recipe == Fp8Recipe.mxfp8:
-                continue
-            valid_flags.append((fp8_type, recipe))
-    valid_flags.append(None)
+        valid_flags.append(("e4m3", Fp8Recipe.mxfp8))  # Blackwell only
 
     return valid_flags

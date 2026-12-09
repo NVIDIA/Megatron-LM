@@ -7,35 +7,60 @@ requirements remain explicit; skipped Blackwell kernels are not qualified on Hop
 """
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
-from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
+from tests.unit_tests.determinism.kernels.harness import (
+    assert_module_replays_bit_exact,
+    assert_replays_bit_exact,
+    deterministic_algorithms,
+    seeded,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
 
 def test_nonuniform_tp_mapping_replays(monkeypatch):
-    """Replay the actual CPU integer bincount used to construct NTP shard metadata."""
+    """Replay the NTP shard mapping and the resulting replicated and sharded buffer ranges."""
     from megatron.core.distributed import nonuniform_tp
 
     module = torch.nn.Linear(8, 8, bias=False)
     module.weight.tensor_model_parallel = True
     module.weight.partition_dim = 0
-    config = SimpleNamespace(tp_base=4, tp_spares=1)
+    config = nonuniform_tp.NonuniformTPConfig(tp_base=4, tp_spares=1, num_reduced_tp_dp_ranks=0)
+    ddp = nonuniform_tp.DistributedDataParallelConfig(use_distributed_optimizer=True)
     monkeypatch.setattr(nonuniform_tp.dist, "get_rank", lambda: 0)
     for name in (
         "get_data_parallel_rank",
         "get_context_parallel_rank",
         "get_pipeline_model_parallel_rank",
+        "get_tensor_model_parallel_rank",
     ):
         monkeypatch.setattr(nonuniform_tp.parallel_state, name, lambda: 0)
-    monkeypatch.setattr(nonuniform_tp, "_ntp_get_non_active_ranks", lambda *args: None)
+    monkeypatch.setattr(
+        nonuniform_tp.parallel_state, "get_tensor_model_parallel_world_size", lambda: 4
+    )
 
     def map_shards():
         nonuniform_tp.ntp_map(module, config, num_shards=16)
-        return torch.tensor(module.weight.send_splits), torch.tensor(module.weight.recv_splits)
+        ranges = []
+        for shards in (None, 2):
+            layout = nonuniform_tp._compute_ntp_per_buffer_param_layout(
+                [module.weight],
+                None,
+                2,
+                ddp,
+                config,
+                param_layout=nonuniform_tp.PerBufferParamLayout(num_optimizer_shards=shards),
+            )
+            ranges.append((*layout.side_grad_index_map[module.weight], *layout.bucket_indices[0]))
+        return (
+            torch.tensor(module.weight.send_splits),
+            torch.tensor(module.weight.recv_splits),
+            torch.tensor(ranges),
+        )
 
     assert_replays_bit_exact(map_shards, (), backward=False, what="NTP integer shard mapping")
 
@@ -96,6 +121,179 @@ def test_mtp_packed_cp1_roll_replays():
 
     assert torch.equal(roll(value), value.new_tensor([2, 3, 0, 5, 0, 0, 0]))
     assert_replays_bit_exact(roll, (value,), contention=True, what="MTP packed CP1 roll")
+
+
+def test_mtp_packed_cp1_roll_replays_in_a_cuda_graph_across_packings():
+    """Chunk CUDA graphs capture the packed roll with static ``cu_seqlens`` buffers, separate
+    ones for the logical and the physical boundaries, whose values change per replay while
+    repeated final boundaries keep the entry count. The CP1 roll fills one end index per
+    boundary (the fill is idempotent, so repeated boundaries are harmless) and masks every slot
+    whose successor lies past its document's valid tokens, all with shapes that follow from the
+    metadata shape. The recorded roll must therefore reproduce every pack that fits the static
+    capacity."""
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.transformer.multi_token_prediction import roll_tensor
+
+    capacity, slots = 16, 4
+
+    def boundaries(documents, logical_tail):
+        # ``documents``: (valid length, physical length) per document. Logical boundaries are
+        # the compact cumulative valid lengths; a dummy sequence pads the tokens to the
+        # capacity (with or without logical tokens) and the final boundary repeats.
+        logical, physical = [0], [0]
+        for valid_length, physical_length in documents:
+            logical.append(logical[-1] + valid_length)
+            physical.append(physical[-1] + physical_length)
+        tail = capacity - physical[-1]
+        if tail:
+            logical.append(logical[-1] + (tail if logical_tail else 0))
+            physical.append(capacity)
+        logical += [logical[-1]] * (slots + 1 - len(logical))
+        physical += [physical[-1]] * (slots + 1 - len(physical))
+        return logical, physical
+
+    def expected_roll(value, logical, physical):
+        # A slot takes its right neighbour while that neighbour is a valid token of the same
+        # document; every other slot of the pack takes the fill value.
+        expected = torch.zeros_like(value)
+        for index, (start, end) in enumerate(zip(physical[:-1], physical[1:])):
+            valid_end = start + logical[index + 1] - logical[index]
+            assert valid_end <= end
+            if valid_end > start:
+                expected[start : valid_end - 1] = value[start + 1 : valid_end]
+        return expected
+
+    def roll(x, logical, physical):
+        packed = PackedSeqParams(
+            cu_seqlens_q=logical,
+            cu_seqlens_kv=logical,
+            cu_seqlens_q_padded=physical,
+            cu_seqlens_kv_padded=physical,
+            qkv_format="thd",
+        )
+        return roll_tensor(x, packed_seq_params=packed, return_sum=False)[0]
+
+    def device_boundaries(boundaries):
+        return torch.tensor(boundaries, dtype=torch.int32, device="cuda")
+
+    packings = (
+        [(5, 8), (8, 8)],  # the first document is padded, the pack fills the capacity
+        [(16, 16)],
+        [(3, 4), (2, 4), (4, 4), (1, 4)],  # every slot holds a document
+        [(6, 8), (2, 2)],  # dummy tail and one repeated boundary
+        [(3, 4), (0, 0), (5, 8)],  # an empty document between two others
+        [],  # only the dummy tail
+    )
+    value = torch.arange(1, capacity + 1, dtype=torch.float32, device="cuda")
+    logical, physical = boundaries(packings[0], True)
+    assert logical != physical
+    reference = [2, 3, 4, 5, 0, 0, 0, 0, 10, 11, 12, 13, 14, 15, 16, 0]
+    assert expected_roll(value, logical, physical).tolist() == reference
+
+    static_logical, static_physical = device_boundaries(logical), device_boundaries(physical)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(2):
+            roll(value, static_logical, static_physical)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = roll(value, static_logical, static_physical)
+    for documents in packings:
+        for logical_tail in (True, False):
+            logical, physical = boundaries(documents, logical_tail)
+            expected = expected_roll(value, logical, physical)
+            eager = roll(value, device_boundaries(logical), device_boundaries(physical))
+            assert torch.equal(eager, expected), (logical, physical)
+            static_logical.copy_(device_boundaries(logical))
+            static_physical.copy_(device_boundaries(physical))
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(static_out, expected), (logical, physical)
+
+
+@pytest.mark.parametrize("impl", ["eager", "fla"])
+def test_mtp_attn_res_final_head_replays(impl):
+    """Replay the AttnRes output head an MTP depth applies over the trunk depth-source tuple.
+
+    ``MultiTokenPredictionLayer._postprocess`` aggregates ``[*attn_res_sources, hidden]`` with
+    the depth's ``final_attn_res`` before the final layernorm; the tuple reaches it through
+    ``MultiTokenPredictionInputs.attn_res_sources``.
+    """
+    from megatron.core.transformer.attention_residual import (
+        AttentionResidual,
+        _get_fla_fused_attnres,
+    )
+    from megatron.core.transformer.multi_token_prediction import (
+        MultiTokenPredictionInputs,
+        MultiTokenPredictionLayer,
+    )
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    if impl == "fla" and _get_fla_fused_attnres() is None:
+        pytest.skip("flash-linear-attention with fused AttnRes is unavailable")
+    config = TransformerConfig(
+        num_layers=4,
+        hidden_size=128,
+        num_attention_heads=4,
+        enable_attention_residuals=True,
+        attn_res_block_layers=2,
+        attn_res_impl=impl,
+        normalization="RMSNorm",
+        layernorm_epsilon=1e-6,
+    )
+
+    class FinalHead(torch.nn.Module):
+        """The attributes ``_postprocess`` reads, built as MultiTokenPredictionLayer builds them."""
+
+        def __init__(self):
+            super().__init__()
+            self.config = config
+            self.attn_res_enabled = config.enable_attention_residuals
+            self.mhc_enabled = False
+            self.final_attn_res = AttentionResidual(config)
+            self.final_layernorm = torch.nn.RMSNorm(
+                config.hidden_size, eps=config.layernorm_epsilon, dtype=torch.bfloat16
+            )
+
+        def forward(self, hidden_states, attn_res_sources):
+            inputs = MultiTokenPredictionInputs(
+                input_ids=None,
+                position_ids=None,
+                hidden_states=hidden_states,
+                decoder_input=None,
+                mhc_multistream=None,
+                labels=None,
+                loss_mask=None,
+                mtp_input_mask=None,
+                packed_seq_params=None,
+                attn_res_sources=attn_res_sources,
+            )
+            assert isinstance(inputs.attn_res_sources, tuple)
+            return MultiTokenPredictionLayer._postprocess(
+                self, inputs.hidden_states, attn_res_sources=inputs.attn_res_sources
+            )
+
+    seeded()
+    head = FinalHead().cuda()
+    with torch.no_grad():
+        head.final_attn_res.pseudo_query.normal_(std=0.05)
+        head.final_attn_res.key_norm_weight.uniform_(0.8, 1.2)
+    sources = tuple(
+        torch.randn(512, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for _ in range(3)
+    )
+    hidden = torch.randn(512, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    outputs, grads = assert_module_replays_bit_exact(
+        head,
+        {"hidden_states": hidden, "attn_res_sources": sources},
+        contention=True,
+        what=f"MTP AttnRes final head ({impl})",
+    )
+    assert len(outputs) == 1
+    # pseudo_query, key_norm_weight, final_layernorm.weight, the hidden state and 3 sources.
+    assert len(grads) == 7
 
 
 def test_mtp_prefix_replays():
@@ -236,6 +434,206 @@ def test_kda_recurrence_replays():
     assert_replays_bit_exact(
         run, (q, k, v, raw_g, raw_beta, a_log, dt_bias), contention=True, what="KDA recurrence"
     )
+
+
+def test_kda_low_rank_projection_replays():
+    """Replay KimiDeltaAttention through its bias-free low-rank F-decay / output-gate path.
+
+    ``kda_f_lora_rank`` / ``kda_gate_lora_rank`` take the layer off the legacy fused
+    Q/K/V/F/G projection: the input projection emits Q/K/V only, the raw decay comes from
+    ``f_a_proj -> f_b_proj``, the output gate from ``g_a_proj -> g_b_proj`` and beta from a
+    TP-replicated projection scattered back to the rank, all feeding the FLA chunk_kda
+    recurrence. Under ``--deterministic-mode`` the convolution and the L2 norm take their
+    torch paths; forward and backward must replay bit-exactly, parameter gradients included.
+    """
+    from megatron.core import parallel_state
+    from megatron.core.extensions.transformer_engine import HAVE_TE
+    from megatron.core.ssm.gated_delta_net import kda
+
+    if kda.chunk_kda is None:
+        pytest.skip("FLA KDA kernel is unavailable")
+    if not HAVE_TE:
+        pytest.skip("needs Transformer Engine")
+
+    from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from tests.unit_tests.test_utilities import Utils
+
+    f_rank, gate_rank = 16, 32
+    Utils.initialize_model_parallel()
+    try:
+        model_parallel_cuda_manual_seed(123)
+        seeded()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            num_query_groups=4,
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=64,
+            linear_value_head_dim=64,
+            linear_num_key_heads=4,
+            linear_num_value_heads=4,
+            kda_f_lora_rank=f_rank,
+            kda_gate_lora_rank=gate_rank,
+            normalization="RMSNorm",
+            add_bias_linear=False,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            use_cpu_initialization=True,
+            experimental_attention_variant="kda",
+            is_hybrid_model=True,
+            transformer_impl="transformer_engine",
+            deterministic_mode=True,
+        )
+        spec = hybrid_stack_spec.submodules.kda_layer.submodules.self_attention
+        module = kda.KimiDeltaAttention(
+            config,
+            submodules=spec.submodules,
+            layer_number=1,
+            conv_init=1.0,
+            pg_collection=ProcessGroupCollection(
+                tp=parallel_state.get_tensor_model_parallel_group(),
+                cp=parallel_state.get_context_parallel_group(),
+            ),
+        ).cuda()
+        assert not module.use_legacy_fused_projections
+        assert module.in_proj_split_names == ["query", "key", "value"]
+        assert module.in_proj_dim == 2 * module.qk_dim + module.v_dim
+        assert module.in_proj.weight.shape == (module.in_proj_dim, config.hidden_size)
+        assert module.f_a_proj.weight.shape == (f_rank, config.hidden_size)
+        assert module.f_b_proj.weight.shape == (module.qk_dim, f_rank)
+        assert module.g_a_proj.weight.shape == (gate_rank, config.hidden_size)
+        assert module.g_b_proj.weight.shape == (module.v_dim, gate_rank)
+        assert module.beta_proj.weight.shape == (module.num_key_heads, config.hidden_size)
+        assert module.gated_delta_rule is kda.chunk_kda
+        # The streamed pre-GDR fusion (gdn_pre_gated_delta_rule_fusion) is opt-in and rejected
+        # under deterministic_mode; the deterministic replay stays on pre_gated_delta_rule.
+        assert not module.gdn_pre_gated_delta_rule_fusion
+
+        hidden_states = torch.randn(
+            128, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        with (
+            deterministic_algorithms(True),
+            patch.object(
+                kda.KimiDeltaAttention, "_fused_streamed_pre_kda", autospec=True
+            ) as fused_pre_kda,
+        ):
+            outputs, grads = assert_module_replays_bit_exact(
+                module,
+                (hidden_states, None),
+                replays=3,
+                contention=True,
+                what="KDA low-rank F/G projections",
+            )
+        assert fused_pre_kda.call_count == 0
+        assert outputs["out[0]"].shape == hidden_states.shape
+        assert "in[0]" in grads
+        for name in ("in_proj", "f_a_proj", "f_b_proj", "g_a_proj", "g_b_proj", "beta_proj"):
+            assert f"chunk0.{name}.weight" in grads, name
+        for name in ("chunk0.conv1d.weight", "chunk0.A_log", "chunk0.dt_bias"):
+            assert name in grads, name
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_kda_recurrence_with_fused_gated_output_norm_replays():
+    """Replay the KDA recurrence feeding its fused sigmoid output norm (PR #7609).
+
+    With ``gdn_gated_output_norm_fusion`` set, ``KimiDeltaAttention._apply_gated_norm`` routes
+    the ``chunk_kda`` output through ``fused_gated_norm(gate_activation="sigmoid")`` instead of
+    the jit-fused norm and gate. The chain gates -> chunk_kda -> fused RMSNorm/sigmoid is
+    replayed forward and backward with a projection-backed strided gate, comparing every
+    input gradient and the RMSNorm weight gradient.
+    """
+    from megatron.core.fusions import fused_gated_norm
+    from megatron.core.ssm.gated_delta_net import kda
+
+    if kda.chunk_kda is None:
+        pytest.skip("FLA KDA kernel is unavailable")
+    te = pytest.importorskip("transformer_engine.pytorch")
+    seeded()
+    batch, length, heads, dim = 1, 128, 4, 64
+    shape = (batch, length, heads, dim)
+    q, k, v = (
+        torch.randn(shape, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        for _ in range(3)
+    )
+    raw_g = torch.randn(batch, length, heads * dim, device="cuda", requires_grad=True)
+    raw_beta = torch.randn(batch, length, heads, device="cuda", requires_grad=True)
+    a_log = torch.zeros(heads, device="cuda", requires_grad=True)
+    dt_bias = torch.zeros(heads * dim, device="cuda", requires_grad=True)
+    # The output gate is a strided slice of the in_proj output, as in pre_gated_delta_rule.
+    projection = torch.randn(
+        length, batch, heads * dim * 2 + 32, device="cuda", dtype=torch.bfloat16
+    )
+    gate = projection[..., 17 : 17 + heads * dim].view(length, batch, heads, dim)
+    gate = gate.permute(1, 0, 2, 3).detach().requires_grad_()
+    gate_layer = SimpleNamespace(key_head_dim=dim)
+
+    class KDAOutput(torch.nn.Module):
+        """The KDA attributes the fused dispatcher and ``validate_gated_norm`` read."""
+
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                deterministic_mode=False, gdn_gated_output_norm_fusion=True
+            )
+            self.activation = "silu"
+            self.out_norm = te.RMSNorm(dim, eps=1e-6, params_dtype=torch.bfloat16, device="cuda")
+            self.value_head_dim = dim
+
+        def forward(self, q, k, v, g, beta, a_log, dt_bias, gate):
+            decay, extra = kda.KimiDeltaAttention._compute_gates(
+                gate_layer, a_log, dt_bias, batch, length, g, beta
+            )
+            core_attn_out, _ = kda.chunk_kda(
+                q=q,
+                k=k,
+                v=v,
+                g=decay,
+                beta=extra["beta"],
+                A_log=a_log,
+                dt_bias=dt_bias,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                initial_state=None,
+                output_final_state=False,
+                safe_gate=False,
+            )
+            out = kda.KimiDeltaAttention._apply_gated_norm(self, core_attn_out, gate)
+            assert out.shape == (batch * length * heads, dim)
+            return out
+
+    inputs = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "g": raw_g,
+        "beta": raw_beta,
+        "a_log": a_log,
+        "dt_bias": dt_bias,
+        "gate": gate,
+    }
+    with patch.object(
+        fused_gated_norm, "fused_gated_norm", wraps=fused_gated_norm.fused_gated_norm
+    ) as fused:
+        outputs, grads = assert_module_replays_bit_exact(
+            KDAOutput(),
+            inputs,
+            replays=3,
+            contention=True,
+            what="KDA recurrence with fused sigmoid output norm",
+        )
+        assert fused.call_count == 3
+        assert all(call.kwargs.get("gate_activation") == "sigmoid" for call in fused.call_args_list)
+    assert len(outputs) == 1
+    # A_log / dt_bias gradients are compared too whenever chunk_kda produces them.
+    compared = {"in.q", "in.k", "in.v", "in.g", "in.beta", "in.gate", "chunk0.out_norm.weight"}
+    assert compared <= set(grads)
 
 
 def test_mok_route_adapter_replays():

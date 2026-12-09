@@ -48,20 +48,19 @@ EOF
 
 # Cache the MoK wheel independently of the other dev dependencies. The shared base
 # pins its Python, PyTorch, CUDA, compiler, and CPU architecture; BuildKit also keys
-# this stage on the source revision, GPU target, helper, and patch.
+# this stage on the source revision, GPU target, and helper.
 FROM base AS mok-wheel
-ARG MOK_COMMIT=a2ad2d0ce2366c1817d15498cdbaf8ead5966117
+ARG MOK_COMMIT=7a8cfb7fdd96a1cfba506caf4756c6c86073399a
 # Include both GPU architectures supported by the pinned MoK source by default.
 ARG MOK_ARCH=ALL
 RUN --mount=type=bind,source=docker/common/install_mok.sh,target=/opt/install_mok.sh \
-    --mount=type=bind,source=docker/patches/mok.patch,target=/opt/mok.patch \
     bash -ex <<"EOF"
     # The mount in main requires this directory even when MoK is skipped.
     mkdir -p /opt/mok-wheels
     # The ARM64 image serves GB200/GB300; the AMD64 image serves H100.
     if [ "${TARGETARCH}" = "arm64" ]; then
         uv venv --system-site-packages "${UV_PROJECT_ENVIRONMENT}"
-        MOK_ARCH=${MOK_ARCH} bash /opt/install_mok.sh "${MOK_COMMIT}" /opt/mok.patch /opt/mok-wheels
+        MOK_ARCH=${MOK_ARCH} bash /opt/install_mok.sh "${MOK_COMMIT}" /opt/mok-wheels
     else
         echo "[MoK] skipping build for TARGETARCH=${TARGETARCH}"
     fi
@@ -87,6 +86,32 @@ RUN --mount=type=bind,source=docker/common/install_nccl.sh,target=/opt/install_n
             exit 1
             ;;
     esac
+EOF
+
+ARG CUBLAS_VERSION=13.8.1.7
+RUN bash -euxo pipefail <<"EOF"
+    # cuBLAS 13.8.1 includes the grouped GEMM correctness fix.
+    case "${TARGETARCH}" in
+        amd64)
+            CUBLAS_ARCH=x86_64
+            ;;
+        arm64)
+            CUBLAS_ARCH=sbsa
+            ;;
+        *) echo "Unsupported TARGETARCH for cuBLAS: ${TARGETARCH}" >&2; exit 1 ;;
+    esac
+    CUBLAS_ARCHIVE="libcublas-linux-${CUBLAS_ARCH}-${CUBLAS_VERSION}_cuda13-archive"
+    CUBLAS_TMP=$(mktemp -d)
+    curl -fLSs --retry 3 -o "${CUBLAS_TMP}/cublas.tar.xz" \
+        "https://developer.download.nvidia.com/compute/cublas/redist/libcublas/linux-${CUBLAS_ARCH}/${CUBLAS_ARCHIVE}.tar.xz"
+    tar -xJf "${CUBLAS_TMP}/cublas.tar.xz" -C "${CUBLAS_TMP}"
+    # Replace the toolkit copies so existing linker paths pick up both cuBLAS and cuBLASLt.
+    CUDA_ROOT="${CUDA_HOME:-/usr/local/cuda}"
+    cp -a "${CUBLAS_TMP}/${CUBLAS_ARCHIVE}/include/." "${CUDA_ROOT}/include/"
+    cp -a "${CUBLAS_TMP}/${CUBLAS_ARCHIVE}/lib/." "${CUDA_ROOT}/lib64/"
+    install -Dm644 "${CUBLAS_TMP}/${CUBLAS_ARCHIVE}/LICENSE" "${CUDA_ROOT}/doc/cublas/LICENSE"
+    ldconfig
+    rm -rf "${CUBLAS_TMP}"
 EOF
 
 COPY pyproject.toml uv.lock /workspace/
@@ -151,6 +176,24 @@ RUN --mount=type=cache,id=uv-${TARGETARCH}-${NVTE_CUDA_ARCHS},target=/root/.cach
         --no-install-package nvidia-cusparse-cu12 \
         --no-install-package nvidia-cusparselt-cu12 \
         --no-install-package nvidia-nccl-cu12
+
+    # FA2 owns the inherited flash_attn namespace and searches its directory first.
+    # Remove only the old FA4 distribution so its CuTe code cannot shadow the locked wheel.
+    FA4_BASE_PYTHON=$(python -c 'import sys; print(sys._base_executable)')
+    uv --no-config pip uninstall --python "${FA4_BASE_PYTHON}" --break-system-packages flash-attn-4
+    # Explicit FA4 configurations have no fallback if TE rejects the installed backend.
+    python - <<'PY'
+from importlib.metadata import distribution
+from pathlib import Path
+
+import flash_attn.cute
+from transformer_engine.pytorch.attention.dot_product_attention.utils import FlashAttentionUtils
+
+assert FlashAttentionUtils.v4_is_installed, f"TE could not load FA4 {FlashAttentionUtils.fa4_version}"
+loaded_fa4 = Path(flash_attn.cute.__file__).resolve()
+locked_fa4 = Path(distribution("flash-attn-4").locate_file("flash_attn/cute/__init__.py")).resolve()
+assert loaded_fa4 == locked_fa4, f"FA4 import {loaded_fa4} does not match locked wheel {locked_fa4}"
+PY
 
     # NCCL EP embeds its build-time JIT header path in Transformer Engine. Persist the headers
     # outside the BuildKit cache mount so zero-copy kernels can be compiled at runtime.

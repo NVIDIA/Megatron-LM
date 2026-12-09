@@ -7,8 +7,7 @@ The dispatchers place expert-token padding at different boundaries:
 * All-to-All returns unpadded expert segments and TEGroupedMLP pads them before FC1.
 * DeepEP v1/v2 communicates first, then its local fused permutation pads expert segments.
 * HybridEP fuses communication, permutation, and expert-segment padding.
-* NCCL-EP returns aligned expert segments from fused dispatch, like HybridEP. Its non-op-fuser
-  grouped-tensor integration is not enabled yet, so its parity and lifecycle cases remain skipped.
+* NCCL-EP returns aligned expert segments from fused dispatch, like HybridEP.
 
 The numerical tests compare each grouped-tensor configuration with the old discrete-parameter,
 CPU-split path on the same dispatcher. The lifecycle tests inspect the actual expert-compute
@@ -40,7 +39,7 @@ from megatron.core.transformer.moe.token_dispatcher import nccl_ep_release_conte
 from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.initialize import _set_random_seed
-from tests.unit_tests.test_utilities import Utils, is_nccl_ep_available
+from tests.unit_tests.test_utilities import Utils, is_nccl_ep_available, te_reads_legacy_grouped_env
 
 pytestmark = [
     pytest.mark.internal,
@@ -63,9 +62,6 @@ _MOE_FFN_HIDDEN_SIZE = 256
 _NUM_LOCAL_EXPERTS = 2
 _NUM_LOCAL_TOKENS = 128
 _TOLERANCES = {"rtol": 1e-2, "atol": 1e-2}
-_NCCL_EP_GROUPED_TENSOR_UNSUPPORTED_REASON = (
-    "NCCL-EP support for the non-op-fuser grouped-tensor expert path is not implemented yet"
-)
 
 _PARAMETER_LAYOUTS = (
     pytest.param(False, False, False, id="discrete-weight-no-bias"),
@@ -518,7 +514,8 @@ class TestGroupedTensorDispatcherNumerics:
             pytest.skip("Distributed dispatcher tests must be launched with torchrun")
         self._old_single_param_env = os.environ.get("NVTE_GROUPED_LINEAR_SINGLE_PARAM")
         self._previous_experimental = mcore_config.ENABLE_EXPERIMENTAL
-        os.environ["NVTE_GROUPED_LINEAR_SINGLE_PARAM"] = "1"
+        if te_reads_legacy_grouped_env():
+            os.environ["NVTE_GROUPED_LINEAR_SINGLE_PARAM"] = "1"
         Utils.initialize_distributed()
 
     def teardown_method(self, method):
@@ -578,7 +575,6 @@ class TestGroupedTensorDispatcherNumerics:
             single_grouped_bias=single_grouped_bias,
         )
 
-    @pytest.mark.skip(reason=_NCCL_EP_GROUPED_TENSOR_UNSUPPORTED_REASON)
     @pytest.mark.parametrize(
         "single_grouped_weight,use_bias,single_grouped_bias", _PARAMETER_LAYOUTS
     )
@@ -586,7 +582,7 @@ class TestGroupedTensorDispatcherNumerics:
     def test_ncclep_grouped_tensor_moe_parity(
         self, single_grouped_weight, use_bias, single_grouped_bias
     ):
-        """NCCL-EP grouped-tensor parity coverage reserved for future enablement."""
+        """NCCL-EP grouped-tensor MoE forward/backward matches its discrete-parameter path."""
         _run_numerical_parity_case(
             "ncclep",
             single_grouped_weight=single_grouped_weight,
@@ -610,8 +606,7 @@ class TestGroupedTensorDispatcherNumerics:
         """HybridEP fused dispatch pads, and fused combine returns the original token shape."""
         _run_padding_lifecycle_case("hybridep", monkeypatch)
 
-    @pytest.mark.skip(reason=_NCCL_EP_GROUPED_TENSOR_UNSUPPORTED_REASON)
     @pytest.mark.timeout(180)
     def test_ncclep_grouped_tensor_padding_lifecycle(self, monkeypatch):
-        """NCCL-EP padding lifecycle coverage reserved for future enablement."""
+        """NCCL-EP pads expert segments and removes padding before returning tokens."""
         _run_padding_lifecycle_case("ncclep", monkeypatch)

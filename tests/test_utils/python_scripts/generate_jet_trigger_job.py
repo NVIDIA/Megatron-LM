@@ -12,6 +12,18 @@ BASE_PATH = pathlib.Path(__file__).parent.resolve()
 TRIAGE_LOG_PATH = "jet_workload.log"
 TRIAGE_REPORT_PATH = "error_report.json"
 
+# Models whose functional tests are no longer qualified on this branch. Their recipes,
+# including the release and weekly ones imported from the internal recipes repository,
+# are skipped when a run selects all test cases. Naming a test case still runs it.
+RETIRED_MODELS = frozenset({"bert", "t5"})
+
+
+def drop_retired_models(workloads: list, test_cases: str) -> list:
+    """Remove retired-model workloads from a run that selects all test cases."""
+    if test_cases != "all":
+        return workloads
+    return [workload for workload in workloads if workload["spec"]["model"] not in RETIRED_MODELS]
+
 
 def build_test_script(command: str) -> str:
     """Wrap a workload command with non-blocking error extraction."""
@@ -137,6 +149,7 @@ def main(
         )
         if test_case.type != "build"
     ]
+    list_of_test_cases = drop_retired_models(list_of_test_cases, test_cases)
 
     tags = [
         "arch/amd64",

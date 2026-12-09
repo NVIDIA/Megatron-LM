@@ -37,8 +37,8 @@ from tests.unit_tests.dist_checkpointing import (
     init_basic_mock_args,
     init_checkpointing_mock_args,
 )
-from tests.unit_tests.test_utilities import Utils
-from tests.unit_tests.transformer.test_multi_latent_attention import make_test_packed_seq_params
+from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
+from tests.unit_tests.transformer.packed_seq_test_utils import make_test_packed_seq_params
 
 pytestmark = pytest.mark.usefixtures("run_config")
 
@@ -84,7 +84,12 @@ class TestParallelAttention:
         else:
             attn_layer_spec = get_gpt_layer_local_spec().submodules.self_attention.submodules
         self.parallel_attention = SelfAttention(
-            self.transformer_config, attn_layer_spec, layer_number=1
+            self.transformer_config,
+            attn_layer_spec,
+            layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
 
     def teardown_method(self):
@@ -108,6 +113,53 @@ class TestParallelAttention:
         assert (
             num_weights == standard_num_weights
         ), f"{num_weights=} does not match {standard_num_weights=}."
+
+    @pytest.mark.parametrize('missing_group', ['tp', 'cp'])
+    def test_constructor_rejects_omitted_process_group(self, missing_group):
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        delattr(pg_collection, missing_group)
+        with pytest.raises(ValueError, match=f'must have {missing_group} process group'):
+            SelfAttention(
+                self.transformer_config,
+                get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+                layer_number=1,
+                pg_collection=pg_collection,
+            )
+
+    def test_constructor_rejects_none_process_groups(self):
+        """A group that is present but None is as unusable as an omitted one."""
+        submodules = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
+
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        pg_collection.tp = None
+        with pytest.raises(ValueError, match='non-None tp process group'):
+            SelfAttention(
+                self.transformer_config, submodules, layer_number=1, pg_collection=pg_collection
+            )
+
+        # cp may be None only while context parallelism is off for the module.
+        context_parallel_config = copy.copy(self.transformer_config)
+        context_parallel_config.context_parallel_size = 2
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        pg_collection.cp = None
+        with pytest.raises(ValueError, match='non-None cp process group'):
+            SelfAttention(
+                context_parallel_config, submodules, layer_number=1, pg_collection=pg_collection
+            )
+
+    def test_constructor_requires_dp_group_for_test_mode_qk_layernorm(self):
+        """The realtime consistency check reads the DP group; fail at build, not on first forward."""
+        test_mode_config = copy.copy(self.transformer_config)
+        test_mode_config.test_mode = True
+        test_mode_config.qk_layernorm = True
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        with pytest.raises(ValueError, match='requires a dp process group'):
+            SelfAttention(
+                test_mode_config,
+                get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+                layer_number=1,
+                pg_collection=pg_collection,
+            )
 
     def test_cpu_forward(self):
         # we can't currently do this because the global memory buffer is on GPU
@@ -190,6 +242,9 @@ class TestParallelAttention:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
         config = checkpointed_parallel_attention.config
 
@@ -240,6 +295,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
 
         with pytest.raises(ValueError, match="qk_clip option needs to be enabled"):
@@ -260,6 +318,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
 
         with pytest.raises(ValueError, match="current_max_attn_logits is None"):
@@ -280,6 +341,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
         attention.cuda()
 
@@ -314,6 +378,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
         attention.cuda()
 
@@ -349,6 +416,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
         attention.cuda()
 
@@ -383,6 +453,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
         attention.cuda()
 
@@ -770,6 +843,7 @@ def _test_parallel_attention_correctness(
         mock_args.no_save_rng = True
         mock_args.no_load_optim = True
         mock_args.no_load_rng = True
+        sync_checkpoint_config(mock_args)
         save_checkpoint(10, gpt_model, None, None, 0)
 
         def get_param_grad(param):
@@ -829,6 +903,7 @@ def _test_parallel_attention_correctness(
         mock_args.cp_partition_mode = cp_partition_mode
         gpt_model = unwrap_model(get_model(initialize_gpt_model, config=transformer_config))
         with mock.patch('megatron.training.checkpointing.check_checkpoint_args'):
+            sync_checkpoint_config(mock_args)
             load_checkpoint(gpt_model, None, None)
 
         # Function to get tensor on this tp and cp rank
@@ -1092,7 +1167,14 @@ def test_qk_layernorm_from_config_fallback():
         )
         base = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
         submodules = replace(base, q_layernorm=None, k_layernorm=None)
-        attn = SelfAttention(config, submodules, layer_number=1)
+        attn = SelfAttention(
+            config,
+            submodules,
+            layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
+        )
         assert isinstance(attn.q_layernorm, te_pytorch.LayerNorm)
         assert isinstance(attn.k_layernorm, te_pytorch.LayerNorm)
     finally:
@@ -1104,7 +1186,7 @@ def test_qk_l2_norm_from_config_fallback():
     pytest.importorskip("transformer_engine.pytorch")
     from dataclasses import replace
 
-    from megatron.core.transformer.torch_norm import L2Norm
+    from megatron.core.ops.norm.torch_norm import L2Norm
 
     Utils.initialize_model_parallel(1, 1)
     model_parallel_cuda_manual_seed(123)
@@ -1118,7 +1200,14 @@ def test_qk_l2_norm_from_config_fallback():
         )
         base = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
         submodules = replace(base, q_layernorm=None, k_layernorm=None)
-        attn = SelfAttention(config, submodules, layer_number=1)
+        attn = SelfAttention(
+            config,
+            submodules,
+            layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
+        )
         assert isinstance(attn.q_layernorm, L2Norm)
         assert isinstance(attn.k_layernorm, L2Norm)
     finally:
@@ -1130,7 +1219,7 @@ def test_qk_layernorm_spec_config_mismatch_raises():
     pytest.importorskip("transformer_engine")
     from dataclasses import replace
 
-    from megatron.core.transformer.torch_norm import L2Norm
+    from megatron.core.ops.norm.torch_norm import L2Norm
 
     Utils.initialize_model_parallel(1, 1)
     model_parallel_cuda_manual_seed(123)
@@ -1141,7 +1230,14 @@ def test_qk_layernorm_spec_config_mismatch_raises():
         base = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
         submodules = replace(base, q_layernorm=L2Norm, k_layernorm=L2Norm)
         with pytest.raises(ValueError, match="qk_layernorm"):
-            SelfAttention(config, submodules, layer_number=1)
+            SelfAttention(
+                config,
+                submodules,
+                layer_number=1,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                    required_pgs=['tp', 'cp', 'dp']
+                ),
+            )
     finally:
         Utils.destroy_model_parallel()
 

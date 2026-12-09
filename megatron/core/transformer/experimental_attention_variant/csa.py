@@ -14,6 +14,7 @@ from megatron.core.fusions.fused_mla_yarn_rope_apply import (
     fused_mla_rope_out_of_place,
 )
 from megatron.core.models.common.embeddings import RotaryEmbedding, apply_rotary_pos_emb
+from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import (
@@ -25,13 +26,15 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
     thd_layout_kernels,
 )
+from megatron.core.transformer.experimental_attention_variant.csa_utils.aligned_hca import (
+    aligned_hca_cp_rank,
+)
 from megatron.core.transformer.experimental_attention_variant.csa_utils.fused_compressor import (
     maybe_compress_thd_fused,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.fused_sparse_attention import (  # pylint: disable=line-too-long
     BSHDCompactIndexerWorkspace,
     FusedCSAIndexerSparseAttnFromTopkFunc,
-    OutputRopeParams,
     THDCompactIndexerWorkspace,
     _compact_flat_topk_idxs,
     batch_of_row,
@@ -67,7 +70,13 @@ from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
-from megatron.core.utils import get_pg_rank, get_pg_size, nvtx_range_pop, nvtx_range_push
+from megatron.core.utils import (
+    ensure_params_ready,
+    get_pg_rank,
+    get_pg_size,
+    nvtx_range_pop,
+    nvtx_range_push,
+)
 
 
 def _build_csa_submodule(spec, *args, **kwargs):
@@ -1308,6 +1317,9 @@ class Compressor(MegatronModule):
         ``pre_compacted_hidden`` keeps the fallback's high-dimensional input
         shared across the two compressors as well.
         """
+        # Called directly by the attention, not through __call__, so this module's forward
+        # pre-hook never publishes ape.
+        ensure_params_ready([self.ape])
         linears = (self.linear_wkv, self.linear_wgate)
         # Deferred wgrad stores one GEMM per backward_dw call. FSDP can likewise
         # request a single overwrite of main_grad. Preserve their single-call
@@ -1660,6 +1672,8 @@ class Compressor(MegatronModule):
         ratio = self.compress_ratio
         kv, score = self._project(x)
         kv = kv.reshape(total_comp, ratio, 1, -1)
+        # forward_packed is called directly, bypassing this module's forward pre-hook.
+        ensure_params_ready([self.ape])
         score = score.reshape(total_comp, ratio, 1, -1) + self.ape.view(1, ratio, 1, -1)
         if self.overlap:
             is_first = compressed_group_ids == 0
@@ -2654,9 +2668,9 @@ class CompressedSparseAttention(MegatronModule):
                     self.compress_ratio, sq, str(x.device)
                 )
                 valid = (topk_indices_compressed >= 0) & (topk_indices_compressed < n_valid_per_pos)
-                compress_topk_idxs = torch.where(
-                    valid, topk_indices_compressed + offset, torch.tensor(-1, device=x.device)
-                )
+                # A scalar rather than a host tensor upload: this forward is recorded into CUDA
+                # graphs, where a copy from pageable host memory raises.
+                compress_topk_idxs = torch.where(valid, topk_indices_compressed + offset, -1)
             else:
                 compress_topk_idxs = get_compress_topk_idxs(
                     self.compress_ratio, b, sq, offset, query.device
@@ -3986,6 +4000,17 @@ class CompressedSparseAttention(MegatronModule):
 
         # ---- Step 7b: sparse attention path ----------------------------------
         if self.use_fused_kernels:
+            hca_cp_rank = None
+            if self.config.hca_aligned_backward and indexer is None and torch.is_grad_enabled():
+                hca_cp_rank = aligned_hca_cp_rank(
+                    query,
+                    kv_full_thd,
+                    packed_seq_params,
+                    cp_group,
+                    window_size=self.window_size,
+                    compress_ratio=ratio,
+                    boundary_rows=d_window,
+                )
             output = csa_sparse_attn(
                 query,
                 kv_full_thd,
@@ -3998,6 +4023,8 @@ class CompressedSparseAttention(MegatronModule):
                 out_rope=fused_out_rope,
                 deterministic=self.config.deterministic_mode,
                 cuda_graph=self.config.cuda_graph_impl != "none",
+                hca_cp_rank=hca_cp_rank,
+                hca_cp_size=cp_size,
             )
         else:
             output = unfused_compressed_sparse_attn(

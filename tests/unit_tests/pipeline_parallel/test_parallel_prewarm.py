@@ -9,10 +9,13 @@ import torch
 
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fp8_utils import get_fp8_context, get_fp8_recipe
+from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.pipeline_parallel.parallel_prewarm import (
     _build_layer_inputs,
     _build_packed_seq_params,
+    _discover_local_layers,
+    _get_dsa_fallback_carrier_context,
     prewarm_pipeline_model_parallel,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -22,8 +25,15 @@ from megatron.core.tensor_parallel.random import (
 )
 from megatron.core.transformer.enums import AttnMaskType, CudaGraphModule
 from megatron.core.transformer.experimental_attention_variant.dsa import (
+    _CURRENT_DSA_INDEX_SHARE_CARRIER,
     DSAIndexerLossAutoScaler,
+    DSAttention,
+)
+from megatron.core.transformer.experimental_attention_variant.dsa_logging import (
     DSAIndexerLossLoggingHelper,
+)
+from megatron.core.transformer.hyper_connection_transformer_layer import (
+    HyperConnectionTransformerLayer,
 )
 from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -49,13 +59,44 @@ def _make_static_layer(**overrides):
         max_seqlen_per_dp_cp_rank=8,
         sequence_packing_scheduler=object(),
         thd_max_packed_sequences=2,
+        cuda_graph_thd_max_packed_sequences=None,
     )
     config.update(overrides)
     layer.config = SimpleNamespace(**config)
     layer.self_attention = SimpleNamespace(attn_mask_type=AttnMaskType.causal)
     layer.is_moe_layer = False
-    layer._padding_mask_shape_seen = None
+    layer._te_cuda_graph_padding_mask_shape_seen = None
     return layer
+
+
+@pytest.mark.parametrize('packed', [False, True])
+def test_moe_prewarm_does_not_touch_te_graph_state(monkeypatch, packed):
+    # Layers built without TE layer graphs (e.g. full-iteration graphs) never register the TE
+    # graph's padding-mask state; the eager prewarm must neither read nor write it.
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: torch.device('cpu'))
+    layer = _make_static_layer(
+        cuda_graph_impl='full_iteration', sequence_packing_scheduler=object() if packed else None
+    )
+    del layer._te_cuda_graph_padding_mask_shape_seen
+    layer.is_moe_layer = True
+    layer.mlp = SimpleNamespace(router=SimpleNamespace(is_hash_layer=False))
+    inputs = layer.get_layer_static_inputs(8, 2, for_pipeline_prewarm=True)
+    assert ('padding_mask' in inputs) == packed
+    assert not hasattr(layer, '_te_cuda_graph_padding_mask_shape')
+
+
+@pytest.mark.parametrize(
+    'thd_max,cg_max,expected_len', [(3, None, 4), (None, 4, 5), (None, None, 2)]
+)
+def test_prewarm_thd_capacity_falls_back_to_cuda_graph_setting_or_one(
+    monkeypatch, thd_max, cg_max, expected_len
+):
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: torch.device('cpu'))
+    layer = _make_static_layer(
+        thd_max_packed_sequences=thd_max, cuda_graph_thd_max_packed_sequences=cg_max
+    )
+    inputs = layer.get_layer_static_inputs(8, 1, for_pipeline_prewarm=True)
+    assert len(inputs['cu_seqlens_q']) == expected_len
 
 
 @pytest.mark.parametrize('cuda_graph_impl', ['none', 'local', 'transformer_engine'])
@@ -170,7 +211,7 @@ def test_dynamic_dsa_route_is_preserved_in_eager_prewarm_metadata(monkeypatch, c
     layer.self_attention.indexer = object()
     layer.pg_collection = SimpleNamespace(cp=SimpleNamespace(size=lambda: 2, rank=lambda: cp_rank))
     graph_inputs = layer.get_layer_static_inputs(16, 1)
-    _, prewarm_inputs = _build_layer_inputs(layer, SimpleNamespace(), layer.config, 16, 1, {})
+    _, prewarm_inputs = _build_layer_inputs(layer, SimpleNamespace(), layer.config, 16, 1, {}, {})
     for key in ('dsa_cp_graph_layout_buffer', 'dsa_cp_graph_route_buffer'):
         assert torch.is_tensor(graph_inputs[key])
         assert key not in prewarm_inputs
@@ -210,6 +251,68 @@ def test_hybrid_mhc_prewarm_uses_full_residual_streams(monkeypatch, split_attent
     assert graph_inputs['hidden_states'].shape == (8, 1, 4 if split_attention else 16)
     assert prewarm_inputs['hidden_states'].shape == (8, 1, 16)
     assert prewarm_inputs['cu_seqlens_q'] is prewarm_inputs['cu_seqlens_kv']
+
+
+@pytest.mark.parametrize('split_attention', [False, True])
+def test_mhc_transformer_layer_prewarm_uses_full_residual_streams(monkeypatch, split_attention):
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: torch.device('cpu'))
+    layer = object.__new__(HyperConnectionTransformerLayer)
+    torch.nn.Module.__init__(layer)
+    layer.config = SimpleNamespace(
+        bf16=True,
+        fp16=False,
+        hidden_size=4,
+        context_parallel_size=1,
+        cp_partition_mode='zigzag',
+        tensor_model_parallel_size=1,
+        sequence_parallel=False,
+        create_attention_mask_in_dataloader=False,
+        cuda_graph_impl='transformer_engine',
+        cuda_graph_modules=[CudaGraphModule.attn],
+        max_seqlen_per_dp_cp_rank=8,
+        sequence_packing_scheduler=object(),
+        thd_max_packed_sequences=2,
+        cuda_graph_thd_max_packed_sequences=None,
+        mhc_recompute_attn_cuda_graph_split=split_attention,
+        recompute_granularity='selective',
+        recompute_modules=['mhc'],
+        mhc_num_residual_streams=4,
+    )
+    layer.self_attention = SimpleNamespace(attn_mask_type=AttnMaskType.causal)
+    layer.is_moe_layer = False
+    layer._te_cuda_graph_padding_mask_shape_seen = None
+    graph_inputs = layer.get_layer_static_inputs(8, 2)
+    prewarm_inputs = layer.get_layer_static_inputs(8, 2, for_pipeline_prewarm=True)
+    assert graph_inputs['hidden_states'].shape == (8, 1, 4 if split_attention else 16)
+    assert prewarm_inputs['hidden_states'].shape == (8, 1, 16)
+    assert prewarm_inputs['cu_seqlens_q'] is prewarm_inputs['cu_seqlens_kv']
+
+
+def test_discover_local_layers_unwraps_hybrid_mtp_stack():
+    decoder_layer = object()
+    gpt_mtp_layer = object()
+    hybrid_mtp_inner = [object(), object()]
+
+    hybrid_mtp_stack = object.__new__(HybridStack)
+    torch.nn.Module.__init__(hybrid_mtp_stack)
+    hybrid_mtp_stack.layers = hybrid_mtp_inner
+
+    chunk = SimpleNamespace(
+        decoder=SimpleNamespace(layers=[decoder_layer]),
+        mtp=SimpleNamespace(
+            layers=[
+                SimpleNamespace(mtp_model_layer=gpt_mtp_layer),
+                SimpleNamespace(mtp_model_layer=hybrid_mtp_stack),
+            ]
+        ),
+    )
+    discovered = _discover_local_layers([chunk])
+    assert discovered == [
+        (decoder_layer, False, chunk),
+        (gpt_mtp_layer, True, chunk),
+        (hybrid_mtp_inner[0], True, chunk),
+        (hybrid_mtp_inner[1], True, chunk),
+    ]
 
 
 def test_prewarm_requires_multiple_pipeline_stages():
@@ -426,3 +529,133 @@ def test_empty_stage_warns_and_participates_in_barriers(pp_groups, caplog, monke
     prewarm_pipeline_model_parallel([_ModelChunk([])], config, 16, 1, pg_collection=pp_groups)
     assert 'found no local decoder or MTP layers' in caplog.text
     assert barrier.call_count == 2
+
+
+class _SyntheticLayer:
+    def __init__(self, *, packed, marker):
+        self.packed = packed
+        self.marker = marker
+
+    def get_layer_static_inputs(self, _seq_length, _micro_batch_size, **_kwargs):
+        inputs = {
+            'hidden_states': torch.full(
+                (2, 1, 4), self.marker, dtype=torch.float32, requires_grad=True
+            ),
+            'mtp_dsa_context': object(),
+        }
+        if self.packed:
+            cu_seqlens = torch.tensor([0, 2], dtype=torch.int32)
+            inputs.update(
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_kv=cu_seqlens,
+                cu_seqlens_q_padded=cu_seqlens.clone(),
+                cu_seqlens_kv_padded=cu_seqlens.clone(),
+            )
+        else:
+            inputs['attention_mask'] = torch.full((1, 1, 2, 2), self.marker, dtype=torch.bool)
+        return inputs
+
+
+def _build_inputs(layer, model_chunk, request_carrier_cache):
+    config = SimpleNamespace(
+        context_parallel_size=1,
+        cp_partition_mode='contiguous',
+        max_seqlen_per_dp_cp_rank=2,
+        multi_latent_attention=True,
+    )
+    return _build_layer_inputs(
+        layer,
+        model_chunk,
+        config,
+        seq_length=2,
+        micro_batch_size=1,
+        rotary_pos_emb_cache={},
+        request_carrier_cache=request_carrier_cache,
+    )
+
+
+def test_pipeline_prewarm_reuses_thd_carrier_within_model_chunk():
+    chunk = object()
+    other_chunk = object()
+    cache = {}
+
+    first_args, first_kwargs = _build_inputs(_SyntheticLayer(packed=True, marker=1), chunk, cache)
+    second_args, second_kwargs = _build_inputs(_SyntheticLayer(packed=True, marker=2), chunk, cache)
+    other_args, other_kwargs = _build_inputs(
+        _SyntheticLayer(packed=True, marker=3), other_chunk, cache
+    )
+
+    assert first_kwargs['packed_seq_params'] is second_kwargs['packed_seq_params']
+    assert first_kwargs['packed_seq_params'] is not other_kwargs['packed_seq_params']
+    assert first_args[0] is not second_args[0]
+    assert second_args[0] is not other_args[0]
+    assert first_kwargs['mtp_dsa_context'] is not second_kwargs['mtp_dsa_context']
+
+
+def test_pipeline_prewarm_reuses_sbhd_carrier_within_model_chunk():
+    chunk = object()
+    other_chunk = object()
+    cache = {}
+
+    first_args, first_kwargs = _build_inputs(_SyntheticLayer(packed=False, marker=1), chunk, cache)
+    second_args, second_kwargs = _build_inputs(
+        _SyntheticLayer(packed=False, marker=0), chunk, cache
+    )
+    _, other_kwargs = _build_inputs(_SyntheticLayer(packed=False, marker=1), other_chunk, cache)
+
+    assert first_kwargs['attention_mask'] is second_kwargs['attention_mask']
+    assert first_kwargs['attention_mask'] is not other_kwargs['attention_mask']
+    assert first_args[0] is not second_args[0]
+    assert first_kwargs['mtp_dsa_context'] is not second_kwargs['mtp_dsa_context']
+
+
+def test_pipeline_prewarm_preserves_dynamic_dsa_route_on_shared_thd_carrier(monkeypatch):
+    from megatron.core.transformer.experimental_attention_variant import cp_balanced_indexer
+
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: torch.device('cpu'))
+    non_dsa_layer = _make_static_layer(
+        cuda_graph_impl='transformer_engine',
+        context_parallel_size=2,
+        dsa_cp_balance_indexer_graph_dynamic_packs=True,
+    )
+    dsa_layer = _make_static_layer(
+        cuda_graph_impl='transformer_engine',
+        context_parallel_size=2,
+        dsa_cp_balance_indexer_graph_dynamic_packs=True,
+    )
+    dsa_layer.self_attention.indexer = object()
+    dsa_layer.pg_collection = SimpleNamespace(cp=SimpleNamespace(size=lambda: 2, rank=lambda: 0))
+
+    chunk = SimpleNamespace()
+    carrier_cache = {}
+    _, first_kwargs = _build_layer_inputs(
+        non_dsa_layer, chunk, non_dsa_layer.config, 16, 1, {}, carrier_cache
+    )
+    _, second_kwargs = _build_layer_inputs(
+        dsa_layer, chunk, dsa_layer.config, 16, 1, {}, carrier_cache
+    )
+    assert first_kwargs['packed_seq_params'] is second_kwargs['packed_seq_params']
+    assert (
+        cp_balanced_indexer.get_graph_dynamic_plan(second_kwargs['packed_seq_params']) is not None
+    )
+
+
+def test_pipeline_prewarm_no_mask_uses_chunk_isolated_dsa_carrier_without_mutating_config():
+    chunk = object()
+    other_chunk = object()
+    cache = {}
+    fake_dsa = object.__new__(DSAttention)
+    fake_dsa.config = SimpleNamespace()
+
+    with _get_dsa_fallback_carrier_context(chunk, {}, cache):
+        first_carrier = fake_dsa._get_index_share_carrier(None, None)
+        assert first_carrier is not fake_dsa.config
+    with _get_dsa_fallback_carrier_context(chunk, {}, cache):
+        second_carrier = fake_dsa._get_index_share_carrier(None, None)
+    with _get_dsa_fallback_carrier_context(other_chunk, {}, cache):
+        other_carrier = fake_dsa._get_index_share_carrier(None, None)
+
+    assert first_carrier is second_carrier
+    assert first_carrier is not other_carrier
+    assert _CURRENT_DSA_INDEX_SHARE_CARRIER.get() is None
+    assert not hasattr(fake_dsa.config, DSAttention._HOLDER_ATTR)

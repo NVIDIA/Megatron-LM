@@ -36,6 +36,8 @@ def _collect_differentiable_tensors(value):
 
 def _discover_local_layers(model):
     """Return local decoder and MTP layers in PP/VPP model-chunk order."""
+    from megatron.core.models.hybrid.hybrid_block import HybridStack
+
     local_layers = []
     for model_chunk in model:
         try:
@@ -49,7 +51,15 @@ def _discover_local_layers(model):
             local_layers.append((layer, False, chunk_with_decoder))
         if hasattr(chunk_with_decoder, 'mtp'):
             for mtp_layer in chunk_with_decoder.mtp.layers:
-                local_layers.append((mtp_layer.mtp_model_layer, True, chunk_with_decoder))
+                mtp_model_layer = mtp_layer.mtp_model_layer
+                # Hybrid MTP wraps a nested HybridStack; prewarm each inner layer directly.
+                mtp_layers = (
+                    mtp_model_layer.layers
+                    if isinstance(mtp_model_layer, HybridStack)
+                    else (mtp_model_layer,)
+                )
+                for inner_layer in mtp_layers:
+                    local_layers.append((inner_layer, True, chunk_with_decoder))
     return local_layers
 
 
@@ -101,8 +111,64 @@ def _build_packed_seq_params(config, kwargs):
     kwargs['packed_seq_params'] = packed_seq_params
 
 
+def _reuse_model_chunk_request_carriers(model_chunk, kwargs, request_carrier_cache):
+    """Reuse the DSA sharing carriers across one model chunk's layer prewarms.
+
+    Pipeline prewarm invokes layers independently, while DSA keeps the tensors that later
+    layers reuse (IndexShare) on the forward's packed-sequence metadata or attention mask.
+    Keep those carriers common within one model chunk, but isolated across chunks.
+    """
+    chunk_carriers = request_carrier_cache.setdefault(id(model_chunk), {})
+    for name in ('packed_seq_params', 'attention_mask'):
+        if name not in kwargs:
+            continue
+        if name in chunk_carriers:
+            if name == 'packed_seq_params':
+                from megatron.core.transformer.experimental_attention_variant import (
+                    cp_balanced_indexer,
+                )
+
+                new_plan = cp_balanced_indexer.get_graph_dynamic_plan(kwargs[name])
+                if (
+                    new_plan is not None
+                    and cp_balanced_indexer.get_graph_dynamic_plan(chunk_carriers[name]) is None
+                ):
+                    cp_balanced_indexer.attach_graph_dynamic_plan(chunk_carriers[name], new_plan)
+            kwargs[name] = chunk_carriers[name]
+        else:
+            chunk_carriers[name] = kwargs[name]
+
+
+def _get_dsa_fallback_carrier_context(model_chunk, kwargs, request_carrier_cache):
+    """Provide a per-chunk IndexShare carrier when no metadata carrier is present in kwargs.
+
+    Without a carrier, DSAttention._get_index_share_carrier() falls back to self.config,
+    which would attach synthetic tensors to the shared config and leak across model chunks.
+    """
+    if 'packed_seq_params' in kwargs or 'attention_mask' in kwargs:
+        return nullcontext()
+
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        _dsa_index_share_carrier_scope,
+        _DSAIndexShareCarrier,
+    )
+
+    chunk_carriers = request_carrier_cache.setdefault(id(model_chunk), {})
+    carrier = chunk_carriers.get('_dsa_index_share_carrier')
+    if carrier is None:
+        carrier = _DSAIndexShareCarrier()
+        chunk_carriers['_dsa_index_share_carrier'] = carrier
+    return _dsa_index_share_carrier_scope(carrier)
+
+
 def _build_layer_inputs(
-    layer, model_chunk, config, seq_length, micro_batch_size, rotary_pos_emb_cache
+    layer,
+    model_chunk,
+    config,
+    seq_length,
+    micro_batch_size,
+    rotary_pos_emb_cache,
+    request_carrier_cache,
 ):
     """Build one eager synthetic sample for a local transformer layer."""
     if not hasattr(layer, 'get_layer_static_inputs'):
@@ -116,6 +182,7 @@ def _build_layer_inputs(
     hidden_states = static_inputs.pop('hidden_states')
     kwargs = static_inputs
     _build_packed_seq_params(config, kwargs)
+    _reuse_model_chunk_request_carriers(model_chunk, kwargs, request_carrier_cache)
 
     if (
         getattr(model_chunk, 'position_embedding_type', None) == 'rope'
@@ -199,6 +266,8 @@ def prewarm_pipeline_model_parallel(
 
     from megatron.core.transformer.experimental_attention_variant.dsa import (
         DSAIndexerLossAutoScaler,
+    )
+    from megatron.core.transformer.experimental_attention_variant.dsa_logging import (
         DSAIndexerLossLoggingHelper,
     )
     from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
@@ -215,6 +284,8 @@ def prewarm_pipeline_model_parallel(
             (loss_scaler, loss_scale, loss_scale.clone() if loss_scale is not None else None)
         )
 
+    rotary_pos_emb_cache = {}
+    request_carrier_cache = {}
     layers = [layer for layer, _is_mtp, _model_chunk in local_layers]
     try:
         seen_buffers = set()
@@ -247,7 +318,7 @@ def prewarm_pipeline_model_parallel(
             saved_quantization_tensors = save_fp8_tensors(layers, recipe)
 
         if config.fine_grained_activation_offloading:
-            from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+            from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
                 FineGrainedActivationOffloadingInterface as off_interface,
             )
 
@@ -262,7 +333,6 @@ def prewarm_pipeline_model_parallel(
             if config.fp8 and config.fp8_recipe == Fp8Recipe.delayed
             else nullcontext()
         )
-        rotary_pos_emb_cache = {}
 
         with ExitStack() as stack:
             for model_chunk in model:
@@ -279,26 +349,31 @@ def prewarm_pipeline_model_parallel(
                         seq_length,
                         micro_batch_size,
                         rotary_pos_emb_cache,
+                        request_carrier_cache,
                     )
                     inner_quantization_context = (
                         nullcontext()
                         if config.fp8 and config.fp8_recipe == Fp8Recipe.delayed
                         else _get_quantization_context(layer, is_mtp)
                     )
-                    with inner_quantization_context:
-                        # Keep prewarm eager even when local CUDA Graphs are enabled. This
-                        # bypasses module hooks, so the training entry point rejects FSDP.
-                        outputs = layer.forward(*args, **kwargs)
-                    differentiable_outputs = _collect_differentiable_tensors(outputs)
-                    assert (
-                        differentiable_outputs
-                    ), "Pipeline prewarm must produce at least one differentiable tensor."
-                    torch.autograd.backward(
-                        differentiable_outputs,
-                        grad_tensors=[
-                            torch.zeros_like(output) for output in differentiable_outputs
-                        ],
+                    dsa_carrier_context = _get_dsa_fallback_carrier_context(
+                        model_chunk, kwargs, request_carrier_cache
                     )
+                    with dsa_carrier_context:
+                        with inner_quantization_context:
+                            # Keep prewarm eager even when local CUDA Graphs are enabled. This
+                            # bypasses module hooks, so the training entry point rejects FSDP.
+                            outputs = layer.forward(*args, **kwargs)
+                        differentiable_outputs = _collect_differentiable_tensors(outputs)
+                        assert (
+                            differentiable_outputs
+                        ), "Pipeline prewarm must produce at least one differentiable tensor."
+                        torch.autograd.backward(
+                            differentiable_outputs,
+                            grad_tensors=[
+                                torch.zeros_like(output) for output in differentiable_outputs
+                            ],
+                        )
                     del args, kwargs, outputs, differentiable_outputs
 
         torch.cuda.synchronize()
@@ -322,6 +397,8 @@ def prewarm_pipeline_model_parallel(
                 loss_scale.copy_(backup)
             loss_scaler.main_loss_backward_scale = loss_scale
 
+        rotary_pos_emb_cache.clear()
+        request_carrier_cache.clear()
         del buffer_backups
         gc.collect()
         torch.cuda.empty_cache()

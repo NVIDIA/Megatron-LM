@@ -38,8 +38,9 @@ because a parameter and all of its optimizer state are an atomic bundle. Partial
 prioritizes bundles that actually include a separate master before state-only bundles;
 precision-aware FusedAdam can own a separate master for native FP32 DistributedOptimizer shards
 too.
-Supported paths are Adam with `DistributedOptimizer`, and BF16 Muon with compact-layout
-`LayerWiseDistributedOptimizer`; BF16 and FP8 parameter gather are supported. Full-iteration and
+Supported paths are Adam with `DistributedOptimizer`, and BF16 Muon with the compact
+`LayerWiseDistributedOptimizer` layout (`--layer-wise-param-layout compact`); BF16 and FP8
+parameter gather are supported. Full-iteration and
 optimizer CUDA graphs are not supported while the fraction is nonzero. When optimizer state is
 saved, async distributed-checkpoint save is rejected: its background writer can retain references
 to the same pinned CPU buffers that the next optimizer update reuses. Synchronous distributed
@@ -89,6 +90,17 @@ allowed.
 MCore's model-to-main, main-to-model, and MXFP8 param-buffer copy entry points restore a
 CPU-bound selected master asynchronously, order the current compute stream after that H2D, and then
 validate residency. This makes external reload and param-staging entry points self-healing.
+
+The LayerWise bucket groups force-synced right before master offload are pinned
+(`param_gather_pinned_before_master_offload`) until the next dispatch-state reset, so the ordinary
+DDP dispatch of the aligned virtual-pipeline schedule skips them; any other completed gather is
+re-dispatched as usual, and explicit `force_sync` / `force_dispatch` keep their semantics. A sibling
+`DistributedOptimizer` re-staging its MXFP8 param buffers resets the dispatch state of its own bucket
+groups only (`reset_param_sync_dispatch_state(bucket_groups=...)`), so the pinned LayerWise groups are
+not gathered again from CPU-bound masters. Evaluation and checkpoint synchronization restore offloaded
+masters before forcing a new gather. Muon chunked offload requires the compact LayerWise layout; the
+padded layout (`--layer-wise-param-layout padded`) is rejected by
+`OptimizerConfig` and by `LayerWiseDistributedOptimizer`.
 
 Setting `optimizer_state_offload_fraction` to zero is a full disable even when the feature flag is
 present: no manager, transfer stream, training hook, or checkpoint-format restriction is installed.

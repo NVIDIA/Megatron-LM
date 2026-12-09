@@ -45,12 +45,23 @@ covered by the replay tests of the kernels they call, named in the entry's
 | Module / model | `tests/unit_tests/determinism/correctness/` | GPT, TransformerBlock, HybridModel and FP8/FP4 recipes across parallelism cells (`BitExactRunner`). |
 | End to end | functional tests with `--deterministic-mode` | Loss and `num-zeros` compared against golden values at their recorded precision; legacy goldens use five decimals. |
 
+Multi-rank replay tests that inspect symmetric-memory workspaces must
+synchronize after copying outputs to the host and checking them, before any
+rank starts the next replay. A barrier before inspection waits for current
+producers but allows faster peers to overwrite the shared workspace during
+inspection. Keep the read-completion barrier outside CUDA graph capture.
+
 The manifest (`tests/unit_tests/determinism/kernels/manifest.py`) is the
 registry that ties kernel source files to the tests that cover them. Each
 `KernelEntry` names the source files, the tests, the kernel kind, and either a
 non-empty `tests` tuple or an explicit `exempt_reason` (for example a
 multi-rank NVLS collective that needs an NVLink peer group, or an allocator
 with no compute kernel). Exemptions are visible coverage debt, not silence.
+
+The shared unit-test fixtures restore the saved cuDNN flags inside PyTorch's
+scoped backend-mutation context. This allows teardown after importing
+`torch.testing._internal.common_utils`, which freezes bare flag assignments,
+while preserving the frozen state outside restoration.
 
 ## Golden-value error diagnostics
 
@@ -106,7 +117,10 @@ scheduling is exactly what these tests are meant to catch, so running the
 bucket on GB200/GB300-class runners as well (GB200 unit tests are selected by
 the `launch_on_gb200` marker) is a tracked follow-up; until then, reproduce
 findings on Blackwell hardware manually as described in
-[`status.md`](./status.md).
+[`status.md`](./status.md). Tests in `determinism/kernels/` and
+`determinism/correctness/` that carry the marker already run on GB200, in
+buckets of their own rather than the catch-all `tests/unit_tests/**` bucket,
+because these packages pin determinism settings at import.
 
 Run the gate locally against `main`:
 

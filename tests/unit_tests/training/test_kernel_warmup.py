@@ -2,16 +2,17 @@
 
 import logging
 from argparse import Namespace
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from megatron.core.activations import squared_relu
-from megatron.core.fusions import fused_cross_entropy
+from megatron.core.activations import situlu, squared_relu
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
 from megatron.core.models.common.language_module.language_module import LanguageModule
+from megatron.core.ops.loss import fused_cross_entropy
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training import kernel_warmup
 from megatron.training.kernel_warmup import _warmup_training_kernels
@@ -86,15 +87,14 @@ def test_warmup_preserves_rng_and_live_storage(
     live = torch.full((1024,), 7.0, pin_memory=True)
     address = live.data_ptr()
     calls = []
-    host_memory = getattr(getattr(torch, "accelerator", None), "memory", None)
-    original = getattr(host_memory, "empty_host_cache", None)
+    original = kernel_warmup._resolve_empty_host_cache()
+    assert original is not None, "this PyTorch build cannot release the pinned host cache"
 
     def trim():
         calls.append(True)
         original()
 
-    if original is not None:
-        monkeypatch.setattr(host_memory, "empty_host_cache", trim)
+    monkeypatch.setattr(kernel_warmup, "_resolve_empty_host_cache", lambda: trim)
     layouts = []
     label_layouts = []
     calculate_gradients = fused_cross_entropy.calculate_gradients
@@ -120,7 +120,7 @@ def test_warmup_preserves_rng_and_live_storage(
     layouts.clear()
     warmup_label_layouts = label_layouts.copy()
     label_layouts.clear()
-    assert calls == ([True] if original is not None else [])
+    assert calls == [True]
     assert torch.equal(cpu_rng, torch.get_rng_state())
     assert torch.equal(cuda_rng, torch.cuda.get_rng_state())
     assert live.data_ptr() == address and torch.all(live == 7.0)
@@ -138,6 +138,7 @@ def test_warmup_preserves_rng_and_live_storage(
     # Exercise the actual model loss wrapper, rather than assuming the layout
     # of the gradient that it supplies to the fused CE backward.
     model = Namespace(
+        config=config,
         tp_group=tp_group,
         vocab_parallel_cross_entropy=fused_cross_entropy.fused_vocab_parallel_cross_entropy,
     )
@@ -159,6 +160,23 @@ def test_warmup_preserves_rng_and_live_storage(
     expected_grad = expected_grad[..., tp_group.rank() * 128 : (tp_group.rank() + 1) * 128]
     torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(grad, expected_grad.to(logits_dtype), rtol=1e-5, atol=1e-5)
+
+
+def test_empty_host_cache_resolution_order(monkeypatch):
+    # The public accelerator API wins; builds without it (PyTorch <= 2.12.0a0)
+    # must still release the warm-up's pinned staging blocks through the
+    # private CUDA binding instead of leaving them cached for the whole run.
+    public = object()
+    private = object()
+    monkeypatch.setattr(
+        torch, "accelerator", SimpleNamespace(memory=SimpleNamespace(empty_host_cache=public))
+    )
+    assert kernel_warmup._resolve_empty_host_cache() is public
+    monkeypatch.setattr(torch, "accelerator", SimpleNamespace(memory=SimpleNamespace()))
+    monkeypatch.setattr(torch._C, "_host_emptyCache", private, raising=False)
+    assert kernel_warmup._resolve_empty_host_cache() is private
+    monkeypatch.delattr(torch._C, "_host_emptyCache", raising=False)
+    assert kernel_warmup._resolve_empty_host_cache() is None
 
 
 def test_warmup_rejects_invalid_shape(tp_group):
@@ -185,6 +203,8 @@ def test_warmup_rejects_invalid_shape(tp_group):
         pytest.param(F.silu, True, False, 16.0, id="unfused_situ_glu"),
         pytest.param(squared_relu, False, False, 16.0, id="unfused_clamped_squared_relu"),
         pytest.param(quick_gelu, True, False, None, id="unfused_quick_geglu"),
+        pytest.param(situlu, True, False, None, id="unfused_situlu"),
+        pytest.param(situlu, True, False, 16.0, id="unfused_situlu_ignores_clamp"),
     ],
 )
 def test_other_configurations_and_later_compilation(
@@ -285,17 +305,18 @@ def test_config_activation_storage_reuses_warmed_backward(tp_group, add_bias, fp
 
 
 @pytest.fixture
-def pretrain_until_warmup(monkeypatch):
+def pretrain_until_warmup(monkeypatch, run_config):
     from megatron.training import training
 
     class WarmupReached(Exception):
         pass
 
     monkeypatch.setattr(training, "_STARTUP_TIMESTAMPS", {})
-    monkeypatch.setattr(training.ft_integration, "setup", lambda: None)
+    monkeypatch.setattr(training.ft_integration, "setup", lambda *args, **kwargs: None)
     monkeypatch.setattr(training, "initialize_megatron", lambda **kwargs: None)
     monkeypatch.setattr(training, "get_timers", lambda: None)
-    monkeypatch.setattr(training, "set_jit_fusion_options", lambda **kwargs: None)
+    monkeypatch.setattr(training, "get_train_state", lambda: Namespace())
+    monkeypatch.setattr(training, "set_jit_fusion_options", lambda *args, **kwargs: None)
 
     def invoke(args, model_config, tp_group):
         monkeypatch.setattr(training, "get_args", lambda: args)
@@ -306,12 +327,17 @@ def pretrain_until_warmup(monkeypatch):
             raise WarmupReached
 
         monkeypatch.setattr(kernel_warmup, "_warmup_training_kernels", observe)
-        # Only what pretrain() touches before the warmup call; validate() is a no-op here.
+        # Only what pretrain() touches before the warmup call; validate() and finalize() are
+        # no-ops here.
         cfg = Namespace(
             model=model_config,
+            data=Namespace(dataset=None),
+            fault_tolerance=run_config.fault_tolerance,
+            checkpoint=run_config.checkpoint,
             train=Namespace(micro_batch_size=9),
-            logger=Namespace(log_progress=False),
+            logger=Namespace(log_progress=False, tensor_metrics=[]),
             validate=lambda: None,
+            finalize=lambda: None,
         )
         with pytest.raises(WarmupReached):
             training.pretrain(cfg, None, None, None, pg_collection=Namespace(tp=tp_group))
@@ -330,6 +356,7 @@ def test_pretrain_passes_model_config_and_runtime_batch(
     config, _ = configuration(tp_group, torch.bfloat16)
     config.context_parallel_size = 2
     config.activation_func_fp8_input_store = True
+    config.max_seq_length_per_sample = 16  # the training sequence length (--seq-length)
     model_config = model_cls(
         transformer=config,
         seq_length=4096,
@@ -337,13 +364,11 @@ def test_pretrain_passes_model_config_and_runtime_batch(
         should_pad_vocab=pad_vocab,
         logit_dtype=torch.float32,
     )
-    # Model settings and the microbatch size come from the config container; the training
-    # sequence length is the one input still read from args (the container has no dataset
-    # config yet). args carries only what pretrain() reads before the warmup call.
+    # Model settings, the microbatch size and the sample length (the container's; for this
+    # loader-only run the transformer config's per-sample maximum) come from the config
+    # container. args carries only what pretrain() reads before the warmup call.
     args = Namespace(
-        seq_length=16,
-        fine_grained_activation_offloading=False,
-        tensor_model_parallel_size=tp_group.size(),
+        fine_grained_activation_offloading=False, tensor_model_parallel_size=tp_group.size()
     )
     passed_config, passed_group, inputs = pretrain_until_warmup(args, model_config, tp_group)
     multiple = 128 * tp_group.size()

@@ -1,9 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import abc
-import functools
 import importlib
-import inspect
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass
@@ -14,50 +12,6 @@ from megatron.core.enums import ModelType
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.module import Float16Module
-
-# Hooks and callbacks that each run attaches to the live config. Not to be serialized.
-_RUNTIME_FIELDS = frozenset(
-    {
-        "pre_wrap_hooks",
-        "post_wrap_hooks",
-        "timers",
-        "finalize_model_grads_func",
-        "grad_scale_func",
-        "moe_grad_scale_func",
-        "mtp_grad_scale_func",
-        "no_sync_func",
-        "grad_sync_func",
-        "param_sync_func",
-    }
-)
-
-
-def _encode_callable(value: Callable) -> dict[str, Any] | None:
-    """Serialize a callable so that it can be deserialized with `instantiate()`."""
-
-    if isinstance(value, functools.partial):
-        inner = _encode_callable(value.func)
-        if inner is None:
-            return None
-        encoded: dict[str, Any] = {
-            "_target_": inner["_target_"],
-            "_partial_": True,
-            "_args_": list(value.args),
-        }
-        encoded.update(value.keywords)
-        return encoded
-
-    module = inspect.getmodule(value)
-    qualname = getattr(value, "__qualname__", None)
-    if module is None or qualname is None:
-        return None
-    # Encode only paths that resolve back to `value`; a bound method's path drops its instance.
-    resolved = module
-    for part in qualname.split("."):
-        resolved = getattr(resolved, part, None)
-    if resolved != value:
-        return None
-    return {"_target_": f"{module.__name__}.{qualname}", "_call_": False}
 
 
 @runtime_checkable
@@ -78,11 +32,11 @@ class Serializable(Protocol):
 class ModelConfig:
     """Base class for model configurations.
 
-    Each model type (GPT, T5, Hybrid, etc.) defines a concrete subclass with its
+    Each builder-backed model type (GPT, Hybrid, etc.) defines a concrete subclass with its
     own model-specific parameters. This class is a pure data container - all model
     construction logic lives in the corresponding ``ModelBuilder`` subclass.
 
-    Subclasses must define:
+    Builder-backed subclasses define:
         - ``builder``: a ``ClassVar[str]`` with the full import path to the
           associated ``ModelBuilder`` (e.g.
           ``'megatron.bridge.models.hybrid.HybridModelBuilder'``).
@@ -108,7 +62,10 @@ class ModelConfig:
 
     # === ModelOpt ===
     restore_modelopt_state: bool = False
-    """Restore ModelOpt quantization/sparsity state."""
+    """Megatron-Bridge compatibility only: select the ModelOpt layer spec so Bridge can restore
+    ModelOpt quantization/sparsity state itself. Megatron-LM never sets this; its GPT/Hybrid
+    configs use ``transformations``. Remove together with its spec branches once Bridge no
+    longer needs it."""
 
     extra_checkpoint_metadata: dict[str, Any] | None = None
     """Store for additional model-related metadata to save in the checkpoint. This 
@@ -148,31 +105,13 @@ class ModelConfig:
         - All dataclass fields, including nested dataclasses
         """
 
-        def _as_dict(config):
-            result = {"_target_": f"{config.__class__.__module__}.{config.__class__.__qualname__}"}
-            for f in dataclass_fields(config):
-                if f.name.startswith("_") or f.name in _RUNTIME_FIELDS:
-                    continue
-                value = getattr(config, f.name)
+        from megatron.training.config.utils import serialize_dataclass
 
-                if callable(value) and not is_dataclass(value):
-                    # Encode module-level callables (e.g. activation_func, layer-spec functions)
-                    # so they survive serialization instead of silently reverting to the default.
-                    encoded = _encode_callable(value)
-                    if encoded is not None:
-                        result[f.name] = encoded
-                    continue
-
-                if is_dataclass(value):
-                    result[f.name] = _as_dict(value)  # recurse on nested dataclasses
-                elif hasattr(value, "as_dict"):
-                    result[f.name] = value.as_dict()
-                else:
-                    result[f.name] = value
-
-            return result
-
-        result = _as_dict(self)
+        result = serialize_dataclass(
+            self,
+            skip_fields=frozenset({"pre_wrap_hooks", "post_wrap_hooks"}),
+            encode_callables=True,
+        )
         result["_builder_"] = self.builder  # Serialize the builder path
         return result
 
@@ -181,7 +120,7 @@ class ModelConfig:
         """Deserialize config from dictionary.
 
         Uses _target_ to determine the correct class to instantiate.
-        The builder is restored from _builder_ or from the class's ClassVar.
+        The builder is restored from the required _builder_ entry.
 
         Args:
             data: Dictionary with _target_ and config fields
@@ -206,19 +145,24 @@ class ModelConfig:
                 k: v for k, v in subdata.items() if k in valid_fields and not k.startswith("_")
             }
 
-            # recurse on serialized nested dataclasses; resolve encoded callables
-            subconfigs = {}
-            for k, v in filtered_data.items():
-                if isinstance(v, dict) and "_target_" in v:
-                    if v.get("_call_", True) is False or v.get("_partial_", False):
+            return config_cls(**{key: _from_value(value) for key, value in filtered_data.items()})
+
+        def _from_value(value):
+            if isinstance(value, dict):
+                if "_target_" in value:
+                    if (
+                        value.get("_call_", True) is False
+                        or value.get("_partial_", False)
+                        or "_args_" in value
+                    ):
                         from megatron.training.config.instantiate_utils import instantiate
 
-                        subconfigs[k] = instantiate(v)
-                    else:
-                        subconfigs[k] = _from_dict(v)
-            filtered_data.update(subconfigs)
-
-            return config_cls(**filtered_data)
+                        return instantiate(value)
+                    return _from_dict(value)
+                return {key: _from_value(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return type(value)(_from_value(item) for item in value)
+            return value
 
         result = _from_dict(data)
         result.builder = data["_builder_"]
@@ -290,7 +234,8 @@ class ModelBuilder(abc.ABC, Generic[ModelT, BuildConfigT]):
         ) = Float16Module,
         model_type: ModelType = ModelType.encoder_or_decoder,
         use_layer_wise_distributed_optimizer: bool = False,
-        use_layer_wise_param_layout: bool | None = None,
+        layer_wise_param_layout: str = "padded",
+        device: Any | None = None,
     ) -> list[ModelT]:
         """Build model stages and wrap for distributed training.
 
@@ -304,13 +249,10 @@ class ModelBuilder(abc.ABC, Generic[ModelT, BuildConfigT]):
             data_parallel_random_init: Whether to use data parallel random initialization
             mixed_precision_wrapper: Mixed precision wrapper, e.g. ``Float16Module``
             model_type: Deprecated flag, only used for backwards compatibility.
-            use_layer_wise_distributed_optimizer: Whether DDP should route and lay out
-                parameters for the layer-wise distributed optimizer.
-            use_layer_wise_param_layout: Optional LayerWise layout request kept for API
-                parity with main's ModelBuilder path. ``ddp_config.use_layer_wise_param_layout``
-                is the single layout source (True: padded, False: compact). ``None`` defers to
-                it; with DDP and the layer-wise distributed optimizer, an explicit value that
-                disagrees with it raises ``ValueError``.
+            use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
+            layer_wise_param_layout: See
+                ``OptimizerConfig.layer_wise_param_layout``.
+            device: Explicit model placement requested by the run configuration.
 
         Returns:
             List of model stages. If the model does not support virtual pipeline parallelism,

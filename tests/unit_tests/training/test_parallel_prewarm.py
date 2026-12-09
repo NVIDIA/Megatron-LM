@@ -7,13 +7,21 @@ from types import SimpleNamespace
 import pytest
 
 from megatron.training import training
-from megatron.training.arguments import _add_distributed_args
+from megatron.training.arguments import _add_network_size_args, add_megatron_arguments
 
 
 def test_pipeline_prewarm_cli_flag():
-    parser = _add_distributed_args(argparse.ArgumentParser())
+    # The transformer-config argument group builds the flag from the TransformerConfig field.
+    parser = _add_network_size_args(argparse.ArgumentParser(allow_abbrev=False))
     assert parser.parse_args([]).pipeline_model_parallel_prewarm is False
     assert parser.parse_args(['--pipeline-model-parallel-prewarm']).pipeline_model_parallel_prewarm
+
+    # The full Megatron parser must not register a duplicate option string.
+    full_parser = add_megatron_arguments(argparse.ArgumentParser(allow_abbrev=False))
+    assert full_parser.parse_args([]).pipeline_model_parallel_prewarm is False
+    assert full_parser.parse_args(
+        ['--pipeline-model-parallel-prewarm']
+    ).pipeline_model_parallel_prewarm
 
 
 @pytest.mark.parametrize('prewarm', [False, True])
@@ -21,9 +29,14 @@ def test_pipeline_prewarm_cli_flag():
 def test_training_rejects_prewarm_with_fsdp_before_initialization(monkeypatch, prewarm, fsdp):
     # FSDP settings now come from the run config, independently of legacy args.
     monkeypatch.setattr(training, 'get_args', SimpleNamespace)
+    # Torch-FSDP2 is selected by its DDP config class.
+    ddp = (
+        training.TorchFullyShardedDataParallelConfig()
+        if fsdp == 'use_torch_fsdp2'
+        else SimpleNamespace(use_megatron_fsdp=fsdp == 'use_megatron_fsdp')
+    )
     cfg = SimpleNamespace(
-        ddp=SimpleNamespace(use_megatron_fsdp=fsdp == 'use_megatron_fsdp'),
-        dist=SimpleNamespace(use_torch_fsdp2=fsdp == 'use_torch_fsdp2'),
+        ddp=ddp, model=SimpleNamespace(transformer=SimpleNamespace(max_seq_length_per_sample=128))
     )
     monkeypatch.setattr(training, 'get_run_config', lambda: cfg)
 

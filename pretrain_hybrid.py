@@ -6,7 +6,6 @@ import time
 
 _PROGRAM_START_TIME = time.time()
 
-import json
 import os
 
 from megatron.rank_log_setup import suppress_duplicate_logs_off_rank0
@@ -16,27 +15,18 @@ from megatron.rank_log_setup import suppress_duplicate_logs_off_rank0
 # cannot reach them.
 suppress_duplicate_logs_off_rank0()
 
-from functools import lru_cache, partial
-from typing import Any, List, Optional, Tuple
-
-import torch
+from functools import partial
+from typing import Optional
 
 from hybrid_builders import hybrid_builder
 from megatron.core import mpu
 from megatron.core.context_parallel import ContextParallelBatch, get_batches_on_this_cp_rank
-from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.data_schedule import get_batch_on_this_rank_for_sequence_packing
-from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
 from megatron.core.enums import ModelType
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.package_info import __version__ as mcore_version
-from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.parallel_state import (
-    get_context_parallel_group,
-    get_dynamic_data_context_parallel_groups,
-)
-from megatron.core.rerun_state_machine import get_rerun_state_machine
-from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
+from megatron.core.parallel_state import get_context_parallel_group
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.multi_token_prediction import (
     mtp_on_this_rank as mtp_on_this_rank_func,
 )
@@ -57,29 +47,28 @@ from megatron.training import (
     set_startup_timestamps,
 )
 from megatron.training.argument_utils import (
+    gpt_data_config_from_args,
     hybrid_config_from_args,
     pretrain_cfg_container_from_args,
 )
-from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args
-from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDataset
-from megatron.training.datasets.varlen_dataset import MockVarlenDataset, VarlenDataset
-from megatron.training.global_vars import (
-    get_run_config,
-    set_run_config,
+from megatron.training.arguments import parse_and_validate_args
+from megatron.training.datasets.providers import build_gpt_datasets, is_dataset_built_on_rank
+from megatron.training.datasets.utils import get_dataset_input_length
+from megatron.training.global_vars import get_run_config, set_run_config
+from megatron.training.losses import build_loss_func, language_model_loss
+from megatron.training.training import (
+    update_seqlen_stats_from_cu_seqlens,
+    update_seqlen_stats_from_padding_mask,
 )
-from megatron.training.training import update_seqlen_stats_from_cu_seqlens
-from megatron.training.utils import (
-    get_blend_and_blend_per_split,
-    is_first_or_last_pipeline_stage,
-    prepare_packed_seq_params,
-)
-from model_provider import model_provider
+from megatron.training.utils import is_first_or_last_pipeline_stage, prepare_packed_seq_params
 
 try:
     from megatron.post_training.arguments import add_modelopt_args
-    from megatron.post_training.loss_func import loss_func as loss_func_modelopt
-    from megatron.post_training.model_builder import ModelOptHybridModelConfig
-    from megatron.post_training.utils import maybe_enable_modelopt
+    from megatron.post_training.model_config import (
+        apply_modelopt_model_config,
+        distillation_config_from_args,
+    )
+    from megatron.post_training.utils import should_use_modelopt_config
 
     has_nvidia_modelopt = True
 except ImportError as error:
@@ -90,93 +79,94 @@ except ImportError as error:
 
 stimer = StragglerDetector()
 
-
+# Canonical, ordered batch schema. Kept alphabetical to match the
+# historical ``sorted(batch.keys())`` order.
 BATCH_KEYS = [
-    'attention_mask',
-    'padding_mask',
-    'cu_seqlens',
-    'cu_seqlens_padded',
-    'hybrid_cp_group',
-    'labels',
-    'local_cp_size',
-    'loss_mask',
-    'max_seqlen',
-    'position_ids',
-    'tokens',
+    "attention_mask",
+    "cu_seqlens",
+    "cu_seqlens_padded",
+    "dynamic_cp_group",
+    "labels",
+    "local_cp_size",
+    "loss_mask",
+    "max_seqlen",
+    # Dev-only varlen SBHD validation field; see needs_padding_mask in get_batch.
+    "padding_mask",
+    "position_ids",
+    "tokens",
 ]
 
 
-def get_batch(data_iterator, vp_stage=None):
+def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroupCollection] = None):
     """Generate a batch."""
 
-    batch_keys = [
-        "attention_mask",
-        "padding_mask",
-        "cu_seqlens",
-        "cu_seqlens_padded",
-        "hybrid_cp_group",
-        "labels",
-        "local_cp_size",
-        "loss_mask",
-        "max_seqlen",
-        "position_ids",
-        "tokens",
-    ]
+    cfg = get_run_config()
 
-    args = get_args()
-    config = core_transformer_config_from_args(args)
-
-    if args.sequence_packing_scheduler is not None:
-        (
-            tokens,
-            labels,
-            loss_mask,
-            attention_mask,
-            position_ids,
-            packed_seq_params,
-            padding_mask,
-        ) = get_batch_on_this_rank_for_sequence_packing(
+    if cfg.model.transformer.sequence_packing_scheduler is not None:
+        if pg_collection is None:
+            # Compatibility for direct entrypoint callers; Core receives explicit groups.
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=["tp", "pp", "cp", "tp_cp", "dynamic_cp", "dynamic_tp_cp"]
+            )
+        cp_batch = get_batch_on_this_rank_for_sequence_packing(
             data_iterator,
-            vpp_size=config.virtual_pipeline_model_parallel_size,
+            vpp_size=cfg.model.transformer.virtual_pipeline_model_parallel_size,
             mtp_on_this_rank=mtp_on_this_rank_func(
-                layout=config.pipeline_model_parallel_layout,
-                mtp_num_layers=config.mtp_num_layers,
+                layout=cfg.model.transformer.pipeline_model_parallel_layout,
+                mtp_num_layers=cfg.model.transformer.mtp_num_layers,
                 ignore_virtual=False,
                 vp_stage=vp_stage,
+                pp_group=pg_collection.pp,
+                vp_size=cfg.model.transformer.virtual_pipeline_model_parallel_size or 1,
             ),
             vp_stage=vp_stage,
-            dynamic_cp=args.dynamic_context_parallel,
-            config=config,
+            dynamic_cp=cfg.model.transformer.dynamic_context_parallel,
+            pg_collection=pg_collection,
+            config=cfg.model.transformer,
+            return_context_parallel_batch=True,
         )
-        packed_seq_params = prepare_packed_seq_params(packed_seq_params, config)
-        return ContextParallelBatch.from_single_layout(
-            config.linear_cp_layout,
-            {
-                "tokens": tokens,
-                "labels": labels,
-                "loss_mask": loss_mask,
-                "attention_mask": attention_mask,
-                "position_ids": position_ids,
-                "padding_mask": padding_mask,
-            },
-            packed_seq_params,
+        # NOTE(nightly-sync 26_10_2026): restored dev-only frontend hook, dropped by main's
+        # DCP V2 rewrite (ea99fdfce). Main never had prepare_packed_seq_params, so this is a
+        # merge accident rather than an intentional removal. Main's structure is kept:
+        # return_context_parallel_batch=True is main-only API that four of its own test files
+        # depend on, so the callee still builds the ContextParallelBatch and the hook runs on
+        # the metadata it carries (dev applied it before wrapping, which is now the callee's
+        # job). prepare_packed_seq_params finalizes CP routes in place, matching the
+        # discard-the-return form dev itself used in forward_step.
+        prepare_packed_seq_params(
+            cp_batch.get_packed_seq_params(), cfg.model.transformer, cp_group=pg_collection.cp
         )
+        return cp_batch
 
-    cp_size = args.context_parallel_size
+    # The data section's predicates and the dataset's fields; the packing path above needs
+    # neither them nor the length.
+    cp_size = cfg.model.transformer.context_parallel_size
     tp_rank = mpu.get_tensor_model_parallel_rank()
-    is_sft = args.sft
-    has_cu_seqlens = is_sft or args.dataloader_inter_document_masking
-    create_attention_mask_in_dataloader = args.create_attention_mask_in_dataloader
+    has_cu_seqlens = cfg.data.has_cu_seqlens()
+    # NOTE(nightly-sync 26_10_2026): restored dev-only plumbing. Main's DCP V2 rewrite of
+    # this function (ea99fdfce) dropped it, but the callee in megatron/core/utils.py still
+    # takes needs_padding_mask ("Broadcast a batch-first padding mask on every PP stage")
+    # and dev's tests/unit_tests/data/test_get_batch.py::
+    # test_hybrid_sbhd_validation_broadcasts_padding_mask_on_all_pp_stages still asserts
+    # the behaviour, so the caller was the only side that lost it.
+    args = get_args()
     needs_padding_mask = getattr(args, "use_varlen_dataset", False) and getattr(
         args, "varlen_sbhd_validation", False
     )
+    # Use the caller's pipeline group when it is given, so a model on its own grid places MTP by
+    # the same group the model uses (GPTModel/HybridModel read pg_collection.pp).
+    pp_group = pg_collection.pp if pg_collection is not None else None
+    if pp_group is None:
+        pp_group = mpu.get_pipeline_model_parallel_group()
     mtp_on_this_rank = mtp_on_this_rank_func(
-        layout=config.pipeline_model_parallel_layout,
-        mtp_num_layers=config.mtp_num_layers,
+        layout=cfg.model.transformer.pipeline_model_parallel_layout,
+        mtp_num_layers=cfg.model.transformer.mtp_num_layers,
         ignore_virtual=False,
         vp_stage=vp_stage,
+        pp_group=pp_group,
     )
-    is_dynamic_cp = args.dynamic_context_parallel
+    # Dynamic CP always uses the sequence-packing path above.
+    assert not cfg.model.transformer.dynamic_context_parallel
 
     if (
         not is_first_or_last_pipeline_stage(vp_stage)
@@ -185,44 +175,57 @@ def get_batch(data_iterator, vp_stage=None):
         and not needs_padding_mask
     ):
         return ContextParallelBatch(
-            boundary_layout=config.linear_cp_layout,
-            batches_by_layout={config.linear_cp_layout: dict.fromkeys(BATCH_KEYS)},
-            packed_seq_params_by_layout={config.linear_cp_layout: None},
+            boundary_layout=cfg.model.transformer.linear_cp_layout,
+            batches_by_layout={cfg.model.transformer.linear_cp_layout: dict.fromkeys(BATCH_KEYS)},
+            packed_seq_params_by_layout={cfg.model.transformer.linear_cp_layout: None},
         )
 
+    # The dataset's row width (the derived pack width for SFT).
+    seq_length = get_dataset_input_length(cfg.data.dataset)
     batch = {}
     if tp_rank == 0:
         batch = next(data_iterator)
-        for key in batch_keys:
+        for key in BATCH_KEYS:
             batch[key] = (
                 batch[key].cuda(non_blocking=True)
                 if key in batch and batch[key] is not None
                 else None
             )
 
+    # Read after the early return above: an intermediate stage without cu_seqlens never looks at
+    # the dataset (a loader-only section has none).
+    create_attention_mask_in_dataloader = cfg.data.creates_attention_mask()
     batch = get_batch_on_this_tp_rank(
         batch,
         broadcast_src_rank=mpu.get_tensor_model_parallel_src_rank(),
         broadcast_group=mpu.get_tensor_model_parallel_group(),
         has_cu_seqlens=has_cu_seqlens,
-        is_hybrid_cp=is_dynamic_cp,
+        dynamic_cp=False,
         create_attention_mask_in_dataloader=create_attention_mask_in_dataloader,
         cp_size=cp_size,
         tp_rank=tp_rank,
-        micro_batch_size=args.micro_batch_size,
-        seq_length=args.seq_length,
+        micro_batch_size=cfg.train.micro_batch_size,
+        seq_length=seq_length,
         mtp_on_this_rank=mtp_on_this_rank,
-        pipeline_model_parallel_size=args.pipeline_model_parallel_size,
+        pipeline_model_parallel_size=cfg.model.transformer.pipeline_model_parallel_size,
         is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
         is_pipeline_last_stage=mpu.is_pipeline_last_stage(),
         needs_padding_mask=needs_padding_mask,
     )
     # Non-validation TP receivers do not allocate this optional field.
     batch.setdefault("padding_mask", None)
+    if needs_padding_mask and (vp_stage is None or vp_stage == 0):
+        # Padded SBHD validation: feed the real per-sample lengths to the FLOPs
+        # accounting once per pipeline rank and micro-batch (first virtual stage),
+        # using the CP-unsliced [micro_batch_size, seq_length] mask, so the
+        # reported TFLOP/s count useful work only, like the packed THD path.
+        update_seqlen_stats_from_padding_mask(batch["padding_mask"])
 
     batch = flatten_batch_for_packed_sequences(batch)
 
     if not is_first_or_last_pipeline_stage(vp_stage) and not mtp_on_this_rank:
+        # needs_padding_mask makes this branch reachable with has_cu_seqlens False, so
+        # read the packing fields defensively (dev's shape) instead of indexing them.
         assert has_cu_seqlens or needs_padding_mask
         batch = {
             **dict.fromkeys(BATCH_KEYS),
@@ -233,136 +236,49 @@ def get_batch(data_iterator, vp_stage=None):
         }
 
     additional_layouts = set()
-    if cp_size > 1 and config.linear_cp_layout != config.attention_cp_layout:
-        additional_layouts.add(config.attention_cp_layout)
+    if (
+        cp_size > 1
+        and cfg.model.transformer.linear_cp_layout != cfg.model.transformer.attention_cp_layout
+    ):
+        additional_layouts.add(cfg.model.transformer.attention_cp_layout)
     return get_batches_on_this_cp_rank(
         batch,
-        boundary_layout=config.linear_cp_layout,
-        is_hybrid_cp=is_dynamic_cp,
+        boundary_layout=cfg.model.transformer.linear_cp_layout,
+        dynamic_cp=False,
         cp_group=get_context_parallel_group(),
         additional_layouts=additional_layouts,
-        hybrid_cp_group_func=get_dynamic_data_context_parallel_groups,
-        use_per_sequence_balancing=args.dataloader_inter_document_masking and not is_sft,
-        sequence_parallel=config.sequence_parallel,
+        use_per_sequence_balancing=cfg.data.use_per_sequence_balancing(),
+        sequence_parallel=cfg.model.transformer.sequence_parallel,
         tp_group=mpu.get_tensor_model_parallel_group(),
         tp_cp_group=(
             mpu.get_tensor_and_context_parallel_group()
-            if config.sequence_parallel and config.tensor_model_parallel_size > 1
+            if (
+                cfg.model.transformer.sequence_parallel
+                and cfg.model.transformer.tensor_model_parallel_size > 1
+            )
             else None
         ),
-        tokens_per_sample=args.seq_length,
+        tokens_per_sample=seq_length,
     )
 
 
-# define spiky loss as a loss that's 10x the max loss observed
-SPIKY_LOSS_FACTOR = 10
-
-
-@lru_cache(maxsize=1)
-def _build_cached_logits_loss_func(
-    logprobs_dir, decode_threads, msc_prefetch_depth, kd_loss_alpha, ignore_errors, ignore_hash
-):
-    """Construct the offline teacher-logit reader once per process."""
-    from megatron.training.distillation import LossFuncCallable
-
-    return LossFuncCallable(
-        logprobs_dir=logprobs_dir,
-        decode_threads=decode_threads,
-        msc_prefetch_depth=msc_prefetch_depth,
-        kd_loss_alpha=kd_loss_alpha,
-        ignore_errors=ignore_errors,
-        ignore_hash=ignore_hash,
-    )
-
-
-def loss_func(
-    loss_mask: torch.Tensor, output_tensor: torch.Tensor, model: Optional[HybridModel] = None
-):
-    """Loss function.
-
-    Args:
-        loss_mask (torch.Tensor): Used to mask out some portions of the loss
-        output_tensor (torch.Tensor): The tensor with the losses
-
-    Returns:
-        the loss scalar for this micro-batch
-        the number of non-padded tokens in this microbatch
-        a dict containing reporting metrics on the loss and number of tokens across
-            the data parallel ranks
-    """
-    args = get_args()
-    if getattr(args, 'logits_load_dir', None) is not None:
-        loss_func_cached_logits = _build_cached_logits_loss_func(
-            logprobs_dir=args.logits_load_dir,
-            decode_threads=args.logits_load_decode_threads,
-            msc_prefetch_depth=args.logits_load_msc_prefetch_depth,
-            kd_loss_alpha=args.logits_load_kd_loss_alpha,
-            ignore_errors=args.logits_load_ignore_errors,
-            ignore_hash=args.logits_load_ignore_hash,
-        )
-        loss, num_tokens, report = loss_func_cached_logits(loss_mask, output_tensor, model=model)
-    elif has_nvidia_modelopt and getattr(args, 'modelopt_enabled', False):  # [ModelOpt]
-        loss, num_tokens, report = loss_func_modelopt(loss_mask, output_tensor, model=model)
-    else:
-        losses = output_tensor.view(-1).float()
-        loss_mask = loss_mask.view(-1).float()
-        loss = torch.sum(losses * loss_mask)
-
-        num_tokens = loss_mask.sum().clone().detach().to(torch.int)
-        report = {'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
-
-    # Check individual rank losses are not NaN prior to DP all-reduce.
-    rerun_state_machine = get_rerun_state_machine()
-    if args.check_for_nan_in_loss_and_grad:
-        rerun_state_machine.validate_result(
-            result=loss,
-            rejection_func=torch.isnan,
-            message="found NaN in local forward loss calculation",
-            tolerance=0.0,  # forward pass calculations are deterministic
-            fatal=True,
-        )
-        rerun_state_machine.validate_result(
-            result=loss,
-            rejection_func=torch.isinf,
-            message="found Inf in local forward loss calculation",
-            tolerance=0.0,  # forward pass calculations are deterministic
-            fatal=True,
-        )
-    # Check for spiky loss
-    if args.check_for_spiky_loss:
-        rerun_state_machine.validate_result(
-            result=loss,
-            rejection_func=partial(
-                rerun_state_machine.is_unexpectedly_large,
-                threshold=SPIKY_LOSS_FACTOR,
-                context="loss",
-            ),
-            message="Spiky loss",
-            tolerance=0.0,  # forward pass calculations are deterministic
-            fatal=False,
-        )
-
-    return loss, num_tokens, report
-
-
-def forward_step(data_iterator, model: HybridModel):
+def forward_step(data_iterator, model: HybridModel, *, loss_func=language_model_loss):
     """Forward training step.
 
     Args:
         data_iterator : Input data iterator
         model (HybridModel): The Hybrid Model
     """
-    args = get_args()
     timers = get_timers()
 
     # Get the batch.
     timers('batch-generator', log_level=2).start()
 
-    global stimer
-
     with stimer(bdata=True):
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
-        cp_batch = get_batch(data_iterator, vp_stage)
+        cp_batch = get_batch(
+            data_iterator, vp_stage, pg_collection=get_attr_wrapped_model(model, "pg_collection")
+        )
         batch = cp_batch.get_batch()
         attention_mask = batch.get("attention_mask")
         cu_seqlens = batch.get("cu_seqlens")
@@ -372,10 +288,27 @@ def forward_step(data_iterator, model: HybridModel):
         tokens = batch.get("tokens")
         packed_seq_params = cp_batch.get_packed_seq_params()
         padding_mask = batch.get("padding_mask")
+        # With a sequence packing scheduler, get_batch already prepared the packed metadata,
+        # so preparing it again would only rebuild the THD routes and DSA layout tables. It
+        # stays for the get_batch path that builds its batch locally. (The FLOPs statistics
+        # need no such gate: update_seqlen_stats_from_cu_seqlens ignores microbatch updates
+        # once train_step has seeded the global statistics from the scheduler.) The scheduler
+        # setting is read from the run config, as get_batch and train_step read it.
         if cu_seqlens is not None:
             update_seqlen_stats_from_cu_seqlens(cu_seqlens.squeeze(0))
-        if packed_seq_params is not None:
-            prepare_packed_seq_params(packed_seq_params, get_attr_wrapped_model(model, "config"))
+        if (
+            packed_seq_params is not None
+            and get_run_config().model.transformer.sequence_packing_scheduler is None
+        ):
+            # NOTE(nightly-sync 26_10_2026): restored dev-only hook (dev's forward_step
+            # carried it as well as get_batch). This covers the non-packing get_batch path,
+            # whose ContextParallelBatch is built locally and so never passes through the
+            # scheduler branch that prepares the metadata.
+            prepare_packed_seq_params(
+                packed_seq_params,
+                get_attr_wrapped_model(model, "config"),
+                cp_group=getattr(get_attr_wrapped_model(model, "pg_collection"), "cp", None),
+            )
 
         # Offline logits KD: record this microbatch's global (un-CP-sharded)
         # document boundaries so the saver can persist them alongside the
@@ -406,113 +339,19 @@ def forward_step(data_iterator, model: HybridModel):
             cp_batch=cp_batch,
         )
 
-    # [ModelOpt]: model is needed to access ModelOpt distillation losses
     return output_tensor, partial(loss_func, loss_mask, model=model)
 
 
-def is_dataset_built_on_rank(vp_stage=None, is_packed_sequence=False):
-    args = get_args()
-    config = core_transformer_config_from_args(args)
-    if mpu.get_tensor_model_parallel_rank() != 0:
-        return False
-    elif getattr(args, 'sequence_packing_scheduler', None) is not None:
-        # The scheduler sends packing metadata to middle PP stages itself and requires that
-        # only the first and last stages hold a data iterator.
-        return is_first_or_last_pipeline_stage(vp_stage)
-    elif is_packed_sequence or (
-        getattr(args, 'use_varlen_dataset', False)
-        and getattr(args, 'varlen_sbhd_validation', False)
-    ):
-        # Every PP stage needs its padding metadata, even without packed THD inputs.
-        return True
-    return is_first_or_last_pipeline_stage(vp_stage) or mtp_on_this_rank_func(
-        layout=config.pipeline_model_parallel_layout,
-        mtp_num_layers=config.mtp_num_layers,
-        ignore_virtual=False,
-        vp_stage=vp_stage,
-    )
-
-
-def core_gpt_dataset_config_from_args(args: Any) -> GPTDatasetConfig:
-    """Build the GPT dataset config from parsed CLI args."""
-    cfg = get_run_config()
-    tokenizer = build_tokenizer(args)
-
-    # Sometimes --data-path is too long, instead we parse it from a file.
-    blend: Optional[Tuple[List[str], Optional[List[float]]]]
-    blend_per_split: Optional[List[Optional[Tuple[List[str], Optional[List[float]]]]]]
-    blend, blend_per_split = get_blend_and_blend_per_split(args)
-
-    sequences_per_dataset = None
-    if args.per_dataset_sequences_path is not None:
-        with open(args.per_dataset_sequences_path, "r") as f:
-            sequences_per_dataset = json.load(f)
-
-    return GPTDatasetConfig(
-        random_seed=cfg.rng.seed,
-        sequence_length=args.seq_length,
-        blend=blend,
-        blend_per_split=blend_per_split,
-        split=args.split,
-        multiple_validation_sets=cfg.validation.multiple_validation_sets,
-        full_validation=cfg.validation.full_validation,
-        num_dataset_builder_threads=args.num_dataset_builder_threads,
-        path_to_cache=args.data_cache_path,
-        mmap_bin_files=args.mmap_bin_files,
-        tokenizer=tokenizer,
-        reset_position_ids=args.reset_position_ids,
-        reset_attention_mask=args.reset_attention_mask,
-        eod_mask_loss=args.eod_mask_loss,
-        create_attention_mask=args.create_attention_mask_in_dataloader,
-        object_storage_cache_path=args.object_storage_cache_path,
-        mid_level_dataset_surplus=args.mid_level_dataset_surplus,
-        allow_ambiguous_pad_tokens=args.allow_ambiguous_pad_tokens,
-        fast_cache_load=args.dataloader_fast_cache_load,
-        sequences_per_dataset=sequences_per_dataset,
-        defer_npy_index_mmap=args.dataloader_defer_npy_index_mmap,
-        varlen_mock_dataset_config_json=args.varlen_mock_dataset_config_json,
-        varlen_sbhd_validation=args.varlen_sbhd_validation,
-        context_parallel_size=args.context_parallel_size,
-        data_parallel_size=args.data_parallel_size,
-        sequence_parallel_size=args.tensor_model_parallel_size * args.sequence_parallel,
-        dynamic_context_parallel=args.dynamic_context_parallel,
-        inter_document_masking=args.dataloader_inter_document_masking,
-    )
-
-
 def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None):
-    """Build the train test and validation datasets.
+    """Build the train, validation and test datasets from the run config's ``cfg.data``.
 
-    Args:
-        train_val_test_num_samples : A list containing the number of samples in train test
-            and validation.
+    The provider body is ``megatron.training.datasets.providers.build_gpt_datasets``, shared with
+    ``pretrain_gpt.py`` and ``pretrain_hybrid_flex.py``, called with the shared rank
+    predicate.
     """
-    args = get_args()
-
-    is_packed_sequence = False
-    if args.sft:
-        dataset_type = MockSFTDataset if args.mock_data else SFTDataset
-        is_packed_sequence = True  # SFT always uses packed sequence
-    elif args.use_varlen_dataset:
-        dataset_type = MockVarlenDataset if args.mock_data else VarlenDataset
-        is_packed_sequence = not args.varlen_sbhd_validation
-    else:
-        dataset_type = MockGPTDataset if args.mock_data else GPTDataset
-
-    config = core_gpt_dataset_config_from_args(args)
-
-    print_rank_0("> building train, validation, and test datasets for HybridModel ...")
-
-    train_ds, valid_ds, test_ds = BlendedMegatronDatasetBuilder(
-        dataset_type,
-        train_val_test_num_samples,
-        partial(is_dataset_built_on_rank, vp_stage=vp_stage, is_packed_sequence=is_packed_sequence),
-        config,
-    ).build()
-
-    print_rank_0("> finished creating HybridModel datasets ...")
-
-    return train_ds, valid_ds, test_ds
+    return build_gpt_datasets(
+        train_val_test_num_samples, vp_stage, built_on_rank=is_dataset_built_on_rank
+    )
 
 
 if __name__ == "__main__":
@@ -607,20 +446,18 @@ if __name__ == "__main__":
         extra_args_provider=add_modelopt_args if has_nvidia_modelopt else None,
         args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},
     )
-    if has_nvidia_modelopt:
-        maybe_enable_modelopt(args)
-    if has_nvidia_modelopt and getattr(args, "modelopt_enabled", False):
-        model_cfg = hybrid_config_from_args(
-            args, model_config_cls=ModelOptHybridModelConfig, vocab_size_from_tokenizer=True
-        )
-    else:
-        model_cfg = hybrid_config_from_args(args, vocab_size_from_tokenizer=True)
-    full_config = pretrain_cfg_container_from_args(args, model_cfg)
+    model_cfg = hybrid_config_from_args(args, vocab_size_from_tokenizer=True)
+    full_config = pretrain_cfg_container_from_args(
+        args, model_cfg, data_cfg=gpt_data_config_from_args(args)
+    )
+    if has_nvidia_modelopt and should_use_modelopt_config(args):
+        apply_modelopt_model_config(full_config.model, args)
+        full_config.distillation = distillation_config_from_args(args, full_config.model)
     set_run_config(full_config)
     pretrain(
         full_config,
         train_valid_test_datasets_provider,
         ModelType.encoder_or_decoder,
-        forward_step,
+        partial(forward_step, loss_func=build_loss_func(full_config)),
         store=store,
     )

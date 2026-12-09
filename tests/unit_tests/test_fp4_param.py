@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import gc
 import os
@@ -16,6 +16,7 @@ from megatron.core.fp4_utils import is_nvfp4tensor
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.utils import is_te_min_version
 from megatron.training.argument_utils import pretrain_cfg_container_from_args
@@ -28,10 +29,15 @@ from megatron.training.global_vars import (
     set_args,
     set_run_config,
 )
-from megatron.training.training import force_param_sync, get_model, setup_model_and_optimizer
+from megatron.training.training import (
+    force_param_sync,
+    get_model,
+    setup_model_and_optimizer,
+    should_disable_forward_pre_hook,
+)
 from megatron.training.utils import get_device_arch_version
 from tests.unit_tests.dist_checkpointing import TempNamedDir
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
 
 cuda_graph_supported = False
 reason_for_no_cuda_graph = ""
@@ -56,13 +62,6 @@ def disable_forward_pre_hook(model_chunks, param_sync=True):
     for model_chunk in model_chunks:
         assert isinstance(model_chunk, DDP)
         model_chunk.disable_forward_pre_hook(param_sync=param_sync)
-
-
-def should_disable_forward_pre_hook(args):
-    """Block forward pre-hook for certain configurations."""
-    return (
-        not args.use_megatron_fsdp and args.use_distributed_optimizer and args.overlap_param_gather
-    )
 
 
 _SEED = 1234
@@ -105,6 +104,7 @@ class TestFP4Param:
             share_embeddings_and_output_weights=not args.untie_embeddings_and_output_weights,
             position_embedding_type=args.position_embedding_type,
             rotary_percent=args.rotary_percent,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def create_test_args(
@@ -174,10 +174,10 @@ class TestFP4Param:
         loss_mask = torch.ones(seq_length).repeat((micro_batch_size, 1)).cuda()
         return input_ids, labels, position_ids, attention_mask, loss_mask
 
-    def run_eval_transition(self, args, model_chunks, batch):
+    def run_eval_transition(self, args, model_chunks, optimizer, batch):
         input_ids, labels, position_ids, attention_mask, loss_mask = batch
 
-        if should_disable_forward_pre_hook(args):
+        if should_disable_forward_pre_hook(args, optimizer):
             disable_forward_pre_hook(model_chunks, param_sync=True)
 
         model_chunks[0].eval()
@@ -193,7 +193,7 @@ class TestFP4Param:
         eval_loss = eval_output.mean()
         model_chunks[0].train()
 
-        if should_disable_forward_pre_hook(args):
+        if should_disable_forward_pre_hook(args, optimizer):
             enable_forward_pre_hook(model_chunks)
 
         return eval_loss.item()
@@ -271,10 +271,10 @@ class TestFP4Param:
             # CUDA graph: capture after warmup steps (warmup_steps=0 means capture on first iter)
             cuda_graph_warmup_steps = 0
             if cuda_graph_helper is not None and i == cuda_graph_warmup_steps:
-                if should_disable_forward_pre_hook(args):
+                if should_disable_forward_pre_hook(args, optimizer):
                     disable_forward_pre_hook(gpt_model, param_sync=False)
                 cuda_graph_helper.create_cudagraphs()
-                if should_disable_forward_pre_hook(args):
+                if should_disable_forward_pre_hook(args, optimizer):
                     enable_forward_pre_hook(gpt_model)
                     cuda_graph_helper.cuda_graph_set_manual_hooks()
 
@@ -314,6 +314,7 @@ class TestFP4Param:
                     self.run_eval_transition(
                         args,
                         gpt_model,
+                        optimizer,
                         (input_ids, labels, position_ids, attention_mask, loss_mask),
                     )
                 )
@@ -530,6 +531,7 @@ class TestFP4Param:
             # and gathered before the state dict is taken.
             force_param_sync(model, optimizer=optimizer)
             saved_state = self.quantized_param_state(model[0])
+            sync_checkpoint_config(get_args())
             save_checkpoint(3, model, optimizer, opt_param_scheduler, 0)
             torch.distributed.barrier()
 
@@ -538,6 +540,7 @@ class TestFP4Param:
             args, model, optimizer, opt_param_scheduler = self.setup_checkpoint_case(
                 tp_size, str(ckpt_dir), **kwargs
             )
+            sync_checkpoint_config(get_args())
             iteration, _ = load_checkpoint(
                 model, optimizer, opt_param_scheduler, strict=True, restore_training_state=True
             )
@@ -590,6 +593,7 @@ class TestFP4Param:
             )
             self.run_train_steps(args, model, optimizer, num_steps=2)
             force_param_sync(model, optimizer=optimizer)
+            sync_checkpoint_config(get_args())
             save_checkpoint(2, model, optimizer, opt_param_scheduler, 0)
             torch.distributed.barrier()
 
@@ -622,6 +626,7 @@ class TestFP4Param:
                 )
                 args.load = str(ckpt_dir)
                 try:
+                    sync_checkpoint_config(args)
                     iteration, _ = load_checkpoint(model, None, None, strict=True)
                 except Exception as e:
                     # A failure on one rank only leaves the other rank waiting in a collective

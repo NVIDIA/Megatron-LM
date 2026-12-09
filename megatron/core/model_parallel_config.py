@@ -62,6 +62,17 @@ def resolve_tensor_parallel_weight_shards(
     return tensor_parallel_num_weight_shards, gtp_weight_remat_size
 
 
+def normalize_gtp_nccl_ub(value) -> Optional[list[str]]:
+    """Normalize a ``gtp*_remat_nccl_ub`` value: ``None``/``False`` -> ``None`` (off);
+    ``True`` (the old boolean form) or ``[]`` (a bare flag) -> ``["ag", "rs"]``; otherwise the
+    sorted, de-duplicated collectives."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        return ["ag", "rs"]
+    return sorted(set(value)) or ["ag", "rs"]
+
+
 @dataclass
 @experimental_api
 class ModelParallelConfig:
@@ -95,6 +106,19 @@ class ModelParallelConfig:
        ``__post_init__`` from ``tensor_parallel_num_weight_shards`` (= that value divided by
        ``tensor_model_parallel_size``). Use ``tensor_parallel_num_weight_shards`` to control GTP.
     """
+
+    gtp_remat_nccl_ub: Optional[list[Literal["ag", "rs"]]] = field(
+        default=None, metadata={"argparse_meta": {"nargs": "*"}}
+    )
+    """Use NCCL symmetric memory for GTP communication on the dense GTP group, independent of
+    --use-nccl-ub (which covers the DP group). Takes a subset of {ag, rs}: "ag" registers the
+    weight all-gather buffers, "rs" the wgrad reduce-scatter send buffers. A bare flag enables
+    both."""
+
+    gtp_expert_remat_nccl_ub: Optional[list[Literal["ag", "rs"]]] = field(
+        default=None, metadata={"argparse_meta": {"nargs": "*"}}
+    )
+    """Like gtp_remat_nccl_ub but for the routed-expert (EGTP) groups."""
 
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
@@ -147,7 +171,7 @@ class ModelParallelConfig:
     """Splits network input along sequence dimension across GPU ranks."""
 
     hierarchical_context_parallel_sizes: Optional[list[int]] = None
-    """Degrees of the hierarchical context parallelism. Users should provide a list to specify 
+    """Degrees of the hierarchical context parallelism. Users should provide a list to specify
        the sizes for different levels. Taking the a2a+p2p cp comm type as example, it contains
        groups of two levels, so the first value of the list indicates the group size of the a2a
        communication type, and the second value indicates the group size of the p2p communication
@@ -159,13 +183,22 @@ class ModelParallelConfig:
     Maximum sequence length per DPxCP rank. This is the maximum sequence length each rank
     can handle without overflowing the memory. Typically, a good starting point is to set this
     to maximum sequence length / context parallel size.
-    This is used to calculate the number and length of sub-samples assigned to 
+    This is used to calculate the number and length of sub-samples assigned to
     each rank when sequence_packing_scheduler is not None.
+    """
+
+    max_seq_length_per_sample: Optional[int] = None
+    """Maximum sequence length of one sample, or of one packed (THD) sequence: the training
+    sequence length (--seq-length). Communication backends that size their buffers once
+    (NCCL EP) derive the per-rank token bound from it when max_seqlen_per_dp_cp_rank is not
+    set. This is not the position-embedding capacity: GPTModelConfig.seq_length and
+    HybridModelConfig.seq_length hold that (GPTModel.max_sequence_length, filled from
+    --max-position-embeddings by the launcher) and are never read by core modules.
     """
 
     dynamic_context_parallel: bool = False
     """
-    If true, enables dynamic context parallel. This is used to balance the workload of 
+    If true, enables dynamic context parallel. This is used to balance the workload of
     each CP rank when we use packed samples with variable sequence lengths.
     Dynamic CP forms variable-sized CP groups from the DPxCP ranks dynamically.
     Please set max_seqlen_per_dp_cp_rank.
@@ -174,9 +207,6 @@ class ModelParallelConfig:
     min_dynamic_context_parallel_size: int = 1
     """Minimum CP group size for dynamic context parallel. Default 1 (no CP).
     The maximum is dp_size * context_parallel_size (the full DPxCP group)."""
-
-    hybrid_context_parallel: bool = False
-    """Deprecated. Use ``dynamic_context_parallel`` instead."""
 
     sequence_packing_scheduler: Optional[Literal['dp_balanced', 'default_dynamic_cp']] = None
     """
@@ -324,6 +354,16 @@ class ModelParallelConfig:
     """If true, code that has deterministic execution will be chosen. This usually
        means slower execution, but is good for debugging and testing. Defaults to False."""
 
+    strict_runtime_validation_frequency: Literal["never", "once_per_microbatch", "always"] = (
+        "always"
+    )
+    """Controls how often supported modules run strict runtime validation.
+
+    ``always`` preserves the default behavior. ``once_per_microbatch`` validates the first
+    instance of each supported layer type in every microbatch. ``never`` skips these checks and
+    may allow invalid runtime inputs to produce incorrect results.
+    """
+
     enable_autocast: bool = False
     """If true runs the forward step function inside torch.autocast context."""
 
@@ -417,7 +457,7 @@ class ModelParallelConfig:
        Defaults to False.
     """
 
-    cross_entropy_fusion_impl: Literal['native', 'te', 'linear'] = 'native'
+    cross_entropy_fusion_impl: Literal['native', 'te', 'linear', 'liger'] = 'native'
     """
     Specifies the implementation of cross-entropy loss fusion.
 
@@ -425,6 +465,11 @@ class ModelParallelConfig:
     - 'native': Uses MCore-based cross-entropy loss fusion (default).
     - 'te': Uses the parallel cross-entropy loss implementation from the Transformer Engine library.
     - 'linear': Uses a linear-cross-entropy fusion approach.
+    - 'liger': Uses Liger's vocab-parallel cross-entropy. Liger requires the optional
+      ``liger_kernel.megatron.LigerMegatronCrossEntropy`` export and always allocates an FP32
+      logits-sized buffer, so with FP32 logits it needs one more such buffer than 'native'. It
+      gives tokens labelled -100 zero loss instead of their log-sum-exp (the loss mask removes
+      them either way). Ignored when cross entropy loss fusion is disabled.
     """
 
     tp_comm_overlap_disable_qkv: bool = False
@@ -471,15 +516,31 @@ class ModelParallelConfig:
 
     ep_overlap_early_attn_memory_release: bool = False
     """Enable early memory release of attention activations during EP overlap.
-    EP overlap can increase peak memory usage when the overlapped forward module allocates 
-    more memory than what is freed by the backward module. This flag addresses this by 
+    EP overlap can increase peak memory usage when the overlapped forward module allocates
+    more memory than what is freed by the backward module. This flag addresses this by
     reordering the attention backward pass to occur earlier in the schedule.
     Specifically:
     - Without this flag: attn_bwd executes after moe_combine_fwd
     - With this flag: attn_bwd executes before mlp_fwd
     The earlier execution releases attention activations sooner, reducing peak memory.
-    Note: This may impact performance as moe_combine_fwd and moe_dispatch_bwd become 
+    Note: This may impact performance as moe_combine_fwd and moe_dispatch_bwd become
     exposed (not overlapped with other computation).
+    """
+
+    ep_overlap_unpaired_layer_post_process: bool = False
+    """With EP overlap, hide the EP communication of an unpaired layer behind the post-process
+    (output layer + loss) of the other microbatch.
+    When the forward and backward model chunks of a 1F1B step have different layer counts, the
+    extra layers run without a partner and their dispatch/combine is exposed. With this flag:
+    - if the backward chunk has the post-process and fewer layers, its output-layer backward
+      runs in the dispatch window of the first unpaired forward layer with EP communication
+      (a MoE layer), and the unpaired forward layers run before the paired ones;
+    - if the forward chunk has the post-process and fewer layers, its output-layer forward runs
+      in the combine-backward window of the first unpaired backward layer with EP communication.
+    If no unpaired layer has EP communication (all are dense), the usual order is kept.
+    Only the execution order changes; the computed values are the same.
+    Not supported with cuda_graph_impl="transformer_engine" (TE partial CUDA graphs), whose
+    capture order follows the usual layer order.
     """
 
     ###################
@@ -556,7 +617,7 @@ class ModelParallelConfig:
         metadata={"argparse_meta": {"arg_names": ["--overlap-p2p-communication-warmup-flush"]}},
     )
     """If true, overlap communication and computation in warm up and flush phase.
-       Only valid when overlap_p2p_comm is True and batch_p2p_comm is False. 
+       Only valid when overlap_p2p_comm is True and batch_p2p_comm is False.
        Defaults to False.
     """
 
@@ -566,22 +627,22 @@ class ModelParallelConfig:
             "argparse_meta": {"arg_names": ["--microbatch-group-size-per-virtual-pipeline-stage"]}
         },
     )
-    """This value specifies the number of micro-batches that are executed 
+    """This value specifies the number of micro-batches that are executed
        at a time for a given virtual stage (both forward and backward).
-       Default (in __post_init__() method below) to pipeline_parallel_size 
+       Default (in __post_init__() method below) to pipeline_parallel_size
        which specifies a depth-first schedule.
-       Example: for PP=2 VP=2, when microbatch_group_size_per_vp_stage=2, 
-       num_microbatches = 4, we have 
+       Example: for PP=2 VP=2, when microbatch_group_size_per_vp_stage=2,
+       num_microbatches = 4, we have
        rank 0 | 0 1 0 1 2 3 2 3
        rank 1 |   0 1 0 1 2 3 2 3
-       When microbatch_group_size_per_vp_stage=3, num_microbatches = 5, 
+       When microbatch_group_size_per_vp_stage=3, num_microbatches = 5,
        we have
-       rank 0 | 0 1 2 0 1 2 3 4 3 4 
+       rank 0 | 0 1 2 0 1 2 3 4 3 4
        rank 1 |   0 1 2 0 1 2 3 4 3 4
     """
 
     mtp_standalone: bool = False
-    """This will be set automatically according to the pipeline layout, 
+    """This will be set automatically according to the pipeline layout,
     and will be set to True if MTP is in a separate vpp stage."""
 
     ###################
@@ -651,18 +712,23 @@ class ModelParallelConfig:
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
-        if self.hybrid_context_parallel:
-            warnings.warn(
-                "hybrid_context_parallel is deprecated and will be removed in a future release. "
-                "Use dynamic_context_parallel instead.",
-                DeprecationWarning,
+        if self.strict_runtime_validation_frequency not in (
+            "never",
+            "once_per_microbatch",
+            "always",
+        ):
+            raise ValueError(
+                "strict_runtime_validation_frequency must be 'never', "
+                "'once_per_microbatch', or 'always', got "
+                f"{self.strict_runtime_validation_frequency!r}."
             )
-            if self.dynamic_context_parallel:
-                raise ValueError(
-                    "Cannot set both hybrid_context_parallel and dynamic_context_parallel. "
-                    "Please use dynamic_context_parallel only."
-                )
-            self.dynamic_context_parallel = True
+        if self.strict_runtime_validation_frequency == "never":
+            warnings.warn(
+                "Strict runtime validation is disabled. Invalid runtime inputs may produce "
+                "incorrect results; use this mode at your own risk.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         if self.dynamic_context_parallel:
             if self.sequence_packing_scheduler is None:
@@ -678,6 +744,17 @@ class ModelParallelConfig:
                     f"min_dynamic_context_parallel_size must be >= 1, "
                     f"got {self.min_dynamic_context_parallel_size}"
                 )
+
+            if self.deterministic_mode:
+                raise ValueError("Dynamic context parallelism does not support deterministic_mode")
+        # NOTE(nightly-sync 26_10_2026): main's ea99fdfce additionally rejects
+        # sequence_packing_scheduler='default_dynamic_cp' when dynamic_context_parallel is
+        # False. That restriction is not adopted here because dev treats the packing-aware
+        # scheduler as usable under static CP and has test coverage asserting that
+        # configuration constructs successfully (e.g.
+        # tests/unit_tests/transformer/test_balanced_dynamic_pack_config.py and
+        # tests/unit_tests/transformer/experimental_attention_variant/
+        # test_attention_variant_dsa.py).
 
         if self.thd_tail_padding_policy not in (None, "append_dummy_seq", "extend_last"):
             raise ValueError(
@@ -749,6 +826,28 @@ class ModelParallelConfig:
                     f"{self.pad_packed_seq_alignment}."
                 )
 
+        # Applies to every packed 'max' padding config, not only pipeline_p2p_fixed_shape. It
+        # runs after the pipeline_p2p_fixed_shape checks so their ValueErrors take precedence.
+        if self.pad_packed_seq_alignment == "max":
+            if self.sequence_parallel:
+                assert (
+                    self.max_seqlen_per_dp_cp_rank % self.tensor_model_parallel_size == 0
+                ), "Packed padding must preserve sequence-parallel TP divisibility."
+            # Zigzag CP splits each padded sequence into 2 * context_parallel_size chunks.
+            # Without CP, or with TransformerConfig's contiguous CP layout, there is no zigzag
+            # split; TransformerConfig's layout-specific checks and the batch-time
+            # get_packed_sequence_alignment check validate the padding target instead.
+            if (
+                self.context_parallel_size > 1
+                and getattr(self, "cp_partition_mode", "zigzag") != "contiguous"
+            ):
+                assert (
+                    self.max_seqlen_per_dp_cp_rank % 2 == 0
+                ), "Packed padding must preserve zigzag CP alignment."
+        # Integer alignment is combined with TP/CP/MXFP8 requirements by
+        # get_packed_sequence_alignment, so the requested multiple need not
+        # itself be divisible by TP.
+
         if self.sequence_parallel:
             if self.tensor_model_parallel_size <= 1:
                 raise ValueError("Cannot use sequence parallelism without tensor parallelism")
@@ -773,6 +872,9 @@ class ModelParallelConfig:
             shards_field="expert_tensor_parallel_num_weight_shards",
             tp_field="expert_tensor_parallel_size",
         )
+
+        for name in ("gtp_remat_nccl_ub", "gtp_expert_remat_nccl_ub"):
+            setattr(self, name, normalize_gtp_nccl_ub(getattr(self, name)))
 
         if self.pipeline_model_parallel_size > 1:
             if self.pipeline_dtype is None:
