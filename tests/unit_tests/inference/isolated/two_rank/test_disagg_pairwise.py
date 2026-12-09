@@ -243,6 +243,14 @@ def check_parity(
         pytest.param("nccl", 33, {"sampling_backend": "flashinfer"}, 7, id="flashinfer"),
         pytest.param("nccl", 33, {"model_provider": "hybrid"}, 7, id="mamba-exact-state"),
         pytest.param(
+            "nixl",
+            33,
+            {"model_provider": "hybrid"},
+            7,
+            id="nixl-mamba-exact-state",
+            marks=requires_nixl,
+        ),
+        pytest.param(
             "nccl",
             33,
             {

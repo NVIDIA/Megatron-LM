@@ -575,3 +575,142 @@ def test_nixl_pull_skips_a_pipeline_stage_without_kv_layers(monkeypatch):
     handle.wait()
     assert handle.poll() is True
     assert decode_stage_without_kv_layers._agent.read_peers == []
+
+
+def _install_copying_nixl_agent(monkeypatch, nixl_mod):
+    """Fake NIXL agent whose READ copies host memory, so pulls move real bytes."""
+    import ctypes
+
+    class CopyingAgent:
+        requests = []
+
+        def __init__(self, name, config):
+            self.name = name
+
+        def get_agent_metadata(self):
+            return self.name.encode()
+
+        def register_memory(self, tensor):
+            return ("reg", tensor.data_ptr())
+
+        def add_remote_agent(self, metadata):
+            return metadata.decode()
+
+        def get_xfer_descs(self, tuples, mem_type):
+            return list(tuples)
+
+        def initialize_xfer(self, op, local_desc, remote_desc, peer_id):
+            assert op == "READ" and len(local_desc) == len(remote_desc)
+            CopyingAgent.requests.append((local_desc, remote_desc))
+            return len(CopyingAgent.requests) - 1
+
+        def transfer(self, xfer):
+            local_desc, remote_desc = CopyingAgent.requests[xfer]
+            for (dst, dst_len, _), (src, src_len, _) in zip(local_desc, remote_desc):
+                assert dst_len == src_len
+                ctypes.memmove(dst, src, dst_len)
+
+        def check_xfer_state(self, xfer):
+            return "DONE"
+
+        def release_xfer_handle(self, xfer):
+            pass
+
+    monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
+    monkeypatch.setattr(nixl_mod, "nixl_agent", CopyingAgent)
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
+    return CopyingAgent
+
+
+@pytest.mark.parametrize(
+    "src_tp,dst_tp,num_householder",
+    [(1, 1, 3), (2, 2, 3), (2, 1, 3), (1, 2, 1)],
+    ids=["gdp-tp1", "gdp-tp2-matched", "gdp-tp2-to-tp1", "mamba2-tp1-to-tp2"],
+)
+def test_nixl_ssm_pull_is_bit_exact_with_one_request_per_peer(
+    monkeypatch, src_tp, dst_tp, num_householder
+):
+    """SSM pulls copy each layer slot exactly, touch no other slot, and post one
+    NIXL request per source peer; matched layouts use one descriptor per layer."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    agent_cls = _install_copying_nixl_agent(monkeypatch, nixl_mod)
+    dims = SSMStateDims(
+        nheads=4, headdim=2, d_state=3, ngroups=2, d_conv=4, num_householder=num_householder
+    )
+    layers, slots, src_slot, dst_slot, sentinel = 3, 5, 3, 1, -7.0
+
+    def layout(tp, rank, global_rank):
+        return SSMShardLayout(global_rank, tp, rank, 0, layers, dims)
+
+    def shape(lay, kind):
+        if kind == "conv":
+            return (layers, slots, lay.conv_dim_local, dims.d_conv)
+        return (layers, slots, lay.nheads_local, dims.headdim, dims.d_state)
+
+    def backend(name, lay, kind, buffer):
+        return nixl_mod.NixlTransferBackend(
+            name,
+            buffer,
+            expected_num_blocks=slots,
+            heads_per_partition=buffer.shape[2],
+            head_dim=buffer[0, 0, 0].numel(),
+            tokens_per_block=1,
+            ssm_layout=lay,
+            ssm_state_kind=kind,
+        )
+
+    # Canonical global state of one request, unique per element.
+    conv_g = torch.arange(layers * layout(1, 0, 0).conv_dim_local * dims.d_conv).float()
+    conv_g = conv_g.reshape(layers, -1, dims.d_conv) + 1000
+    rec_g = torch.arange(layers * dims.nheads * dims.headdim * dims.d_state).float() + 50_000
+    rec_g = rec_g.reshape(layers, dims.nheads, dims.headdim, dims.d_state)
+
+    def shard(lay, kind):
+        if kind == "recurrent":
+            n = lay.nheads_local
+            return rec_g[:, lay.tp_rank * n : (lay.tp_rank + 1) * n]
+        full = layout(1, 0, 0)
+        parts = []
+        for band in lay.conv_bands:
+            _, size, _ = lay.band(band)
+            _, _, offset = full.band(band)
+            lo = offset + lay.tp_rank * size
+            parts.append(conv_g[:, lo : lo + size])
+        return torch.cat(parts, dim=1)
+
+    for kind in ("conv", "recurrent"):
+        agent_cls.requests.clear()
+        metas, keep = [], []
+        for r in range(src_tp):
+            lay = layout(src_tp, r, r)
+            buf = torch.full(shape(lay, kind), sentinel)
+            buf[:, src_slot] = shard(lay, kind)
+            keep.append(buf)
+            src = backend(f"prefill{r}", lay, kind, buf)
+            metas.append({**src.export_meta(), "block_ids": [src_slot]})
+        for r in range(dst_tp):
+            lay = layout(dst_tp, r, 100 + r)
+            dst_buf = torch.full(shape(lay, kind), sentinel)
+            dst = backend(f"decode{r}", lay, kind, dst_buf)
+            before = len(agent_cls.requests)
+            dst.begin_pull_blocks({"tp_metas": metas}, [], [dst_slot]).wait()
+            requests = agent_cls.requests[before:]
+
+            expected = torch.full_like(dst_buf, sentinel)
+            expected[:, dst_slot] = shard(lay, kind)
+            assert torch.equal(dst_buf, expected), (kind, r)
+            # One request per source peer that overlaps this rank's channels.
+            assert len(requests) <= src_tp
+            slot_bytes = dst_buf[0, 0].numel() * dst_buf.element_size()
+            base, stride = dst_buf.data_ptr(), dst_buf.stride(0) * dst_buf.element_size()
+            for local_desc, _ in requests:
+                for addr, nbytes, _ in local_desc:
+                    layer, offset = divmod(addr - base, stride)
+                    # Every descriptor lies inside the destination slot of one layer.
+                    assert 0 <= layer < layers
+                    assert dst_slot * slot_bytes <= offset
+                    assert offset + nbytes <= (dst_slot + 1) * slot_bytes
+            if src_tp == dst_tp:
+                ((local_desc, _),) = requests
+                assert [n for _, n, _ in local_desc] == [slot_bytes] * layers
