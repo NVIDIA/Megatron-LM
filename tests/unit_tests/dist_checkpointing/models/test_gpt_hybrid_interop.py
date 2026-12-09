@@ -42,6 +42,8 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.models.hybrid.layers.utils import create_layer_config
+from megatron.core.models.multimodal.llava_model import LLaVAModel
 from megatron.core.num_microbatches_calculator import (
     destroy_num_microbatches_calculator,
     init_num_microbatches_calculator,
@@ -56,13 +58,13 @@ from megatron.training.checkpointing import (
     save_checkpoint,
 )
 from megatron.training.global_vars import get_run_config
-from megatron.training.models import GPTModelConfig, HybridModelConfig
+from megatron.training.models import GPTModelConfig, HybridModelConfig, LLaVAModelConfig
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.dist_checkpointing.utils import (
     init_checkpointing_mock_args,
     setup_model_and_optimizer,
 )
-from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
+from tests.unit_tests.test_utilities import Utils, make_flops_test_layer, sync_checkpoint_config
 
 
 class TestGPTCompatLayerMaps:
@@ -439,6 +441,68 @@ def _drop_extra_state(plain_state_dict):
 class TestGPTToHybridLoad:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize('config_list', [False, True], ids=['pattern', 'config-list'])
+    def test_resume_with_dedicated_encoder_stage(
+        self, tmp_path_dist_ckpt, run_config, monkeypatch, config_list
+    ):
+        Utils.initialize_model_parallel(1, 2)
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=8,
+            num_attention_heads=2,
+            pipeline_model_parallel_size=2,
+            pipeline_dtype=torch.float32,
+        )
+        if config_list:
+            run_config.model = HybridModelConfig(
+                transformer=config,
+                hybrid_layer_config_list=[create_layer_config(config, symbol) for symbol in '*-'],
+            )
+        else:
+            run_config.model = LLaVAModelConfig(
+                transformer=config, seq_length=4, hybrid_layer_pattern='*-'
+            )
+        encoder_only = ps.is_pipeline_first_stage()
+        projection = torch.nn.Linear(8, 8, bias=False, device='cuda')
+        # Keep one parameter per rank under its native multimodal checkpoint key.
+        decoder = (
+            None
+            if encoder_only
+            else make_flops_test_layer(
+                HybridModel,
+                config,
+                output_layer=projection,
+                post_process=True,
+                share_embeddings_and_output_weights=False,
+            )
+        )
+        chunk = make_flops_test_layer(
+            LLaVAModel,
+            config,
+            add_encoder=encoder_only,
+            add_decoder=not encoder_only,
+            language_model=decoder,
+            vision_model=projection if encoder_only else None,
+            _allow_llm_only_checkpoint=False,
+        )
+        monkeypatch.setattr('megatron.training.checkpointing.get_args', lambda: None)
+        run_config.checkpoint.save_tokenizer_assets = False
+        run_config.checkpoint.save_rng = False
+        with (
+            TempNamedDir(tmp_path_dist_ckpt / 'hybrid_encoder_resume') as ckpt_dir,
+            torch.no_grad(),
+        ):
+            weight = 1 if encoder_only else 2
+            projection.weight.fill_(weight)
+            save_checkpoint(3, [chunk], None, None, 0, save=str(ckpt_dir), ckpt_format='torch_dist')
+            projection.weight.zero_()
+            iteration, _ = load_checkpoint(
+                [chunk], None, None, load_dir=str(ckpt_dir), ckpt_format='torch_dist'
+            )
+            assert iteration == 3
+            assert torch.all(projection.weight == weight)
 
     @pytest.mark.internal
     @pytest.mark.parametrize(
