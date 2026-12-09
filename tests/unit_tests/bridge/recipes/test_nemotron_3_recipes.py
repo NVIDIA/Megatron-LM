@@ -10,8 +10,9 @@ import pytest
 import torch
 from transformers import NemotronHConfig
 
-from megatron.bridge.models.hybrid import BridgeHybridModelConfig
-from megatron.bridge.recipes import nemotron_3
+from megatron.bridge.models.common.hybrid import BridgeHybridModelConfig
+from megatron.bridge.models.nemotron.recipes.gb200 import nemotron_3 as gb200
+from megatron.bridge.models.nemotron.recipes.h100 import nemotron_3 as h100
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern
 from megatron.training.config import PretrainConfigContainer, container
@@ -52,6 +53,12 @@ RECIPES = [
     ("nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config", 256),
 ]
 RECIPE_PARAMS = [pytest.param(name, size, id=name) for name, size in RECIPES]
+
+
+def recipe_function(name):
+    """Return a recipe from its GPU's module; the Lightning base recipe is an H100 recipe."""
+    return getattr(gb200 if "gb200" in name else h100, name)
+
 
 # Main decoder pattern, MTP depths, and Mamba scan chunk of each architecture.
 NANO_4B = ("M-M-M-MM-M-M*-M-M*-M-M-M*-M-M-MM*-MMM-M-M-", 0, 256)
@@ -98,7 +105,7 @@ def hf_config_reads(monkeypatch):
         return NemotronHConfig.from_dict(config_dict)
 
     monkeypatch.setattr(
-        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry", load_config
+        "megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry", load_config
     )
     return reads
 
@@ -119,7 +126,7 @@ def test_recipe_validates_serializes_and_finalizes(
 ):
     monkeypatch.chdir(tmp_path)
     launch_size(world_size)
-    recipe = getattr(nemotron_3, name)
+    recipe = recipe_function(name)
     cfg = recipe()
     # AutoBridge's Hybrid config for the Hugging Face architecture, as in Bridge.
     assert type(cfg.model) is BridgeHybridModelConfig
@@ -170,7 +177,7 @@ SOURCE = {
 
 @pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
 def test_recipe_model_comes_from_bridge_hf_config(name, world_size, hf_config_reads):
-    cfg = getattr(nemotron_3, name)()
+    cfg = recipe_function(name)()
     hf_model_id, tokenizer_sets_vocab = SOURCE[name]
     assert hf_config_reads == [hf_model_id]
     assert cfg.model.vocab_size == (None if tokenizer_sets_vocab else 131072)
@@ -189,7 +196,7 @@ def test_recipe_model_comes_from_bridge_hf_config(name, world_size, hf_config_re
 def test_constant_weight_decay_matches_bridge_scheduler(name, world_size, launch_size):
     """Bridge applies its scheduler's constant weight decay, so MLM's optimizer value must equal it."""
     launch_size(world_size)
-    cfg = getattr(nemotron_3, name)()
+    cfg = recipe_function(name)()
     cfg.finalize()
     expected = 0.033 if "nano" in name or "lightning" in name else 0.1
     assert cfg.scheduler.weight_decay_incr_style == "constant"
@@ -298,7 +305,7 @@ CONVERGENCE = {
 def test_recipe_keeps_bridge_convergence_settings(name, launch_size):
     """Data, batch, optimizer, schedule, precision and routing match Bridge's recipe."""
     launch_size(dict(RECIPES)[name])
-    cfg = getattr(nemotron_3, name)()
+    cfg = recipe_function(name)()
     cfg.finalize()
     batch, iters, seq_length, lrs, schedule, fp32_grad_reduce, precision_aware, init_std = (
         CONVERGENCE[name]
@@ -357,7 +364,7 @@ def test_precision_aware_optimizer_keeps_master_weights_in_te(name, world_size, 
     "tensorwise" fp8_recipe keeps them in the distributed optimizer, a path MLM no longer takes since #10043.
     """
     launch_size(world_size)
-    cfg = getattr(nemotron_3, name)()
+    cfg = recipe_function(name)()
     cfg.finalize()
     model, optimizer = cfg.model.transformer, cfg.optimizer
     assert model.fp8 is None and model.fp4 is None
@@ -368,7 +375,7 @@ def test_precision_aware_optimizer_keeps_master_weights_in_te(name, world_size, 
 def test_super_64gpu_h100_recipe_pads_experts_to_capacity(launch_size):
     """Bridge's 64-GPU Super recipe drops tokens beyond 1.1x expert capacity."""
     launch_size(64)
-    cfg = nemotron_3.nemotron_3_super_pretrain_64gpu_h100_bf16_config()
+    cfg = h100.nemotron_3_super_pretrain_64gpu_h100_bf16_config()
     cfg.finalize()
     model = cfg.model.transformer
     assert model.moe_expert_capacity_factor == 1.10 and model.moe_pad_expert_input_to_capacity
@@ -377,8 +384,8 @@ def test_super_64gpu_h100_recipe_pads_experts_to_capacity(launch_size):
 
 
 def test_gb200_lightning_keeps_h100_convergence_contract():
-    variant_cfg = nemotron_3.nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config()
-    base_cfg = nemotron_3.nemotron_3_5_lightning_pretrain_config()
+    variant_cfg = gb200.nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config()
+    base_cfg = h100.nemotron_3_5_lightning_pretrain_config()
     for section, fields in {
         "train": ["global_batch_size", "train_iters"],
         "optimizer": ["lr", "min_lr", "weight_decay", "adam_beta1", "adam_beta2", "clip_grad"],
@@ -418,8 +425,8 @@ def test_gb200_lightning_keeps_h100_convergence_contract():
     ],
 )
 def test_deterministic_recipe_changes_only_determinism_settings(deterministic, base):
-    cfg = getattr(nemotron_3, deterministic)()
-    expected = getattr(nemotron_3, base)().to_dict()
+    cfg = recipe_function(deterministic)()
+    expected = recipe_function(base)().to_dict()
     expected["model"]["transformer"].update(
         deterministic_mode=True,
         cross_entropy_loss_fusion=False,
@@ -441,7 +448,7 @@ def test_runner_dry_run_validates_recipe(name, world_size, rank, launch_size, mo
     run_recipe.main(
         [
             "--recipe",
-            f"megatron.bridge.recipes.nemotron_3:{name}",
+            f"{recipe_function(name).__module__}:{name}",
             "--forward-step",
             TEXT_FORWARD_STEP,
             "--dry-run",
