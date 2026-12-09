@@ -16,7 +16,7 @@ config=${ERGO_CONFIG_JSON:-$scratch/inputs/ergo-config.json}
 case "$stage" in
     tiny) cp=${3:-2}; ep=${4:-2}; [[ $nodes == 1 ]] ;;
     sizing) cp=${3:-8}; ep=${4:-8}; [[ $nodes -ge 2 ]] ;;
-    full) cp=${3:-16}; ep=${4:-32}; [[ $nodes -ge 2 ]] ;;
+    full) cp=${3:-32}; ep=${4:-32}; [[ $nodes -ge 2 ]] ;;
     *) echo "Unknown stage: $stage" >&2; exit 2 ;;
 esac
 release=${5:-}
