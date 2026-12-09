@@ -813,7 +813,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 implementation of the distributed optimizer is centered on using
                 a contiguous buffer for communicating grads & params between
                 the model state and the optimizer state. For a detailed
-                description, see `docs/source/distrib_optimizer.md`.
+                description, see `docs/user-guide/features/dist_optimizer.mdx`.
             data_parallel_group (ProcessGroup): Data-parallel group used to
                 all-gather params after optimizer.step().
             data_parallel_group_gloo (ProcessGroup, optional): Gloo data-parallel

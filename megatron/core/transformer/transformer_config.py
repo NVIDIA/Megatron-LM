@@ -542,7 +542,7 @@ class TransformerConfig(ModelParallelConfig):
 
     gdn_gated_output_norm_fusion: bool = False
     """Fuse GatedDeltaNet output RMSNorm and SiLU gating. Unsupported configurations and
-    layouts raise on every forward; see docs/developer/gdn_ew_fusion.md for requirements."""
+    layouts raise on every forward; see docs/developer/gdn_ew_fusion.mdx for requirements."""
 
     gdn_conv_pad_alignment: Optional[int] = None
     """When set, pad packed GDN causal-conv inputs to this token alignment.
@@ -1417,7 +1417,7 @@ class TransformerConfig(ModelParallelConfig):
     """With cuda_graph_impl="transformer_engine", capture each Hybrid mixer layer and the MoE or
     MLP layer that follows it as one CUDA graph instead of two, and also graph the layers of
     Hybrid MTP blocks. Layers that cannot be paired keep their own graphs, and unsupported
-    configurations fall back with a warning; see docs/user-guide/features/cuda_graph.md."""
+    configurations fall back with a warning; see docs/user-guide/features/cuda_graph.mdx."""
 
     external_cuda_graph: bool = False
     """DEPRECATED and replaced by cuda_graph_impl.
@@ -1886,19 +1886,19 @@ class TransformerConfig(ModelParallelConfig):
     delay_offload_until_cuda_graph: bool = False
     """If True, delay the offload until the CUDA graph is executed for minimal CPU overhead.
     For more details, see the documentation:
-    https://github.com/NVIDIA/Megatron-LM/blob/main/docs/user-guide/features/fine_grained_activation_offloading.md#cuda-graph-integration.
+    https://github.com/NVIDIA/Megatron-LM/blob/main/docs/user-guide/features/fine_grained_activation_offloading.mdx#cuda-graph-integration.
     """
 
     delta_offload_bytes_across_pp_ranks: int = 0
     """Difference of offload bytes across PP ranks to balance the offload load.
     For more details, see the documentation:
-    https://github.com/NVIDIA/Megatron-LM/blob/main/docs/user-guide/features/fine_grained_activation_offloading.md#tuning-parameters.
+    https://github.com/NVIDIA/Megatron-LM/blob/main/docs/user-guide/features/fine_grained_activation_offloading.mdx#tuning-parameters.
     """
 
     activation_offload_fraction: float = 1.0
     """Fraction of eligible activation offload groups to offload across configured modules.
     For details, see:
-    https://github.com/NVIDIA/Megatron-LM/blob/main/docs/user-guide/features/fine_grained_activation_offloading.md#activation-offload-fraction.
+    https://github.com/NVIDIA/Megatron-LM/blob/main/docs/user-guide/features/fine_grained_activation_offloading.mdx#activation-offload-fraction.
     """
 
     moe_paged_stash: bool = False

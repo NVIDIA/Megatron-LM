@@ -4,7 +4,7 @@
     "commentTypes": ["logic", "syntax", "style"],
     "instructions": "Only comment if the PR description is unchanged from the default template, if a docstring is missing, if there is a typo, or if there is an important or critical bug.",
     "ignoreKeywords": "rename\nlinter\nprettier\ngreptile-ignor",
-    "ignorePatterns": "greptile.json\ntesting/**/*.py\n*.md\n*.txt\n*.json",
+    "ignorePatterns": "greptile.json\ntesting/**/*.py\n*.md\n*.mdx\n*.txt\n*.json",
     "patternRepositories": ["NVIDIA/Megatron-LM"],
     "shouldUpdateDescription": false,
     "disabledLabels": ["docs"],

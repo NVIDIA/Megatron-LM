@@ -1924,7 +1924,7 @@ def _add_transformer_engine_args(parser):
     # TE precision config file
     group.add_argument('--te-precision-config-file', default=None,
                        help='Configuration file to select per-module precision overrides. '
-                       'See TransformerEngineMixedPrecision.md')
+                       'See TransformerEngineMixedPrecision.mdx')
     return parser
 
 def _add_inference_args(parser):

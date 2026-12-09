@@ -147,7 +147,7 @@ def test_invalid_config_is_rejected(tmp_path, document):
     [
         ([], "dgx_h100", [], []),
         (["megatron/core/foobar/x.py"], "dgx_h100", [], []),
-        (["megatron/core/other.py", "docs/a.md"], "dgx_h100", [], []),
+        (["megatron/core/other.py", "docs/a.mdx"], "dgx_h100", [], []),
         (
             ["megatron/core/foo/x.py"],
             "dgx_h100",

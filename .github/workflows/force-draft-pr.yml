@@ -48,16 +48,21 @@ jobs:
           gh pr ready --undo "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
 
       - name: Explain the draft review flow
+        shell: bash
         if: ${{ !cancelled() && github.event.action == 'opened' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          marker='<!-- megatron-lm-draft-review -->'
           if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
-            existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
-              --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- megatron-lm-draft-review -->"))) | .id')
+            existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" |
+              jq -r --arg marker "$marker" '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith($marker))) | .id')
             if [[ -n "$existing" ]]; then exit 0; fi
           fi
-          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file .github/autobot/draft-review.md
+          body="$RUNNER_TEMP/draft-review-body"
+          printf '%s\n' "$marker" > "$body"
+          cat .github/autobot/draft-review.mdx >> "$body"
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$body"
 
       - name: Explain why the PR returned to draft
         if: github.event.action == 'ready_for_review' && steps.gate.outputs.decision == 'draft'

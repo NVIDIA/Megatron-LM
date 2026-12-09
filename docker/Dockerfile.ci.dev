@@ -331,7 +331,7 @@ EOF
 
 # Install the local project after expensive dependency builds so README-only
 # changes do not invalidate those layers.
-COPY README.md /workspace/
+COPY README.mdx /workspace/
 RUN uv pip install --no-build-isolation --no-deps -e /workspace
 
 COPY assets/ /opt/data/

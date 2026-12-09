@@ -115,7 +115,7 @@ For combining queued changes into one validation PR, use
 
 | Changed paths / nature of change | Label to attach |
 |----------------------------------|-----------------|
-| Docs only (`docs/`, `*.md`, docstrings) | _(none)_ |
+| Docs only (`docs/`, `*.md`, `*.mdx`, docstrings) | _(none)_ |
 | CI/tooling only (`.github/`, `tools/`, `Makefile`) | _(none)_ |
 | Touches MBridge integration | add `Run MBridge tests` |
 | Could affect NeMo RL's Megatron integration | add `Run NeMoRL tests` |
@@ -125,7 +125,7 @@ For combining queued changes into one validation PR, use
 ## Triggering Internal CI
 
 Use `tools/trigger_internal_ci.py` after the internal GitLab remote and
-`GITLAB_TOKEN` are configured; see @tools/trigger_internal_ci.md for setup
+`GITLAB_TOKEN` are configured; see @tools/trigger_internal_ci.mdx for setup
 details. First run a dry run and verify the destination ref:
 
 ```bash

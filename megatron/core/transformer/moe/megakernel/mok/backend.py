@@ -86,7 +86,7 @@ class MoKMegakernel(MegakernelBackend):
             raise ImportError(
                 "moe_megakernel_backend='mok' requires the MCore integration fork of "
                 "mixture-of-kittens; see the MOK installation instructions in "
-                "megatron/core/transformer/moe/README.md"
+                "megatron/core/transformer/moe/README.mdx"
             ) from exc
 
         if not config.gradient_accumulation_fusion:

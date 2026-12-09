@@ -38,7 +38,7 @@ metadata:
   divergent record is in hand.**
 
 This skill documents a method, not a shipped feature — expect to supply the
-tracer rather than find one. `references/tracing-setup.md` §1 covers that first.
+tracer rather than find one. `references/tracing-setup.mdx` §1 covers that first.
 
 ## What "first" means
 
@@ -76,7 +76,7 @@ that happens to be in the subset.** When you scope by rank to control cost, a
 Not the subject of this skill, but skipping them wastes a week:
 
 1. Is the suspect operation already a **known unsupported case** in
-   `docs/developer/determinism/op-catalog.md`? Then it is a documented gap, not
+   `docs/developer/determinism/op-catalog.mdx`? Then it is a documented gap, not
    a bug to trace.
 2. Are the two runs genuinely comparable — same seed, data order, global batch,
    parallelism layout, image? And compare full-precision serialized metrics, not
@@ -135,7 +135,7 @@ Two rules carry the rest:
 
 Carry `shape`/`dtype`/`numel` alongside the digest — that is what separates an
 all-zero tensor from the empty-tensor sentinel. The reasoning, the benchmarks,
-and the one case for a custom digest: `references/tracing-setup.md` §3.
+and the one case for a custom digest: `references/tracing-setup.mdx` §3.
 
 ## Workflow
 
@@ -198,14 +198,14 @@ Practical rules:
   watchdog does not fire on the instrumented iterations.
 - The op layer is **incompatible with CUDA-graph capture**. Disable graphs.
 
-`references/tracing-setup.md` covers where the tracer lives, the call-site
+`references/tracing-setup.mdx` covers where the tracer lives, the call-site
 lifecycle, cost controls, read-only-container injection, and writing a rung-3
 probe.
 
 ### 3. Read the first divergence correctly
 
 Three failure modes turn a correct trace into a wrong conclusion. Full versions
-in `references/reading-traces.md`:
+in `references/reading-traces.mdx`:
 
 - **One hop later.** Kernels that bypass the torch dispatcher (TE GEMM and fused
   attention, Triton/FLA, DeepEP/HybridEP dispatch) are invisible to the op
@@ -228,7 +228,7 @@ output dtype, layout, operand dtype, accumulate flag, fused vs unfused path.
 The break lives in one cell. Every cell should come from records already in your
 streams — no new hypothesis, no new job. Only when the table points below the
 dispatcher do you climb to rung 4 and name the kernel.
-`references/reading-traces.md` has a worked discriminator table.
+`references/reading-traces.mdx` has a worked discriminator table.
 
 ### 5. Prove the fix, then report
 
@@ -317,12 +317,12 @@ Each of these has cost real days.
 
 ## References
 
-- `references/tracing-setup.md` — where the tracer lives, the call-site
+- `references/tracing-setup.mdx` — where the tracer lives, the call-site
   lifecycle, env knobs, cost controls, read-only-container injection, writing a
   rung-3 probe.
-- `references/reading-traces.md` — anatomy of a divergence record, blind spots
+- `references/reading-traces.mdx` — anatomy of a divergence record, blind spots
   and the one-hop rule, known probe artifacts, fingerprint semantics.
-- `docs/developer/determinism/op-catalog.md` — the known-unsupported list, for
+- `docs/developer/determinism/op-catalog.mdx` — the known-unsupported list, for
   the pre-trace check only.
 
 ## Related skills

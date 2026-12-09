@@ -1419,7 +1419,7 @@ def get_megatron_optimizer(
 
     # Compatibility boundary. get_megatron_optimizer is the edge of megatron/core for optimizer
     # construction, so the global-state fallback lives here and nowhere deeper: every helper below
-    # receives an explicit collection. See docs/developer/parallel-state-deprecation.md.
+    # receives an explicit collection. See docs/developer/parallel-state-deprecation.mdx.
     if pg_collection is None:
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 

@@ -155,7 +155,7 @@ class ConversionDocumentationTests(unittest.TestCase):
 
     def test_gpu_example_uses_one_worker_distributed_launcher(self):
         """The documented worker must receive the single-process distributed environment."""
-        blocks = re.findall(r"```bash\n(.*?)```", (FRAMEWORK / "README.md").read_text(), re.DOTALL)
+        blocks = re.findall(r"```bash\n(.*?)```", (FRAMEWORK / "README.mdx").read_text(), re.DOTALL)
         examples = [block for block in blocks if "run_conversion.py roundtrip" in block]
         self.assertEqual(len(examples), 1)
         command = shlex.split(examples[0].replace("\\\n", " "))

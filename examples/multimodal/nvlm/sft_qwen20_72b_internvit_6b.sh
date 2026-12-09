@@ -30,7 +30,7 @@ LOGS_DIR="${OUTPUT}/logs"
 TENSORBOARD_DIR="${OUTPUT}/tensorboard"
 
 # From pretraining. The pretraining checkpoint must be manually split to 4 pipeline parallel stages.
-# Please refer to README.md and run examples/multimodal/nvlm/pp_checkpoint_converter.py.
+# Please refer to README.mdx and run examples/multimodal/nvlm/pp_checkpoint_converter.py.
 LOAD_NAME="mcore-qwen20-72b-internvit-pp4"
 
 CHECKPOINT_DIR="${WORKSPACE}/output/${LOAD_NAME}/checkpoints"

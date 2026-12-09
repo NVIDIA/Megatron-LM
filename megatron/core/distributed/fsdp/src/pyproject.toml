@@ -12,7 +12,7 @@ include = ["megatron_fsdp", "megatron_fsdp.*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "megatron_fsdp.package_info.__version__" }
-readme = { file = "README.md", content-type = "text/markdown" }
+readme = { file = "README.mdx", content-type = "text/markdown" }
 
 [project]
 name = "megatron-fsdp"

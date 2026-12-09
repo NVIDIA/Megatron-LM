@@ -596,7 +596,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
 
 # (parameter, gradient, optimizer) placements for a single mesh axis, per sharding
-# strategy, following the table in src/docs/mfsdp_design.md#sharding-strategies. Each
+# strategy, following the table in src/docs/mfsdp_design.mdx#sharding-strategies. Each
 # ZeRO level shards one more buffer than the last.
 #
 # Gradients are never replicated: an axis either still holds an unreduced contribution

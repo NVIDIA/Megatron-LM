@@ -296,7 +296,7 @@ SKIP_REGEX='^(pyproject\.toml|uv\.lock|docker/Dockerfile\.ci\.dev|\.github/CODEO
 
 FINDINGS=0
 for f in $(git diff --name-only "$DEV_REF"..HEAD \
-            -- '*.py' '*.md' '*.yaml' '*.yml' '*.toml' \
+            -- '*.py' '*.md' '*.mdx' '*.yaml' '*.yml' '*.toml' \
                '*.sh' '*.cpp' '*.cu' '*.h' \
             | sort -u); do
   [[ "$f" =~ $SKIP_REGEX ]] && continue

@@ -1737,7 +1737,7 @@ class StragglerDetector:
     the class instance or can be used like a python context.
     After collection, a report() method is available to display
     the collected metrics. It is only supported if CUDA is
-    available. megatron/core/README_STRAGGLER.md for more info
+    available. megatron/core/README_STRAGGLER.mdx for more info
 
     Note:
         The instance and class attributes mentioned below are all

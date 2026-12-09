@@ -27,8 +27,8 @@ rubric, so loading the other adds nothing but noise:
 
 | `REVIEW DEPTH` | Comment trigger | Read |
 | -------------- | --------------- | ---- |
-| `light` | `/review` | `skills/pr-review/references/light.md` |
-| `strict` | `/review mode=strict` | `skills/pr-review/references/strict.md` |
+| `light` | `/review` | `skills/pr-review/references/light.mdx` |
+| `strict` | `/review mode=strict` | `skills/pr-review/references/strict.mdx` |
 
 ## Mandatory workflow — never skip or reorder
 
@@ -41,7 +41,7 @@ rubric, so loading the other adds nothing but noise:
    `mcore-onboard-gb200-1node-tests`, …).
 3. Read those `SKILL.md` files with the Read tool.
 4. Read the depth reference from the table above.
-5. For Python changes, read the local [style-guide.md](../../style-guide.md)
+5. For Python changes, read the local [style-guide.mdx](../../style-guide.mdx)
    with the Read tool. Do not load the entire Google Python Style Guide by
    default. Consult relevant sections as needed; read it in full when performing
    a comprehensive style audit.

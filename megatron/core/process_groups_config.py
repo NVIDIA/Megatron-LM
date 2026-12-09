@@ -13,7 +13,7 @@ import torch
 from megatron.core import parallel_state
 
 # The fallbacks first warn in Megatron Core 0.21, so the N+2 policy in
-# docs/api-backwards-compatibility-check.md removes them in 0.23.
+# docs/api-backwards-compatibility-check.mdx removes them in 0.23.
 _FALLBACK_DEPRECATED_IN = "0.21"
 _FALLBACK_REMOVED_IN = "0.23"
 
@@ -54,7 +54,7 @@ def warn_global_process_group_fallback(owner: str, argument: str = "pg_collectio
     Callers that omit ``argument`` keep the previous behavior during the deprecation period: the
     caller resolves the groups from ``megatron.core.parallel_state``. That global grid belongs to
     a single model, so the fallback is deprecated and ``argument`` becomes required once the
-    fallback is removed (see the N+2 policy in docs/api-backwards-compatibility-check.md).
+    fallback is removed (see the N+2 policy in docs/api-backwards-compatibility-check.mdx).
 
     Args:
         owner: Name of the class or function whose caller omitted ``argument``.
@@ -315,7 +315,7 @@ class ProcessGroupCollection:
 
             New model components should accept a ``ProcessGroupCollection`` from their caller.
             Keep this shim at bootstrap boundaries or in explicitly commented migration
-            fallbacks for existing callers. See ``docs/developer/parallel-state-deprecation.md``.
+            fallbacks for existing callers. See ``docs/developer/parallel-state-deprecation.mdx``.
 
         Args:
             required_pgs (List[str], optional): List of process group names to initialize.

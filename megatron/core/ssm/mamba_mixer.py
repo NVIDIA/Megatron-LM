@@ -1873,7 +1873,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         )
 
         # GTP load-side inverse of the save-time all-gather (see
-        # docs/api-guide/core/generalized_tensor_parallel.md §3.3, in_proj
+        # docs/api-guide/core/generalized_tensor_parallel.mdx §3.3, in_proj
         # note): the checkpoint stores the FULL TP-local in_proj.weight (pad stripped) under the
         # 5 split keys [z|x|B|C|dt], so the default merge_fn cats them back to ``in_proj_dim``
         # rows with no padding. To reload into the live GTP param we must mirror init
