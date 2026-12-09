@@ -390,6 +390,9 @@ def serialize_multimodal_data(multi_modal_data: Any) -> Optional[Dict[str, Any]]
 
     ``"expandable_token_ids"`` optionally lists the compact media token IDs the engine
     expands, which the client collapses when hashing the prompt for routing.
+    ``"media_spans"`` optionally lists the prompt's ``(offset, length)`` media runs: expanded runs
+    for an exact prefix, then length-1 compact placeholders. The engine expands only those
+    placeholders and leaves any other media-token ID as text.
     """
     if multi_modal_data is None:
         return None
@@ -406,6 +409,7 @@ def serialize_multimodal_data(multi_modal_data: Any) -> Optional[Dict[str, Any]]
         "video",
         "media_tokens_preexpanded",
         "expandable_token_ids",
+        "media_spans",
     }
     if "media_hash_keychain" in unsupported:
         raise ValueError(
@@ -443,6 +447,8 @@ def serialize_multimodal_data(multi_modal_data: Any) -> Optional[Dict[str, Any]]
                 f"got {expandable_token_ids!r}."
             )
         metadata["expandable_token_ids"] = sorted(expandable_token_ids)
+    if multi_modal_data.get("media_spans") is not None:
+        metadata["media_spans"] = validate_media_spans(multi_modal_data["media_spans"])
 
     # Serialize.
     raw_items = _normalize_raw_media_items(modality_data)
@@ -549,6 +555,7 @@ def resolve_multimodal_data_for_engine(
         "video",
         "media_hash_keychain",
         "media_tokens_preexpanded",
+        "media_spans",
     }
     if unsupported:
         raise NotImplementedError(
@@ -570,6 +577,8 @@ def resolve_multimodal_data_for_engine(
             f"got {type(media_tokens_preexpanded)}."
         )
     metadata = {"media_tokens_preexpanded": True} if media_tokens_preexpanded else {}
+    if multi_modal_data.get("media_spans") is not None:
+        metadata["media_spans"] = multi_modal_data["media_spans"]
     media_hash_keychain = multi_modal_data.get("media_hash_keychain")
     if media_hash_keychain is not None:
         if (
@@ -1898,6 +1907,48 @@ PREFIX_EOS_TOKEN_ID_FIELD = "eos_token_id"
 PREFIX_EXPANDED_TOKEN_COUNT_FIELD = "_prefix_expanded_token_count"
 PREFIX_MEDIA_COUNT_FIELD = "_prefix_media_count"
 
+
+def validate_media_spans(spans: Any, num_tokens: Optional[int] = None) -> List[Tuple[int, int]]:
+    """Return ``(offset, length)`` media spans, checked sorted and disjoint (and in range if given)."""
+    if not isinstance(spans, (list, tuple)):
+        raise ValueError("Media spans must be a list of (offset, length) pairs.")
+    validated = []
+    end = 0
+    for span in spans:
+        if (
+            not isinstance(span, (list, tuple))
+            or len(span) != 2
+            or any(type(value) is not int for value in span)
+        ):
+            raise ValueError(f"Invalid media span {span!r}: expected (offset, length) integers.")
+        offset, length = span
+        if offset < end or length <= 0 or (num_tokens is not None and offset + length > num_tokens):
+            raise ValueError(f"Invalid media span {span!r} for a {num_tokens}-token prompt.")
+        validated.append((offset, length))
+        end = offset + length
+    return validated
+
+
+def media_spans_from_mask(mask: torch.Tensor) -> List[Tuple[int, int]]:
+    """Return the ``(offset, length)`` runs of embedding positions in a token-level media mask."""
+    media = (mask >= 0).to(torch.int8)
+    edges = torch.diff(media, prepend=media.new_zeros(1), append=media.new_zeros(1))
+    starts = (edges == 1).nonzero().flatten()
+    ends = (edges == -1).nonzero().flatten()
+    return [tuple(span) for span in torch.stack((starts, ends - starts), dim=1).tolist()]
+
+
+def media_mask_from_spans(
+    spans: Sequence[Tuple[int, int]], num_tokens: int, device: Optional[torch.device] = None
+) -> torch.Tensor:
+    """Build the token-level media mask (-1 text, 0.. embedding index) from validated spans."""
+    mask = torch.full((num_tokens,), -1, dtype=torch.int64)
+    if spans:
+        positions = torch.cat([torch.arange(offset, offset + length) for offset, length in spans])
+        mask[positions] = torch.arange(positions.numel())
+    return mask.to(device)
+
+
 # Reserved field a RequestPromptPreparer writes, as ``ResumedGeneration.to_wire()``,
 # to resume a generation at admission; the engine pops it before the request keeps its params.
 RESUMED_GENERATION_FIELD = "_resumed_generation"
@@ -2127,6 +2178,8 @@ class DynamicVLMInferenceRequest(DynamicInferenceRequest, VLMInferenceRequest):
     video_fps: Optional[List[float]] = None
     media_tokens_preexpanded: bool = False
     media_block_hash_index: Optional[Dict[int, str]] = None
+    media_spans: Optional[List[Tuple[int, int]]] = None
+    """``(offset, length)`` runs of media embeddings in the prompt, set on the finished reply."""
     media_hash_keychain: Optional[Tuple[str, ...]] = None
     """Per-item media hashes before preprocessing; the key of the vision embedding cache."""
     deferred_image_embedding_count: Optional[int] = None

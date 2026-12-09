@@ -27,6 +27,7 @@ from megatron.core.inference.inference_request import (
     PREFIX_MEDIA_COUNT_FIELD,
     PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
     prepare_multimodal_data,
+    validate_media_spans,
 )
 from megatron.core.inference.media_preprocessing import get_media_token_ids, resolve_media_token_id
 from megatron.core.inference.utils import model_eos_token_ids
@@ -62,6 +63,8 @@ from .common import (
 logger = logging.getLogger(__name__)
 
 # pylint: disable=line-too-long
+
+_MEDIA_SPANS_MESSAGE_FIELD = "prompt_media_spans"
 
 _TOKEN_ID_FIELDS_TO_REDACT = {
     "prompt_tokens",
@@ -740,7 +743,10 @@ def _coerce_to_token_id_list(result):
 def _tokenize_with_media_slots(
     media_message_str: str, media_slots, chat_tok, multimodal_prompt_config: MultimodalPromptConfig
 ):
-    """Tokenize and convert media text placeholders into model media token IDs."""
+    """Tokenize and convert media text placeholders into model media token IDs.
+
+    Returns the tokens and the position of each media token inserted for a media slot.
+    """
     # Identify the positions of all media slot markers in the rendered content message.
     positioned_slots = []
     for sentinel, modality, _message_index in media_slots:
@@ -749,9 +755,10 @@ def _tokenize_with_media_slots(
         positioned_slots.append((media_message_str.index(sentinel), sentinel, modality))
 
     # Trace through the rendered prompt string and replace media slot markers with
-    # media token ID's defined by the model. Track positions for prefix block hashing.
+    # media token ID's defined by the model. Record where each media token lands.
     # "__MCORE_MEDIA_SLOT_<INDEX>__" -> f"{spec.model_token}"
     prompt_tokens = []
+    media_placeholder_positions = []
     cursor = 0
     for position, sentinel, modality in sorted(positioned_slots):
         prompt_tokens.extend(
@@ -769,6 +776,7 @@ def _tokenize_with_media_slots(
             _coerce_to_token_id_list(chat_tok(spec.prefix, add_special_tokens=False))
         )
         # Add the media token ID, e.g. <image>.
+        media_placeholder_positions.append(len(prompt_tokens))
         prompt_tokens.append(int(resolved_id))
         # Add the media suffix, e.g. </img>.
         prompt_tokens.extend(
@@ -780,7 +788,7 @@ def _tokenize_with_media_slots(
     prompt_tokens.extend(
         _coerce_to_token_id_list(chat_tok(media_message_str[cursor:], add_special_tokens=False))
     )
-    return prompt_tokens
+    return prompt_tokens, media_placeholder_positions
 
 
 def _tokenize_chat_template_sync(
@@ -804,6 +812,8 @@ def _tokenize_chat_template_sync(
     One hop to the executor also means one thread touches the tokenizer for the
     whole request. HF tokenizers are not thread-safe, and this runs on the
     executor's private copy.
+
+    Returns the token IDs and the position of each media token inserted for a media slot.
     """
     # Tokenize the message with a chat template.
     rendered = chat_tok.apply_chat_template(
@@ -817,10 +827,11 @@ def _tokenize_chat_template_sync(
         **chat_template_kwargs,
     )
 
+    media_placeholder_positions = []
     if media_slots:
         if not isinstance(rendered, str):
             raise TypeError("Multimodal chat template rendering must return a string.")
-        prompt_tokens = _tokenize_with_media_slots(
+        prompt_tokens, media_placeholder_positions = _tokenize_with_media_slots(
             rendered, media_slots, chat_tok, multimodal_prompt_config
         )
     else:
@@ -831,7 +842,7 @@ def _tokenize_chat_template_sync(
         isinstance(i, int) and not isinstance(i, bool) for i in prompt_tokens
     ):
         raise TypeError(f"Tokenized output should be a list[int], got {prompt_tokens}.")
-    return prompt_tokens
+    return prompt_tokens, media_placeholder_positions
 
 
 def apply_parsers(
@@ -910,7 +921,10 @@ class _TemplateRenderer:
         self.chat_template_kwargs = chat_template_kwargs
 
     async def tokenize(self, messages, media_slots, *, add_generation_prompt):
-        """Render and tokenize `messages` on the executor; media slots are lowered to model tokens."""
+        """Render and tokenize `messages` on the executor; media slots are lowered to model tokens.
+
+        Returns the token IDs and the position of each media token inserted for a media slot.
+        """
         render = partial(
             _tokenize_chat_template_sync,
             self.tokenizer,
@@ -972,16 +986,31 @@ def _eos_token_ids(tokenizer):
     return eos_token_ids
 
 
+def _compact_media_spans(media_placeholder_positions, tail_start, shift):
+    """
+    Length-1 spans for the placeholders at or after ``tail_start``, moved by ``shift``.
+    Compact placeholders require media expansion in the engine prior to multimodal
+    embedding injection, and tail_start filters down to the suffix when prefix stitching.
+    """
+    return [
+        [position + shift, 1] for position in media_placeholder_positions if position >= tail_start
+    ]
+
+
 async def _stitch_previous_turn(
     renderer,
     tokenizer,
     prefix_source,
     prompt_tokens,
+    media_placeholder_positions,
     offload_params,
     template_messages,
     media_slots,
 ):
-    """Replace the re-rendered previous turn with its exact tokens, here or via the engine."""
+    """Replace the re-rendered previous turn with its exact tokens, here or via the engine.
+
+    Also returns the media spans of the stitched prompt, or None if they are unknown.
+    """
     last_idx = prefix_source.last_assistant_idx
     last_message = prefix_source.last_assistant_message
     messages_to_last_assistant = template_messages[: last_idx + 1]
@@ -1007,7 +1036,7 @@ async def _stitch_previous_turn(
         "are altered between generations."
     )
     # The templated tokenization of just the previous generation.
-    retokenized_prefix = await renderer.tokenize(
+    retokenized_prefix, _ = await renderer.tokenize(
         messages_to_last_assistant, previous_media_slots, add_generation_prompt=False
     )
 
@@ -1022,38 +1051,59 @@ async def _stitch_previous_turn(
             # media-expanded prompt, i.e. one media token per embedding. The engine will
             # only pre-process and expand the newly added suffix tokens from this turn.
             offload_params[PREFIX_MEDIA_COUNT_FIELD] = len(previous_media_slots)
-        return prompt_tokens, offload_params
+        return prompt_tokens, offload_params, None
 
     # Stitch previously-tokenized (media-expanded) prefix with newly-tokenized suffix
     # based on the EOS boundaries of the re-tokenized prefix.
     previous_turn_token_ids = (
         last_message["prompt_token_ids"] + last_message["generation_token_ids"]
     )
+    rendered_length = len(prompt_tokens)
     prompt_tokens = _replace_prefix_tokens(
         eos_token_ids, previous_turn_token_ids, retokenized_prefix, prompt_tokens
+    )
+    stitched_length = len(prompt_tokens)
+    suffix_length = stitched_length - len(previous_turn_token_ids)
+    shift = stitched_length - rendered_length
+    # Shift suffix media spans by the change in prefix length after stitching.
+    media_spans = _compact_media_spans(
+        media_placeholder_positions, rendered_length - suffix_length, shift
     )
     if previous_media_slots:
         # The previous turn is already expanded; the engine only expands the media tokens after it.
         offload_params = _expanded_prefix_stitching_metadata(
             len(previous_media_slots), len(previous_turn_token_ids)
         )
-    return prompt_tokens, offload_params
+        prefix_media_spans = last_message.get(_MEDIA_SPANS_MESSAGE_FIELD)
+        if prefix_media_spans is None:
+            media_spans = None
+        else:
+            validated = validate_media_spans(prefix_media_spans, len(previous_turn_token_ids))
+            # Stitch the previous turn's tokenized media spans with the suffix media spans.
+            media_spans = [list(span) for span in validated] + media_spans
+    return prompt_tokens, offload_params, media_spans
 
 
 async def _render_prompt(
     renderer, tokenizer, template_messages, media_slots, prefix_source, offload_params
 ):
-    """Tokenize the conversation; when a previous-turn source exists, stitch its exact tokens in."""
-    prompt_tokens = await renderer.tokenize(
+    """Tokenize the conversation; when a previous-turn source exists, stitch its exact tokens in.
+
+    Also returns the ``[offset, length]`` media spans of the prompt, or None if they are unknown.
+    """
+    rendered_tokens, media_placeholder_positions = await renderer.tokenize(
         template_messages, media_slots, add_generation_prompt=True
     )
     if prefix_source.mode is _PrefixMode.NONE:
-        return prompt_tokens, offload_params
+        # New or re-tokenized media positions, convert them into (offset, length) spans.
+        media_spans = _compact_media_spans(media_placeholder_positions, 0, 0)
+        return rendered_tokens, offload_params, media_spans
     return await _stitch_previous_turn(
         renderer,
         tokenizer,
         prefix_source,
-        prompt_tokens,
+        rendered_tokens,
+        media_placeholder_positions,
         offload_params,
         template_messages,
         media_slots,
@@ -1068,19 +1118,25 @@ def _tokenize_without_template(tokenizer, messages, media_slots):
     return tokenizer.tokenize("\n".join([message["content"] for message in messages]))
 
 
-def _apply_bos_policy(prompt_tokens, tokenizer, add_BOS, offload_params):
-    """Strip leading BOS tokens and re-add one if requested, keeping the expanded-prefix count."""
+def _apply_bos_policy(prompt_tokens, tokenizer, add_BOS, offload_params, media_spans):
+    """Strip leading BOS tokens and re-add one if requested, keeping the prefix count and spans."""
     if getattr(tokenizer, "bos", None) is None:
         return prompt_tokens
     length_before = len(prompt_tokens)
     start_idx = 0
+    # Skip initial BOS tokens.
     while start_idx < len(prompt_tokens) and prompt_tokens[start_idx] == tokenizer.bos:
         start_idx += 1
     prompt_tokens = prompt_tokens[start_idx:]
     if add_BOS:
+        # Add a single tokenizer BOS token.
         prompt_tokens = [tokenizer.bos] + prompt_tokens
+    shift = len(prompt_tokens) - length_before
     if offload_params and PREFIX_EXPANDED_TOKEN_COUNT_FIELD in offload_params:
-        offload_params[PREFIX_EXPANDED_TOKEN_COUNT_FIELD] += len(prompt_tokens) - length_before
+        offload_params[PREFIX_EXPANDED_TOKEN_COUNT_FIELD] += shift
+    for span in media_spans or ():
+        # Also shift the media spans by the BOS adjustment.
+        span[0] += shift
     return prompt_tokens
 
 
@@ -1270,6 +1326,9 @@ def format_chat_response(
             message["prompt_token_ids"] = result["prompt_tokens"]
             message["generation_token_ids"] = result["generated_tokens"]
             message["generation_log_probs"] = result.get("generated_log_probs", [])
+            if result.get("media_spans"):
+                # Store the media spans for future turns.
+                message[_MEDIA_SPANS_MESSAGE_FIELD] = result["media_spans"]
         if options.return_raw_text and not payload_offloaded:
             message["raw_text"] = tokenizer.detokenize(result["prompt_tokens"]) + text_output
 
@@ -1449,8 +1508,9 @@ try:
             options.chat_template_kwargs,
         )
         try:
+            media_spans = None
             if _has_chat_template(chat_tok, options.chat_template_kwargs):
-                prompt_tokens, offload_params = await _render_prompt(
+                prompt_tokens, offload_params, media_spans = await _render_prompt(
                     renderer,
                     tokenizer,
                     template_messages,
@@ -1479,8 +1539,9 @@ try:
             n = extras["n"]  # Number of choices to generate
             if n < 1:
                 return Response("'n' must be at least 1", status=400)
+            # Cleanup BOS tokens.
             prompt_tokens = _apply_bos_policy(
-                prompt_tokens, tokenizer, sampling_params.add_BOS, offload_params
+                prompt_tokens, tokenizer, sampling_params.add_BOS, offload_params, media_spans
             )
         except (ValueError, TypeError) as e:
             return Response(f"Invalid sampling parameter: {e}", status=400)
@@ -1489,6 +1550,8 @@ try:
         # Hash and serialize shared media once before fanning one prompt out to n independently
         # sampled choices; coordinator affinity keeps equivalent requests on the engine that owns
         # the cached vision embedding.
+        if multi_modal_data is not None and media_spans is not None:
+            multi_modal_data["media_spans"] = media_spans
         prepared_multimodal_data = prepare_multimodal_data(multi_modal_data)
         if options.stream:
             return _streaming_response(

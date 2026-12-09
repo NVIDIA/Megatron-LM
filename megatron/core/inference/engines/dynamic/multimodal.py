@@ -2,7 +2,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
@@ -14,8 +14,10 @@ from megatron.core.inference.inference_request import (
     PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
     DynamicVLMInferenceRequest,
     compute_media_hash_keychain,
+    media_mask_from_spans,
     salt_media_keychain_with_properties,
     split_packed_media_items,
+    validate_media_spans,
 )
 from megatron.core.inference.media_preprocessing import resolve_media_token_id
 from megatron.core.inference.sampling_params import SamplingParams
@@ -25,6 +27,10 @@ from .requests import _weight_scoped_salt
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+# Temporary placeholder token representing non-standard / non-spanned media tokens.
+# Will be replaced with the literal media token after expansion. MUST BE NEGATIVE.
+_HIDDEN_MEDIA_TOKEN = -2
 
 _MULTIMODAL_STITCHING_FIELDS = {
     PREFIX_EXPANDED_TOKEN_COUNT_FIELD: (
@@ -72,10 +78,23 @@ def _take_expanded_prefix_stitching_metadata(offload_params):
 
 
 def _prepend_expanded_multimodal_prefix(
-    prefix_tokens, suffix_tokens, suffix_mask, inference_wrapper, modality
+    prefix_tokens, suffix_tokens, suffix_mask, inference_wrapper, modality, prefix_media_spans=None
 ):
-    """Prepend exact prior model tokens to an expanded current-turn suffix."""
-    prefix_mask = inference_wrapper.build_preexpanded_media_token_mask(prefix_tokens, modality)
+    """Prepend exact prior model tokens and media token mask to an expanded current-turn suffix."""
+    if prefix_media_spans is None:
+        # Build a default media token mask based on the wrapper definition, which generally assumes
+        # that all media tokens are authentic placeholders for embeddings.
+        prefix_mask = inference_wrapper.build_preexpanded_media_token_mask(prefix_tokens, modality)
+    else:
+        # Derive the media token mask based on the offsets and spans provided by the endpoint,
+        # which integrates over turns and only marks non-generated media tokens as placeholders.
+        prefix_mask = media_mask_from_spans(
+            prefix_media_spans, len(prefix_tokens), device=prefix_tokens.device
+        )
+        # Validate the media spans since they come decoupled from the prefix tokens.
+        media_token_id = inference_wrapper.get_preexpanded_media_token_id(modality)
+        if not bool((prefix_tokens[prefix_mask >= 0] == int(media_token_id)).all()):
+            raise ValueError("Prefix media spans do not cover media tokens.")
 
     # Offset suffix mask positions so we inject the suffix embeddings correctly.
     # For example: [ -1 0 1 2 -1 ] is the prefix mask, then the suffix mask
@@ -87,6 +106,37 @@ def _prepend_expanded_multimodal_prefix(
     suffix_mask[suffix_media_positions] += prefix_embedding_count
 
     return torch.cat((prefix_tokens, suffix_tokens)), torch.cat((prefix_mask, suffix_mask))
+
+
+def _split_media_spans(media_spans, prefix_length, num_tokens):
+    """Split prompt-wide spans into the prefix's expanded spans and the suffix's placeholder positions.
+
+    Spans before ``prefix_length`` are expanded runs. Spans after it are length-1 compact
+    placeholders, returned as offsets into the suffix.
+    """
+    spans = validate_media_spans(media_spans, num_tokens)
+    prefix_spans = [span for span in spans if span[0] < prefix_length]
+    suffix_spans = spans[len(prefix_spans) :]
+    if prefix_spans and sum(prefix_spans[-1]) > prefix_length:
+        raise ValueError(f"Media span {prefix_spans[-1]} crosses the prefix end {prefix_length}.")
+    if any(length != 1 for _, length in suffix_spans):
+        raise ValueError("Media spans after the expanded prefix must be single placeholders.")
+    return prefix_spans, [offset - prefix_length for offset, _ in suffix_spans]
+
+
+def _hide_non_placeholder_media_tokens(tokens, placeholder_positions, media_token_id):
+    """
+    Return ``tokens`` with every media-token ID outside ``placeholder_positions`` replaced
+    with a dummy _HIDDEN_MEDIA_TOKEN to avoid multimodal expansion and injection, and
+    hides engine multimodal filtering mechanics from the model or inference wrapper.
+    Only the media tokens associated with placeholder spans represent media items.
+    """
+    positions = torch.tensor(placeholder_positions, dtype=torch.int64, device=tokens.device)
+    if not bool((tokens[positions] == media_token_id).all()):
+        raise ValueError("Media spans do not point at compact media tokens.")
+    non_placeholder = tokens == media_token_id
+    non_placeholder[positions] = False
+    return tokens.masked_fill(non_placeholder, _HIDDEN_MEDIA_TOKEN)
 
 
 def _slice_suffix_media_metadata(
@@ -615,6 +665,7 @@ class MultimodalRequestMixin:
         media_tokens_preexpanded: bool = False,
         offload_params: Optional[Dict] = None,
         media_hash_keychain: Optional[Tuple[str, ...]] = None,
+        media_spans: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> DynamicVLMInferenceRequest:
         """Prepare media tokens, run the vision encoder, register per-request
         media data on the context, and return a DynamicVLMInferenceRequest.
@@ -809,8 +860,29 @@ class MultimodalRequestMixin:
                     ]
                     suffix_media_count = suffix_media_metadata["suffix_media_count"]
 
+                expansion_tokens = tokens
+                placeholder_count = None
+                prefix_media_spans = None
+                if media_spans is not None:
+                    prefix_length = 0 if prefix_tokens is None else len(prefix_tokens)
+                    # Split prefix media spans.
+                    prefix_media_spans, placeholder_positions = _split_media_spans(
+                        media_spans, prefix_length, prefix_length + len(tokens)
+                    )
+                    # Hide media tokens that aren't accounted for, e.g. generated,
+                    # from expansion and injection.
+                    expansion_tokens = _hide_non_placeholder_media_tokens(
+                        tokens, placeholder_positions, media_token_id
+                    )
+                    # Number of suffix compact media placeholders to expand.
+                    placeholder_count = len(placeholder_positions)
+
                 if prefix_tokens is not None:
-                    slice_placeholders = int((tokens == media_token_id).sum().item())
+                    slice_placeholders = (
+                        placeholder_count
+                        if placeholder_count is not None
+                        else int((tokens == media_token_id).sum().item())
+                    )
                     if slice_placeholders != suffix_media_count:
                         raise ValueError(
                             f"Expected {suffix_media_count} compact media placeholder(s) after "
@@ -823,7 +895,7 @@ class MultimodalRequestMixin:
                 else:
                     # Expand the suffix (suffix > 0) or entire (suffix = None)
                     # sequence of tokens for multimodal embeddings.
-                    token_list: List[List[int]] = [tokens.tolist()]
+                    token_list: List[List[int]] = [expansion_tokens.tolist()]
                     expansion_kwargs = {
                         "num_tiles": expansion_num_tiles,
                         "imgs_sizes": expansion_imgs_sizes,
@@ -848,7 +920,7 @@ class MultimodalRequestMixin:
                     )
                     # Construct expanded token sequence with model-specific media tokens.
                     expanded_tokens = [
-                        # Map -1 to <media>.
+                        # Map -1 and _HIDDEN_MEDIA_TOKEN to <media>.
                         media_token_id if token < 0 else token
                         for token in expanded_tokens_list[0]
                     ]
@@ -862,7 +934,12 @@ class MultimodalRequestMixin:
                 if prefix_tokens is not None:
                     # Multi-Modal Prefix Stitching
                     tokens, mask_tensor = _prepend_expanded_multimodal_prefix(
-                        prefix_tokens, tokens, mask_tensor, inference_wrapper, modality
+                        prefix_tokens,
+                        tokens,
+                        mask_tensor,
+                        inference_wrapper,
+                        modality,
+                        prefix_media_spans,
                     )
                     expected_embedding_count = int((mask_tensor >= 0).sum().item())
                     media_tokens_preexpanded = True
