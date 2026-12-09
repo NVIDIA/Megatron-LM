@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Literal, Optional, get_args
 import torch
 from torch.optim.optimizer import ParamsT
 
+from megatron.core.fp8_utils import is_grouped_tensor
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.utils import (
     get_emerging_optimizers_version,
@@ -170,8 +171,19 @@ def _is_nonlinear_or_embedding(param):
 
 
 def _is_muon_excluded(param):
-    """True for parameters that should use the scalar optimizer instead of Muon."""
-    return not getattr(param, 'use_muon', True) or _is_nonlinear_or_embedding(param)
+    """True for parameters that should use the scalar optimizer instead of Muon.
+
+    A 3-D parameter is a Muon parameter only when LayerWise manages it: a single grouped
+    ``[E, N, K]`` MoE expert weight, which LayerShardedMuon steps as E matrices. A single
+    grouped bias (a TE ``GroupedTensor`` ``[E, hidden]``) is E vectors, not a matrix.
+    """
+    if not getattr(param, 'use_muon', True):
+        return True
+    if len(param.shape) == 3 and getattr(param, 'is_managed_by_layer_wise_optimizer', False):
+        return False
+    if len(param.shape) == 2 and is_grouped_tensor(param):
+        return True
+    return _is_nonlinear_or_embedding(param)
 
 
 def _get_qkv_split_shapes(model_cfg, split_qkv_per_head: bool = False) -> list[int]:

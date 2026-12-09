@@ -25,7 +25,7 @@ from megatron.core.full_cuda_graph import FullIterationGradCopy
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_single_rank
 
-from ..fp8_utils import is_blockwise_float8tensor, is_mxfp8tensor
+from ..fp8_utils import is_blockwise_float8tensor, is_grouped_tensor, is_mxfp8tensor
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
 from .optimizer import (
     ChainedOptimizer,
@@ -50,15 +50,18 @@ logger = logging.getLogger(__name__)
 def is_managed_by_layer_wise_optimizer(param: torch.nn.Parameter) -> bool:
     """Whether a parameter is managed by :class:`LayerWiseDistributedOptimizer`.
 
-    Returns True for the 2D matrix-like weight parameters that Muon orthogonalizes
-    via Newton-Schulz, and False for parameters routed to Muon's scalar fallback:
-    explicit ``use_muon=False`` exclusions, embeddings, and non-matrix parameters.
+    Returns True for the matrix-like weight parameters that Muon orthogonalizes via
+    Newton-Schulz: 2D weights, and the 3D single grouped MoE expert weight (a TE
+    ``GroupedTensor`` ``[E, N, K]``, one matrix per expert). Returns False for parameters
+    routed to Muon's scalar fallback: explicit ``use_muon=False`` exclusions, embeddings,
+    and non-matrix parameters, among them the single grouped bias (a ``GroupedTensor``
+    ``[E, hidden]``, one vector per expert).
 
     This DDP-buffer ownership rule must match Muon's parameter-group routing.
     """
     if not getattr(param, 'use_muon', True):
         return False
-    if not param.dim() == 2:
+    if param.dim() != (3 if is_grouped_tensor(param) else 2):
         return False
     if getattr(param, 'is_embedding_or_output_parameter', False):
         return False
@@ -356,12 +359,16 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         def _ns_compute_cost(param):
             """Estimate Newton-Schulz compute cost for a parameter.
 
-            Newton-Schulz only runs on matrices, so anything that is not 2D falls
-            back to its element count. For a 2D param the cost is
+            Newton-Schulz only runs on matrices, so anything else falls back to its
+            element count; a 3D param is a single grouped weight of E expert matrices and
+            costs E times one of them. For a 2D param the cost is
             ~ max(M,N) * min(M,N)^2, the dominant term in the orthogonalization;
             GTP-sharded params reconstruct the full post-AllGather shape first
             (GTP always shards along dim 0).
             """
+            if param.dim() == 3:
+                experts, m, n = param.shape
+                return experts * m * n * min(m, n)
             if param.dim() != 2:
                 return param.data.nelement()
             m, n = param.data.shape

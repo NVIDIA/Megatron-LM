@@ -13,6 +13,7 @@ from unittest import mock
 import pytest
 import torch
 
+from megatron.core.optimizer import emerging_optimizers, layer_wise_optimizer
 from megatron.core.optimizer.emerging_optimizers import _is_muon_excluded
 from megatron.core.optimizer.layer_wise_optimizer import (
     LayerWiseDistributedOptimizer,
@@ -63,6 +64,29 @@ class TestLayerwiseParameterRouting:
         param = _make_param(shape, **attrs)
 
         assert is_managed_by_layer_wise_optimizer(param) == (not _is_muon_excluded(param))
+
+    def test_expert_stack_goes_to_muon_only_as_layer_wise_grouped_tensor(self, monkeypatch):
+        """A 3-D param is a stack of Muon matrices only as a TE GroupedTensor (a single
+        grouped expert weight) that LayerWise manages; any other stays scalar."""
+        stack = _make_param((4, 16, 8))
+        assert not is_managed_by_layer_wise_optimizer(stack) and _is_muon_excluded(stack)
+        monkeypatch.setattr(layer_wise_optimizer, "is_grouped_tensor", lambda param: True)
+        assert is_managed_by_layer_wise_optimizer(stack)
+        assert _is_muon_excluded(stack), "Muon without LayerWise must keep it scalar"
+        stack.is_managed_by_layer_wise_optimizer = True
+        assert not _is_muon_excluded(stack)
+        stack.use_muon = False
+        assert _is_muon_excluded(stack)
+
+    def test_grouped_bias_stays_on_the_scalar_optimizer(self, monkeypatch):
+        """A single grouped bias is a TE GroupedTensor [E, hidden]: E bias vectors, not a
+        matrix, so neither LayerWise nor Muon takes it. A plain [E, hidden] matrix they do."""
+        bias = _make_param((4, 16))
+        assert is_managed_by_layer_wise_optimizer(bias) and not _is_muon_excluded(bias)
+        for module in (layer_wise_optimizer, emerging_optimizers):
+            monkeypatch.setattr(module, "is_grouped_tensor", lambda param: True)
+        assert not is_managed_by_layer_wise_optimizer(bias)
+        assert _is_muon_excluded(bias)
 
     def test_tags_excluded_matrix_separately_from_muon_matrix(self):
         model = torch.nn.Module()

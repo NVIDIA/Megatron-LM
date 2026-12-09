@@ -32,6 +32,17 @@ def test_layer_sharded_muon_tp_mode_requirements():
         OptimizerConfig(muon_tp_mode='layer_sharded', **{**ok, 'muon_split_qkv': True}).validate()
 
 
+def test_single_grouped_weight_needs_layer_sharded_under_layer_wise():
+    """LayerWise steps a single grouped [E, N, K] expert weight only with layer_sharded."""
+    ok = dict(optimizer='muon', use_layer_wise_distributed_optimizer=True, muon_split_qkv=False)
+    single = dict(moe_single_grouped_weight=True, virtual_pipeline_model_parallel_size=None)
+    OptimizerConfig(muon_tp_mode='layer_sharded', **ok).validate_model(**single)
+    with pytest.raises(AssertionError, match="layer_sharded"):
+        OptimizerConfig(muon_tp_mode='duplicated', **ok).validate_model(**single)
+    # Without LayerWise the weight is not a Muon parameter, as before.
+    OptimizerConfig(optimizer='muon', muon_tp_mode='duplicated').validate_model(**single)
+
+
 @pytest.mark.parametrize("optimizer", ["adam", "adaptive_muon"])
 def test_factory_rejects_invalid_optimizer_config(optimizer):
     """Standalone Core callers get validation without a training container."""

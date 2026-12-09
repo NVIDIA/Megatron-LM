@@ -9,7 +9,7 @@ import warnings
 from abc import ABC, abstractmethod
 from itertools import chain
 from logging import getLogger
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
 from typing_extensions import override
@@ -39,8 +39,10 @@ except ImportError:
 
 from .. import parallel_state, tensor_parallel
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
-from ..dist_checkpointing.mapping import ShardedStateDict
+from ..dist_checkpointing.dict_utils import nested_values
+from ..dist_checkpointing.mapping import ReplicaId, ShardedStateDict, ShardedTensorFactory
 from ..dist_checkpointing.optimizer import (
+    get_optim_param_to_id_map,
     get_param_id_to_sharded_param_map,
     make_sharded_optimizer_tensor,
     optim_state_to_sharding_state,
@@ -1240,6 +1242,89 @@ def _backfill_gtp_sharded_param_map(
         id_to_sharded_param_map[param_id] = rebuilt[key]
 
 
+def _grouped_sharded_param_factory(entries: list) -> ShardedTensorFactory:
+    """Build the factory that saves a tensor shaped like a single grouped parameter per GEMM.
+
+    ``entries[e]`` is the model's ShardedTensor or ShardedTensorFactory of GEMM e. Saving hands
+    member e of the tensor to entry e the way ``make_sharded_optimizer_tensor`` hands a whole
+    optimizer tensor to the entry of an indexed parameter; loading stacks the members back.
+    """
+    anchor_key = entries[0].key
+
+    def build_fn(
+        key: str, tensor: torch.Tensor, replica_id: ReplicaId, flattened_range: Optional[slice]
+    ):
+        if not key.endswith(f'.{anchor_key}') or tensor.shape[0] != len(entries):
+            raise ValueError(
+                f"Cannot save '{key}' with shape {tuple(tensor.shape)} through the "
+                f"{len(entries)} per-GEMM entries of '{anchor_key}'."
+            )
+        prefix = key[: -len(anchor_key) - 1]
+        built = []
+        for entry, member in zip(entries, tensor.unbind(dim=0), strict=True):
+            sharded = make_sharded_optimizer_tensor(entry, member, prefix=prefix)
+            sharded.replica_id = replica_id
+            built.append(sharded.build() if isinstance(sharded, ShardedTensorFactory) else sharded)
+        return built
+
+    def merge_fn(sub_state_dict: list):
+        return torch.stack(
+            [
+                entry.merge_fn(member) if isinstance(entry, ShardedTensorFactory) else member
+                for entry, member in zip(entries, sub_state_dict, strict=True)
+            ]
+        )
+
+    return ShardedTensorFactory(
+        anchor_key, entries[0].data, build_fn, merge_fn, entries[0].replica_id
+    )
+
+
+def _backfill_grouped_sharded_param_map(
+    id_to_sharded_param_map: dict,
+    model_params: Iterable[torch.nn.Parameter],
+    model_sharded_state_dict: ShardedStateDict,
+) -> None:
+    """Backfill the optimizer id->ShardedTensor map for single grouped parameters (in place).
+
+    WHAT: TEGroupedLinear saves a single grouped ``[E, N, K]`` weight as E model entries, one
+    per GEMM, the entries the indexed layout (``weight0``, ...) writes. Their data are splits of
+    the parameter, so ``get_param_id_to_sharded_param_map`` matches none of them to the parameter
+    and its optimizer state has no entry to follow. Each split carries
+    ``_grouped_checkpoint_src = (id(parameter), GEMM index)``; a parameter left unmatched whose
+    splits are in the model state is mapped to a factory over those entries (see
+    ``_grouped_sharded_param_factory``), so its optimizer state is stored exactly as the indexed
+    layout stores it and loads into either layout.
+
+    WHEN: only the distributed-Muon path reaches here with such a parameter
+    (``LayerWiseDistributedOptimizer`` with ``--muon-tp-mode layer_sharded``).
+
+    No-op when every param already matched or no model entry is a tagged split.
+    """
+    unmatched = {
+        parameter_id: param_id
+        for parameter_id, param_id in get_optim_param_to_id_map(model_params).items()
+        if param_id not in id_to_sharded_param_map
+    }
+    if not unmatched:
+        return
+
+    entries_by_gemm: Dict[int, dict] = {}
+    for entry in nested_values(model_sharded_state_dict):
+        src = getattr(getattr(entry, 'data', None), '_grouped_checkpoint_src', None)
+        if src is not None and src[0] in unmatched:
+            entries_by_gemm.setdefault(src[0], {})[src[1]] = entry
+    for parameter_id, by_gemm in entries_by_gemm.items():
+        if sorted(by_gemm) != list(range(len(by_gemm))):
+            raise ValueError(
+                f"Grouped parameter with optimizer id {unmatched[parameter_id]} has model "
+                f"entries for GEMMs {sorted(by_gemm)} only; its optimizer state cannot be saved."
+            )
+        id_to_sharded_param_map[unmatched[parameter_id]] = _grouped_sharded_param_factory(
+            [by_gemm[gemm_idx] for gemm_idx in range(len(by_gemm))]
+        )
+
+
 class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
     """Float16 optimizer for fp16 and bf16 data types.
 
@@ -1500,6 +1585,9 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
 
         _backfill_gtp_sharded_param_map(
             id_to_sharded_param_map, self.float16_groups, model_sharded_state_dict
+        )
+        _backfill_grouped_sharded_param_map(
+            id_to_sharded_param_map, model_params_in_optimizer_order(), model_sharded_state_dict
         )
 
         # Convert fp32_from_fp16_params

@@ -118,6 +118,12 @@ def _validate_ns_config(use_syrk: bool, ns_batch_size: int) -> None:
         )
 
 
+def _matrices(t: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The Newton-Schulz units of ``t``: the matrix itself, or the ``[N, K]`` slices (views)
+    of a stack ``[E, N, K]``, the layout of a single grouped MoE expert weight."""
+    return t.unbind(0) if t.dim() == 3 else (t,)
+
+
 @contextlib.contextmanager
 def _phase(name: str):
     """Phase-level NVTX range (active only under ``--profile`` with ``--nvtx-ranges``).
@@ -182,13 +188,15 @@ class ParamShardSpec:
     optimizer reads them once (:meth:`from_param`) and never recomputes them in ``step()``.
     Everything the optimizer derives from them is a property.
 
-    - ``tp_dim``: the dim TP splits (0 column-parallel, 1 row-parallel) or None
-      (:func:`tp_partition_dim`, ignored when the domain has no TP axis).
+    - ``tp_dim``: the matrix dim TP splits (0 column-parallel, 1 row-parallel) or None
+      (:func:`tp_partition_dim`, ignored when the domain has no TP axis). On a stack
+      ``[E, N, K]`` of matrices that is tensor dim ``tp_dim + 1``.
     - ``gtp_sharded``: dim 0 of the TP-local shard is split over gtp_remat
       (``is_gtp_param``) and the domain has a gtp_remat axis.
     - ``pad_length``: GTP alignment padding, trailing zero rows on the gtp-gathered
       TP-local dim 0 (0 when not GTP-sharded).
-    - ``full_shape``: shape of the matrix Newton-Schulz runs on (pad stripped).
+    - ``full_shape``: shape of the matrix Newton-Schulz runs on (pad stripped);
+      ``(E, N, K)`` for a stack, whose E matrices are orthogonalized one by one.
     """
 
     tp_dim: int | None
@@ -208,7 +216,8 @@ class ParamShardSpec:
             ValueError: ``p`` is TP-sharded but not GTP-sharded while the domain has a
                 gtp_remat axis. Such a param is replicated across gtp_remat, and the
                 stage-1 exchange would concatenate its copies as dim-0 shards and
-                silently corrupt the update.
+                silently corrupt the update. Also when ``p`` is a GTP-sharded stack
+                ``[E, N, K]``: how GTP shards a single grouped weight is not defined.
         """
         tp_dim = tp_partition_dim(p) if tp_size > 1 else None
         gtp_tagged = bool(is_gtp_param(p))
@@ -223,17 +232,23 @@ class ParamShardSpec:
             )
         gtp_sharded = gtp_tagged and gtp_remat_size > 1
         pad_length = int(getattr(p, "pad_length", 0) or 0) if gtp_sharded else 0
-        if p.dim() != 2:
+        if p.dim() == 3 and gtp_sharded:
+            raise ValueError(
+                f"LayerShardedMuon: the single grouped expert weight of shape {tuple(p.shape)} "
+                f"is GTP-sharded (gtp_remat_size={gtp_remat_size}), and how GTP shards an "
+                "[E, N, K] stack is not defined. Run it in a domain without a GTP_remat axis."
+            )
+        if p.dim() not in (2, 3):
             full_shape = tuple(p.shape)
         else:
-            rows, cols = p.shape
+            rows, cols = p.shape[-2:]
             if gtp_sharded:
                 rows = rows * gtp_remat_size - pad_length
             if tp_dim == 0:
                 rows *= tp_size
             elif tp_dim == 1:
                 cols *= tp_size
-            full_shape = (rows, cols)
+            full_shape = (*p.shape[:-2], rows, cols)
         return cls(tp_dim, gtp_sharded, pad_length, full_shape)
 
     @property
@@ -245,12 +260,13 @@ class ParamShardSpec:
 
     @property
     def ns_cost(self) -> int:
-        """Newton-Schulz cost estimate on ``full_shape``, ~ max(M, N) * min(M, N)^2, the
-        weight NS-home balancing uses; non-2-D shapes count their elements."""
-        if len(self.full_shape) != 2:
+        """Newton-Schulz cost estimate on ``full_shape``, ~ max(M, N) * min(M, N)^2 per
+        matrix (times E for a stack), the weight NS-home balancing uses; other shapes
+        count their elements."""
+        if len(self.full_shape) not in (2, 3):
             return math.prod(self.full_shape)
-        m, n = self.full_shape
-        return m * n * min(m, n)
+        m, n = self.full_shape[-2:]
+        return math.prod(self.full_shape[:-2]) * m * n * min(m, n)
 
 
 @dataclasses.dataclass
@@ -290,6 +306,11 @@ class LayerShardedMuon(TensorParallelMuon):
     - A param sharded by neither is whole on every rank of the domain (e.g. the MoE
       router and latent projections): it skips both exchanges and every rank runs the
       same deterministic NS on its own copy.
+    - A 3-D param ``[E, N, K]`` (a single grouped MoE expert weight) is a stack of E
+      matrices. Momentum and the weight update act on the stack; Newton-Schulz and the
+      scale factor act on each ``[N, K]`` matrix, so at ``ns_batch_size=1`` the step equals
+      the step of E separate params bitwise. ``partition_dim`` names a matrix dim. A
+      GTP_remat-sharded stack is rejected.
     - GTP alignment padding (``param.pad_length`` trailing zero rows on the
       gtp-gathered, TP-local dim 0) is stripped before Newton-Schulz — so the scale
       factor sees the true dims, matching the parent's duplicated path bitwise — and
@@ -328,8 +349,9 @@ class LayerShardedMuon(TensorParallelMuon):
             nothing downgrades silently. Only takes effect with
             ``fp32_matmul_prec="medium"`` and 8-aligned dims. Same math, different
             kernel — results differ from the GEMM path by kernel-level rounding.
-        ns_batch_size: Maximum number of same-shape matrices fused into one batched
-            Newton-Schulz on a home or in a single-rank domain (see
+        ns_batch_size: Maximum number of same-shape matrices (each matrix of a stack
+            counts) fused into one batched Newton-Schulz on a home or in a single-rank
+            domain (see
             ``OptimizerConfig.muon_ns_batch_size``). Defaults to 1, the bit-exact per-matrix
             path; batches of more than one use ``baddbmm``
             and lose bitwise parity with duplicated mode.
@@ -530,15 +552,22 @@ class LayerShardedMuon(TensorParallelMuon):
         dominated by kernel-launch overhead. Batches are capped at ``ns_batch_size``
         to bound the transient stack memory. A batch of one stays 2-D, so the
         unbatched numerics are preserved exactly whenever nothing is actually batched.
+        A stack ``[E, N, K]`` enters as its E matrices and comes back stacked.
         """
-        return dict(self._iter_ns(full_by_k))
+        units = {(k, e): m for k, full in full_by_k.items() for e, m in enumerate(_matrices(full))}
+        ns = dict(self._iter_ns(units))
+        return {
+            k: torch.stack([ns[k, e] for e in range(full.size(0))]) if full.dim() == 3 else ns[k, 0]
+            for k, full in full_by_k.items()
+        }
 
     def _iter_ns(
-        self, full_by_k: dict, load: Callable = lambda t: t
-    ) -> Iterator[tuple[int, torch.Tensor]]:
-        """:meth:`_run_ns` one chunk at a time: yields ``(k, ns)`` as each chunk finishes,
+        self, full_by_k: dict, load: Callable | None = None
+    ) -> Iterator[tuple[Any, torch.Tensor]]:
+        """Newton-Schulz one chunk at a time: yields ``(k, ns)`` as each chunk finishes,
         so a caller that consumes each result right away holds one chunk, not all.
-        ``load`` maps a value of ``full_by_k`` to its NS input when its chunk starts."""
+        ``load`` maps a key of ``full_by_k`` to its NS input when its chunk starts
+        (default: the value)."""
         by_shape: dict = {}
         for k, full in full_by_k.items():
             by_shape.setdefault(tuple(full.shape), []).append(k)
@@ -547,7 +576,7 @@ class LayerShardedMuon(TensorParallelMuon):
             for start in range(0, len(ks), self.ns_batch_size):
                 chunk = ks[start : start + self.ns_batch_size]
                 batched = len(chunk) > 1
-                x = [load(full_by_k[k]) for k in chunk]
+                x = [load(k) if load else full_by_k[k] for k in chunk]
                 x = torch.stack(x) if batched else x[0]
                 # SYRK halves the two symmetric-output NS GEMMs; for batched (3-D)
                 # chunks newton_schulz dispatches to the batched SYRK kernel, whose
@@ -617,6 +646,11 @@ class LayerShardedMuon(TensorParallelMuon):
         # full-matrix Newton-Schulz per param (with the groups from pg_collection).
         # Mathematically correct, just redundant: every rank recomputes every matrix.
         if not self._homes_set:
+            if any(p.dim() == 3 for group in self.param_groups for p in group["params"]):
+                raise ValueError(
+                    "LayerShardedMuon: a single grouped [E, N, K] expert weight needs "
+                    "set_param_ns_homes(); the TensorParallelMuon fallback has no rule for it."
+                )
             if not self._warned_no_homes:
                 self._warned_no_homes = True
                 log_single_rank(
@@ -754,22 +788,32 @@ class LayerShardedMuon(TensorParallelMuon):
                     self._apply_weight_decay_inplace(p, grad, lr, group["weight_decay"])
                     state["momentum_buffer"].lerp_(grad, 1 - beta)
 
-            def ns_input(p):
-                """NS input of ``p``. With nesterov=False it aliases the momentum buffer
-                (``.float()`` is a no-op on fp32); everything below treats it as read-only."""
-                buf = self.state[p]["momentum_buffer"]
-                return (p.grad.lerp(buf, beta) if self.nesterov else buf).float()
+            def ns_input(p, e=None):
+                """NS input of ``p``, or of matrix ``e`` of a stack. With nesterov=False it
+                aliases the momentum buffer (``.float()`` is a no-op on fp32); everything
+                below treats it as read-only."""
+                grad, buf = p.grad, self.state[p]["momentum_buffer"]
+                if e is not None and p.dim() == 3:
+                    grad, buf = grad[e], buf[e]
+                return (grad.lerp(buf, beta) if self.nesterov else buf).float()
 
             # 2. Replicated params (whole on every rank of the domain, which is every param
             #    of a single-rank domain): local Newton-Schulz on each rank's own copy,
             #    batched by shape. Correct and cheaper than electing a home and
             #    broadcasting the result back. Inputs are built per chunk, so the Nesterov
-            #    copies of the whole group are never live at once.
+            #    copies of the whole group are never live at once. Every matrix of a stack
+            #    is an entry of its own and is updated through its view.
             if plan.replicated:
                 with _phase("ns_replicated"), fp32_matmul_precision(self.fp32_matmul_prec):
-                    replicated = {i: params[i] for i in plan.replicated}
-                    for i, ns_output in self._iter_ns(replicated, load=ns_input):
-                        self._apply_update(params[i], ns_output, lr)
+                    replicated = {
+                        (i, e): m
+                        for i in plan.replicated
+                        for e, m in enumerate(_matrices(params[i]))
+                    }
+                    for key, ns_output in self._iter_ns(
+                        replicated, load=lambda k: ns_input(params[k[0]], k[1])
+                    ):
+                        self._apply_update(replicated[key], ns_output, lr)
                         del ns_output
             if not plan.routed:
                 continue
@@ -802,7 +846,9 @@ class LayerShardedMuon(TensorParallelMuon):
                         for k, t in enumerate(stage1_ns_inputs)
                     ]
 
-                    # 4. Stage-2 all_to_all over TP, one exchange per partition dim.
+                    # 4. Stage-2 all_to_all over TP, one exchange per partition dim, which
+                    #    is addressed from the end (``pd - 2``) so that a matrix and a stack
+                    #    [E, N, K] split along the same matrix dim.
                     #    GTP_REMAT-only params skip it: every TP peer of the column already
                     #    holds their full matrix. Both dicts below are keyed by ``k``, the
                     #    stage-1 index.
@@ -818,7 +864,7 @@ class LayerShardedMuon(TensorParallelMuon):
                             tp_local_ns_input_shards,
                             t_home,
                             tp_group,
-                            pd,
+                            pd - 2,
                             plan=route_plans.setdefault(("s2f", pd), {}),
                         )
                         tp_reverse_context_by_partition_dim[pd] = (
@@ -874,7 +920,7 @@ class LayerShardedMuon(TensorParallelMuon):
                         tp_local_ns_input_shards,
                         t_home,
                         tp_group,
-                        pd,
+                        pd - 2,
                         plan=route_plans.setdefault(("s2b", pd), {}),
                     )
                     for tp_index, tp_update_shard in enumerate(tp_update_shards):

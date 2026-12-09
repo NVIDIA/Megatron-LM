@@ -376,6 +376,14 @@ class TestRunNsDispatch:
         opt._run_ns({0: torch.randn(4, 4), 1: torch.randn(4, 6)})
         assert calls == [(2, False)] * 2
 
+    def test_stack_is_one_2d_call_per_matrix(self, monkeypatch):
+        """A stack [E, N, K] is E matrices: ns_batch_size counts them, not the stack."""
+        calls = self._record_ns_calls(monkeypatch)
+        opt = _make_opt(use_syrk=False, ns_batch_size=1)
+        out = opt._run_ns({0: torch.randn(3, 4, 4)})
+        assert calls == [(2, False)] * 3
+        assert out[0].shape == (3, 4, 4)
+
 
 class TestConstructorGuards:
     def test_requires_emerging_optimizers_at_construction(self, monkeypatch):
@@ -1033,6 +1041,13 @@ def test_param_shard_spec_reads_model_attributes_once():
     assert spec(tp_only, 1, 2).sharding is ParamSharding.TP
     with pytest.raises(ValueError, match="not GTP-sharded"):
         spec(_mark_tp(torch.nn.Parameter(torch.randn(6, 4)), 0), 2, 2)
+    # A stack [E, N, K] of expert matrices: partition_dim names a matrix dim.
+    s = spec(_mark_tp(torch.nn.Parameter(torch.randn(3, 6, 4)), 0), 1, 2)
+    assert s.sharding is ParamSharding.TP and s.full_shape == (3, 12, 4)
+    assert s.ns_cost == 3 * 12 * 4 * 4
+    assert spec(torch.nn.Parameter(torch.randn(3, 6, 4)), 2, 2).sharding is ParamSharding.REPLICATED
+    with pytest.raises(ValueError, match="single grouped"):
+        spec(_gtp_param(torch.randn(3, 6, 4)), 2, 1)
 
 
 @pytest.mark.launch_on_gb200
@@ -1047,6 +1062,70 @@ def test_tp_sharded_without_gtp_marker_is_rejected():
     opt.set_param_ns_homes({id(p): (0, 0)})
     p.grad = torch.randn_like(p)
     with pytest.raises(ValueError, match="not GTP-sharded"):
+        opt.step()
+
+
+# ---------------------------------------------------------------------------
+# Single grouped expert weight: a stack [E, N, K] steps like its E matrices
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pd", [None, 0, 1], ids=["local", "tp_col", "tp_row"])
+def test_stacked_expert_weight_matches_discrete(pd):
+    """One [E, N, K] param steps bitwise like its E matrices as separate params: local
+    Newton-Schulz, and the TP exchange along either matrix dim. A step whose gradient has
+    the experts rolled must differ, so the comparison is not vacuous."""
+    if pd is not None:
+        _require_multi_rank()
+    S, r = (1, 0) if pd is None else (dist.get_world_size(), dist.get_rank())
+    E = 3
+    N, K = {None: (8, 6), 0: (4 * S, 6), 1: (6, 4 * S)}[pd]
+    torch.manual_seed(_SEED + 90)
+    full_w = torch.randn(E, N, K)
+    full_g = [torch.randn(E, N, K) for _ in range(3)]
+
+    def shard(full):
+        """This rank's TP shard of a stack (the stack itself without TP)."""
+        return full if pd is None else full.chunk(S, dim=pd + 1)[r].clone()
+
+    def tag(p):
+        return p if pd is None else _mark_tp(p, pd)
+
+    def stacked(tensors):
+        return torch.stack([t.data for t in tensors])
+
+    tp_group = None if pd is None else _world()
+    stack = tag(torch.nn.Parameter(shard(full_w)))
+    discrete = [tag(torch.nn.Parameter(w.clone())) for w in shard(full_w)]
+    opt_stack = _muon([stack], gtp_remat_group=None, tp_group=tp_group)
+    opt_discrete = _muon(discrete, gtp_remat_group=None, tp_group=tp_group)
+    opt_stack.set_param_ns_homes({id(stack): (0, 1 % S)})
+    opt_discrete.set_param_ns_homes({id(p): (0, e % S) for e, p in enumerate(discrete)})
+
+    def step(stack_grad, discrete_grad):
+        stack.grad = shard(stack_grad)
+        for p, g in zip(discrete, shard(discrete_grad)):
+            p.grad = g.clone()
+        opt_stack.step()
+        opt_discrete.step()
+
+    for i, g in enumerate(full_g[:2]):
+        step(g, g)
+        assert torch.equal(stack.data, stacked(discrete)), f"weights differ at step {i}"
+        momentum = [opt_discrete.state[p]["momentum_buffer"] for p in discrete]
+        assert torch.equal(opt_stack.state[stack]["momentum_buffer"], stacked(momentum))
+
+    step(full_g[2].roll(1, dims=0), full_g[2])
+    assert not torch.equal(stack.data, stacked(discrete)), "a rolled gradient went unnoticed"
+
+
+def test_stacked_expert_weight_has_no_parent_fallback():
+    """Without NS homes step() delegates to TensorParallelMuon, which has no rule for a
+    stack: it must raise instead of orthogonalizing the stack as one matrix."""
+    stack = torch.nn.Parameter(torch.randn(2, 4, 4))
+    stack.grad = torch.randn_like(stack)
+    opt = _muon([stack], gtp_remat_group=None)
+    with pytest.raises(ValueError, match="set_param_ns_homes"):
         opt.step()
 
 

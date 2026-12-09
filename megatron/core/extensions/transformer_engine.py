@@ -3624,9 +3624,14 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 if param_name not in full_state_dict:
                     raise KeyError(indexed_name)
                 if param_name not in grouped_split_cache:
-                    grouped_split_cache[param_name] = self._split_grouped_checkpoint_tensor(
-                        full_state_dict[param_name], param_name
-                    )
+                    parameter = full_state_dict[param_name]
+                    grouped_splits = self._split_grouped_checkpoint_tensor(parameter, param_name)
+                    # The optimizer saves the state of the grouped parameter through these
+                    # per-GEMM entries; see _backfill_grouped_sharded_param_map.
+                    for split_idx, split in enumerate(grouped_splits):
+                        if isinstance(split, torch.Tensor):
+                            split._grouped_checkpoint_src = (id(parameter), split_idx)
+                    grouped_split_cache[param_name] = grouped_splits
                 grouped_splits = grouped_split_cache[param_name]
                 return grouped_splits[gemm_idx]
 
