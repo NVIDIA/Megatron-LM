@@ -430,7 +430,8 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         The CUDA graph manager keeps a graph's captured inputs alive, so per-graph input
         tensors would hold memory for the sum of all captured request counts. Each commit
         graph's hidden states, token ids and positions must instead start at offset 0 of the
-        controller's shared buffers, which are sized for the largest commit graph.
+        controller's shared buffers, which are sized for the largest commit graph. The graphs
+        return no tensors, so none keeps an output buffer of its own either.
         """
         controller = env.engine.controller
         manager = controller._language_model._mtp_cudagraph_manager
@@ -461,6 +462,7 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
                 assert captured.storage_offset() == 0
                 assert captured.numel() <= buffer.numel()
                 assert captured.is_contiguous()
+            assert len(runner.fwd_graph_output_surface) == 0, f"commit graph {padded_count} output"
 
     @staticmethod
     def _check_commit_graph_replays(env):
