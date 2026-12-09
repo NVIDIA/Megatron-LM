@@ -351,23 +351,31 @@ class FsdpModule:
 
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch weights for future hooks in this pass."""
-        if prefetch_size == 0:
+        def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
+            for event in order.successors():
+                phase = _weight_prefetch_phase(event.kind)
+                if phase is not None:
+                    yield cast(FsdpModule, event.module), phase
+
+        successors = weight_successors()
+        if prefetch_size is None:
+            # An unspecified budget prefetches just one successor.
+            successor = next(successors, None)
+            if successor is not None:
+                module, phase = successor
+                module.unshard(phase, wait=False)
             return
-        for next_event in order.successors():
-            phase = _weight_prefetch_phase(next_event.kind)
-            if phase is None:
-                continue
-            fsdp_module = cast(FsdpModule, next_event.module)
+
+        while prefetch_size > 0:
+            successor = next(successors, None)
+            if successor is None:
+                return
+            module, phase = successor
             # If we're below the target, gather the entire next module.
             # That gather can put us over the target. Keep this behavior from
             # MFSDP v1 for now to avoid changing which gathers are issued.
-            fsdp_module.unshard(phase, wait=False)
-            if prefetch_size is None:
-                # An unspecified budget prefetches just one successor.
-                return
-            prefetch_size -= fsdp_module.num_parameter_elements
-            if prefetch_size <= 0:
-                return
+            module.unshard(phase, wait=False)
+            prefetch_size -= module.num_parameter_elements
 
     def _preallocate_partial_gradients(self) -> None:
         """Prepare the destination for fused weight gradients before backward."""
