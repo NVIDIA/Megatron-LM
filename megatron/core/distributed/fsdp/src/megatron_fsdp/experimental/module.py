@@ -286,8 +286,7 @@ class FsdpModule:
         if self.is_root():
             context.allgather_stream.wait_stream(context.current_stream())
 
-        module = cast(nn.Module, self)
-        event = ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
+        event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD)
         order = context.execution_order
         recording = context.is_recording_execution_order
 
@@ -299,7 +298,7 @@ class FsdpModule:
             # order from the training trace, which includes backward events.
             # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
             # TODO: Use a separate forward-only execution order to restore that overlap.
-            if not module.training:
+            if not cast(nn.Module, self).training:
                 return False
             if context.prefetch_order is PrefetchOrder.RECORDED:
                 return True
