@@ -96,7 +96,7 @@ class PendingKvImport:
     future: asyncio.Future
     dsa_handle: Any = None  # DSA index-key import over the same blocks.
     ssm: PendingSSMImport | None = None
-    block_hash_salt: str | None = None
+    block_hash_salt: dict[int, str] | None = None
     request_metadata: HandoffRequestMetadata | None = None
     offload_params: dict | None = None
     resume_tokens: List[int] = field(default_factory=list)  # Sampled token, then MTP proposals.

@@ -2132,9 +2132,10 @@ def _add_inference_args(parser):
                        type=float, default=300.0,
                        dest='inference_dynamic_batching_prefix_cache_ttl_seconds',
                        help='How long the coordinator assumes an engine still holds a '
-                       'block it routed there. The coordinator never observes evictions, '
-                       'so entries untouched for this long are dropped rather than kept '
-                       'forever. Default: 300.0.')
+                       'routed prefix block or media item. The coordinator never observes '
+                       'evictions, so stale prefix entries are pruned on prefix updates and '
+                       'stale media assignments on media updates. '
+                       'Default: 300.0.')
     group.add_argument('--inference-dynamic-batching-media-cache-coordinator-policy',
                        type=str, default='affinity',
                        choices=['affinity', 'load_balanced'],
@@ -2844,6 +2845,15 @@ def _add_training_args(parser):
                        help='Disable pinning of CPU memory for gradients.')
     group.add_argument('--no-pin-cpu-params', action='store_false', dest='pin_cpu_params',
                        help='Disable pinning of CPU memory for parameters.')
+    group.add_argument('--main-params-rounding', type=str, default='nearest',
+                       choices=['nearest', 'stochastic'],
+                       help='Rounding used when copying FP32 main params back to BF16 model '
+                       'params after each optimizer step. "stochastic" keeps BF16 weights equal '
+                       'to the main params in expectation so small updates are not lost; it '
+                       'changes training numerics and requires --bf16 and '
+                       '--use-distributed-optimizer.')
+    group.add_argument('--main-params-rounding-seed', type=int, default=0,
+                       help='Seed for --main-params-rounding stochastic.')
     group.add_argument('--no-persist-layer-norm', action='store_true',
                        help='Disable using persistent fused layer norm kernel. '
                        'This kernel supports only a set of hidden sizes. Please '
