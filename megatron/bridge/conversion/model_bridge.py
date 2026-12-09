@@ -59,8 +59,11 @@ from megatron.bridge.conversion.fp8_export import (
     detect_fp8_export_layout,
     get_fp8_export_tensors,
 )
+from megatron.bridge.conversion.fsdp_utils import (
+    _materialize_full_weight,
+    _reject_fsdp_v2_import,
+)
 from megatron.bridge.conversion.gtp import (
-    _gather_gtp_weight,
     _get_mapping_shape,
     _gtp_weight_load_context,
     _is_gtp_param,
@@ -1658,6 +1661,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
 
         ddp_config = getattr(megatron_model[0], "ddp_config", None)
         use_megatron_fsdp = ddp_config is not None and ddp_config.use_megatron_fsdp
+        _reject_fsdp_v2_import(megatron_model)
         if use_megatron_fsdp:
             original_megatron_model = megatron_model
         unwrapped_model_list = unwrap_model(megatron_model)
@@ -1869,6 +1873,8 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         if not isinstance(megatron_model, list):
             megatron_model = [megatron_model]
 
+        _reject_fsdp_v2_import(megatron_model)
+
         # Use provided conversion tasks or build them
         if conversion_tasks is None:
             conversion_tasks = self.build_conversion_tasks(hf_pretrained, megatron_model)
@@ -2044,14 +2050,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         ):
             merged_result = None
             tensor = None
-            if isinstance(task.param_weight, DTensor):
-                from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
-                    uneven_dtensor_to_full_tensor,
-                )
-
-                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight)
-            else:
-                megatron_weights = _gather_gtp_weight(task.param_weight)
+            megatron_weights = _materialize_full_weight(task.param_weight)
             megatron_module = task.megatron_module
             if task.vp_stage is not None and self._should_skip_mtp_duplicate_embedding_export(
                 task.global_param_name, megatron_model[task.vp_stage]
