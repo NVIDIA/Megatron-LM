@@ -24,16 +24,16 @@ import pytest
 import torch
 from transformers import GenerationConfig, SiglipVisionConfig
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge, _infer_attn_pattern
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseModelConfig, Gemma4ModelConfig
-from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
-from megatron.bridge.models.gemma_vl.gemma4_vl_config import (
+from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
+from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import (
     Gemma4DenseVLModelConfig,
     Gemma4VLModelConfig,
 )
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from tests.unit_tests.test_utilities import Utils
 
 # ===========================================================================

@@ -20,9 +20,9 @@ from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 
 
 def _save_generator_kwargs(tmp_path, **save_kwargs):

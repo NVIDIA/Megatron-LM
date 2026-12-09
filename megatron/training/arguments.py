@@ -1659,6 +1659,15 @@ def validate_args(args, defaults={}):
         else:
             assert args.ckpt_format in ["torch", "torch_dist"], "Emerging optimizer supports torch and torch_dist checkpoint format."
 
+        if getattr(args, 'muon_expert_tp_mode', None) is not None:
+            # An explicit expert mode gives the routed MoE expert weights their own optimizer;
+            # a model without experts has no expert bucket to route.
+            assert args.num_experts is not None and args.num_experts > 0, (
+                "--muon-expert-tp-mode sets the mode of the routed MoE expert weights, but this "
+                "model has no experts (--num-experts). Drop the flag for "
+                "dense-only models (expert weights follow --muon-tp-mode)."
+            )
+
     # Make sure all functionality that requires Gloo process groups is disabled.
     if not args.use_gloo_process_groups:
         _, use_layer_wise = resolve_layer_wise_distributed_optimizer(
@@ -2192,6 +2201,13 @@ def _add_inference_args(parser):
                        help='Which sampling kernels to use during inference. '
                             'Falls back to "torch" with a warning if "flashinfer" '
                             'is requested but the package is not installed.')
+    group.add_argument('--inference-dynamic-batching-dsa-backend',
+                       type=str, default='triton',
+                       choices=['triton', 'flashinfer'],
+                       help='Kernels for DSA-over-GQA attention with the simplified indexer in '
+                            'dynamic batching: "triton" (Megatron\'s Triton kernels; KV blocks '
+                            'a multiple of 128 tokens) or "flashinfer" (FlashInfer\'s DSA '
+                            'kernels and FA4).')
     group.add_argument('--use-same-sampling-seed-across-dp-ranks',
                        action='store_false', dest='offset_sampling_seed_by_dp_rank',
                        default=True,
@@ -2711,6 +2727,24 @@ def _add_regularization_args(parser):
                        'with all_to_all (same math as duplicated, no redundant NS); '
                        'requires --use-distributed-optimizer and --muon-no-split-qkv. See '
                        'OptimizerConfig.muon_tp_mode.')
+    group.add_argument('--muon-expert-tp-mode', type=str, default=None,
+                       choices=['blockwise', 'duplicated', 'distributed', 'layer_sharded'],
+                       help='NS mode for the routed MoE expert weights (including EP=1 '
+                       'experts). Default (unset): '
+                       'expert weights follow --muon-tp-mode. Set to give the expert '
+                       'domain its own mode — e.g. --muon-tp-mode auto '
+                       '--muon-expert-tp-mode layer_sharded runs the per-weight '
+                       'cost model on dense weights while layer-sharding the MoE '
+                       'expert weights. When the modes differ (auto with duplicated '
+                       'counts as equal: auto already runs expert weights '
+                       'duplicated), the optimizer builder '
+                       'keeps dense/expert buckets separate and constructs one base '
+                       'optimizer per bucket. Requires --num-experts when set; only '
+                       '--optimizer muon implements it. auto is not offered: its cost '
+                       'model covers dense weights only. Changing this flag on resume '
+                       'changes the optimizer param-group layout, so resuming a '
+                       'checkpoint across the switch is not supported. See '
+                       'OptimizerConfig.muon_expert_tp_mode.')
     group.add_argument('--muon-ns-batch-size', type=int, default=1,
                        help='Max number of same-shape matrices fused into one batched '
                        'Newton-Schulz on an NS home under --muon-tp-mode layer_sharded. '

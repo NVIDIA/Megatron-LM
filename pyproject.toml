@@ -120,7 +120,7 @@ dev = [
     "av",
     "Pillow>=13.0.0",
     "flashinfer-python>=0.7.6,<0.8.0",
-    "flash-attn-4[cu13]==4.0.0b33",
+    "flash-attn-4[cu13]==4.0.0b34",
     "nvidia-cudnn-frontend[cutedsl]==1.33.0",
     # Optional Liger backends; its Triton dependency only ships Linux wheels.
     "liger-kernel==0.8.5; sys_platform == 'linux'",
@@ -377,6 +377,7 @@ markers = [
     "flaky: mark flaky tests for LTS environment",
     "flaky_in_dev: mark flaky tests for DEV environment",
     "launch_on_gb200: mark a unit test to be launched on GB200 hardware (4 GPUs/node)",
+    "large(ranks=1): needs several GiB of device memory (e.g. int32-limit sizes); runs only when the -m expression names it, as the unit-tests-large scope does, each case in its own process on `ranks` GPUs",
     "single_rank: the test needs one rank and no other rank's participation; full CI runs pack these tests as concurrent one-GPU shards (tests/unit_tests/run_ci_test.sh)",
 ]
 
