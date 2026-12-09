@@ -3740,7 +3740,7 @@ def training_log(
             )
             pg_collection = pg_collection.get_language_model_collection()
         if pg_collection is None:
-            # Compatibility path for legacy training entrypoints such as tasks/finetune_utils.py.
+            # Compatibility path for legacy training entrypoints that do not pass process groups.
             # The core logger still receives explicit groups and does not read MPU globals.
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(
                 required_pgs=['pp', 'dp', 'dp_cp', 'gtp_remat']

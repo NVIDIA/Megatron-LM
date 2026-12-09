@@ -281,7 +281,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="beam_output_gate_and_router_gemm",
-        sources=("megatron/bridge/models/beam/modeling_beam/model.py",),
+        sources=("megatron/bridge/models/beam/modeling/model.py",),
         tests=(K + "test_beam_kernels.py",),
         kind="torch.compile",
         notes="Beam's apply_output_gate (jit_fuser) gates the attention output with "
@@ -403,7 +403,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="muse_glimmer_vision_position_table",
-        sources=("megatron/bridge/models/muse_glimmer/modeling_muse_glimmer/model.py",),
+        sources=("megatron/bridge/models/muse/muse_glimmer/modeling/model.py",),
         tests=(K + "test_muse_glimmer_vision.py",),
         kind="torch-op",
         notes="The vision patch embedder reads its learned position table (an nn.Embedding module "
@@ -814,7 +814,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="kimi_k3_kda",
-        sources=("megatron/bridge/models/kimi/modeling_kimi_k3/ops.py",),
+        sources=("megatron/bridge/models/kimi/kimi_k3/modeling/ops.py",),
         tests=(K + "test_kimi_k3_kda.py",),
         kind="dispatch",
         notes="Dispatches FLA chunk_kda with in-kernel q/k L2 normalization and gate, the safe gate "
@@ -1346,7 +1346,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="minimax_m3_vision_attention",
-        sources=("megatron/bridge/models/minimax_m3/modeling_minimax_m3_vl/model.py",),
+        sources=("megatron/bridge/models/minimax/minimax_m3/modeling/model.py",),
         tests=(K + "test_minimax_m3_vision_attention.py",),
         kind="dispatch",
         notes="The MiniMax-M3 vision tower calls F.scaled_dot_product_attention once per image or "
@@ -1502,7 +1502,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     # ---------------------------------------------------------------- Inkling 2 (megatron.bridge)
     KernelEntry(
         name="inkling2_compiled_ops",
-        sources=("megatron/bridge/models/inkling/modeling_inkling2/ops.py",),
+        sources=("megatron/bridge/models/inkling/inkling2/modeling/ops.py",),
         tests=(K + "test_inkling2_kernels.py",),
         kind="torch.compile",
         notes="With inkling2_compile_ops, the AttnRes mixture, FP32 residual add, static and dynamic "
@@ -1511,7 +1511,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="inkling2_flex_attention",
-        sources=("megatron/bridge/models/inkling/modeling_inkling2/attention.py",),
+        sources=("megatron/bridge/models/inkling/inkling2/modeling/attention.py",),
         tests=(K + "test_inkling2_kernels.py",),
         kind="torch.compile",
         notes="Compiled FlexAttention with a relative-logit score_mod, sliding-window and document "
@@ -1520,7 +1520,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="inkling2_vision_attention",
-        sources=("megatron/bridge/models/inkling/modeling_inkling2/vision.py",),
+        sources=("megatron/bridge/models/inkling/inkling2/modeling/vision.py",),
         tests=(K + "test_inkling2_kernels.py",),
         kind="dispatch",
         notes="The image encoder calls F.scaled_dot_product_attention once per image (BF16, head width "
@@ -1531,7 +1531,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     # ---------------------------------------------------------------- Qwen4-Exp (megatron.bridge)
     KernelEntry(
         name="qwen4_exp_grouped_rmsnorm",
-        sources=("megatron/bridge/models/qwen/modeling_qwen4_exp/norms.py",),
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/norms.py",),
         tests=(K + "test_qwen4_exp_kernels.py",),
         kind="triton",
         notes="Zero-centered RMSNorm of each residual stream, adapted from Megatron-LM PR #7553: "
@@ -1542,8 +1542,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="qwen4_exp_sparse_attention",
         sources=(
-            "megatron/bridge/models/qwen/modeling_qwen4_exp/qsa.py",
-            "megatron/bridge/models/qwen/modeling_qwen4_exp/qsa_selection.py",
+            "megatron/bridge/models/qwen/qwen4_exp/modeling/qsa.py",
+            "megatron/bridge/models/qwen/qwen4_exp/modeling/qsa_selection.py",
         ),
         tests=(K + "test_qwen4_exp_kernels.py",),
         kind="torch.compile",
@@ -1555,7 +1555,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="qwen4_exp_frozen_ep_ngram_lookup",
-        sources=("megatron/bridge/models/qwen/modeling_qwen4_exp/ep_ngram_embedding.py",),
+        sources=("megatron/bridge/models/qwen/qwen4_exp/modeling/ep_ngram_embedding.py",),
         kind="torch-op",
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
