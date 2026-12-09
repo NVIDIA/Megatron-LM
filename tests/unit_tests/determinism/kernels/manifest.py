@@ -962,6 +962,20 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replayed in test_optimizer_kernels.py.",
     ),
     KernelEntry(
+        name="stochastic_rounding",
+        sources=("megatron/core/optimizer/rounding.py",),
+        tests=(
+            K + "test_optimizer_kernels.py",
+            "tests/unit_tests/optimizer/test_stochastic_rounding.py",
+        ),
+        kind="triton",
+        notes="Fused Triton FP32 -> BF16 fmix32 stochastic rounding kernel; bit-exact "
+        "with the PyTorch fallback. Replayed directly under stream contention and through "
+        "HybridDeviceOptimizer CPU/GPU writeback in test_optimizer_kernels.py, and checked "
+        "against the torch fallback across edge values and boundaries in "
+        "test_stochastic_rounding.py.",
+    ),
+    KernelEntry(
         name="tensor_metric_l2",
         sources=("megatron/training/tensor_metrics/definitions.py",),
         tests=(K + "test_optimizer_kernels.py",),

@@ -16,6 +16,7 @@ from megatron.core.optimizer import (
     OptimizerConfig,
     _get_param_groups,
     get_standard_config_overrides,
+    rounding,
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
@@ -426,6 +427,39 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype, rounding_mode: st
                 assert not bytes_equal(
                     reference[index], different_seed[index]
                 ), f"BF16 parameter {index} did not change with the rounding seed"
+
+
+def test_stochastic_rounding_kernel_replays() -> None:
+    """Replay fused Triton FP32 -> BF16 stochastic rounding and check parity with torch fallback."""
+    if not rounding.HAVE_TRITON:
+        pytest.skip("Triton is not installed")
+    seeded()
+    src = torch.randn((1 << 20) + 13, device="cuda", dtype=torch.float32) * 0.03
+    src[:6] = torch.tensor(
+        [float("nan"), float("inf"), -float("inf"), 0.0, -0.0, 1.0],
+        device="cuda",
+        dtype=torch.float32,
+    )
+
+    def run_round(tensor: torch.Tensor) -> torch.Tensor:
+        out = torch.empty(tensor.shape, device=tensor.device, dtype=torch.bfloat16)
+        rounding.round(out, tensor, "stochastic", seed=1234)
+        return out
+
+    assert_replays_bit_exact(
+        run_round, (src,), replays=4, backward=False, contention=True, what="stochastic_round_bf16"
+    )
+
+    triton_out = run_round(src)
+    torch_out = torch.empty_like(triton_out)
+    rounding._stochastic_round_to_bf16_torch_(torch_out, src.clone(), 0, 1234)
+    assert bytes_equal(
+        triton_out, torch_out
+    ), "Triton stochastic rounding must match torch fallback"
+
+    other_seed = torch.empty_like(triton_out)
+    rounding.round(other_seed, src, "stochastic", seed=1235)
+    assert not bytes_equal(triton_out, other_seed)
 
 
 @pytest.mark.parametrize("non_owner_has_main_param", [False, True])
