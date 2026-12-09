@@ -16,6 +16,7 @@
 # Source license: Apache-2.0.
 # Follow-up fixes from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/b57951ad292e43209f1cc7d4b5500768365a20ac/src/megatron/bridge/models/hf_pretrained/state.py
 
+import contextlib
 import fnmatch
 import json
 import logging
@@ -26,11 +27,66 @@ from collections import defaultdict
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, Iterable, List, Optional, Pattern, Set, Tuple, Union, overload
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Pattern,
+    Set,
+    Tuple,
+    Union,
+    overload,
+)
 
 import torch
 
 logger = logging.getLogger(__name__)
+
+# Output shard for tensors that ``save_generator`` writes although the source checkpoint has no such
+# key (``export_if_missing_from_source``). A source checkpoint saved this way already has a shard with
+# this name, so the next save numbers its own extra shard instead.
+EXTRA_KEYS_SHARD_FILENAME = "model-extra-keys.safetensors"
+# Transformers loads ``model.safetensors`` whenever it exists and then ignores the index, so when extra
+# tensors join a single-file checkpoint, both output shards get standard sharded names instead.
+_SINGLE_FILE_WITH_EXTRA_KEYS = (
+    "model-00001-of-00002.safetensors",
+    "model-00002-of-00002.safetensors",
+)
+
+
+def _unused_shard_name(preferred: str, taken: set[str]) -> str:
+    """Return ``preferred``, or the first ``<stem>-<n>.safetensors`` that ``taken`` does not hold."""
+    if preferred not in taken:
+        return preferred
+    stem = preferred.removesuffix(".safetensors")
+    number = 1
+    while f"{stem}-{number}.safetensors" in taken:
+        number += 1
+    return f"{stem}-{number}.safetensors"
+
+
+def _extra_keys_shards(source_filenames: Iterable[str]) -> tuple[str, dict[str, str]]:
+    """Name the shard for extra tensors and the output shards that must be renamed beside it.
+
+    None of the names is a source shard's, so the output of a save can be the source of the next one.
+
+    Args:
+        source_filenames: The source checkpoint's shard names.
+
+    Returns:
+        The extra tensors' shard name, and a map from source shard names to the names their output
+        shards take when extra tensors are saved.
+    """
+    names = set(source_filenames)
+    renames: dict[str, str] = {}
+    extra = EXTRA_KEYS_SHARD_FILENAME
+    if "model.safetensors" in names:
+        main, extra = _SINGLE_FILE_WITH_EXTRA_KEYS
+        renames["model.safetensors"] = _unused_shard_name(main, names)
+    return _unused_shard_name(extra, names | set(renames.values())), renames
 
 
 def _validate_safetensors_shard_filename(
@@ -890,6 +946,7 @@ class SafeTensorsStateSource(StateSource):
         save_every_n_ranks: int = 1,
         ignored_source_key_prefixes: Iterable[str] | None = None,
         ignored_source_key_suffixes: Iterable[str] | None = None,
+        export_if_missing_from_source: Callable[[str], bool] | None = None,
     ) -> Set[str]:
         """
         Saves tensors from a generator to `.safetensors` files, preserving the
@@ -920,6 +977,17 @@ class SafeTensorsStateSource(StateSource):
                 source sharding map when saving.
             ignored_source_key_suffixes: Source tensor key suffixes to omit from the expected
                 source sharding map when saving.
+            export_if_missing_from_source: Returns True for a tensor name the generator may
+                yield although the source checkpoint has no such key, such as a buffer that
+                import synthesizes and training updates (see
+                ``MegatronMappingRegistry.exports_if_missing_from_source``). Those tensors are
+                written to ``EXTRA_KEYS_SHARD_FILENAME``, or to a numbered name when a source
+                shard already has that one, and the new index lists them. Transformers loads
+                ``model.safetensors`` whenever it exists and then ignores the index, so when the
+                source is that single file, the output shards are named
+                ``model-00001-of-00002.safetensors`` and ``model-00002-of-00002.safetensors``
+                (the extra tensors) instead. Other names missing from the source are still
+                rejected (strict) or skipped.
 
         Returns:
             Relative paths of safetensors artifacts written by this call.
@@ -933,6 +1001,7 @@ class SafeTensorsStateSource(StateSource):
                 save_every_n_ranks=save_every_n_ranks,
                 ignored_source_key_prefixes=ignored_source_key_prefixes,
                 ignored_source_key_suffixes=ignored_source_key_suffixes,
+                export_if_missing_from_source=export_if_missing_from_source,
             )
 
         # In a distributed environment, only rank 0 should write to disk.
@@ -941,9 +1010,13 @@ class SafeTensorsStateSource(StateSource):
         rank = torch.distributed.get_rank() if is_distributed else 0
 
         if rank != 0:
-            # Other ranks must exhaust the generator to avoid hangs in collectives.
-            for _ in generator:
-                pass
+            from megatron.bridge.models.conversion.model_bridge import suppress_hf_passthrough
+
+            # Other ranks must exhaust the generator to avoid hangs in collectives,
+            # while skipping source-only HF passthrough loads that will be discarded.
+            with suppress_hf_passthrough():
+                for _ in generator:
+                    pass
             return set()
 
         # Rank 0 proceeds with saving.
@@ -969,10 +1042,16 @@ class SafeTensorsStateSource(StateSource):
         filename_to_keys_map = defaultdict(set)
         for key, filename in key_to_filename_map.items():
             filename_to_keys_map[filename].add(key)
+        extra_shard, extra_renames = (
+            _extra_keys_shards(filename_to_keys_map)
+            if export_if_missing_from_source is not None
+            else (None, {})
+        )
 
         files_to_save = dict(filename_to_keys_map)
         remaining_keys_by_file = {filename: set(keys) for filename, keys in files_to_save.items()}
         buffered_tensors = {}
+        extra_tensors: Dict[str, torch.Tensor] = {}
         all_yielded_keys = set()
         all_saved_keys = set()
         saved_filenames = set()
@@ -981,6 +1060,11 @@ class SafeTensorsStateSource(StateSource):
         for name, tensor in generator:
             all_yielded_keys.add(name)
             if name not in all_expected_keys:
+                if export_if_missing_from_source is not None and export_if_missing_from_source(
+                    name
+                ):
+                    extra_tensors[name] = tensor
+                    continue
                 if strict:
                     raise KeyError(
                         f"Tensor '{name}' from generator not found in the original model structure. "
@@ -1090,7 +1174,7 @@ class SafeTensorsStateSource(StateSource):
                 "Re-run with strict=False to save the partial checkpoint instead of failing."
             )
         if not unsaved_keys:
-            extra_keys = all_yielded_keys - all_expected_keys
+            extra_keys = all_yielded_keys - all_expected_keys - extra_tensors.keys()
             if extra_keys:
                 print(
                     f"\nSuccess: All tensors from the original checkpoint were written. "
@@ -1103,13 +1187,47 @@ class SafeTensorsStateSource(StateSource):
                 f"\nError: {len(unsaved_keys)} tensors from the original checkpoint were not written. See warnings above for details."
             )
 
-        # Create index file for the saved shards.
-        original_index_file = self.path / "model.safetensors.index.json"
-        if original_index_file.exists():
-            with open(original_index_file, "r") as f:
-                original_index_data = json.load(f)
+        extra_weight_map: Dict[str, str] = {}
+        output_renames: Dict[str, str] = {}
+        if extra_tensors:
+            output_renames = {
+                old: new for old, new in extra_renames.items() if old in saved_filenames
+            }
+            for old, new in output_renames.items():
+                _resolve_output_shard_path(output_path, old).replace(
+                    _resolve_output_shard_path(output_path, new)
+                )
+                saved_filenames.discard(old)
+                saved_filenames.add(new)
+            save_file(
+                _contiguous_safetensors(extra_tensors),
+                _resolve_output_shard_path(output_path, extra_shard),
+            )
+            saved_filenames.add(extra_shard)
+            total_saved_tensor_bytes += sum(
+                tensor.numel() * tensor.element_size() for tensor in extra_tensors.values()
+            )
+            extra_weight_map = dict.fromkeys(extra_tensors, extra_shard)
+            logger.info(
+                "Saved %d tensors that the original checkpoint lacks to %s.",
+                len(extra_tensors),
+                extra_shard,
+            )
 
-            new_weight_map = {key: key_to_filename_map[key] for key in all_saved_keys}
+        # Create index file for the saved shards. A single-file source gains one when extra
+        # tensors need their own shard.
+        original_index_file = self.path / "model.safetensors.index.json"
+        if original_index_file.exists() or extra_weight_map:
+            original_index_data = {}
+            if original_index_file.exists():
+                with open(original_index_file, "r") as f:
+                    original_index_data = json.load(f)
+
+            new_weight_map = {
+                key: output_renames.get(key_to_filename_map[key], key_to_filename_map[key])
+                for key in all_saved_keys
+            }
+            new_weight_map.update(extra_weight_map)
 
             metadata = dict(original_index_data.get("metadata", {}))
             metadata["total_size"] = total_saved_tensor_bytes
@@ -1153,6 +1271,7 @@ class SafeTensorsStateSource(StateSource):
         save_every_n_ranks: int = 1,
         ignored_source_key_prefixes: Iterable[str] | None = None,
         ignored_source_key_suffixes: Iterable[str] | None = None,
+        export_if_missing_from_source: Callable[[str], bool] | None = None,
     ) -> Set[str]:
         is_distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
         if is_distributed:
@@ -1188,19 +1307,56 @@ class SafeTensorsStateSource(StateSource):
         # Fallback: no sharding map, single-file save
         if not key_to_filename_map:
             saved_filenames = set()
-            if is_saver_rank and saver_index == 0:
-                buffered_tensors = dict(generator)
-                if buffered_tensors:
-                    save_file(
-                        _contiguous_safetensors(buffered_tensors), output_path / "model.safetensors"
+            fallback_error: Exception | None = None
+            try:
+                if is_saver_rank and saver_index == 0:
+                    buffered_tensors = dict(generator)
+                    if buffered_tensors:
+                        save_file(
+                            _contiguous_safetensors(buffered_tensors),
+                            output_path / "model.safetensors",
+                        )
+                        saved_filenames.add("model.safetensors")
+                else:
+                    from megatron.bridge.models.conversion.model_bridge import (
+                        suppress_hf_passthrough,
                     )
-                    saved_filenames.add("model.safetensors")
-            else:
-                for _ in generator:
-                    pass
+
+                    with suppress_hf_passthrough():
+                        for _ in generator:
+                            pass
+            except Exception as error:
+                fallback_error = error
             if is_distributed:
-                torch.distributed.barrier()
+                local_msg = (
+                    f"Rank {rank}: {type(fallback_error).__name__}: {fallback_error}"
+                    if fallback_error is not None
+                    else None
+                )
+                gathered_errors: list[str | None] = [None] * world_size
+                torch.distributed.all_gather_object(gathered_errors, local_msg)
+                peer_errors = [err for err in gathered_errors if err is not None]
+                if peer_errors:
+                    if fallback_error is not None:
+                        raise fallback_error
+                    raise RuntimeError(
+                        "Checkpoint export failed on a peer rank: " + "; ".join(peer_errors)
+                    )
+            elif fallback_error is not None:
+                raise fallback_error
             return saved_filenames
+
+        extra_shard, extra_renames = (
+            _extra_keys_shards(key_to_filename_map.values())
+            if export_if_missing_from_source is not None
+            else (None, {})
+        )
+        # The first saver (rank 0, which also writes the index) writes the extra-key shard. Every rank
+        # sees the extra keys in the stream, so each saver renames its own shards when they appear.
+        writes_extra_keys = is_saver_rank and saver_index == 0
+        saw_extra_keys = False
+        extra_tensors: Dict[str, torch.Tensor] = {}
+        extra_weight_map: Dict[str, str] = {}
 
         if is_saver_rank:
             all_filenames = sorted(set(key_to_filename_map.values()))
@@ -1258,52 +1414,89 @@ class SafeTensorsStateSource(StateSource):
             )
             return True
 
-        for name, tensor in generator:
-            if name not in key_to_filename_map:
-                if strict:
-                    raise KeyError(
-                        f"Tensor '{name}' from generator not found in the original model structure. "
-                        "Re-run with strict=False to save the partial checkpoint instead of failing."
+        from megatron.bridge.models.conversion.model_bridge import suppress_hf_passthrough
+
+        # Only ranks with assigned shards write source tensors; idle saver ranks and
+        # non-saver ranks still drain collectives while skipping discarded passthrough loads.
+        # Defer writer-only strict/stream exceptions until after the status gather so idle
+        # ranks do not hang waiting on the collective.
+        local_raised_error: Exception | None = None
+        drain_ctx = (
+            contextlib.nullcontext() if bool(assigned_filenames) else suppress_hf_passthrough()
+        )
+        with drain_ctx:
+            try:
+                for name, tensor in generator:
+                    if local_export_error is not None:
+                        continue
+                    if name not in key_to_filename_map:
+                        if export_if_missing_from_source is not None and (
+                            export_if_missing_from_source(name)
+                        ):
+                            saw_extra_keys = True
+                            if writes_extra_keys:
+                                extra_tensors[name] = tensor
+                            continue
+                        if strict:
+                            if local_raised_error is None:
+                                local_raised_error = KeyError(
+                                    f"Tensor '{name}' from generator not found in the original "
+                                    "model structure. Re-run with strict=False to save the "
+                                    "partial checkpoint instead of failing."
+                                )
+                            if local_export_error is None:
+                                local_export_error = (
+                                    f"Rank {rank}: {type(local_raised_error).__name__}: "
+                                    f"{local_raised_error}"
+                                )
+                            buffered_tensors.clear()
+                            continue
+                        else:
+                            print(
+                                f"Warning: tensor '{name}' from generator not found in original "
+                                "model structure. Skipping."
+                            )
+                            continue
+
+                    if is_saver_rank:
+                        fname = key_to_filename_map[name]
+                        if fname not in assigned_filenames_set:
+                            continue
+
+                        remaining_keys = remaining_keys_by_file.get(fname)
+                        if remaining_keys is None or name not in remaining_keys:
+                            duplicate_message = f"Duplicate tensor '{name}' from generator."
+                            if strict:
+                                local_export_error = f"Rank {rank}: {duplicate_message}"
+                                buffered_tensors.clear()
+                            else:
+                                print(f"{duplicate_message} Skipping.", flush=True)
+                            continue
+
+                        buffered_tensors[name] = tensor
+                        remaining_keys.discard(name)
+                        if not remaining_keys:
+                            keys_for_file = files_to_save[fname]
+                            tensors_to_save = {key: buffered_tensors[key] for key in keys_for_file}
+                            if write_shard(fname, tensors_to_save):
+                                for key in keys_for_file:
+                                    del buffered_tensors[key]
+                                del files_to_save[fname]
+                                del remaining_keys_by_file[fname]
+                            del tensors_to_save
+            except Exception as error:
+                if local_export_error is None:
+                    local_raised_error = error
+                    local_export_error = (
+                        f"Rank {rank} failed while streaming weights: "
+                        f"{type(error).__name__}: {error}"
                     )
-                else:
-                    print(
-                        f"Warning: tensor '{name}' from generator not found in original model structure. Skipping."
-                    )
-                    continue
-
-            if is_saver_rank:
-                fname = key_to_filename_map[name]
-                if fname not in assigned_filenames_set:
-                    continue
-
-                remaining_keys = remaining_keys_by_file.get(fname)
-                if local_export_error is not None:
-                    continue
-                if remaining_keys is None or name not in remaining_keys:
-                    duplicate_message = f"Duplicate tensor '{name}' from generator."
-                    if strict:
-                        local_export_error = f"Rank {rank}: {duplicate_message}"
-                        buffered_tensors.clear()
-                    else:
-                        print(f"{duplicate_message} Skipping.", flush=True)
-                    continue
-
-                buffered_tensors[name] = tensor
-                remaining_keys.discard(name)
-                if not remaining_keys:
-                    keys_for_file = files_to_save[fname]
-                    tensors_to_save = {key: buffered_tensors[key] for key in keys_for_file}
-                    if write_shard(fname, tensors_to_save):
-                        for key in keys_for_file:
-                            del buffered_tensors[key]
-                        del files_to_save[fname]
-                        del remaining_keys_by_file[fname]
-                    del tensors_to_save
+                buffered_tensors.clear()
 
         missing_keys = (
             set().union(*remaining_keys_by_file.values()) if remaining_keys_by_file else set()
         )
-        if is_saver_rank and missing_keys:
+        if is_saver_rank and missing_keys and local_export_error is None:
             missing_keys_sorted = sorted(missing_keys)
             missing_preview = ", ".join(missing_keys_sorted[:20])
             missing_suffix = ""
@@ -1328,6 +1521,26 @@ class SafeTensorsStateSource(StateSource):
                     if local_export_error is not None:
                         break
 
+        if saw_extra_keys and local_export_error is None:
+            for old, new in extra_renames.items():
+                if old not in local_saved_filenames:
+                    continue
+                try:
+                    _resolve_output_shard_path(output_path, old).replace(
+                        _resolve_output_shard_path(output_path, new)
+                    )
+                except OSError as error:
+                    local_export_error = (
+                        f"Rank {rank} failed to rename shard '{old}' to '{new}': {error}"
+                    )
+                    break
+                local_saved_filenames.discard(old)
+                local_saved_filenames.add(new)
+        if extra_tensors and local_export_error is None:
+            if write_shard(extra_shard, extra_tensors):
+                extra_weight_map = dict.fromkeys(extra_tensors, extra_shard)
+            extra_tensors.clear()
+
         if buffered_tensors:
             print(
                 f"Rank {rank}: Warning: {len(buffered_tensors)} tensors were yielded but not saved because their "
@@ -1343,7 +1556,7 @@ class SafeTensorsStateSource(StateSource):
         else:
             local_unsaved_keys = missing_keys
 
-        if is_saver_rank and local_unsaved_keys and strict:
+        if is_saver_rank and local_unsaved_keys and strict and local_export_error is None:
             keys_sorted = sorted(local_unsaved_keys)
             preview = ", ".join(keys_sorted[:20])
             suffix = f", ... (+{len(keys_sorted) - 20} more)" if len(keys_sorted) > 20 else ""
@@ -1390,6 +1603,8 @@ class SafeTensorsStateSource(StateSource):
             saved_filenames_aggregated = local_saved_filenames
 
         if export_errors:
+            if local_raised_error is not None:
+                raise local_raised_error
             raise RuntimeError(
                 "Checkpoint export failed after all ranks drained the tensor generator: "
                 + "; ".join(export_errors)
@@ -1432,16 +1647,27 @@ class SafeTensorsStateSource(StateSource):
 
         if rank == 0:
             original_index_file = self.path / "model.safetensors.index.json"
-            if original_index_file.exists():
-                with open(original_index_file, "r") as f:
-                    original_index_data = json.load(f)
+            # A single-file source gains an index when extra tensors need their own shard.
+            if original_index_file.exists() or extra_weight_map:
+                original_index_data = {}
+                if original_index_file.exists():
+                    with open(original_index_file, "r") as f:
+                        original_index_data = json.load(f)
 
                 # Build weight_map only from actually saved keys, like the non-distributed path
+                output_renames = extra_renames if saw_extra_keys else {}
                 new_weight_map = {
-                    key: key_to_filename_map[key]
+                    key: output_renames.get(key_to_filename_map[key], key_to_filename_map[key])
                     for key in key_to_filename_map
                     if key in all_saved_keys_aggregated
                 }
+                new_weight_map.update(
+                    {
+                        key: fname
+                        for key, fname in extra_weight_map.items()
+                        if key in all_saved_keys_aggregated
+                    }
+                )
 
                 metadata = dict(original_index_data.get("metadata", {}))
                 metadata["total_size"] = total_saved_tensor_bytes

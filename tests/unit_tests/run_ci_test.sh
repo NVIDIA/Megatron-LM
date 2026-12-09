@@ -3,7 +3,7 @@ set -euxo pipefail
 
 # Parse command line arguments
 usage() {
-    echo "Usage: $0 --tag {latest|legacy} --environment {lts|dev} --bucket BUCKET [--platform {h100|gb200}] [--unit-test-repeat N] [--unit-test-timeout N] --log-dir LOG_DIR"
+    echo "Usage: $0 --tag {latest|legacy} --environment {lts|dev} --bucket BUCKET [--bucket-shard K/N] [--platform {h100|gb200}] [--unit-test-repeat N] [--unit-test-timeout N] --log-dir LOG_DIR"
     exit 1
 }
 
@@ -18,6 +18,8 @@ LOG_DIR=$(pwd)/logs
 PLATFORM=h100
 UNIT_TESTMON_MODE=${UNIT_TESTMON_MODE:-full}
 UNIT_TESTMON_CACHE_DIR=${UNIT_TESTMON_CACHE_DIR:-assets_dir/testmon}
+UNIT_TEST_BUCKET_SHARD=${UNIT_TEST_BUCKET_SHARD:-}
+UNIT_TEST_BUCKET_SHARD_FILE=${UNIT_TEST_BUCKET_SHARD_FILE:-assets_dir/unit-test-shard}
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -35,6 +37,10 @@ while [[ $# -gt 0 ]]; do
         ;;
     --bucket)
         BUCKET="$2"
+        shift 2
+        ;;
+    --bucket-shard)
+        UNIT_TEST_BUCKET_SHARD="$2"
         shift 2
         ;;
     --platform)
@@ -111,6 +117,28 @@ fi
 
 cd $TEST_PATH
 
+# Bucket shards. A recipe bucket with `shards: N` runs as N CI jobs. Job K runs the bucket's tests
+# whose node ids tests/unit_tests/shard_selection.py assigns to shard K, in every phase, launch
+# and Testmon mode, so the N jobs together run each test once. The CI action writes "K/N" to
+# UNIT_TEST_BUCKET_SHARD_FILE in the checkout the container mounts here; --bucket-shard sets it
+# for a manual run. conftest.py reads the exported UNIT_TEST_BUCKET_SHARD in every rank.
+resolve_bucket_shard() {
+    if [[ -z "$UNIT_TEST_BUCKET_SHARD" && -s "$UNIT_TEST_BUCKET_SHARD_FILE" ]]; then
+        UNIT_TEST_BUCKET_SHARD=$(< "$UNIT_TEST_BUCKET_SHARD_FILE")
+    fi
+    if [[ -n "$UNIT_TEST_BUCKET_SHARD" ]]; then
+        if [[ ! "$UNIT_TEST_BUCKET_SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] \
+            || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
+            echo "Error: invalid bucket shard $UNIT_TEST_BUCKET_SHARD (expected K/N, 1 <= K <= N)"
+            usage
+        fi
+        echo "Running shard $UNIT_TEST_BUCKET_SHARD of $BUCKET."
+    fi
+    export UNIT_TEST_BUCKET_SHARD
+}
+
+resolve_bucket_shard
+
 # Profiles are launches a bucket needs apart from its main launch at GPUS_PER_NODE ranks: a
 # fresh process per FP8 recipe, or a fixed world size per file. They run the tests in
 # ISOLATED_DIR, which the main launch leaves out, in the same job and the same Testmon
@@ -118,6 +146,8 @@ cd $TEST_PATH
 UNIT_PROFILES=()
 UNIT_RESULTS_DIR=
 UNIT_TARGETS=()
+# The node ids Testmon selected for tests with the single_rank marker (the keys).
+declare -A UNIT_SINGLE_RANK=()
 MAIN_ARGS=()
 ISOLATED_DIR=tests/unit_tests/inference/isolated
 
@@ -221,6 +251,11 @@ set_unit_profiles() {
 }
 
 set_unit_profiles
+if (( ${#UNIT_PROFILES[@]} )) && [[ -n "$UNIT_TEST_BUCKET_SHARD" ]]; then
+    # validate_profile_results requires tests from every profile, which a shard need not hold.
+    echo "Error: $BUCKET runs profiles, which bucket shards do not support." >&2
+    exit 1
+fi
 if (( ${#UNIT_PROFILES[@]} )); then
     UNIT_RESULTS_DIR="$(cd "$LOG_DIR" && pwd)/unit-results"
     rm -rf -- "$UNIT_RESULTS_DIR"
@@ -534,8 +569,8 @@ pack_plan() {
 # run_prod_tests ARGS...: the main launch's prod phase over ARGS (the bucket directory, or the
 # node ids Testmon selected, and MAIN_ARGS), packed as pack_plan decided.
 run_prod_tests() {
-    local -a args=(-vs "${IGNORE_ARGS[@]}")
-    local rc=0
+    local -a args=(-vs "${IGNORE_ARGS[@]}") shard_args=()
+    local rc=0 arg
     if (( PACK_SHARDS > 1 )); then
         echo "Running prod tests as $PACK_SHARDS packed shards of $GPUS_PER_NODE GPUs."
         run_sharded "$GPUS_PER_NODE" "$PACK_SHARDS" "${args[@]}" \
@@ -543,9 +578,18 @@ run_prod_tests() {
         return
     fi
     if [[ "$PACK_SINGLE_RANK" == true ]]; then
-        echo "Running single_rank prod tests as $NODE_GPUS one-GPU shards."
-        run_sharded 1 "$NODE_GPUS" "${args[@]}" \
-            -m "not experimental and single_rank and ${MARKER_ARG}" "$@" || return
+        # Testmon selects node ids at GPUS_PER_NODE ranks, and pytest fails on an explicit id
+        # that one rank does not collect (a parametrization can depend on the world size). Of
+        # the node ids, the shards therefore get only the single_rank ones.
+        for arg; do
+            [[ "$arg" == *::* && -z "${UNIT_SINGLE_RANK[$arg]:-}" ]] || shard_args+=("$arg")
+        done
+        # Without a target (an argument beyond MAIN_ARGS) pytest would collect the whole tree.
+        if (( ${#shard_args[@]} > ${#MAIN_ARGS[@]} )); then
+            echo "Running single_rank prod tests as $NODE_GPUS one-GPU shards."
+            run_sharded 1 "$NODE_GPUS" "${args[@]}" \
+                -m "not experimental and single_rank and ${MARKER_ARG}" "${shard_args[@]}" || return
+        fi
         args+=(-m "not experimental and not single_rank and ${MARKER_ARG}")
     else
         args+=(-m "not experimental and ${MARKER_ARG}")
@@ -604,10 +648,32 @@ run_bucket() {
     run_profiled_command "$phase" "$mode" "$append" "$@"
 }
 
+# start_bucket_shard_records: give the pytest processes of a bucket shard's full or baseline
+# run a fresh directory to record how many tests each kept (conftest.py, shard_selection.py).
+start_bucket_shard_records() {
+    UNIT_TEST_BUCKET_SHARD_RECORDS=
+    [[ -z "${UNIT_TEST_BUCKET_SHARD:-}" ]] || UNIT_TEST_BUCKET_SHARD_RECORDS=$(mktemp -d)
+    export UNIT_TEST_BUCKET_SHARD_RECORDS
+}
+
+# check_bucket_shard_ran: fail a bucket shard's full or baseline run in which no launch kept a
+# test. conftest.py runs pytest's "no tests collected" as a success, so a shard whose bucket
+# has fewer tests than shards, or none that hash to it, would otherwise pass silently. A
+# Testmon selection may legitimately be empty, so selective runs are not checked.
+check_bucket_shard_ran() {
+    [[ -n "${UNIT_TEST_BUCKET_SHARD:-}" ]] || return 0
+    if ! grep -qsvx 0 "${UNIT_TEST_BUCKET_SHARD_RECORDS:?}"/*; then
+        echo "Error: shard $UNIT_TEST_BUCKET_SHARD of $BUCKET ran no tests;" \
+            "lower the bucket's shards in its recipe." >&2
+        return 1
+    fi
+}
+
 run_full_tests() {
     UNIT_RESULTS_MODE=full
     local phase
     local -a launch
+    start_bucket_shard_records
     UNIT_TARGETS=("$(echo "$BUCKET" | sed 's|/\*\*/\*\.py$||')")
     for i in $(seq $UNIT_TEST_REPEAT); do
         for phase in prod experimental; do
@@ -624,6 +690,7 @@ run_full_tests() {
     done
 
     coverage combine -q
+    check_bucket_shard_ran
 }
 
 write_testmon_summary() {
@@ -635,7 +702,7 @@ write_testmon_summary() {
         echo "### Unit Testmon"
         echo
         echo "- Mode: \`$UNIT_TESTMON_MODE\`"
-        echo "- Bucket: \`$BUCKET\`"
+        echo "- Bucket: \`$BUCKET\`${UNIT_TEST_BUCKET_SHARD:+ (shard $UNIT_TEST_BUCKET_SHARD)}"
         echo "- Result: $result"
         if [[ -n "$selected_count" ]]; then
             echo "- Selected pytest targets across phases: \`$selected_count\`"
@@ -673,6 +740,7 @@ run_baseline_tests() {
     rm -rf -- "$cache_root/prod" "$cache_root/experimental" "$cache_root/.testmon-work"
     rm -f -- "$cache_root/summary.md"
     mkdir -p "$cache_root"
+    start_bucket_shard_records
 
     # Testmon pauses an outer `coverage run` tracer, so collect production
     # coverage through pytest-cov, which Testmon forwards recorded lines to.
@@ -685,6 +753,7 @@ run_baseline_tests() {
     if compgen -G '.coverage.unit_tests*' > /dev/null; then
         coverage combine -q
     fi
+    check_bucket_shard_ran
     write_testmon_summary "baseline produced"
 }
 
@@ -723,7 +792,9 @@ run_selected_phase() {
     local -a selected_tests=() launch
 
     while IFS= read -r nodeid; do
-        [[ -n "$nodeid" ]] && selected_tests+=("$nodeid")
+        # The selector appends " single_rank" to the node ids of tests with that marker.
+        [[ "$nodeid" != *" single_rank" ]] || UNIT_SINGLE_RANK["${nodeid% single_rank}"]=1
+        [[ -n "$nodeid" ]] && selected_tests+=("${nodeid% single_rank}")
     done < "$selection_file"
     if [[ "${#selected_tests[@]}" -eq 0 ]]; then
         echo "Testmon selected no $phase tests."
@@ -768,8 +839,8 @@ run_enforced_tests() {
         # Consume the CPU decision without running selection again on GPU.
         if ! uv run --no-sync python tests/unit_tests/testmon_selector.py prepare \
                 --plan "$UNIT_TESTMON_CACHE_DIR/plan.json" --cache-dir "$UNIT_TESTMON_CACHE_DIR" \
-                --bucket "$BUCKET" --platform "dgx_$PLATFORM" \
-                --source-sha "$(git rev-parse HEAD)"; then
+                --bucket "$BUCKET" ${UNIT_TEST_BUCKET_SHARD:+--shard "$UNIT_TEST_BUCKET_SHARD"} \
+                --platform "dgx_$PLATFORM" --source-sha "$(git rev-parse HEAD)"; then
             write_testmon_summary "CPU selection plan is unavailable or invalid"
             return 1
         fi
