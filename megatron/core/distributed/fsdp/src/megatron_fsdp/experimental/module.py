@@ -341,18 +341,13 @@ class FsdpModule:
         if prefetch_size == 0:
             return
         for next_event in order.successors():
-            match next_event.kind:
-                case ExecutionEvent.Kind.PRE_FORWARD:
-                    phase = Phase.FORWARD
-                case ExecutionEvent.Kind.PRE_BACKWARD:
-                    phase = Phase.BACKWARD
-                case ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
-                    continue
-                case _:
-                    raise ValueError(f"Unexpected execution event kind: {next_event.kind!r}.")
+            phase = _weight_prefetch_phase(next_event.kind)
+            if phase is None:
+                continue
             fsdp_module = cast(FsdpModule, next_event.module)
             fsdp_module.unshard(phase, wait=False)
             if prefetch_size is None:
+                # An unspecified budget prefetches just one successor.
                 return
             prefetch_size -= fsdp_module.num_parameter_elements
             if prefetch_size <= 0:
@@ -474,9 +469,10 @@ class FsdpModule:
             # Allocate the next backward module's fused inputs before this module's
             # reduce-scatter. Gradient-pack hooks do not mark a new backward.
             for next_event in lookahead.successors():
-                if next_event.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
+                phase = _weight_prefetch_phase(next_event.kind)
+                if phase is None:
                     continue
-                if next_event.kind is ExecutionEvent.Kind.PRE_BACKWARD:
+                if phase is Phase.BACKWARD:
                     cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
                 break
             lookahead.advance()
@@ -599,6 +595,19 @@ class FsdpModule:
             yield
         finally:
             torch.cuda.nvtx.range_pop()
+
+
+def _weight_prefetch_phase(kind: ExecutionEvent.Kind) -> Phase | None:
+    """Return the weight phase for a hook, or None if it does not gather weights."""
+    match kind:
+        case ExecutionEvent.Kind.PRE_FORWARD:
+            return Phase.FORWARD
+        case ExecutionEvent.Kind.PRE_BACKWARD:
+            return Phase.BACKWARD
+        case ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
+            return None
+        case _:
+            raise ValueError(f"Unexpected execution event kind: {kind!r}.")
 
 
 def _collect_owned_parameters(root_module: nn.Module) -> dict[str, nn.Parameter]:
