@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import os
+import time
 from collections import Counter, deque
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
@@ -4107,6 +4108,30 @@ def test_async_compaction_preserves_all_request_metadata(survivor_idxs, expected
     assert torch.equal(
         controller._async_sched_forward.token_row_indices, torch.tensor(expected_token_rows)
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_compaction_indices_reach_the_gpu_without_waiting_for_queued_work():
+    """Compaction's survivor indices go to the GPU through pinned staging: correct values, and the
+    host does not wait for kernels already queued (a pageable copy would wait for all of them)."""
+    controller = TextGenerationController.__new__(TextGenerationController)
+    controller._index_staging_pinned = [
+        torch.empty(16, dtype=torch.int64, pin_memory=True) for _ in range(4)
+    ]
+    controller._index_staging_slot = 0
+    torch.cuda.synchronize()
+    cycles = int(50e-3 * torch.cuda.get_device_properties(0).clock_rate * 1e3)  # ~50 ms kernel
+    torch.cuda._sleep(cycles)
+    start = time.perf_counter()
+    on_gpu = [controller._indices_to_device(torch.tensor([3, 1, i]), "cuda") for i in range(6)]
+    host_seconds = time.perf_counter() - start
+    torch.cuda.synchronize()
+    assert host_seconds < 25e-3, host_seconds
+    for i, t in enumerate(on_gpu[-4:], start=2):  # the last 4 slots were not reused since
+        assert t.is_cuda and t.tolist() == [3, 1, i]
+    # Indices larger than a slot, and CPU destinations, take the plain copy.
+    assert controller._indices_to_device(torch.arange(32), "cuda").tolist() == list(range(32))
+    assert controller._indices_to_device(torch.tensor([2]), "cpu").device.type == "cpu"
 
 
 def test_post_process_enforces_per_request_logprob_policy():
