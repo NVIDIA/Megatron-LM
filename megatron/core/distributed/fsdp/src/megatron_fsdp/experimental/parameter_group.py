@@ -56,6 +56,10 @@ else:
 _CONTAINING_PARAMETER_GROUP_ATTR = "_mfsdp_parameter_group"
 
 
+if TYPE_CHECKING:
+    from megatron.core.ops.collectives.nvls_byte_all_gather import NVLSByteAllGather
+
+
 def _contains_any_placement_type(
     *placement_groups: tuple[Placement, ...], placement_types: type | tuple[type, ...]
 ) -> bool:
@@ -151,6 +155,7 @@ class FsdpParameterGroup:
         # TODO: Revisit passing owner assignments into the group constructor in a future PR.
         parameter_to_owner: dict[nn.Parameter, int] | None = None,
         shard_layout: ShardLayout = ShardLayout.PADDED,
+        all_gather_transport: "NVLSByteAllGather | None" = None,
     ) -> None:
         """Create persistent sharded buffers for a group of parameters.
 
@@ -165,6 +170,7 @@ class FsdpParameterGroup:
             mixed_precision_policy: Precision policy for main weights and gradients.
             use_symmetric_memory: Allocate communication staging buffers from PyTorch's
                 NCCL symmetric-memory pool.
+            all_gather_transport: Optional context-owned NVLS byte transport for weight gathers.
             grad_scale: Multiplier applied after the mesh-size averaging.
                 See ``fully_shard``.
             parameter_to_owner: Construction-time mapping from original parameters to
@@ -180,6 +186,7 @@ class FsdpParameterGroup:
         self._unshard_events = {}
         self.mesh = mesh
         self.grad_scale = grad_scale
+        self.all_gather_transport = all_gather_transport
         self.shard_layout = shard_layout
         if shard_layout is ShardLayout.UNPADDED and use_symmetric_memory:
             raise ValueError(
@@ -590,7 +597,9 @@ class FsdpParameterGroup:
             if isinstance(unsharded_model_weight, DBuffer):
                 # Sharded and unsharded compute weights share a representation.
                 cast(DBuffer, self.model_weight).redistribute(
-                    unsharded_model_weight.placements, out=unsharded_model_weight
+                    unsharded_model_weight.placements,
+                    out=unsharded_model_weight,
+                    all_gather_transport=self.all_gather_transport,
                 )
             else:
                 cast(QuantizedDBuffer, self.model_weight).redistribute(
@@ -598,6 +607,7 @@ class FsdpParameterGroup:
                     out=unsharded_model_weight,
                     rowwise=rowwise,
                     columnwise=columnwise,
+                    all_gather_transport=self.all_gather_transport,
                 )
 
     def release_unsharded_storage(self, *, rowwise_only: bool = False) -> None:

@@ -108,6 +108,7 @@ class FsdpModule:
                     grad_scale=grad_scale,
                     use_symmetric_memory=use_symmetric_memory,
                     parameter_to_owner=context.parameter_to_owner,
+                    all_gather_transport=context.all_gather_transport,
                     shard_layout=shard_layout,
                 )
             )
