@@ -29,11 +29,13 @@ import torch
 import torch.distributed as dist
 
 from megatron.core.inference.communication.torch_symm_triton import (
+    multimem_all_gatherv_2tensor,
     multimem_all_gatherv_3tensor,
     multimem_reduce_scatter_v,
 )
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, batch_invariant
 from megatron.core.inference.moe.metadata import fused_metadata_update
+from megatron.core.inference.moe.trtllm_bf16 import pack_routing
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import (
@@ -328,6 +330,11 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     # CUDA-graph padding tokens. Wired once by the context after gpu_view init.
     _real_token_count_tensor: Optional[torch.Tensor] = None
 
+    # Host-known bound on this step's gathered rows, set by the context when the grouped-GEMM
+    # backend needs one (TRT-LLM routed MoE, whose cost follows the rows it is handed). None:
+    # local rows x EP, exact when every EP rank runs the same token count.
+    _host_rows_bound: Optional[int] = None
+
     # ── Class-level symmetric buffer handles (allocated once at model init) ───────
     # Dtypes: hidden=bf16, routing=int64, probs=fp32, rsv=fp32.
     _symm_agv_hidden: Optional[dict] = None  # {"tensor": ..., "handle": ...}
@@ -336,6 +343,9 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
     _symm_rsv: Optional[dict] = None
     # moe_ep_invariant_combine: the RSV combine finishes the EP-invariant combine tree.
     _ep_invariant_combine: bool = False
+    # TRT-LLM routed MoE only: gathered packed routing (expert id << 16 | bf16 prob), int32
+    # [global_max, topk], in place of agv_r + agv_p.
+    _symm_agv_packed: Optional[dict] = None
 
     @classmethod
     def _get_rsv_tensor(cls) -> Optional[torch.Tensor]:
@@ -352,6 +362,11 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         each step by transfer_bookkeeping_to_gpu().
         """
         cls._real_token_count_tensor = tensor
+
+    @classmethod
+    def set_host_rows_bound(cls, rows: Optional[int]) -> None:
+        """Set this step's host-known bound on the gathered rows (None: local rows x EP)."""
+        cls._host_rows_bound = rows
 
     @classmethod
     def modify_real_token_count_for_mtp(cls, mtp_token_count: int) -> None:
@@ -385,6 +400,8 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         cls._symm_agv_probs = None
         cls._symm_rsv = None
         cls._ep_invariant_combine = False
+        cls._symm_agv_packed = None
+        cls._host_rows_bound = None
         cls._symm_metadata = None
         cls._real_token_count_tensor = None
 
@@ -396,6 +413,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         hidden_size: int,
         tp_ep_group: torch.distributed.ProcessGroup,
         ep_invariant_combine: bool = False,
+        packed_routing: bool = False,
     ) -> None:
         """Allocate all symmetric buffers and initialize class-level metadata.
 
@@ -412,6 +430,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
                 group when expert tensor parallelism is 1).
             ep_invariant_combine: ``moe_ep_invariant_combine``: token_combine sums the
                 rank partials as the top of the EP-invariant combine tree.
+            packed_routing: also allocate the packed-routing AGV buffer (TRT-LLM routed MoE).
         """
         tp_ep_size = get_pg_size(tp_ep_group)
         cls._ep_invariant_combine = ep_invariant_combine
@@ -450,6 +469,19 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             "ep_rsv", process_group=tp_ep_group, size_mb=_size_mb(rsv_shape, torch.float32)
         ).maybe_get_tensor(rsv_shape, dtype=torch.float32)
 
+        named_buffers = [
+            ("ep_agv_h", cls._symm_agv_hidden),
+            ("ep_agv_r", cls._symm_agv_routing),
+            ("ep_agv_p", cls._symm_agv_probs),
+            ("ep_rsv", cls._symm_rsv),
+        ]
+        if packed_routing:
+            assert (topk * 4) % 8 == 0, f"packed routing rows ({topk} x int32) must be 8-byte aligned"
+            cls._symm_agv_packed = SymmetricMemoryManager.get_buffer(
+                "ep_agv_pk", process_group=tp_ep_group, size_mb=_size_mb(agv_r_shape, torch.int32)
+            ).maybe_get_tensor(agv_r_shape, dtype=torch.int32)
+            named_buffers.append(("ep_agv_pk", cls._symm_agv_packed))
+
         # Small scratch buffer for fused metadata allgather (WORLD_SIZE int32s).
         cls._symm_metadata = SymmetricMemoryManager.get_buffer(
             "ep_meta", process_group=tp_ep_group, size_mb=_size_mb(meta_shape, torch.int32)
@@ -457,13 +489,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
 
         failed = [
             (name, SymmetricMemoryManager.get_buffer(name).init_failure_reason)
-            for name, buf in (
-                ("ep_agv_h", cls._symm_agv_hidden),
-                ("ep_agv_r", cls._symm_agv_routing),
-                ("ep_agv_p", cls._symm_agv_probs),
-                ("ep_rsv", cls._symm_rsv),
-                ("ep_meta", cls._symm_metadata),
-            )
+            for name, buf in named_buffers + [("ep_meta", cls._symm_metadata)]
             if buf["handle"] is None
         ]
         if failed:
@@ -483,23 +509,31 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         """Per-step metadata update; invoked from the first instance's token_dispatch.
 
         For FlashInfer, first masks the routing buffer with -1 so rows beyond
-        valid_tokens are ignored by the GEMM. The fused NVLS metadata update then
-        provides the cross-rank fence which prevents a late local clear from erasing
-        an early peer AGV write. The AGV overwrites [0, valid_tokens) in-place.
+        valid_tokens are ignored by the GEMM; the TRT-LLM routed MoE masks its packed routing
+        buffer the same way, since it may run past valid_tokens up to the host row bound. The
+        fused NVLS metadata update then provides the cross-rank fence which prevents a late
+        local clear from erasing an early peer AGV write. The AGV overwrites
+        [0, valid_tokens) in-place.
         """
         cls = NVLSAllGatherVDispatcher
+        # self.tp_size is the expert-TP size: the AGV spans the tp_ep group.
+        host_rows = local_tokens * self.tp_size * self.ep_size
+        if cls._host_rows_bound is not None:
+            host_rows = cls._host_rows_bound
+        host_rows = min(
+            host_rows, cls._per_rank_worst_case_token_count * self.tp_size * self.ep_size
+        )
         if self.config.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER:
             cls._symm_agv_routing["tensor"].fill_(-1)
+        elif self._packed_routing:
+            cls._symm_agv_packed["tensor"].fill_(-1 << 16)  # expert -1, probability 0
         fused_metadata_update(
             local_tokens=local_tokens,
             local_buf=cls._symm_metadata["tensor"],
             symm_mem_hdl=cls._symm_metadata["handle"],
             step_metadata=cls._step_metadata,
         )
-        # self.tp_size is the expert-TP size: the AGV spans the tp_ep group.
-        InferenceAllGatherDispatcherBase._host_valid_tokens_estimate = (
-            local_tokens * self.tp_size * self.ep_size
-        )
+        InferenceAllGatherDispatcherBase._host_valid_tokens_estimate = host_rows
 
     def __init__(
         self,
@@ -517,6 +551,12 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
             runs_metadata_sync=runs_metadata_sync,
         )
         self.topk = config.moe_router_topk
+        # TRT-LLM routed MoE: pack routing locally before the dispatch and gather only the
+        # packed int32.
+        self._packed_routing = (
+            InferenceGroupedGemmBackend.from_config(config.inference_grouped_gemm_backend)
+            == InferenceGroupedGemmBackend.TRTLLM_BF16_ROUTED
+        )
         # Rank inside pg_collection.tp — the *standard* TP group that SP shards
         # the routing map along. Base class self.tp_rank is the expt_tp rank,
         # which is not what we want for the SP padding offset.
@@ -585,6 +625,9 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         # discarded downstream -- but it scales the MoE cost with the CUDA-graph
         # bucket rather than the live batch, which is most of the bucket
         # whenever the batch is draining.
+        if self._packed_routing:
+            return self._token_dispatch_packed(hidden_states, probs)
+
         if self.__class__._real_token_count_tensor is not None:
             mask_routing_padding(
                 self.routing_map, self.__class__._real_token_count_tensor, self.sp_rank
@@ -636,6 +679,47 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         probs = agv_p["tensor"].view(global_max, topk)
         hidden_states = agv_h["tensor"].view(global_max, hidden_dim)
         return hidden_states, probs
+
+    def _token_dispatch_packed(self, hidden_states, probs):
+        """TRT-LLM routed MoE path: pack routing locally, then AllGather-V hidden + packed int32.
+
+        pack_routing also masks CUDA-graph padding rows to expert -1 (mask_routing_padding's
+        job). Returns the gathered hidden states and the local probs, which the TRT-LLM experts
+        ignore; self.routing_map becomes the gathered packed routing [global_max, topk] int32.
+        """
+        local_tokens = hidden_states.shape[0]
+        packed = pack_routing(
+            self.routing_map,
+            probs,
+            self.__class__._real_token_count_tensor,
+            row_offset=self.sp_rank * local_tokens,
+        )
+        if self.tp_size * self.ep_size == 1:
+            if self._runs_metadata_sync:
+                InferenceAllGatherDispatcherBase._valid_tokens_tensor.fill_(local_tokens)
+                InferenceAllGatherDispatcherBase._host_valid_tokens_estimate = local_tokens
+            self.routing_map = packed
+            return hidden_states, probs
+
+        if self._runs_metadata_sync:
+            self.update_metadata(local_tokens)
+        cls = self.__class__
+        agv_h, agv_pk = cls._symm_agv_hidden, cls._symm_agv_packed
+        assert agv_pk is not None, "packed-routing AGV buffer not allocated"
+        multimem_all_gatherv_2tensor(
+            agv_h["tensor"],
+            agv_pk["tensor"],
+            hidden_states,
+            packed,
+            agv_h["handle"],
+            agv_pk["handle"],
+            rank_token_offset=self._rank_token_offset(),
+            ep_max_tokens=self._ep_max_tokens(),
+            per_rank_max_tokens=self._per_rank_worst_case_token_count,
+        )
+        global_max = self._per_rank_worst_case_token_count * self.tp_size * self.ep_size
+        self.routing_map = agv_pk["tensor"].view(global_max, self.topk)
+        return agv_h["tensor"].view(global_max, hidden_states.shape[1]), probs
 
     def dispatch_postprocess(self, hidden_states, probs):
         """Pass-through: mcore_fused_moe operates directly on the gathered tensors."""
