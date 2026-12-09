@@ -547,6 +547,7 @@ class TestTEFusedMLPWithGroupedLinearSpec:
             pytest.skip(reason)
         native_params = precision.endswith("_native")
         compute_precision = precision.removesuffix("_native")
+        # TODO: Remove this legacy-TE workaround once CI requires TE 3.0+.
         # Older TE omits the probability tensor for unit activation scales, but the
         # NVFP4 RHT-amax wrapper still requires it (fixed in TE #3851). Gate these
         # cases on TE 3.0+, including development builds.
