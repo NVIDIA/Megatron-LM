@@ -65,6 +65,7 @@ class SymmetricMemoryBuffer:
     def __init__(self, size_in_mb, process_group):
         self.size_mb = size_in_mb
         self.init_failure_reason: Optional[str] = None
+        self._multicast_missing = False
         if not HAVE_TORCH_SYMM_MEM:
             self.init_failure_reason = "torch.distributed._symmetric_memory not importable"
             self.symm_buffer = None
@@ -84,6 +85,31 @@ class SymmetricMemoryBuffer:
                 self.init_failure_reason = f"{type(e).__name__}: {e}"
                 self.symm_buffer = None
                 self.symm_mem_hdl = None
+            else:
+                # PyTorch maps the buffer without multicast when the fabric cannot provide
+                # it ("Gracefully skipping multicast initialization"), e.g. when the multicast
+                # objects, which every job on an NVLink domain shares, are exhausted.
+                # Peer-to-peer kernels can still use the buffer; multimem kernels cannot.
+                if process_group.size() > 1 and not self.has_multicast:
+                    self._multicast_missing = True
+                    self.init_failure_reason = (
+                        "no NVLS multicast mapping: PyTorch skipped multicast initialization, "
+                        "most likely because the NVLink domain's multicast objects, which "
+                        "every job on it shares, are exhausted"
+                    )
+
+    @property
+    def has_multicast(self) -> bool:
+        """Whether the buffer has the NVLS multicast mapping the multimem collectives use."""
+        return self.symm_mem_hdl is not None and bool(self.symm_mem_hdl.multicast_ptr)
+
+    def _check_multicast(self, multicast: bool) -> None:
+        """Multimem kernels would address the missing mapping's null pointer: fail here."""
+        if multicast and self._multicast_missing:
+            raise RuntimeError(
+                f"Symmetric memory buffer has {self.init_failure_reason}; the NVLS "
+                "collectives need it"
+            )
 
     def _can_allocate(self, numel, dtype) -> bool:
         """
@@ -102,7 +128,7 @@ class SymmetricMemoryBuffer:
         required_bytes = numel * torch.tensor([], dtype=dtype).element_size()
         return self.symm_buffer[0:required_bytes].view(dtype).view(numel)
 
-    def maybe_get_tensors(self, tensor_specs, alignment=16):
+    def maybe_get_tensors(self, tensor_specs, alignment=16, multicast=True):
         """
         Pack multiple tensors contiguously in the symmetric buffer with alignment.
 
@@ -112,6 +138,9 @@ class SymmetricMemoryBuffer:
         Args:
             tensor_specs: list of (numel, dtype) tuples.
             alignment: byte alignment for each tensor's start offset (default 16).
+            multicast: whether the caller runs multimem kernels, which need the NVLS
+                multicast mapping (raises if PyTorch created the buffer without one);
+                peer-to-peer kernels pass False.
 
         Returns:
             {"handle": None, "tensors": None} if unavailable or insufficient space.
@@ -121,6 +150,7 @@ class SymmetricMemoryBuffer:
         _NONE_RESULT = {"handle": None, "tensors": None}
         if self.symm_mem_hdl is None:
             return _NONE_RESULT
+        self._check_multicast(multicast)
 
         # Compute aligned byte sizes and running offsets
         slices = []
@@ -140,13 +170,15 @@ class SymmetricMemoryBuffer:
 
         return {"handle": self.symm_mem_hdl, "tensors": tensors}
 
-    def maybe_get_tensor(self, tensor_shape, dtype):
+    def maybe_get_tensor(self, tensor_shape, dtype, multicast=True):
         """
         Returns (potentially) a sub-tensor from the self.symm_buffer for the given shape.
-        If enough symmetric memory is not available, returns None.
+        If enough symmetric memory is not available, returns None. Raises if the caller
+        runs multimem kernels (`multicast`) and the buffer has no NVLS multicast mapping.
         """
         if self.symm_mem_hdl is None:
             return {"tensor": None, "handle": None}
+        self._check_multicast(multicast)
         numel = reduce(operator.mul, tensor_shape, 1)
         if not self._can_allocate(numel, dtype):
             return {"tensor": None, "handle": None}

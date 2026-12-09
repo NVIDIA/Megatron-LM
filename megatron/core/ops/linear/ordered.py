@@ -149,7 +149,7 @@ class _TPShardRowLinear(torch.autograd.Function):
         if group.size() > 1 and x.shape[0] % group.size() == 0:
             scratch = SymmetricMemoryManager.get_buffer(
                 key, process_group=group, size_mb=size_mb
-            ).maybe_get_tensor(shape, x.dtype)
+            ).maybe_get_tensor(shape, x.dtype, multicast=False)
         if use_te_gemm:
             # Keep TE's GEMM definition: a torch GEMM need not have the same fp32 bits.
             assert num_shards == 1
