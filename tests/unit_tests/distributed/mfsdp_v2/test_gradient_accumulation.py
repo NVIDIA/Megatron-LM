@@ -422,7 +422,7 @@ def _forward_backward(model, inputs, node, *, sharded: bool) -> torch.Tensor:
     """Run one node, explicitly unsharding and resharding for the sharded model."""
     if sharded:
         model.context.allgather_stream.wait_stream(model.context.current_stream())
-        model.unshard()
+        model.unshard(wait=True)
     loss = model[node](inputs).square().mean()
     loss.backward()
     if sharded:

@@ -306,13 +306,13 @@ class FsdpModule:
             # A REGISTRATION order has no recomputation events.
             return not is_recomputing
 
-        self.unshard(Phase.FORWARD)
+        self.unshard(Phase.FORWARD, wait=True)
         if should_prefetch():
             self._prefetch_parameter_groups(
                 Phase.FORWARD, self._schedule_policy.forward_prefetch_size
             )
 
-    def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
+    def unshard(self, phase: Phase | None = None, *, wait: bool) -> None:
         """Enqueue this module's all-gather and optionally make compute wait for it.
 
         Args:
@@ -457,7 +457,7 @@ class FsdpModule:
             context.pre_backward()
 
         prefetch = not context.is_recording_execution_order
-        self.unshard(Phase.BACKWARD)
+        self.unshard(Phase.BACKWARD, wait=True)
         if prefetch:
             self._prefetch_parameter_groups(
                 Phase.BACKWARD, self._schedule_policy.backward_prefetch_size
