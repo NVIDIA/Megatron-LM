@@ -189,8 +189,9 @@ def _collect_param_norm_constraints(
             if name is None or not constraint.parameter.requires_grad:
                 raise ValueError("A norm recipe must select trainable parameters of its chunk")
             first = declarations.setdefault(constraint.parameter, replace(constraint, name=name))
-            if first.validation_key() != constraint.validation_key():
-                raise ValueError(f"Conflicting norm constraints for {name}")
+            first_key, key = first.validation_key(), constraint.validation_key()
+            if first_key != key:
+                raise ValueError(f"Conflicting norm constraints for {name}: {first_key} != {key}")
 
     for index, chunk in enumerate(model_chunks):
         prefix = f"chunk{index}." if len(model_chunks) > 1 else ""

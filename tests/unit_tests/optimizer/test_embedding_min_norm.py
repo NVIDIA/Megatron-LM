@@ -288,7 +288,11 @@ def test_shared_weight_declarations_must_agree_on_vector_axis(output_axis):
         return [ParamNormConstraint(chunk.weight, rule, vector_axis=axis)]
 
     if output_axis == "columns":
-        with pytest.raises(ValueError, match=r"Conflicting norm constraints for chunk1\.weight"):
+        with pytest.raises(
+            ValueError,
+            match=r"Conflicting norm constraints for chunk1\.weight: "
+            r"\('rows', .*\) != \('columns', ",
+        ):
             _collect_param_norm_constraints([embedding, output], recipe)
     else:
         (constraint,) = _collect_param_norm_constraints([embedding, output], recipe)

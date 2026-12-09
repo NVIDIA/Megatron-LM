@@ -826,7 +826,10 @@ def test_flag_tied_copies_on_one_rank_need_one_rule(groups) -> None:
         ValueError, match="on rank 0: Trainable tied copies on one rank must"
     ) as exc:
         check.validate()
-    assert "chunk0.input_0:" in str(exc.value)
+    assert (
+        "chunk0.input_0: ('rows', 'megatron.core.optimizer.param_norm_constraints', "
+        "'EmbeddingMinNorm'" in str(exc.value)
+    )
     assert "chunk1.input_1: unselected" in str(exc.value)
 
 
