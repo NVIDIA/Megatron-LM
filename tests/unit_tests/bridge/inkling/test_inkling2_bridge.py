@@ -32,20 +32,24 @@ pytest.importorskip("transformers", minversion="5.23")
 
 from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.param_mapping import (
     ColumnParallelMapping,
     ReplicatedMapping,
     RowParallelMapping,
 )
-from megatron.bridge.models.inkling import Inkling2Bridge, Inkling2Config, Inkling2ModelConfig
-from megatron.bridge.models.inkling.inkling2_bridge import (
+from megatron.bridge.models.inkling.inkling2 import (
+    Inkling2Bridge,
+    Inkling2Config,
+    Inkling2ModelConfig,
+)
+from megatron.bridge.models.inkling.inkling2.inkling2_bridge import (
     _FLOAT32_PARAM_SUFFIXES,
     _InterleavedGatedExpertMapping,
     _vision_config_dict,
 )
-from megatron.bridge.models.inkling.inkling2_quantization import companion_keys
+from megatron.bridge.models.inkling.inkling2.inkling2_quantization import companion_keys
 from megatron.training.config import (
     CheckpointConfig,
     InferenceConfigContainer,
@@ -278,7 +282,7 @@ def _save_run_config(checkpoint_dir: Path, model_config: Inkling2ModelConfig) ->
 @pytest.fixture
 def config_only_checkpoint(monkeypatch):
     """The run-config loader expects a torch_dist checkpoint; these tests exercise only its config path."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
 
     monkeypatch.setattr(
         checkpoint_module.dist_checkpointing,

@@ -579,7 +579,7 @@ if __name__ == "__main__":
     _mtt.get_standard_config_overrides = _patched_get_opt_cfg_overrides
 
     # `pretrain()` no longer accepts extra_args_provider / args_defaults; parse
-    # args up-front instead (see pretrain_mamba.py for the same pattern).
+    # args up-front instead (see pretrain_hybrid.py for the same pattern).
     args = parse_and_validate_args(
         extra_args_provider=mamba_flex_extra_args_provider,
         args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},

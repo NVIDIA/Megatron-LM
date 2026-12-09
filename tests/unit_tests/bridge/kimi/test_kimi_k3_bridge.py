@@ -21,25 +21,25 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion.model_bridge import (
+from megatron.bridge.conversion.model_bridge import (
     HFSourcedWeightTuple,
     HFWeightTuple,
     MegatronModelBridge,
 )
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.param_mapping import (
     ColumnParallelMapping,
     ReplicatedMapping,
     RowParallelMapping,
 )
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.kimi.kimi_k3_bridge import KimiK3Bridge
-from megatron.bridge.models.kimi.kimi_k3_config import (
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.models.common.base import ModelConfig
+from megatron.bridge.models.kimi.kimi_k3.kimi_k3_bridge import KimiK3Bridge
+from megatron.bridge.models.kimi.kimi_k3.kimi_k3_config import (
     KimiK3ModelConfig,
     KimiK3TransformerConfig,
     kimi_k3_stack_spec,
 )
-from megatron.bridge.models.kimi.modeling_kimi_k3.pipeline import (
+from megatron.bridge.models.kimi.kimi_k3.modeling.pipeline import (
     pack_stage_boundary,
     unpack_stage_boundary,
 )
@@ -51,7 +51,7 @@ from megatron.core.transformer.transformer_layer import TransformerLayer, Transf
 
 pytest.importorskip("fla", reason="Kimi K3 KDA layers require flash-linear-attention.")
 
-from megatron.bridge.models.kimi.modeling_kimi_k3.layers import (  # noqa: E402
+from megatron.bridge.models.kimi.kimi_k3.modeling.layers import (  # noqa: E402
     KimiK3Attention,
     KimiK3MoELayer,
 )

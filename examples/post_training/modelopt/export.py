@@ -44,7 +44,7 @@ except ImportError:
     MODELOPT_SUPPORTS_BRIDGE_EXPORT = False
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
+from megatron.bridge.conversion.modelopt_utils import check_exportable_quantizers
 from megatron.core.utils import unwrap_model
 from megatron.post_training.arguments import add_modelopt_args
 from megatron.post_training.model_config import (

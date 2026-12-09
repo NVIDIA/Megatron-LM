@@ -8,7 +8,7 @@
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 
 
 @dataclass(kw_only=True)

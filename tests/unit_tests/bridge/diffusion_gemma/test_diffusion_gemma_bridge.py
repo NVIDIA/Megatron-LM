@@ -20,12 +20,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.diffusion_gemma.diffusion_gemma_bridge import (
+from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_bridge import (
     DiffusionGemmaBridge,
     _normalized_diffusion_config,
     _TiedReplicatedMapping,
 )
-from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
+from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 
 pytestmark = pytest.mark.unit
 

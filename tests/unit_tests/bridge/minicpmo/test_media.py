@@ -7,7 +7,7 @@
 import pytest
 import torch
 
-from megatron.bridge.models.minicpmo.modeling_minicpmo.media import insert_media_embeddings
+from megatron.bridge.models.minicpmo.modeling.media import insert_media_embeddings
 
 
 def test_inserts_every_sample_and_preserves_gradients():

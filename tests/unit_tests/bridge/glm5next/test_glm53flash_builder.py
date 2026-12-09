@@ -14,22 +14,22 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from megatron.bridge.models.conversion import checkpoint as checkpoint_module
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.glm5next import glm53flash_builder
-from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge
-from megatron.bridge.models.glm5next.glm53flash_builder import GLM53FlashModelBuilder
-from megatron.bridge.models.glm5next.glm53flash_config import (
+from megatron.bridge.conversion import checkpoint as checkpoint_module
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
+from megatron.bridge.models.glm.glm53flash import glm53flash_builder
+from megatron.bridge.models.glm.glm53flash.glm53flash_bridge import GLM53FlashBridge
+from megatron.bridge.models.glm.glm53flash.glm53flash_builder import GLM53FlashModelBuilder
+from megatron.bridge.models.glm.glm53flash.glm53flash_config import (
     GLM53FlashModelConfig,
     GLM53FlashTransformerConfig,
 )
-from megatron.bridge.models.glm5next.modeling_glm53flash.model import glm5next_hybrid_stack_spec
-from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
+from megatron.bridge.models.glm.glm53flash.modeling.model import glm5next_hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 
 pytestmark = pytest.mark.unit
 
-_BUILDER_MODULE = "megatron.bridge.models.glm5next.glm53flash_builder"
+_BUILDER_MODULE = "megatron.bridge.models.glm.glm53flash.glm53flash_builder"
 
 
 def _hf_config(num_nextn_predict_layers: int = 0):

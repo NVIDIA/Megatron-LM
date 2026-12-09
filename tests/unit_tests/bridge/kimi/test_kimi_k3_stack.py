@@ -13,12 +13,12 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
-from megatron.bridge.models.kimi.modeling_kimi_k3.ops import KimiRMSNorm
-from megatron.bridge.models.kimi.modeling_kimi_k3.pipeline import unpack_stage_boundary
+from megatron.bridge.models.kimi.kimi_k3.modeling.ops import KimiRMSNorm
+from megatron.bridge.models.kimi.kimi_k3.modeling.pipeline import unpack_stage_boundary
 
 pytest.importorskip("fla", reason="Kimi K3 KDA layers require flash-linear-attention.")
 
-from megatron.bridge.models.kimi.modeling_kimi_k3 import stack as stack_module  # noqa: E402
+from megatron.bridge.models.kimi.kimi_k3.modeling import stack as stack_module  # noqa: E402
 
 _PATTERN = "K-KE+EKEKE+E"
 

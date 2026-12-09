@@ -2192,6 +2192,13 @@ def _add_inference_args(parser):
                        help='Which sampling kernels to use during inference. '
                             'Falls back to "torch" with a warning if "flashinfer" '
                             'is requested but the package is not installed.')
+    group.add_argument('--inference-dynamic-batching-dsa-backend',
+                       type=str, default='triton',
+                       choices=['triton', 'flashinfer'],
+                       help='Kernels for DSA-over-GQA attention with the simplified indexer in '
+                            'dynamic batching: "triton" (Megatron\'s Triton kernels; KV blocks '
+                            'a multiple of 128 tokens) or "flashinfer" (FlashInfer\'s DSA '
+                            'kernels and FA4).')
     group.add_argument('--use-same-sampling-seed-across-dp-ranks',
                        action='store_false', dest='offset_sampling_seed_by_dp_rank',
                        default=True,
@@ -2838,6 +2845,15 @@ def _add_training_args(parser):
                        help='Disable pinning of CPU memory for gradients.')
     group.add_argument('--no-pin-cpu-params', action='store_false', dest='pin_cpu_params',
                        help='Disable pinning of CPU memory for parameters.')
+    group.add_argument('--main-params-rounding', type=str, default='nearest',
+                       choices=['nearest', 'stochastic'],
+                       help='Rounding used when copying FP32 main params back to BF16 model '
+                       'params after each optimizer step. "stochastic" keeps BF16 weights equal '
+                       'to the main params in expectation so small updates are not lost; it '
+                       'changes training numerics and requires --bf16 and '
+                       '--use-distributed-optimizer.')
+    group.add_argument('--main-params-rounding-seed', type=int, default=0,
+                       help='Seed for --main-params-rounding stochastic.')
     group.add_argument('--no-persist-layer-norm', action='store_true',
                        help='Disable using persistent fused layer norm kernel. '
                        'This kernel supports only a set of hidden sizes. Please '

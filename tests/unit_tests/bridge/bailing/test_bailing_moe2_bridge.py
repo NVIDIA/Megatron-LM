@@ -36,10 +36,10 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
+from megatron.bridge.conversion.model_bridge import get_model_bridge
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
-from megatron.bridge.models.conversion.model_bridge import get_model_bridge
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.models.bailing.bailing_moe_v2.bailing_moe2_bridge import BailingMoeV2Bridge
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 
 _ABSENT = object()
 

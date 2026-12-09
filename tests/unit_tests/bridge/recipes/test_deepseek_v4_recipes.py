@@ -11,9 +11,11 @@ import pytest
 import torch
 from transformers import DeepseekV4Config
 
-from megatron.bridge.models.deepseek import deepseek_v4_bridge
-from megatron.bridge.models.deepseek.deepseek_v4_config import DeepSeekV4ModelConfig
-from megatron.bridge.recipes import deepseek_v4
+from megatron.bridge.models.deepseek.deepseek_v4 import deepseek_v4_bridge
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepSeekV4ModelConfig
+from megatron.bridge.models.deepseek.recipes.gb200 import deepseek_v4 as gb200_recipes
+from megatron.bridge.models.deepseek.recipes.gb300 import deepseek_v4 as gb300_recipes
+from megatron.bridge.models.deepseek.recipes.h100 import deepseek_v4 as h100_recipes
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, parse_hybrid_pattern
 from megatron.core.optimizer.optimizer_config import resolve_layer_wise_distributed_optimizer
@@ -49,6 +51,14 @@ RECIPE_PARAMS = [pytest.param(name, size, hf_id, id=name) for name, size, hf_id 
 NULL_TOKENIZER_PARAMS = [param for param in RECIPE_PARAMS if "proxy" not in param.values[0]]
 FP8MX = [name for name, _, _ in RECIPES if "fp8mx" in name]
 MUON = [name for name, _, _ in RECIPES if "muon" in name]
+# One recipe module per GPU, as in Bridge's recipes/deepseek/<gpu>/deepseek_v4.py.
+RECIPE_MODULES = {"h100": h100_recipes, "gb200": gb200_recipes, "gb300": gb300_recipes}
+
+
+def _recipe(name):
+    """Return recipe ``name`` from the module of the GPU it is written for (``<n>gpu_<gpu>``)."""
+    gpu = name.split("gpu_")[1].split("_")[0]
+    return getattr(RECIPE_MODULES[gpu], name)
 
 
 @pytest.fixture(autouse=True)
@@ -65,7 +75,7 @@ def hf_config_reads(monkeypatch):
         return DeepseekV4Config.from_dict(json.loads(fixture.read_text()))
 
     monkeypatch.setattr(
-        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry", load_config
+        "megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry", load_config
     )
     return reads
 
@@ -86,7 +96,7 @@ def gpu(monkeypatch):
     def set_gpu(*, blackwell, fused_dsa_kernels=False):
         capability = (10, 0) if blackwell else (9, 0)
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: capability)
-        for module in (deepseek_v4, deepseek_v4_bridge):
+        for module in (*RECIPE_MODULES.values(), deepseek_v4_bridge):
             monkeypatch.setattr(
                 module, "deepseek_v4_supports_blackwell_fused_kernels", lambda: blackwell
             )
@@ -125,7 +135,7 @@ def test_recipe_validates_serializes_and_finalizes(
 ):
     monkeypatch.chdir(tmp_path)
     launch_size(world_size)
-    recipe = getattr(deepseek_v4, name)
+    recipe = _recipe(name)
     cfg = recipe()
     # The conversion bridge's config for the Hugging Face architecture, as in Bridge.
     assert type(cfg.model) is DeepSeekV4ModelConfig
@@ -377,7 +387,7 @@ def _get(cfg, dotted):
 def test_recipe_keeps_bridge_settings(name, world_size, hf_id, launch_size):
     """Batch, data, optimizer, schedule, precision, routing and parallelism match Bridge."""
     launch_size(world_size)
-    cfg = getattr(deepseek_v4, name)()
+    cfg = _recipe(name)()
     cfg.finalize()
     actual = {key: _get(cfg, key) for key in {**_SHARED, **EXPECTED[name]}}
     assert actual == {**_SHARED, **EXPECTED[name]}
@@ -385,7 +395,7 @@ def test_recipe_keeps_bridge_settings(name, world_size, hf_id, launch_size):
 
 @pytest.mark.parametrize("name,world_size,hf_id", RECIPE_PARAMS)
 def test_architecture_comes_from_the_hf_config(name, world_size, hf_id, hf_config_reads):
-    cfg = getattr(deepseek_v4, name)()
+    cfg = _recipe(name)()
     assert hf_config_reads == [hf_id]
     assert cfg.model.extra_checkpoint_metadata == {"hf_model_id": hf_id}
     model = cfg.model.transformer
@@ -412,7 +422,7 @@ def test_architecture_comes_from_the_hf_config(name, world_size, hf_id, hf_confi
 @pytest.mark.parametrize("name,world_size,hf_id", RECIPE_PARAMS)
 def test_pipeline_segments_keep_attention_and_moe_pairs(name, world_size, hf_id, launch_size):
     launch_size(world_size)
-    cfg = getattr(deepseek_v4, name)()
+    cfg = _recipe(name)()
     cfg.finalize()
     model = cfg.model.transformer
     main_pattern, _, mtp_pattern = cfg.model.hybrid_layer_pattern.partition(Symbols.MTP_SEPARATOR)
@@ -438,7 +448,7 @@ def test_pipeline_segments_keep_attention_and_moe_pairs(name, world_size, hf_id,
 
 def test_proxy_keeps_the_first_six_blocks_and_mtp(launch_size):
     launch_size(8)
-    cfg = deepseek_v4.deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config()
+    cfg = gb200_recipes.deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config()
     cfg.finalize()
     model = cfg.model.transformer
     assert cfg.model.hybrid_layer_pattern == "WEWECEHECEHE/WE"
@@ -458,7 +468,7 @@ def test_proxy_keeps_the_first_six_blocks_and_mtp(launch_size):
 def test_fused_kernels_follow_the_gpu(name, world_size, hf_id, blackwell, gpu):
     """As in Bridge, fused mHC is on only when built on Blackwell; recipes fix their DSA backend."""
     gpu(blackwell=blackwell, fused_dsa_kernels=blackwell)
-    model = getattr(deepseek_v4, name)().model.transformer
+    model = _recipe(name)().model.transformer
     assert model.use_fused_mhc is blackwell
     assert model.mhc_norm_eps_inside_sqrt is not blackwell  # Fused mHC adds eps outside the sqrt.
     assert model.dsa_kernel_backend == ("cudnn" if "gb200" in name else "none")
@@ -468,7 +478,7 @@ def test_fused_kernels_follow_the_gpu(name, world_size, hf_id, blackwell, gpu):
 def test_mock_vocabulary_is_the_model_vocabulary(name, world_size, hf_id, launch_size):
     """As in Bridge, a NullTokenizer the size of DeepSeek-V4's 129,280-token vocabulary is used."""
     launch_size(world_size)
-    cfg = getattr(deepseek_v4, name)()
+    cfg = _recipe(name)()
     assert (cfg.tokenizer.tokenizer_type, cfg.tokenizer.vocab_size) == ("NullTokenizer", 129280)
     cfg.finalize()
     # What MLM does at startup: build the tokenizer, then bind its padded size if the model has
@@ -483,7 +493,7 @@ def test_mock_vocabulary_is_the_model_vocabulary(name, world_size, hf_id, launch
 @pytest.mark.parametrize("name", FP8MX)
 def test_mxfp8_recipes_evaluate_in_bf16(name):
     """As in Bridge, Transformer Engine linears train in MXFP8 and validate and evaluate in BF16."""
-    recipe = getattr(deepseek_v4, name)().model.transformer.quant_recipe
+    recipe = _recipe(name)().model.transformer.quant_recipe
     assert [(type(m), m.pattern, m.config_key) for m in recipe.matchers] == [
         (GlobMatcher, "*", "mxfp8_evaluate_bf16")
     ]
@@ -500,7 +510,7 @@ def test_mxfp8_recipes_evaluate_in_bf16(name):
 def test_muon_runs_without_the_layer_wise_optimizer(name, launch_size):
     """As in Bridge, Muon runs on each data-parallel rank, not as the layer-wise optimizer."""
     launch_size(64 if "gb200" in name else 32)
-    cfg = getattr(deepseek_v4, name)()
+    cfg = _recipe(name)()
     cfg.finalize()
     optimizer = cfg.optimizer
     assert resolve_layer_wise_distributed_optimizer(
@@ -515,9 +525,17 @@ def test_muon_runs_without_the_layer_wise_optimizer(name, launch_size):
 def test_shorter_runs_keep_the_bridge_decay_horizon(name, world_size, hf_id, launch_size):
     """Bridge fixes a tuned recipe's decay horizon when built; base recipes follow train_iters."""
     launch_size(world_size)
-    cfg = getattr(deepseek_v4, name)()
+    cfg = _recipe(name)()
     cfg.train.train_iters = 100
     cfg.scheduler.lr_warmup_iters = 10
     cfg.finalize()
     fixed = cfg.optimizer.lr == 2.7e-4  # The tuned Adam and Muon recipes.
     assert cfg.scheduler.lr_decay_iters == (1_000_000 if fixed else 100)
+
+
+def test_each_gpu_module_exports_the_recipes_for_its_gpu():
+    expected = {
+        gpu: sorted(name for name, _, _ in RECIPES if f"gpu_{gpu}_" in name)
+        for gpu in RECIPE_MODULES
+    }
+    assert {gpu: sorted(module.__all__) for gpu, module in RECIPE_MODULES.items()} == expected

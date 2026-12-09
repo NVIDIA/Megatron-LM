@@ -1534,12 +1534,16 @@ def test_dsa_gqa_deterministic_rows_replay(query_lengths, kv_lengths, num_decode
     """Deterministic DSA inference selects every row's keys, decode rows included, with
     FlashInfer's deterministic ragged top-k over Triton scores instead of GVR2 top-k.
 
-    The indexer keys take four distinct values, so most scores tie at the top-k cutoff. Eager
-    calls and CUDA-graph replays at the static context bound, with the score buffer split into
-    windows, must be bit-exact.
+    The layer's backend dispatch (``dsa_inference_attention``) routes ``dsa_backend="triton"``
+    here. The indexer keys take four distinct values, so most scores tie at the top-k cutoff.
+    Eager calls and CUDA-graph replays at the static context bound, with the score buffer split
+    into windows, must be bit-exact.
     """
     from megatron.core.inference.contexts.attention_context.dsa_metadata import DSAMetadata
     from megatron.core.transformer.experimental_attention_variant import dsa_gqa_inference
+    from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+        dsa_inference_attention,
+    )
     from megatron.core.tuning import policy as tuning_policy
 
     monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
@@ -1571,14 +1575,18 @@ def test_dsa_gqa_deterministic_rows_replay(query_lengths, kv_lengths, num_decode
     metadata.transfer(table, non_blocking=False)
     graphed = [False]
     context = SimpleNamespace(
+        dsa_backend="triton",
         num_speculative_tokens=0,
         dsa_metadata=metadata,
         max_sequence_length=bound,
         using_cuda_graph_this_step=lambda: graphed[0],
     )
 
+    dynamic_sparse_attention = dsa_inference_attention(context.dsa_backend)
+    assert dynamic_sparse_attention is dsa_gqa_inference.dynamic_sparse_attention
+
     def attend():
-        return dsa_gqa_inference.dynamic_sparse_attention(
+        return dynamic_sparse_attention(
             query=query,
             key_cache=keys,
             value_cache=values,
