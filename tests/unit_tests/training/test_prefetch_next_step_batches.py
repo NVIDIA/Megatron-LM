@@ -1,0 +1,418 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Tests for reading the next training step's batches during the optimizer step."""
+
+from argparse import ArgumentParser
+from collections import deque
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+
+from megatron.core.rerun_state_machine import RerunDataIterator, RerunMode
+from megatron.training import arguments
+from megatron.training import training as training_mod
+from megatron.training.datasets.prefetch import (
+    PrefetchIterator,
+    enable_batch_prefetch,
+    prefetch_batches,
+)
+
+
+class CountingSource:
+    """Iterator over `items` that records how many reads it served.
+
+    An item that is an exception is raised instead of returned, and reading on past the end
+    raises StopIteration, so tests can check that errors and exhaustion stay in order.
+    """
+
+    def __init__(self, items):
+        self.items = list(items)
+        self.reads = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.reads >= len(self.items):
+            self.reads += 1
+            raise StopIteration
+        item = self.items[self.reads]
+        self.reads += 1
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class StatefulSource(CountingSource):
+    """Source that checkpoints its own position, like an external dataloader with save_state."""
+
+    def save_state(self):
+        return {"reads": self.reads}
+
+
+class TestPrefetchIterator:
+    def test_passes_through_without_prefetch(self):
+        assert list(PrefetchIterator(CountingSource(range(3)))) == [0, 1, 2]
+
+    def test_prefetch_reads_exactly_the_requested_depth(self):
+        source = CountingSource(range(10))
+        it = PrefetchIterator(source)
+
+        it.prefetch(3)
+        assert source.reads == 3
+        it.prefetch(3)
+        assert source.reads == 3, "a full buffer must not read further"
+        assert next(it) == 0
+        it.prefetch(3)
+        assert source.reads == 4
+        it.prefetch(0)
+        assert source.reads == 4
+
+    def test_default_depth_is_the_number_consumed_since_the_last_prefetch(self):
+        source = CountingSource(range(20))
+        it = PrefetchIterator(source)
+
+        it.prefetch()
+        assert source.reads == 0, "nothing consumed yet, nothing to read ahead"
+        assert [next(it) for _ in range(3)] == [0, 1, 2]
+        it.prefetch()
+        assert source.reads == 6
+        assert [next(it) for _ in range(5)] == [3, 4, 5, 6, 7]
+        it.prefetch()
+        assert source.reads == 13
+        it.prefetch()
+        assert source.reads == 13, "no reads since the last prefetch, so no further read-ahead"
+
+    def test_interleaved_prefetch_preserves_order(self):
+        it = PrefetchIterator(CountingSource(range(30)))
+        consumed = []
+        for num_microbatches in [3, 3, 5, 2, 4]:
+            consumed += [next(it) for _ in range(num_microbatches)]
+            it.prefetch()
+        assert consumed == list(range(17))
+
+    def test_exhaustion_is_raised_after_buffered_items(self):
+        source = CountingSource(range(2))
+        it = PrefetchIterator(source)
+
+        it.prefetch(5)
+        it.prefetch(5)
+        assert source.reads == 3, "prefetch must stop at the first StopIteration"
+        assert next(it) == 0
+        assert next(it) == 1
+        with pytest.raises(StopIteration):
+            next(it)
+
+    def test_error_is_raised_at_its_position_and_reading_resumes(self):
+        error = ValueError("corrupt sample")
+        source = CountingSource([0, 1, error, 3])
+        it = PrefetchIterator(source)
+
+        it.prefetch(4)
+        assert source.reads == 3, "prefetch must not read past an error"
+        assert next(it) == 0
+        assert next(it) == 1
+        with pytest.raises(ValueError) as raised:
+            next(it)
+        assert raised.value is error
+        assert next(it) == 3, "the source is read again once the held error was delivered"
+
+    def test_held_stop_iteration_is_delivered_once(self):
+        queue = deque([0])
+
+        class QueueSource:
+            def __next__(self):
+                if not queue:
+                    raise StopIteration
+                return queue.popleft()
+
+        it = PrefetchIterator(QueueSource())
+        it.prefetch(2)
+        assert next(it) == 0
+        with pytest.raises(StopIteration):
+            next(it)
+        queue.append(1)
+        assert next(it) == 1, "a source that can be read again after StopIteration still works"
+
+    def test_keyboard_interrupt_is_not_held(self):
+        class InterruptedSource:
+            def __next__(self):
+                raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            PrefetchIterator(InterruptedSource()).prefetch(1)
+
+
+class TestEnableAndPrefetchBatches:
+    @pytest.mark.parametrize("data_iterator", [None, [], [None, None], iter(range(3))])
+    def test_ignores_anything_but_rerun_iterators(self, data_iterator):
+        enable_batch_prefetch(data_iterator)
+        prefetch_batches(data_iterator)
+        if hasattr(data_iterator, "__next__"):
+            assert next(data_iterator) == 0
+
+    def test_prefetch_without_enable_is_a_no_op(self):
+        source = CountingSource(range(10))
+        rerun_iterator = RerunDataIterator(source)
+        next(rerun_iterator)
+
+        prefetch_batches(rerun_iterator)
+
+        assert rerun_iterator.iterable is source
+        assert source.reads == 1
+
+    def test_wraps_below_the_rerun_iterator_and_reads_one_step_ahead(self):
+        source = CountingSource(range(10))
+        rerun_iterator = RerunDataIterator(source)
+
+        enable_batch_prefetch(rerun_iterator)
+        assert isinstance(rerun_iterator.iterable, PrefetchIterator)
+        assert rerun_iterator.iterable.source is source
+        assert source.reads == 0, "enabling must not read"
+
+        assert [next(rerun_iterator), next(rerun_iterator)] == [0, 1]
+        prefetch_batches(rerun_iterator)
+        assert source.reads == 4
+        assert [next(rerun_iterator) for _ in range(3)] == [2, 3, 4]
+
+    def test_enabling_is_idempotent(self):
+        source = CountingSource(range(10))
+        rerun_iterator = RerunDataIterator(source)
+
+        enable_batch_prefetch(rerun_iterator)
+        wrapper = rerun_iterator.iterable
+        enable_batch_prefetch(rerun_iterator)
+
+        assert rerun_iterator.iterable is wrapper
+        assert wrapper.source is source
+
+    def test_training_loop_sees_the_unprefetched_sequence(self):
+        rerun_iterator = RerunDataIterator(CountingSource(range(40)))
+        enable_batch_prefetch(rerun_iterator)
+        consumed = []
+        # Changing microbatch counts (batch-size ramp-up) only change how far ahead it reads.
+        for num_microbatches in [2, 2, 4, 4, 6, 6]:
+            consumed += [next(rerun_iterator) for _ in range(num_microbatches)]
+            prefetch_batches(rerun_iterator)
+        assert consumed == list(range(24))
+
+    def test_ranks_that_do_not_read_never_read_ahead(self):
+        source = CountingSource(range(10))
+        rerun_iterator = RerunDataIterator(source)
+        enable_batch_prefetch(rerun_iterator)
+
+        for _ in range(3):
+            prefetch_batches(rerun_iterator)
+
+        assert source.reads == 0
+
+    def test_leaves_stateful_sources_alone(self):
+        source = StatefulSource(range(10))
+        rerun_iterator = RerunDataIterator(source)
+
+        with pytest.warns(UserWarning, match="save_state"):
+            enable_batch_prefetch(rerun_iterator)
+        next(rerun_iterator)
+        prefetch_batches(rerun_iterator)
+
+        assert rerun_iterator.iterable is source
+        assert source.reads == 1
+        assert rerun_iterator.iterable.save_state() == {"reads": 1}
+
+    def test_model_chunks_with_distinct_sources_are_each_prefetched(self):
+        sources = [CountingSource(range(10)), CountingSource(range(10, 20))]
+        rerun_iterators = [RerunDataIterator(source) for source in sources]
+        enable_batch_prefetch(rerun_iterators)
+
+        assert [next(rerun_iterators[0]) for _ in range(3)] == [0, 1, 2]
+        assert next(rerun_iterators[1]) == 10
+        prefetch_batches(rerun_iterators)
+
+        assert [source.reads for source in sources] == [6, 2]
+
+    def test_model_chunks_sharing_a_source_share_one_wrapper(self):
+        source = CountingSource(range(20))
+        rerun_iterators = [RerunDataIterator(source), RerunDataIterator(source)]
+        enable_batch_prefetch(rerun_iterators)
+
+        assert rerun_iterators[0].iterable is rerun_iterators[1].iterable
+        assert [next(rerun_iterators[0]), next(rerun_iterators[1]), next(rerun_iterators[0])] == [
+            0,
+            1,
+            2,
+        ]
+        prefetch_batches(rerun_iterators)
+
+        assert source.reads == 6, "a shared source is read ahead once, by the reads of both chunks"
+        assert [next(rerun_iterators[1]), next(rerun_iterators[0])] == [3, 4]
+
+    def test_mixed_stateful_and_plain_sources(self):
+        plain, stateful = CountingSource(range(10)), StatefulSource(range(10))
+        rerun_iterators = [RerunDataIterator(plain), RerunDataIterator(stateful), None]
+
+        with pytest.warns(UserWarning, match="save_state"):
+            enable_batch_prefetch(rerun_iterators)
+        next(rerun_iterators[0])
+        next(rerun_iterators[1])
+        prefetch_batches(rerun_iterators)
+
+        assert plain.reads == 2
+        assert stateful.reads == 1
+        assert rerun_iterators[1].iterable is stateful
+
+    def test_rerun_replay_only_holds_consumed_batches(self):
+        source = CountingSource(range(10))
+        rerun_iterator = RerunDataIterator(source)
+        enable_batch_prefetch(rerun_iterator)
+        state_machine = mock.Mock(get_mode=mock.Mock(return_value=RerunMode.VALIDATE_RESULTS))
+
+        with mock.patch(
+            "megatron.core.rerun_state_machine.get_rerun_state_machine", return_value=state_machine
+        ):
+            assert [next(rerun_iterator), next(rerun_iterator)] == [0, 1]
+            rerun_iterator.rewind()
+            assert [next(rerun_iterator), next(rerun_iterator)] == [0, 1]
+            prefetch_batches(rerun_iterator)
+            assert source.reads == 4, "replayed batches are not counted as new reads"
+            assert rerun_iterator.saved_microbatches == [0, 1]
+
+            rerun_iterator.advance()
+            assert [next(rerun_iterator), next(rerun_iterator)] == [2, 3]
+            assert rerun_iterator.saved_microbatches == [2, 3]
+
+
+def test_flag_is_off_by_default_and_exposed_on_the_cli():
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    assert not parser.parse_args([]).prefetch_next_step_batches
+    assert parser.parse_args(["--prefetch-next-step-batches"]).prefetch_next_step_batches
+
+
+class _RerunThroughOptimizer:
+    """Run one forward/backward body and continue through the optimizer step."""
+
+    _ran = False
+
+    def should_run_forward_backward(self, data_iterator):
+        run, self._ran = not self._ran, True
+        return run
+
+    def should_checkpoint_and_exit(self):
+        return False, False, 0
+
+
+def _run_train_step(data_iterator, events, forward_backward_func):
+    args = SimpleNamespace(
+        save_params_interval=None,
+        save_activations_interval=None,
+        save_tokens_per_expert_interval=None,
+        save_wgrads_interval=None,
+        save_dgrads_interval=None,
+        reuse_grad_buf_for_mxfp8_param_ag=False,
+        overlap_param_gather=False,
+        seq_length=8,
+        micro_batch_size=1,
+        decoder_seq_length=None,
+        empty_unused_memory_level=0,
+        vision_pretraining=False,
+        qk_clip=False,
+        log_num_zeros_in_grad=False,
+        data_parallel_size=1,
+        gtp_weight_remat_size=1,
+    )
+    pg_collection = SimpleNamespace(mp=object(), pp=object(), dp_cp=object(), dp_cp_gtp_remat=None)
+    model = [
+        SimpleNamespace(
+            force_all_reduce=False, zero_grad_buffer=lambda: None, pg_collection=pg_collection
+        )
+    ]
+    optimizer = SimpleNamespace(
+        zero_grad=lambda: None, step=lambda: events.append("optimizer") or (True, 1.0, 0)
+    )
+
+    def success_reduction(value, group):
+        events.append("success-sync")
+        return value
+
+    with (
+        mock.patch.object(training_mod, "get_args", return_value=args),
+        mock.patch.object(training_mod, "get_timers", return_value=mock.MagicMock()),
+        mock.patch.object(
+            training_mod, "get_rerun_state_machine", return_value=_RerunThroughOptimizer()
+        ),
+        mock.patch.object(training_mod, "get_num_microbatches", return_value=2),
+        mock.patch.object(training_mod, "has_nvidia_modelopt", False),
+        mock.patch.object(training_mod, "is_pp_last_stage", return_value=False),
+        mock.patch.object(training_mod, "_get_samples_seen_in_iteration", return_value=2),
+        mock.patch.object(
+            training_mod, "logical_and_across_model_parallel_group", side_effect=success_reduction
+        ),
+        mock.patch.object(
+            training_mod,
+            "reduce_max_stat_across_model_parallel_group",
+            side_effect=lambda value, group: value,
+        ),
+    ):
+        training_mod.train_step(
+            forward_step_func=lambda *a, **k: None,
+            data_iterator=data_iterator,
+            model=model,
+            optimizer=optimizer,
+            opt_param_scheduler=mock.MagicMock(),
+            config=SimpleNamespace(barrier_with_L1_time=False, log_max_attention_logit=False),
+            forward_backward_func=forward_backward_func,
+            iteration=0,
+        )
+
+
+def _read_two(events):
+    def forward_backward_func(data_iterator, **kwargs):
+        events.append(("read", next(data_iterator), next(data_iterator)))
+        return []
+
+    return forward_backward_func
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_train_step_reads_ahead_after_the_optimizer_step(run_config, enabled):
+    run_config.train.prefetch_next_step_batches = enabled
+    source = CountingSource(range(10))
+    data_iterator = RerunDataIterator(source)
+    enable_batch_prefetch(data_iterator)
+    events = []
+
+    for _ in range(2):
+        _run_train_step(data_iterator, events, _read_two(events))
+        events.append(("source-reads", source.reads))
+
+    assert [e for e in events if e[0] == "read"] == [("read", 0, 1), ("read", 2, 3)]
+    assert events.count("optimizer") == 2
+    if enabled:
+        assert [e for e in events if e[0] == "source-reads"] == [
+            ("source-reads", 4),
+            ("source-reads", 6),
+        ]
+    else:
+        assert [e for e in events if e[0] == "source-reads"] == [
+            ("source-reads", 2),
+            ("source-reads", 4),
+        ]
+
+
+def test_train_step_prefetches_before_the_host_waits_on_the_optimizer(run_config):
+    run_config.train.prefetch_next_step_batches = True
+    source = CountingSource(range(10))
+    data_iterator = RerunDataIterator(source)
+    enable_batch_prefetch(data_iterator)
+    events = []
+
+    def recorded_prefetch(it):
+        events.append("prefetch")
+        prefetch_batches(it)
+
+    with mock.patch.object(training_mod, "prefetch_batches", side_effect=recorded_prefetch):
+        _run_train_step(data_iterator, events, _read_two(events))
+
+    assert events.index("optimizer") < events.index("prefetch") < events.index("success-sync")
+    assert source.reads == 4

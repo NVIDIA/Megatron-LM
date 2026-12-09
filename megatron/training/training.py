@@ -157,6 +157,7 @@ from megatron.training.checkpointing import (
 from megatron.training.config import TrainingConfig, ValidationConfig
 from megatron.training.config.container import PretrainConfigContainer
 from megatron.training.datasets.data_samplers import build_pretraining_data_loader
+from megatron.training.datasets.prefetch import enable_batch_prefetch, prefetch_batches
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.initialize import (
     initialize_megatron,
@@ -1895,6 +1896,8 @@ def pretrain(
                 )
             if not build_train:
                 train_data_iterator = None
+            elif cfg_container.train.prefetch_next_step_batches:
+                enable_batch_prefetch(train_data_iterator)
     else:
         # Caller-managed training data with no datasets at all (e.g. RL rollouts).
         # The flags follow the hooks: train when there are iterations, validate only when
@@ -3442,6 +3445,9 @@ def train_step(
     )
     with _opt_cm as _opt_span:
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        if cfg.train.prefetch_next_step_batches:
+            # Load the next step's batches on the host while the GPU runs the optimizer step.
+            prefetch_batches(data_iterator)
         if _opt_span is not None:
             _otel_set_attrs(_opt_span, {
                 "megatron.update_successful": bool(update_successful),
