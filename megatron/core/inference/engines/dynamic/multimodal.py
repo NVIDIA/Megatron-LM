@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from megatron.core.inference.inference_request import (
+    MEDIA_SPANS_FIELD,
     PREFIX_EOS_TOKEN_ID_FIELD,
     PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
     PREFIX_MEDIA_COUNT_FIELD,
@@ -40,7 +41,13 @@ _MULTIMODAL_STITCHING_FIELDS = {
     PREFIX_MEDIA_COUNT_FIELD: (
         "a nonnegative integer counting logical image/video items in the previous prefix"
     ),
+    MEDIA_SPANS_FIELD: (
+        "a list of (offset, length) media spans of the whole prompt: expanded prefix runs, "
+        "then one length-1 span per compact suffix placeholder"
+    ),
 }
+# Without spans, every media token in the prompt is treated as real.
+_OPTIONAL_STITCHING_FIELDS = {MEDIA_SPANS_FIELD}
 
 
 def _take_expanded_prefix_stitching_metadata(offload_params):
@@ -48,10 +55,11 @@ def _take_expanded_prefix_stitching_metadata(offload_params):
     if not isinstance(offload_params, dict):
         return None, offload_params
 
-    required_fields = set(_MULTIMODAL_STITCHING_FIELDS)
-    if not required_fields.intersection(offload_params):
+    stitching_fields = set(_MULTIMODAL_STITCHING_FIELDS)
+    if not stitching_fields.intersection(offload_params):
         return None, offload_params
 
+    required_fields = stitching_fields - _OPTIONAL_STITCHING_FIELDS
     missing_fields = required_fields.difference(offload_params)
     if missing_fields:
         missing = "; ".join(
@@ -71,8 +79,15 @@ def _take_expanded_prefix_stitching_metadata(offload_params):
                 f"expected {_MULTIMODAL_STITCHING_FIELDS[field]}."
             )
 
-    metadata = {field: offload_params[field] for field in required_fields}
-    consumed_fields = required_fields | {PREFIX_TEMPLATE_TOKEN_IDS_FIELD, PREFIX_EOS_TOKEN_ID_FIELD}
+    metadata = {
+        field: offload_params[field]
+        for field in stitching_fields
+        if offload_params.get(field) is not None
+    }
+    consumed_fields = stitching_fields | {
+        PREFIX_TEMPLATE_TOKEN_IDS_FIELD,
+        PREFIX_EOS_TOKEN_ID_FIELD,
+    }
     remaining = {key: value for key, value in offload_params.items() if key not in consumed_fields}
     return metadata, remaining or None
 
@@ -109,10 +124,12 @@ def _prepend_expanded_multimodal_prefix(
 
 
 def _split_media_spans(media_spans, prefix_length, num_tokens):
-    """Split prompt-wide spans into the prefix's expanded spans and the suffix's placeholder positions.
+    """
+    Split prompt-wide spans into the prefix's expanded spans and the suffix's
+    media placeholder token positions.
 
-    Spans before ``prefix_length`` are expanded runs. Spans after it are length-1 compact
-    placeholders, returned as offsets into the suffix.
+    Spans before ``prefix_length`` are expanded runs. Spans after it are length-1
+    compact placeholders, returned as offsets into the suffix.
     """
     spans = validate_media_spans(media_spans, num_tokens)
     prefix_spans = [span for span in spans if span[0] < prefix_length]
@@ -675,6 +692,12 @@ class MultimodalRequestMixin:
         prefix_stitching_metadata, offload_params = _take_expanded_prefix_stitching_metadata(
             offload_params
         )
+
+        if media_spans is None and prefix_stitching_metadata is not None:
+            # Media spans can be passed via the offloading parameters as well.
+            # So prompt preparation can provide the engine with information
+            # on spanned media placeholder tokens, both expanded and compact.
+            media_spans = prefix_stitching_metadata.get(MEDIA_SPANS_FIELD)
 
         cached_vision_entry = self._get_cached_vision_entry(media_hash_keychain)
         if cached_vision_entry is not None:

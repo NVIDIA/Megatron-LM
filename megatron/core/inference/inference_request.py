@@ -1906,10 +1906,11 @@ PREFIX_EOS_TOKEN_ID_FIELD = "eos_token_id"
 # before adding these reserved keys, so clients cannot forge them.
 PREFIX_EXPANDED_TOKEN_COUNT_FIELD = "_prefix_expanded_token_count"
 PREFIX_MEDIA_COUNT_FIELD = "_prefix_media_count"
+MEDIA_SPANS_FIELD = "_media_spans"
 
 
 def validate_media_spans(spans: Any, num_tokens: Optional[int] = None) -> List[Tuple[int, int]]:
-    """Return ``(offset, length)`` media spans, checked sorted and disjoint (and in range if given)."""
+    """Validate ``(offset, length)`` media spans."""
     if not isinstance(spans, (list, tuple)):
         raise ValueError("Media spans must be a list of (offset, length) pairs.")
     validated = []
@@ -2136,7 +2137,9 @@ class RequestPromptPreparer(Protocol):
     prompt_tokens`` plus ``generated_token_ids``) the same way for text and
     multimodal requests. When ``PREFIX_MEDIA_COUNT_FIELD`` is present, they must also
     return the length of that exact prefix as ``PREFIX_EXPANDED_TOKEN_COUNT_FIELD`` so
-    the engine expands only the tokens after it. A preparer that resumes a generation
+    the engine expands only the tokens after it, and the prompt's full ``(offset, length)``
+    media spans as ``MEDIA_SPANS_FIELD``: expanded prefix runs, then one length-1 span per
+    compact suffix placeholder to expand. A preparer that resumes a generation
     puts ``ResumedGeneration.to_wire()`` under ``RESUMED_GENERATION_FIELD``; its epoch
     boundaries are the engine's own, counted on the expanded prompt the engine ran.
     """

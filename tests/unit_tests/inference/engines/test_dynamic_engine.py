@@ -58,6 +58,7 @@ from megatron.core.inference.engines.dynamic import requests as dynamic_engine_r
 from megatron.core.inference.engines.dynamic_engine import EngineState, RequestEntry
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
+    MEDIA_SPANS_FIELD,
     PREFIX_EOS_TOKEN_ID_FIELD,
     PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
     PREFIX_MEDIA_COUNT_FIELD,
@@ -428,6 +429,26 @@ def test_build_vlm_request_prefix_spans_exclude_generated_media_tokens():
         media_tokens_preexpanded=False,
         offload_params=stitching_metadata,
         media_spans=[(1, 2)],
+    )
+
+    assert request.image_token_mask.tolist() == [-1, 0, 1, -1, -1, -1, -1]
+    wrapper.build_preexpanded_media_token_mask.assert_not_called()
+
+
+def test_build_vlm_request_takes_media_spans_from_offload_params():
+    engine, wrapper = _build_mock_vlm_engine(torch.ones(2, 4))
+    wrapper.get_preexpanded_media_token_id.return_value = 99
+    offload_params = {
+        PREFIX_MEDIA_COUNT_FIELD: 1,
+        PREFIX_EXPANDED_TOKEN_COUNT_FIELD: 5,
+        MEDIA_SPANS_FIELD: [(1, 2)],
+    }
+
+    request = _call_build_vlm_request(
+        engine,
+        torch.tensor([10, 99, 99, 99, 2, 30, 40], dtype=torch.int64),
+        media_tokens_preexpanded=False,
+        offload_params=offload_params,
     )
 
     assert request.image_token_mask.tolist() == [-1, 0, 1, -1, -1, -1, -1]
