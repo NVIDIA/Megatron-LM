@@ -1,8 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Sequence-chunked MLP/MoE calls (``mlp_chunks_for_training`` / ``mlp_chunks_for_prefill``).
 
-``TransformerLayer._run_mlp_in_chunks`` only reads ``self.is_moe_layer`` and ``self.mlp``, so
-these tests drive it with a stand-in layer and a toy MoE on CPU.
+These tests drive the chunk loop with a stand-in layer and a toy MoE on CPU.
 """
 
 from types import SimpleNamespace
@@ -86,6 +85,7 @@ class ToyMoE(torch.nn.Module):
 
 def _run_in_chunks(mlp, x, padding_mask, num_chunks, is_moe_layer=True, input_ids=None):
     layer = SimpleNamespace(is_moe_layer=is_moe_layer, mlp=mlp)
+    TransformerLayer._configure_chunked_router_replay(layer)
     return TransformerLayer._run_mlp_in_chunks(layer, x, padding_mask, input_ids, None, num_chunks)
 
 

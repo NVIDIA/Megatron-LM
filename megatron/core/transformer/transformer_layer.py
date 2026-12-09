@@ -26,7 +26,6 @@ from megatron.core.activation_policy import (
     CheckpointWithoutOutputStrategy,
     CheckpointWithOutputStrategy,
     apply_checkpoint_strategies,
-    register_activation_strategy_on_function,
 )
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
@@ -64,6 +63,10 @@ if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
 
 logger = logging.getLogger(__name__)
+
+
+def _checkpointed_chunk_replay(mlp, router_replay, chunk_tokens, pad_tokens):
+    return ChunkedRouterReplay(router_replay, chunk_tokens, pad_tokens, chunks_recompute=mlp.training)
 
 
 def _get_offloading_interface():
@@ -515,6 +518,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         self.mlp_bda = build_module(submodules.mlp_bda)
 
         self.is_moe_layer = isinstance(self.mlp, MoELayer)
+        self._configure_chunked_router_replay()
 
         # Transitional (removed when mHC replay is a strategy): split Hybrid mHC runs these
         # base-layer norms through the wrapper's recompute manager.
@@ -1538,6 +1542,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         nvtx_range_pop(suffix="mlp")
         return mlp_output_with_bias
 
+    def _configure_chunked_router_replay(self):
+        self._make_chunked_router_replay = ChunkedRouterReplay
+        if getattr(self.mlp, "moe_layer_recompute", False):
+            self._make_chunked_router_replay = functools.partial(_checkpointed_chunk_replay, self.mlp)
+
     def _run_mlp_in_chunks(
         self,
         hidden_states: Tensor,
@@ -1596,8 +1605,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             if self.is_moe_layer and input_ids is not None
             else (None,) * num_chunks
         )
-        replay = ChunkedRouterReplay.for_mlp(
-            self.mlp, [chunk.shape[0] * batch_size for chunk in chunks], pad * batch_size
+        replay = self._make_chunked_router_replay(
+            getattr(router, "router_replay", None),
+            [chunk.shape[0] * batch_size for chunk in chunks],
+            pad * batch_size,
         )
 
         # Compute outputs for each chunk, preserving sequence-aligned MoE metadata.
@@ -1903,6 +1914,21 @@ class MoETransformerLayer(TransformerLayer):
 
         super().__init__(*args, **kwargs)
 
+        if self.config.cuda_graph_impl == "local" and self.pre_mlp_layernorm_recompute is not None:
+            self.pre_mlp_layernorm_recompute._set_release_hook(
+                self.mlp, on_exit=True, selector=self._partial_moe_postprocess_output
+            )
+
+    def _partial_moe_postprocess_output(self, output):
+        from megatron.core.transformer.cuda_graphs import is_graph_warmup
+
+        # The router graph records the norm. Only the real postprocess output
+        # (before bias-dropout-add) should trigger its rebuild in backward.
+        if self.use_partial_cudagraphs and self.mlp.fwd_execution_map == "postprocess":
+            if not is_graph_warmup():
+                return output
+        return None
+
     def _should_call_local_cudagraph(self, *args, **kwargs):
         """
         Controls whether the full-layer cudagraph_manager captures the entire forward call
@@ -1939,12 +1965,9 @@ class MoETransformerLayer(TransformerLayer):
                 and self.config.cuda_graph_impl == "local"
                 and self.config.recompute_selected("moe")
             ):
-                self._forward_partial_mlp = register_activation_strategy_on_function(
-                    self._forward_partial_mlp,
-                    strategy=CheckpointWithOutputStrategy(
-                        use_te=bool(self.config.fp8 or self.config.fp4)
-                    ),
-                )
+                self._forward_partial_mlp = CheckpointWithOutputStrategy(
+                    use_te=bool(self.config.fp8 or self.config.fp4)
+                ).bind_function(self._forward_partial_mlp)
                 self.moe_layer_recompute = True
             if not hasattr(self, 'cudagraph_manager_router'):
                 self.cudagraph_manager_router = CudaGraphManager(

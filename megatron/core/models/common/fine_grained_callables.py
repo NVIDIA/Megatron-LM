@@ -17,13 +17,26 @@ from functools import partial
 import torch
 
 from megatron.core import tensor_parallel
-from megatron.core.models.gpt.fine_grained_callables import build_transformer_layer_callables
+from megatron.core.models.gpt.fine_grained_callables import (
+    build_transformer_layer_callables as _build_transformer_layer_callables,
+)
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionLayer,
     get_mtp_layer_offset,
 )
 from megatron.core.transformer.transformer_layer import TransformerLayer, make_viewless_tensor
+
+
+def build_transformer_layer_callables(layer):
+    """Bind the pre-MLP norm release to the scheduled MLP or expert computation."""
+    # The installed norm strategy owns checkpointing. Disable the legacy builder's
+    # inline checkpoint so it cannot record the same norm a second time.
+    layer.recompute_pre_mlp_layernorm = False
+    forward_funcs, backward_dw = _build_transformer_layer_callables(layer)
+    if layer.pre_mlp_layernorm_recompute is not None:
+        forward_funcs[2] = layer.pre_mlp_layernorm_recompute.release_after(forward_funcs[2])
+    return forward_funcs, backward_dw
 
 
 def build_mtp_layer_callables(layer):

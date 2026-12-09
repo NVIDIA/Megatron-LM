@@ -18,7 +18,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
 import torch
-from torch.utils._pytree import tree_flatten, tree_leaves, tree_unflatten
+from torch.utils._pytree import tree_flatten, tree_unflatten
 from torch.utils.checkpoint import detach_variable
 from torch.utils.cpp_extension import load_inline
 from typing_extensions import TypeVarTuple, Unpack
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
 
 try:
+    import transformer_engine  # pylint: disable=unused-import
     from transformer_engine.pytorch.distributed import activation_recompute_forward
     from transformer_engine.pytorch.fp8 import FP8GlobalStateManager, fp8_autocast
 
@@ -133,16 +134,6 @@ def _get_share_storage():
 
 # Global flag that's toggled whenever inside a checkpointing context
 IS_CHECKPOINTING = False
-_hook_checkpointing = ContextVar("hook_checkpointing", default=False)
-
-
-@contextlib.contextmanager
-def _hook_checkpoint_context():
-    token = _hook_checkpointing.set(True)
-    try:
-        yield
-    finally:
-        _hook_checkpointing.reset(token)
 
 
 def _set_checkpointing():
@@ -159,7 +150,7 @@ def _unset_checkpointing():
 
 def is_checkpointing():
     """Check if currently in a checkpoint context."""
-    return IS_CHECKPOINTING or _hook_checkpointing.get()
+    return IS_CHECKPOINTING
 
 
 _R = TypeVar('_R')
@@ -406,25 +397,6 @@ class _RegionFunction(torch.autograd.Function):
         return (None,) + region.backpropagate(grad_outputs)
 
 
-class _RecordedRegionFunction(torch.autograd.Function):
-    """Attach the backward edge after module hooks have run the first pass."""
-
-    @staticmethod
-    def forward(ctx, region, outputs, *inputs):
-        ctx.region = region
-        ctx.set_materialize_grads(False)
-        # A module can return a parameter or an input verbatim. Autograd must
-        # attach this edge to a fresh tensor handle, preserving the original leaf.
-        return tuple(t.detach() if isinstance(t, torch.Tensor) else t for t in outputs)
-
-    @staticmethod
-    def backward(ctx, *grad_outputs):
-        region, ctx.region = ctx.region, None
-        if region is None:
-            raise RuntimeError("Recompute does not support backward twice through the same region")
-        return (None, None) + region.backpropagate(grad_outputs)
-
-
 class _RecomputeRegion:
     """One call of a checkpointed function, plus what is needed to re-run it in backward.
 
@@ -434,27 +406,19 @@ class _RecomputeRegion:
     """
 
     def __init__(
-        self,
-        function: Callable,
-        args: tuple,
-        use_te_context: bool,
-        retain_input_tensors: bool,
-        *,
-        cpu_only=False,
+        self, function: Callable, args: tuple, use_te_context: bool, retain_input_tensors: bool
     ):
         self.state: Optional[_RegionState] = None
         self._function = function
         self._layout = _ArgLayout(args)
         # Taken before the function draws any random number.
-        self._cpu_only = cpu_only
-        self._rng_states = torch.get_rng_state() if cpu_only else _tp_random()._get_all_rng_states()
+        self._rng_states = _tp_random()._get_all_rng_states()
         self._te_context = _TERecomputeContext(use_te_context)
         self._retained_storage_ptrs = (
             frozenset(t.untyped_storage().data_ptr() for t in self._layout.tensors_of(args))
             if retain_input_tensors
             else frozenset()
         )
-        self._input_shard = None
         self._stash: Optional[torch.Tensor] = None
         self._output_aliases: tuple = ()
         # (rebuilt outputs, rebuilt input leaves), kept from the rebuild until backward.
@@ -472,17 +436,6 @@ class _RecomputeRegion:
         """Body of the forward pass, called from `_RegionFunction.forward`."""
         with torch.no_grad(), self._te_context.first_pass():
             return self._function(*self._layout.rebuild(tensors))
-
-    @contextlib.contextmanager
-    def _replay_rng(self):
-        if self._cpu_only:
-            with torch.random.fork_rng(devices=[]):
-                torch.set_rng_state(self._rng_states)
-                yield
-        else:
-            with _tp_random()._fork_rng():
-                _tp_random()._set_all_rng_states(*self._rng_states)
-                yield
 
     def release(self, outputs: tuple) -> None:
         """Free the output storages; tensors and views over them stay valid handles."""
@@ -514,7 +467,8 @@ class _RecomputeRegion:
             )
 
         leaves = self._unstash_inputs()
-        with self._replay_rng():
+        with _tp_random()._fork_rng():
+            _tp_random()._set_all_rng_states(*self._rng_states)
             with torch.enable_grad(), self._te_context.second_pass(), suspend_tensor_observations():
                 outputs = _as_tuple(self._function(*self._layout.rebuild(leaves)))
 
@@ -529,14 +483,8 @@ class _RecomputeRegion:
         # checkpoint() only records a region when some input requires grad, so the stash node
         # exists and holds every tensor input.
         stash, self._stash = self._stash, None
-        inputs = stash.grad_fn.saved_tensors
-        if self._input_shard is not None:
-            shape, tp_group = self._input_shard
-            full_input = _tp_utils().gather_split_1d_tensor(inputs[0].data, tp_group=tp_group)
-            safely_set_viewless_tensor_data(inputs[0], full_input.view(shape))
-            self._input_shard = None
         leaves = []
-        for saved in inputs:
+        for saved in stash.grad_fn.saved_tensors:
             leaf = saved.detach()
             leaf.requires_grad_(saved.requires_grad)
             leaves.append(leaf)
@@ -790,88 +738,9 @@ class CheckpointWithoutOutput:
             _register_rebuild_hook(hook_tensor, region.rebuild)
 
 
-class HookedCheckpoint(CheckpointWithoutOutput):
-    """Split a reentrant region across a module pre-hook and post-hook."""
-
-    def __init__(
-        self,
-        forward,
-        tensors,
-        *,
-        use_te,
-        discard_output,
-        distribute_saved_activations=False,
-        tp_group=None,
-    ):
-        super().__init__(retain_input_tensors=discard_output)
-        device = tensors[0].device.type
-        autocast_dtype = torch.get_autocast_dtype(device)
-        autocast_enabled = torch.is_autocast_enabled(device)
-        cache_enabled = torch.is_autocast_cache_enabled()
-
-        def replay(*args):
-            with contextlib.ExitStack() as stack:
-                if not discard_output:
-                    stack.enter_context(_hook_checkpoint_context())
-                stack.enter_context(
-                    torch.autocast(device, autocast_dtype, autocast_enabled, cache_enabled)
-                )
-                return tuple(tree_leaves(forward(*args)))
-
-        self._region = _RecomputeRegion(
-            replay,
-            tensors,
-            use_te,
-            retain_input_tensors=discard_output,
-            cpu_only=all(t.device.type == "cpu" for t in tensors),
-        )
-        self._inputs = tensors
-        self._distribute_saved_activations = distribute_saved_activations
-        self._tp_group = tp_group
-        self._contexts = contextlib.ExitStack()
-        self._discard_output = discard_output
-
-    def enter(self):
-        try:
-            if not self._discard_output:
-                self._contexts.enter_context(_hook_checkpoint_context())
-            self._contexts.enter_context(torch.no_grad())
-            self._contexts.enter_context(self._region._te_context.first_pass())
-        except BaseException:
-            self._contexts.close()
-            raise
-
-    def finish(self, output):
-        self._contexts.close()
-        inputs, self._inputs = self._inputs, None
-        if output is None:
-            return None
-        region = self._region
-        leaves, spec = tree_flatten(output)
-        result = _RecordedRegionFunction.apply(region, tuple(leaves), *inputs)
-        if self._distribute_saved_activations:
-            first = inputs[0]
-            region._input_shard = (first.shape, self._tp_group)
-            shard = _tp_utils().split_tensor_into_1d_equal_chunks(
-                first.data, new_buffer=True, tp_group=self._tp_group
-            )
-            safely_set_viewless_tensor_data(first, shard)
-        region._stash = _InputStash.apply(*inputs)
-        region.state = _RegionState.RECORDED
-        if self._discard_output:
-            # The strategy holds this frame until its output node's last use.
-            # Keeping the node itself here would keep abandoned calls alive.
-            self.outputs = tuple(
-                t.detach() if isinstance(t, torch.Tensor) else None for t in result
-            )
-            for tensor in self.outputs:
-                _mark_checkpoint_without_output_tensor(tensor)
-        return tree_unflatten(result, spec)
-
-
 def precision_aware_checkpoint(
     function: Callable[..., Any],
-    config: 'TransformerConfig',
+    config: TransformerConfig | bool,
     tp_group: Optional[torch.distributed.ProcessGroup],
     /,
     *args: Any,
@@ -886,7 +755,7 @@ def precision_aware_checkpoint(
 
     Args:
         function: Callable to checkpoint.
-        config: Transformer config whose ``fp8`` and ``fp4`` fields select the implementation.
+        config: Transformer config or its already-resolved FP8/FP4 enable flag.
         tp_group: Tensor-parallel group for Transformer Engine's checkpoint.
         *args: Positional arguments for ``function``.
         distribute_saved_activations: Passed through to the checkpoint implementation.
@@ -897,7 +766,8 @@ def precision_aware_checkpoint(
     """
     from megatron.core import tensor_parallel
 
-    if config.fp8 or config.fp4:
+    use_te = config if isinstance(config, bool) else config.fp8 or config.fp4
+    if use_te:
         # Imported lazily to avoid a circular import.
         from megatron.core.extensions.transformer_engine import te_checkpoint
 

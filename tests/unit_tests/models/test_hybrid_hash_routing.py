@@ -551,6 +551,7 @@ def test_chunked_hash_moe_keeps_ids_and_padding_aligned():
         is_moe_layer=True,
         recompute_mlp=False,
     )
+    TransformerLayer._configure_chunked_router_replay(layer)
     layer._run_mlp_in_chunks = MethodType(TransformerLayer._run_mlp_in_chunks, layer)
     hidden_states = torch.randn(4, 2, 8)
     input_ids = torch.arange(8).reshape(2, 4)

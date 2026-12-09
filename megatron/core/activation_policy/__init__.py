@@ -2,13 +2,11 @@
 """Activation memory policies: recompute and offloading of activations.
 
 Layers apply policies in their constructors after building their children.
-``ActivationStrategy`` owns installation and cleanup. Each concrete policy selects its hook
-types and ordering and defines what happens during execution.
-Calling ``apply_checkpoint_strategies(strategies=policy, module=child)`` installs hooks
-on that instance, including its aliases. The layer retains the policy handle for configuring
-release events or detaching hooks.
+``ActivationStrategy`` owns binding and cleanup. A policy can wrap a callable or
+install PyTorch hooks. ``apply_checkpoint_strategies(strategies=policy, module=child)``
+installs the policy on the existing module, including its aliases.
 For a function or bound method, assign the callable returned by
-``register_activation_strategy_on_function(function, strategy=policy)`` during setup.
+``policy.bind_function(function)`` during setup.
 
 The mechanisms behind the strategies live in :mod:`.recompute` and :mod:`.offload`.
 
@@ -20,13 +18,11 @@ model code.
 import importlib
 
 _EXPORTS = {
-    "ActivationStrategy": "runtime",
+    "ActivationStrategy": "strategies",
     "apply_checkpoint_strategies": "runtime",
-    "register_activation_strategy_on_function": "runtime",
     "CheckpointWithOutputStrategy": "strategies",
     "CheckpointWithoutOutputStrategy": "strategies",
     "Strategy": "strategies",
-    "TensorParallelCheckpointStrategy": "strategies",
 }
 
 __all__ = sorted(_EXPORTS)

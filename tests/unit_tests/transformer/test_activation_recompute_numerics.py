@@ -84,6 +84,7 @@ _RECOMPUTE_CASES = {
 }
 
 _CALL_SITE_MODULES = {
+    "activation_policy": checkpointing,
     "recompute": recompute_module,
     "moe_layer": moe_layer_module,
     "multi_token_prediction": mtp_module,
@@ -274,7 +275,7 @@ class TestActivationRecomputeNumerics:
 
     @staticmethod
     def spy_on_checkpoint(monkeypatch):
-        """Record each native checkpoint call or hook region and its precision backend.
+        """Record each native checkpoint call and its precision backend.
 
         Parity alone cannot tell "recomputed correctly" from "never checkpointed": both
         match the baseline. The primitive record proves every call really checkpointed.
@@ -298,23 +299,6 @@ class TestActivationRecomputeNumerics:
                 return real_checkpoint(function, config, tp_group, *args, **kwargs)
 
             monkeypatch.setattr(module, "precision_aware_checkpoint", spy)
-
-        real_hook_init = checkpointing.HookedCheckpoint.__init__
-
-        def hook_spy(frame, forward, tensors, **kwargs):
-            calls.append(
-                {
-                    "site": "activation_policy",
-                    "tp_group": kwargs["tp_group"],
-                    "distribute_saved_activations": kwargs["distribute_saved_activations"],
-                }
-            )
-            primitives.append(
-                ("hook_te" if kwargs["use_te"] else "hook", kwargs["distribute_saved_activations"])
-            )
-            real_hook_init(frame, forward, tensors, **kwargs)
-
-        monkeypatch.setattr(checkpointing.HookedCheckpoint, "__init__", hook_spy)
 
         real_tp_checkpoint = transformer_utils.tensor_parallel.checkpoint
 
@@ -396,19 +380,12 @@ class TestActivationRecomputeNumerics:
                 for call in calls
                 if call["site"] != "activation_policy" or want_distributed
             ), "missing TP group"
-            # Native and hook-backed regions must each use the configured precision.
+            # Both installation paths must use the configured native backend.
             expected_primitive = (
                 "te_checkpoint" if precision in ("mxfp8", "nvfp4") else "tensor_parallel.checkpoint"
             )
             # ...and must forward distribute_saved_activations unchanged.
-            hook_primitive = "hook_te" if precision in ("mxfp8", "nvfp4") else "hook"
-            expected_primitives = [
-                (
-                    hook_primitive if call["site"] == "activation_policy" else expected_primitive,
-                    want_distributed,
-                )
-                for call in calls
-            ]
+            expected_primitives = [(expected_primitive, want_distributed)] * len(calls)
             assert (
                 primitives == expected_primitives
             ), f"expected {expected_primitives}, got {primitives}"

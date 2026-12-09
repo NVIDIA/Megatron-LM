@@ -47,7 +47,7 @@ class HyperConnectionHybridLayer(MegatronModule):
             # of the entire branch, including its offload commit and residual write.
             for policy in (layer.input_layernorm_recompute, layer.pre_mlp_layernorm_recompute):
                 if policy is not None:
-                    policy.also_release_on_exit(self)
+                    policy._set_release_hook(self, on_exit=True)
 
     def mamba_state_shapes_per_request(self) -> Optional[Tuple[Tuple[int], Tuple[int]]]:
         """Delegate Mamba inference state shape requests to the wrapped layer."""

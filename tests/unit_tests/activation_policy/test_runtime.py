@@ -15,7 +15,6 @@ from megatron.core.activation_policy import (
     CheckpointWithoutOutputStrategy,
     CheckpointWithOutputStrategy,
     apply_checkpoint_strategies,
-    register_activation_strategy_on_function,
 )
 from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
 from megatron.core.tensor_parallel.random import (
@@ -74,13 +73,13 @@ class TestInstall:
                 return lambda *args, **kwargs: 2 * function(*args, **kwargs)
 
         policy = DoubleOutput()
-        wrapped = register_activation_strategy_on_function(torch.add, strategy=policy)
+        wrapped = policy.bind_function(torch.add)
         x = torch.tensor(3)
         assert wrapped(x, other=x).item() == 12
         policy.detach()
         assert wrapped(x, other=x).item() == 6
         with pytest.raises(TypeError, match="module hooks"):
-            register_activation_strategy_on_function(nn.Identity(), strategy=policy)
+            policy.bind_function(nn.Identity())
 
     def test_function_binding_release_and_detach(self):
         class Owner(nn.Module):
@@ -96,9 +95,7 @@ class TestInstall:
         owner = Owner()
         policy = CheckpointWithoutOutputStrategy(exit_event=owner.consumer)
         original = owner.produce
-        owner.produce = register_activation_strategy_on_function(
-            original, strategy=policy, enabled=lambda: owner.training
-        )
+        owner.produce = policy.bind_function(original, enabled=lambda: owner.training)
         x = torch.tensor(2.0, requires_grad=True)
         scale = torch.tensor(3.0, requires_grad=True)
         value = owner.produce(x, scale=scale)
@@ -114,7 +111,7 @@ class TestInstall:
         owner.train()
         stale = owner.produce
         policy.detach()
-        owner.produce = register_activation_strategy_on_function(original, strategy=policy)
+        owner.produce = policy.bind_function(original)
         stale(x, scale=scale)
         assert owner.calls[-1] is True
         owner.produce(x, scale=scale)
@@ -122,68 +119,25 @@ class TestInstall:
         policy.detach()
         assert not policy._pending
 
-    @pytest.mark.parametrize("reverse", [False, True])
-    @pytest.mark.parametrize("function_producer", [False, True])
-    def test_interleaved_calls_release_only_the_consumed_output(self, reverse, function_producer):
-        producer = nn.Linear(3, 3)
-        eager = copy.deepcopy(producer)
+    @pytest.mark.parametrize("branch", [0, 1])
+    def test_multi_output_consumer_can_rebuild_on_either_branch(self, branch):
         consumer = nn.Identity()
-        policy = CheckpointWithoutOutputStrategy(exit_event=consumer)
-        if function_producer:
-            produce = register_activation_strategy_on_function(producer.forward, strategy=policy)
-        else:
-            apply_checkpoint_strategies(module=producer, strategies=policy)
-            produce = producer
+        produce = CheckpointWithoutOutputStrategy(exit_event=consumer).bind_function(torch.sin)
+        x = torch.rand(3, requires_grad=True)
+        output = produce(x)
+        branches = consumer((output.square(), output.square()))
+        assert output.untyped_storage().nbytes() == 0
+        branches[branch].sum().backward()
+        torch.testing.assert_close(x.grad, 2 * x.sin() * x.cos())
 
-        xs = [torch.randn(2, 3, requires_grad=True) for _ in range(2)]
-        refs = [x.detach().clone().requires_grad_() for x in xs]
-        expected = [eager(x).square() for x in refs]
-        outputs = [produce(x) for x in xs]
-        actual = [y.view_as(y).square() for y in outputs]
-        consumer(xs[0].cos())  # Shares a leaf with A but never consumed A or B.
-        assert all(y.untyped_storage().nbytes() > 0 for y in outputs)
-        first, second = (1, 0) if reverse else (0, 1)
-        consumer(actual[first])
-        assert outputs[first].untyped_storage().nbytes() == 0
-        assert outputs[second].untyped_storage().nbytes() > 0
-        consumer(actual[second])
-        assert outputs[second].untyped_storage().nbytes() == 0
-
-        for i in (second, first):
-            torch.testing.assert_close(actual[i], expected[i])
-            actual[i].sum().backward()
-            expected[i].sum().backward()
-            torch.testing.assert_close(xs[i].grad, refs[i].grad)
-            assert outputs[i].untyped_storage().nbytes() > 0
-            if i == second:
-                assert outputs[first].untyped_storage().nbytes() == 0
-        for p, ref in zip(producer.parameters(), eager.parameters()):
-            torch.testing.assert_close(p.grad, ref.grad)
-
-    def test_multi_output_consumer_restores_each_producer_on_its_own_branch(self):
-        consumer = nn.Identity()
-        produce = register_activation_strategy_on_function(
-            torch.sin, strategy=CheckpointWithoutOutputStrategy(exit_event=consumer)
-        )
-        xs = [torch.rand(3, requires_grad=True) for _ in range(2)]
-        a, b = (produce(x) for x in xs)
-        left, right = consumer((a.square(), b.square()))
-        assert a.untyped_storage().nbytes() == b.untyped_storage().nbytes() == 0
-        right.sum().backward()
-        assert a.untyped_storage().nbytes() == 0
-        assert b.untyped_storage().nbytes() > 0
-        left.sum().backward()
-        for x in xs:
-            torch.testing.assert_close(x.grad, 2 * x.sin() * x.cos())
-
-    def test_abandoning_an_output_drops_its_pending_invocation(self):
+    def test_next_checkpoint_rejects_a_missing_release(self):
         owner = _Owner()
         policy = _install_norm(owner)
-        value = owner.norm(torch.randn(2, 16, requires_grad=True))
-        ref = weakref.ref(value.grad_fn)
-        del value
-        assert ref() is None
-        assert not policy._pending
+        x = torch.randn(2, 16, requires_grad=True)
+        owner.norm(x)  # Skip the consumer that would release this output.
+        with pytest.raises(RuntimeError, match="previous output was released"):
+            owner.norm(x)
+        policy.detach()
 
     @pytest.mark.parametrize("scale_first", [True, False])
     def test_output_policy_can_share_a_module_with_recompute(self, scale_first):
@@ -204,7 +158,7 @@ class TestInstall:
         module(x).sum().backward()
         torch.testing.assert_close(x.grad, 2 * module.weight.sum(dim=0, keepdim=True))
         scale.detach()
-        assert len(module._forward_pre_hooks) == len(module._forward_hooks) == 1
+        assert not module._forward_pre_hooks and not module._forward_hooks
         torch.testing.assert_close(module(x), module.weight.sum(dim=1)[None])
 
     def test_local_graph_replay_skips_captured_policy_hooks(self):
@@ -261,7 +215,7 @@ class TestInstall:
         assert owner.norm.apply(lambda _: None) is owner.norm
         assert tuple(owner.state_dict()) == keys
         assert isinstance(owner.norm, nn.LayerNorm)
-        assert "_call_impl" not in vars(owner.norm) and "forward" not in vars(owner.norm)
+        assert "_call_impl" not in vars(owner.norm) and "forward" in vars(owner.norm)
         assert owner.linear is linear
         owner.norm.backend_option = 17
         assert norm.backend_option == 17
@@ -352,9 +306,9 @@ class TestInstall:
             CheckpointWithOutputStrategy(owner.norm)
         norm_policy.detach()
         other = CheckpointWithOutputStrategy(owner.norm)
-        assert owner.norm._forward_pre_hooks
+        assert "forward" in vars(owner.norm)
         other.detach()
-        assert not owner.norm._forward_pre_hooks
+        assert "forward" not in vars(owner.norm)
 
     def test_removing_a_strategy_preserves_other_regions(self):
         owner = _Owner()
@@ -365,7 +319,7 @@ class TestInstall:
         assert not owner.residual_add._forward_hooks
         assert owner.norm is original_norm
         assert owner.linear is original_linear
-        assert len(owner.linear._forward_pre_hooks) == 1
+        assert "forward" in vars(owner.linear)
 
     def test_shared_release_event_survives_unwrapping_one_region(self):
         owner = _Owner()
@@ -387,7 +341,7 @@ class TestInstall:
         policy = _install_norm(owner)
         stage = nn.Identity()
         stage.register_forward_hook(lambda module, args, out: out + 1)
-        policy.also_release_on_exit(stage)
+        policy._set_release_hook(stage, on_exit=True)
         policy.clear_output = Mock()
         output = stage(torch.ones(1))
         policy.clear_output.assert_called_once_with(output)
@@ -396,13 +350,13 @@ class TestInstall:
         owner = _Owner()
         policy = _install_norm(owner)
         stage = nn.Identity()
-        policy.also_release_on_exit(stage)
+        policy._set_release_hook(stage, on_exit=True)
         stage_ref = weakref.ref(stage)
         del stage
         assert stage_ref() is None
 
         stage = nn.Identity()
-        policy.also_release_on_exit(stage)
+        policy._set_release_hook(stage, on_exit=True)
         policy.clear_output = Mock()
         policy.detach()
         stage(torch.ones(1))
@@ -411,8 +365,12 @@ class TestInstall:
     def test_amending_a_module_event_replaces_its_output_selector(self):
         owner = _Owner()
         policy = CheckpointWithoutOutputStrategy(owner.norm, exit_event=owner.linear)
-        policy.also_release_on_exit(owner.residual_add, select_output=lambda result: result[0])
-        policy.also_release_on_exit(owner.residual_add, select_output=lambda result: result[1])
+        policy._set_release_hook(
+            owner.residual_add, on_exit=True, selector=lambda result: result[0]
+        )
+        policy._set_release_hook(
+            owner.residual_add, on_exit=True, selector=lambda result: result[1]
+        )
 
         triggers = []
         policy.clear_output = triggers.append
@@ -450,39 +408,6 @@ def test_mlp_replay_preserves_parameter_outputs_and_hook_order():
     for actual, expected in zip(run(hooked), run(plain)):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     policy.detach()
-
-
-def test_function_strategy_can_use_a_distinct_value_pass(monkeypatch):
-    calls = []
-
-    def values(x):
-        calls.append(("values", torch.is_grad_enabled()))
-        return x * 2
-
-    def training(x):
-        calls.append(("training", torch.is_grad_enabled()))
-        return x * 3
-
-    run = register_activation_strategy_on_function(
-        training, strategy=CheckpointWithOutputStrategy(first_pass=values)
-    )
-    x = torch.ones(2, requires_grad=True)
-    result = run(x)
-    torch.testing.assert_close(result, x * 2)
-    result.sum().backward()
-    torch.testing.assert_close(x.grad, torch.full_like(x, 3))
-    with torch.no_grad():
-        torch.testing.assert_close(run(x), x * 2)
-    torch.testing.assert_close(run(x.detach()), x * 2)
-    monkeypatch.setattr("megatron.core.transformer.cuda_graphs.is_graph_warmup", lambda: True)
-    torch.testing.assert_close(run(x), x * 3)
-    assert calls == [
-        ("values", False),
-        ("training", True),
-        ("values", False),
-        ("values", False),
-        ("training", True),
-    ]
 
 
 def test_failed_forward_restores_grad_mode_and_allows_retry():
@@ -556,7 +481,7 @@ class TestPolicies:
             assert torch.equal(dict(owner.named_parameters())[name].grad, grad), name
 
     def test_fine_grained_expert_slot_releases_norm_after_compute(self):
-        from megatron.core.models.gpt.fine_grained_callables import (
+        from megatron.core.models.common.fine_grained_callables import (
             build_transformer_layer_callables,
         )
         from megatron.core.transformer.moe.moe_layer import MoELayer
@@ -591,23 +516,22 @@ class TestPolicies:
             for _ in plans
         ]
         xs = [torch.randn(4, 16, device="cuda", requires_grad=True) for _ in plans]
-        normed = [plan[0](node, x)[0] for plan, node, x in zip(plans, nodes, xs)]
         results = []
-        for i, (plan, node, value) in enumerate(zip(plans, nodes, normed)):
+        for plan, node, x in zip(plans, nodes, xs):
+            value = plan[0](node, x)[0]
             expected = value.detach().square()
             # The schedule retains the previous stage's graph and passes a detached
-            # tensor into the next stage. Its output cannot identify the norm via autograd.
+            # tensor into the next stage. Release this output before starting the next plan.
             stage_input = value.detach().requires_grad_()
             result = plan[2](node, stage_input)
             torch.testing.assert_close(result, expected)
             assert value.untyped_storage().nbytes() == 0
-            if i == 0:
-                assert normed[1].untyped_storage().nbytes() > 0
-            results.append((result, stage_input))
-        for i, (result, stage_input) in reversed(list(enumerate(results))):
+            results.append((result, stage_input, value))
+
+        for i, (result, stage_input, value) in reversed(list(enumerate(results))):
             result.sum().backward()
-            assert normed[i].untyped_storage().nbytes() > 0
-            normed[i].backward(stage_input.grad)
+            assert value.untyped_storage().nbytes() > 0
+            value.backward(stage_input.grad)
             assert torch.isfinite(xs[i].grad).all()
 
     def test_managed_norm_skips_its_checkpoint_and_preserves_other_observers(self):

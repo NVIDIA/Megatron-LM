@@ -34,8 +34,10 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             and CudaGraphModule.moe_router in self.config.cuda_graph_modules
         ):
             # Partial MoE capture returns its graph outputs as a list, before the residual add.
-            self.pre_mlp_layernorm_recompute.also_release_on_exit(
-                self.mlp, select_output=lambda output: output if isinstance(output, list) else None
+            self.pre_mlp_layernorm_recompute._set_release_hook(
+                self.mlp,
+                on_exit=True,
+                selector=lambda output: output if isinstance(output, list) else None,
             )
         # Batch-first shape of the padding_mask this layer received in eager execution (the
         # cuda_graph_warmup_steps), recorded in _forward_attention before any MLP chunking.

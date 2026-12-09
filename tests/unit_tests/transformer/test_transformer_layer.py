@@ -225,7 +225,7 @@ class TestParallelTransformerLayer:
 
     @pytest.mark.parametrize("scheduled", [False, True])
     def test_chunked_mlp_releases_norm_after_all_chunks(self, scheduled):
-        from megatron.core.models.gpt.fine_grained_callables import (
+        from megatron.core.models.common.fine_grained_callables import (
             build_transformer_layer_callables,
         )
 

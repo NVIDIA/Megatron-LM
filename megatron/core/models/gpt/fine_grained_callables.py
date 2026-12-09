@@ -5,6 +5,7 @@ from typing import Optional
 import torch
 from torch import Tensor
 
+from megatron.core import tensor_parallel
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.fusions.fused_moe_residual_add import (
@@ -109,8 +110,19 @@ def build_transformer_layer_callables(layer: TransformerLayer):
                     return hidden_states, None, None, None
                 mlp_norm_manager = off_interface(layer.offload_mlp_norm, hidden_states, "mlp_norm")
                 node.layer_state.mlp_norm_manager = mlp_norm_manager
-                with mlp_norm_manager as hidden_states:
-                    pre_mlp_layernorm_output = apply_module(layer.pre_mlp_layernorm)(hidden_states)
+                if layer.recompute_pre_mlp_layernorm:
+                    layer.pre_mlp_norm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
+                        retain_input_tensors=layer._pre_mlp_layernorm_returns_residual
+                    )
+                    with mlp_norm_manager as hidden_states:
+                        pre_mlp_layernorm_output = layer.pre_mlp_norm_checkpoint.checkpoint(
+                            apply_module(layer.pre_mlp_layernorm), hidden_states
+                        )
+                else:
+                    with mlp_norm_manager as hidden_states:
+                        pre_mlp_layernorm_output = apply_module(layer.pre_mlp_layernorm)(
+                            hidden_states
+                        )
 
                 # When using fused residual norm (e.g. TEFusedResidualRMSNorm),
                 # the layernorm returns (normalized_output, residual). Unpack
@@ -200,6 +212,11 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             tokens_per_expert = token_dispatcher._comm_manager.get_number_of_tokens_per_expert()
             node.layer_state.tokens_per_expert = tokens_per_expert
 
+        if layer.recompute_pre_mlp_layernorm:
+            # discard the output of the pre-mlp layernorm and register the recompute
+            # as a gradient hook of expert_output
+            layer.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(expert_output)
+
         return expert_output
 
     def submodule_combine_forward(node: ScheduleNode, output: torch.Tensor):
@@ -283,13 +300,6 @@ def build_transformer_layer_callables(layer: TransformerLayer):
     pre_dispatch_func = submodule_pre_dispatch_forward
     dispatch_func = submodule_dispatch_forward if is_moe else raise_not_implemented
     mlp_func = submodule_moe_forward if is_moe else mlp_wrapper
-    if layer.pre_mlp_layernorm_recompute:
-        if is_moe:
-            pre_dispatch_func, mlp_func = layer.pre_mlp_layernorm_recompute.release_across_stages(
-                pre_dispatch_func, mlp_func
-            )
-        else:
-            mlp_func = layer.pre_mlp_layernorm_recompute.release_after(mlp_func)
     combine_func = submodule_combine_forward if is_moe else raise_not_implemented
 
     layer.init_backward_dw_wrapper()
