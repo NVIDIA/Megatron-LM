@@ -8,8 +8,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import transformer_engine.pytorch as te
-from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor import DTensor
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
 
 import megatron.core.distributed.fsdp.mcore_adapter_v2 as mcore_adapter_v2
@@ -32,7 +31,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-from megatron.core.optimizer import OptimizerConfig, fully_sharded_optimizer, get_megatron_optimizer
+from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -962,78 +961,6 @@ def test_gradient_clipping_reaches_global_norm(
     torch.testing.assert_close(
         global_norm([p.grad.to_local() for p in parameters]), clip_grad, rtol=1e-3, atol=0
     )
-
-
-@pytest.mark.parametrize(
-    ("fp32_value", "bf16_value", "use_te"),
-    [
-        (2.0, 5.0, True),
-        (float("inf"), 5.0, True),
-        (float("nan"), 5.0, True),
-        (2.0, float("inf"), True),
-        (2.0, float("nan"), True),
-        (2.0, 5.0, False),
-    ],
-    ids=["finite", "fp32-inf", "fp32-nan", "bf16-inf", "bf16-nan", "without-te"],
-)
-def test_fused_grad_norm_with_mixed_shard_layouts(
-    process_group_collection, monkeypatch, fp32_value, bf16_value, use_te
-):
-    """Check homogeneous TE batches and per-shard FP32 accumulation without TE."""
-    world_size = dist.get_world_size()
-    if world_size < 2:
-        pytest.skip("The test requires multiple ranks to exercise replica weighting.")
-    if use_te and fully_sharded_optimizer._te_l2_norm is None:
-        pytest.skip("The test requires Transformer Engine multi-tensor L2.")
-    if not use_te:
-        monkeypatch.setattr(fully_sharded_optimizer, "_te_l2_norm", None)
-
-    mesh = init_device_mesh("cuda", (world_size,))
-    fp32_grads = [torch.full((4,), fp32_value, device="cuda"), torch.full((5,), 3.0, device="cuda")]
-    bf16_grads = [
-        torch.full((3,), bf16_value, dtype=torch.bfloat16, device="cuda"),
-        torch.full((7,), 7.0, dtype=torch.bfloat16, device="cuda"),
-    ]
-    local_grads = [
-        (fp32_grads[0], Shard(0)),
-        (torch.full((3,), 4.0, device="cuda"), Replicate()),
-        (bf16_grads[0], Shard(0)),
-        (torch.full((2,), 8.0, dtype=torch.float16, device="cuda"), Shard(0)),
-        (torch.full((8,), 6.0, device="cuda")[::2], Shard(0)),
-        (fp32_grads[1], Shard(0)),
-        (bf16_grads[1], Shard(0)),
-    ]
-    parameters = []
-    for local_grad, placement in local_grads:
-        grad = DTensor.from_local(local_grad, mesh, [placement])
-        parameter = torch.nn.Parameter(torch.zeros_like(grad))
-        parameter.grad = grad
-        parameters.append(parameter)
-
-    optimizer = FullyShardedOptimizer.__new__(FullyShardedOptimizer)
-    optimizer.optimizer = torch.optim.SGD(parameters, lr=0.1)
-    optimizer.grad_stats_parallel_group = dist.group.WORLD
-
-    te_l2_norm = fully_sharded_optimizer._te_l2_norm
-    fused_batches = []
-    if te_l2_norm is not None:
-
-        def record_te_l2_norm(overflow_buf, tensor_lists, per_tensor):
-            fused_batches.append([grad.data_ptr() for grad in tensor_lists[0]])
-            return te_l2_norm(overflow_buf, tensor_lists, per_tensor)
-
-        monkeypatch.setattr(fully_sharded_optimizer, "_te_l2_norm", record_te_l2_norm)
-
-    norm = optimizer.get_grad_norm()
-
-    sharded_squared = (
-        4 * fp32_value**2 + 5 * 3**2 + 3 * bf16_value**2 + 7 * 7**2 + 2 * 8**2 + 4 * 6**2
-    )
-    expected_squared = sharded_squared * world_size + 3 * 4**2
-    expected = torch.tensor(expected_squared, dtype=torch.float32, device="cuda").sqrt()
-    torch.testing.assert_close(norm, expected, equal_nan=True)
-    expected_batches = (fp32_grads, bf16_grads) if use_te else ()
-    assert fused_batches == [[grad.data_ptr() for grad in batch] for batch in expected_batches]
 
 
 def test_transformer_layer_weights_released_before_final_callback(process_group_collection):

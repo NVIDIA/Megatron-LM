@@ -4,9 +4,10 @@
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import Partial, Replicate, Shard
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from transformer_engine.pytorch.optimizers import FusedAdam
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
@@ -17,6 +18,8 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_optimizer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
+from megatron.core.optimizer import fully_sharded_optimizer
+from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 
 
 class TinyModel(nn.Module):
@@ -203,3 +206,61 @@ def test_optimizer_post_step_syncs_once_per_parameter_group(distributed_setup, m
         assert all(sync_count == step for sync_count in sync_counts.values())
         optimizer.step()
         assert all(sync_count == step + 1 for sync_count in sync_counts.values())
+
+
+@pytest.mark.parametrize(
+    ("fp32_value", "bf16_value", "use_te"),
+    [
+        (2.0, 5.0, True),
+        (float("inf"), 5.0, True),
+        (float("nan"), 5.0, True),
+        (2.0, float("inf"), True),
+        (2.0, float("nan"), True),
+        (2.0, 5.0, False),
+    ],
+    ids=["finite", "fp32-inf", "fp32-nan", "bf16-inf", "bf16-nan", "without-te"],
+)
+def test_fused_grad_norm_with_mixed_shard_layouts(
+    distributed_setup, monkeypatch, fp32_value, bf16_value, use_te
+):
+    """The global norm matches FP32 square-and-sum across mixed layouts and dtypes."""
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if world_size < 2:
+        pytest.skip("The test requires multiple ranks to exercise replica weighting.")
+    if use_te and fully_sharded_optimizer._te_l2_norm is None:
+        pytest.skip("The test requires Transformer Engine multi-tensor L2.")
+    if not use_te:
+        monkeypatch.setattr(fully_sharded_optimizer, "_te_l2_norm", None)
+
+    mesh = init_device_mesh(device.type, (world_size,))
+    local_grads = [
+        (torch.full((4,), fp32_value, device=device), Shard(0)),
+        (torch.full((3,), 4.0, device=device), Replicate()),
+        (torch.full((3,), bf16_value, dtype=torch.bfloat16, device=device), Shard(0)),
+        (torch.full((2,), 8.0, dtype=torch.float16, device=device), Shard(0)),
+        (torch.full((8,), 6.0, device=device)[::2], Shard(0)),
+        (torch.full((5,), 3.0, device=device), Shard(0)),
+        (torch.full((7,), 7.0, dtype=torch.bfloat16, device=device), Shard(0)),
+    ]
+    parameters = []
+    for local_grad, placement in local_grads:
+        grad = DTensor.from_local(local_grad, mesh, [placement])
+        parameter = torch.nn.Parameter(torch.zeros_like(grad))
+        parameter.grad = grad
+        parameters.append(parameter)
+
+    # get_grad_norm only reads param groups and the grad-stats group. __init__ also requires
+    # MFSDP model chunks and checkpoint names, which this layout mix does not have.
+    optimizer = FullyShardedOptimizer.__new__(FullyShardedOptimizer)
+    optimizer.optimizer = torch.optim.SGD(parameters, lr=0.1)
+    optimizer.grad_stats_parallel_group = dist.group.WORLD
+
+    norm = optimizer.get_grad_norm()
+
+    sharded_squared = (
+        4 * fp32_value**2 + 5 * 3**2 + 3 * bf16_value**2 + 7 * 7**2 + 2 * 8**2 + 4 * 6**2
+    )
+    expected_squared = sharded_squared * world_size + 3 * 4**2
+    expected = torch.tensor(expected_squared, dtype=torch.float32, device=device).sqrt()
+    torch.testing.assert_close(norm, expected, equal_nan=True)

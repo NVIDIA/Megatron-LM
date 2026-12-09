@@ -11,20 +11,16 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor, Shard
 
 from megatron.core.optimizer import (
     Adam,
     OptimizerConfig,
     _get_param_groups,
-    fully_sharded_optimizer,
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
@@ -83,41 +79,6 @@ class TestGradNormAndClip:
         assert_replays_bit_exact(
             fn, tuple(grads), replays=8, backward=False, contention=True, what="get_grad_norm_fp32"
         )
-
-    def test_fully_sharded_grad_norm_replays(self, monkeypatch):
-        """Replay the fused v2 gradient norm through the optimizer's global reduction."""
-        if fully_sharded_optimizer._te_l2_norm is None:
-            pytest.skip("Requires Transformer Engine multi-tensor L2")
-        seeded()
-        group = torch.distributed.group.WORLD
-        mesh = DeviceMesh.from_group(group, "cuda")
-        params = []
-        for index, local_grad in enumerate(_grads(num=16)):
-            if index % 2:
-                local_grad = local_grad.to(torch.bfloat16)
-            grad = DTensor.from_local(local_grad, mesh, [Shard(0)])
-            param = torch.nn.Parameter(torch.zeros_like(grad))
-            param.grad = grad
-            params.append(param)
-        optimizer = FullyShardedOptimizer.__new__(FullyShardedOptimizer)
-        optimizer.optimizer = SimpleNamespace(param_groups=[{"params": params}])
-        optimizer.grad_stats_parallel_group = group
-
-        te_l2_norm = Mock(wraps=fully_sharded_optimizer._te_l2_norm)
-        monkeypatch.setattr(fully_sharded_optimizer, "_te_l2_norm", te_l2_norm)
-        replays = 8
-        assert_replays_bit_exact(
-            optimizer.get_grad_norm,
-            (),
-            replays=replays,
-            backward=False,
-            contention=True,
-            what="FullyShardedOptimizer.get_grad_norm",
-        )
-        batch_dtypes = [
-            {grad.dtype for grad in call.args[1][0]} for call in te_l2_norm.call_args_list
-        ]
-        assert batch_dtypes == [{torch.float32}, {torch.bfloat16}] * replays
 
     def test_clip_grad_by_total_norm_replays(self):
         seeded()

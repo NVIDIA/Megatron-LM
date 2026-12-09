@@ -351,31 +351,15 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         return self._get_grad_norm(indexer_params), self._get_grad_norm(non_indexer_params)
 
     def _get_grad_norm(self, parameters: List[torch.nn.Parameter]) -> torch.Tensor:
-        """Compute the global gradient L2 norm of ``parameters``.
-
-        Empty local shards contribute zero and are skipped. A shard enters the fused batch
-        only when all of these conditions hold.
-
-        - The TE multi-tensor L2 kernel is available.
-        - Its replica factor is one, since the fused kernel returns one unweighted norm
-          for the batch and cannot divide each shard's squared contribution separately.
-        - Its dtype is FP32 or BF16. The kernel dispatches on the first tensor's dtype,
-          so each dtype gets a separate batch. Both accumulate in FP32.
-        - It is on the accumulator's CUDA device, so the batch uses one device.
-        - It is contiguous, so the kernel can read the existing storage directly.
-        - Its element count fits in a signed 32-bit integer for TE versions before 2.17.
-          See the TE overflow fix at
-          https://github.com/NVIDIA/TransformerEngine/commit/5d1dddfe23971a776d8cde9c1e942040b9171cb2
-
-        Other nonempty shards use the per-shard FP32 square-and-sum with replica weighting.
-        Both paths contribute to the same scalar SUM before the final square root.
-        """
+        """Global gradient L2 norm of ``parameters``; see ``get_grad_norm``."""
         total_norm_squared = torch.zeros(
             (), dtype=torch.float32, device=torch.cuda.current_device()
         )
+        # One batch per dtype: the kernel dispatches on the first tensor and returns one FP32 norm.
         fused_grads_by_dtype: dict[torch.dtype, list[torch.Tensor]] = {
             torch.float32: [],
             torch.bfloat16: [],
+            torch.float16: [],
         }
         for parameter in parameters:
             # MFSDP v2 reduces into parameter.grad; it never populates decoupled_grad,
@@ -389,6 +373,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             if not numel:
                 continue
             fused_batch = fused_grads_by_dtype.get(local_grad.dtype)
+            # A replicated shard needs its own divisor; the fused kernel returns one unweighted
+            # norm for the batch. TE before 2.17 also indexes elements with a signed 32-bit int:
+            # https://github.com/NVIDIA/TransformerEngine/commit/5d1dddfe23971a776d8cde9c1e942040b9171cb2
             if (
                 _te_l2_norm is not None
                 and replication == 1
