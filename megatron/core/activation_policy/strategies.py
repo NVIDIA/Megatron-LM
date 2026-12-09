@@ -16,6 +16,16 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
+class ActivationStrategyHook:
+    """A module hook whose Python callback runs during capture and can be skipped on replay."""
+
+    def __init__(self, hook):
+        update_wrapper(self, hook)
+
+    def __call__(self, *args, **kwargs):
+        return self.__wrapped__(*args, **kwargs)
+
+
 class _FunctionBinding:
     """A detachable callable. Older references pass through after detach."""
 
@@ -45,7 +55,8 @@ class ActivationStrategy:
     """Install a policy on a function or a module.
 
     Implement ``wrap_function`` to use the same policy on either target. For a
-    hook-only module policy, override ``register_hooks``. Callable bindings
+    hook-only module policy, override ``register_hooks`` and wrap capture-safe
+    module hooks in ``ActivationStrategyHook``. Callable bindings
     evaluate ``enabled()`` and ``input_filter(args, kwargs)`` on each call.
     """
 
@@ -140,12 +151,6 @@ class ActivationStrategy:
 
 # Keep the public Strategy spelling for existing policy subclasses.
 Strategy = ActivationStrategy
-
-
-def _captured_forward_hook(hook):
-    """This hook executes during local CUDA graph capture and needs no Python replay."""
-    hook._cuda_graph_captured_forward_hook = True
-    return hook
 
 
 class _RecomputeStrategy(ActivationStrategy):
@@ -290,15 +295,26 @@ class CheckpointWithoutOutputStrategy(_RecomputeStrategy):
         handle = None
         if self._cleanup is not None:
             if on_exit:
-                handle = module.register_forward_hook(lambda _, args, output: release(output))
+                handle = module.register_forward_hook(
+                    ActivationStrategyHook(lambda _, args, output: release(output))
+                )
             else:
-
-                @_captured_forward_hook
-                def release_on_enter(_, args, kwargs):
-                    release((args, kwargs))
-
-                handle = module.register_forward_pre_hook(release_on_enter, with_kwargs=True)
+                handle = module.register_forward_pre_hook(
+                    ActivationStrategyHook(lambda _, args, kwargs: release((args, kwargs))),
+                    with_kwargs=True,
+                )
         hooks[on_exit] = (selector, handle)
+
+    def release_before(self, function, *, select_input):
+        """Use a downstream callable's selected input as the backward trigger."""
+
+        @wraps(function)
+        def scheduled_call(*args, **kwargs):
+            if self._pending is not None:
+                self.clear_output(select_input(*args, **kwargs))
+            return function(*args, **kwargs)
+
+        return scheduled_call
 
     def release_after(self, function, *, select_output=None):
         """Bind the last consumer when the schedule executes a standalone callable."""
@@ -314,8 +330,12 @@ class CheckpointWithoutOutputStrategy(_RecomputeStrategy):
 
     def clear_output(self, backward_triggers):
         """Release the pending output and rebuild it on the first consumer gradient."""
+        from megatron.core.transformer.cuda_graphs import is_graph_warmup
+
         checkpoint = self._pending
-        if checkpoint is None:
+        # A later graph's warmup uses temporary tensors. Keep the pending
+        # checkpoint until the actual consumer runs during capture.
+        if checkpoint is None or is_graph_warmup():
             return
         triggers = dict.fromkeys(
             t

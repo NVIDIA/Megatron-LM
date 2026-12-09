@@ -557,6 +557,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     ),
                     module=self.input_layernorm,
                 )
+                if self.config.fp8 or self.config.fp4:
+                    self.self_attention.set_for_recompute_input_layernorm()
+
             if not is_identity(self.pre_mlp_layernorm) and (
                 self.config.cuda_graph_impl != "transformer_engine"
                 or self.can_recompute_pre_mlp_layernorm_for_te_cudagraph(
@@ -564,16 +567,21 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 )
             ):
                 self.pre_mlp_layernorm_recompute = apply_checkpoint_strategies(
-                    strategies=CheckpointWithoutOutputStrategy(exit_event=self),
-                    module=self.pre_mlp_layernorm,
+                    strategies=CheckpointWithoutOutputStrategy(), module=self.pre_mlp_layernorm
                 )
-
-            if self.config.fp8 or self.config.fp4:
-                from megatron.core.extensions.transformer_engine import (
-                    configure_layernorm_recompute_inputs,
+                self._apply_mlp_bda_step = self.pre_mlp_layernorm_recompute.release_before(
+                    self._apply_mlp_bda_step,
+                    select_input=lambda mlp_output_with_bias, *_, **__: mlp_output_with_bias[0],
                 )
+                if self.config.fp8 or self.config.fp4:
+                    if self.is_moe_layer:
+                        self.mlp.set_for_recompute_pre_mlp_layernorm()
+                    else:
+                        from megatron.core.extensions.transformer_engine import (
+                            set_save_original_input,
+                        )
 
-                configure_layernorm_recompute_inputs(self)
+                        set_save_original_input(self.mlp.linear_fc1)
 
         if self.recompute_mlp and not is_identity(self.mlp):
             self.mlp_recompute = apply_checkpoint_strategies(
@@ -1913,21 +1921,6 @@ class MoETransformerLayer(TransformerLayer):
         self._local_cudagraph_attr_names = None
 
         super().__init__(*args, **kwargs)
-
-        if self.config.cuda_graph_impl == "local" and self.pre_mlp_layernorm_recompute is not None:
-            self.pre_mlp_layernorm_recompute._set_release_hook(
-                self.mlp, on_exit=True, selector=self._partial_moe_postprocess_output
-            )
-
-    def _partial_moe_postprocess_output(self, output):
-        from megatron.core.transformer.cuda_graphs import is_graph_warmup
-
-        # The router graph records the norm. Only the real postprocess output
-        # (before bias-dropout-add) should trigger its rebuild in backward.
-        if self.use_partial_cudagraphs and self.mlp.fwd_execution_map == "postprocess":
-            if not is_graph_warmup():
-                return output
-        return None
 
     def _should_call_local_cudagraph(self, *args, **kwargs):
         """

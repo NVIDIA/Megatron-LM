@@ -29,7 +29,10 @@ from megatron.core.transformer.transformer_layer import TransformerLayer, make_v
 
 
 def build_transformer_layer_callables(layer):
-    """Bind the pre-MLP norm release to the scheduled MLP or expert computation."""
+    """Bind pre-MLP norm release to the expert stage when the MoE schedule bypasses BDA."""
+    if not isinstance(layer.mlp, MoELayer):
+        return _build_transformer_layer_callables(layer)
+
     # The installed norm strategy owns checkpointing. Disable the legacy builder's
     # inline checkpoint so it cannot record the same norm a second time.
     layer.recompute_pre_mlp_layernorm = False

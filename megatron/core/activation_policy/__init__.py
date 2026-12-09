@@ -19,6 +19,7 @@ import importlib
 
 _EXPORTS = {
     "ActivationStrategy": "strategies",
+    "ActivationStrategyHook": "strategies",
     "apply_checkpoint_strategies": "runtime",
     "CheckpointWithOutputStrategy": "strategies",
     "CheckpointWithoutOutputStrategy": "strategies",

@@ -23,6 +23,7 @@ import torch
 from torch.utils._pytree import tree_flatten as tree_flatten_pyt
 from torch.utils._pytree import tree_map as tree_map_pyt
 
+from megatron.core.activation_policy import ActivationStrategyHook
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -2112,7 +2113,7 @@ class CudaGraphManager(torch.nn.Module):
 
         if module._forward_pre_hooks:
             for _, hook in module._forward_pre_hooks.items():
-                if getattr(hook, "_cuda_graph_captured_forward_hook", False) is True:
+                if isinstance(hook, ActivationStrategyHook):
                     continue
                 assert (
                     inspect.getmodule(hook) == distributed_data_parallel
