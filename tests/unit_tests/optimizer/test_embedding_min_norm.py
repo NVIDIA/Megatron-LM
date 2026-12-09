@@ -151,14 +151,21 @@ def test_embedding_min_norm_leaves_zero_at_and_above_threshold_unchanged(
     assert DistributedOptimizer._consume_embedding_min_norm_stats(optimizer) is None
 
 
-def test_embedding_min_norm_projects_equivalent_integer_and_float_thresholds():
-    # This integer exceeds PyTorch's scalar integer range but is representable as a float.
-    threshold = 2**64
-    norms = torch.tensor([1.0, float(threshold)])
-    expected = torch.tensor([2.0 * threshold, 1.0])
-    for value in (threshold, float(threshold)):
-        rule = EmbeddingMinNorm(value)
-        torch.testing.assert_close(rule.multipliers(norms), expected)
+def test_embedding_min_norm_projects_an_integer_threshold_as_its_float_value():
+    """Validation compares float(threshold), so projection must use that value too.
+
+    Above 2**53, an integer and its float value can round to different float32 values. The
+    first row tests the comparison with the threshold, and the second the target norm. Rules
+    with equal keys must give tied copies bitwise-equal rows, so the check is exact.
+    """
+    threshold = 2**53 + 2**29 + 1
+    norms = torch.tensor([2.0**53, 1.0])
+    torch.testing.assert_close(
+        EmbeddingMinNorm(threshold).multipliers(norms),
+        EmbeddingMinNorm(float(threshold)).multipliers(norms),
+        rtol=0,
+        atol=0,
+    )
 
 
 def test_embedding_min_norm_nonowner_still_enters_collective(monkeypatch):

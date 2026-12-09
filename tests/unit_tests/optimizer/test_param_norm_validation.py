@@ -729,17 +729,17 @@ def test_tied_copies_agree_per_embedding_group(groups, tp_dp_groups, case, sourc
     torch.testing.assert_close(student, torch.tensor([[0.6, 0.8]]) * 2 * threshold)
 
 
-class _FloorsInOrder(norm_binding.ParamNormRecipe):
-    """Floor a chunk's parameters at these thresholds in order; None leaves one unselected."""
+class _RulesInOrder(norm_binding.ParamNormRecipe):
+    """Give a chunk's parameters these rules in order; None leaves one unselected."""
 
-    def __init__(self, *thresholds: float | None) -> None:
-        self.thresholds = thresholds
+    def __init__(self, *rules: norm_binding.ParamNormRule | None) -> None:
+        self.rules = rules
 
     def __call__(self, chunk: torch.nn.Module) -> list[norm_binding.ParamNormConstraint]:
         return [
-            norm_binding.ParamNormConstraint.rows(param, norm_binding.EmbeddingMinNorm(threshold))
-            for param, threshold in zip(chunk.parameters(), self.thresholds, strict=True)
-            if threshold is not None
+            norm_binding.ParamNormConstraint.rows(param, rule)
+            for param, rule in zip(chunk.parameters(), self.rules, strict=True)
+            if rule is not None
         ]
 
 
@@ -751,14 +751,31 @@ def _two_tied_tables(stage: str) -> torch.nn.Module:
 
 
 @pytest.mark.parametrize(
-    "rank0,others",
-    [((1.0, 2.0), (2.0, 1.0)), ((1.0, None), (None, 1.0))],
-    ids=["swapped-floors", "floor-swapped-with-none"],
+    "left,right",
+    [
+        (norm_binding.EmbeddingMinNorm(1.0), norm_binding.EmbeddingMinNorm(2.0)),
+        (norm_binding.EmbeddingMinNorm(1.0), None),
+        (_KeyRule((False,)), _KeyRule((0.0,))),
+        (_KeyRule((True,)), _KeyRule((1,))),
+        (_KeyRule((1,)), _KeyRule((1.0,))),
+        (_KeyRule((-0.0,)), _KeyRule((0.0,))),
+    ],
+    ids=[
+        "swapped-floors",
+        "floor-swapped-with-none",
+        "bool-float",
+        "bool-int",
+        "int-float",
+        "signed-zero",
+    ],
 )
 def test_tied_copies_on_one_rank_need_one_rule(
-    groups, rank0: tuple[float | None, ...], others: tuple[float | None, ...]
+    groups, left: norm_binding.ParamNormRule, right: norm_binding.ParamNormRule | None
 ) -> None:
-    """Peers cannot pair a rank's tied copies with their own, so swapped rules must fail."""
+    """Peers cannot pair a rank's tied copies with their own, so swapped rules must fail.
+
+    Each _KeyRule pair holds settings that Python treats as equal but a rule may not.
+    """
     peers, local = groups
     first = peers.rank() == 0
     with pytest.raises(ValueError, match="on rank 0: Trainable tied copies on one rank must"):
@@ -767,49 +784,23 @@ def test_tied_copies_on_one_rank_need_one_rule(
             dp=local,
             peers=peers,
             threshold=None,
-            recipe=_FloorsInOrder(*(rank0 if first else others)),
-            pg=ProcessGroupCollection(embd=peers),
-        )
-
-
-@pytest.mark.parametrize(
-    "left,right",
-    [(False, 0.0), (True, 1), (1, 1.0), (-0.0, 0.0)],
-    ids=["bool-float", "bool-int", "int-float", "signed-zero"],
-)
-def test_tied_copies_distinguish_custom_rule_settings(groups, left, right) -> None:
-    peers, local = groups
-    first = peers.rank() == 0
-    settings = (left, right) if first else (right, left)
-
-    def recipe(chunk):
-        return [
-            norm_binding.ParamNormConstraint.rows(param, _KeyRule((value,)))
-            for param, value in zip(chunk.parameters(), settings, strict=True)
-        ]
-
-    with pytest.raises(ValueError, match="on rank 0: Trainable tied copies on one rank must"):
-        _setup(
-            _two_tied_tables("input" if first else "output"),
-            dp=local,
-            peers=peers,
-            threshold=None,
-            recipe=recipe,
+            recipe=_RulesInOrder(*((left, right) if first else (right, left))),
             pg=ProcessGroupCollection(embd=peers),
         )
 
 
 def test_tied_endpoints_must_agree_on_their_common_floor(groups) -> None:
+    """Each endpoint floors both its tied copies alike, so only the endpoints' floors differ."""
     peers, local = groups
     first = peers.rank() == 0
-    threshold = 1.0 if first else 2.0
+    floor = norm_binding.EmbeddingMinNorm(1.0 if first else 2.0)
     with pytest.raises(ValueError, match="differ in tied group"):
         _setup(
             _two_tied_tables("input" if first else "output"),
             dp=local,
             peers=peers,
             threshold=None,
-            recipe=_FloorsInOrder(threshold, threshold),
+            recipe=_RulesInOrder(floor, floor),
             pg=ProcessGroupCollection(embd=peers),
         )
 
@@ -847,7 +838,13 @@ def test_tied_copy_outside_the_model_group_needs_the_rule(groups) -> None:
     chunk = _chunk([("ungrouped", _marked([[0.3, 0.4]], shared_embedding=True))])
     chunk.module = model
     with pytest.raises(ValueError, match="on rank 0: Trainable tied copies on one rank must"):
-        _setup(chunk, dp=local, peers=peers, threshold=None, recipe=_FloorsInOrder(None, 1.0))
+        _setup(
+            chunk,
+            dp=local,
+            peers=peers,
+            threshold=None,
+            recipe=_RulesInOrder(None, norm_binding.EmbeddingMinNorm(1.0)),
+        )
 
 
 def test_tied_copy_counts_must_agree_across_endpoints(groups) -> None:
@@ -864,10 +861,14 @@ def test_tied_copy_counts_must_agree_across_endpoints(groups) -> None:
     "threshold,recipe,row",
     [
         (1.0, None, [1.2, 1.6]),
-        (None, _FloorsInOrder(1, 1.0), [1.2, 1.6]),
-        (None, _FloorsInOrder(None, None), [0.3, 0.4]),
+        (
+            None,
+            _RulesInOrder(norm_binding.EmbeddingMinNorm(1), norm_binding.EmbeddingMinNorm(1.0)),
+            [1.2, 1.6],
+        ),
+        (None, _RulesInOrder(None, None), [0.3, 0.4]),
     ],
-    ids=["floor", "recipe", "recipe-skips-both"],
+    ids=["floor", "recipe-int-and-float", "recipe-skips-both"],
 )
 def test_tied_copies_on_one_rank_with_one_rule_stay_equal(
     groups, threshold: float | None, recipe: norm_binding.ParamNormRecipe | None, row: list[float]
