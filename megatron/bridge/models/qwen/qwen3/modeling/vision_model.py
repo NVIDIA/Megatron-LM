@@ -41,6 +41,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import ModelType
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_layer import TransformerLayer
+from megatron.core.utils import ensure_params_ready
 
 
 def _maybe_pad_vision_sequence_for_cuda_graph(
@@ -113,6 +114,54 @@ def _vision_forward_packed_attention_setup(
 
     packed_seq_params = build_packed_seq_params(grid_thw)
     return packed_seq_params, None
+
+
+def _ordered_forward_parameters(module: nn.Module) -> list[torch.nn.Parameter]:
+    """Return parameters in the submodule execution order of ``Qwen3VLVisionModel.forward()``.
+
+    Megatron DDP with ``overlap_param_gather=True`` and ``align_param_gather=False`` waits for
+    and cascades bucket all-gathers inside submodule forward pre-hooks. Returning parameters in
+    the exact forward order—including ``deepstack_merger_list`` calls interleaved inside
+    ``decoder.layers``—ensures empty-grid ranks dispatch bucket gathers in the same order as
+    non-empty DP peers.
+    """
+    ordered: list[torch.nn.Parameter] = []
+    seen: set[int] = set()
+
+    def _extend(submod: Optional[object]) -> None:
+        if not isinstance(submod, nn.Module):
+            return
+        for param in submod.parameters():
+            pid = id(param)
+            if pid not in seen:
+                seen.add(pid)
+                ordered.append(param)
+
+    _extend(getattr(module, "patch_embed", None))
+    _extend(getattr(module, "pos_embed", None))
+    _extend(getattr(module, "rotary_pos_emb", None))
+
+    decoder = getattr(module, "decoder", None)
+    if isinstance(decoder, nn.Module):
+        layers = getattr(decoder, "layers", None)
+        deepstack_indexes = getattr(decoder, "deepstack_visual_indexes", ())
+        deepstack_mergers = getattr(decoder, "deepstack_merger_list", None)
+        deepstack_map = {layer_idx: idx for idx, layer_idx in enumerate(deepstack_indexes)}
+        if layers is not None:
+            for layer_idx, layer in enumerate(layers):
+                _extend(layer)
+                if (
+                    layer_idx in deepstack_map
+                    and deepstack_mergers is not None
+                    and deepstack_map[layer_idx] < len(deepstack_mergers)
+                ):
+                    _extend(deepstack_mergers[deepstack_map[layer_idx]])
+        _extend(getattr(decoder, "final_layernorm", None))
+        _extend(decoder)
+
+    _extend(getattr(module, "merger", None))
+    _extend(module)
+    return ordered
 
 
 class Qwen3VLVisionTransformerLayer(Qwen3VLRotaryTransformerLayer):
@@ -414,10 +463,15 @@ class Qwen3VLVisionModel(VisionModule):
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """Return zero-token outputs when a rank receives no images in a microbatch.
 
-        Shapes and dtype match the merged outputs of zero images. Trainable parameters
-        are anchored into the autograd graph with zero weight so DDP backward reaches
-        the same parameters (with zero gradients) as on ranks that processed images.
+        Shapes and dtype match the merged outputs of zero images. Megatron DDP overlapped
+        parameter all-gathers are completed in forward execution order via
+        ``ensure_params_ready`` so non-empty DP peers never stall waiting on later buckets,
+        and trainable parameters are anchored into the autograd graph with zero weight so
+        DDP backward reaches the same parameters (with zero gradients) as on non-empty ranks.
         """
+        ordered_params = _ordered_forward_parameters(self)
+        ensure_params_ready(ordered_params)
+
         weight = self.pos_embed.weight
         device = hidden_states.device if hidden_states is not None else weight.device
         out_dtype = (
@@ -428,7 +482,7 @@ class Qwen3VLVisionModel(VisionModule):
         if torch.is_grad_enabled():
             trainable = [
                 p.reshape(-1)[0].to(dtype=out_dtype)
-                for p in self.parameters()
+                for p in ordered_params
                 if p.requires_grad and p.numel() > 0
             ]
         else:
