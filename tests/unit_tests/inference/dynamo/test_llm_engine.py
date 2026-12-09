@@ -15,6 +15,7 @@ import zmq.asyncio
 
 pytest.importorskip("dynamo")
 
+from dynamo.common.backend.health_check import is_probe
 from dynamo.llm import KvEventPublisher
 from dynamo.llm.exceptions import EngineShutdown, StreamIncomplete
 
@@ -28,11 +29,9 @@ from megatron.core.inference.disaggregation.handoff_ownership import (
 from megatron.core.inference.engine_endpoint import InferenceEngineEndpoint
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_client import InferenceRequestAborted, InferenceRequestError
+from megatron.core.inference.sampling_params import SamplingParams
 from megatron.inference.integrations.dynamo.args import Config
-from megatron.inference.integrations.dynamo.llm_engine import (
-    MegatronLLMEngine,
-    build_sampling_params,
-)
+from megatron.inference.integrations.dynamo.llm_engine import MegatronLLMEngine
 
 
 def _config(role="aggregated"):
@@ -73,6 +72,10 @@ def _endpoint(address="tcp://127.0.0.1:5555"):
             },
         }
     )
+
+
+def build_sampling_params(request):
+    return MegatronLLMEngine(_config()).build_sampling_params(request)
 
 
 def test_sampling_params_maps_greedy_and_limits():
@@ -930,3 +933,62 @@ async def test_shutdown_drains_cancelled_prefill_before_stopping_engine():
     assert names.index("release_handoff") < names.index("stop_engines")
     client.release_handoff.assert_called_once_with(99)
     assert not engine._cleanup_tasks
+
+
+class _HookedEngine(MegatronLLMEngine):
+    """A host's adapter: its own sampling."""
+
+    def build_sampling_params(self, request):
+        params = SamplingParams(top_k=5, num_tokens_to_generate=3, return_log_probs=True)
+        params.add_attributes({})
+        return params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["aggregated", "prefill"])
+async def test_sampling_params_hook_replaces_request_translation(role):
+    final = {"generated_tokens": [9], "generated_log_probs": [-0.9]}
+    if role == "prefill":
+        final = {"request_id": 36, "disaggregated_params": {"block_ids": [4]}}
+    engine = _HookedEngine(_config(role))
+    engine._engine_endpoint = _endpoint()
+    engine.client = SimpleNamespace(
+        add_request_streaming=MagicMock(return_value=_stream({"final": final}, request_id=36)),
+        coordinator_instance_id="prefill-instance",
+    )
+    # Translating this request would reject it; the hook replaces that translation.
+    request = {"token_ids": [1], "output_options": {"logprobs": 1}}
+
+    chunks = [chunk async for chunk in engine.generate(request, _Context())]
+
+    params = engine.client.add_request_streaming.call_args.args[1]
+    assert params.top_k == 5
+    if role == "prefill":
+        # The handoff stays a prefill-only request, whatever the hook built.
+        assert params.do_kv_handoff
+        assert params.num_tokens_to_generate == 0
+        assert chunks[-1]["disaggregated_params"]["release"]["request_id"] == 36
+    else:
+        assert params.num_tokens_to_generate == 3
+
+
+@pytest.mark.asyncio
+async def test_health_probe_reaches_the_hook_and_an_override_can_defer_it():
+    class _RolloutOnlyEngine(_HookedEngine):
+        def build_sampling_params(self, request):
+            if is_probe(request):
+                return super(_HookedEngine, self).build_sampling_params(request)
+            raise AssertionError("only the host's own requests reach its builder")
+
+    engine = _RolloutOnlyEngine(_config())
+    engine.client = SimpleNamespace(
+        add_request_streaming=MagicMock(return_value=_stream({"final": {"generated_tokens": [9]}}))
+    )
+    probe = {"token_ids": [1], "_HEALTH_CHECK": True, "stop_conditions": {"max_tokens": 1}}
+
+    chunks = [chunk async for chunk in engine.generate(probe, _Context())]
+
+    # The default translation ran: one greedy token, as the probe asked.
+    params = engine.client.add_request_streaming.call_args.args[1]
+    assert params.num_tokens_to_generate == 1
+    assert chunks[-1]["token_ids"] == [9]
