@@ -779,10 +779,42 @@ class TestNVLSAllGatherVDispatcher:
             # The vLLM case also overlaps a shared expert with dispatch.
             pytest.param("vllm", None, False, False, True, id="vllm"),
             pytest.param("vllm", 0.5, False, False, False, id="vllm-clamped"),
-            pytest.param("torch", None, True, False, False, id="torch-mxfp8-swiglu"),
-            pytest.param("vllm", None, True, False, False, id="vllm-mxfp8-swiglu"),
-            pytest.param("torch", None, True, True, False, id="torch-mxfp8-device-metadata"),
-            pytest.param("vllm", None, True, True, False, id="vllm-mxfp8-device-metadata"),
+            pytest.param(
+                "torch",
+                None,
+                True,
+                False,
+                False,
+                id="torch-mxfp8-swiglu",
+                marks=pytest.mark.launch_on_gb200,
+            ),
+            pytest.param(
+                "vllm",
+                None,
+                True,
+                False,
+                False,
+                id="vllm-mxfp8-swiglu",
+                marks=pytest.mark.launch_on_gb200,
+            ),
+            pytest.param(
+                "torch",
+                None,
+                True,
+                True,
+                False,
+                id="torch-mxfp8-device-metadata",
+                marks=pytest.mark.launch_on_gb200,
+            ),
+            pytest.param(
+                "vllm",
+                None,
+                True,
+                True,
+                False,
+                id="vllm-mxfp8-device-metadata",
+                marks=pytest.mark.launch_on_gb200,
+            ),
         ],
     )
     def test_batch_invariant_moe_matches_training(
@@ -1420,6 +1452,7 @@ class TestNVLSAllGatherVDispatcher:
                 f"max abs diff {(inference_output - training_output).abs().max().item():.3g}"
             )
 
+    @pytest.mark.launch_on_gb200
     def test_batch_invariant_mxfp8_moe_matches_training_with_outlier_tokens(self):
         """Qwen3-30B-A3B experts and router, fed tokens with outlier scales.
 

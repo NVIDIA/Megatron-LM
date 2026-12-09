@@ -332,9 +332,15 @@ def test_inference_moe_activations_replay():
 
 
 def test_batch_invariant_swiglu_matches_training():
-    """Exercise rounding boundaries that sigmoid-based SiLU evaluates differently."""
-    from megatron.core.fusions.fused_bias_swiglu import weighted_swiglu
-    from megatron.core.inference.moe.batch_invariant import swiglu_with_probs
+    """Both batch-invariant SwiGLU kernels match training bit for bit.
+
+    The reference is weighted_bias_swiglu_impl, which is what MoE training calls.
+    """
+    from megatron.core.fusions.fused_bias_swiglu import weighted_bias_swiglu_impl
+    from megatron.core.inference.moe.batch_invariant import (
+        swiglu_with_probs,
+        weighted_silu_mul_bounded,
+    )
 
     gate = torch.tensor(
         [0.032470703125, -1.078125, -5.0625, -12.0625], device="cuda", dtype=torch.bfloat16
@@ -349,8 +355,10 @@ def test_batch_invariant_swiglu_matches_training():
     x = torch.cat((gate[:, None].expand(-1, 768), up[:, None].expand(-1, 768)), dim=-1)
     perm = torch.arange(4, device="cuda", dtype=torch.int32)
     used = _dev_scalar(4)
-    expected = weighted_swiglu(x, probs[:, None])
+    expected = weighted_bias_swiglu_impl(x, None, probs[:, None])
     actual = swiglu_with_probs(x, perm, used, probs, zero_padding=True)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    actual = weighted_silu_mul_bounded(x, probs, _dev_scalar(x.numel() // 2, torch.int64))
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
