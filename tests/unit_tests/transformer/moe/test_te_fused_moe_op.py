@@ -268,6 +268,7 @@ def test_te_mega_op_matches_native_moe(
         torch.manual_seed(177 + Utils.rank)
         records = []
         buffers = []
+        mega_ops = []
         for batch in range(2):
             hidden = torch.randn(32, 1, 512, device="cuda", dtype=torch.bfloat16)
             reference_hidden = hidden.clone().requires_grad_()
@@ -295,6 +296,7 @@ def test_te_mega_op_matches_native_moe(
             with get_fp8_context(candidate_config):
                 candidate_out, _ = candidate(candidate_hidden)
             mega_op = candidate.megakernel_experts._mega_op[0]
+            mega_ops.append(mega_op)
             assert mega_op[0].buffer is mega_op[-1].buffer
             buffers.append(mega_op[0].buffer)
             tolerance = 0.12 if precision == "mxfp8_wire" else 0.02
@@ -310,6 +312,7 @@ def test_te_mega_op_matches_native_moe(
                 )
             )
         assert buffers[0] is not buffers[1]
+        assert mega_ops[0] is mega_ops[1]
         reference_grad_sums = {}
         for (
             candidate_out,
