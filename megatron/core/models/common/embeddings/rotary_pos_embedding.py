@@ -127,12 +127,15 @@ class RotaryEmbedding(nn.Module):
 
         self.seq_len_interpolation_factor = seq_len_interpolation_factor
         device = 'cpu' if use_cpu_initialization else torch.cuda.current_device()
-        self.inv_freq = 1.0 / (
-            rotary_base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
-        )
+        # Create tracked frequencies outside inference mode so version tracking works
+        # when models are constructed under torch.inference_mode().
+        with torch.inference_mode(False):
+            self.inv_freq = 1.0 / (
+                rotary_base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
+            )
 
-        if rope_scaling:
-            self.inv_freq = self._apply_scaling(self.inv_freq, factor=rope_scaling_factor)
+            if rope_scaling:
+                self.inv_freq = self._apply_scaling(self.inv_freq, factor=rope_scaling_factor)
 
         if cp_group is None:
             warn_global_process_group_fallback(type(self).__name__, "cp_group")
@@ -163,6 +166,13 @@ class RotaryEmbedding(nn.Module):
         self._tracked_inv_freq = self.inv_freq
         self._tracked_inv_freq_version = self.inv_freq._version
 
+    def _is_tracked_unmodified(self, tensor: Tensor, ref_attr: str, version_attr: str) -> bool:
+        return (
+            not tensor.is_inference()
+            and getattr(self, ref_attr, None) is tensor
+            and tensor._version == getattr(self, version_attr, -1)
+        )
+
     def _register_cache_spec(self, spec: Hashable) -> None:
         cls = type(self)
 
@@ -183,10 +193,8 @@ class RotaryEmbedding(nn.Module):
     def _get_cache_owner(self) -> Hashable:
         # Only share across unmodified instances of the exact class; subclasses or
         # instances with mutated inv_freq fall back to per-instance weakref keys.
-        if (
-            type(self) is RotaryEmbedding
-            and self.inv_freq is self._tracked_inv_freq
-            and self.inv_freq._version == self._tracked_inv_freq_version
+        if type(self) is RotaryEmbedding and self._is_tracked_unmodified(
+            self.inv_freq, "_tracked_inv_freq", "_tracked_inv_freq_version"
         ):
             return self._cache_spec
         return ref(self, type(self)._remove_expired_cache_entries)
@@ -322,10 +330,11 @@ class RotaryEmbedding(nn.Module):
     def _move_inv_freq_to_cuda(self) -> None:
         if self.inv_freq.device.type != 'cpu':
             return
-        was_unmodified = getattr(self, "_tracked_inv_freq", None) is self.inv_freq and (
-            self.inv_freq._version == getattr(self, "_tracked_inv_freq_version", -1)
+        was_unmodified = self._is_tracked_unmodified(
+            self.inv_freq, "_tracked_inv_freq", "_tracked_inv_freq_version"
         )
-        self.inv_freq = self.inv_freq.to(device=torch.cuda.current_device())
+        with torch.inference_mode(False):
+            self.inv_freq = self.inv_freq.to(device=torch.cuda.current_device())
         if was_unmodified:
             self._track_inv_freq()
 

@@ -91,7 +91,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
 
         device = 'cpu' if use_cpu_initialization else torch.cuda.current_device()
 
-        with torch.device(device):
+        with torch.inference_mode(False), torch.device(device):
             self.inv_freq_extra = 1.0 / (
                 self.rotary_base
                 ** (torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim)
@@ -140,10 +140,12 @@ class YarnRotaryEmbedding(RotaryEmbedding):
     def _get_cache_owner(self) -> Hashable:
         if (
             type(self) is YarnRotaryEmbedding
-            and self.inv_freq_extra is self._tracked_inv_freq_extra
-            and self.inv_freq_extra._version == self._tracked_inv_freq_extra_version
-            and self.inv_freq_inter is self._tracked_inv_freq_inter
-            and self.inv_freq_inter._version == self._tracked_inv_freq_inter_version
+            and self._is_tracked_unmodified(
+                self.inv_freq_extra, "_tracked_inv_freq_extra", "_tracked_inv_freq_extra_version"
+            )
+            and self._is_tracked_unmodified(
+                self.inv_freq_inter, "_tracked_inv_freq_inter", "_tracked_inv_freq_inter_version"
+            )
         ):
             return self._cache_spec
         return ref(self, type(self)._remove_expired_cache_entries)
@@ -170,24 +172,22 @@ class YarnRotaryEmbedding(RotaryEmbedding):
 
         if self.inv_freq_extra.device.type == 'cpu':
             # move `inv_freq_extra` to GPU once at the first micro-batch forward pass
-            extra_unmodified = getattr(
-                self, "_tracked_inv_freq_extra", None
-            ) is self.inv_freq_extra and self.inv_freq_extra._version == getattr(
-                self, "_tracked_inv_freq_extra_version", -1
+            extra_unmodified = self._is_tracked_unmodified(
+                self.inv_freq_extra, "_tracked_inv_freq_extra", "_tracked_inv_freq_extra_version"
             )
-            self.inv_freq_extra = self.inv_freq_extra.to(device=torch.cuda.current_device())
+            with torch.inference_mode(False):
+                self.inv_freq_extra = self.inv_freq_extra.to(device=torch.cuda.current_device())
             if extra_unmodified:
                 self._tracked_inv_freq_extra = self.inv_freq_extra
                 self._tracked_inv_freq_extra_version = self.inv_freq_extra._version
 
         if self.inv_freq_inter.device.type == 'cpu':
             # move `inv_freq_inter` to GPU once at the first micro-batch forward pass
-            inter_unmodified = getattr(
-                self, "_tracked_inv_freq_inter", None
-            ) is self.inv_freq_inter and self.inv_freq_inter._version == getattr(
-                self, "_tracked_inv_freq_inter_version", -1
+            inter_unmodified = self._is_tracked_unmodified(
+                self.inv_freq_inter, "_tracked_inv_freq_inter", "_tracked_inv_freq_inter_version"
             )
-            self.inv_freq_inter = self.inv_freq_inter.to(device=torch.cuda.current_device())
+            with torch.inference_mode(False):
+                self.inv_freq_inter = self.inv_freq_inter.to(device=torch.cuda.current_device())
             if inter_unmodified:
                 self._tracked_inv_freq_inter = self.inv_freq_inter
                 self._tracked_inv_freq_inter_version = self.inv_freq_inter._version
