@@ -1036,6 +1036,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         training_path=False,
         exempt_reason="Multi-rank NVLS multimem collectives over torch symmetric memory; the in-switch reduction "
         "order is hardware defined and needs an NVLink peer group. Batch-invariant mode routes around them.",
+        notes="test_inference_triton_pdl_collectives.py checks their PDL launches against the non-PDL launch on two or "
+        "more NVLink ranks.",
     ),
     KernelEntry(
         name="unified_memory_allocator",
@@ -1432,6 +1434,22 @@ KERNELS: Tuple[KernelEntry, ...] = (
         training_path=False,
         notes="Per-step FlashInfer DSA page-table fill (one torch.add over the block table); the "
         "rest of the step plan is built on the host.",
+    ),
+    KernelEntry(
+        name="dsa_flashinfer_inference",
+        sources=("megatron/core/transformer/experimental_attention_variant/dsa_gqa_flashinfer.py",),
+        tests=(K + "test_dsa_gqa_flashinfer.py",),
+        kind="external-lib",
+        training_path=False,
+        notes="FlashInfer DSA indexer scoring, selection and top-k, trtllm-gen token-sparse "
+        "decode, and FA4 union-core prefill of decode, prefill and mixed steps "
+        "(dsa_backend='flashinfer'). gvr_2 and the threshold select may admit different keys "
+        "among scores tied at the top-k cutoff, so steps are bit-exact only in deterministic or "
+        "batch-invariant mode, where every row takes FlashInfer's deterministic ragged top-k "
+        "(ties toward smaller positions) over dense scores; the replay covers tied scores, "
+        "windowed prefill score buffers, eager and CUDA-graph replay. In batch-invariant mode "
+        "the trtllm-gen decode attention runs on enough rows that no row's keys are split "
+        "across CTAs, so a decode row gives the same bits at any batch size (tested).",
     ),
     # ---------------------------------------------------------------- DeepSeek sparse attention (TileLang)
     KernelEntry(

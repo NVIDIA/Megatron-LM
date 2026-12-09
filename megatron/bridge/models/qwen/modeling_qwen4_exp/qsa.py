@@ -170,6 +170,31 @@ class QSAIndexer(MegatronModule):
     key of the sequence.
     """
 
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Count frozen QK projection and document-local compressed-key scoring.
+
+        Hard selection has no backward. Block counts and the dense shortcut
+        are approximated at sum(L²)/sum(L), since batch moments do not encode
+        individual document lengths or their padded compressed-key width.
+        """
+        tokens = total_real_tokens_in_batch
+        projections = (
+            2 * tokens * self.config.hidden_size * (self.n_heads + self.kv_heads) * self.head_dim
+        )
+        mean_length = seqlen_squared_sum_in_batch / tokens if tokens > 0 else 0
+        scores = 0.0
+        if mean_length >= (self.block_topk + 1) * self.compress_ratio:
+            scores = (
+                2 * seqlen_squared_sum_in_batch * self.n_heads * self.head_dim / self.compress_ratio
+            )
+        return projections + scores
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -474,6 +499,47 @@ class QSACoreAttention(torch.nn.Module):
     :class:`QwenSparseSelfAttention` through :meth:`set_selection` right before the call.
     """
 
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Count selected complete blocks and the changing partial block separately.
+
+        Equal-length sequences get the exact number of selected causal pairs,
+        including self-attention. Unequal lengths use the token-weighted mean
+        length, interpolating between integer lengths; this remains an estimate.
+        Packing does not change the count. Projections and the frozen indexer
+        are counted by the owning attention.
+        """
+        tokens = total_real_tokens_in_batch
+        if tokens <= 0 or seqlen_squared_sum_in_batch <= 0:
+            return 0.0
+        length = seqlen_squared_sum_in_batch / tokens
+        whole_length = math.floor(length)
+        ratio = self.config.qsa_indexer_compress_ratio
+        complete_keys = (self.config.qsa_indexer_budget // ratio) * ratio
+
+        # Before the budget fills, every causal key is selected. Afterwards each
+        # query sees complete_keys plus (query_position + 1) % ratio tail keys.
+        dense_length = min(whole_length, complete_keys)
+        sparse_length = max(0, whole_length - complete_keys)
+        cycles, tail = divmod(sparse_length, ratio)
+        pairs = (
+            dense_length * (dense_length + 1) / 2
+            + sparse_length * complete_keys
+            + cycles * ratio * (ratio - 1) / 2
+            + tail * (tail + 1) / 2
+        )
+        next_length = whole_length + 1
+        next_keys = min(next_length // ratio * ratio, complete_keys) + next_length % ratio
+        pairs += (length - whole_length) * next_keys
+        pairs *= tokens / length
+        forward = 4 * pairs * self.config.num_attention_heads * self.config.kv_channels
+        return (3 if include_backward else 1) * forward
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -649,6 +715,41 @@ class QwenSparseSelfAttention(Qwen3VLSelfAttention):
     :class:`SelfAttention` forward (QKV projection, QK-norm, RoPE, core attention, output gate,
     output projection) proceeds unchanged.
     """
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+        indexer_ran: bool | None = None,
+    ) -> float:
+        """Compose projections, sparse attention and the forward-only indexer.
+
+        Pass indexer_ran when the physical sequence layout is known. Otherwise
+        approximate the shape-based skip using the token-weighted mean length;
+        packed short documents can still run the indexer on their combined
+        physical sequence. No estimate reads cached selection tensors.
+        """
+        stats = dict(
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+        )
+        flops = super().estimate_flops(
+            **stats, include_backward=include_backward, forward_grad_enabled=forward_grad_enabled
+        )
+        if indexer_ran is None:
+            mean_length = (
+                seqlen_squared_sum_in_batch / total_real_tokens_in_batch
+                if total_real_tokens_in_batch > 0
+                else 0
+            )
+            limit = (self.indexer.block_topk + 1) * self.indexer.compress_ratio - 1
+            indexer_ran = self.config.qsa_force_sparse or mean_length > limit
+        if indexer_ran:
+            flops += self.indexer.estimate_flops(**stats)
+        return flops
 
     def __init__(
         self,
