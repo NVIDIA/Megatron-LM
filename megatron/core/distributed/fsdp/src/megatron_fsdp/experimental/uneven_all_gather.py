@@ -18,7 +18,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
-from .symm_mem_utils import view_offset
+from .symm_mem_utils import has_full_lsa_coverage, view_offset
 
 
 class _DevicePointer:
@@ -92,47 +92,26 @@ def _copy_to_peers(
         dst.copy_(shard)
 
 
-def staged_all_gather(
-    peer_chunks: list[torch.Tensor], shard: torch.Tensor, *, group: dist.ProcessGroup
-) -> None:
-    """Gather uneven shards into ``peer_chunks`` through a regular padded NCCL temporary buffer.
-
-    ``peer_chunks`` are the destinations of each peer's shard, in group-rank order. Works for
-    any group, including one spanning NVLink domains, at the cost of temporary buffers and
-    a copy-in and copy-out around the padded all-gather.
-    """
-    sizes = [chunk.numel() for chunk in peer_chunks]
-    width = max(sizes, default=0)
-    if not width:
-        return
-    send = shard.new_empty(width)
-    send[: shard.numel()].copy_(shard)
-    received = shard.new_empty(width * len(peer_chunks))
-    dist.all_gather_into_tensor(received, send, group=group)
-    destinations = []
-    sources = []
-    for peer, (chunk, size) in enumerate(zip(peer_chunks, sizes, strict=True)):
-        if size:
-            destinations.append(chunk)
-            sources.append(received.narrow(0, peer * width, size))
-    torch._foreach_copy_(destinations, sources)
-
-
 def symmetric_all_gather(
-    handle: symm_mem._SymmetricMemory, shard: torch.Tensor, out: torch.Tensor, start: int
+    shard: torch.Tensor, out: torch.Tensor, start: int, group: dist.ProcessGroup
 ) -> None:
-    """Write ``shard`` straight into ``out[start:]`` on every peer of ``handle``'s group.
+    """Write ``shard`` straight into ``out[start:]`` on every peer of ``group``.
 
-    ``handle`` is a rendezvous handle for ``out`` with full LSA coverage across peers.
-    Uses one of:
+    ``out`` is a symmetric-memory buffer holding the same range on every peer. Uses one of:
 
     - ``_multicast_to_peers``: one write to the NVLS multicast address reaches every peer.
     - ``_copy_to_peers``: one write into each peer's buffer, without NVLS multicast.
     """
+    handle = symm_mem.rendezvous(out, group=group.group_name)
+    if not has_full_lsa_coverage(handle):
+        raise NotImplementedError(
+            "Symmetric-memory uneven allgather() requires all peers in the process group "
+            "to be LSA-accessible (within one NVLink domain)."
+        )
     handle.barrier(channel=0)
     # Multicast sends the shard once whatever the group size, but multicast_ptr is null
     # without NVLS (no NVLS-capable NVSwitch, or NVLS disabled in NCCL), and a one-rank
-    # group has no peers to reach. Per-peer copies need only full LSA peer mappings.
+    # group has no peers to reach. Per-peer copies need only the mappings checked above.
     if handle.world_size > 1 and getattr(handle, "multicast_ptr", 0):
         _multicast_to_peers(handle, shard, out, start)
     else:

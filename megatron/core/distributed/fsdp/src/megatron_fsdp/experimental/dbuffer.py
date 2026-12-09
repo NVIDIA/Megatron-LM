@@ -28,8 +28,7 @@ from . import layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
-from .symm_mem_utils import has_full_lsa_coverage
-from .uneven_all_gather import staged_all_gather, symmetric_all_gather
+from .uneven_all_gather import symmetric_all_gather
 
 
 @dataclasses.dataclass(frozen=True)
@@ -203,10 +202,10 @@ class DBuffer:
         # for a later reallocate_storage().
         self._resize_storage(0)
 
-    def rendezvous(self, mesh_axis: int) -> symm_mem._SymmetricMemory:
+    def rendezvous(self, mesh_axis: int) -> None:
         """Rendezvous this local buffer for symmetric-memory collectives."""
         group = self.mesh.get_group(mesh_axis)
-        return symm_mem.rendezvous(self.local_buffer, group=group.group_name)
+        symm_mem.rendezvous(self.local_buffer, group=group.group_name)
 
     def _resize_storage(self, numel: int) -> None:
         self.local_buffer.untyped_storage().resize_(numel * self.local_buffer.element_size())
@@ -562,14 +561,9 @@ class DBuffer:
                     output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
                 )
             elif out.is_symmetric_memory:
-                handle = out.rendezvous(axis)
-                if has_full_lsa_coverage(handle):
-                    symmetric_all_gather(
-                        handle, inp.local_buffer, out.local_buffer, inp.offset - out.offset
-                    )
-                else:
-                    chunks = self._peer_chunks(view, input_placements, axis)
-                    staged_all_gather(chunks, inp.local_buffer, group=group)
+                symmetric_all_gather(
+                    inp.local_buffer, out.local_buffer, inp.offset - out.offset, group
+                )
             else:
                 chunks = self._peer_chunks(view, input_placements, axis)
                 dist.all_gather(chunks, inp.local_buffer, group=group)
