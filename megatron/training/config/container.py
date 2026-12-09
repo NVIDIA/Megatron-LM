@@ -600,6 +600,17 @@ class PretrainConfigContainer(ConfigContainerBase):
                 )
             if transformer.init_model_with_meta_device:
                 raise ValueError("Native PEFT requires materialized base parameters before loading")
+            if transformer.qk_clip:
+                raise ValueError(
+                    "QK clipping modifies frozen base weights and is incompatible with PEFT"
+                )
+            if transformer.use_transformer_engine_op_fuser:
+                raise ValueError("Native PEFT does not support Transformer Engine op fusion")
+            if (
+                transformer.delay_wgrad_compute
+                or transformer.overlap_dispatch_backward_with_experts_wgrad
+            ):
+                raise ValueError("Native PEFT does not support deferred weight-gradient computation")
             model_dtype = (
                 torch.float16 if transformer.fp16
                 else torch.bfloat16 if transformer.bf16

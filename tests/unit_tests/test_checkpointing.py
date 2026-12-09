@@ -1288,13 +1288,14 @@ def test_disabled_rng_is_not_collected_on_save_or_load(
         assert iteration == 3
 
 
-@pytest.mark.parametrize("non_persistent", [False, True])
+@pytest.mark.parametrize("resume_source", ["persistent", "non_persistent", "explicit_step"])
 def test_adapter_only_save_and_resume(
-    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config, non_persistent
+    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config, resume_source
 ):
     """With an adapter filter, a save keeps only the adapter weights and a resume restores only
     those, leaving the rest of the model untouched."""
     args = create_ckpt_load_args
+    non_persistent = resume_source == "non_persistent"
     args.padded_vocab_size = None
     run_config.tokenizer.padded_vocab_size = 128
     args.ckpt_format = "torch_dist" if non_persistent else "torch"
@@ -1339,6 +1340,16 @@ def test_adapter_only_save_and_resume(
             assert not checkpointing.checkpoint_exists(args.load)
         saved, _, _, _ = _load_base_checkpoint(args.save, args, rank0=True)
         assert set(saved["model"]) == {"l.bias"}
+
+        if resume_source == "explicit_step":
+            # An explicitly selected checkpoint does not require a latest tracker.
+            if torch.distributed.get_rank() == 0:
+                for tracker in ("latest_train_state.pt", "latest_checkpointed_iteration.txt"):
+                    (ckpt_dir / tracker).unlink(missing_ok=True)
+            torch.distributed.barrier()
+            run_config.checkpoint.ckpt_step = 123
+            assert not checkpointing.checkpoint_exists(args.load)
+            assert adapter_checkpoint_exists(run_config.checkpoint, {})
 
         # Resume into a model whose adapter and base weights both differ from the saved ones.
         new_model = MockModel(config)

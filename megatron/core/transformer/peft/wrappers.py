@@ -21,8 +21,11 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from megatron.core.tensor_parallel import ColumnParallelLinear
-from megatron.core.tensor_parallel.mappings import gather_from_tensor_model_parallel_region
+from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
+from megatron.core.tensor_parallel.mappings import (
+    gather_from_tensor_model_parallel_region,
+    scatter_to_tensor_model_parallel_region,
+)
 from megatron.core.utils import make_sharded_tensor_for_checkpoint
 
 if TYPE_CHECKING:
@@ -184,6 +187,11 @@ class AdapterWrapper(nn.Module):
         elif len(linear_output) == 3:
             linear_output, bias, layernorm_output = linear_output
 
+        if isinstance(self.to_wrap, RowParallelLinear) and not self.to_wrap.input_is_parallel:
+            # The base scatters internally; its adapter needs the same rank-local input.
+            layernorm_output = scatter_to_tensor_model_parallel_region(
+                layernorm_output, group=self.to_wrap.tp_group
+            )
         return linear_output, bias, layernorm_output
 
     def adapter_forward(

@@ -8,8 +8,9 @@ import pytest
 import torch
 from torch import nn
 
+from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel import ColumnParallelLinear
+from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.peft.lora import LoRALinearSplitQKV
@@ -33,6 +34,24 @@ def test_validation_does_not_modify_recipe():
     with pytest.raises(ValueError, match="dropout"):
         config.validate()
     assert config == before
+
+
+@pytest.mark.parametrize(
+    "feature,message",
+    [
+        ("qk_clip", "QK clipping"),
+        ("use_transformer_engine_op_fuser", "op fusion"),
+        ("delay_wgrad_compute", "deferred weight-gradient"),
+        ("overlap_dispatch_backward_with_experts_wgrad", "deferred weight-gradient"),
+    ],
+)
+def test_peft_rejects_operations_that_bypass_adapters(run_config, feature, message):
+    run_config.model.peft = LoRAConfig()
+    run_config.checkpoint.pretrained_checkpoint = "/unused/base"
+    run_config.checkpoint.ckpt_format = "torch_dist"
+    setattr(run_config.model.transformer, feature, True)
+    with pytest.raises(ValueError, match=message):
+        run_config.validate()
 
 
 def test_lora_freezes_base_and_updates_only_adapter():
@@ -181,6 +200,118 @@ def test_parallel_qkv_adapter_matches_explicit_delta(canonical, tp_size):
         torch.testing.assert_close(output, baseline + delta)
         output.square().mean().backward()
         assert all(adapter.linear_out.weight.grad is not None for adapter in adapters)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_row_parallel_adapter_accepts_unsharded_input():
+    if Utils.world_size < 2:
+        pytest.skip("Requires two TP ranks")
+    Utils.initialize_model_parallel(2, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        cfg = TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=4,
+            tensor_model_parallel_size=2,
+            use_cpu_initialization=True,
+            gradient_accumulation_fusion=False,
+        )
+        model = nn.Module()
+        model.linear_proj = RowParallelLinear(
+            8,
+            8,
+            config=cfg,
+            input_is_parallel=False,
+            bias=False,
+            skip_bias_add=False,
+            init_method=torch.nn.init.zeros_,
+            tp_group=groups.tp,
+        )
+        apply_lora(
+            model, LoRAConfig(target_modules=["linear_proj"], dim=2, alpha=2), pg_collection=groups
+        )
+        model.cuda()
+        with torch.no_grad():
+            model.linear_proj.adapter.linear_in.weight.fill_(1)
+            model.linear_proj.adapter.linear_out.weight.fill_(0.25)
+        x = torch.arange(8, device="cuda", dtype=torch.float32).reshape(1, 1, 8)
+        x.requires_grad_()
+        output, _ = model.linear_proj(x)
+        torch.testing.assert_close(output, x.sum(-1, keepdim=True).expand_as(output) * 0.5)
+        output.sum().backward()
+        torch.testing.assert_close(x.grad, torch.full_like(x, 4))
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("feature", ["shared_expert_overlap", "mtp_detach_heads", "replicated"])
+def test_selected_projections_reject_unsupported_execution_modes(feature):
+    if Utils.world_size < 2:
+        pytest.skip("Requires two TP ranks")
+    Utils.initialize_model_parallel(2, 1)
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        model_parallel_cuda_manual_seed(123)
+        cfg = TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=4,
+            tensor_model_parallel_size=2,
+            use_cpu_initialization=True,
+        )
+        model = nn.Module()
+        if feature == "shared_expert_overlap":
+            layer = RowParallelLinear(
+                8,
+                8,
+                config=cfg,
+                input_is_parallel=True,
+                bias=False,
+                skip_bias_add=False,
+                init_method=cfg.init_method,
+                tp_group=groups.tp,
+            )
+            layer.explicit_expert_comm = True
+            name, message = "linear_fc2", "overlapped TP communication"
+        elif feature == "mtp_detach_heads":
+            cfg.mtp_num_layers, cfg.mtp_detach_heads = 1, True
+            layer = ColumnParallelLinear(
+                8,
+                8,
+                config=cfg,
+                bias=False,
+                gather_output=False,
+                init_method=cfg.init_method,
+                tp_group=groups.tp,
+            )
+            name, message = "output_layer", "mtp_detach_heads"
+        else:
+            layer = TELinear(
+                8,
+                8,
+                config=cfg,
+                parallel_mode="duplicated",
+                bias=False,
+                init_method=cfg.init_method,
+                skip_bias_add=False,
+                skip_weight_param_allocation=False,
+                tp_group=None,
+            )
+            name = "linear_q_down_proj"
+        model.add_module(name, layer)
+        if feature == "replicated":
+            model.cuda()
+            x = torch.ones(2, 1, 8, device="cuda")
+            expected = layer(x)[0].detach()
+            apply_lora(model, LoRAConfig(target_modules=[name]), pg_collection=groups)
+            model.cuda()
+            torch.testing.assert_close(getattr(model, name)(x)[0], expected)
+            return
+        with pytest.raises(NotImplementedError, match=message):
+            apply_lora(model, LoRAConfig(target_modules=[name]), pg_collection=groups)
     finally:
         Utils.destroy_model_parallel()
 

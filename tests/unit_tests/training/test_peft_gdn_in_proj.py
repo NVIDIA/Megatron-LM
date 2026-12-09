@@ -134,6 +134,8 @@ def test_apply_lora_gives_gdn_in_proj_adapters_their_sections(monkeypatch):
 def test_mamba_adapter_checkpoint_uses_mixer_dimensions(tmp_path_dist_ckpt):
     Utils.initialize_model_parallel(1, 1)
     try:
+        # CPU-initialized DP replicas must start with the same adapter weights.
+        torch.manual_seed(123)
         model_parallel_cuda_manual_seed(123)
         groups = ProcessGroupCollection.use_mpu_process_groups()
         config = TransformerConfig(

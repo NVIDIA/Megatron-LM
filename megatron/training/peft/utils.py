@@ -98,7 +98,8 @@ def adapter_checkpoint_exists(checkpoint, checkpointing_context):
         checkpoint_exists,
     )
 
-    if checkpoint_exists(checkpoint.load):
+    # The normal loader can select an explicit iteration without a latest tracker.
+    if checkpoint.ckpt_step or checkpoint_exists(checkpoint.load):
         return True
     directory = checkpoint.non_persistent_global_ckpt_dir
     if directory is None and checkpoint.load is not None:

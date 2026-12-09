@@ -431,6 +431,10 @@ def mark_expert_parallel_replicated(weight: torch.Tensor, *, ep_group: object | 
     """
 
     setattr(weight, _EXPERT_PARALLEL_REPLICATED_ATTR, True)
+    if ep_group is not None and get_pg_size(ep_group) > 1:
+        # Optimizer norms reduce over EP. Count this logical parameter only once,
+        # using the same duplicate marker as tied weights on other pipeline ranks.
+        weight.shared = ep_group.rank() != 0
     if ep_group is None or get_pg_size(ep_group) <= 1 or not weight.requires_grad:
         return
 

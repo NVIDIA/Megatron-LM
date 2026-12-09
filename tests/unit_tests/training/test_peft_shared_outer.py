@@ -2,19 +2,74 @@
 
 """Shared-outer adapters preserve mixed expert layouts and synchronized updates."""
 
+import math
+
 import pytest
 import torch
 from torch.nn import functional as F
 
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedTensorFactory
+from megatron.core.optimizer import OptimizerConfig
+from megatron.core.optimizer.optimizer import FP32Optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.peft import utils as peft_utils
+from megatron.core.transformer.peft.adapters import ParallelLinearAdapter
 from megatron.core.transformer.peft.shared_outer import SharedOuterGroupedExpertAdapter
 from megatron.core.transformer.peft.utils import enable_expert_parallel_grad_sync_in_finalize
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.training.utils.common_utils import calc_params_l2_norm
 from tests.unit_tests.test_utilities import Utils
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_ep_shared_adapters_count_once_in_gradient_and_parameter_norms(run_config, tp_size):
+    if Utils.world_size < 2:
+        pytest.skip("Requires two expert-parallel ranks")
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=tp_size,
+        expert_model_parallel_size=2,
+        expert_tensor_parallel_size=1,
+    )
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        model_parallel_cuda_manual_seed(123)
+        cfg = TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=2,
+            num_moe_experts=4,
+            tensor_model_parallel_size=tp_size,
+            expert_model_parallel_size=2,
+            expert_tensor_parallel_size=1,
+            use_cpu_initialization=True,
+        )
+        adapter = ParallelLinearAdapter(
+            8,
+            16,
+            4,
+            base_linear_name="mlp.experts.linear_fc1",
+            is_expert=True,
+            model_parallel_config=cfg,
+            pg_collection=groups,
+        ).cuda()
+        parameters = list(adapter.parameters())
+        with torch.no_grad():
+            for parameter in parameters:
+                parameter.fill_(1)
+                # Finalization has already summed the logical gradient across EP.
+                parameter.grad = torch.ones_like(parameter)
+        optimizer = FP32Optimizer(
+            torch.optim.SGD(parameters, lr=0.1), OptimizerConfig(), init_state_fn=None
+        )
+        optimizer.tp_group, optimizer.expert_tp_group = groups.tp, groups.expt_tp
+        optimizer.grad_stats_parallel_group = groups.tp_ep_pp
+        expected = math.sqrt(sum(parameter.numel() for parameter in parameters))
+        assert float(optimizer.get_grad_norm()) == pytest.approx(expected)
+        assert calc_params_l2_norm(adapter, pg_collection=groups) == pytest.approx(expected)
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("input_is_parallel", [False, True])

@@ -153,3 +153,10 @@ LoRA training does not support FSDP, meta-device initialization, FP8/FP4 compute
 GTP weight rematerialization, or ModelOpt transformations. DoRA and MultiLoRA
 are not supported. Adapter checkpoint import/export to Hugging Face and a
 checkpoint merge workflow are not provided.
+
+QK clipping is incompatible with a frozen base: it changes weights that an
+adapter-only checkpoint does not save. Transformer Engine op fusion and deferred
+weight-gradient computation are also not supported by the adapter wrappers.
+For shared-expert adapters with TP greater than one, disable
+`moe_shared_expert_overlap` or exclude the shared-expert projections. Explicitly
+targeting `output_layer` is not supported with `mtp_detach_heads=True`.

@@ -58,6 +58,22 @@ def _wrap(module, path, components, config, pg_collection):
     attrs = get_adapter_attributes_from_linear(
         module, is_expert=expert, pg_collection=pg_collection
     )
+    if (
+        not expert
+        and not attrs.replicate_adapter
+        and attrs.disable_tensor_parallel_comm
+        and pg_collection.tp.size() > 1
+    ):
+        raise NotImplementedError(
+            "LoRA on shared experts with overlapped TP communication is not supported; "
+            "disable moe_shared_expert_overlap or exclude these projections"
+        )
+    if (
+        path.rsplit(".", 1)[-1] == "output_layer"
+        and module.config.mtp_num_layers
+        and module.config.mtp_detach_heads
+    ):
+        raise NotImplementedError("Output-head LoRA does not support mtp_detach_heads=True")
     dim = get_effective_lora_dim(
         module, dim=config.dim, normalize_moe_lora=config.normalize_moe_lora, is_expert=expert
     )
