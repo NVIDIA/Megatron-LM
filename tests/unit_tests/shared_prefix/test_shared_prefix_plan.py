@@ -71,6 +71,22 @@ def test_plan_geometry():
     # Three segments read rows 0 to 5 and two read rows 12 to 15. A pad row has no reader.
     counts = [3] * 6 + [1] * 4 + [0] * 2 + [2] * 4 + [1] * 3 + [0] + [1] * 5 + [0] * 3
     assert plan.read_counts.tolist() == counts + [1] * 3 + [0] + [1] * 4
+    # One fork per first row of a holder and head length: where the head starts, its length,
+    # the rows of its dependents (one per line; after its end the shorter one repeats its first
+    # row and is not real), and the stored entries of that grid with their rows.
+    grid, real = [[20, 21, 22, 23, 24], [32, 33, 34, 35, 32]], [[True] * 5, [True] * 4 + [False]]
+    head_of_6 = [0, 6, grid, real, list(range(9)), _rows((20, 25), (32, 36))]
+    head_of_4 = [12, 4, [[28, 29, 30]], [[True] * 3], [0, 1, 2], [28, 29, 30]]
+    # The rows of the heads and their boundaries, then of every dependent its stored rows, its
+    # segment and its fork.
+    heads = [_rows((0, 6), (12, 16)), [0, 6, 10]]
+    dependents = [_rows((20, 25), (32, 36), (28, 31)), [2, 5, 4], [0, 0, 1]]
+    assert _plain(plan.forks) == [[head_of_6, head_of_4], *heads, *dependents]
+    # The boundaries of the heads take the dtype of the boundaries of the pack.
+    assert plan.forks.head_cu_seqlens.dtype == pack.cu_seqlens_q_padded.dtype
+    # A pack without a dependent segment has no fork.
+    lone = get_shared_prefix_plan(_pack(holders=[-1] * 6, heads=[0] * 6))
+    assert _plain(lone.forks) == [[], [], [0], [], [], []]
     # The empty segment has no entry.
     assert plan.cu_seqlens_q.tolist() == [0, 10, 17, 22, 25, 29]
     assert plan.cu_seqlens_kv.tolist() == [0, 10, 17, 28, 35, 45]

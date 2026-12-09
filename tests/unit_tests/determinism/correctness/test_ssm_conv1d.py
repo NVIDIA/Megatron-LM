@@ -27,6 +27,7 @@ from tests.unit_tests.determinism.utils import (
     restore_rng_state,
     zero_grads,
 )
+from tests.unit_tests.shared_prefix.shared_prefix_test_utils import build_pack
 from tests.unit_tests.test_utilities import Utils
 
 try:
@@ -175,7 +176,7 @@ class TestMambaMixerDeterminism:
 
     @requires_deterministic_conv1d
     @pytest.mark.parametrize("batch_first", [True, False], ids=["batch_first", "sequence_first"])
-    @pytest.mark.parametrize("packed_layout", ["none", "unpadded", "padded"])
+    @pytest.mark.parametrize("packed_layout", ["none", "unpadded", "padded", "shared_prefix"])
     @pytest.mark.parametrize(
         "backend", ["triton", pytest.param("cudnn", marks=pytest.mark.launch_on_gb200)]
     )
@@ -187,8 +188,15 @@ class TestMambaMixerDeterminism:
         backend (``mamba_kernel_backend='cudnn'``) replaces that scan and has no such switch.
         Both training layouts are replayed; sequence-first still runs under sequence or context
         parallelism.
+
+        The shared-prefix pack holds 56 dependents of one head. They redo their first conv
+        outputs in one channel-first call, whose weight gradient reduces over one block per
+        dependent. They read the state of the head through gathers and an ``index_add``. The
+        scan is the unfused one, which ``MAMBA_DETERMINISTIC`` pins too.
         """
         if backend == "cudnn":
+            if packed_layout == "shared_prefix":
+                pytest.skip("the mixer refuses a shared-prefix pack on the cuDNN scan module")
             reason = cudnn_mamba2_unsupported_reason(64, 128)
             if reason is not None:
                 pytest.skip(reason)
@@ -205,7 +213,14 @@ class TestMambaMixerDeterminism:
         hidden_size = mixer.config.hidden_size
         micro_batch = _MICRO_BATCH if packed_layout == "none" else 1
         packed_seq_params = None
-        if packed_layout != "none":
+        if packed_layout == "shared_prefix":
+            # As BitExactRunner sets it; an autouse fixture restores it.
+            torch.use_deterministic_algorithms(True, warn_only=True)
+            # Every dependent stores 16 tokens and reads the first 100 of segment 0's 128.
+            packed_seq_params = build_pack(
+                [128] + [16] * 56, None, [-1] + [0] * 56, [0] + [100] * 56, 1, on="cuda"
+            )
+        elif packed_layout != "none":
             bounds = torch.tensor([0, 256, 640, _SEQ_LEN], device="cuda", dtype=torch.int32)
             unpadded_bounds = (
                 torch.tensor([0, 200, 500, 850], device="cuda", dtype=torch.int32)
@@ -243,7 +258,9 @@ class TestMambaMixerDeterminism:
 
         assert_bit_exact(out_a, grads_a, out_b, grads_b)
 
-        if packed_seq_params is not None:
+        if packed_layout == "shared_prefix":
+            assert torch.isfinite(out_a).all()
+        elif packed_seq_params is not None:
             # A separately constructed reference also catches missing/wrong boundaries,
             # even if the broken implementation would replay deterministically.
             assert packed_seq_params.seq_idx is None

@@ -9,6 +9,7 @@ import inspect
 import logging
 import math
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Optional, Tuple, Union
 
 import torch
@@ -24,7 +25,17 @@ from megatron.core.inference.contexts.attention_context.triton.tensor_ops import
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams, require_flat, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.causal_conv1d import assert_causal_conv1d_deterministic
+from megatron.core.shared_prefix import (
+    SharedPrefixForks,
+    capturing_cuda_graph,
+    check_shared_prefix_rows,
+    ensure_shared_prefix_support,
+    get_shared_prefix_plan,
+)
+from megatron.core.ssm.causal_conv1d import (
+    assert_causal_conv1d_deterministic,
+    causal_conv1d_shared_prefix,
+)
 from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
 from megatron.core.ssm.ops.common.causal_conv1d_varlen import causal_conv1d_varlen_carry_states
 from megatron.core.ssm.ops.common.intermediate_extraction import (
@@ -167,6 +178,9 @@ class TritonMambaSplitConv1dScan(nn.Module):
     conv and SSM parameters, and returns the gated SSM output, [b, l, d_inner].
     """
 
+    #: Whether the module handles a shared-prefix pack. The mixer refuses the pack otherwise.
+    supports_shared_prefix: bool = True
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -203,8 +217,26 @@ class TritonMambaSplitConv1dScan(nn.Module):
         seq_idx: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
     ) -> torch.Tensor:
-        """Runs the conv and scan; ``seq_idx`` alone delimits packed sequences."""
-        return mamba_split_conv1d_scan_combined(
+        """Runs the conv and scan; ``seq_idx`` delimits packed sequences, and a shared-prefix
+        pack also gives each dependent segment the conv context and state of its prefix head."""
+        if (
+            packed_seq_params is not None
+            and packed_seq_params.seq_prefix is not None
+            and capturing_cuda_graph()
+        ):
+            raise NotImplementedError("shared-prefix Mamba does not support CUDA graphs")
+        forks = (
+            get_shared_prefix_plan(packed_seq_params, device=zxBCdt.device).forks
+            if packed_seq_params is not None and packed_seq_params.seq_prefix is not None
+            else None
+        )
+        # A pack without a dependent segment has no fork and takes the fused kernel.
+        scan = (
+            partial(_shared_prefix_scan, forks)
+            if forks is not None and forks.by_head
+            else mamba_split_conv1d_scan_combined
+        )
+        return scan(
             zxBCdt,
             conv1d_weight,
             conv1d_bias,
@@ -225,6 +257,9 @@ class CudnnMambaSplitConv1dScan(nn.Module):
     """`TritonMambaSplitConv1dScan` on causal-conv1d plus the cuDNN frontend's CuTe DSL Mamba-2
     kernels (``mamba_kernel_backend='cudnn'``), with the same inputs and output.
     """
+
+    #: The kernels take sequence boundaries only.
+    supports_shared_prefix: bool = False
 
     def __init__(
         self,
@@ -306,7 +341,8 @@ class MambaMixerSubmodules:
     out_proj: Union[ModuleSpec, type] = None
     split_conv1d_scan: Union[ModuleSpec, type, None] = None
     """`TritonMambaSplitConv1dScan`, `CudnnMambaSplitConv1dScan` or a module with their
-    interface; None picks the one for ``config.mamba_kernel_backend``."""
+    interface; None picks the one for ``config.mamba_kernel_backend``. The module declares
+    ``supports_shared_prefix``: whether it handles shared-prefix packs."""
 
 
 def _mamba_mixer_flops(
@@ -717,6 +753,13 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         )
         self.tp_group = pg_collection.tp
 
+    def shared_prefix_unsupported(self) -> list[str]:
+        """The scan module, when it does not handle a shared-prefix batch. The cuDNN one does
+        not."""
+        if self.split_conv1d_scan.supports_shared_prefix:
+            return []
+        return [f"the scan module {type(self.split_conv1d_scan).__name__}"]
+
     def _mamba_chunk(
         self,
         hidden_states,
@@ -726,7 +769,8 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         inference_mode=False,
     ):
         """Run Mamba through its normalized SSM output, before output projection."""
-        require_flat(packed_seq_params, "MambaMixer")
+        # A mixer whose model no producer checked is checked on its first shared-prefix batch.
+        ensure_shared_prefix_support(self, packed_seq_params)
         runtime_cp_group = resolve_cp_group(self.cp.cp_group, packed_seq_params)
         runtime_cp = self.cp.for_context_parallel_group(runtime_cp_group)
 
@@ -738,6 +782,16 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             hidden_states = hidden_states.transpose(0, 1).contiguous()
 
         zxBCdt, _ = self.in_proj(hidden_states)
+        if packed_seq_params is not None and packed_seq_params.seq_prefix is not None:
+            # Before the layout conversion, which is defined only for slots that the zigzag
+            # layout can cut. The projection output holds every row of this context-parallel
+            # rank, also under sequence parallelism, and a pack has a batch of 1.
+            check_shared_prefix_rows(
+                get_shared_prefix_plan(packed_seq_params, device=zxBCdt.device),
+                zxBCdt.shape[0] * zxBCdt.shape[1] * runtime_cp.cp_size,
+                runtime_cp.cp_size,
+                consumer="the Mamba mixer",
+            )
         zxBCdt = runtime_cp.pre_conv_ssm(zxBCdt, packed_seq_params)
 
         if inference_mode or not self.use_mem_eff_path:
@@ -832,6 +886,9 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         """Run the input projection/SSM phase followed by the output projection."""
         inference_context = deprecate_inference_params(inference_context, inference_params)
         in_inference_mode = InferenceMode.is_active()
+        if inference_context is not None:
+            # The decode and dynamic-batching branches below never read the pack.
+            require_flat(packed_seq_params, "MambaMixer inference")
 
         _, batch, _ = hidden_states.shape
         conv_state, ssm_state = None, None
@@ -1930,6 +1987,104 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             )
 
         return sharded_state_dict
+
+
+def _shared_prefix_scan(
+    forks: SharedPrefixForks,
+    zxbcdt: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_bias: torch.Tensor,
+    dt_bias: torch.Tensor,
+    A: torch.Tensor,
+    D: torch.Tensor,
+    chunk_size: int,
+    activation: str,
+    headdim: Optional[int],
+    ngroups: int,
+    norm_before_gate: bool,
+    seq_idx: torch.Tensor,
+    **state_dtype: torch.dtype,
+) -> torch.Tensor:
+    """`mamba_split_conv1d_scan_combined` for a shared-prefix pack: scan every segment from an
+    empty state, then give each dependent segment its prefix head's conv context and SSM state.
+
+    The parameters after `forks` are those `TritonMambaSplitConv1dScan.forward` passes to
+    `mamba_split_conv1d_scan_combined`.
+
+    Args:
+        forks: The forks of the pack, `SharedPrefixPlan.forks`.
+        zxbcdt: Output of the input projection, `[1, tokens, d_inner + conv_dim + heads]`,
+            with `conv_dim = d_inner + 2 * ngroups * d_state`.
+        conv_weight: Weight of the convolution, `[conv_dim, d_conv]`.
+        conv_bias: Bias of the convolution, `[conv_dim]`.
+        dt_bias: Bias of the step size, `[heads]`.
+        A: Decay rate of each head, negative, `[heads]`.
+        D: Skip weight, `[heads]` or `[heads, headdim]`.
+        chunk_size: Chunk size of the scan.
+        activation: Activation of the convolution.
+        headdim: Dimension of a head. None when `D` holds it.
+        ngroups: Number of groups of the `B` and `C` projections.
+        norm_before_gate: Not read. `MambaMixer` asserts that it is False.
+        seq_idx: Segment index of each token, `[1, tokens]`.
+        **state_dtype: `state_dtype` of `mamba_chunk_scan_combined`, when mamba_ssm takes it.
+
+    Returns:
+        The gated output of the scan, `[1, tokens, d_inner]`.
+    """
+    heads = A.shape[0]
+    dim = heads * (D.shape[1] if D.dim() == 2 else headdim)
+    states = (conv_weight.shape[0] - dim) // 2
+    z, xBC, dt = torch.split(zxbcdt.squeeze(0), [dim, conv_weight.shape[0], heads], dim=-1)
+    if xBC.stride(0) % 8 != 0:
+        # The channels-last kernel needs a row stride that is a multiple of 8; the fused scan
+        # packs the rows of such a projection width too.
+        xBC = xBC.clone(memory_format=torch.contiguous_format)
+    conv = partial(causal_conv1d_fn, weight=conv_weight, bias=conv_bias, activation=activation)
+    # `causal_conv1d_fn` takes `seq_idx` only on a channels-last view, not on a copy.
+    xBC_conv = conv(xBC[None].transpose(1, 2), seq_idx=seq_idx)[0].T
+    xBC_conv = causal_conv1d_shared_prefix(conv, conv_weight.shape[1], xBC, xBC_conv, forks.by_head)
+    x, B, C = torch.split(xBC_conv, [dim, states, states], dim=-1)
+    x, z = x.unflatten(-1, (heads, -1)).contiguous(), z.unflatten(-1, (heads, -1)).contiguous()
+    B, C = B.unflatten(-1, (ngroups, -1)).contiguous(), C.unflatten(-1, (ngroups, -1)).contiguous()
+    y = mamba_chunk_scan_combined(
+        x[None],
+        dt[None].contiguous(),
+        A,
+        B[None],
+        C[None],
+        chunk_size,
+        D=D,
+        z=z[None],
+        dt_bias=dt_bias,
+        dt_softplus=True,
+        seq_idx=seq_idx,
+        **state_dtype,
+    ).squeeze(0)
+    step = F.softplus(dt.to(dt_bias.dtype) + dt_bias)
+    decay = step * A
+    inherited = []
+    for fork in forks.by_head:
+        head = slice(fork.head_start, fork.head_start + fork.head_len)
+        # State at the head's end: each head token's input, decayed over the tokens after it.
+        after = decay[head].flip(0).cumsum(0).flip(0) - decay[head]
+        inputs = x[head].to(step.dtype) * (step[head] * after.exp())[..., None]
+        state = torch.einsum(
+            "lgkp,lgn->gkpn", inputs.unflatten(1, (ngroups, -1)), B[head].to(step.dtype)
+        )
+        # Each dependent token reads that state, decayed over the dependent's tokens up to it.
+        # Only the stored rows are gathered: an entry past the end of a dependent would add a
+        # duplicate of a row to every gather, and the backward of a gather accumulates
+        # duplicates one after another.
+        # The running decay restarts at each dependent, so it is summed on the padded grid.
+        grid = decay.new_zeros(fork.rows.numel(), decay.shape[-1])
+        grid = grid.index_copy(0, fork.stored, decay.index_select(0, fork.own))
+        reach = grid.unflatten(0, fork.rows.shape).cumsum(1).flatten(0, 1)
+        reach = reach.index_select(0, fork.stored).exp()
+        read = torch.einsum("lgn,gkpn->lgkp", C.index_select(0, fork.own).to(step.dtype), state)
+        read = read.flatten(1, 2) * reach[..., None] * F.silu(z.index_select(0, fork.own))
+        inherited.append(read)
+    y = y.index_add(0, forks.dependent_rows, torch.cat(inherited).to(y.dtype))
+    return y.flatten(1).unsqueeze(0)
 
 
 def _check_mamba_sequence_packing_support(

@@ -8,7 +8,7 @@ import logging
 import math
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
-from typing import List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -30,7 +30,18 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.causal_conv1d import assert_causal_conv1d_deterministic, causal_conv1d_cp
+from megatron.core.shared_prefix import (
+    SharedPrefixForks,
+    capturing_cuda_graph,
+    check_shared_prefix_rows,
+    ensure_shared_prefix_support,
+    get_shared_prefix_plan,
+)
+from megatron.core.ssm.causal_conv1d import (
+    assert_causal_conv1d_deterministic,
+    causal_conv1d_cp,
+    causal_conv1d_shared_prefix,
+)
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.ssm.context_parallel.gdp_common import gdp_chunkwise_context_parallel
 from megatron.core.ssm.gdp_context_parallel import GDPContextParallel
@@ -545,7 +556,6 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
     ):
         """Run the training pre-attention and core-attention stage."""
-        require_flat(packed_seq_params, "GatedDeltaProduct")
         return self._gdp_chunk_forward(
             hidden_states,
             packed_seq_params=packed_seq_params,
@@ -611,6 +621,12 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         """Resolve the training backend when first used, independently of inference."""
         return _select_gdp_backend(self.config)
 
+    def shared_prefix_unsupported(self) -> list[str]:
+        """The cuDNN backend, which is the default: the mixer gives its kernel no initial state.
+        The config is read, not `gdp_backend`: that property resolves the kernels when it is
+        first used."""
+        return [] if self.config.gdp_backend == "fla" else ["the cuDNN gated delta product backend"]
+
     def forward(
         self,
         hidden_states,
@@ -622,7 +638,9 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
     ):
         """Run GDP's recurrence followed by its output projection."""
         inference_context = deprecate_inference_params(inference_context, inference_params)
-        require_flat(packed_seq_params, "GatedDeltaProduct")
+        if inference_context is not None:
+            # The dynamic-batching branch below never reads the pack.
+            require_flat(packed_seq_params, "GatedDeltaProduct inference")
         runtime_cp = self._resolve_runtime_cp(packed_seq_params)
 
         if runtime_cp.chunkwise and inference_context is not None:
@@ -724,6 +742,9 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         recurrent state are cached for the decode steps. Static prefill explicitly uses
         FLA; training resolves the configured backend.
         """
+        # A mixer whose model no producer checked is checked on its first shared-prefix batch,
+        # before the backend is resolved.
+        ensure_shared_prefix_support(self, packed_seq_params)
         backend = self.gdp_backend if backend is None else backend
         if packed_seq_params is not None:
             # ``hidden_states`` is [seq_len, batch, dim]; THD requires batch=1.
@@ -731,6 +752,16 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             assert batch_size == 1, "Packed sequences require batch=1 (THD/varlen format)."
         if runtime_cp is None:
             runtime_cp = self._resolve_runtime_cp(packed_seq_params)
+        forks = None
+        if packed_seq_params is not None and packed_seq_params.seq_prefix is not None:
+            if runtime_cp.chunkwise or conv_state is not None:
+                raise NotImplementedError(
+                    "shared-prefix GDP does not support chunkwise context parallelism or a "
+                    "convolution state"
+                )
+            if capturing_cuda_graph():
+                raise NotImplementedError("shared-prefix GDP does not support CUDA graphs")
+            forks = get_shared_prefix_plan(packed_seq_params, device=hidden_states.device).forks
 
         if self.recompute_in_proj:
             # Checkpoint the input projection and its preprocessing, discard the z, VKQ,
@@ -791,6 +822,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                         l2_norm_in_kernel=backend == "cudnn",
                         backend=backend,
                         runtime_cp=runtime_cp,
+                        forks=forks,
                     ),
                     VKQ,
                 )
@@ -803,6 +835,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                     l2_norm_in_kernel=backend == "cudnn",
                     backend=backend,
                     runtime_cp=runtime_cp,
+                    forks=forks,
                 )
 
         beta, g = self._compute_gating(ba, backend=backend, runtime_cp=runtime_cp)
@@ -820,6 +853,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             following_rank_stop=following_rank_stop,
             runtime_cp=runtime_cp,
             backend=backend,
+            forks=forks,
         )
 
         if ssm_state is not None:
@@ -861,6 +895,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         backend: str | None = None,
         *,
         runtime_cp: _GDPRuntimeCP,
+        forks: SharedPrefixForks | None = None,
     ):
         """Run the selected chunked gated delta product kernel and return
         (core_attn_out, final_state).
@@ -911,7 +946,13 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 g=g,
                 beta=beta,
                 num_householder=self.num_householder,
-                initial_state=None,
+                initial_state=(
+                    _shared_prefix_states(
+                        chunk_gated_delta_product, query, key, value, g, beta, cu_seqlens, forks
+                    )
+                    if forks is not None and forks.by_head
+                    else None
+                ),
                 output_final_state=output_final_state,
                 use_qk_l2norm_in_kernel=False,
                 cu_seqlens=cu_seqlens,
@@ -961,6 +1002,17 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
 
         if not runtime_cp.chunkwise:
             assert runtime_cp.helper is not None
+            if packed_seq_params is not None and packed_seq_params.seq_prefix is not None:
+                # Before the layout conversion, which is defined only for slots that the zigzag
+                # layout can cut. The projection output holds every row of this
+                # context-parallel rank, also under sequence parallelism.
+                cp_size = runtime_cp.group.size()
+                check_shared_prefix_rows(
+                    get_shared_prefix_plan(packed_seq_params, device=zVKQba.device),
+                    zVKQba.shape[0] * cp_size,
+                    cp_size,
+                    consumer="the gated delta product mixer",
+                )
             zVKQba = runtime_cp.helper.pre_conv_ssm(zVKQba, packed_seq_params=packed_seq_params)
 
         return self._preprocess(zVKQba, runtime_cp=runtime_cp)
@@ -992,6 +1044,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         backend: str | None = None,
         *,
         runtime_cp: _GDPRuntimeCP,
+        forks: SharedPrefixForks | None = None,
     ):
         """Run the causal conv on the VKQ slice and split/reshape it into query, key,
         and value.
@@ -1042,13 +1095,17 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 x = self.act(runtime_cp.helper.conv1d(x)[..., :seqlen])
             else:
                 # causal_conv1d uses seq_idx to reset the convolution boundaries
-                x = causal_conv1d_fn(
-                    x=x,
+                conv = partial(
+                    causal_conv1d_fn,
                     weight=rearrange(runtime_cp.helper.get_conv1d_weight(), "d 1 w -> d w"),
                     bias=runtime_cp.helper.get_conv1d_bias(),
                     activation=self.activation,
-                    seq_idx=seq_idx,
                 )
+                inputs, x = x, conv(x=x, seq_idx=seq_idx)
+                if forks is not None and forks.by_head:
+                    x = causal_conv1d_shared_prefix(
+                        conv, self.d_conv, inputs[0].T, x[0].T, forks.by_head
+                    ).T[None]
             x = rearrange(x, "b d l ->  b l d")
 
         value, key, query = torch.split(
@@ -1738,6 +1795,54 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 )
 
         return sharded_state_dict
+
+
+def _shared_prefix_states(
+    kernel: Callable[..., tuple[Optional[torch.Tensor], torch.Tensor]],
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    forks: SharedPrefixForks,
+) -> torch.Tensor:
+    """Starting state of every sequence of a shared-prefix pack: the end state of the prefix head
+    it continues, from a scan of the heads alone, or zeros.
+
+    Args:
+        kernel: The chunked gated delta product kernel.
+        query: `[1, tokens, heads, d_state]`.
+        key: `[1, tokens * householders, heads, d_state]`.
+        value: `[1, tokens * householders, heads, headdim]`.
+        g: `[1, tokens, heads]`.
+        beta: `[1, tokens * householders, heads]`.
+        cu_seqlens: Boundaries of the sequences of the pack.
+        forks: The forks of the pack, `SharedPrefixPlan.forks`.
+
+    Returns:
+        One state per sequence, `[sequences, heads, d_state, headdim]`.
+    """
+    householders = key.shape[1] // query.shape[1]
+
+    def of_heads(tensor: torch.Tensor) -> torch.Tensor:
+        """The rows of the head tokens in a tensor with `householders` rows per token."""
+        return tensor.unflatten(1, (-1, householders))[:, forks.head_rows].flatten(1, 2)
+
+    _, states = kernel(
+        q=query[:, forks.head_rows],
+        k=of_heads(key),
+        v=of_heads(value),
+        g=g[:, forks.head_rows],
+        beta=of_heads(beta),
+        num_householder=householders,
+        initial_state=None,
+        output_final_state=True,
+        cu_seqlens=forks.head_cu_seqlens,
+    )
+    # All dependents of one fork share a state.
+    zeros = states.new_zeros((cu_seqlens.numel() - 1, *states.shape[1:]))
+    return zeros.index_copy(0, forks.dependent_segments, states[forks.dependent_forks])
 
 
 def _get_in_proj_checkpoint_split_layout(
