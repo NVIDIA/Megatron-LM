@@ -33,6 +33,21 @@ class _Dispatcher:
         return expert_output
 
 
+class _ScalingDispatcher(_Dispatcher):
+    """dispatch_postprocess scales the received tokens by a learnable factor: the backward pass
+    of the product reads them."""
+
+    def __init__(self):
+        super().__init__(permute=True)
+        self.scale = torch.nn.Parameter(torch.tensor(1.5))
+
+    def dispatch_postprocess(self, hidden_states, probs):
+        tokens, tokens_per_expert, permuted_probs = super().dispatch_postprocess(
+            hidden_states * self.scale, probs
+        )
+        return tokens, tokens_per_expert, permuted_probs
+
+
 class _Experts(torch.nn.Module):
     """Scales its input; records how many elements the received tokens held when it ran."""
 
@@ -131,3 +146,17 @@ def test_received_tokens_freed_without_grad():
 
     assert layer.experts.received_numel == 1
     torch.testing.assert_close(output, _reference(True)[0], rtol=0, atol=0)
+
+
+def test_backward_that_reads_the_received_tokens_raises():
+    # Without the version bump the product's backward pass would read the placeholder and give
+    # the scale a wrong gradient without any error.
+    source, probs = _inputs()
+    received = source * 1.0
+    layer = _layer(True, received)
+    layer.token_dispatcher = _ScalingDispatcher()
+
+    output, _ = MoELayer.routed_experts_compute(layer, received, probs)
+
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        output.sum().backward()

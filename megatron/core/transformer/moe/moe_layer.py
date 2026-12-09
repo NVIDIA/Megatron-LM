@@ -967,7 +967,9 @@ def _release_dispatched_tokens(dispatched_tokens: torch.Tensor, expert_input: to
     these ops does not read their input. The callers of routed_experts_compute still hold the
     received tokens until it returns, so without this they stay allocated through the experts and
     the unpermutation, also when the layer is recomputed. As in deallocate_output_tensor, the
-    tensor keeps its autograd history and its data becomes a one-element placeholder.
+    tensor keeps its autograd history and its data becomes a one-element placeholder. Its version
+    counter is bumped, so a dispatch_postprocess whose backward pass would read the received tokens
+    raises in backward instead of reading the placeholder.
 
     Skipped for tensor subclasses and inference tensors, when the experts' input shares the storage
     of the received tokens (dispatch_postprocess returned them as they are), when they are a view
@@ -990,6 +992,7 @@ def _release_dispatched_tokens(dispatched_tokens: torch.Tensor, expert_input: to
     dispatched_tokens.data = torch.empty(
         (1,), device=dispatched_tokens.device, dtype=dispatched_tokens.dtype
     )
+    torch.autograd.graph.increment_version(dispatched_tokens)
 
 
 class _RecordExpertDgradCompletion(torch.autograd.Function):
