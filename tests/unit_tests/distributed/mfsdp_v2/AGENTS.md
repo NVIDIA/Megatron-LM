@@ -4,3 +4,49 @@
   behavior being tested. Extend an existing test or parametrization when it
   covers the same behavior.
 - Use `test_fully_shard.py` only as a last resort when no focused file fits.
+
+# MFSDP v2 test guidance
+
+## Test observable behavior, not implementation
+
+- Drive the public API (`fully_shard`, the optimizer, the training loop) and
+  assert on what a user can observe: per-step losses and final weights compared
+  against a non-sharded or otherwise-equivalent baseline, peak memory
+  (`torch.cuda.max_memory_allocated`), and a profiler trace showing that
+  communication overlaps compute (see `profiler_utils.py`).
+- Do not call or assert on internals: no `_underscore` names, no internal
+  buffers, streams, hooks, or call order. A refactor that keeps behavior must
+  not break a test.
+- Do not use mocks, patches, or spies. Use real modules, real process groups,
+  and real tensors. To force a schedule (e.g. a slow reduce-scatter), perturb the
+  real system, such as launching a sleep kernel on the stream, instead of
+  replacing a function.
+- Prefer an end-to-end comparison (sharded vs. baseline losses over a few
+  steps) over many narrow assertions about intermediate state.
+
+## Keep tests DAMP, not DRY
+
+Follow https://testing.googleblog.com/2019/12/testing-on-toilet-tests-too-dry-make.html.
+A reader should understand a test without chasing helpers.
+
+- Put setup, action, and expected result in the test body. Share only
+  mechanical plumbing (model construction, the training loop in
+  `training_utils.py`), never the assertions or the scenario.
+- Do not hide the scenario behind a helper with many flags or a large
+  `parametrize` matrix. A parameter should change one visible thing and address
+  a distinct failure mode.
+- A little duplication between tests is fine; each test should read as a
+  self-contained specification.
+
+## Keep tests small and independent
+
+- One behavior per test, named for the behavior (`test_peak_memory_is_below_X`),
+  not for the function it exercises.
+- Use the smallest model, world size, and step count that reproduce the behavior.
+  GPU budget is limited.
+- Pick representative cases and boundaries, not the full cross product of
+  dtypes, mesh shapes, and flags. Extend an existing test when it covers the
+  same behavior.
+- Expected values must be independent of the code under test (a baseline run, a
+  closed-form number, a documented bound). Never recompute the expectation with
+  the production logic.
