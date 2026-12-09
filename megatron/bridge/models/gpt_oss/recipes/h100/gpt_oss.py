@@ -27,10 +27,9 @@ with a 32000-token NullTokenizer, not the released checkpoints' vocabulary.
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 
 Run a recipe with MLM's examples/bridge/recipes/run_recipe.py, launched with
-torch.distributed.run on the recipe's GPU count, and pass the text forward step:
+torch.distributed.run on the recipe's GPU count:
 
     --recipe megatron.bridge.models.gpt_oss.recipes.h100.gpt_oss:<recipe name>
-    --forward-step megatron.training.forward_steps.llm_step:forward_step
 
 Native configs carry no process environment. Bridge launches these recipes
 with the variables below; export them before launching.
@@ -85,6 +84,7 @@ def gpt_oss_20b_pretrain_16gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -127,6 +127,7 @@ def gpt_oss_120b_pretrain_64gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -140,4 +141,5 @@ def gpt_oss_20b_pretrain_16gpu_h100_fp8cs_config() -> PretrainConfigContainer:
     cfg.model.first_last_layers_bf16 = True
     cfg.model.moe_router_padding_for_quantization = True
     cfg.ddp.fp8_param_gather = True
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
