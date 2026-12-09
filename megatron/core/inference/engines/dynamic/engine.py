@@ -621,6 +621,13 @@ class DynamicInferenceEngine(
             mtp_pass_depth = not unwrapped.mtp.mtp_use_repeated_layer
             mtp_warmup_depths = range(controller.num_mtp_depths) if mtp_pass_depth else [None]
             mtp_seen_batch_sizes = set()
+            # With the MTP KV cache, draft depth 0 is part of the fused commit + draft-0 forward.
+            mtp_kv_warmup_depths = (
+                range(1, controller.num_mtp_depths)
+                if mtp_pass_depth
+                else ([None] if controller.num_mtp_depths > 1 else [])
+            )
+            # Fused commit + draft-0 graph keys (`_mtp_fused_graph_key`) captured so far.
             mtp_commit_seen_batch_sizes = set()
 
         tbar = enumerate(context.cuda_graph_batch_dimensions_list)
@@ -694,9 +701,12 @@ class DynamicInferenceEngine(
                         # EP dummy path (which stages the same dummy-block metadata).
                         # Uses synthetic scratch metadata (all dummy_block_idx / position 0); graph
                         # replay overwrites it from gpu_view each step, so only shapes/bounds count.
+                        # Draft depth 0 runs inside the fused commit + draft-0 forward, so only
+                        # depths 1.. are captured here.
                         if context.enable_mtp_kv_cache:
                             context.mtp_metadata.begin_decode_for_capture(n)
-                            for depth in mtp_warmup_depths:
+                            context.mtp_metadata.advance_decode_step()
+                            for depth in mtp_kv_warmup_depths:
                                 context._mtp_setup_decode_step()
                                 unwrapped.compute_mtp_single_step(
                                     hidden_states=torch.zeros(
@@ -717,21 +727,22 @@ class DynamicInferenceEngine(
                                 context.mtp_metadata.advance_decode_step()
                             context.mtp_metadata.end_forward()
 
-                    # Fixed-shape commit-pass graph: num_speculative_tokens rows per request,
-                    # every row on the dummy block (see `_mtp_commit_pass_graphed`). It is replayed
-                    # only on graphed decode-only steps (`_mtp_commit_graphed_this_step` needs the
-                    # padded step to have no prefill requests), keyed by the decode-only bucket's
-                    # request count, so mixed and prefill buckets do not capture it. The EP-dummy
-                    # commit captures it, on the static inputs every commit graph shares.
+                    # Fixed-shape fused commit + draft-0 graph: num_speculative_tokens + 1 rows per
+                    # request, every row on the dummy block (see `_mtp_fused_forward_fixed`). It is
+                    # replayed only on graphed decode-only steps (`_mtp_fixed_layout_this_step`
+                    # needs the padded step to have no prefill requests), keyed by the
+                    # decode-only bucket's request count, so mixed and prefill buckets do not
+                    # capture it. The EP-dummy forward captures it, on the static inputs every
+                    # fused graph shares.
                     if (
                         context.enable_mtp_kv_cache
                         and controller._mtp_commit_graph_supported()
                         and cuda_graph_batch_dimension.prefill_req_count == 0
                         and n > 0
-                        and n not in mtp_commit_seen_batch_sizes
+                        and controller._mtp_fused_graph_key(n) not in mtp_commit_seen_batch_sizes
                     ):
-                        mtp_commit_seen_batch_sizes.add(n)
-                        controller._mtp_dummy_commit_graphed_forward(context, unwrapped, n)
+                        mtp_commit_seen_batch_sizes.add(controller._mtp_fused_graph_key(n))
+                        controller._mtp_dummy_fused_forward_fixed(context, unwrapped, n)
 
                 context.reset()
 

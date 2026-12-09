@@ -9243,8 +9243,9 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         scheduling with the MTP draft KV cache. The first finishes after one decode step, so
         overlap resolution moves the third into its row while the next forward is in flight.
         That forward's hidden states and input tokens keep the old row order. Every row of the
-        following commit pass must still pair a request's own hidden state at the position it
-        writes with that request's next token.
+        following fused commit + draft-0 forward (the accepted drafts' refresh rows and the
+        draft-0 row) must still pair a request's own hidden state at the position it writes
+        with that request's next token.
         """
         vocab = DynamicEngineTestConfig.vocab_size
         test_config = DynamicEngineTestConfig(
@@ -9284,9 +9285,33 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
                 logits = context.last_token_logits(logits).unsqueeze(0)
             return logits
 
-        def draft(hidden_states, next_token_ids, position_ids, *args, **kwargs):
+        def draft(
+            hidden_states,
+            next_token_ids,
+            position_ids,
+            *args,
+            draft_rows=None,
+            mtp_inference_context=None,
+            **kwargs,
+        ):
             # The head drafts the main model's successor, so every draft is accepted.
-            drafts = successor(next_token_ids[0].long(), position_ids[0].long())
+            if draft_rows is None:
+                tokens, positions = next_token_ids[0].long(), position_ids[0].long()
+            else:
+                # The fused commit + draft-0 forward runs every row through the MTP layer, where
+                # `commit_forward` records them; depth 0 drafts from the draft-0 rows. Such a row
+                # is written one position before its input token's.
+                hidden_states = model.mtp.layers[0].forward_single_position(
+                    hidden_states=hidden_states,
+                    next_token_ids=next_token_ids,
+                    position_ids=position_ids,
+                    embedding=None,
+                    inference_context=mtp_inference_context,
+                )[draft_rows]
+                tokens = next_token_ids[0, draft_rows].long()
+                write_positions = mtp_inference_context.gpu_view.token_to_pos_ids[draft_rows]
+                positions = write_positions.long() + 1
+            drafts = successor(tokens, positions)
             logits = torch.zeros(drafts.numel(), 1, vocab, device=drafts.device)
             logits[:, 0].scatter_(1, drafts[:, None], 100.0)
             return hidden_states, logits
@@ -9342,7 +9367,7 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         assert finished == streams
         # Request 0 finished first and request 2 moved into its row.
         assert [2, 1] in compactions, compactions
-        assert commit_rows, "the commit pass never ran"
+        assert commit_rows, "the fused commit + draft-0 forward never ran"
         for written, read, token, next_token in commit_rows:
             assert torch.equal(read, written), (read.tolist(), written.tolist())
             assert torch.equal(next_token, successor(token, read)), (

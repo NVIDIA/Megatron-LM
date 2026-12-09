@@ -116,14 +116,29 @@ def _hybrid_pattern(num_layers, mtp_num_layers):
     return "*" * num_layers + "/*" * mtp_num_layers
 
 
+def _set_last_accepted_rows(controller, active_request_count):
+    """Point each active request's last accepted row at its own decode row, as verification does.
+
+    `prepare_next_forward_pass` writes the rows into `_last_accepted_seq_indices_buf` and exposes
+    its `[:active]` view as `_last_accepted_seq_indices`. Readers use either: the fixed-shape fused
+    commit + draft-0 forward reads the buffer (it also covers padding requests), the varlen one and
+    the draft loop read the view. Rebinding only the view leaves the buffer uninitialized after
+    `_init_mtp_sampling_tensors`, so graphed and eager steps would read different rows.
+    """
+    buf = controller._last_accepted_seq_indices_buf
+    buf[:active_request_count] = torch.arange(active_request_count, device=buf.device)
+    controller._last_accepted_seq_indices = buf[:active_request_count]
+
+
 def _assert_mtp_cuda_graphs_were_replayed(model, expect_replayed):
     """Assert that MTP CUDA graphs were (or were not) replayed.
 
     MTP runners are stored in the CudaGraphManager's lookup table
     rather than the global inference record.  A runner with
     `fwd_graph_recorded=True` confirms the graph was captured and
-    replayed. Both families count: the cache-free ("mtp", ...) graphs, and
-    the KV-aware ("mtp_kv", ...) graphs used when the MTP KV cache is on.
+    replayed. Every family counts: the cache-free ("mtp", ...) graphs, and
+    the KV-aware ("mtp_kv", ...) and fused commit + draft-0 ("mtp_commit_d0", ...)
+    graphs used when the MTP KV cache is on.
     """
     unwrapped = unwrap_model(model)
     manager = getattr(unwrapped, '_mtp_cudagraph_manager', None)
@@ -132,7 +147,9 @@ def _assert_mtp_cuda_graphs_were_replayed(model, expect_replayed):
         return
     table = manager.custom_cudagraphs_lookup_table
     mtp_runners = [
-        v for k, v in table.items() if isinstance(k, tuple) and k[0] in ('mtp', 'mtp_kv')
+        v
+        for k, v in table.items()
+        if isinstance(k, tuple) and k[0] in ('mtp', 'mtp_kv', 'mtp_commit_d0')
     ]
     if expect_replayed:
         assert (
@@ -525,7 +542,7 @@ class TestMTPCudaGraphInference:
             local_hidden = full_hidden.chunk(tp_size)[tp_rank].contiguous()
             context.mtp_decoder_hidden_states = local_hidden
 
-            ctrl._last_accepted_seq_indices = torch.arange(active_request_count, device='cuda')
+            _set_last_accepted_rows(ctrl, active_request_count)
             ctrl._mtp_resolved_padded_count = padded_count
             context._using_cuda_graph_this_step = True
 
@@ -631,7 +648,7 @@ class TestMTPCudaGraphInference:
                 local_hidden = full_hidden.chunk(tp_size)[tp_rank].contiguous()
                 context.mtp_decoder_hidden_states = local_hidden
 
-                ctrl._last_accepted_seq_indices = torch.arange(active_request_count, device='cuda')
+                _set_last_accepted_rows(ctrl, active_request_count)
                 # Greedy sampling for all active requests.
                 context.active_request_metadata["temperature"][:active_request_count] = 1.0
                 context.active_request_metadata["top_k"][:active_request_count] = 1
@@ -1432,7 +1449,7 @@ class TestMtpKvCacheIdleExpertParallelRank:
         context.mtp_decoder_hidden_states = torch.randn(
             token_count, 1, self.HIDDEN_SIZE, device='cuda', dtype=torch.bfloat16
         )
-        controller._last_accepted_seq_indices = torch.arange(active_request_count, device='cuda')
+        _set_last_accepted_rows(controller, active_request_count)
         return active_request_count
 
     def _prepare_idle_rank(self, controller, context):
@@ -1777,7 +1794,7 @@ class TestMTPBlockScopeCudaGraph:
             context._using_cuda_graph_this_step = False
 
             context.mtp_decoder_hidden_states = decoder_hidden_states
-            ctrl._last_accepted_seq_indices = torch.arange(active_request_count, device='cuda')
+            _set_last_accepted_rows(ctrl, active_request_count)
 
             # Greedy sampling for all active requests.
             context.active_request_metadata["temperature"][:active_request_count] = 1.0

@@ -1684,13 +1684,12 @@ def _instrument_cuda_graph_replays(model, context, runtime):
                 runtime["cuda-graph-fp8-replays"] += int(_fp8_runtime_enabled)
                 expected = real.token_count
                 if _owner != "compute_mtp_single_step":
-                    # A main forward starts the step; a graphed MTP commit pass follows it.
+                    # A main forward starts the step; a graphed fused MTP forward follows it.
                     runtime["mtp-graphed-commit-rows"] = 0
                 elif getattr(context, "_nvls_dispatcher", False):
                     expected = None  # NVLS repoints the scalar at each MTP forward's row count.
                 elif runtime["mtp-graphed-commit-rows"]:
-                    # The fixed-shape MTP commit pass points the scalar at its own rows, both
-                    # for its own graph replay and for the draft depths that follow it.
+                    # The fixed-shape fused MTP forward leaves the scalar at its own rows.
                     expected = runtime["mtp-graphed-commit-rows"]
                     runtime["cuda-graph-mtp-commit-rows-replays"] += 1
                 if expected is not None:
@@ -1871,19 +1870,19 @@ def _instrument_scenario_runtime(env, scenario, runtime, teacher_tokens=None):
             return result
 
         model.compute_mtp_single_step = traced_mtp
-        original_commit_graphed = getattr(controller, "_mtp_commit_pass_graphed", None)
+        original_commit_graphed = getattr(controller, "_mtp_fused_forward_fixed", None)
         if original_commit_graphed is not None:
 
             def traced_commit_graphed(*args, **kwargs):
-                # Record the rows before the call: the commit pass points the real token count
-                # at them and then replays the ("mtp_commit", padded_count) graph.
+                # Record the rows before the call: its own graph replay checks the real-token
+                # scalar against them.
                 runtime["mtp-graphed-commits"] += 1
-                runtime["mtp-graphed-commit-rows"] = (
-                    kwargs["active_request_count"] * controller.num_speculative_tokens
+                runtime["mtp-graphed-commit-rows"] = kwargs["active_request_count"] * (
+                    controller.num_speculative_tokens + 1
                 )
                 return original_commit_graphed(*args, **kwargs)
 
-            controller._mtp_commit_pass_graphed = traced_commit_graphed
+            controller._mtp_fused_forward_fixed = traced_commit_graphed
 
     original_forward = controller._dynamic_step_forward_logits
 
@@ -3186,7 +3185,7 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 assert "compute_mtp_single_step" in owners
                 assert runtime["mtp-cuda-graph-invocations"] > 0
                 assert runtime["mtp-cuda-graph-replays"] == runtime["mtp-cuda-graph-invocations"]
-                if "mtp-accept-all" in signals and hasattr(controller, "_mtp_commit_pass_graphed"):
+                if "mtp-accept-all" in signals and hasattr(controller, "_mtp_fused_forward_fixed"):
                     assert runtime["mtp-graphed-commits"] > 0
                     assert runtime["cuda-graph-mtp-commit-rows-replays"] > 0
             if "mtp-accept-all" in signals:
