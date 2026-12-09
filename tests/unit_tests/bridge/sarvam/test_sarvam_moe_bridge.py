@@ -26,9 +26,9 @@ import torch
 import torch.nn.functional as F
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.utils import conform_config_to_reference
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.utils import conform_config_to_reference
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.models.sarvam.sarvam_config import SarvamMoEModelConfig, get_common_config
 from megatron.bridge.models.sarvam.sarvam_moe_bridge import SarvamMoEBridge
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec

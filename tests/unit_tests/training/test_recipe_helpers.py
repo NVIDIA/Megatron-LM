@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.recipes.common import _pretrain_common
-from megatron.bridge.recipes.utils.optimizer_utils import (
+from megatron.bridge.models.common.recipes.common import _pretrain_common
+from megatron.bridge.models.common.recipes.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
     distributed_fused_adam_with_cosine_annealing_samples,
     distributed_muon_with_cosine_annealing,
