@@ -36,9 +36,9 @@ from typing import Any, Mapping
 
 import torch
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     FusedExpertMapping,
     FusedGatedExpertMapping,
@@ -46,11 +46,11 @@ from megatron.bridge.models.conversion.param_mapping import (
     QKVMapping,
     ReplicatedMapping,
 )
-from megatron.bridge.models.conversion.transformers_compat import (
+from megatron.bridge.conversion.transformers_compat import (
     rope_local_base_freq_from_hf,
     rope_theta_from_hf,
 )
-from megatron.bridge.models.conversion.utils import mcore_to_hf_window_size
+from megatron.bridge.conversion.utils import mcore_to_hf_window_size
 from megatron.bridge.models.gemma.gemma4_builder import gemma4_moe_layer_spec
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseModelConfig, Gemma4ModelConfig
 from megatron.bridge.utils import fusions

@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import gc
+import hashlib
 import logging
 import math
 import os
@@ -75,6 +76,7 @@ from megatron.core.inference.inference_request import (
     compute_block_hashes_batched,
     compute_media_cache_key,
     unwrap_serialized_tensors,
+    update_inference_hash,
 )
 from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper import (
     GPTInferenceWrapper,
@@ -192,8 +194,11 @@ def _build_mock_vlm_engine(image_embeddings):
     engine = object.__new__(DynamicInferenceEngine)
     wrapper = mock.Mock()
     wrapper._forward_vision_encoder.return_value = image_embeddings
-    wrapper.resolve_media_token_id.return_value = 99
+    wrapper.multimodal_prompt_config.get_spec.return_value.model_token = "<image>"
     controller = mock.Mock()
+    controller.tokenizer = types.SimpleNamespace(
+        convert_tokens_to_ids=mock.Mock(return_value=99), unk_token_id=None
+    )
     controller.pp_group = None
     controller.inference_wrapped_model = wrapper
     engine.controller = controller
@@ -204,6 +209,8 @@ def _build_mock_vlm_engine(image_embeddings):
     engine._cache_vision_embedding = mock.Mock()
     engine._has_deferred_image_encodes = False
     engine.waiting_request_ids = deque()
+    embedding_count = image_embeddings.numel() // image_embeddings.shape[-1]
+    wrapper.get_embedding_tokens_per_media_item.return_value = [[embedding_count]]
     return engine, wrapper
 
 
@@ -228,10 +235,11 @@ def _call_build_vlm_request(
     tokens,
     *,
     media_tokens_preexpanded,
-    media_cache_key=None,
+    media_hash_keychain=None,
     offload_params=None,
     imgs_sizes=None,
     sampling_params=None,
+    precomputed_block_hashes=None,
 ):
     if imgs_sizes is None:
         imgs_sizes = torch.tensor([[2, 2]])
@@ -248,8 +256,9 @@ def _call_build_vlm_request(
             num_img_embeddings_per_tile=0,
             imgs_sizes=imgs_sizes,
             media_tokens_preexpanded=media_tokens_preexpanded,
-            media_cache_key=media_cache_key,
+            media_hash_keychain=media_hash_keychain,
             offload_params=offload_params,
+            precomputed_block_hashes=precomputed_block_hashes,
         )
 
 
@@ -303,7 +312,7 @@ def test_build_vlm_request_preserves_preexpanded_tokens_and_derives_mask():
     assert torch.equal(request.prompt_tokens, tokens)
     assert request.image_token_mask.tolist() == [-1, 0, 1, -1]
     wrapper.expand_image_tokens.assert_not_called()
-    wrapper.resolve_media_token_id.assert_not_called()
+    engine.controller.tokenizer.convert_tokens_to_ids.assert_not_called()
     wrapper.build_preexpanded_media_token_mask.assert_called_once_with(tokens, "image")
 
 
@@ -550,6 +559,7 @@ def test_build_vlm_request_offsets_suffix_embeddings_after_multiple_prefix_media
 def test_slice_suffix_video_metadata_uses_frame_offset_for_image_sizes():
     result = dynamic_engine_multimodal._slice_suffix_media_metadata(
         2,
+        media_item_embedding_counts=[[2], [1], [3]],
         num_tiles=None,
         imgs_sizes=torch.tensor([[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6]]),
         num_frames=torch.tensor([2, 1, 3]),
@@ -558,6 +568,7 @@ def test_slice_suffix_video_metadata_uses_frame_offset_for_image_sizes():
     )
 
     assert result["suffix_media_count"] == 1
+    assert result["media_item_embedding_counts"] == [[3]]
     assert torch.equal(result["imgs_sizes"], torch.tensor([[4, 4], [5, 5], [6, 6]]))
     assert torch.equal(result["num_frames"], torch.tensor([3]))
     assert result["video_frame_indices"] == [[10, 11, 12]]
@@ -567,6 +578,7 @@ def test_slice_suffix_video_metadata_uses_frame_offset_for_image_sizes():
 def test_slice_suffix_static_tiling_metadata_uses_logical_media_count():
     result = dynamic_engine_multimodal._slice_suffix_media_metadata(
         1,
+        media_item_embedding_counts=[[8], [12]],
         num_tiles=torch.tensor([2, 3]),
         imgs_sizes=None,
         num_frames=None,
@@ -575,6 +587,7 @@ def test_slice_suffix_static_tiling_metadata_uses_logical_media_count():
     )
 
     assert result["suffix_media_count"] == 1
+    assert result["media_item_embedding_counts"] == [[12]]
     assert torch.equal(result["num_tiles"], torch.tensor([3]))
 
 
@@ -582,6 +595,7 @@ def test_slice_suffix_metadata_rejects_prefix_media_overcount():
     with pytest.raises(ValueError, match="prefix media count exceeds"):
         dynamic_engine_multimodal._slice_suffix_media_metadata(
             2,
+            media_item_embedding_counts=[[4]],
             num_tiles=None,
             imgs_sizes=torch.tensor([[2, 2]]),
             num_frames=None,
@@ -646,13 +660,16 @@ def test_build_vlm_request_enables_media_salted_prefix_caching():
         engine, torch.tensor([10, 42, 20], dtype=torch.int64), media_tokens_preexpanded=False
     )
 
-    media_cache_key = compute_media_cache_key(
-        "image", {"imgs": torch.ones(1, 2, 4), "imgs_sizes": torch.tensor([[2, 2]])}
+    media_hash_keychain = (
+        compute_media_cache_key(
+            "image", {"imgs": torch.ones(1, 2, 4), "imgs_sizes": torch.tensor([[2, 2]])}
+        ),
     )
+    media_salt = {1: media_hash_keychain[0]}
     assert request.enable_prefix_caching
-    assert request.block_hash_salt == media_cache_key
+    assert request.block_hash_salt == media_salt
     assert request.precomputed_block_hashes == compute_block_hashes_batched(
-        request.prompt_tokens, block_size=2, cache_salt=media_cache_key
+        request.prompt_tokens, block_size=2, cache_salt=media_salt
     )
 
 
@@ -663,21 +680,299 @@ def test_build_vlm_request_reuses_client_media_cache_key():
     wrapper.expand_image_tokens.return_value = ([[10, -1, -1, 20]], [[None, 0, 1, None]])
 
     with mock.patch(
-        "megatron.core.inference.engines.dynamic.multimodal.compute_media_cache_key"
+        "megatron.core.inference.engines.dynamic.multimodal.compute_media_hash_keychain"
     ) as compute_key:
         request = _call_build_vlm_request(
             engine,
             torch.tensor([10, 42, 20], dtype=torch.int64),
             media_tokens_preexpanded=False,
-            media_cache_key="client-media-key",
+            media_hash_keychain=("client-media-key",),
         )
 
     compute_key.assert_not_called()
-    engine._get_cached_vision_embedding.assert_called_once_with("client-media-key")
-    assert request.block_hash_salt == "client-media-key"
+    engine._get_cached_vision_embedding.assert_called_once_with(("client-media-key",))
+    expected_salt = {1: _salted_media_hash("client-media-key")}
+    assert request.block_hash_salt == expected_salt
     assert request.precomputed_block_hashes == compute_block_hashes_batched(
-        request.prompt_tokens, block_size=2, cache_salt="client-media-key"
+        request.prompt_tokens, block_size=2, cache_salt=expected_salt
     )
+
+
+_POSITIONAL_SALT_BLOCK_SIZE = 4
+
+
+def _salted_media_hash(media_hash, imgs_sizes=((2, 2),)):
+    """The block-salt hash of a client media hash salted with its item's preprocessed sizes."""
+    salted = hashlib.sha256()
+    update_inference_hash(salted, media_hash)
+    update_inference_hash(salted, {"imgs_sizes": torch.tensor(imgs_sizes)})
+    return salted.hexdigest()
+
+
+def _build_positional_salt_request(
+    layout,
+    media_keys,
+    *,
+    reported_counts=None,
+    weight_epoch=0,
+    enable_prefix_caching=True,
+    precomputed_block_hashes=None,
+    imgs_sizes=None,
+):
+    """Build a VLM request from a layout of ("text", n) / ("media", n) segments.
+
+    Text tokens count up from 1 (so a shared leading layout yields shared tokens)
+    and each media item expands to ``n`` embedding positions. ``reported_counts``
+    overrides the per-item embedding counts the wrapper reports.
+    """
+    counts = [n for kind, n in layout if kind == "media"]
+    engine, wrapper = _build_mock_vlm_engine(torch.ones(sum(counts), 4))
+    engine.context.enable_prefix_caching = enable_prefix_caching
+    engine.context.block_size_tokens = _POSITIONAL_SALT_BLOCK_SIZE
+    engine._weight_epoch = weight_epoch
+    wrapper.get_embedding_tokens_per_media_item.return_value = reported_counts or [
+        [n] for n in counts
+    ]
+    compact, expanded, mask = [], [], []
+    next_text_id, next_embedding = 1, 0
+    for kind, n in layout:
+        if kind == "text":
+            for _ in range(n):
+                compact.append(next_text_id)
+                expanded.append(next_text_id)
+                mask.append(None)
+                next_text_id += 1
+        else:
+            compact.append(99)
+            expanded.extend([-1] * n)
+            mask.extend(range(next_embedding, next_embedding + n))
+            next_embedding += n
+    wrapper.expand_image_tokens.return_value = ([expanded], [mask])
+    return _call_build_vlm_request(
+        engine,
+        torch.tensor(compact, dtype=torch.int64),
+        media_tokens_preexpanded=False,
+        media_hash_keychain=None if media_keys is None else tuple(media_keys),
+        imgs_sizes=torch.tensor(imgs_sizes or [[2, 2]] * len(counts)),
+        precomputed_block_hashes=precomputed_block_hashes,
+    )
+
+
+def test_changing_media_keeps_leading_text_blocks_and_changes_later_blocks():
+    # 12 text tokens fill blocks 0-2; the 6 media tokens start block 3.
+    layout = [("text", 12), ("media", 6), ("text", 6)]
+    image_a = _build_positional_salt_request(layout, ("img-a",))
+    image_b = _build_positional_salt_request(layout, ("img-b",))
+    image_a_again = _build_positional_salt_request(layout, ("img-a",))
+
+    hashes_a, hashes_b = image_a.precomputed_block_hashes, image_b.precomputed_block_hashes
+    assert image_a.block_hash_salt == {12: _salted_media_hash("img-a")}
+    assert len(hashes_a) == len(hashes_b) == 6
+    # The text-only blocks still hit, and match a text-only request's blocks.
+    text_only = compute_block_hashes_batched(image_a.prompt_tokens, _POSITIONAL_SALT_BLOCK_SIZE)
+    assert hashes_a[:3] == hashes_b[:3] == text_only[:3]
+    # The media block and every block after it (the chain) miss.
+    assert all(a != b for a, b in zip(hashes_a[3:], hashes_b[3:]))
+    # Sanity: an identical request reproduces every hash.
+    assert image_a_again.precomputed_block_hashes == hashes_a
+
+
+def test_changing_second_media_item_keeps_blocks_through_the_first_media():
+    # Image A starts block 1, image B starts block 4.
+    layout = [("text", 4), ("media", 4), ("text", 8), ("media", 4), ("text", 4)]
+    base = _build_positional_salt_request(layout, ("img-a", "img-b")).precomputed_block_hashes
+    request = _build_positional_salt_request(layout, ("img-a", "img-b2"))
+    new_second = request.precomputed_block_hashes
+    new_first = _build_positional_salt_request(layout, ("img-a2", "img-b")).precomputed_block_hashes
+
+    assert request.block_hash_salt == {
+        4: _salted_media_hash("img-a"),
+        16: _salted_media_hash("img-b2"),
+    }
+    assert len(base) == len(new_second) == len(new_first) == 6
+    # Changing B leaves blocks 0-3 (text, A, text) alone and changes blocks 4-5.
+    assert new_second[:4] == base[:4]
+    assert all(a != b for a, b in zip(new_second[4:], base[4:]))
+    # Changing A leaves only the leading text block alone, even though B is unchanged.
+    assert new_first[:1] == base[:1]
+    assert all(a != b for a, b in zip(new_first[1:], base[1:]))
+
+
+def test_media_hash_is_salted_with_the_size_its_item_was_preprocessed_to():
+    layout = [("text", 4), ("media", 2), ("text", 2), ("media", 2), ("text", 4)]
+
+    def build(first_size, second_size):
+        return _build_positional_salt_request(
+            layout, ("img-a", "img-b"), imgs_sizes=[first_size, second_size]
+        )
+
+    base = build((2, 2), (2, 2))
+    resized_second = build((2, 2), (1, 4))
+
+    assert base.media_hash_keychain == ("img-a", "img-b")
+    assert resized_second.media_hash_keychain == ("img-a", "img-b")
+    assert base.block_hash_salt == {4: _salted_media_hash("img-a"), 8: _salted_media_hash("img-b")}
+    assert resized_second.block_hash_salt[4] == base.block_hash_salt[4]
+    assert resized_second.block_hash_salt[8] == _salted_media_hash("img-b", ((1, 4),))
+    assert resized_second.block_hash_salt[8] != base.block_hash_salt[8]
+
+
+def test_media_items_sharing_a_block_all_contribute_to_that_block():
+    # Blocks: [t t t t] [A t B t]. Both items start in block 1.
+    layout = [("text", 4), ("media", 1), ("text", 1), ("media", 1), ("text", 1)]
+    base = _build_positional_salt_request(layout, ("img-a", "img-b"))
+    changed_a = _build_positional_salt_request(layout, ("img-a2", "img-b"))
+    changed_b = _build_positional_salt_request(layout, ("img-a", "img-b2"))
+    swapped = _build_positional_salt_request(layout, ("img-b", "img-a"))
+
+    assert base.block_hash_salt == {4: _salted_media_hash("img-a"), 6: _salted_media_hash("img-b")}
+    for other in (changed_a, changed_b, swapped):
+        assert other.precomputed_block_hashes[0] == base.precomputed_block_hashes[0]
+        assert other.precomputed_block_hashes[1] != base.precomputed_block_hashes[1]
+
+
+def test_changing_text_after_a_block_crossing_image_drops_only_the_block_holding_its_tail():
+    # Blocks: [t t A A] [A A t t]. Image A starts in block 0 and ends in block 1.
+    layout = [("text", 2), ("media", 4), ("text", 2)]
+    request = _build_positional_salt_request(layout, ("img-a",))
+    edited_tokens = request.prompt_tokens.clone()
+    edited_tokens[-1] += 1
+    edited = compute_block_hashes_batched(
+        edited_tokens, _POSITIONAL_SALT_BLOCK_SIZE, cache_salt=request.block_hash_salt
+    )
+
+    assert request.block_hash_salt == {2: _salted_media_hash("img-a")}
+    assert len(request.precomputed_block_hashes) == len(edited) == 2
+    # Block 0 still hits, with only the first part of the image cached.
+    assert edited[0] == request.precomputed_block_hashes[0]
+    # Block 1 misses, so the rest of the image is recomputed.
+    assert edited[1] != request.precomputed_block_hashes[1]
+
+
+@pytest.mark.parametrize(
+    ("layout", "media_keys", "expected_salt"),
+    [
+        ([("media", 4), ("text", 4)], ("a",), {0: "a"}),
+        ([("text", 6), ("media", 3), ("text", 3)], ("a",), {6: "a"}),
+        (
+            [("text", 2), ("media", 3), ("text", 1), ("media", 2), ("text", 2)],
+            ("a", "b"),
+            {2: "a", 6: "b"},
+        ),
+        ([("media", 2), ("media", 3), ("text", 3)], ("a", "b"), {0: "a", 2: "b"}),
+    ],
+    ids=["leading-media", "mid-block-start", "two-items-after-text", "adjacent-items"],
+)
+def test_salt_position_is_each_items_first_embedding_position(layout, media_keys, expected_salt):
+    request = _build_positional_salt_request(layout, media_keys)
+
+    expected_salt = {position: _salted_media_hash(key) for position, key in expected_salt.items()}
+    assert request.block_hash_salt == expected_salt
+    assert request.precomputed_block_hashes == compute_block_hashes_batched(
+        request.prompt_tokens, _POSITIONAL_SALT_BLOCK_SIZE, cache_salt=expected_salt
+    )
+
+
+def test_packed_media_without_a_keychain_is_hashed_and_salted_per_item():
+    layout = [("text", 4), ("media", 2), ("text", 2), ("media", 2), ("text", 4)]
+
+    request = _build_positional_salt_request(layout, None)
+
+    assert set(request.block_hash_salt) == {4, 8}
+
+
+def test_zero_embedding_media_item_does_not_shift_later_salt_positions():
+    layout = [("text", 4), ("media", 4), ("text", 4)]
+    request = _build_positional_salt_request(layout, ("empty", "img"), reported_counts=[[0], [4]])
+
+    assert request.block_hash_salt == {4: "img"}
+
+
+@pytest.mark.parametrize(
+    ("media_keys", "reported_counts", "message"),
+    [
+        (("a", "b", "c"), None, "Cannot align 3 media hashes with 2 media items"),
+        (("packed",), None, "Cannot align 1 media hashes with 2 media items"),
+        (("a", "b"), [[3], [2]], "do not match the expanded media positions"),
+    ],
+    ids=["too-many-keys", "single-key-for-two-items", "embedding-count-mismatch"],
+)
+def test_misaligned_media_keys_are_rejected(media_keys, reported_counts, message):
+    layout = [("text", 4), ("media", 2), ("text", 2), ("media", 2), ("text", 2)]
+
+    with pytest.raises(ValueError, match=message):
+        _build_positional_salt_request(layout, media_keys, reported_counts=reported_counts)
+
+
+def test_weight_epoch_invalidates_all_blocks_but_keeps_media_positions():
+    layout = [("text", 12), ("media", 6), ("text", 6)]
+    epoch0 = _build_positional_salt_request(layout, ("img-a",))
+    epoch1 = _build_positional_salt_request(layout, ("img-a",), weight_epoch=1)
+
+    assert epoch1.block_hash_salt == {0: "weight_epoch_1", 12: _salted_media_hash("img-a")}
+    assert all(
+        a != b for a, b in zip(epoch0.precomputed_block_hashes, epoch1.precomputed_block_hashes)
+    )
+
+
+def test_image_request_uses_externally_supplied_block_hashes():
+    layout = [("text", 4), ("media", 4), ("text", 4)]
+    request = _build_positional_salt_request(
+        layout, ("img-a",), precomputed_block_hashes=[111, 222, 333]
+    )
+
+    assert request.precomputed_block_hashes == [111, 222, 333]
+
+
+def test_prefix_caching_disabled_computes_no_block_hashes():
+    layout = [("text", 4), ("media", 4), ("text", 4)]
+    request = _build_positional_salt_request(layout, ("img-a",), enable_prefix_caching=False)
+
+    assert not request.enable_prefix_caching
+    assert request.precomputed_block_hashes == []
+
+
+def test_stitched_second_turn_reuses_first_turn_blocks_up_to_its_new_media():
+    # Turn 1: [t1-4] [A A t5-8..] -> blocks 0-1, image A in block 1.
+    turn_one = _build_positional_salt_request([("text", 4), ("media", 2), ("text", 4)], ("img-a",))
+
+    def build_turn_two(second_key):
+        engine, wrapper = _build_mock_vlm_engine(torch.ones(4, 4))
+        engine.context.enable_prefix_caching = True
+        engine.context.block_size_tokens = _POSITIONAL_SALT_BLOCK_SIZE
+        wrapper.get_embedding_tokens_per_media_item.return_value = [[2], [2]]
+        # Exact expanded turn-1 prompt, then a compact suffix with a new image B.
+        wrapper.build_preexpanded_media_token_mask.return_value = torch.tensor(
+            [-1, -1, -1, -1, 0, 1, -1, -1, -1, -1], dtype=torch.int64
+        )
+        wrapper.expand_image_tokens.return_value = (
+            [[9, 10, -1, -1, 11, 12, 13, 14]],
+            [[None, None, 0, 1, None, None, None, None]],
+        )
+        compact = [1, 2, 3, 4, 99, 99, 5, 6, 7, 8, 9, 10, 99, 11, 12, 13, 14]
+        return _call_build_vlm_request(
+            engine,
+            torch.tensor(compact, dtype=torch.int64),
+            media_tokens_preexpanded=False,
+            media_hash_keychain=("img-a", second_key),
+            offload_params={PREFIX_MEDIA_COUNT_FIELD: 1, PREFIX_EXPANDED_TOKEN_COUNT_FIELD: 10},
+            imgs_sizes=torch.tensor([[2, 2], [2, 2]]),
+        )
+
+    turn_two = build_turn_two("img-b")
+    other_second_image = build_turn_two("img-c")
+
+    # Image A sits at 4 and image B at 12 in the stitched sequence.
+    assert turn_two.block_hash_salt == {
+        4: _salted_media_hash("img-a"),
+        12: _salted_media_hash("img-b"),
+    }
+    assert len(turn_two.precomputed_block_hashes) == 4
+    # Every complete turn-1 block is reused, including the one holding image A.
+    assert turn_two.precomputed_block_hashes[:2] == turn_one.precomputed_block_hashes
+    # Changing only the new image leaves everything before its block untouched.
+    assert other_second_image.precomputed_block_hashes[:3] == turn_two.precomputed_block_hashes[:3]
+    assert other_second_image.precomputed_block_hashes[3] != turn_two.precomputed_block_hashes[3]
 
 
 def test_build_vlm_request_reuses_cached_preprocessed_media_without_raw_input():
@@ -707,7 +1002,7 @@ def test_build_vlm_request_reuses_cached_preprocessed_media_without_raw_input():
             num_tiles=None,
             num_img_embeddings_per_tile=0,
             imgs_sizes=None,
-            media_cache_key="client-media-key",
+            media_hash_keychain=("client-media-key",),
         )
 
     wrapper._forward_vision_encoder.assert_not_called()
@@ -883,7 +1178,7 @@ def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
     params = SamplingParams(num_tokens_to_generate=1, termination_id=-1)
     submit = Headers.SUBMIT_REQUEST.value
     media_meta = {
-        "media_cache_key": "shared-image",
+        "media_hash_keychain": ["shared-image"],
         "modality": "image",
         "media_tokens_preexpanded": True,
     }
@@ -910,7 +1205,7 @@ def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
     assert args[:2] == (17, [10, 99])
     assert kwargs == {
         "offload_params": None,
-        "media_cache_key": "shared-image",
+        "media_hash_keychain": ("shared-image",),
         "media_tokens_preexpanded": True,
     }
 
@@ -925,7 +1220,7 @@ def _arange_encoder(imgs, num_image_tiles=None, imgs_sizes=None):
     return torch.arange(total, dtype=torch.float32).view(total, 1, 1)
 
 
-def _waiting_image_request(request_id, imgs_sizes, *, media_cache_key=None):
+def _waiting_image_request(request_id, imgs_sizes, *, media_hash_keychain=None):
     sizes = torch.tensor(imgs_sizes)
     count = sum(_patch_count(sizes))
     request = mock.Mock(spec=DynamicVLMInferenceRequest)
@@ -935,7 +1230,10 @@ def _waiting_image_request(request_id, imgs_sizes, *, media_cache_key=None):
     request.imgs_sizes = sizes
     request.image_token_mask = torch.tensor([-1] + list(range(count)) + [-1])
     request.deferred_image_embedding_count = count
-    request.media_cache_key = media_cache_key
+    request.media_block_hash_index = (
+        dict(enumerate(media_hash_keychain)) if media_hash_keychain else None
+    )
+    request.media_hash_keychain = tuple(media_hash_keychain) if media_hash_keychain else None
     request.num_img_embeddings_per_tile = 0
     request.video_frame_indices = None
     request.video_fps = None
@@ -985,12 +1283,12 @@ def test_build_vlm_request_defers_encode_with_the_expected_embedding_count():
 
 
 def test_encode_waiting_images_does_not_recache_a_cache_hit():
-    hit = _waiting_image_request(1, [[4, 4]], media_cache_key="hit")
+    hit = _waiting_image_request(1, [[4, 4]], media_hash_keychain=("hit",))
     fresh = _waiting_image_request(2, [[4, 4]])
     other = _waiting_image_request(3, [[2, 4]])
     engine, _ = _build_waiting_engine([hit, fresh, other])
     engine._get_cached_vision_embedding.side_effect = lambda key: (
-        torch.full((4, 1, 1), 7.0) if key == "hit" else None
+        torch.full((4, 1, 1), 7.0) if key == ("hit",) else None
     )
 
     _encode_waiting(engine)
@@ -1129,7 +1427,7 @@ def test_encode_waiting_images_shares_one_encoder_call():
 
 
 def test_encode_waiting_images_copies_shared_slices_that_go_into_the_cache():
-    keyed_request = _waiting_image_request(1, [[4, 4]], media_cache_key="a")
+    keyed_request = _waiting_image_request(1, [[4, 4]], media_hash_keychain=("a",))
     unkeyed_request = _waiting_image_request(2, [[4, 4]])
     engine, wrapper = _build_waiting_engine([keyed_request, unkeyed_request])
     engine.vision_embedding_cache_max_bytes = 1 << 20
@@ -1150,11 +1448,11 @@ def test_encode_waiting_images_copies_shared_slices_that_go_into_the_cache():
 def test_encode_waiting_images_skips_requests_already_encoded_or_cached():
     encoded_request = _waiting_image_request(1, [[4, 4]])
     encoded_request.image_embeddings = torch.zeros(4, 1, 1)
-    cached_request = _waiting_image_request(2, [[4, 4]], media_cache_key="hit")
+    cached_request = _waiting_image_request(2, [[4, 4]], media_hash_keychain=("hit",))
     fresh_request = _waiting_image_request(3, [[4, 4]])
     engine, wrapper = _build_waiting_engine([encoded_request, cached_request, fresh_request])
     engine._get_cached_vision_embedding.side_effect = lambda key: (
-        torch.full((4, 1, 1), 7.0) if key == "hit" else None
+        torch.full((4, 1, 1), 7.0) if key == ("hit",) else None
     )
 
     _encode_waiting(engine)
@@ -1169,9 +1467,9 @@ def test_encode_waiting_images_skips_requests_already_encoded_or_cached():
 
 def test_encode_waiting_images_encodes_shared_media_key_once():
     requests = [
-        _waiting_image_request(1, [[4, 4]], media_cache_key="same"),
-        _waiting_image_request(2, [[4, 4]], media_cache_key="same"),
-        _waiting_image_request(3, [[2, 4]], media_cache_key="other"),
+        _waiting_image_request(1, [[4, 4]], media_hash_keychain=("same",)),
+        _waiting_image_request(2, [[4, 4]], media_hash_keychain=("same",)),
+        _waiting_image_request(3, [[2, 4]], media_hash_keychain=("other",)),
     ]
     engine, wrapper = _build_waiting_engine(requests)
 
@@ -1301,8 +1599,8 @@ def test_encode_waiting_images_falls_back_per_request_on_mixed_layouts(caplog):
 
 
 def test_encode_waiting_images_fails_duplicates_of_a_failed_primary():
-    primary = _waiting_image_request(1, [[4, 4]], media_cache_key="same")
-    duplicate = _waiting_image_request(2, [[4, 4]], media_cache_key="same")
+    primary = _waiting_image_request(1, [[4, 4]], media_hash_keychain=("same",))
+    duplicate = _waiting_image_request(2, [[4, 4]], media_hash_keychain=("same",))
     engine, wrapper = _build_waiting_engine([primary, duplicate])
     wrapper._forward_vision_encoder.side_effect = RuntimeError("encoder exploded")
 
@@ -1314,8 +1612,8 @@ def test_encode_waiting_images_fails_duplicates_of_a_failed_primary():
 
 
 def test_encode_waiting_images_duplicates_share_the_primary_without_recaching():
-    primary = _waiting_image_request(1, [[4, 4]], media_cache_key="same")
-    duplicate = _waiting_image_request(2, [[4, 4]], media_cache_key="same")
+    primary = _waiting_image_request(1, [[4, 4]], media_hash_keychain=("same",))
+    duplicate = _waiting_image_request(2, [[4, 4]], media_hash_keychain=("same",))
     engine, _ = _build_waiting_engine([primary, duplicate])
 
     _encode_waiting(engine)
@@ -2642,8 +2940,9 @@ def test_resume_resalts_requests_admitted_before_the_weight_epoch_bump():
                 sampling_params=SamplingParams(),
                 block_size_tokens=block_size,
                 enable_prefix_caching=True,
-                block_hash_salt=dynamic_engine_requests._weight_scoped_salt(0, "img-a"),
-                media_cache_key="img-a",
+                block_hash_salt=dynamic_engine_requests._weight_scoped_salt(0, {0: "img-a"}),
+                media_block_hash_index={0: "img-a"},
+                media_hash_keychain=("img-a",),
                 num_img_embeddings_per_tile=0,
                 imgs=None,
                 num_tiles=None,
@@ -2671,7 +2970,7 @@ def test_resume_resalts_requests_admitted_before_the_weight_epoch_bump():
     # A post-resume arrival hashes identically, so the two can still share KV.
     assert engine.get_request(6).precomputed_block_hashes == hashes(new_salt)
 
-    vlm_salt = dynamic_engine_requests._weight_scoped_salt(1, "img-a")
+    vlm_salt = dynamic_engine_requests._weight_scoped_salt(1, {0: "img-a"})
     assert engine.get_request(5).block_hash_salt == vlm_salt
     assert engine.get_request(5).precomputed_block_hashes == hashes(vlm_salt)
 
@@ -2693,7 +2992,8 @@ def test_first_resume_reencodes_media_queued_before_the_weights():
         request_id=7,
         prompt_tokens=torch.tensor([10, 99, 99, 20]),
         sampling_params=SamplingParams(num_tokens_to_generate=2, termination_id=0),
-        media_cache_key="media",
+        media_block_hash_index={1: "media"},
+        media_hash_keychain=("media",),
         num_img_embeddings_per_tile=2,
         imgs=torch.ones(1, 3, 4, 4),
         num_tiles=torch.tensor([1]),
@@ -2730,7 +3030,7 @@ def test_first_resume_reencodes_media_queued_before_the_weights():
     engine.use_coordinator = False
     engine.allow_stale_multimodal_embeddings = True
     engine.vision_embedding_cache_max_bytes = 1 << 20
-    engine._vision_embedding_cache = OrderedDict(media=_make_vision_cache_entry(stale))
+    engine._vision_embedding_cache = OrderedDict({("media",): _make_vision_cache_entry(stale)})
     engine._vision_embedding_cache_bytes = 0
     engine._add_request = mock.Mock()
     engine._notify_cond_for_new_request = mock.Mock(return_value=None)
@@ -2745,7 +3045,7 @@ def test_first_resume_reencodes_media_queued_before_the_weights():
         engine.resume()
         assert request.image_embeddings is fresh
         assert context_media[7] is fresh
-        assert engine._vision_embedding_cache["media"].embedding is fresh
+        assert engine._vision_embedding_cache[("media",)].embedding is fresh
 
         engine.suspend()
         engine.resume()
@@ -3231,8 +3531,9 @@ def test_refresh_vlm_request_recomputes_embeddings_from_preserved_mask():
         request_id=32,
         prompt_tokens=torch.tensor([99, 99, 5, 7]),
         sampling_params=SamplingParams(num_tokens_to_generate=1, termination_id=-1),
-        block_hash_salt="w7\0media",
-        media_cache_key="media",
+        block_hash_salt={0: "w7\0media"},
+        media_block_hash_index={0: "media"},
+        media_hash_keychain=("media",),
         num_img_embeddings_per_tile=0,
         imgs=torch.ones(1),
         num_tiles=None,
@@ -3267,7 +3568,7 @@ def test_refresh_vlm_request_recomputes_embeddings_from_preserved_mask():
     assert request.image_embeddings is wrapper._forward_vision_encoder.return_value
     assert request.image_token_mask.tolist() == [0, 1, -1, -1]
     engine._cache_vision_embedding.assert_called_once()
-    assert engine._cache_vision_embedding.call_args.args[0] == "media"
+    assert engine._cache_vision_embedding.call_args.args[0] == ("media",)
     engine.context.add_vlm_request_data.assert_called_once_with(
         request.request_id,
         image_embeddings=request.image_embeddings,
@@ -3345,8 +3646,9 @@ def test_checkpointed_vlm_request_refreshes_cpu_media_on_gpu():
         request_id=33,
         prompt_tokens=torch.tensor([99, 99, 5], device=device),
         sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=-1),
-        block_hash_salt="media",
-        media_cache_key="media",
+        block_hash_salt={0: "media"},
+        media_block_hash_index={0: "media"},
+        media_hash_keychain=("media",),
         num_img_embeddings_per_tile=0,
         imgs=imgs,
         num_tiles=torch.tensor([1]),
@@ -3387,7 +3689,7 @@ def test_checkpointed_vlm_request_refreshes_cpu_media_on_gpu():
     assert checkpointed_request.prompt_tokens.device == device
     assert checkpointed_request.imgs is imgs
     assert checkpointed_request.imgs_sizes is imgs_sizes
-    assert checkpointed_request.media_cache_key == "media"
+    assert checkpointed_request.media_block_hash_index == {0: "media"}
     assert checkpointed_request.imgs.device.type == "cpu"
     assert checkpointed_request.imgs_sizes.device.type == "cpu"
     assert checkpointed_request.image_embeddings is refreshed_embeddings
@@ -10324,6 +10626,113 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         # Verify engine state is clean.
         assert env.engine.context.active_token_count == 0
         assert env.engine.context.total_request_count == 0
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @torch.inference_mode()
+    def test_speculative_cuda_graph_warmup_leaves_idle_draft_state(self, monkeypatch):
+        """CUDA-graph warmup leaves the speculative state that a completed step leaves.
+
+        Warmup verifies the drafts of dummy decode requests. Every dummy draft is made to match
+        its sampled token, so warmup marks them all accepted. The engine must still start with no
+        accepted drafts: its first step is prefill-only, replayed on a mixed graph with a padded
+        prefill slot, and must run and produce the same greedy tokens as eager execution. Requests
+        run one at a time, so no step mixes prefill and decode requests.
+        """
+        pytest.importorskip("flashinfer")
+        from megatron.core.inference.sampling.flashinfer_sampling import FlashInferSampling
+
+        in_warmup = [False]
+        real_create_cuda_graphs = DynamicInferenceEngine.create_cuda_graphs
+
+        def create_cuda_graphs(self, *args, **kwargs):
+            in_warmup[0] = True
+            try:
+                return real_create_cuda_graphs(self, *args, **kwargs)
+            finally:
+                in_warmup[0] = False
+
+        real_sample_speculative = FlashInferSampling.sample_speculative
+
+        def sample_speculative(self, *args, **kwargs):
+            tokens = real_sample_speculative(self, *args, **kwargs)
+            # Warmup's dummy drafts are token 0: sampling token 0 accepts all of them.
+            return torch.zeros_like(tokens) if in_warmup[0] else tokens
+
+        monkeypatch.setattr(DynamicInferenceEngine, "create_cuda_graphs", create_cuda_graphs)
+        monkeypatch.setattr(FlashInferSampling, "sample_speculative", sample_speculative)
+
+        def run(num_cuda_graphs):
+            test_config = DynamicEngineTestConfig(
+                num_requests=4,
+                min_prompt_length=8,
+                max_prompt_length=24,
+                num_tokens_to_generate=8,
+                num_speculative_tokens=2,
+                materialize_only_last_token_logits=False,
+                model_provider="gpt",
+                position_embedding_type="none",
+                sampling_backend="flashinfer",
+                async_sched_mode=AsyncScheduleMode.LEGACY,
+                context_max_requests=8,
+                num_cuda_graphs=num_cuda_graphs,
+                force_build_cuda_graphs=num_cuda_graphs is not None,
+                # A fixed two-prefill mixed ladder: a lone prefill fills one of two prefill slots.
+                cuda_graph_sizing_distribution=CudaGraphSizingDistribution.LINEAR,
+                cuda_graph_mixed_prefill_count=2,
+            )
+            env = self._build_test_env(test_config)
+            controller = env.engine.controller
+            context = env.engine.context
+            idle_state = (
+                controller._accepted_tokens_per_request.clone(),
+                controller._accepted_token_counts_per_request.clone(),
+            )
+            steps = []
+            real_init = context.initialize_attention_state
+
+            def initialize_attention_state(*args, **kwargs):
+                out = real_init(*args, **kwargs)
+                steps.append(
+                    (
+                        context.num_prefill_requests,
+                        context.num_decode_requests,
+                        context.using_cuda_graph_this_step(),
+                        context.padded_batch_dimensions.prefill_req_count,
+                    )
+                )
+                return out
+
+            context.initialize_attention_state = initialize_attention_state
+            # One request at a time: its first step is a lone prefill, the rest decode-only.
+            for request in env.requests:
+                request.sampling_params.top_k = 1
+                env.engine._add_request(request)
+                request.state = "pending"
+                self._run_step(env)
+                if len(steps) == 1:
+                    # The state a completed step leaves equals the state warmup left.
+                    assert torch.equal(controller._accepted_tokens_per_request, idle_state[0])
+                    assert torch.equal(controller._accepted_token_counts_per_request, idle_state[1])
+                while env.engine.has_unfinished_requests():
+                    self._run_step(env)
+            assert all(request.status == Status.COMPLETED for request in env.requests)
+            return (
+                idle_state,
+                steps[0],
+                [list(request.generated_tokens) for request in env.requests],
+            )
+
+        (accepted, counts), first_step, graphed_tokens = run(num_cuda_graphs=4)
+        assert (accepted == -1).all() and (counts == 0).all()
+        num_prefill, num_decode, graphed, padded_prefill = first_step
+        assert (num_prefill, num_decode, graphed) == (1, 0, True)
+        assert padded_prefill > num_prefill
+
+        _, _, eager_tokens = run(num_cuda_graphs=None)
+        assert graphed_tokens == eager_tokens
 
     @pytest.mark.internal
     @pytest.mark.skipif(

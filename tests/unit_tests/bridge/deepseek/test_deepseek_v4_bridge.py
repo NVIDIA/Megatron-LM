@@ -32,14 +32,18 @@ import yaml
 from safetensors.torch import save_file
 from transformers import DeepseekV4Config
 
+from megatron.bridge.conversion import model_bridge as model_bridge_module
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.checkpoint import load_model_config
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import AutoMapping, ReplicatedMapping
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion import model_bridge as model_bridge_module
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.conversion.checkpoint import load_model_config
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, ReplicatedMapping
-from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
+from megatron.bridge.models.common.hybrid import BridgeHybridModelBuilder
+from megatron.bridge.models.common.hybrid.hybrid_builder import transformer_engine_hybrid_stack_spec
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge import (
     _DSV4_FUSED_DSA_WRAPPERS,
     DeepSeekV4Bridge,
     _dsv4_compress_ratios,
@@ -49,11 +53,7 @@ from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
     deepseek_v4_supports_fused_dsa_kernels,
     set_deepseek_v4_pipeline_model_parallel_layout,
 )
-from megatron.bridge.models.deepseek.deepseek_v4_config import DeepSeekV4ModelConfig
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
-from megatron.bridge.models.hybrid import BridgeHybridModelBuilder
-from megatron.bridge.models.hybrid.hybrid_builder import transformer_engine_hybrid_stack_spec
-from megatron.bridge.models.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepSeekV4ModelConfig
 from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from megatron.training.config.utils import serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
@@ -82,7 +82,7 @@ def _by_megatron(registry):
 
 
 def _dummy_task(*, weight_dtype=None):
-    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+    from megatron.bridge.conversion.model_bridge import WeightConversionTask
 
     return WeightConversionTask(
         param_name="", global_param_name="", mapping=None, weight_dtype=weight_dtype
@@ -844,7 +844,7 @@ class TestDeepSeekV4HardwareDefaults:
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "get_device_capability", return_value=capability),
             patch(
-                "megatron.bridge.models.deepseek.deepseek_v4_bridge.deepseek_v4_supports_fused_dsa_kernels",
+                "megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge.deepseek_v4_supports_fused_dsa_kernels",
                 return_value=True,
             ),
         ):
@@ -870,7 +870,7 @@ class TestDeepSeekV4HardwareDefaults:
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
             patch(
-                "megatron.bridge.models.deepseek.deepseek_v4_bridge.deepseek_v4_supports_fused_dsa_kernels",
+                "megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge.deepseek_v4_supports_fused_dsa_kernels",
                 return_value=False,
             ),
         ):
@@ -912,7 +912,7 @@ class TestDeepSeekV4ExportWeightDtype:
         from dataclasses import replace
         from unittest.mock import MagicMock
 
-        from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+        from megatron.bridge.conversion.model_bridge import WeightConversionTask
 
         bridge = DeepSeekV4Bridge.__new__(DeepSeekV4Bridge)
         task = WeightConversionTask(param_name="w", global_param_name="w", mapping=MagicMock())
@@ -943,7 +943,7 @@ class TestDeepSeekV4ExportWeightDtype:
     def test_no_weight_dtype_requantizes_by_default(self, monkeypatch):
         from unittest.mock import MagicMock
 
-        from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+        from megatron.bridge.conversion.model_bridge import WeightConversionTask
 
         bridge = DeepSeekV4Bridge.__new__(DeepSeekV4Bridge)
         task = WeightConversionTask(param_name="w", global_param_name="w", mapping=MagicMock())
