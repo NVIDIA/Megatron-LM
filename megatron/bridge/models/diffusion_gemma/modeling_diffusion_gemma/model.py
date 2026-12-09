@@ -445,6 +445,13 @@ class DiffusionGemmaModel(Gemma4VLModel):
                 )
         encoder_length = segment_ids.shape[1]
 
+        # GPTModel.forward() starts each microbatch's activation-offload and paged-stash chunks;
+        # this pass calls the decoder directly, so it starts them itself.
+        if self.config.fine_grained_activation_offloading:
+            self.language_model.preprocess_for_fine_grained_offloading()
+        if self.config.moe_paged_stash:
+            self.language_model.preprocess_for_paged_stash()
+
         segment_embeds, _ = self._embed_inputs(
             segment_ids, pixel_values=pixel_values, image_position_ids=image_position_ids
         )

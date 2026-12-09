@@ -102,7 +102,13 @@ class _LanguageModel(nn.Module):
 def _bare_model(*, language_model=None, **config):
     model = DiffusionGemmaModel.__new__(DiffusionGemmaModel)
     nn.Module.__init__(model)
-    model.config = SimpleNamespace(sequence_parallel=False, hidden_size=4, **config)
+    defaults = dict(
+        sequence_parallel=False,
+        hidden_size=4,
+        fine_grained_activation_offloading=False,
+        moe_paged_stash=False,
+    )
+    model.config = SimpleNamespace(**{**defaults, **config})
     model.language_model = language_model or _LanguageModel()
     model._encoder_padding_mask = None
     return model
@@ -518,6 +524,41 @@ def test_forward_encoder_loss_is_zero_when_no_target_is_scored():
         encoder_target_mask=torch.tensor([[0, 0]]),
     )
     assert output.encoder_loss.item() == 0.0
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_forward_starts_offload_and_paged_stash_chunks_before_the_decoder(enabled):
+    # GPTModel.forward() starts these chunks; the single pass skips it and calls the decoder.
+    events = []
+
+    class LanguageModel(_LanguageModel):
+        def preprocess_for_fine_grained_offloading(self):
+            events.append("offload")
+
+        def preprocess_for_paged_stash(self):
+            events.append("paged_stash")
+
+    language_model = LanguageModel(weight=torch.eye(3, 2))
+    language_model.rotary_pos_emb = lambda length: torch.zeros(length, 1, 1, 1)
+    decoder_forward = language_model.decoder.forward
+    language_model.decoder.forward = lambda **kwargs: (
+        events.append("decoder") or decoder_forward(**kwargs)
+    )
+    model = _bare_model(
+        language_model=language_model,
+        tensor_model_parallel_size=1,
+        window_size=4,
+        text_config=SimpleNamespace(vocab_size=3),
+        fine_grained_activation_offloading=enabled,
+        moe_paged_stash=enabled,
+    )
+    model._embed_inputs = lambda ids, **kwargs: (torch.zeros(ids.shape[1], 1, 2), ids)
+    model._encoder_blocked_mask = lambda ids, mm, valid: torch.zeros(
+        1, 1, ids.shape[1], ids.shape[1], dtype=torch.bool
+    )
+    model._decoder_embeddings = lambda ids, logits, mask: torch.zeros(ids.shape[1], 1, 2)
+    model(input_ids=torch.tensor([[10, 11]]), decoder_input_ids=torch.tensor([[7]]))
+    assert events == (["offload", "paged_stash", "decoder"] if enabled else ["decoder"])
 
 
 def test_forward_requires_encoder_target_mask():
