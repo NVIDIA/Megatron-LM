@@ -71,7 +71,7 @@ class ExecutionOrder:
     def consume(self, event: ExecutionEvent) -> None:
         """Check that ``event`` comes next in the trace and move the cursor past it.
 
-        After the last event the cursor stays at the end, so ``successors()`` is empty
+        After the last event the cursor stays at the end, so ``remaining()`` is empty
         and nothing past the trace is prefetched. The cursor wraps to the first event
         only when another event arrives, as in a schedule with more microbatches than
         the recorded one.
@@ -86,8 +86,8 @@ class ExecutionOrder:
             )
         self._position += 1
 
-    def successors(self) -> Iterator[ExecutionEvent]:
-        """Look ahead from the cursor to the end of the trace without wrapping."""
+    def remaining(self) -> Iterator[ExecutionEvent]:
+        """Yield the events not yet consumed, up to the end of the trace without wrapping."""
         index = self._position
         while (event := self._event_at(index)) is not None:
             yield event

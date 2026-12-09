@@ -32,9 +32,9 @@ def test_cursor_wraps_across_phases():
     for _ in range(2):
         for index, event in enumerate(events):
             order.consume(event)
-            # The last event has no successors, so the end of a matching schedule
+            # Nothing remains after the last event, so the end of a matching schedule
             # never prefetches the start of the next one.
-            assert list(order.successors()) == events[index + 1 :]
+            assert list(order.remaining()) == events[index + 1 :]
 
 
 def test_rewind_restarts_a_partial_pass():
@@ -47,7 +47,7 @@ def test_rewind_restarts_a_partial_pass():
     order = ExecutionOrder(events)
     order.consume(events[0])
     order.rewind()
-    assert list(order.successors()) == events
+    assert list(order.remaining()) == events
     order.consume(events[0])
 
 
@@ -70,10 +70,10 @@ def test_empty_order_can_be_populated():
     with pytest.raises(RuntimeError, match="diverged"):
         order.consume(event)
     order.append(event)
-    assert list(order.successors()) == [event]
+    assert list(order.remaining()) == [event]
     for _ in range(2):
         order.consume(event)
-        assert list(order.successors()) == []
+        assert list(order.remaining()) == []
 
 
 def test_order_does_not_keep_modules_alive():
@@ -91,4 +91,4 @@ def test_order_does_not_keep_modules_alive():
     assert second_ref() is None
     assert list(order) == [ExecutionEvent(first, ExecutionEvent.Kind.PRE_FORWARD)]
     order.consume(ExecutionEvent(first, ExecutionEvent.Kind.PRE_FORWARD))
-    assert list(order.successors()) == []
+    assert list(order.remaining()) == []
