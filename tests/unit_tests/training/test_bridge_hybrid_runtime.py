@@ -25,13 +25,17 @@ from tests.unit_tests.test_utilities import make_hybrid_flops_test_chunk as _chu
 @pytest.fixture(params=["qwen35_vl", "nemotron_super_vl"])
 def vl_types(request):
     if request.param == "qwen35_vl":
-        from megatron.bridge.models.qwen_vl.modeling_qwen35.hybrid_model import Qwen35VLHybridModel
-        from megatron.bridge.models.qwen_vl.qwen35_vl_config import Qwen35VLModelConfig
+        from megatron.bridge.models.qwen.qwen35.modeling.hybrid_model import Qwen35VLHybridModel
+        from megatron.bridge.models.qwen.qwen35.qwen35_vl_config import Qwen35VLModelConfig
 
         return Qwen35VLModelConfig, Qwen35VLHybridModel
 
-    from megatron.bridge.models.nemotron_3.modeling_super_vl import Nemotron35SuperVLModel
-    from megatron.bridge.models.nemotron_3.super_vl_config import Nemotron35SuperVLModelConfig
+    from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.modeling.modeling_super_vl import (
+        Nemotron35SuperVLModel,
+    )
+    from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_config import (
+        Nemotron35SuperVLModelConfig,
+    )
 
     return Nemotron35SuperVLModelConfig, Nemotron35SuperVLModel
 
@@ -78,7 +82,7 @@ def test_bridge_vl_training_metrics(vl_types, add_decoder, monkeypatch):
 
 
 def test_stock_hybrid_training_metrics():
-    from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
+    from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 
     transformer = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=2)
     config = BridgeHybridModelConfig(

@@ -37,7 +37,7 @@ import torch.distributed as dist
 from PIL import Image, ImageDraw
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import (
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import (
     NemotronOmniLlavaBridge,
 )
 from megatron.core.inference.apis import MegatronAsyncLLM, MegatronLLM

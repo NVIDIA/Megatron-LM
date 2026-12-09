@@ -5,6 +5,7 @@ from typing import Any, Callable, List, Optional
 import torch
 from torch import Tensor
 
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
 from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import (
     register_fsdp_ep_overlap_schedule_hooks,
 )
@@ -1073,6 +1074,11 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             b_schedule_plan.wait_current_stream()
             if b_schedule_plan._on_backward_complete is not None:
                 b_schedule_plan._on_backward_complete()
+            model = b_schedule_plan._model_chunk_state.model
+            if isinstance(model, FsdpModule):
+                # This schedule bypasses the root's autograd completion callback.
+                # Finish this microbatch's weight cleanup; gradient sync stays caller-managed.
+                model.context.post_microbatch()
             # Release reference as early as possible, this helps avoid memory leak.
             b_schedule_plan.release_state()
 
