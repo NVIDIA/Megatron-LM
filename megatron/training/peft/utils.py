@@ -83,7 +83,7 @@ def prepare_lora_model(model, *, config):
     if not isinstance(chunks, list):
         chunks = [chunks]
     pg_collection = chunks[0].pg_collection
-    load_base_weights(chunks, config, pg_collection)
+    load_base_weights(chunks, config.checkpoint.pretrained_checkpoint, pg_collection)
     apply_lora(chunks, config.model.peft, pg_collection=pg_collection)
     return model
 
@@ -152,11 +152,10 @@ def checkpoint_kwargs(model, config):
     return {"adapter_key_filter": select}
 
 
-def load_base_weights(model, config, pg_collection):
+def load_base_weights(model, path, pg_collection):
     """Load frozen base weights before adapters exist, without changing run policy."""
     from megatron.training.checkpointing import checkpoint_exists, load_checkpoint
 
-    path = config.checkpoint.pretrained_checkpoint
     if not checkpoint_exists(path):
         raise FileNotFoundError(f"PEFT base checkpoint was not found: {path}")
     load_checkpoint(
