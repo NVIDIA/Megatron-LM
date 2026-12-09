@@ -12,6 +12,7 @@ from megatron.core.models.hybrid.layers.hybrid_hyper_connection_cuda_graphs impo
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
+from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.hyper_connection import (
     HyperConnectionExecutionContext,
@@ -221,15 +222,9 @@ class HyperConnectionHybridLayer(
         input_ids: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Run the wrapped hybrid layer through one layer-boundary mHC update."""
-        # HybridStack shares a manager across layers and updates its block-end flag per call.
-        recompute_context = None
-        if mhc_recompute_manager is not None:
-            recompute_context = ResidualStreamRecomputeContext(
-                mhc_recompute_manager,
-                is_block_end=bool(
-                    getattr(mhc_recompute_manager, "is_last_layer_in_recompute_block", False)
-                ),
-            )
+        recompute_context = self._recompute_context_for_forward_or_te_graph_replay(
+            mhc_recompute_manager
+        )
         aggregated, connection_state = apply_module(self.residual_read)(
             hidden_states,
             execution_context=HyperConnectionExecutionContext(self.hyper_connection),
@@ -287,33 +282,21 @@ class HyperConnectionHybridLayer(
         )
         return self._cast_mhc_output(hidden_states), context
 
-    def _apply_mhc_post(
-        self,
-        h_res: Tensor,
-        residual: Tensor,
-        h_post: Tensor,
-        layer_output_with_bias: Tuple[Tensor, Optional[Tensor]],
-        dropout_prob: float,
-        bias_dropout_fusion: bool,
-        mhc_recompute_manager=None,
-    ) -> Tensor:
-        """Expand the branch output back to n streams with H_res, H_post and bias-dropout-add."""
-        is_last_in_recompute_block = bool(
-            mhc_recompute_manager is not None
-            and getattr(mhc_recompute_manager, "is_last_layer_in_recompute_block", False)
+    @staticmethod
+    def _recompute_context_for_forward_or_te_graph_replay(
+        mhc_recompute_manager: Optional[CheckpointWithoutOutputManager],
+    ) -> Optional[ResidualStreamRecomputeContext]:
+        """Capture whether this call ends its recompute block.
+
+        HybridStack shares one manager across a block and sets its block-end flag before
+        each layer call. The flag is read once, before any read or write of this call.
+        """
+        if mhc_recompute_manager is None:
+            return None
+        return ResidualStreamRecomputeContext(
+            mhc_recompute_manager,
+            is_block_end=mhc_recompute_manager.is_last_layer_in_recompute_block,
         )
-        mhc_bda_manager = None if is_last_in_recompute_block else mhc_recompute_manager
-        hidden_states = self.hyper_connection.fused_h_res_h_post_bda(
-            h_res,
-            residual,
-            h_post,
-            layer_output_with_bias,
-            dropout_prob=dropout_prob,
-            training=self.training,
-            fused=bias_dropout_fusion,
-            manager=mhc_bda_manager,
-        )
-        return self._cast_mhc_output(hidden_states)
 
     def _cast_mhc_output(self, hidden_states: Tensor) -> Tensor:
         """Apply the configured output dtype after an mHC write."""

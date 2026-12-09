@@ -9,12 +9,14 @@ from torch import Tensor
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.hyper_connection import HyperConnectionExecutionContext
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.transformer_layer_mixins import (
     _uses_mhc_attention_cuda_graph_split,
     _validate_mhc_te_graph_inputs,
 )
+from megatron.core.typed_torch import apply_module
 
 
 class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
@@ -124,6 +126,9 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
             return (output,) if bias is None else (output, bias)
         _validate_mhc_te_graph_inputs(kwargs)
         if self._is_partial_moe_graph():
+            # Temporary: partial MoE graphs call the mHC owner directly, here and in
+            # _te_cuda_graph_finish_replay, rather than through the residual adapters (#7888).
+            # They never receive a recompute manager.
             aggregated, h_res, h_post, residual = self.hyper_connection(
                 hidden_states, return_residual=True
             )
@@ -175,7 +180,10 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
                 "mhc_recompute_attn_cuda_graph_split takes the layer inputs after "
                 "hidden_states as keyword arguments."
             )
-        mhc_recompute_manager = kwargs.pop("mhc_recompute_manager", None)
+        # The write runs after the graph replay, so bind this call's block-end flag now.
+        recompute_context = self._recompute_context_for_forward_or_te_graph_replay(
+            kwargs.pop("mhc_recompute_manager", None)
+        )
         _validate_mhc_te_graph_inputs(
             kwargs, attention_graph_split=True, packed_sequences=self._packed_sequences()
         )
@@ -185,36 +193,33 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
         # The graph takes scheduler-packed metadata as fixed-capacity offsets.
         kwargs = self.inner_layer._decompose_packed_graph_inputs(kwargs)
         # TE copies the aggregate into the graph's static input and keeps that copy for the
-        # graph's backward, so the aggregate is not checkpointed.
-        aggregated, h_res, h_post, residual = self.hyper_connection(
-            hidden_states, return_residual=True
+        # graph's backward, so the read is eager rather than checkpointed.
+        aggregated, connection_state = apply_module(self.residual_read)(
+            hidden_states, execution_context=HyperConnectionExecutionContext(self.hyper_connection)
         )
         return (
             partial(self._te_cuda_graph_replay_graph, aggregated, **kwargs),
             partial(
                 self._finish_attention_graph_split_replay,
-                h_res=h_res,
-                residual=residual,
-                h_post=h_post,
-                mhc_recompute_manager=mhc_recompute_manager,
+                connection_state=connection_state,
+                recompute_context=recompute_context,
             ),
         )
 
-    def _finish_attention_graph_split_replay(
-        self, outputs, *, h_res, residual, h_post, mhc_recompute_manager
-    ):
-        """Run the eager mHC bias-dropout-add after the attention graph."""
+    def _finish_attention_graph_split_replay(self, outputs, *, connection_state, recompute_context):
+        """Run the eager mHC write after the attention graph."""
         output_with_bias = (outputs[0], outputs[1] if len(outputs) > 1 else None)
-        hidden_states = self._apply_mhc_post(
-            h_res,
-            residual,
-            h_post,
+        hidden_states = apply_module(self.residual_write)(
             output_with_bias,
-            dropout_prob=self.inner_layer.hidden_dropout,
-            bias_dropout_fusion=self.inner_layer.config.bias_dropout_fusion,
-            mhc_recompute_manager=mhc_recompute_manager,
+            state=connection_state,
+            dropout_probability=self.inner_layer.hidden_dropout,
+            training=self.training,
+            execution_context=HyperConnectionExecutionContext(
+                self.hyper_connection, self.inner_layer.config.bias_dropout_fusion
+            ),
+            recompute_context=recompute_context,
         )
-        return hidden_states, None
+        return self._cast_mhc_output(hidden_states), None
 
     def _get_te_cuda_graph_replay_args(self, *args, **kwargs):
         if isinstance(self.inner_layer, TransformerLayer):

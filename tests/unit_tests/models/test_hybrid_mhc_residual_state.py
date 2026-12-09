@@ -19,6 +19,7 @@ from megatron.core.tensor_parallel.random import (
     CheckpointWithoutOutputManager,
     model_parallel_cuda_manual_seed,
 )
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.hyper_connection import HyperConnectionResidualConnection
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -34,6 +35,7 @@ class _SplitLayer(TransformerLayer):
         self.config = config
         self.layer_number = 1 if attention else 3
         self.hidden_dropout = config.hidden_dropout
+        self.is_moe_layer = False
         projection = nn.Linear(config.hidden_size, config.hidden_size, dtype=config.params_dtype)
         self.self_attention = projection if attention else IdentityOp()
         self.mlp = IdentityOp() if attention else projection
@@ -67,10 +69,22 @@ class _LinearMixer(nn.Linear):
         return super().forward(value), None
 
 
-def _block(backend: str) -> nn.ModuleList:
+def _block(backend: str, *, attention_graph_split: bool = False) -> nn.ModuleList:
     dtype = torch.bfloat16 if backend == "triton" else torch.float32
+    # The split graphs only attention, between an eager mHC read and write.
+    split_options = (
+        dict(
+            cuda_graph_impl="transformer_engine",
+            cuda_graph_modules=[CudaGraphModule.attn],
+            recompute_granularity="selective",
+            recompute_modules=["mhc"],
+            mhc_recompute_attn_cuda_graph_split=True,
+        )
+        if attention_graph_split
+        else {}
+    )
     config = TransformerConfig(
-        num_layers=3,
+        num_layers=4 if attention_graph_split else 3,
         hidden_size=16,
         num_attention_heads=2,
         use_cpu_initialization=True,
@@ -83,6 +97,7 @@ def _block(backend: str) -> nn.ModuleList:
         mhc_sinkhorn_iterations=3,
         use_fused_mhc=backend == "triton",
         mhc_fused_backend="triton" if backend == "triton" else "auto",
+        **split_options,
     )
     mamba = MambaLayer(
         config=config,
@@ -90,8 +105,31 @@ def _block(backend: str) -> nn.ModuleList:
         layer_number=2,
         pg_collection=ProcessGroupCollection(tp=None),
     )
-    inners = (_SplitLayer(config, attention=True), mamba, _SplitLayer(config, attention=False))
+    inners = [_SplitLayer(config, attention=True), mamba, _SplitLayer(config, attention=False)]
+    if attention_graph_split:
+        # A final attention layer ends the recompute block, so its write must stay live.
+        inners.append(_SplitLayer(config, attention=True))
     return nn.ModuleList(HyperConnectionHybridLayer(config, inner) for inner in inners).cuda()
+
+
+def _is_split_attention(wrapper: HyperConnectionHybridLayer) -> bool:
+    """Whether the attention graph split captures this wrapper's attention branch."""
+    inner = wrapper.inner_layer
+    return (
+        wrapper.config.mhc_recompute_attn_cuda_graph_split
+        and isinstance(inner, _SplitLayer)
+        and not isinstance(inner.self_attention, IdentityOp)
+    )
+
+
+def _replay_attention_without_te(
+    wrapper: HyperConnectionHybridLayer, aggregated: Tensor, **graph_inputs: Tensor | None
+) -> tuple[Tensor, Tensor]:
+    """Stand in for replaying the captured input layernorm and self-attention."""
+    # TE graphs take tensor inputs only, so the wrapper must keep its recompute manager out.
+    assert graph_inputs.keys() == {"attention_mask"}, f"graph inputs {sorted(graph_inputs)}"
+    (output, bias), _, _ = wrapper.inner_layer._forward_self_attention_output_with_bias(aggregated)
+    return output, bias
 
 
 def _direct_owner_step(
@@ -100,10 +138,12 @@ def _direct_owner_step(
     manager: CheckpointWithoutOutputManager | None,
     last: bool,
 ) -> Tensor:
-    """The wrapper's pre-adapter arithmetic for the three branches in this block."""
+    """The wrapper's pre-adapter arithmetic for its attention, Mamba and MLP branches."""
     owner = wrapper.hyper_connection
+    # TE keeps its own copy of a graphed attention input, so the split never replays that read.
+    read_manager = None if _is_split_attention(wrapper) else manager
     branch, h_res, h_post, residual = owner(
-        hidden, mhc_recompute_manager=manager, return_residual=True
+        hidden, mhc_recompute_manager=read_manager, return_residual=True
     )
     inner = wrapper.inner_layer
     if isinstance(inner, MambaLayer):
@@ -168,7 +208,7 @@ _LayerStep = Callable[
 
 
 def _run_block(
-    layers: nn.ModuleList, sample: Tensor, *, replay: bool, step: _LayerStep
+    layers: nn.ModuleList, sample: Tensor, *, replay: bool, replayed_reads: int, step: _LayerStep
 ) -> _BlockResult:
     model_parallel_cuda_manual_seed(123)
     manager = CheckpointWithoutOutputManager() if replay else None
@@ -181,16 +221,19 @@ def _run_block(
         outputs.append(hidden)
     forward_rng = torch.cuda.get_rng_state()
     if manager is not None:
-        reads, nonterminal_writes = len(layers), len(layers) - 1
+        nonterminal_writes = len(layers) - 1
         registered = len(manager.checkpoints)
-        assert (
-            registered == reads + nonterminal_writes
-        ), f"expected {reads} reads and {nonterminal_writes} nonterminal writes, got {registered}"
+        assert registered == replayed_reads + nonterminal_writes, (
+            f"expected {replayed_reads} reads and {nonterminal_writes} nonterminal writes, "
+            f"got {registered}"
+        )
         manager.discard_all_outputs_and_register_unified_recompute(hidden)
         for index, intermediate in enumerate(outputs[:-1]):
             size = intermediate.untyped_storage().nbytes()
             assert size == 0, f"layer {index + 1} retained {size} bytes after discard"
-        assert hidden.untyped_storage().nbytes() > 0, "the final write must stay live for backward"
+        if hidden.untyped_storage().nbytes() == 0:
+            # An assert, or a traceback with --showlocals, would format the freed tensor.
+            pytest.fail("the final write must stay live for backward", pytrace=False)
 
     hidden.float().square().sum().backward()
     assert value.grad is not None, "missing gradient for the block input"
@@ -211,21 +254,30 @@ def model_parallel() -> Iterator[None]:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Uses CUDA RNG and output-discard replay")
 @pytest.mark.usefixtures("model_parallel")
 @pytest.mark.parametrize(
-    "backend,replay,training",
+    "backend,replay,training,attention_graph_split",
     [
-        pytest.param("native", False, True, id="native-train"),
-        pytest.param("native", False, False, id="native-eval"),
-        pytest.param("native", True, True, id="native-replay"),
+        pytest.param("native", False, True, False, id="native-train"),
+        pytest.param("native", False, False, False, id="native-eval"),
+        pytest.param("native", True, True, False, id="native-replay"),
         # Check the BF16 branch input and replay Triton aggregation and the Mamba h_post_bda write.
-        pytest.param("triton", True, True, id="triton-bf16-replay"),
+        pytest.param("triton", True, True, False, id="triton-bf16-replay"),
+        # Replay attention graphs mid-block and at the block end, between eager mHC operations.
+        pytest.param("native", True, True, True, id="native-attention-graph-split-replay"),
     ],
 )
 @torch.compiler.set_stance("force_eager")
-def test_wrapper_matches_direct_owner(backend: str, replay: bool, training: bool) -> None:
+def test_wrapper_matches_direct_owner(
+    backend: str, replay: bool, training: bool, attention_graph_split: bool
+) -> None:
     if backend == "triton" and not is_triton_available():
         pytest.skip("Triton mHC kernels unavailable")
-    block = _block(backend).train(training)
+    block = _block(backend, attention_graph_split=attention_graph_split).train(training)
     reference = copy.deepcopy(block)
+    for layer in block:
+        if _is_split_attention(layer):
+            # Replace the graph replay step; the wrapper still runs its eager mHC read and write.
+            layer.te_cuda_graphs = [None]  # Any captured graph makes the wrapper replay.
+            layer._te_cuda_graph_replay_graph = partial(_replay_attention_without_te, layer)
     for layer in (*reference, *block):
         layer.hyper_connection.register_forward_hook(_negate_owner_residual)
     # Hooks catch wrappers that bypass either adapter's module call.
@@ -241,9 +293,15 @@ def test_wrapper_matches_direct_owner(backend: str, replay: bool, training: bool
         dtype=config.params_dtype,
         device="cuda",
     )
+    # The split block's two graphed attention layers read eagerly; every other read replays.
+    replayed_reads = len(block) - 2 if attention_graph_split else len(block)
     # Eager and replay can accumulate gradients differently, so both runs use the same schedule.
-    expected = _run_block(reference, sample, replay=replay, step=_direct_owner_step)
-    actual = _run_block(block, sample, replay=replay, step=_wrapper_step)
+    expected = _run_block(
+        reference, sample, replay=replay, replayed_reads=replayed_reads, step=_direct_owner_step
+    )
+    actual = _run_block(
+        block, sample, replay=replay, replayed_reads=replayed_reads, step=_wrapper_step
+    )
     expected_calls = ["read", "write"] * len(block)
     assert adapter_calls == expected_calls, f"unexpected adapter calls {adapter_calls}"
     torch.testing.assert_close(actual._asdict(), expected._asdict(), rtol=0, atol=0)
