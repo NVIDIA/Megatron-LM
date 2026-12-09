@@ -109,6 +109,9 @@ if HAVE_TRITON:
             _store_bf16_pair(out + 4, c, mask)
             _store_bf16_pair(out + 6, d, mask)
 
+else:
+    _multimem_reduce_kernel = None
+
 
 def supports(handle, dtype: torch.dtype) -> bool:
     """Whether ``reduce_aligned`` can sum ``dtype`` over ``handle``'s group."""
