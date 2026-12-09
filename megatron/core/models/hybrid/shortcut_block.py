@@ -158,8 +158,6 @@ class ShortcutMoEBlock(MegatronModule):
         super().__init__(compute_layer.config)
 
         self.overlap_mode = overlap_a2a
-        # Holds the combine input alive across the overlapped combine (see _launch_combine).
-        self._combine_input_keepalive = None
         self.layer_number = compute_layer.layer_number
         self.attn_layer_idx = compute_layer.layer_number - 1
         self.attn_local_idx = attn_local_idx
@@ -437,21 +435,14 @@ class ShortcutMoEBlock(MegatronModule):
 
         combine_stream = self._get_a2a_overlap_stream()
         combine_stream.wait_stream(torch.cuda.current_stream())
-        # The main stream keeps computing while the combine reads ``output``. Hold a reference
-        # until _wait_combine has joined the side stream: ``output`` belongs to the main stream,
-        # so its memory can then only be reused by work that is ordered after the combine.
-        # This replaces ``output.record_stream(combine_stream)``. The mark would give the same
-        # protection, but the allocator would keep the block until the GPU has caught up with
-        # the free, long after the join made it safe, and during a CUDA graph capture until
-        # the capture ends.
-        self._combine_input_keepalive = output
+        # No ``output.record_stream(combine_stream)``: the caller keeps ``output`` referenced
+        # until _wait_combine has joined the side stream (see forward).
         with torch.cuda.stream(combine_stream):
             return self.moe_layer.mlp.combine(output)
 
     def _wait_combine(self, combined_output: torch.Tensor) -> torch.Tensor:
         """Wait for the asynchronous combine and return its output on the main stream."""
         torch.cuda.current_stream().wait_stream(self._get_a2a_overlap_stream())
-        self._combine_input_keepalive = None
         combined_output.record_stream(torch.cuda.current_stream())
         return combined_output
 
@@ -757,6 +748,13 @@ class ShortcutMoEBlock(MegatronModule):
             )
             if overlap:
                 combined_output = self._wait_combine(combined_output)
+            # The main stream kept computing while the combine read ``output`` on the side
+            # stream. ``output`` belongs to the main stream, so once the join above has run its
+            # memory can only be reused by work ordered after the combine; release it only now.
+            # A record_stream mark would protect it too, but the allocator would hold the block
+            # until the GPU caught up with the free, and during a CUDA graph capture until the
+            # capture ends.
+            del output
 
             # Ensure the combine autograd node is scheduled first before shared_experts
             set_tensor_grad_fn_sequence_sr(combined_output, torch.iinfo(torch.int).max)

@@ -2,7 +2,7 @@
 
 import gc
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -521,13 +521,8 @@ def test_shared_experts_propagates_the_layers_residual_and_mlp_state(tokens_per_
     assert mlp_state is layer_mlp_state
 
 
-def test_eager_overlap_matches_serial_output_and_gradients(monkeypatch):
-    """Schedules preserve numerics while each physical layer uses its own quant context."""
-    config = TransformerConfig(num_layers=2, hidden_size=4, num_attention_heads=1)
-    active_quant_layers = []
-
-    def assert_quant_layer(layer_number):
-        assert active_quant_layers[-1] == layer_number
+def _fake_shortcut_pair(config, assert_quant_layer):
+    """A compute layer and an MoE layer whose stages are simple, differentiable maps."""
 
     class FakeCompute(torch.nn.Module):
         def __init__(self):
@@ -601,6 +596,17 @@ def test_eager_overlap_matches_serial_output_and_gradients(monkeypatch):
             assert_quant_layer(1)
             return output_with_bias[0] + residual
 
+    return FakeCompute(), FakeMoE()
+
+
+def test_eager_overlap_matches_serial_output_and_gradients(monkeypatch):
+    """Schedules preserve numerics while each physical layer uses its own quant context."""
+    config = TransformerConfig(num_layers=2, hidden_size=4, num_attention_heads=1)
+    active_quant_layers = []
+
+    def assert_quant_layer(layer_number):
+        assert active_quant_layers[-1] == layer_number
+
     @contextmanager
     def quant_context_factory(config, layer_number):
         active_quant_layers.append(layer_number)
@@ -610,7 +616,9 @@ def test_eager_overlap_matches_serial_output_and_gradients(monkeypatch):
             active_quant_layers.pop()
 
     def run(overlap):
-        block = ShortcutMoEBlock(FakeCompute(), FakeMoE(), overlap_a2a=overlap)
+        block = ShortcutMoEBlock(
+            *_fake_shortcut_pair(config, assert_quant_layer), overlap_a2a=overlap
+        )
         monkeypatch.setattr(
             block, "_moe_router_preprocess", block.moe_layer.shortcut_route_preprocess
         )
@@ -778,7 +786,6 @@ def _overlap_block_stub(cuda_graph_impl: str):
         config=SimpleNamespace(cuda_graph_impl=cuda_graph_impl),
         overlap_mode=True,
         moe_layer=SimpleNamespace(mlp=SimpleNamespace(combine=lambda output: output * 2)),
-        _combine_input_keepalive=None,
         _get_a2a_overlap_stream=lambda: stream,
     )
     return block, stream
@@ -813,23 +820,66 @@ def test_overlap_stream_use_marks(monkeypatch, capturing):
     expert_output = torch.ones(8, device="cuda")
     combined = ShortcutMoEBlock._launch_combine(block, expert_output, async_op=True)
     assert not recorded
-    # Only the block keeps the combine input alive once the caller lets go of it.
-    expert_output_ref = weakref.ref(expert_output)
-    del expert_output
-
-    alive_at_join = []
-    wait_stream = torch.cuda.Stream.wait_stream
-
-    def checking_wait_stream(stream, other):
-        alive_at_join.append(expert_output_ref() is not None)
-        wait_stream(stream, other)
-
-    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", checking_wait_stream)
-    recorded.clear()
     assert ShortcutMoEBlock._wait_combine(block, combined) is combined
-    assert alive_at_join == [True]
-    # Joining the side stream ends the need for the reference.
-    gc.collect()
-    assert expert_output_ref() is None
     assert len(recorded) == 1 and recorded[0][0] is combined
     torch.testing.assert_close(combined, torch.full_like(combined, 2))
+
+
+def test_overlapped_combine_input_lives_until_the_join(monkeypatch):
+    """forward keeps the combine input referenced until the side stream has been joined.
+
+    The input has no record_stream mark, so dropping the reference before _wait_combine would
+    let the main stream reuse its memory while the combine still reads it."""
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda *args, **kwargs: SimpleNamespace(record=lambda stream: None)
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+    config = TransformerConfig(num_layers=2, hidden_size=4, num_attention_heads=1)
+    block = ShortcutMoEBlock(
+        *_fake_shortcut_pair(config, lambda layer_number: None), overlap_a2a=True
+    )
+    monkeypatch.setattr(block, "_moe_router_preprocess", block.moe_layer.shortcut_route_preprocess)
+    monkeypatch.setattr(block, "_moe_shared_experts", block.moe_layer.shortcut_shared_experts)
+    monkeypatch.setattr(
+        block,
+        "_launch_dispatch",
+        lambda route_input, route_probs, async_op=False: block.moe_layer.mlp.dispatch(
+            route_input, route_probs
+        ),
+    )
+    monkeypatch.setattr(
+        block,
+        "_wait_dispatch",
+        lambda dispatched_input, dispatched_probs: (dispatched_input, dispatched_probs),
+    )
+    combine_input = []
+    alive_at_join = []
+
+    def launch_combine(output, async_op=False):
+        assert async_op
+        combine_input.append(weakref.ref(output))
+        return block.moe_layer.mlp.combine(output)
+
+    def wait_combine(combined_output):
+        gc.collect()
+        alive_at_join.append(combine_input[0]() is not None)
+        return combined_output
+
+    monkeypatch.setattr(block, "_launch_combine", launch_combine)
+    monkeypatch.setattr(block, "_wait_combine", wait_combine)
+
+    # Without autograd the caller's reference is the only one to the combine input.
+    with torch.no_grad():
+        block(
+            hidden_states=torch.arange(1.0, 5.0),
+            attention_mask=None,
+            inference_context=None,
+            rotary_pos_emb=None,
+            sequence_len_offset=None,
+            packed_seq_params=None,
+            padding_mask=None,
+            quant_context_factory=lambda config, layer_number: nullcontext(),
+        )
+    assert alive_at_join == [True]
+    gc.collect()
+    assert combine_input[0]() is None

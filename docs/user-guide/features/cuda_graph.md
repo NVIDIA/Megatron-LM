@@ -218,6 +218,21 @@ This implementation does not create inference CUDA graphs. For inference, use
 - `--cuda-graph-modules` must be omitted (or left empty): per-module selection has no meaning
   when the entire iteration is captured as a single graph.
 
+### Allocator setting for graph memory
+
+Run full-iteration capture with `graph_capture_record_stream_reuse:True` in
+`PYTORCH_CUDA_ALLOC_CONF`, for example
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,graph_capture_record_stream_reuse:True`, if
+your PyTorch build supports it. During a capture the allocator cannot tell when a block marked
+with `Tensor.record_stream` is free again, and by default it holds every such block until the
+capture ends; the graph then keeps that memory. Autograd marks gradients that cross streams,
+and overlapped MoE dispatch marks its outputs, so a full-iteration capture collects many of
+them. With the setting, the allocator works out from the captured graph when they can be reused.
+
+On 8 GB300 GPUs with full-iteration graphs and paged stash, this freed 13.4 GiB that was held at
+the peak of the capture and lowered device memory per GPU from 146.7 to 131.4 GiB with MXFP8,
+and from 146.9 to 130.6 GiB with NVFP4.
+
 ### Example
 
 ```bash
