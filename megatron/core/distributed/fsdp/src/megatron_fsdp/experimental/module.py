@@ -291,8 +291,8 @@ class FsdpModule:
         order = context.execution_order
         recording = context.is_recording_execution_order
 
-        def should_prefetch() -> bool:
-            """Whether this call can prefetch using the established training trace."""
+        def should_validate_order() -> bool:
+            """Whether this forward hook has an event in the established training trace."""
             if recording:
                 return False
             # Evaluation usually runs forward only, so it needs a different execution
@@ -306,17 +306,23 @@ class FsdpModule:
             # A REGISTRATION order has no recomputation events.
             return not is_recomputing
 
-        prefetch = should_prefetch()
+        validate_order = should_validate_order()
         if recording:
             # The first iteration is training. Include recomputation so replay
             # prefetches its forward weight planes.
             order.append(event)
-        elif prefetch:
+        elif validate_order:
             order.expect(event)
 
         self.unshard(Phase.FORWARD, wait=True)
-        if prefetch:
-            self._prefetch_parameter_groups(order, self._schedule_policy.forward_prefetch_size)
+        prefetch_size = self._schedule_policy.forward_prefetch_size
+
+        def should_prefetch() -> bool:
+            return validate_order and prefetch_size != 0
+
+        if should_prefetch():
+            self._prefetch_parameter_groups(order, prefetch_size)
+        if validate_order:
             order.advance()
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
