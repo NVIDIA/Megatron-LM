@@ -66,7 +66,7 @@ _POLL_TIMEOUT_S = 30.0
 def _contiguous_block_runs(
     src_block_ids: List[int], dst_block_ids: List[int]
 ) -> List[tuple[int, int, int]]:
-    """Group block pairs into (src_start, dst_start, count) runs that are consecutive on both sides."""
+    """Group block pairs into (src_start, dst_start, count) runs consecutive on both sides."""
     runs: List[List[int]] = []
     for src_b, dst_b in zip(src_block_ids, dst_block_ids):
         src_b, dst_b = int(src_b), int(dst_b)
