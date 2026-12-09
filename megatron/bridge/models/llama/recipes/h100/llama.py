@@ -36,10 +36,9 @@ llama3_8b_pretrain_config, which is Bridge's llama3_8b_pretrain_2gpu_h100_bf16_c
 they are from-scratch mock training presets with a 32000-token NullTokenizer.
 
 Run a recipe with MLM's examples/bridge/recipes/run_recipe.py, launched with
-torch.distributed.run on the recipe's GPU count, and pass the text forward step:
+torch.distributed.run on the recipe's GPU count:
 
     --recipe megatron.bridge.models.llama.recipes.h100.llama:<recipe name>
-    --forward-step megatron.training.forward_steps.llm_step:forward_step
 
 Native configs carry no process environment. Bridge launches these recipes
 with the variables below; export them before launching.
@@ -250,6 +249,7 @@ def llama32_1b_pretrain_1gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -281,6 +281,7 @@ def llama32_3b_pretrain_1gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -316,6 +317,7 @@ def llama3_8b_pretrain_16gpu_h100_bf16_16k_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -351,6 +353,7 @@ def llama3_8b_pretrain_32gpu_h100_bf16_64k_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -386,6 +389,7 @@ def llama3_8b_pretrain_64gpu_h100_bf16_128k_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -425,6 +429,7 @@ def llama3_8b_pretrain_2gpu_h100_fp8cs_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -470,6 +475,7 @@ def llama3_70b_pretrain_32gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -487,6 +493,7 @@ def llama3_70b_pretrain_32gpu_h100_bf16_deterministic_config() -> PretrainConfig
     cfg.model.deterministic_mode = True
     cfg.model.cross_entropy_loss_fusion = False
     cfg.model.tp_comm_overlap = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -529,6 +536,7 @@ def llama3_70b_pretrain_32gpu_h100_bf16_16k_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -571,6 +579,7 @@ def llama3_70b_pretrain_256gpu_h100_bf16_64k_config() -> PretrainConfigContainer
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -603,6 +612,7 @@ def llama31_8b_pretrain_2gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -648,6 +658,7 @@ def llama31_70b_pretrain_32gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -697,6 +708,7 @@ def llama31_405b_pretrain_256gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -714,4 +726,5 @@ def llama31_405b_pretrain_256gpu_h100_bf16_deterministic_config() -> PretrainCon
     cfg.model.deterministic_mode = True
     cfg.model.cross_entropy_loss_fusion = False
     cfg.model.tp_comm_overlap = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg

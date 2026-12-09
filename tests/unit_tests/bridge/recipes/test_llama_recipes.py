@@ -142,6 +142,7 @@ def test_recipe_validates_serializes_and_finalizes(name, launch_size, tmp_path, 
     cfg = build(name, launch_size, finalize=False)
     assert isinstance(cfg.model, GPTModelConfig)
     before = deepcopy(cfg.to_dict())
+    assert before["forward_step"] == "megatron.training.forward_steps.llm_step:forward_step"
     cfg.validate()
     assert cfg.to_dict() == before
     assert getattr(llama, name)().to_dict() == before  # Every call builds fresh config sections.
@@ -318,12 +319,6 @@ def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
 
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
     run_recipe.main(
-        [
-            "--recipe",
-            f"megatron.bridge.models.llama.recipes.h100.llama:{name}",
-            "--forward-step",
-            "megatron.training.forward_steps.llm_step:forward_step",
-            "--dry-run",
-        ]
+        ["--recipe", f"megatron.bridge.models.llama.recipes.h100.llama:{name}", "--dry-run"]
     )
     assert "Recipe config (not finalized)" in capsys.readouterr().out
