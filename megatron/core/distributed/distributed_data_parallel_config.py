@@ -1,6 +1,6 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 import torch
@@ -44,14 +44,15 @@ class DistributedDataParallelConfig:
        enabled. Defaults to 1, which means DistOpt is across entire DP domain.
     """
 
-    shard_embedding_grad_allreduce: bool = False
+    shard_embedding_grad_allreduce: bool = field(default=False, kw_only=True)
     """If true, the all-reduce of tied embedding (and position-embedding) gradients across
        pipeline stages only covers the part of the gradient inside the embedding group's
        distributed-optimizer shards, instead of the whole gradient. After the DP reduce-scatter
        nothing else reads the rest of the gradient, so the optimizer sees the same values while
        the all-reduce moves about 1/DP of the bytes. Only takes effect with
        use_distributed_optimizer=True; otherwise (and when gradient reduction is forced to an
-       all-reduce) the whole gradient is reduced.
+       all-reduce) the whole gradient is reduced. Keyword-only, so that positional arguments
+       of the fields after it keep their meaning.
     """
 
     check_for_nan_in_grad: bool = False

@@ -324,6 +324,18 @@ class TestAllReduceLNGrads:
         _allreduce_word_embedding_grads([self.model], self.transformer_config, embd_group, pp_group)
 
 
+def test_shard_embedding_grad_allreduce_keeps_positional_args():
+    """The new field is keyword-only, so older positional calls keep their meaning."""
+    config = DistributedDataParallelConfig(False, False, False, False, True, 1, True)
+    assert config.use_distributed_optimizer is True
+    assert config.num_distributed_optimizer_instances == 1
+    assert config.check_for_nan_in_grad is True
+    assert config.shard_embedding_grad_allreduce is False
+    assert DistributedDataParallelConfig(
+        shard_embedding_grad_allreduce=True
+    ).shard_embedding_grad_allreduce
+
+
 class TestShardedEmbeddingGradAllReduce:
     """``shard_embedding_grad_allreduce`` gives the distributed optimizer the same embedding
     gradient as reducing the whole tied-embedding gradient across pipeline stages."""
