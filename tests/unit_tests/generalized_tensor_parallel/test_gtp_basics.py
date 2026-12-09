@@ -12,7 +12,7 @@ Test groups
 - TestGTPSharding            - wrap_module_params_gtp: shard content + padding
 - TestWrapModuleParams       - wrap_module_params_gtp: param replacement + weight_list
 - TestLinearGTP / TestLayerNormLinearGTP / TestGroupedLinearGTP - single-layer fwd/bwd
-- TestGTPPrefetchChain       - linked-list next_w/prev_w wiring
+- TestGTPPrefetchChain       - first-use order and one-ahead prefetch
 - TestGTPWgradRS             - wgrad reduce-scatter shape + multi-layer deferred path
 - TestGTPMicrobatches        - output consistency across microbatches
 - TestMXFP8LinearGTP         - Linear + MXFP8 recipe: quantized shard setup, fwd/bwd, padding
@@ -23,7 +23,7 @@ Test groups
 - TestWaitAsyncCommsFallback - inline-accumulation fallback when _wgrad_rs_handle is None
 - TestGTPDDPBucketAlignment  - GTP/regular DDP bucket ends padded for dist-opt alignment
 - TestGTPDDPGradReadyWiring  - GTP params drive DDP grad-ready via the manual hook, not autograd
-- TestGTPWeightCacheSchedulingDomain - cache reuse stays within one chain/process-group domain
+- TestGTPWeightCacheSchedulingDomain - RS buffer reuse stays within one chain/process group
 - TestGTPBufferReuse         - weight readiness and persistent eager wgrad ring reuse
 - TestGTPGraphWgradRing       - partial-CG wgrad ring ownership and RS-input correctness
 - TestGTPCountZerosExcludesPadding - real distributed optimizer: count_zeros_fp32 must not
@@ -58,7 +58,6 @@ from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
     GTPWeightCache,
     wrap_module_params_gtp,
 )
-from megatron.core.tensor_parallel.gtp_cuda_graphs import preserve_gtp_prefetch_state
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _make_gtp_linear,
     _make_gtp_remat_grouped_linear,
@@ -102,19 +101,19 @@ class TestGTPWeightCacheSchedulingDomain:
 
         first = self._make_param(group, GTPChain.UNGRAPHED.value)
         second = self._make_param(group, GTPChain.UNGRAPHED.value)
-        first_ticket = cache.reserve(first, torch.bfloat16, fwd=True)
+        first_ticket = cache.reserve(first, torch.float32)
         first_buffer = cache.get(first_ticket)
         cache.release(first_ticket)
-        second_ticket = cache.reserve(second, torch.bfloat16, fwd=True)
+        second_ticket = cache.reserve(second, torch.float32)
         assert cache.get(second_ticket) is first_buffer
         cache.release(second_ticket)
 
         graphed = self._make_param(group, GTPChain.GRAPHED.value)
-        graphed_ticket = cache.reserve(graphed, torch.bfloat16, fwd=True)
+        graphed_ticket = cache.reserve(graphed, torch.float32)
         assert cache.get(graphed_ticket) is not first_buffer
 
         other = self._make_param(other_group, GTPChain.UNGRAPHED.value)
-        other_ticket = cache.reserve(other, torch.bfloat16, fwd=True)
+        other_ticket = cache.reserve(other, torch.float32)
         assert cache.get(other_ticket) is not first_buffer
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA event test")
@@ -126,8 +125,8 @@ class TestGTPWeightCacheSchedulingDomain:
         group = _FakeGroup(size=2)
         a = self._make_param(group, GTPChain.UNGRAPHED.value)
         b = self._make_param(group, GTPChain.UNGRAPHED.value)
-        a_ticket = cache.reserve(a, torch.float32, fwd=False, reduce_scatter=True)
-        b_ticket = cache.reserve(b, torch.float32, fwd=False, reduce_scatter=True)
+        a_ticket = cache.reserve(a, torch.float32)
+        b_ticket = cache.reserve(b, torch.float32)
         a_buffer = cache.get(a_ticket)
         cache.release(a_ticket)
         assert cache.get(b_ticket) is a_buffer, "B should acquire the buffer A released"
@@ -489,7 +488,7 @@ class TestOpsGroupedLinearGTP:
 
 
 # ---------------------------------------------------------------------------
-# Prefetch chain: next_w / prev_w wiring after first forward pass
+# Prefetch chain: first-use order after the first forward pass
 # ---------------------------------------------------------------------------
 
 
@@ -505,19 +504,19 @@ def _worker_chain_wired(rank, world_size, port):
     inp = torch.randn(4, in_f, dtype=dtype, device="cuda")
     dist.broadcast(inp, src=0)
 
-    # First forward pass builds the linked list
+    # The first forward pass orders the chain
     l0(inp, is_first_microbatch=True)
     l1(inp, is_first_microbatch=True)
 
     w0, w1 = l0.weight, l1.weight
-    assert w0.next_w is w1, "w0.next_w should point to w1"
-    assert w1.prev_w is w0, "w1.prev_w should point back to w0"
-    assert w1.next_w is None
-    assert w0.prev_w is None
+    chain = gtp_module._PREFETCH_CHAINS[w0.chain_id]
+    assert chain.first_use_order["fwd"] == [w0, w1]
+    assert [w for w, _ in chain.prefetch_targets("fwd", 0, None)] == [w1]
+    assert chain.prefetch_targets("fwd", 1, None) == []
 
 
 def _worker_chain_async_prefetch(rank, world_size, port):
-    """On the second forward pass, w1 should be in DATA_READY before its forward runs."""
+    """On the second forward pass, w0's use prefetches w1."""
     torch.manual_seed(0)
     in_f, out_f = 32, 64
     dtype = torch.bfloat16
@@ -565,7 +564,7 @@ class TestGroupedExpertChainClassification:
         c2 = gtp_module._classify_param_chain(self.FC2)
         assert c1 == "GTP_remat_grouped_fc1_ungraphed", c1
         assert c2 == "GTP_remat_grouped_fc2_ungraphed", c2
-        # Separate linked-list chains so next_w links consecutive MoE layers (one-block-ahead).
+        # Separate chains, so each one's next use is the next MoE layer (one-block-ahead).
         assert c1 != c2
         # Removed from the general chain; other layer kinds are unaffected.
         assert gtp_module._classify_param_chain(self.SHARED) == "GTP_ungraphed"
@@ -643,8 +642,8 @@ class TestLatentProjectionChainClassification:
 
 class TestGroupedDoubleBuffer:
     """One-block-ahead grouped chains must double-buffer: consecutive MoE layers get distinct
-    gather buffers (else prefetching layer N+1 clobbers layer N's in-use weight). Pure cache-key
-    logic, no GPU/distributed needed."""
+    gather buffers (else prefetching layer N+1 clobbers layer N's in-use weight). Pure buffer
+    assignment, no communication."""
 
     class _Fake:
         _unsharded_shape_padded = (128, 256)
@@ -653,9 +652,10 @@ class TestGroupedDoubleBuffer:
         def __init__(self, chain_id):
             self.chain_id = chain_id
             self.group = None
+            self._weights = [self]
 
-        _double_buffer_parity = gtp_module.GTPShardedParam._double_buffer_parity
-        _get_cache_key = gtp_module.GTPShardedParam._get_cache_key
+        def _gather_dtypes(self):
+            return [torch.bfloat16]
 
     def setup_method(self, method):
         gtp_module.reset_gtp_state()
@@ -663,49 +663,35 @@ class TestGroupedDoubleBuffer:
     def teardown_method(self, method):
         gtp_module.reset_gtp_state()
 
-    def _key(self, chain_id):
-        return self._Fake(chain_id)._get_cache_key(torch.bfloat16, fwd=True, reduce_scatter=False)
+    def _buffers(self, chain_id, n):
+        chain = gtp_module._get_prefetch_chain(chain_id)
+        weights = [self._Fake(chain_id) for _ in range(n)]
+        for w in weights:
+            chain.locate(w, "fwd")
+        return [chain.buffers[(id(w), "fwd")] for w in weights]
 
-    def test_consecutive_layers_use_two_alternating_buffers(self):
-        keys = [self._key("GTP_remat_grouped_fc1_ungraphed") for _ in range(4)]
+    def test_consecutive_layers_use_two_alternating_slots(self):
+        buffers = self._buffers("GTP_remat_grouped_fc1_ungraphed", 4)
         # Consecutive layers differ (no clobber); alternating layers share; exactly two buffers.
-        assert keys[0] != keys[1]
-        assert keys[1] != keys[2]
-        assert keys[0] == keys[2]
-        assert keys[1] == keys[3]
-        assert len(set(keys)) == 2
+        assert buffers[0] is not buffers[1] and buffers[1] is not buffers[2]
+        assert buffers[0] is buffers[2] and buffers[1] is buffers[3]
 
     def test_fc1_fc2_never_share_a_buffer(self):
-        # Both can be in-flight at once on the shared IB stream; role folded into key keeps
-        # them distinct even when gathered shapes match (as in this fake).
-        assert self._key("GTP_remat_grouped_fc1_ungraphed") != self._key(
-            "GTP_remat_grouped_fc2_ungraphed"
-        )
+        # Both can be in flight at once on the shared IB stream; each chain has its own buffers.
+        fc1 = self._buffers("GTP_remat_grouped_fc1_ungraphed", 2)
+        fc2 = self._buffers("GTP_remat_grouped_fc2_ungraphed", 2)
+        assert not {id(b) for b in fc1} & {id(b) for b in fc2}
 
-    def test_non_grouped_key_includes_scheduling_domain(self):
-        assert self._key("GTP_ungraphed") == (
-            (("GTP_ungraphed", 0), "GTP_ungraphed"),
-            (128, 256),
-            torch.bfloat16,
-            0,
-            False,
-        )
-
-    def test_parity_cached_and_stable(self):
-        f = self._Fake("GTP_remat_grouped_fc1_ungraphed")
-        fwd = f._get_cache_key(torch.bfloat16, fwd=True, reduce_scatter=False)
-        bwd = f._get_cache_key(torch.bfloat16, fwd=False, reduce_scatter=False)
-        rs = f._get_cache_key(torch.bfloat16, fwd=False, reduce_scatter=True)
-        # Same parity for all of this weight's buffers (distinct from neighbours, consistent here).
-        assert f._buf_parity == 0
-        assert fwd[-1] == 0 and bwd[-1] == 0 and rs[-1] == 0
+    def test_rs_key_includes_scheduling_domain(self):
+        key = gtp_module.GTPShardedParam._rs_cache_key(self._Fake("GTP_ungraphed"), torch.float32)
+        assert key == ((("GTP_ungraphed", 0), "GTP_ungraphed"), (128, 256), torch.float32, 0)
 
 
 def _worker_same_key_neighbours_dont_share_a_buffer(rank, world_size, port):
-    """Two same-shaped weights adjacent in a plain (non-grouped) chain need two buffers.
+    """Two same-shaped weights adjacent in a plain (non-grouped) chain need two gather buffers.
 
     This is the GTP_ungraphed chain under CUDA graphs: every layer weight is captured, leaving
-    only embedding + output_layer behind — same shape, same dtype, same cache key. One-step-ahead
+    only embedding + output_layer behind — same shape, same dtype, same buffer class. One-step-ahead
     prefetch keeps both live (w0's consume issues w1's gather), so one buffer means w1's gather
     lands on the weight w0's GEMM is still reading.
     """
@@ -724,22 +710,24 @@ def _worker_same_key_neighbours_dont_share_a_buffer(rank, world_size, port):
     inp = torch.randn(4, in_f, dtype=dtype, device="cuda")
     dist.broadcast(inp, src=0)
 
-    # First pass wires the chain; the second is the one that prefetches.
+    # First pass orders the chain; the second is the one that prefetches.
     for _ in range(2):
         l0(inp, is_first_microbatch=True)
         l1(inp, is_first_microbatch=True)
 
     w0, w1 = l0.weight, l1.weight
-    assert w0.next_w is w1 and w1.prev_w is w0, "w0 and w1 must be adjacent in one chain"
-    assert w0._gather_buffer_identity(dtype) == w1._gather_buffer_identity(
-        dtype
-    ), "nothing is being tested unless both weights want the same buffer"
+    chain = gtp_module._PREFETCH_CHAINS[w0.chain_id]
+    assert chain.first_use_order["fwd"] == [w0, w1], "w0 and w1 must be adjacent in one chain"
+    assert (
+        w0._unsharded_shape_padded == w1._unsharded_shape_padded
+        and w0._gather_dtypes() == w1._gather_dtypes()
+    ), "nothing is being tested unless both weights want the same buffer class"
 
-    cache = gtp_module.get_global_GTP_cache()
-    b0, b1 = cache.get(w0._ag_ticket_fwd), cache.get(w1._ag_ticket_fwd)
+    b0 = chain.buffers[(id(w0), "fwd")].tensors[0]
+    b1 = chain.buffers[(id(w1), "fwd")].tensors[0]
     torch.cuda.synchronize()
     assert b0.data_ptr() != b1.data_ptr(), (
-        "same-key chain neighbours share one gather buffer — w1's prefetch can clobber "
+        "same-class chain neighbours share one gather buffer — w1's prefetch can clobber "
         "the weight w0's GEMM is still reading"
     )
     assert (b0 == 1).all(), "w0's gathered weight was clobbered by w1's prefetch"
@@ -748,26 +736,7 @@ def _worker_same_key_neighbours_dont_share_a_buffer(rank, world_size, port):
 
 class TestSameKeyNeighbourTiebreak:
     """A non-grouped chain buys a second buffer only where two adjacent weights would actually
-    share one — unlike the grouped chains above, which alternate unconditionally."""
-
-    _Fake = TestGroupedDoubleBuffer._Fake
-
-    def _key(self, parity=None):
-        f = self._Fake("GTP_ungraphed")
-        if parity is not None:
-            f._buf_parity = parity
-        return f._get_cache_key(torch.bfloat16, fwd=True, reduce_scatter=False)
-
-    def test_parity_zero_keeps_the_shared_buffer(self):
-        # Unset and 0 must give the same key: only the second weight of a pair pays.
-        assert (
-            self._key(0)
-            == self._key()
-            == ((("GTP_ungraphed", 0), "GTP_ungraphed"), (128, 256), torch.bfloat16, 0, False)
-        )
-
-    def test_parity_one_gets_its_own_buffer(self):
-        assert self._key(1) != self._key()
+    share one (see test_gtp_plan for the buffer assignment itself)."""
 
     def test_adjacent_same_shape_weights_get_distinct_buffers(self):
         _requires_multi_gpu(4)
@@ -937,8 +906,8 @@ def _consume(model, order, x):
 
 
 class TestGTPResidency:
-    """Each gather stamps its buffer with the weight it holds; the fence clears the stamps before
-    the optimizer changes the shards. A gather is reused only while its buffer holds it, and a
+    """Each gather records in its buffer the weight it holds; the fence forgets them before the
+    optimizer changes the shards. A gather is reused only while its buffer holds it, and a
     changed shard is never read from a stale buffer -- also in a loop that never calls the fence,
     where nothing is reused.
     """
@@ -956,27 +925,32 @@ class TestGTPResidency:
         model = nn.ModuleDict(
             {n: _make_gtp_linear(64, r, dist.group.WORLD) for n, r in rows.items()}
         )
-        for layer in model.values():
-            layer.weight._need_weight_prefetch = False
         gtp_module.classify_gtp_remat_chains(model)
         names = {id(layer.weight): name for name, layer in model.items()}
         gathers = []
-        original = GTPShardedParam._all_gather_weight
+        original = GTPShardedParam._gather_into
 
         def counted(self, *args, **kwargs):
             gathers.append(names.get(id(self)))
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(GTPShardedParam, "_all_gather_weight", counted)
+        monkeypatch.setattr(GTPShardedParam, "_gather_into", counted)
+        monkeypatch.setattr(gtp_module._PrefetchChain, "prefetch_targets", lambda self, *args: [])
+        monkeypatch.setattr(
+            gtp_module,
+            "_issue_iteration_start_gathers",
+            lambda: gtp_module._ITERATION_START_PENDING.__setitem__(0, False),
+        )
         return model, gathers
 
-    @pytest.mark.parametrize("debug", [False, True], ids=["plain", "check_param_states"])
-    def test_reused_until_overwritten_and_cleared_at_fence(self, layers, monkeypatch, debug):
+    @pytest.mark.parametrize("check", [False, True], ids=["plain", "check_param_states"])
+    def test_reused_until_overwritten_and_cleared_at_fence(self, layers, monkeypatch, check):
         model, gathers = layers
-        monkeypatch.setattr(gtp_module.GTP_CONFIG, "check_param_states", debug)
+        monkeypatch.setattr(gtp_module.GTP_CONFIG, "check_param_states", check)
         x = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16)
         _consume(model, "abc", x)
         gtp_module.wait_for_gtp_grad_reduction_on_current_stream()  # residency starts here
+        chain = gtp_module._PREFETCH_CHAINS[model["a"].weight.chain_id]
         # Iterations: recording, planned (the second fence plans), planned.
         for step in range(3):
             _consume(model, "abc", x)
@@ -985,12 +959,26 @@ class TestGTPResidency:
             _consume(model, "bac", x)
             assert gathers == ["a", "c"], gathers
             gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
-            assert not any(model[n].weight._prefetch_available(True) for n in "abc")
+            assert all(buffer.held is None for buffer in chain.buffers.values())
             with torch.no_grad():  # the optimizer step, after the fence
                 for n in "abc":
                     model[n].weight.add_(1.0 + step)
-        chain = GTPShardedParam._chain_state[model["a"].weight.chain_id]
-        assert chain["fwd"].prefetches is not None, "the second fence did not plan the recording"
+        assert chain.plan is not None, "the second fence did not plan the recording"
+
+    def test_check_param_states_catches_a_stale_gather(self, layers, monkeypatch):
+        """A shard changed without the fence (the bug the fence prevents) leaves a stale gather
+        in its buffer; with check_param_states on, the next read of it raises.
+        """
+        model, _ = layers
+        monkeypatch.setattr(gtp_module.GTP_CONFIG, "check_param_states", True)
+        x = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16)
+        _consume(model, "abc", x)
+        gtp_module.wait_for_gtp_grad_reduction_on_current_stream()  # residency starts here
+        model["b"](x)
+        with torch.no_grad():
+            model["b"].weight.add_(1.0)
+        with pytest.raises(RuntimeError, match="differs from a fresh gather"):
+            model["b"](x)
 
     def test_without_the_fence_nothing_is_reused_or_recorded(self, layers):
         """A loop that never calls the fence (inference, a bare SGD loop) re-gathers at every
@@ -1004,26 +992,24 @@ class TestGTPResidency:
                 for n in "abc":
                     model[n].weight.add_(1.0 + step)
         assert gathers.count("b") == 3, gathers
-        for chain in GTPShardedParam._chain_state.values():
-            assert chain["fwd"].consumes is None and chain["bwd"].consumes is None
+        for chain in gtp_module._PREFETCH_CHAINS.values():
+            assert chain.recorded_uses is None and chain.plan is None
 
-    @pytest.mark.parametrize("clear", ["cache", "reset"])
-    def test_cache_clear_and_reset_clear_stamps(self, layers, clear):
-        model, _ = layers
+    def test_reset_forgets_held_gathers(self, layers):
+        model, gathers = layers
         x = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16)
         _consume(model, "b", x)
         gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+        gathers.clear()
         _consume(model, "b", x)
-        assert model["b"].weight._prefetch_available(True)
-        if clear == "cache":
-            gtp_module.get_global_GTP_cache().clear()
-        else:
-            gtp_module.reset_gtp_state()
-            gtp_module.classify_gtp_remat_chains(model)  # a reset is always followed by this
-        assert not model["b"].weight._prefetch_available(True)
+        _consume(model, "b", x)
+        assert gathers == ["b"], gathers  # the second use reads the first one's gather
+        gtp_module.reset_gtp_state()
+        gtp_module.classify_gtp_remat_chains(model)  # a reset is always followed by this
         with torch.no_grad():
             model["b"].weight.add_(1.0)
         _consume(model, "b", x)
+        assert gathers == ["b", "b"], gathers
 
 
 # ---------------------------------------------------------------------------
@@ -1248,8 +1234,11 @@ def _worker_prefetch_disabled(rank, world_size, port):
         # Single forward pass: builds chain and verifies output is correct
         out = l0(inp, is_first_microbatch=True) + l1(inp, is_first_microbatch=True)
 
-        # Chain should still be wired even with prefetch disabled
-        assert l0.weight.next_w is l1.weight
+        # The chain is still ordered even with prefetch disabled
+        assert gtp_module._PREFETCH_CHAINS[l0.weight.chain_id].first_use_order["fwd"] == [
+            l0.weight,
+            l1.weight,
+        ]
         assert torch.isfinite(out).all(), "Non-finite output with prefetch disabled"
     finally:
         gtp_module.update_gtp_config(weight_prefetch=True)
@@ -1335,14 +1324,11 @@ class TestGTPGradAccumHook:
 class TestWaitAsyncCommsFallback:
     """Exercises the inline-accumulation fallback inside
     ``wait_async_comms(finalize_after_drain=True)``: when a param is in
-    ``_inflight_comm_params`` (async AG was issued) but its ``_wgrad_rs_handle``
-    is ``None`` (no async RS handle to drain), the inner
-    ``_wait_reduce_scatter`` call no-ops and the outer loop must inline the
-    accumulation itself (main_grad.add_ + ticket release + flag set).
+    ``_inflight_comm_params`` but its ``_wgrad_rs_handle`` is ``None`` (no async RS
+    handle to drain), the inner ``_wait_reduce_scatter`` call no-ops and the outer
+    loop must inline the accumulation itself (main_grad.add_ + ticket release + flag set).
 
-    Production flows rarely hit this combination — chain-interior params have
-    both async AG and async RS, and chain-head sync RS doesn't enter
-    ``_inflight_comm_params`` via bwd AG. We construct the state by hand to
+    Production flows rarely hit this combination. We construct the state by hand to
     pin down the fallback's contract.
     """
 
@@ -1358,10 +1344,8 @@ class TestWaitAsyncCommsFallback:
         p._quantizer = None
         p.is_routed_expert = False  # ⇒ self._weights property returns [self]
         p.main_grad = torch.full((8, 4), main_grad_fill, dtype=dtype, device="cuda")
-        p._prefetch_handle = None  # _wait_param_gather is no-op
         p._wgrad_rs_handle = None  # _wait_reduce_scatter is no-op → fallback fires
         p._cached_rs_stream = None
-        p.ag_event = torch.cuda.Event(external=True)
         p.rs_event = torch.cuda.Event(external=True)
         p.rs_event.record()  # so rs_event.wait() in fallback doesn't block
         p._already_finalized = already_finalized
@@ -1375,7 +1359,7 @@ class TestWaitAsyncCommsFallback:
 
         # Place a known wgrad in the cache for the fallback to read.
         cache = gtp_module.get_global_GTP_cache()
-        p._rs_ticket = cache.reserve(p, dtype, fwd=False, reduce_scatter=True)
+        p._rs_ticket = cache.reserve(p, dtype)
         cache.get(p._rs_ticket).fill_(2.0)
 
         # Save + replace _inflight_comm_params so we don't trip over leftover
@@ -1384,9 +1368,7 @@ class TestWaitAsyncCommsFallback:
         gtp_module._inflight_comm_params.clear()
         gtp_module._inflight_comm_params.add(p)
         try:
-            gtp_module.wait_async_comms(
-                chain_id=p.chain_id, skip_rs=False, finalize_after_drain=True
-            )
+            gtp_module.wait_async_comms(chain_id=p.chain_id, finalize_after_drain=True)
         finally:
             gtp_module._inflight_comm_params.clear()
             gtp_module._inflight_comm_params.update(saved)
@@ -1409,9 +1391,7 @@ class TestWaitAsyncCommsFallback:
         gtp_module._inflight_comm_params.clear()
         gtp_module._inflight_comm_params.add(p)
         try:
-            gtp_module.wait_async_comms(
-                chain_id=p.chain_id, skip_rs=False, finalize_after_drain=True
-            )
+            gtp_module.wait_async_comms(chain_id=p.chain_id, finalize_after_drain=True)
         finally:
             gtp_module._inflight_comm_params.clear()
             gtp_module._inflight_comm_params.update(saved)
@@ -1423,14 +1403,13 @@ class TestWaitAsyncCommsFallback:
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_fallback_skipped_for_pure_ag_param(self):
-        """Regression: cross-graph fwd-AG prefetch in flight + finalize_after_drain=True.
+        """Regression: a param drained only for its all-gathers + finalize_after_drain=True.
 
-        A param can be in _inflight_comm_params because of an outstanding async
-        all-gather (e.g. a cross-graph forward prefetch reaching the
-        bwd→optimizer boundary).  No reduce-scatter was ever issued for that
-        param, so _rs_ticket is None on every weight.  Previously the fallback
-        called cache.get(None) and crashed with KeyError; the guard now skips
-        the inline accumulation entirely when no weight has an RS ticket.
+        A capture tracks a param for its all-gathers too (e.g. a cross-graph forward
+        prefetch). No reduce-scatter was ever issued for that param, so _rs_ticket is
+        None on every weight.  Previously the fallback called cache.get(None) and crashed
+        with KeyError; the guard now skips the inline accumulation entirely when no
+        weight has an RS ticket.
         """
         p = self._make_inflight_param(main_grad_fill=7.0)
         # Critical: simulates a pure-AG prefetch — no RS ever issued, ticket is None.
@@ -1441,9 +1420,7 @@ class TestWaitAsyncCommsFallback:
         gtp_module._inflight_comm_params.add(p)
         try:
             # Must NOT raise KeyError(None) from cache.get(None).
-            gtp_module.wait_async_comms(
-                chain_id=p.chain_id, skip_rs=False, finalize_after_drain=True
-            )
+            gtp_module.wait_async_comms(chain_id=p.chain_id, finalize_after_drain=True)
         finally:
             gtp_module._inflight_comm_params.clear()
             gtp_module._inflight_comm_params.update(saved)
@@ -1693,34 +1670,25 @@ class TestGTPBufferReuse:
     def test_peek_returns_ready_current_data(
         self, monkeypatch, four_rank_gtp_group, fwd, readiness
     ):
-        """Every readiness path exposes current bytes before consume, with exactly one gather.
-
-        Two same-key cache buffers prevent a key-only lookup from identifying the actual AG output.
-        The first consume can replace its ticket; subsequent peeks must follow the actual gather.
-        """
-        check_states = True
-        cache = gtp_module.GTPWeightCache()
-        monkeypatch.setattr(gtp_module, "_GTP_CACHE", cache)
-        monkeypatch.setattr(gtp_module, "_GTP_GROUPED_BUF_PARITY_COUNTER", {})
-        monkeypatch.setattr(gtp_module.GTP_CONFIG, "check_param_states", check_states)
+        """Every readiness path exposes current bytes before consume, with exactly one gather,
+        and the consume hands out the storage the peek returned."""
         monkeypatch.setattr(gtp_module.GTP_CONFIG, "weight_prefetch", True)
         p = GTPShardedParam(torch.zeros(8, 16, dtype=torch.bfloat16, device="cuda"))
         p.group = four_rank_gtp_group
         p.chain_id = "GTP_remat_grouped_fc1_ungraphed"
-        held = [cache.reserve(p, p.dtype, fwd=fwd) for _ in range(2)]
-        buffers = [cache.get(ticket) for ticket in held]
-        for ticket in held:
-            cache.release(ticket)
-        assert buffers[0].data_ptr() != buffers[1].data_ptr()
+        kind = "fwd" if fwd else "bwd"
+        chain = gtp_module._get_prefetch_chain(p.chain_id)
+        chain.locate(p, kind)
+        buffer = chain.buffers[(id(p), kind)]
 
         calls = []
-        gather = p._all_gather_weight
+        gather = p._gather_into
 
         def counted_gather(*args, **kwargs):
-            calls.append(kwargs["fwd"])
+            calls.append(kwargs["prefetch"])
             return gather(*args, **kwargs)
 
-        monkeypatch.setattr(p, "_all_gather_weight", counted_gather)
+        monkeypatch.setattr(p, "_gather_into", counted_gather)
         peek = p.peek_group_for_forward if fwd else p.peek_group_for_backward
         consume = p.materialize_group_for_forward if fwd else p.materialize_group_for_backward
         pointers = []
@@ -1731,26 +1699,14 @@ class TestGTPBufferReuse:
             full = torch.cat(shards, dim=0)
             expected = full[: full.shape[0] - p.pad_length] if p.pad_length else full
             if readiness != "missing":
-                _, p._prefetch_handle = p._all_gather_weight(async_op=True, fwd=fwd)
-                assert p._prefetch_handle is not None
-                if check_states:
-                    assert p.state == gtp_module.GTPWeightState.ASYNC_WAIT
+                p._gather_into(buffer, kind, prefetch=True)  # a predecessor's prefetch
             if readiness == "ready":
-                # An external drain (or another peek) has finished the gather's host-side work.
-                p._wait_param_gather()
-                p._already_ag_drained = True
-            initialized, previous, following = p.prefetch_initialized, p.prev_w, p.next_w
+                torch.cuda.current_stream().wait_event(buffer.ready)
+                torch.cuda.synchronize()
             peeked = peek()
             # Read immediately: a later consume must not supply the missing completion wait.
             torch.testing.assert_close(peeked, expected, rtol=0, atol=0)
-            assert p._prefetch_handle is None and p._already_ag_drained
-            if check_states:
-                assert p.state == gtp_module.GTPWeightState.DATA_READY
-            assert (p.prefetch_initialized, p.prev_w, p.next_w) == (
-                initialized,
-                previous,
-                following,
-            )
+            assert chain.positions == {(id(p), kind): 0}, "a peek must not use the weight"
             # A second peek on a different stream still observes completion and issues no gather.
             with torch.cuda.stream(torch.cuda.Stream()):
                 again = peek()
@@ -1759,13 +1715,9 @@ class TestGTPBufferReuse:
             gathered = consume()
             assert gathered.data_ptr() == peeked.data_ptr()
             torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
-            assert len(calls) == step + 1
-            assert p._prefetch_handle is None
-            assert not getattr(p, "_already_ag_drained", False)
+            assert calls == [True] * (step + 1), "exactly one (asynchronous) gather per step"
             pointers.append(peeked.data_ptr())
-        assert (
-            pointers[1] == pointers[2]
-        ), "the established deterministic schedule must reuse storage"
+        assert len(set(pointers)) == 1, "a weight's gathered storage must never move"
 
     @pytest.mark.parametrize("eager_first", [True, False], ids=["eager-first", "graph-first"])
     def test_eager_wgrad_preserves_graph_rings(self, monkeypatch, four_rank_gtp_group, eager_first):
@@ -1788,12 +1740,13 @@ class TestGTPBufferReuse:
         frozen = gtp_module.GTPShardedParam(torch.zeros_like(eager), requires_grad=False)
         frozen.group = eager.group
         frozen.chain_id = eager.chain_id
-        for previous, current in zip(graphed, graphed[1:]):
-            previous.next_w, current.prev_w = current, previous
         monkeypatch.setattr(gtp_module, "_GTP_PARAMS", [*weights, frozen])
 
         old_slots = []
         for _ in range(2):
+            # Forward order: graphed[0] heads the chain (a synchronous reduction, no ring).
+            for weight in graphed:
+                gtp_module._get_prefetch_chain(weight.chain_id).locate(weight, "fwd")
             if eager_first:
                 eager_view = eager.get_wgrad_tensor(persistent=True)
             gtp_module.initialize_graph_wgrad_rings()
@@ -1840,7 +1793,6 @@ class TestGTPBufferReuse:
         group = four_rank_gtp_group
         rank = dist.get_rank(group)
         monkeypatch.setattr(gtp_eager_wgrad, "_EAGER_WGRAD_RINGS", {})
-        monkeypatch.setattr(gtp_module, "_GTP_GROUPED_BUF_PARITY_COUNTER", {})
         monkeypatch.setattr(gtp_module.GTP_CONFIG, "eager_wgrad_ring_size", ring_size)
         monkeypatch.setattr(gtp_module.GTP_CONFIG, "async_reduction", async_reduction)
         monkeypatch.setattr(gtp_module.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", False)
@@ -1863,7 +1815,6 @@ class TestGTPBufferReuse:
                     weight.is_routed_expert = True
                     weight._debug_name = f"layers.{layer}.{role}.weight{expert}"
                     weight.main_grad = torch.full_like(weight, 0.5)
-                    weight._double_buffer_parity()  # Normally assigned by the forward gathers.
                     expected[id(weight)] = weight.main_grad.clone()
                     completions[id(weight)] = 0
 
@@ -1874,9 +1825,10 @@ class TestGTPBufferReuse:
                 weights[0].weight_list = weights
                 roles.append(weights)
             layers.append(roles)
-        for previous, current in zip(layers, layers[1:]):
-            for prev_weights, weights in zip(previous, current):
-                prev_weights[0].next_w, weights[0].prev_w = weights[0], prev_weights[0]
+        # Forward order (normally from the forward uses): layer 0 heads each role's chain.
+        for layer in layers:
+            for weights in layer:
+                gtp_module._get_prefetch_chain(weights[0].chain_id).locate(weights[0], "fwd")
         monkeypatch.setattr(
             gtp_module,
             "_GTP_PARAMS",
@@ -1956,9 +1908,10 @@ class TestGTPGraphWgradRing:
             weight.chain_id = GTPChain.GRAPHED.value
             weight.pad_length = 2
             weight.main_grad = torch.empty_like(weight)
-        for previous, current in zip(weights, weights[1:]):
-            previous.next_w = current
-            current.prev_w = previous
+        # Forward order: weights[0] heads the chain (a synchronous reduction, no ring).
+        chain = gtp_module._get_prefetch_chain(GTPChain.GRAPHED.value)
+        for weight in weights:
+            chain.locate(weight, "fwd")
         return weights
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA event test")
@@ -2014,8 +1967,6 @@ class TestGTPGraphWgradRing:
                 self.main_grad = torch.empty(3, 4, device=self.device)
                 self._unsharded_shape = (4, 4)
                 self._unsharded_shape_padded = (6, 4)
-                self.prev_w = None
-                self.next_w = None
                 self._weights = [self]
 
         monkeypatch.setattr(gtp_module, "_FULL_ITERATION", False)
@@ -2026,8 +1977,8 @@ class TestGTPGraphWgradRing:
         group = _FakeGroup(size=2)
         first = NativeFP8StyleParam(group)
         second = NativeFP8StyleParam(group)
-        first.next_w = second
-        second.prev_w = first
+        chain = gtp_module._get_prefetch_chain(GTPChain.GRAPHED.value)
+        chain.positions[(id(first), "fwd")], chain.positions[(id(second), "fwd")] = 0, 1
         monkeypatch.setattr(gtp_module, "_GTP_PARAMS", [first, second])
 
         gtp_module.initialize_graph_wgrad_rings()
@@ -2140,10 +2091,6 @@ class TestGTPCaptureParamReadiness:
             def __init__(self):
                 self.chain_id = GTPChain.GRAPHED.value
                 self._grad_accum_hook = lambda: hook_calls.append(self)
-                self.rs_states = []
-
-            def _set_rs_state(self, state):
-                self.rs_states.append(state)
 
         param = Param()
 
@@ -2157,7 +2104,6 @@ class TestGTPCaptureParamReadiness:
 
         assert capture.finalized_params == [param, param]
         assert hook_calls == [param, param, param]
-        assert param.rs_states == [gtp_module.GTPWeightState.NONE] * 4
 
     def test_finalize_hook_plan_groups_streams_and_preserves_occurrences(self, monkeypatch):
         dense_group = object()
@@ -2209,7 +2155,7 @@ class TestGTPCaptureParamReadiness:
 
         with gtp_cuda_graphs.track_gtp_capture_comms() as capture:
             with pytest.raises(StopAfterReadiness):
-                GTPShardedParam._all_gather_weight(param, async_op=False, fwd=True)
+                GTPShardedParam._gather_into(param, None, "fwd", prefetch=False)
 
         assert readiness_calls == [(first, second)]
         assert capture.params_to_ensure_ready == [first, second]
@@ -2224,138 +2170,46 @@ class TestGTPCaptureParamReadiness:
 
         assert capture.params_to_ensure_ready == [first, second]
 
-    def test_warmup_preserves_cross_graph_prefetch_state(self):
-        class FakeParam:
-            is_gtp_weight_remat = True
-            _prefetch_handle = None
-            _recompute_prefetch_handle = None
+    @pytest.mark.parametrize("graphed", [False, True], ids=["eager", "graphed"])
+    def test_only_a_predecessors_prefetch_is_read_before_the_fence(self, monkeypatch, graphed):
+        """A capture bakes in whether a use gathers. A graphed chain's head is prefetched only
+        by a warmup pass or a peek, never by a use the capture replays, so it always gathers."""
+        from types import SimpleNamespace
 
-            def __init__(self, already_drained, recompute_already_drained):
-                self._already_ag_drained = already_drained
-                self._recompute_already_drained = recompute_already_drained
+        monkeypatch.setattr(gtp_module.GTP_CONFIG, "weight_prefetch", True)
+        param, other = object(), object()
+        chain = SimpleNamespace(graphed=graphed, reuses_held_gathers=False)
+        buffer = SimpleNamespace(held=gtp_module._HeldGather(param, "fwd", True))
+        can_read = lambda *args: GTPShardedParam._can_read(
+            param, chain, buffer, *args
+        )  # noqa: E731
+        assert can_read("fwd", 1)
+        assert can_read("fwd", 0) == (not graphed)
+        assert not can_read("bwd", 1)  # a prefetch serves its own kind only
+        buffer.held = gtp_module._HeldGather(param, "fwd", False)  # read already
+        assert not can_read("fwd", 1)
+        buffer.held = gtp_module._HeldGather(other, "fwd", True)
+        assert not can_read("fwd", 1)
 
-        incoming = FakeParam(already_drained=True, recompute_already_drained=True)
-        ordinary = FakeParam(already_drained=False, recompute_already_drained=False)
+    def test_graphed_prefetch_always_gathers(self):
+        """Every capture must contain the prefetches it hands on, even when warmup left the
+        target buffer holding the weight; only eager chains past the fence skip held gathers."""
+        from types import SimpleNamespace
 
-        observed = []
-        for _ in range(2):
-            with preserve_gtp_prefetch_state(iter((incoming, ordinary))):
-                observed.append((incoming._already_ag_drained, incoming._recompute_already_drained))
-                # Each warmup consumes the incoming handoff and creates outgoing readiness.
-                incoming._already_ag_drained = False
-                incoming._recompute_already_drained = False
-                ordinary._already_ag_drained = True
-                ordinary._recompute_already_drained = True
-
-        assert observed == [(True, True), (True, True)]
-        assert incoming._already_ag_drained is True
-        assert incoming._recompute_already_drained is True
-        assert ordinary._already_ag_drained is False
-        assert ordinary._recompute_already_drained is False
-        assert incoming._prefetch_handle is None
-
-    def test_drained_cross_graph_prefetch_still_waits_on_ag_event(self, monkeypatch):
-        class ExpectedEventWait(Exception):
-            pass
-
-        calls = []
-
-        class FakeEvent:
-            def wait(self):
-                calls.append("event_wait")
-                raise ExpectedEventWait
-
-        param = type(
-            "Param",
-            (),
-            {
-                "_already_ag_drained": True,
-                "_weights": (),
-                "ag_event": FakeEvent(),
-                "_wait_param_gather": lambda self: calls.append("handle_wait"),
-            },
-        )()
-        monkeypatch.setattr(gtp_module.GTP_CONFIG, "check_param_states", False)
-
-        with pytest.raises(ExpectedEventWait):
-            GTPShardedParam._get_prefetched_weight(param, fwd=True)
-
-        assert calls == ["event_wait"]
-        assert param._already_ag_drained is False
-
-    def test_drained_recompute_prefetch_still_waits_on_ag_event(self):
-        class ExpectedEventWait(Exception):
-            pass
-
-        calls = []
-
-        class FakeEvent:
-            def wait(self):
-                calls.append("event_wait")
-                raise ExpectedEventWait
-
-        param = type(
-            "Param",
-            (),
-            {
-                "_recompute_already_drained": True,
-                "_weights": (),
-                "_recompute_ag_event": FakeEvent(),
-                "_wait_recompute_param_gather": lambda self: calls.append("handle_wait"),
-            },
-        )()
-
-        with pytest.raises(ExpectedEventWait):
-            GTPShardedParam._get_recompute_prefetched_weight(param)
-
-        assert calls == ["event_wait"]
-        assert param._recompute_already_drained is False
-
-    def test_warmup_exception_is_not_masked_by_leaked_handle(self):
-        class WarmupError(Exception):
-            pass
-
-        param = type(
-            "Param",
-            (),
-            {
-                "is_gtp_weight_remat": True,
-                "_already_ag_drained": True,
-                "_recompute_already_drained": True,
-                "_prefetch_handle": None,
-                "_recompute_prefetch_handle": None,
-            },
-        )()
-
-        with pytest.raises(WarmupError):
-            with preserve_gtp_prefetch_state((param,)):
-                param._already_ag_drained = False
-                param._prefetch_handle = object()
-                raise WarmupError
-
-        assert param._already_ag_drained is True
-        assert param._recompute_already_drained is True
-
-    def test_successful_warmup_rejects_leaked_handle_after_restoring_state(self):
-        param = type(
-            "Param",
-            (),
-            {
-                "is_gtp_weight_remat": True,
-                "_already_ag_drained": True,
-                "_recompute_already_drained": False,
-                "_prefetch_handle": None,
-                "_recompute_prefetch_handle": None,
-            },
-        )()
-
-        with pytest.raises(RuntimeError, match="undrained AG work"):
-            with preserve_gtp_prefetch_state((param,)):
-                param._already_ag_drained = False
-                param._prefetch_handle = object()
-
-        assert param._already_ag_drained is True
-        assert param._recompute_already_drained is False
+        gathers = []
+        param = SimpleNamespace(
+            _gather_into=lambda buffer, kind, prefetch, nvtx_label=None: gathers.append(kind)
+        )
+        buffer = SimpleNamespace(held=gtp_module._HeldGather(param, "fwd", True))
+        chain = SimpleNamespace(locate=lambda *_: (0, buffer), reuses_held_gathers=False)
+        GTPShardedParam._prefetch(param, chain, "fwd")
+        assert gathers == ["fwd"]
+        GTPShardedParam._prefetch(
+            param, chain, "fwd", consumer_buffer=buffer
+        )  # its read is pending
+        chain.reuses_held_gathers = True
+        GTPShardedParam._prefetch(param, chain, "fwd")  # eager: the buffer already holds it
+        assert gathers == ["fwd"]
 
     def test_capture_comm_selection_keeps_chain_and_ownership_scoped(self):
         state = gtp_cuda_graphs.GTPCaptureCommState()
@@ -2536,7 +2390,7 @@ def _worker_count_zeros_excludes_gtp_padding(rank, world_size, port):
         )
     finally:
         ps.destroy_model_parallel()
-        GTPShardedParam._chain_state.clear()
+        gtp_module._PREFETCH_CHAINS.clear()
 
 
 class TestGTPCountZerosExcludesPadding:
@@ -2616,7 +2470,7 @@ def _worker_bias_is_replicated(rank, world_size, port, gtp_remat_size):
         )
     finally:
         ps.destroy_model_parallel()
-        GTPShardedParam._chain_state.clear()
+        gtp_module._PREFETCH_CHAINS.clear()
 
 
 class TestGTPReplicatedBias:

@@ -258,8 +258,8 @@ def test_grouped_full_iteration_replay(expert_group, monkeypatch, mxfp8, registe
                 gtp._chain_is_grouped(p.chain_id) and gtp._chain_is_graphed(p.chain_id)
                 for p in leaders
             )
-            for previous, current in zip(leaders, leaders[1:]):
-                assert previous.next_w is current and current.prev_w is previous
+            order = gtp._PREFETCH_CHAINS[leaders[0].chain_id].first_use_order
+            assert order["fwd"] == leaders and order["bwd"] == leaders[::-1]
         if mxfp8:
             assert all(
                 b.mlp.experts._with_fused_impl and b.mlp.experts._fused_ops is not None
@@ -376,7 +376,10 @@ def test_consumer_does_not_wait_for_later_gather(expert_group, captured, grouped
     gtp.set_cuda_graph_modules([], cuda_graph_impl="full_iteration" if captured else "none")
     gtp.classify_gtp_chains(torch.nn.Sequential(model))
     param = model.mlp.experts.linear_fc2.weight0 if grouped else model.weight
-    event = param._recompute_ag_event if recompute else param.ag_event
+    kind = "recompute" if recompute else "fwd"
+    chain = gtp._get_prefetch_chain(param.chain_id)
+    chain.locate(param, kind)
+    buffer = chain.buffers[(id(param), kind)]
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     ready = torch.cuda.Event(enable_timing=True, external=True)
@@ -384,25 +387,17 @@ def test_consumer_does_not_wait_for_later_gather(expert_group, captured, grouped
     ag_stream = gtp.get_ag_stream(param.chain_id, group)
 
     def run():
-        _, handle = param._all_gather_weight(async_op=True, fwd=True, recompute=recompute)
-        if recompute:
-            param._recompute_prefetch_handle = handle
-        else:
-            param._prefetch_handle = handle
+        param._gather_into(buffer, kind, prefetch=True)
         with torch.cuda.stream(ag_stream):
             # Stand in for unrelated work queued after this gather on the AG stream.
             torch.cuda._sleep(100_000_000)
             tail.record()
-        if recompute:
-            param._wait_recompute_param_gather()
-        else:
-            param._wait_param_gather()
-        event.wait()
+        buffer.ready.wait()
         ready.record()
         torch.cuda.current_stream().wait_stream(ag_stream)
 
     with torch.cuda.stream(stream):
-        param._all_gather_weight(async_op=False, fwd=True, recompute=recompute)
+        param._gather_into(buffer, kind, prefetch=False)
     torch.cuda.synchronize()
     if captured:
         graph = torch.cuda.CUDAGraph()
@@ -445,18 +440,14 @@ def test_sync_fallback_records_completion(expert_group, monkeypatch, recompute, 
         return result, None
 
     monkeypatch.setattr(gtp, "gather_along_first_dim", synchronous_fallback)
-    result, handle = param._all_gather_weight(async_op=True, fwd=True, recompute=recompute)
+    kind = "recompute" if recompute else "fwd"
+    chain = gtp._get_prefetch_chain(param.chain_id)
+    chain.locate(param, kind)
+    buffer = chain.buffers[(id(param), kind)]
+    param._gather_into(buffer, kind, prefetch=True)
     assert calls == [True]  # Dense and single-expert weights use the non-coalesced path.
-    assert handle.handle is None
-    if recompute:
-        param._recompute_prefetch_handle = handle
-        param._wait_recompute_param_gather()
-        event = param._recompute_ag_event
-    else:
-        param._prefetch_handle = handle
-        param._wait_param_gather()
-        event = param.ag_event
-    event.wait()
+    buffer.ready.wait()
     torch.cuda.synchronize()
-    assert event.query()
+    assert buffer.ready.query()
+    result = param._gathered_view(buffer)
     assert (result[0] if grouped else result).shape == (128, 128)

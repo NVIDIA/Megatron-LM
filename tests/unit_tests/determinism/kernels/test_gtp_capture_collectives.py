@@ -22,7 +22,6 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
     monkeypatch.setattr(gtp, "_FULL_ITERATION", full_iteration)
     monkeypatch.setattr(gtp, "_AG_STREAMS", {})
     monkeypatch.setattr(gtp, "_RS_STREAMS", {})
-    monkeypatch.setattr(gtp.GTP_CONFIG, "check_param_states", False)
     monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", False)
     monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", False)
     model = torch.nn.Module()
@@ -37,6 +36,7 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
     monkeypatch.setattr(gtp, "_FULL_ITERATION", full_iteration)
     params = list(model.parameters())
     leader = params[0]
+    buffer = gtp._GatherBuffer()  # one gather buffer, reused by every use below
     assert all((param.pad_length > 0) == padded for param in params)
     for param in params:
         param.main_grad = torch.zeros_like(param)
@@ -84,15 +84,14 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
         for param in params:
             param.main_grad.zero_()
         results = []
-        # Repeat the same weights to exercise ticket reuse and side-stream handoffs.
+        # Repeat the same weights to exercise buffer reuse and side-stream handoffs.
         for use in range(3):
             with torch.no_grad():
                 for index, param in enumerate(params):
                     param.fill_(group.rank() + 8 * index + use).add_(offset)
-            gathered, handle = leader._all_gather_weight(async_op=True, fwd=True)
-            handle.wait()
-            torch.cuda.current_stream().wait_event(leader.ag_event)
-            tensors = gathered if grouped else [gathered]
+            leader._gather_into(buffer, "fwd", prefetch=True)
+            torch.cuda.current_stream().wait_event(buffer.ready)
+            tensors = buffer.tensors  # the padded gather outputs
             results.extend(tensor.clone() for tensor in tensors)
             packed = torch.empty((len(params), *shape), device="cuda", dtype=torch.bfloat16)
             for index in range(len(params)):

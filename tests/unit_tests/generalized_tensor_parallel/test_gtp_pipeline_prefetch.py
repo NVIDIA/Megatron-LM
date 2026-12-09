@@ -34,10 +34,10 @@ def test_backward_gather_preserves_other_chunk_forward(dtype, grouped):
         for weight in layer.parameters():
             weight.data.fill_(3 + 3 * index)
 
-    forward, _ = anchors[0]._all_gather_weight(async_op=False, fwd=True)
+    forward = anchors[0].all_gather_and_prefetch()
     # Two other chunks also exercise reuse of both grouped double buffers.
     for anchor in anchors[1:]:
-        anchor._all_gather_weight(async_op=False, fwd=False)
+        anchor.all_gather_and_prefetch_bwd()
 
     tensors = forward if grouped else [forward]
     for tensor in tensors:
