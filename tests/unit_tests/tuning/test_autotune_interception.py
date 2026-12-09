@@ -66,7 +66,7 @@ def make_out_of_resources_tuner():
     """
 
     class Kernel:
-        def __init__(self):
+        def __init__(self) -> None:
             self.fn = lambda *args, **kwargs: None
             self.fn.__module__ = "mamba_ssm.ops.triton.test"
             self.fn.__name__ = "oor_kernel"
