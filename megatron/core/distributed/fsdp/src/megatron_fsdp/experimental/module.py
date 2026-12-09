@@ -289,21 +289,29 @@ class FsdpModule:
         module = cast(nn.Module, self)
         event = ExecutionEvent(module, ExecutionEvent.Kind.PRE_FORWARD)
         order = context.execution_order
-        lookahead = None
-        if context.is_recording_execution_order:
-            order.append(event)
+        recording = context.is_recording_execution_order
         # Evaluation needs a forward-only trace. Registration order does not
         # include checkpoint recomputation.
-        elif module.training and (
-            not is_recomputing or context.prefetch_order is PrefetchOrder.RECORDED
-        ):
+        follows_training_order = (
+            not recording
+            and module.training
+            and (not is_recomputing or context.prefetch_order is PrefetchOrder.RECORDED)
+        )
+        if recording:
+            order.append(event)
+        elif follows_training_order:
             order.expect(event)
-            lookahead = order
+
+        prefetch_size = self._schedule_policy.forward_prefetch_size
+
+        def should_prefetch() -> bool:
+            return follows_training_order and prefetch_size != 0
 
         self.unshard(Phase.FORWARD, wait=True)
-        if lookahead is not None:
-            self._prefetch_parameter_groups(lookahead, self._schedule_policy.forward_prefetch_size)
-            lookahead.advance()
+        if should_prefetch():
+            self._prefetch_parameter_groups(order, prefetch_size)
+        if follows_training_order:
+            order.advance()
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
         """Enqueue this module's all-gather and optionally make compute wait for it.
