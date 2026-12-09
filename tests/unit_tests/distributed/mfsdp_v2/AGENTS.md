@@ -26,8 +26,6 @@
   real system, such as launching a sleep kernel on the stream, instead of
   replacing a function. Use one only when there is no observable alternative, and
   keep it narrow.
-- Prefer an end-to-end comparison (sharded vs. baseline losses over a few
-  steps) over many narrow assertions about intermediate state.
 
 ## Keep tests DAMP, not DRY
 
