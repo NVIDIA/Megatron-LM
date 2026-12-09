@@ -176,23 +176,26 @@ def get_batch_from_iterator(
     return batch
 
 
-_MICROBATCH_COUNTERS: dict[str, dict[str, int | None]] = {
-    "train": {"step": None, "index": 0},
-    "eval": {"step": None, "index": 0},
+_MICROBATCH_COUNTERS: dict[str, dict[str, Any]] = {
+    "train": {"step": None, "run": None, "index": 0},
+    "eval": {"step": None, "run": None, "index": 0},
 }
 
 
-def next_microbatch_index(mode: str, step: int) -> int:
-    """Return this phase's microbatch index, restarting whenever the step changes.
+def next_microbatch_index(mode: str, step: int, run: Any = None) -> int:
+    """Return this phase's microbatch index, restarting whenever the step or the run changes.
 
     Train and eval keep separate counters, so a validation pass inside step ``N`` does not shift
-    the noise that training step ``N`` draws, and a resumed run draws the same noise.
+    the noise that training step ``N`` draws, and a resumed run draws the same noise. ``run``
+    tells apart runs of one step: the rerun state machine replays a step in place, and the replay
+    must draw the corruption and self-conditioning of the initial run.
     """
     if mode not in _MICROBATCH_COUNTERS:
         raise ValueError(f"mode must be 'train' or 'eval', got {mode!r}")
     counter = _MICROBATCH_COUNTERS[mode]
-    if counter["step"] != step:
+    if (counter["step"], counter["run"]) != (step, run):
         counter["step"] = step
+        counter["run"] = run
         counter["index"] = 0
     index = int(counter["index"])
     counter["index"] = index + 1
@@ -234,7 +237,9 @@ def _noise_generators(model: Any, pg_collection: Any) -> tuple[torch.Generator, 
     mode = "train" if getattr(model, "training", True) else "eval"
     train_state = get_train_state()
     step = int(getattr(train_state, "iteration", 0) or 0)
-    microbatch = next_microbatch_index(mode, step)
+    # The initial run of a step and its in-place re-run are distinct states of the rerun state
+    # machine, so the re-run counts its microbatches from 0 again.
+    microbatch = next_microbatch_index(mode, step, get_rerun_state_machine().state)
     seed = int(cfg.rng.seed)
     initialized = torch.distributed.is_initialized()
     dp_rank = torch.distributed.get_rank(pg_collection.dp) if initialized else 0

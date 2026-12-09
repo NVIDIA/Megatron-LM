@@ -293,6 +293,85 @@ def test_build_uses_processor_and_explicit_splits(monkeypatch, tmp_path):
     assert [len(dataset) for dataset in (train, valid, test)] == [1, 1, 1]
 
 
+def _built_splits(monkeypatch, tmp_path, num_samples):
+    import transformers
+
+    paths = [tmp_path / name for name in ("train.jsonl", "valid.jsonl", "test.jsonl")]
+    for path in paths:
+        _write_rows(path, [_row("10")])  # one block per split
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda path: _Processor())
+    config = DiffusionGemmaDataConfig(
+        train_path=str(paths[0]),
+        validation_path=str(paths[1]),
+        test_path=str(paths[2]),
+        hf_processor_path="processor",
+        canvas_length=8,
+    )
+    return config.build(num_samples)
+
+
+@pytest.mark.parametrize("data_sharding", [True, False])
+def test_short_split_repeats_up_to_the_requested_samples_for_the_cyclic_sampler(
+    monkeypatch, tmp_path, data_sharding
+):
+    from megatron.training.datasets.data_samplers import MegatronPretrainingRandomSampler
+
+    # One block against eight data-parallel ranks: below one global microbatch.
+    train, valid, _ = _built_splits(monkeypatch, tmp_path, (16, None, 8))
+    sampler = MegatronPretrainingRandomSampler(
+        train,
+        total_samples=len(train),
+        consumed_samples=0,
+        micro_batch_size=1,
+        data_parallel_rank=3,
+        data_parallel_size=8,
+        data_sharding=data_sharding,
+    )
+    batches = list(sampler)
+    assert len(batches) == 2  # 16 samples over 8 ranks
+    assert all(train[index]["canvas_ids"][:2].tolist() == [10, 99] for (index,) in batches)
+    assert (len(train), len(valid)) == (16, 1)  # full validation (None) reads the split as is
+
+
+def test_splits_are_marked_so_evaluation_uses_its_micro_batch_size(monkeypatch, tmp_path):
+    from megatron.core.datasets.utils import Split
+    from megatron.training.datasets import data_samplers
+
+    train, valid, test = _built_splits(monkeypatch, tmp_path, (8, 8, 8))
+    assert (train.split, valid.split, test.split) == (Split.train, Split.valid, Split.test)
+    mock_train, mock_valid, _ = DiffusionGemmaDataConfig().build((1, 1, 0))
+    assert (mock_train.split, mock_valid.split) == (Split.train, Split.valid)
+
+    cfg = SimpleNamespace(
+        data=SimpleNamespace(
+            dataloader=SimpleNamespace(
+                dataloader_type="cyclic",
+                data_sharding=True,
+                num_workers=0,
+                pin_memory=False,
+                persistent_workers=False,
+            ),
+            yields_unpacked_samples=lambda: False,
+        ),
+        model=SimpleNamespace(
+            transformer=SimpleNamespace(
+                dynamic_context_parallel=False, sequence_packing_scheduler=None
+            )
+        ),
+        train=SimpleNamespace(micro_batch_size=1),
+        # A size the loader can only have taken from the evaluation setting.
+        validation=SimpleNamespace(eval_micro_batch_size=2, full_validation=False),
+    )
+    monkeypatch.setattr(data_samplers, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(data_samplers.mpu, "get_data_parallel_rank", lambda: 0)
+    monkeypatch.setattr(data_samplers.mpu, "get_data_parallel_world_size", lambda: 1)
+    sizes = [
+        data_samplers.build_pretraining_data_loader(dataset, 0).batch_sampler.micro_batch_size
+        for dataset in (train, valid, test)
+    ]
+    assert sizes == [1, 2, 2]
+
+
 def test_provider_builds_on_every_rank():
     provider = diffusion_gemma_datasets_provider(DiffusionGemmaDataConfig(completion_length=4))
     assert provider.is_distributed is True

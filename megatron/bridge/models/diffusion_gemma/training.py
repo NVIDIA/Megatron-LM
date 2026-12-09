@@ -46,8 +46,8 @@ def pretrain_diffusion_gemma(
 
     Raises:
         TypeError: If ``config`` or its model config has another type.
-        ValueError: If ``config`` sets a GPT dataset, a micro-batch size other than one, or a
-            checkpoint format other than torch_dist.
+        ValueError: If ``config`` sets a GPT dataset, a training or evaluation micro-batch size
+            other than one, or a checkpoint format other than torch_dist.
     """
     if not isinstance(config, PretrainConfigContainer):
         raise TypeError("config must be an MLM PretrainConfigContainer")
@@ -60,6 +60,10 @@ def pretrain_diffusion_gemma(
     if config.train.micro_batch_size != 1:
         raise ValueError(
             "DiffusionGemma examples have different prompt widths; use micro_batch_size=1"
+        )
+    if config.validation.eval_micro_batch_size not in (None, 1):
+        raise ValueError(
+            "DiffusionGemma examples have different prompt widths; use eval_micro_batch_size=1"
         )
     if config.checkpoint.ckpt_format != "torch_dist":
         raise ValueError("DiffusionGemma training supports torch_dist checkpoints")

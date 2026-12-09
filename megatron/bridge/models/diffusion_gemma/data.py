@@ -33,6 +33,8 @@ from typing import Any
 import torch
 from torch.utils.data import Dataset
 
+from megatron.core.datasets.utils import Split
+
 
 def _as_long(value: Any) -> torch.Tensor:
     if isinstance(value, torch.Tensor):
@@ -86,10 +88,14 @@ def pad_example(
 class MockDiffusionGemmaDataset(Dataset):
     """Synthetic, deterministic DiffusionGemma SFT examples for smoke tests."""
 
-    def __init__(self, config: "DiffusionGemmaDataConfig", size: int, offset: int):
+    def __init__(
+        self, config: "DiffusionGemmaDataConfig", size: int, offset: int, split: Split = Split.train
+    ):
         self.config = config
         self.size = size
         self.offset = offset
+        # MLM's loader reads the split to pick the evaluation micro batch size.
+        self.split = split
 
     def __len__(self) -> int:
         return self.size
@@ -139,12 +145,26 @@ class DiffusionGemmaJSONLDataset(Dataset):
     Rows are ``{"messages": [...], "completion": "..."}``. Image items contain local ``image`` paths
     relative to the JSONL file. Each completion is split into fixed-length canvases; earlier *clean*
     blocks are appended to the encoder context, and the current and later blocks never enter it.
+
+    Like MLM's GPT datasets, a split shorter than the ``num_samples`` training asks of it repeats
+    its blocks up to that many samples, so MLM's samplers always get a full global microbatch.
     """
 
-    def __init__(self, path: str, *, processor: Any, config: "DiffusionGemmaDataConfig") -> None:
+    def __init__(
+        self,
+        path: str,
+        *,
+        processor: Any,
+        config: "DiffusionGemmaDataConfig",
+        split: Split = Split.train,
+        num_samples: int | None = None,
+    ) -> None:
         self.path = Path(path)
         self.processor = processor
         self.config = config
+        # MLM's loader reads the split to pick the evaluation micro batch size.
+        self.split = split
+        self.num_samples = num_samples
         self.rows: list[dict[str, Any]] = []
         self.targets: list[torch.Tensor] = []
         self.blocks: list[tuple[int, int]] = []
@@ -177,14 +197,14 @@ class DiffusionGemmaJSONLDataset(Dataset):
             raise ValueError(f"No training examples in {self.path}")
 
     def __len__(self) -> int:
-        """Return the number of target blocks, not JSONL rows."""
-        return len(self.blocks)
+        """Return the number of target blocks (not JSONL rows), or ``num_samples`` if larger."""
+        return max(len(self.blocks), self.num_samples or 0)
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         """Process one CPU example that sees only its earlier target blocks."""
         from PIL import Image
 
-        row_index, offset = self.blocks[index]
+        row_index, offset = self.blocks[int(index) % len(self.blocks)]
         messages = deepcopy(self.rows[row_index]["messages"])
         for message in messages:
             content = message.get("content")
@@ -311,23 +331,32 @@ class DiffusionGemmaDataConfig:
     def build(self, train_val_test_num_samples) -> tuple[Dataset, Dataset | None, Dataset | None]:
         """Build the train, validation and test datasets."""
         self.validate()
+        # The validation count is None under full validation, which reads the whole split.
+        train_samples, valid_samples, test_samples = train_val_test_num_samples
         if self.train_path is None:
-            train_samples, valid_samples, _ = train_val_test_num_samples
             return (
-                MockDiffusionGemmaDataset(self, max(int(train_samples), 1), offset=0),
-                MockDiffusionGemmaDataset(self, max(int(valid_samples), 1), offset=10_000_000),
+                MockDiffusionGemmaDataset(self, max(int(train_samples or 0), 1), offset=0),
+                MockDiffusionGemmaDataset(
+                    self, max(int(valid_samples or 0), 1), offset=10_000_000, split=Split.valid
+                ),
                 None,
             )
         from transformers import AutoProcessor
 
         processor = AutoProcessor.from_pretrained(self.hf_processor_path)
 
-        def split(path):
+        def build_split(path, split, num_samples):
             if path is None:
                 return None
-            return DiffusionGemmaJSONLDataset(path, processor=processor, config=self)
+            return DiffusionGemmaJSONLDataset(
+                path, processor=processor, config=self, split=split, num_samples=num_samples
+            )
 
-        return split(self.train_path), split(self.validation_path), split(self.test_path)
+        return (
+            build_split(self.train_path, Split.train, train_samples),
+            build_split(self.validation_path, Split.valid, valid_samples),
+            build_split(self.test_path, Split.test, test_samples),
+        )
 
 
 def _provider(data_config: DiffusionGemmaDataConfig, train_val_test_num_samples, vp_stage=None):

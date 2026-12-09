@@ -25,8 +25,10 @@ GPT datasets.
 
 Fine-tuning starts from the released weights: convert the Hugging Face checkpoint to torch_dist
 (``AutoBridge.import_ckpt``, or ``examples/bridge/conversion/convert.sh``) and set
-``cfg.checkpoint.pretrained_checkpoint`` to it. Constructing the recipe reads the Hugging Face model
-config.
+``cfg.checkpoint.pretrained_checkpoint`` to it. The first launch, whose load directory has no
+checkpoint yet, loads those weights only (iteration 0, a new optimizer); restarts resume the run's
+own checkpoint with its iteration and optimizer state. Constructing the recipe reads the Hugging
+Face model config.
 """
 
 import torch
@@ -81,7 +83,6 @@ def diffusion_gemma_26b_sft_config(hf_model_path: str = HF_MODEL_ID) -> Pretrain
     cfg.scheduler.end_weight_decay = 0.0
     cfg.ddp.data_parallel_sharding_strategy = "no_shard"
     cfg.checkpoint.save_interval = 100
-    cfg.checkpoint.finetune = True
 
     # DiffusionGemma brings its own datasets (see diffusion_gemma_data_config).
     cfg.data.dataset = None

@@ -237,7 +237,8 @@ def _seeded_generators(monkeypatch, ranks, dp_rank):
             return self
 
     for mode in ("train", "eval"):
-        step._MICROBATCH_COUNTERS[mode].update(step=None, index=0)
+        step._MICROBATCH_COUNTERS[mode].update(step=None, run=None, index=0)
+    monkeypatch.setattr(step, "get_rerun_state_machine", lambda: SimpleNamespace(state=None))
     monkeypatch.setattr(
         step, "get_run_config", lambda: SimpleNamespace(rng=SimpleNamespace(seed=17))
     )
@@ -279,6 +280,36 @@ def test_ranks_of_one_forward_group_share_the_decision_and_replicas_do_not(monke
     assert seeds["rank0"][1] == seeds["rank3"][1]  # same forward group: same decision
     assert seeds["rank0"][0] != seeds["rank3"][0]  # different replicas: different noise
     assert seeds["rank0"][1] != seeds["other_group"][1]
+
+
+def test_an_in_place_rerun_replays_the_corruption_and_self_conditioning(monkeypatch):
+    from megatron.core.rerun_state_machine import RerunMode, RerunState, RerunStateMachine
+
+    _seeded_generators(monkeypatch, ranks=[0, 1], dp_rank=0)
+    # The state machine also asks for the global rank.
+    monkeypatch.setattr(step.torch.distributed, "get_rank", lambda group=None: 0)
+    rerun = RerunStateMachine(mode=RerunMode.VALIDATE_RESULTS)
+    # No CUDA RNG to capture, and one process to reduce the rerun request over.
+    monkeypatch.setattr(rerun, "_save_state", lambda: None)
+    monkeypatch.setattr(rerun, "_restore_state", lambda: None)
+    monkeypatch.setattr(rerun, "_reduce_any", lambda value: value)
+    monkeypatch.setattr(step, "get_rerun_state_machine", lambda: rerun)
+    model = SimpleNamespace(training=True)
+
+    def seeds():
+        # Two microbatches: (noise seed, self-conditioning decision seed) for each.
+        return [
+            tuple(generator.seed for generator in step._noise_generators(model, _PG))
+            for _ in range(2)
+        ]
+
+    assert rerun.should_run_forward_backward(None)
+    initial = seeds()
+    rerun.rerun_requested = True  # a result validation asks to replay the step
+    assert rerun.should_run_forward_backward(None)
+    assert rerun.state == RerunState.RERUNNING_IN_PLACE
+    assert seeds() == initial
+    assert initial[0] != initial[1]
 
 
 def test_forward_step_uses_explicit_noise_detached_self_conditioning_and_encoder_targets(
