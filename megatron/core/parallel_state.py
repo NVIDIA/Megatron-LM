@@ -309,7 +309,12 @@ def create_group(
     use_local_synchronization=False,
     group_desc=None,
 ):
-    """Creates a ProcessGroup."""
+    """Create a distinct ProcessGroup, deferring default singleton NCCL initialization.
+
+    When supported by PyTorch, singleton NCCL groups without caller-supplied options
+    initialize their communicator on first use. Explicit options remain authoritative;
+    other backends, multi-rank groups and older PyTorch retain their default behavior.
+    """
     kwargs = {
         "ranks": ranks,
         "timeout": timeout,
@@ -328,6 +333,17 @@ def create_group(
             # So need to unset timeout here if caller doesn't set value. Otherwise there is
             # type error.
             kwargs.pop("timeout")
+    if pg_options is None and isinstance(ranks, (list, tuple, range)) and len(ranks) == 1:
+        group_backend = torch.distributed.get_backend() if backend is None else backend
+        if group_backend == "nccl":
+            options_type = getattr(
+                getattr(torch.distributed, "ProcessGroupNCCL", None), "Options", None
+            )
+            if options_type is not None:
+                options = options_type()
+                if hasattr(options, "lazy_init"):
+                    options.lazy_init = True
+                    kwargs["pg_options"] = options
     group = torch.distributed.new_group(**kwargs)
     global _global_process_group_list
     if _global_process_group_list is None:
