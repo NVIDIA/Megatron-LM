@@ -45,13 +45,10 @@ class RuntimePolicy:
     prefetch_order: PrefetchOrder = PrefetchOrder.REGISTRATION
     """Use registration order, or record execution until context.post_backward().
 
-    Schedules call post_backward() once after all microbatch backwards. Subsequent
-    schedules must repeat the trace consistently across data-parallel ranks. A
-    schedule may stop before the trace ends or wrap past it, for example when it
-    runs a different number of non-pipelined microbatches; each hook must still
-    match the trace.
-    The first iteration must be a training forward/backward pass.
-    Evaluation mode is treated as forward-only and does not replay the training trace.
+    Schedules call post_backward() once after all microbatch backwards. The first,
+    recorded iteration must be a training forward/backward pass. Later ones replay its
+    hooks on every data-parallel rank, and may stop early or wrap past the end, as with
+    a varying number of non-pipelined microbatches. Evaluation does not replay the trace.
     Discard the context if recording fails.
     """
 
