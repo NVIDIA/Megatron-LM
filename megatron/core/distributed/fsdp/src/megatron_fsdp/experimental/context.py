@@ -298,11 +298,12 @@ class FsdpContext:
         microbatches per step, for example from packing variable-length sequences,
         a shorter window ends mid-trace and a longer one wraps past the trace's end.
         Each microbatch of a non-pipelined schedule repeats the same hooks, so both
-        still follow the trace. Every hook is checked with ExecutionOrder.expect(),
+        still follow the trace. Every hook is checked with ExecutionOrder.consume(),
         so a window that does not follow the trace still fails.
 
-        A window that matches the trace ends with the cursor already at the start, so
-        replay is unchanged. A mismatched window costs some performance but not
+        A window that matches the trace ends with the cursor at the end of the trace, so
+        its last hooks look ahead to nothing and replay costs nothing extra. A
+        mismatched window costs some performance but not
         correctness. Its last backward prefetches the first forward of a microbatch that
         never runs, and finish_grad_sync() reshards that module. Where a longer window
         wraps, the lookahead stops at the trace's end, so nothing is prefetched for the

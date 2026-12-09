@@ -311,12 +311,11 @@ class FsdpModule:
             # prefetches its forward weight planes.
             order.append(event)
         elif prefetch:
-            order.expect(event)
+            order.consume(event)
 
         self.unshard(Phase.FORWARD, wait=True)
         if prefetch:
             self._prefetch_parameter_groups(order, self._schedule_policy.forward_prefetch_size)
-            order.advance()
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
         """Enqueue this module's all-gather and optionally make compute wait for it.
@@ -469,7 +468,7 @@ class FsdpModule:
         if recording:
             order.append(event)
         else:
-            order.expect(event)
+            order.consume(event)
 
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
@@ -503,7 +502,6 @@ class FsdpModule:
                 if phase is Phase.BACKWARD:
                     cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
                 break
-            order.advance()
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
@@ -524,9 +522,7 @@ class FsdpModule:
         if context.is_recording_execution_order:
             context.execution_order.append(event)
         elif context.prefetch_order is PrefetchOrder.RECORDED:
-            order = context.execution_order
-            order.expect(event)
-            order.advance()
+            context.execution_order.consume(event)
         context.validate_grad_sync()
         self._reduce_gradient_groups()
         if self._has_delayed_weight_gradients:
