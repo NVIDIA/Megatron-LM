@@ -121,9 +121,8 @@ If you use a remote machine, forward the port to your local machine.
 
 ### Share a Preview
 
-Draft and ready-for-review PRs can receive a documentation preview when the PR author has write
-access to `NVIDIA/Megatron-LM`. For an eligible draft, a maintainer can comment
-`/ci <full-head-sha>` on the PR to start CI and synchronize the current commit to
+Draft and ready-for-review PRs can both receive a documentation preview. For a draft, a maintainer
+can comment `/ci <full-head-sha>` on the PR to start CI and synchronize the current commit to
 `pull-request/<number>`. After validation and any approvals configured for the `fern-preview`
 environment, the bot publishes the docs and posts the preview link on the PR. See `fern/README.md` for details.
 

@@ -44,18 +44,15 @@ def fixture():
             "status": "completed",
             "conclusion": "success",
             "head_repository": {"full_name": REPOSITORY},
-            "actor": {"login": "sync-bot"},
             "head_branch": "pull-request/123",
             "head_sha": SOURCE,
         },
         "pr": {
             "state": "open",
             "draft": False,
-            "user": {"login": "pr-author"},
             "head": {"sha": HEAD, "repo": {"full_name": "contributor/Megatron-LM"}},
             "base": {"repo": {"full_name": REPOSITORY}},
         },
-        "author_access": {"permission": "write"},
         "ref": {"object": {"sha": SOURCE}},
         "comparison": {"status": "ahead", "merge_base_commit": {"sha": HEAD}},
         "files": [{"filename": "docs/page.mdx"}],
@@ -64,7 +61,6 @@ def fixture():
     endpoints = {
         "actions/runs/100": "run",
         "pulls/123": "pr",
-        "collaborators/pr-author/permission": "author_access",
         "git/ref/heads/pull-request/123": "ref",
         f"compare/{HEAD}...{SOURCE}": "comparison",
         "pulls/123/files": "files",
@@ -92,22 +88,6 @@ class TestFernDocsPreview(unittest.TestCase):
                     preview.resolve(api, REPOSITORY, 100), preview.PreviewRequest(123, SOURCE, HEAD)
                 )
 
-    def test_uses_authors_effective_repository_permission(self):
-        for role, permission, eligible in [
-            ("admin", "admin", True),
-            ("maintain", "write", True),
-            ("custom-writer", "write", True),
-            ("triage", "read", False),
-            ("read", "read", False),
-            ("none", "none", False),
-        ]:
-            with self.subTest(role=role):
-                state, api = fixture()
-                state["author_access"] = {"role_name": role, "permission": permission}
-                request = preview.resolve(api, REPOSITORY, 100)
-                self.assertEqual(request is not None, eligible)
-                api.get.assert_any_call("collaborators/pr-author/permission")
-
     def test_skips_ineligible_requests(self):
         cases = [
             ("failed", ("run", "conclusion"), "failure"),
@@ -117,8 +97,6 @@ class TestFernDocsPreview(unittest.TestCase):
             ("not PR branch", ("run", "head_branch"), "main"),
             ("invalid SHA", ("run", "head_sha"), "main"),
             ("closed", ("pr", "state"), "closed"),
-            ("missing author", ("pr", "user"), None),
-            ("unconfirmed permission", ("author_access",), {}),
             ("different base", ("pr", "base", "repo", "full_name"), "other/repo"),
             ("superseded", ("ref", "object", "sha"), "c" * 40),
             ("new fork commit", ("comparison", "status"), "diverged"),
@@ -212,7 +190,7 @@ class TestFernDocsPreview(unittest.TestCase):
         with self.assertRaises(preview.subprocess.CalledProcessError):
             api.get("actions/runs/100")
 
-    def test_cli_rechecks_author_access_and_approved_head(self):
+    def test_cli_reports_resolution_and_rechecks_approved_head(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             event = root / "event.json"
@@ -225,11 +203,10 @@ class TestFernDocsPreview(unittest.TestCase):
                 "EXPECTED_HEAD_SHA": HEAD,
                 "PREVIEW_URL": "https://preview.buildwithfern.com/",
             }
-            state, api = fixture()
-            state["pr"]["draft"] = True
+            request = preview.PreviewRequest(123, SOURCE, HEAD)
             with (
                 mock.patch.dict(os.environ, env),
-                mock.patch.object(preview, "GitHub", return_value=api),
+                mock.patch.object(preview, "resolve", return_value=request) as resolve,
                 mock.patch.object(preview, "comment") as comment,
                 contextlib.redirect_stdout(io.StringIO()),
             ):
@@ -247,16 +224,13 @@ class TestFernDocsPreview(unittest.TestCase):
                     preview.main()
                 comment.assert_called_once()
                 comment.reset_mock()
-                for expected_head, permission in [("c" * 40, "write"), (HEAD, "read")]:
-                    with self.subTest(expected_head=expected_head, permission=permission):
-                        os.environ["EXPECTED_HEAD_SHA"] = expected_head
-                        state["author_access"]["permission"] = permission
-                        with mock.patch("sys.argv", ["preview", "current"]):
-                            preview.main()
-                        self.assertTrue((root / "output").read_text().endswith("current=false\n"))
-                        with mock.patch("sys.argv", ["preview", "comment"]):
-                            preview.main()
-                        comment.assert_not_called()
+                resolve.return_value = preview.PreviewRequest(123, SOURCE, "c" * 40)
+                with mock.patch("sys.argv", ["preview", "current"]):
+                    preview.main()
+                self.assertTrue((root / "output").read_text().endswith("current=false\n"))
+                with mock.patch("sys.argv", ["preview", "comment"]):
+                    preview.main()
+                comment.assert_not_called()
 
 
 if __name__ == "__main__":

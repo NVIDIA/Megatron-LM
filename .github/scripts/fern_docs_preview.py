@@ -102,14 +102,6 @@ def resolve(github: GitHub, repository: str, run_id: int) -> PreviewRequest | No
         or not SHA.fullmatch(pr["head"]["sha"])
     ):
         return None
-    author = (pr.get("user") or {}).get("login")
-    if not author:
-        return None
-    access = github.get(f"collaborators/{author}/permission")
-    # GitHub reports the effective base permission, including write for the maintain role.
-    if access.get("permission") not in ("write", "admin"):
-        print(f"Skipping Fern preview: @{author} needs write access to {repository}.")
-        return None
     ref = github.get(f"git/ref/heads/{run['head_branch']}")
     if ref["object"]["sha"] != run["head_sha"]:
         return None

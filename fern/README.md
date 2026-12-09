@@ -45,10 +45,8 @@ from a fork. A maintainer can synchronize the draft by starting CI with `/ci <fu
 or requesting an Autobot review with `/review <full-head-sha>` in a PR comment.
 
 A successful request triggers the preview workflow from the default branch.
-Only PRs whose author has write access to `NVIDIA/Megatron-LM` are eligible for a preview.
-The workflow looks up the PR author's effective repository permission through GitHub's API,
-including when a maintainer triggers CI on their behalf. It also verifies the requesting
-workflow ID, the current synchronized branch SHA, the open PR's head ancestry, and the changed files.
+It verifies the requesting workflow ID, the current synchronized branch SHA,
+the open PR's head ancestry, and the PR's changed files through GitHub's API.
 It does not consume requester artifacts or execute the PR's actions or scripts.
 The preview helper uses Python's standard library and the runner's authenticated
 GitHub CLI, including pagination; no additional Python packages are required.
@@ -62,8 +60,8 @@ and `fern.config.json` is replaced with the trusted CLI and organization setting
 Changes to the CLI pin therefore take effect in previews after merging to `main`.
 
 After validation and any approvals configured for the `fern-preview` environment,
-the workflow rechecks the PR author's access and the synchronized revision before publishing.
-Closing the PR or synchronizing a newer commit makes the old request ineligible. If the
+the workflow rechecks the PR and synchronized branch before publishing. Closing
+the PR or synchronizing a newer commit makes the old request ineligible. If the
 PR changes during publishing, the workflow leaves its preview comment unchanged.
 Rerun the preview-request workflow for the current synchronized commit to request
 another preview.
