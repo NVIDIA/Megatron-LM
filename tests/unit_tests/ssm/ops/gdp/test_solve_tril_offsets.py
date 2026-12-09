@@ -6,11 +6,12 @@ The forward substitution of ``merge_16x16_to_64x64_inverse_kernel`` loads row ``
 sequence at ``r * H * 64``, which it formed in int32, so it wrapped from row
 ``2**31 / (H * 64)`` of one sequence: 524288 at 64 heads. Gated Delta Product prefill runs
 ``solve_tril`` on the Householder-expanded stream, so one sequence of 131073 tokens at 4
-Householder steps and 64 heads has 524292 rows. Each case inverts one sequence of 524288 rows (the
-last offset in range) or 524292, as ``chunk_gated_delta_product_fwd`` calls ``solve_tril``, and
-compares the first and the last two 64-row chunks with ``torch.linalg.inv``. ``A`` sits behind
-``2**31 + 2**16`` sentinel elements, so a wrapped load reads the sentinel, deterministically,
-instead of faulting.
+Householder steps and 64 heads already has 524292 rows. Each case inverts one sequence of 524288
+rows (the last offset in range) or 524352 (131088 tokens), as ``chunk_gated_delta_product_fwd``
+calls ``solve_tril``, and compares the first and the last two 64-row chunks with
+``torch.linalg.inv``. The last chunk of 524352 rows is whole, so each of the kernel's four
+forward-substitution loops loads rows past the limit. ``A`` sits behind ``2**31 + 2**16`` sentinel
+elements, so a wrapped load reads the sentinel, deterministically, instead of faulting.
 
 About 20 GiB per case, so both are marked ``large`` (opt-in, ``-m large``, one per process).
 """
@@ -50,12 +51,12 @@ def pinned_autotune():
     "rows",
     [
         pytest.param(131072 * HOUSEHOLDER, id="fits"),
-        pytest.param(131073 * HOUSEHOLDER, id="past-int32"),
+        pytest.param(131088 * HOUSEHOLDER, id="past-int32"),
     ],
 )
 def test_row_offsets_past_int32(rows):
     """The last row's offset ``(rows - 1) * H * 64`` is 2147479552 at 524288 rows (2147479615
-    with its columns) and 2147495936 at 524292."""
+    with its columns) and 2147741696 at 524352."""
     nbytes = 4 * PAD + 6 * rows * HEADS * BT + (1 << 30)  # fp32 A and its pad, a bf16 inverse
     free = torch.cuda.mem_get_info()[0]
     if free < nbytes:
