@@ -787,6 +787,7 @@ def _ncclep_manager_stub(**config_overrides):
     manager._recv_capacity_override = None
     manager._bootstrapped = False
     manager._is_thd = False
+    manager._is_fixed_length_packed = False
     manager.micro_batch_size = None
     cfg = dict(
         moe_ncclep_zero_copy=False,
@@ -1029,18 +1030,63 @@ def test_ncclep_fixed_length_packed_input_uses_the_measured_bound():
     assert manager._is_thd
 
 
-@pytest.mark.parametrize("is_thd", [False, True])
-def test_ncclep_dispatch_guard_names_the_right_remedy(monkeypatch, is_thd):
+@pytest.mark.parametrize(
+    "hidden_shape,config_overrides,expected",
+    [
+        # Two 256-token samples flattened by inter-document masking to [512, 1, H].
+        ((512, 1), dict(max_seq_length_per_sample=256), 512),
+        # The same samples under TP=2 sequence parallelism: each rank holds half the flattened
+        # row, which TransformerLayer leaves flattened because it is shorter than two samples.
+        (
+            (256, 1),
+            dict(
+                max_seq_length_per_sample=256, tensor_model_parallel_size=2, sequence_parallel=True
+            ),
+            256,
+        ),
+        # TransformerLayer un-flattens them to [256, 2, H] when the rank holds whole samples.
+        ((256, 2), dict(max_seq_length_per_sample=256), 512),
+    ],
+)
+def test_ncclep_fixed_length_packed_bound_is_the_first_microbatch(
+    monkeypatch, hidden_shape, config_overrides, expected
+):
+    """Fixed-length packed samples keep the measured bound: their hidden states may reach the
+    dispatcher flattened to one row, so the hidden-state batch size does not count them."""
+    monkeypatch.setattr(token_dispatcher, "is_nccl_ep_bootstrapped", lambda: False)
+    monkeypatch.setattr(token_dispatcher, "ensure_nccl_ep_bootstrapped", lambda *a, **kw: None)
+    manager = _ncclep_manager_stub(**config_overrides)
+    dispatcher = MoEFlexTokenDispatcher.__new__(MoEFlexTokenDispatcher)
+    dispatcher.config = SimpleNamespace(moe_virtual_expert_load_balance=True)
+    dispatcher._comm_manager = manager
+    num_tokens = hidden_shape[0] * hidden_shape[1]
+    dispatcher.dispatch_preprocess(
+        torch.zeros(*hidden_shape, manager.hidden_dim),
+        torch.tensor([[0, 1]] * num_tokens, dtype=torch.int32),
+        torch.full((num_tokens, manager.router_topk), 0.5),
+        packed_seq_params=PackedSeqParams(qkv_format="thd", tokens_per_sample=256),
+    )
+
+    manager._ensure_bootstrap()
+
+    assert manager._is_fixed_length_packed and not manager._is_thd
+    assert manager._max_tokens_per_rank == expected
+
+
+@pytest.mark.parametrize("kind", ["bshd", "fixed_length_packed", "thd"])
+def test_ncclep_dispatch_guard_names_the_right_remedy(monkeypatch, kind):
     monkeypatch.setattr(token_dispatcher, "is_nccl_ep_bootstrapped", lambda: True)
     manager = _ncclep_manager_stub()
     manager._bootstrapped = True
     manager._max_tokens_per_rank = 128
-    manager._is_thd = is_thd
+    manager._is_thd = kind == "thd"
+    manager._is_fixed_length_packed = kind == "fixed_length_packed"
     with pytest.raises(RuntimeError, match="sized for") as excinfo:
         manager.dispatch(torch.zeros(192, manager.hidden_dim))
     message = str(excinfo.value)
-    assert "max_seq_length_per_sample" in message
-    assert ("first microbatch" in message) is not is_thd
+    assert ("max_seq_length_per_sample" in message) is (kind != "fixed_length_packed")
+    assert ("tokens_per_sample" in message) is (kind == "fixed_length_packed")
+    assert ("first microbatch" in message) is (kind != "thd")
 
 
 def test_hybridep_sparse_fallback_marks_empty_routes_invalid(monkeypatch):
