@@ -744,10 +744,7 @@ def test_shortcut_overlap_setup_validation():
         num_speculative_tokens=2,
     ).validate()
     InferenceConfig(inference_shortcut_moe_overlap=True, num_speculative_tokens=2, verbose=False)
-    for overrides in (
-        {"inference_dynamic_batching": False},
-        {"use_legacy_static_engine": True},
-    ):
+    for overrides in ({"inference_dynamic_batching": False}, {"use_legacy_static_engine": True}):
         settings = dict(inference_shortcut_moe_overlap=True, inference_dynamic_batching=True)
         settings.update(overrides)
         with pytest.raises(ValueError, match="Shortcut MoE overlap"):
