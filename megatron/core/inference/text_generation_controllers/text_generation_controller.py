@@ -3622,9 +3622,7 @@ class TextGenerationController(MTPControllerMixin):
                 "top_n_logprobs": top_n_logprobs,
                 "cuda_graph_request_count": cuda_graph_request_count,
             }
-            if self.num_speculative_tokens > 0:
-                self._accepted_tokens_per_request.fill_(-1)
-                self._accepted_token_counts_per_request.fill_(0)
+            self._reset_mtp_step_state()
             ret.update(request_bookkeeping)
             return DynamicBatchControllerStepResult(
                 decode_only=DecodeOnly(consumed=is_decode_only, launched=is_decode_only), output=ret
