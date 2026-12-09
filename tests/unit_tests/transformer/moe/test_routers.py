@@ -99,6 +99,15 @@ def test_dense_route_indices_dtype(
     router.config.moe_megakernel_backend = "mok"
     assert TopKRouter._dense_route_indices_dtype(router) is None
 
+    # TE bypasses native dispatchers and consumes compact int64 routes directly.
+    router.config.moe_megakernel_backend = "te"
+    assert TopKRouter._dense_route_indices_dtype(router) == (
+        torch.int64 if capacity_factor is None else None
+    )
+    assert TopKRouter._compact_route_probs(router, True)
+    router.config.moe_router_fusion = False
+    assert TopKRouter._dense_route_indices_dtype(router) is None
+
 
 @pytest.mark.parametrize("supports_topk_indices", [False, True])
 def test_fused_router_only_forwards_supported_topk_indices(monkeypatch, supports_topk_indices):

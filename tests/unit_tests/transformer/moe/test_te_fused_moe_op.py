@@ -2,6 +2,7 @@
 """Contracts and distributed numerical checks for the NCCL EP TE backend."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -190,11 +191,14 @@ def _assert_relative_error(actual, expected, tolerance, name):
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.parametrize("precision", ["bf16", "mxfp8", "mxfp8_params", "mxfp8_wire"])
+@pytest.mark.parametrize(
+    "precision", ["bf16", "mxfp8", "mxfp8_params", "mxfp8_wire", "mxfp8_params_wire"]
+)
 @pytest.mark.parametrize("static_capacity", [False, True])
 @pytest.mark.parametrize("accumulate_main_grad", [False, True])
+@pytest.mark.parametrize("compact_routes", [False, True])
 def test_te_mega_op_matches_native_moe(
-    precision, static_capacity, accumulate_main_grad, monkeypatch
+    precision, static_capacity, accumulate_main_grad, compact_routes, monkeypatch
 ):
     """Compare two in-flight microbatches against separately computed native gradients."""
     from tests.unit_tests.test_utilities import Utils
@@ -218,12 +222,16 @@ def test_te_mega_op_matches_native_moe(
     from megatron.core.transformer.moe.moe_layer import MoELayer
     from megatron.core.transformer.spec_utils import get_submodules
 
-    options = {"gradient_accumulation_fusion": accumulate_main_grad}
+    options = {
+        "gradient_accumulation_fusion": accumulate_main_grad,
+        "moe_mlp_glu_interleave_size": 32,
+        "moe_use_grouped_tensor": True,
+    }
     if precision != "bf16":
         options.update(fp8="e4m3", fp8_recipe="mxfp8")
-    if precision == "mxfp8_params":
+    if precision in ("mxfp8_params", "mxfp8_params_wire"):
         options["fp8_param"] = True
-    if precision == "mxfp8_wire":
+    if precision in ("mxfp8_wire", "mxfp8_params_wire"):
         options.update(moe_dispatch_fwd_dtype="mxfp8", moe_combine_bwd_dtype="mxfp8")
     if static_capacity:
         options["moe_expert_rank_capacity_factor"] = 16.0
@@ -286,10 +294,21 @@ def test_te_mega_op_matches_native_moe(
                 "route",
                 lambda *args, weights=reference_probs, mask=routes, **kwargs: (weights, mask),
             )
+            candidate_weights, candidate_routes = candidate_probs, routes
+            if compact_routes:
+                candidate_weights, candidate_routes = routing_map_to_indices(
+                    candidate_probs, routes, 2
+                )
+                # Compact router order need not match the adapter's expert-ID order.
+                candidate_weights = candidate_weights.flip(1)
+                candidate_routes = candidate_routes.flip(1).long()
             monkeypatch.setattr(
                 candidate,
                 "route",
-                lambda *args, weights=candidate_probs, mask=routes, **kwargs: (weights, mask),
+                lambda *args, weights=candidate_weights, mask=candidate_routes, **kwargs: (
+                    weights,
+                    mask,
+                ),
             )
             with get_fp8_context(reference_config):
                 reference_out, _ = reference(reference_hidden)
@@ -299,7 +318,7 @@ def test_te_mega_op_matches_native_moe(
             mega_ops.append(mega_op)
             assert mega_op[0].buffer is mega_op[-1].buffer
             buffers.append(mega_op[0].buffer)
-            tolerance = 0.12 if precision == "mxfp8_wire" else 0.02
+            tolerance = 0.12 if precision in ("mxfp8_wire", "mxfp8_params_wire") else 0.02
             _assert_relative_error(candidate_out, reference_out, tolerance, "output")
             records.append(
                 (
@@ -361,6 +380,36 @@ def test_te_mega_op_matches_native_moe(
     finally:
         ep.ep_finalize()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("padding", [False, True])
+def test_te_compact_routes_preserve_zero_weights_and_padding(padding, monkeypatch):
+    """Compact routes bypass map conversion, with the same sequence-first padding semantics."""
+    from megatron.core.transformer.moe.megakernel.te_fused_moe_op import backend
+
+    def unexpected_adapter(*args, **kwargs):
+        raise AssertionError("Compact routes must not launch the dense-map adapter")
+
+    monkeypatch.setattr(backend, "routing_map_to_indices", unexpected_adapter)
+    layer = SimpleNamespace(config=SimpleNamespace(moe_router_topk=2, num_moe_experts=4))
+    indices = torch.tensor([[3, 0], [1, 2], [2, 0], [0, 3], [2, 1], [3, 0]])
+    probabilities = torch.tensor(
+        [[0.0, 0.3], [0.2, 0.5], [0.6, 0.2], [0.1, 0.8], [0.4, 0.0], [0.7, 0.1]], requires_grad=True
+    )
+    mask = torch.tensor([[False, True, False], [False, False, True]]) if padding else None
+    weights, routes = backend.TEFusedMoEOp._routing_inputs(layer, probabilities, indices, mask)
+    expected_routes = indices.clone()
+    expected_weights = probabilities.detach().clone()
+    expected_gradient = torch.ones_like(probabilities)
+    if padding:
+        # [batch=0, seq=1] -> row 2; [batch=1, seq=2] -> row 5.
+        expected_routes[[2, 5]] = -1
+        expected_weights[[2, 5]] = 0
+        expected_gradient[[2, 5]] = 0
+    torch.testing.assert_close(routes, expected_routes)
+    torch.testing.assert_close(weights, expected_weights)
+    weights.sum().backward()
+    torch.testing.assert_close(probabilities.grad, expected_gradient)
 
 
 @pytest.mark.launch_on_gb200
