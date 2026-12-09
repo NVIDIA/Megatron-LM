@@ -22,8 +22,8 @@ import pytest
 import yaml
 from transformers import PretrainedConfig
 
+from megatron.bridge.conversion.checkpoint import load_model_config
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion.checkpoint import load_model_config
 from megatron.bridge.models.sarvam.sarvam_config import (
     SarvamMoEModelConfig,
     _get_sarvam_moe_pipeline_layout,

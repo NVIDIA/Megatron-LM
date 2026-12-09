@@ -115,7 +115,7 @@ def test_bridge_flops_mapping_survives_platform_filtering(platform, monkeypatch,
     ignored = {line.removeprefix("--ignore=") for line in capsys.readouterr().out.splitlines()}
     _, patterns = mandatory.triggered_patterns(
         mandatory.load_mappings(CONFIG_PATH),
-        ["megatron/bridge/models/kimi/modeling_kimi_k3/layers.py"],
+        ["megatron/bridge/models/kimi/kimi_k3/modeling/layers.py"],
         f"dgx_{platform}",
     )
     assert "tests/unit_tests/bridge/test_layer_flops.py" in mandatory.mandatory_files(
