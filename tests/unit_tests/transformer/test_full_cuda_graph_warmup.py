@@ -15,6 +15,7 @@ from megatron.core.full_cuda_graph import (
 )
 from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
 from megatron.core.rerun_state_machine import RerunMode, RerunStateMachine
+from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -132,6 +133,51 @@ class TestValidationGraphWarmup:
             torch.testing.assert_close(result[0]["loss"], torch.full_like(source, 8))
         finally:
             torch._dynamo.reset()
+
+    def test_validation_overflow_retry_runs_eagerly_then_recaptures(self, graph_env):
+        """The paged-stash retry goes dropless, which reads receive sizes on the host, so it
+        must not be captured even though a live training graph lets validation capture at once.
+        The next validation step, back on the static capacity, captures again."""
+        source = torch.ones(1024, device="cuda")
+        captured_steps = []
+
+        def forward_backward_func(**kwargs):
+            if kwargs["forward_only"]:
+                captured_steps.append(torch.cuda.is_current_stream_capturing())
+            return [{"loss": source * 2}]
+
+        wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=1)
+        for _ in range(2):
+            wrapper(**_step_kwargs(forward_only=False))
+        assert FullCudaGraphWrapper.cuda_graph["training"] is not None
+
+        runner = PagedStashRunner.__new__(PagedStashRunner)
+        runner.forward_backward_func = wrapper
+        runner.moe_layers = []
+        runner.megakernel_moe_layers = []
+        runner._configs_to_sync_moe_paged_stash = []
+        runner._required_recv_capacity = None
+        runner._required_capacity_factor = None
+        # One validation overflow, then clean steps.
+        overflows = iter([(1, 0, 0), (0, 0, 0), (0, 0, 0)])
+        runner.check_moe_overflow = lambda: next(overflows)
+        # The part of prepare_for_rerun that concerns the graph: the overflowed one is dropped.
+        runner.prepare_for_rerun = lambda is_training: wrapper.reset_cuda_graph(
+            stage="training" if is_training else "validation"
+        )
+
+        runner(**_step_kwargs(forward_only=True))
+        # The first attempt is captured; the retry after its overflow runs eagerly.
+        assert captured_steps == [True, False]
+        assert FullCudaGraphWrapper.cuda_graph["validation"] is None
+        assert FullCudaGraphWrapper.cuda_graph["training"] is not None
+
+        source.fill_(4)
+        result = runner(**_step_kwargs(forward_only=True))
+        torch.cuda.synchronize()
+        assert captured_steps == [True, False, True]
+        assert FullCudaGraphWrapper.cuda_graph["validation"] is not None
+        torch.testing.assert_close(result[0]["loss"], torch.full_like(source, 8))
 
 
 class TestOptimizerGraphWarmup:
