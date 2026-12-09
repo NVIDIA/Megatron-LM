@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import cached_property
 from typing import cast
 from weakref import ref
 
@@ -118,7 +119,7 @@ class FsdpModule:
         # required to keep loading a state dict safe when ``schedule_policy.register_hooks`` is
         # False (i.e. execution hooks are disabled), so it must not be turned off
         # together with the auto-execution hooks below.
-        self.register_load_state_dict_pre_hook(FsdpModule._pre_load_state_dict)
+        cast(nn.Module, self).register_load_state_dict_pre_hook(FsdpModule._pre_load_state_dict)
         if schedule_policy.register_hooks:
             self._register_hooks()
         context.register_module(cast(nn.Module, self))
@@ -176,7 +177,9 @@ class FsdpModule:
 
         Without input gradients, PyTorch's module hook fires before internal
         backward. Defer that case to autograd completion instead.
-        Custom schedulers must call context.post_backward() after each microbatch's backward.
+        Custom schedulers that bypass the autograd completion callback must call
+        ``context.post_microbatch()`` after each microbatch's backward to release deferred
+        weights, then ``context.post_backward()`` once after the complete schedule.
         """
 
         def grad_checking_post_backward_hook(module, grad_input, _grad_output):
@@ -232,6 +235,7 @@ class FsdpModule:
                 continue
             yield from group.fsdp_parameters
 
+    @cached_property
     def _has_delayed_weight_gradients(self) -> bool:
         """Whether any owned trainable parameter computes its gradient in backward_dw()."""
         return any(
@@ -452,13 +456,13 @@ class FsdpModule:
         if (
             self.context.gradient_finalization_mode
             is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-            and self._has_delayed_weight_gradients()
+            and self._has_delayed_weight_gradients
         ):
             raise RuntimeError(
                 "Delayed weight gradients require "
                 "context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER) "
                 "around backward and backward_dw(), then finish_grad_sync() before "
-                "the optimizer step. Use SKIP_OUTER for earlier accumulation calls."
+                "the optimizer step. Use REDUCE_INNER_ONLY for earlier accumulation calls."
             )
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
@@ -490,7 +494,11 @@ class FsdpModule:
         """Finish this module's backward and release weights when safe."""
         if self.phase is not Phase.BACKWARD:
             return
-        self.release_unsharded_storage()
+        if self._has_delayed_weight_gradients:
+            # Transformer Engine's backward_dw() still needs the full parameter binding.
+            self.release_unsharded_storage()
+        else:
+            self.reshard()
         self.phase = Phase.RESTING
         torch.cuda.nvtx.range_pop()
 
@@ -498,6 +506,12 @@ class FsdpModule:
         """Pack completed gradients and immediately launch their reductions."""
         self.context.validate_grad_sync()
         self._reduce_gradient_groups()
+        if self._has_delayed_weight_gradients:
+            # For two microbatches A and B, backward(A), backward(B), backward_dw(A), backward_dw(B)
+            # would make backward_dw(B) see the shard installed by backward_dw(A).
+            # Supporting that order is YAGNI for now: Megatron drains each microbatch's
+            # delayed wgrads before the next backward for this module.
+            self.bind_sharded_parameters()
 
     def _reduce_gradient_groups(self) -> None:
         """Pack gradients and launch their reductions.
@@ -519,7 +533,7 @@ class FsdpModule:
                 else:
                     self._accumulate_local_gradients(group)
 
-                if context.gradient_finalization_mode is GradientFinalizationMode.SKIP_OUTER:
+                if context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_INNER_ONLY:
                     continue
                 # Finalize the DP-outer reduction. When overlap is enabled its stream is
                 # distinct, so it overlaps the following group's DP-inner reduce; the
