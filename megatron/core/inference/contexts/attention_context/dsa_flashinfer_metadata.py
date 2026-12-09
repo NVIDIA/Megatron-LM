@@ -183,7 +183,10 @@ class FlashInferDSAMetadata(MetadataBase):
         lengths[n:padded_rows].zero_()
         blocks = block_table[:padded_requests]
         read = torch.zeros(padded_requests, 1, dtype=torch.bool, device=blocks.device)
-        read[row_requests] = True
+        # `index_fill_` keeps the fill value on the host as a kernel argument. Assigning a Python
+        # scalar through an index tensor (`read[rows] = True`) copies it to the device as a
+        # blocking one-byte H2D, which synchronizes the host with every queued kernel.
+        read.index_fill_(0, row_requests.long(), True)
         blocks = torch.where(read & (blocks >= 0), blocks, dummy_block)
         plan_lib.fill_page_table(blocks, self.block_size_tokens, self.page_table[:padded_requests])
         self._lengths = {name: 0 for name in self._capacity}

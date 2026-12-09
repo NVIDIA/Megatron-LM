@@ -224,8 +224,18 @@ class EngineLoopMixin:
             pre_step_context_state,
             will_log_this_step,
         )
-        if will_log_this_step:
-            self.step_start_event.record()
+        # A logging step reports the GPU time of the step before it. That step's work has
+        # completed by the time this step's controller returns (this step consumes its outputs),
+        # so reading its end event does not stall the host on this step's own work. A logging
+        # step whose predecessor was not timed (e.g. an EP dummy step) times itself instead.
+        step_index = self.context.step_count
+        timing_slot = None
+        if self.logging_step_interval > 0 and (
+            (step_index + 2) % self.logging_step_interval == 0
+            or (will_log_this_step and self._timed_steps[(step_index - 1) % 2] != step_index - 1)
+        ):
+            timing_slot = step_index % 2
+            self._step_timing_events[timing_slot][0].record()
         controller_result: DynamicBatchControllerStepResult = (
             await self.controller.async_generate_output_tokens_dynamic_batch(**controller_kwargs)
         )
@@ -236,12 +246,17 @@ class EngineLoopMixin:
             result["completed_requests"] = completed_requests
         if dynamo_helper is not None:
             dynamo_helper.publish_pending_kv_stored_events()
+        if timing_slot is not None:
+            self._step_timing_events[timing_slot][1].record()
+            self._timed_steps[timing_slot] = step_index
+        step_time = 0.0
         if will_log_this_step:
-            self.step_end_event.record()
-            self.step_end_event.synchronize()
-            step_time = self.step_start_event.elapsed_time(self.step_end_event) / 1e3
-        else:
-            step_time = 0.0
+            timed_slot = (step_index - 1) % 2
+            if self._timed_steps[timed_slot] != step_index - 1:
+                timed_slot = step_index % 2
+            start_event, end_event = self._step_timing_events[timed_slot]
+            end_event.synchronize()
+            step_time = start_event.elapsed_time(end_event) / 1e3
         self.context.step_count += 1
         self.context.prefix_cache_lru_clock += 1
 
@@ -797,12 +812,10 @@ class EngineLoopMixin:
                         if local_schedulable > 0:
                             await self.async_step()
                         else:
-                            # Dummy forward to participate in the EP collective.
-                            self.step_start_event.record()
+                            # Dummy forward to participate in the EP collective. It returns
+                            # without waiting for its forwards (see `dummy_forward`).
                             nvtx_range_push("EP-dummy-forward")
                             self.controller.dummy_forward()
-                            self.step_end_event.record()
-                            self.step_end_event.synchronize()
                             nvtx_range_pop("EP-dummy-forward")
                             self.context.step_count += 1
                             self.context.prefix_cache_lru_clock += 1

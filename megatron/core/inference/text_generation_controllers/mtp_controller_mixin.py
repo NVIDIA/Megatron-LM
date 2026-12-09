@@ -161,8 +161,11 @@ class MTPControllerMixin:
         self._mtp_commit_row_indices_buf = build_mtp_commit_row_indices(
             max_requests, self.num_speculative_tokens, device
         )
+        # Flat, so the `[num_speculative_tokens, active]` view the draft tokens are copied into is
+        # contiguous. A strided pinned destination makes torch stage the copy through pageable
+        # memory, which blocks the host until the copy stream reaches it (the end of the drafts).
         self._async_sched_sampled_mtp_tokens_cpu_buffer = torch.empty(
-            [self.num_speculative_tokens, max_requests],
+            [self.num_speculative_tokens * max_requests],
             dtype=torch.int64,
             device="cpu",
             pin_memory=True,
