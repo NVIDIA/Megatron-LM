@@ -433,15 +433,6 @@ class TextGenerationController(MTPControllerMixin):
             context.logits_output_buffer = self._all_logits_cuda
         else:
             self._all_logits_cuda = None
-        # Staging for `_compact_async_sched_forward`, allocated once so that compacting the
-        # graph-owned logits buffer allocates nothing per step.
-        self._compacted_logits_cuda = None
-        if (
-            self._enable_cuda_graph
-            and context.config.async_sched_mode == AsyncScheduleMode.ASYNC
-            and context.config.materialize_only_last_token_logits
-        ):
-            self._compacted_logits_cuda = torch.empty_like(self._all_logits_cuda[0])
         self._async_sched_forward = AsyncScheduleForwardState()
         # This buffer has a stable address across legacy, no-overlap, overlap,
         # and MTP routing. Sampling producers must copy into it rather than rebind it.
@@ -2239,19 +2230,23 @@ class TextGenerationController(MTPControllerMixin):
             else None
         )
 
-        if self._compacted_logits_cuda is not None:
-            compacted_logits = torch.index_select(
-                self._all_logits_cuda[0],
-                0,
-                survivor_token_idxs_cuda,
-                out=self._compacted_logits_cuda[: survivor_token_idxs.numel()],
-            ).unsqueeze(0)
-        else:
-            compacted_logits = self._all_logits_cuda[:, survivor_token_idxs_cuda, :].contiguous()
-        if self._enable_cuda_graph:
-            self._all_logits_cuda[:, : survivor_token_idxs.numel(), :].copy_(compacted_logits)
-        else:
-            self._all_logits_cuda = compacted_logits
+        # Survivors keep their rows except the few moved into finished rows' slots: copy just
+        # those. index_select reads every source before index_copy_ writes.
+        moved_token_idxs = torch.nonzero(
+            survivor_token_idxs
+            != torch.arange(survivor_token_idxs.numel(), device=survivor_token_idxs.device),
+            as_tuple=True,
+        )[0]
+        logits_device = self._all_logits_cuda.device
+        self._all_logits_cuda.index_copy_(
+            1,
+            moved_token_idxs.to(logits_device),
+            self._all_logits_cuda.index_select(
+                1, survivor_token_idxs[moved_token_idxs].to(logits_device)
+            ),
+        )
+        if not self._enable_cuda_graph:
+            self._all_logits_cuda = self._all_logits_cuda[:, : survivor_token_idxs.numel(), :]
 
         context = self.inference_wrapped_model.inference_context
         gpu_view = context.gpu_view

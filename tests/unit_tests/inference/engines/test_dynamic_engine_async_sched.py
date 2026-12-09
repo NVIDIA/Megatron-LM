@@ -4066,7 +4066,6 @@ def test_async_compaction_preserves_all_request_metadata(survivor_idxs, expected
     controller._enable_cuda_graph = False
     original_logits = torch.arange(32).reshape(1, 8, 4)
     controller._all_logits_cuda = original_logits.clone()
-    controller._compacted_logits_cuda = None
     controller._async_sched_forward = AsyncScheduleForwardState()
     controller._async_sched_forward.set_pending(4, torch.arange(8))
 
