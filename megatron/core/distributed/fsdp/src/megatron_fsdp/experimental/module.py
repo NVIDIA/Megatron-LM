@@ -534,6 +534,7 @@ class FsdpModule:
                     self._accumulate_local_gradients(group)
 
                 if context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_INNER_ONLY:
+                    group.defer_gradients()
                     continue
                 # Finalize the DP-outer reduction. When overlap is enabled its stream is
                 # distinct, so it overlaps the following group's DP-inner reduce; the
