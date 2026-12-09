@@ -77,11 +77,10 @@ except ImportError:
 
 if HAVE_GTP:
     from megatron.core.tensor_parallel.gtp_api import (
-        GTP_CONFIG,
         get_rs_stream,
+        inflight_wgrad_reduce_scatter_weights,
         initialize_graph_wgrad_rings,
         is_graphed_chain,
-        preserve_gtp_prefetch_state,
         set_cuda_graph_mempool,
         track_gtp_capture_comms,
         wait_async_comms,
@@ -91,10 +90,9 @@ else:
     # possibly-used-before-assignment; every use site is guarded by HAVE_GTP /
     # gtp_remat at runtime.
     is_graphed_chain = None
-    GTP_CONFIG = None
     get_rs_stream = None
+    inflight_wgrad_reduce_scatter_weights = None
     initialize_graph_wgrad_rings = None
-    preserve_gtp_prefetch_state = None
     set_cuda_graph_mempool = None
     track_gtp_capture_comms = None
     wait_async_comms = None
@@ -569,16 +567,12 @@ def _backup_grads_before_capture(runner, parameters=None):
             backup[id(p)] = (p, mg.clone())
 
     if runner.gtp_remat:
-        # GTP only: also protect the cross-graph next_w the cascade accumulates into.
-        for p in parameters:
-            nw = getattr(p, "next_w", None) if getattr(p, "is_gtp_weight_remat", False) else None
-            if nw is None:
-                continue
-            shards = nw.weight_list if getattr(nw, "is_routed_expert", False) else [nw]
-            for w in shards or []:
-                mg = getattr(w, "main_grad", None)
-                if mg is not None and id(w) not in backup:
-                    backup[id(w)] = (w, mg.clone())
+        # GTP only: also protect the weights whose reduce-scatter is still in flight. The eager
+        # warmup backward drains them (lag-1 cascade), adding the stale result into their main_grad.
+        for w in inflight_wgrad_reduce_scatter_weights():
+            mg = getattr(w, "main_grad", None)
+            if mg is not None and id(w) not in backup:
+                backup[id(w)] = (w, mg.clone())
     return backup
 
 
@@ -768,8 +762,6 @@ class _CudagraphGlobalRecord:
 
         gtp_active = any(r[0].gtp_remat for r in cls.cudagraph_record)
         if gtp_active:
-            # GTP buffer reuse during capture trips the param-state debug asserts; disable them.
-            GTP_CONFIG.check_param_states = False
             initialize_graph_wgrad_rings()
 
         # Recording/warmup can keep AccumulateGrad nodes alive on the default stream.
@@ -1532,56 +1524,46 @@ class _CudaGraphRunner(torch.nn.Module):
             # CheckpointWithoutOutput, making parameters hidden by its nested backward reachable
             # from that output's autograd graph. Force this pass even when configured warmup is 0.
             num_warmup_steps = max(self.num_warmup_steps, int(self.needs_recompute_param_discovery))
+            # GTP needs no host state saved or restored around warmup or capture (training or
+            # validation): a graphed chain always issues its prefetches and never marks one read,
+            # so every pass leaves the gather buffers' host state exactly as a capture expects.
             for _ in range(num_warmup_steps):
-                preserve_prefetch_context = (
-                    preserve_gtp_prefetch_state(self.base_module.parameters())
-                    if self.gtp_remat
-                    else nullcontext()
-                )
-                with preserve_prefetch_context:
-                    with self.get_quantization_context():
+                with self.get_quantization_context():
 
-                        def clone_ten(ten):
-                            if not torch.is_tensor(ten):
-                                return ten
-                            return torch.clone(ten).detach().requires_grad_(ten.requires_grad)
+                    def clone_ten(ten):
+                        if not torch.is_tensor(ten):
+                            return ten
+                        return torch.clone(ten).detach().requires_grad_(ten.requires_grad)
 
-                        warmup_args = tree_map(clone_ten, self.fwd_graph_input_args)
-                        warmup_kwargs = tree_map(clone_ten, self.fwd_graph_input_kwargs)
-                        warmup_outputs = self.func(*warmup_args, **warmup_kwargs)
+                    warmup_args = tree_map(clone_ten, self.fwd_graph_input_args)
+                    warmup_kwargs = tree_map(clone_ten, self.fwd_graph_input_kwargs)
+                    warmup_outputs = self.func(*warmup_args, **warmup_kwargs)
 
-                    if self.grad_enabled:
-                        warmup_outputs = self.get_tensors(warmup_outputs)
-                        warmup_outputs = tuple(o for o in warmup_outputs if o.requires_grad)
-                        input_tensors = self.get_tensors(warmup_args, warmup_kwargs)
-                        torch.autograd.grad(
-                            outputs=warmup_outputs,
-                            inputs=tuple(i for i in input_tensors if i.requires_grad),
-                            grad_outputs=tuple(torch.zeros_like(o) for o in warmup_outputs),
-                            only_inputs=True,
-                            allow_unused=True,
-                        )
+                if self.grad_enabled:
+                    warmup_outputs = self.get_tensors(warmup_outputs)
+                    warmup_outputs = tuple(o for o in warmup_outputs if o.requires_grad)
+                    input_tensors = self.get_tensors(warmup_args, warmup_kwargs)
+                    torch.autograd.grad(
+                        outputs=warmup_outputs,
+                        inputs=tuple(i for i in input_tensors if i.requires_grad),
+                        grad_outputs=tuple(torch.zeros_like(o) for o in warmup_outputs),
+                        only_inputs=True,
+                        allow_unused=True,
+                    )
 
-                    if self.gtp_remat:
-                        # Join only GRAPHED-chain communication issued by this runner. Selecting
-                        # by both capture ownership and chain keeps UNGRAPHED work on its eager
-                        # lifecycle instead of turning it into a cross-graph handoff.
-                        warmup_params, warmup_ag_streams, warmup_rs_streams = (
-                            warmup_comms.get_comms_for_chains(is_graphed_chain)
-                        )
-                        wait_async_comms(graphed_only=True, params=warmup_params)
-                        self._wait_side_streams(warmup_ag_streams)
-                        self._wait_side_streams(warmup_rs_streams)
+                if self.gtp_remat:
+                    # Join only GRAPHED-chain communication issued by this runner. Selecting
+                    # by both capture ownership and chain keeps UNGRAPHED work on its eager
+                    # lifecycle instead of turning it into a cross-graph handoff.
+                    warmup_params, warmup_ag_streams, warmup_rs_streams = (
+                        warmup_comms.get_comms_for_chains(is_graphed_chain)
+                    )
+                    wait_async_comms(graphed_only=True, params=warmup_params)
+                    self._wait_side_streams(warmup_ag_streams)
+                    self._wait_side_streams(warmup_rs_streams)
             _set_warmup_end()
 
-        # Validation's actual capture must also preserve GTP handoff flags; the context
-        # above only protects warmup. Inference leaves preserve_model_state disabled.
-        preserve_prefetch_context = (
-            preserve_gtp_prefetch_state(self.base_module.parameters())
-            if preserve_model_state and self.gtp_remat and not self.grad_enabled
-            else nullcontext()
-        )
-        with grad_context, preserve_prefetch_context:
+        with grad_context:
             with self.get_quantization_context():
                 torch.cuda.synchronize()
                 # Register default CUDA generators ourselves (fixed in-place to have normal tensors)
@@ -1620,11 +1602,10 @@ class _CudaGraphRunner(torch.nn.Module):
                         self.fwd_completion_event.record()
 
                     if self.gtp_remat:
-                        # Forward only issues AG prefetches. Drain the operations directly.
-                        captured_params, captured_ag_streams, _ = (
-                            capture_comms.get_comms_for_chains(is_graphed_chain)
+                        # Forward only issues AG prefetches: join their streams.
+                        _, captured_ag_streams, _ = capture_comms.get_comms_for_chains(
+                            is_graphed_chain
                         )
-                        wait_async_comms(graphed_only=True, skip_rs=True, params=captured_params)
                         self._wait_side_streams(captured_ag_streams)
 
                 if self.gtp_remat:
@@ -1788,8 +1769,7 @@ class _CudaGraphRunner(torch.nn.Module):
                 captured_params, captured_ag_streams, captured_rs_streams = (
                     capture_comms.get_comms_for_chains(is_graphed_chain)
                 )
-                # Phase 1: drain AG
-                wait_async_comms(graphed_only=True, skip_rs=True, params=captured_params)
+                # Phase 1: join the AG streams
                 self._wait_side_streams(captured_ag_streams)
 
                 # Release the next runner after AG drain but before RS drain.

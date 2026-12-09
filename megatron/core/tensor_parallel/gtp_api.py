@@ -32,6 +32,7 @@ try:
         gtp_remat_shard_dim0,
         gtp_remat_slice_rows,
         gtp_replica_rank,
+        inflight_wgrad_reduce_scatter_weights,
         initialize_graph_wgrad_rings,
         is_gtp_param,
         make_sharded_tensors_for_checkpoint_with_gtp_remat,
@@ -42,7 +43,6 @@ try:
         wrap_module_params_gtp,
     )
     from megatron.core.tensor_parallel.gtp_cuda_graphs import (
-        preserve_gtp_prefetch_state,
         set_cuda_graph_mempool,
         track_gtp_capture_comms,
     )
@@ -83,11 +83,11 @@ __all__ = [
     "gtp_remat_slice_rows",
     "gtp_replica_rank",
     "is_gtp_param",
+    "inflight_wgrad_reduce_scatter_weights",
     "initialize_graph_wgrad_rings",
     "make_sharded_tensors_for_checkpoint_with_gtp_remat",
     "move_gtp_weights_to_symm_pool",
     "register_prefetch_chain",
-    "preserve_gtp_prefetch_state",
     "set_cuda_graph_mempool",
     "track_gtp_capture_comms",
     "wait_async_comms",
