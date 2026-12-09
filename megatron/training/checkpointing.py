@@ -792,6 +792,8 @@ def save_grads(save_dir, state_dict, iteration, grad_label):
     )
 
 
+# Reports the save to the fault-tolerance monitor (no-op if FT is not enabled); reentrant.
+@ft_integration.checkpoint_save_section()
 def save_checkpoint(
     iteration,
     model,
@@ -874,9 +876,6 @@ def save_checkpoint(
 
     # Prepare E2E metrics at start of save checkpoint
     productive_metrics = on_save_checkpoint_start(checkpoint.async_save)
-
-    # Monitor for the checkpointing timeout (no-op if FT is not enabled)
-    ft_integration.on_checkpointing_start()
 
     # Only rank zero of the data parallel writes to the disk.
     model = unwrap_model(model)
@@ -1501,8 +1500,6 @@ def save_checkpoint(
 
         if on_saved is not None:
             on_saved()
-
-    ft_integration.on_checkpointing_end(is_async_finalization=False)
 
 
 def save_tokenizer_assets(
