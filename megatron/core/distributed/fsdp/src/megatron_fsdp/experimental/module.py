@@ -351,6 +351,7 @@ class FsdpModule:
 
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch weights for future hooks in this pass."""
+
         def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
             for event in order.successors():
                 phase = _weight_prefetch_phase(event.kind)
