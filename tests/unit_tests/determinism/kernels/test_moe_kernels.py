@@ -1105,6 +1105,18 @@ class TestMoEModules:
             torch.testing.assert_close(counts[:2], torch.full_like(counts[:2], expected_total))
             assert counts[2:].count_nonzero().item() == 0
 
+            # Removing padding changes the local row count but preserves every assignment.
+            exact_counts, local_rows, global_rows = moe_utils.get_tokens_per_expert_and_token_count(
+                routing_map[:valid_tokens],
+                (cp_group, layer.router.tp_group),
+                2,
+                with_padding_mask=False,
+                require_exact_counts=True,
+            )
+            assert local_rows == valid_tokens
+            assert global_rows.item() == expected_total
+            torch.testing.assert_close(exact_counts, counts, rtol=0, atol=0)
+
             with deterministic_algorithms(True):
                 outputs, grads = assert_module_replays_bit_exact(
                     layer,
