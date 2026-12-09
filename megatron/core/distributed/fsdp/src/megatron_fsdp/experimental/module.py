@@ -315,14 +315,8 @@ class FsdpModule:
             order.expect(event)
 
         self.unshard(Phase.FORWARD, wait=True)
-        prefetch_size = self._schedule_policy.forward_prefetch_size
-
-        def should_prefetch() -> bool:
-            return validate_order and prefetch_size != 0
-
-        if should_prefetch():
-            self._prefetch_parameter_groups(order, prefetch_size)
         if validate_order:
+            self._prefetch_parameter_groups(order, self._schedule_policy.forward_prefetch_size)
             order.advance()
 
     def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
