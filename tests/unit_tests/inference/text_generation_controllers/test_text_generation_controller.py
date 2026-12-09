@@ -429,6 +429,7 @@ def _make_async_sched_controller(context=None, model_config=None):
     controller._async_sched_forward = AsyncScheduleForwardState(is_valid=True)
     controller._async_sched_mtp_token_row_indices = None
     controller._all_logits_cuda = torch.empty(0)
+    controller._compacted_logits_cuda = None
     controller._sampled_tokens_cuda = torch.empty(context.max_requests, dtype=torch.int64)
 
     def sample_kernel(logits, n, _context, **kwargs):
@@ -697,6 +698,34 @@ def test_async_sched_mtp_forward_compaction_preserves_input_rows():
 
     assert controller._async_sched_forward.token_row_indices.tolist() == [30, 31, 20, 21]
     assert routing_record.row_indices.tolist() == [4, 5, 2, 3]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_async_sched_forward_compaction_reuses_staging_buffer():
+    """With a staging buffer, compacting the graph-owned logits allocates no logits copy."""
+    controller = _make_async_sched_controller(_make_async_sched_context(total_request_count=4))
+    controller._enable_cuda_graph = True
+    controller._all_logits_cuda = torch.randn(1, 4, 4096, device="cuda")
+    controller._compacted_logits_cuda = torch.empty_like(controller._all_logits_cuda[0])
+    logits_ptr = controller._all_logits_cuda.data_ptr()
+    survivor_idxs = torch.tensor([3, 1])
+    compacted_logits_bytes = survivor_idxs.numel() * controller._all_logits_cuda[0, 0].nbytes
+
+    for _ in range(3):
+        controller._async_sched_forward = AsyncScheduleForwardState(is_valid=True)
+        expected_logits = controller._all_logits_cuda[:, survivor_idxs, :].clone()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        allocated_before = torch.cuda.memory_allocated()
+
+        controller._compact_async_sched_forward(survivor_idxs)
+
+        torch.cuda.synchronize()
+        assert torch.cuda.max_memory_allocated() - allocated_before < compacted_logits_bytes
+        assert controller._all_logits_cuda.data_ptr() == logits_ptr
+        assert torch.equal(
+            controller._all_logits_cuda[:, : survivor_idxs.numel(), :], expected_logits
+        )
 
 
 def test_publish_async_sched_routing_uses_saved_compacted_layout():
