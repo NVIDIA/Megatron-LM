@@ -409,10 +409,12 @@ class FullCudaGraphWrapper:
         captured = any(graph is not None for graph in cls.cuda_graph.values())
         if captured:
             torch.cuda.synchronize()
+        discarded = False
         for graph_stage, graph in cls.cuda_graph.items():
             if stage is not None and graph_stage != stage:
                 continue
             if graph is not None:
+                discarded = True
                 # FullIterationGradCopy can still hold the training graph after reset.
                 graph.reset()
                 release_capture_constants(graph)
@@ -430,6 +432,7 @@ class FullCudaGraphWrapper:
                 from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
 
                 if OptimizerCudaGraphWrapper.cuda_graph is not None:
+                    discarded = True
                     logger.warning(
                         "Discarding the optimizer CUDA graph along with the training graph"
                     )
@@ -441,7 +444,7 @@ class FullCudaGraphWrapper:
             gc.collect()
         # After the collection, so a graph dropped above no longer counts as a pool user.
         release_shared_graph_pool_if_unused()
-        if captured:
+        if discarded:
             # A discarded graph's pool memory stays cached in that pool, where eager steps
             # cannot use it, until the cache is emptied. Without this the eager steps that
             # follow a reset reserve their working memory on top of it.

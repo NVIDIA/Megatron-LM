@@ -188,8 +188,45 @@ class TestTrainingGraphReset:
             assert FullCudaGraphWrapper.cuda_graph["training"] is not None
             # Entering a capture empties the cache as well; count the reset's call only.
             empty_cache.reset_mock()
+            # A live training graph alone does not make a validation reset discard anything.
+            train.reset_cuda_graph(stage="validation")
+            empty_cache.assert_not_called()
+            assert FullCudaGraphWrapper.cuda_graph["training"] is not None
+
             train.reset_cuda_graph()
             empty_cache.assert_called_once()
+
+    def test_direct_optimizer_reset_releases_the_pool_then_recaptures(self, graph_env):
+        """The optimizer graph may be the shared pool's last user when it is reset on its own."""
+        weight = torch.zeros(1024, device="cuda")
+
+        def optimizer_step():
+            weight.sub_(1)
+
+        optimizer = OptimizerCudaGraphWrapper(
+            optimizer_step, cuda_graph_warmup_steps=1, use_single_mempool=True
+        )
+        for _ in range(2):  # eager warmup, capture
+            optimizer()
+        assert OptimizerCudaGraphWrapper.cuda_graph is not None
+        first_pool = full_cuda_graph._shared_graph_pool
+        assert first_pool is not None
+
+        OptimizerCudaGraphWrapper.reset_cuda_graph()
+
+        assert OptimizerCudaGraphWrapper.cuda_graph is None
+        # The retired handle must not be captured into again.
+        assert full_cuda_graph._shared_graph_pool is None
+
+        weight.zero_()
+        for _ in range(3):  # eager warmup, capture, replay
+            optimizer()
+        torch.cuda.synchronize()
+
+        assert OptimizerCudaGraphWrapper.cuda_graph is not None
+        assert full_cuda_graph._shared_graph_pool is not None
+        assert full_cuda_graph._shared_graph_pool != first_pool
+        torch.testing.assert_close(weight, torch.full_like(weight, -3))
 
 
 class TestSharedGraphPoolRelease:
