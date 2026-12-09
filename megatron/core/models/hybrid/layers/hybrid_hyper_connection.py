@@ -42,20 +42,12 @@ class HyperConnectionHybridLayer(MegatronModule):
         if hasattr(layer, 'tp_group'):
             self.tp_group = layer.tp_group
 
-    def activation_strategies(self) -> None:
-        """Release the inner layer's recomputed norms when its raw branches return."""
-        layer = self.inner_layer
-        if not isinstance(layer, TransformerLayer):
-            return
-        if hasattr(layer, "input_layernorm_recompute"):
-            layer.input_layernorm_recompute.also_release_on_exit(
-                layer._forward_self_attention_output_with_bias,
-                select_output=lambda result: result[0][0],
-            )
-        if hasattr(layer, "pre_mlp_layernorm_recompute"):
-            layer.pre_mlp_layernorm_recompute.also_release_on_exit(
-                layer._forward_mlp_output_with_bias, select_output=lambda result: result[0][0]
-            )
+        if isinstance(layer, TransformerLayer):
+            # Split layers bypass the inner BDA. The outer layer output is downstream
+            # of the entire branch, including its offload commit and residual write.
+            for policy in (layer.input_layernorm_recompute, layer.pre_mlp_layernorm_recompute):
+                if policy is not None:
+                    policy.also_release_on_exit(self)
 
     def mamba_state_shapes_per_request(self) -> Optional[Tuple[Tuple[int], Tuple[int]]]:
         """Delegate Mamba inference state shape requests to the wrapped layer."""

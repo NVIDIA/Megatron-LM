@@ -7,7 +7,6 @@ import warnings
 from abc import ABC
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Union
 
 if TYPE_CHECKING:
@@ -23,7 +22,12 @@ except ImportError:
     from megatron.core.telemetry.fallbacks import managed_span as _otel_managed_span
 
 from megatron.core import parallel_state, tensor_parallel
-from megatron.core.activation_policy import CheckpointStrategy, CheckpointWithoutOutputStrategy
+from megatron.core.activation_policy import (
+    CheckpointWithoutOutputStrategy,
+    CheckpointWithOutputStrategy,
+    apply_checkpoint_strategies,
+    register_activation_strategy_on_function,
+)
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
@@ -345,6 +349,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
     output of the same size.
     """
 
+    # A subclass that builds its own children opts in when it installs the policy.
+    input_layernorm_recompute: CheckpointWithoutOutputStrategy | None = None
+    pre_mlp_layernorm_recompute: CheckpointWithoutOutputStrategy | None = None
+    mlp_recompute: CheckpointWithOutputStrategy | None = None
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -512,8 +521,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         self.mhc_checkpoint_input_layernorm = not is_identity(self.input_layernorm)
         self.mhc_checkpoint_pre_mlp_layernorm = not is_identity(self.pre_mlp_layernorm)
 
-        # Transitional: read only by the FSDP unit collector until it reads the installed
-        # strategies (the MLP is checkpointed by activation_strategies).
+        # The FSDP unit collector also uses this flag to identify recomputed MLPs.
         self.recompute_mlp = self.config.recompute_selected("mlp") and not self.is_moe_layer
 
         self._set_offload_modules()
@@ -537,18 +545,13 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 self._legacy_forward_post_mlp = klass._forward_post_mlp
                 break
 
-    def activation_strategies(self) -> None:
-        """Selective recompute of the layer's norms (``"layernorm"``) and MLP (``"mlp"``).
-
-        A half replayed by residual-stream or mHC replay runs its norm through the layer's replay
-        checkpoint instead, with the norm's strategy bypassed for that call.
-        """
         if self.config.recompute_selected("layernorm"):
             if not is_identity(self.input_layernorm):
-                self.input_layernorm_recompute = self.register_activation_strategy(
-                    CheckpointWithoutOutputStrategy(
-                        region=self.input_layernorm, release_event=self._apply_self_attn_bda_step
-                    )
+                self.input_layernorm_recompute = apply_checkpoint_strategies(
+                    strategies=CheckpointWithoutOutputStrategy(
+                        enter_event=self.pre_cross_attn_layernorm
+                    ),
+                    module=self.input_layernorm,
                 )
             if not is_identity(self.pre_mlp_layernorm) and (
                 self.config.cuda_graph_impl != "transformer_engine"
@@ -556,14 +559,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     self.config, self.is_moe_layer
                 )
             ):
-                self.pre_mlp_layernorm_recompute = self.register_activation_strategy(
-                    CheckpointWithoutOutputStrategy(
-                        region=self.pre_mlp_layernorm, release_event=self._apply_mlp_bda_step
-                    )
+                self.pre_mlp_layernorm_recompute = apply_checkpoint_strategies(
+                    strategies=CheckpointWithoutOutputStrategy(exit_event=self),
+                    module=self.pre_mlp_layernorm,
                 )
-
-                if self.config.cuda_graph_impl == "transformer_engine":
-                    self._configure_te_router_recompute(self.pre_mlp_layernorm_recompute)
 
             if self.config.fp8 or self.config.fp4:
                 from megatron.core.extensions.transformer_engine import (
@@ -572,8 +571,13 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
                 configure_layernorm_recompute_inputs(self)
 
-        if self.config.recompute_selected("mlp") and not self.is_moe_layer:
-            self.register_activation_strategy(CheckpointStrategy(self.mlp))
+        if self.recompute_mlp and not is_identity(self.mlp):
+            self.mlp_recompute = apply_checkpoint_strategies(
+                strategies=CheckpointWithOutputStrategy(
+                    use_te=bool(self.config.fp8 or self.config.fp4)
+                ),
+                module=self.mlp,
+            )
 
     def init_backward_dw_wrapper(self):
         """Initialize ``self.backward_dw_wrapper`` for delayed-wgrad scheduling.
@@ -1894,6 +1898,7 @@ class MoETransformerLayer(TransformerLayer):
     def __init__(self, *args, **kwargs):
         self.is_moe_layer = True
         self.use_partial_cudagraphs = False
+        self.moe_layer_recompute = False
         self._local_cudagraph_attr_names = None
 
         super().__init__(*args, **kwargs)
@@ -1929,6 +1934,18 @@ class MoETransformerLayer(TransformerLayer):
 
         if mode == 'partial':
             self.use_partial_cudagraphs = True
+            if (
+                not self.moe_layer_recompute
+                and self.config.cuda_graph_impl == "local"
+                and self.config.recompute_selected("moe")
+            ):
+                self._forward_partial_mlp = register_activation_strategy_on_function(
+                    self._forward_partial_mlp,
+                    strategy=CheckpointWithOutputStrategy(
+                        use_te=bool(self.config.fp8 or self.config.fp4)
+                    ),
+                )
+                self.moe_layer_recompute = True
             if not hasattr(self, 'cudagraph_manager_router'):
                 self.cudagraph_manager_router = CudaGraphManager(
                     self.config, self, function_name="_forward_mlp_router"
@@ -2063,8 +2080,7 @@ class MoETransformerLayer(TransformerLayer):
         """
         Executes the post-processing phase of the MoE block.
 
-        Handles combining the expert outputs, applying biases, re-registering
-        activation recomputation hooks if necessary, and performing the final
+        Handles combining the expert outputs, applying biases, and performing the final
         Bias-Dropout-Add. This method is isolated so it can be captured by cudagraphs.
 
         """
@@ -2073,15 +2089,25 @@ class MoETransformerLayer(TransformerLayer):
         output = apply_module(self.mlp)(None, intermediate_tensors=(output, shared_expert_output))
         return self._apply_mlp_bda_step((output, mlp_bias), residual)
 
-    def activation_strategies(self) -> None:
-        """Extend the base layer policies with local partial-graph MoE recompute."""
-        super().activation_strategies()
-        if self.config.recompute_selected("moe") and self.config.cuda_graph_impl == "local":
-            self.register_activation_strategy(
-                CheckpointStrategy(
-                    self._forward_mlp, active_when=attrgetter("use_partial_cudagraphs")
-                )
-            )
+    def _forward_partial_mlp(self, hidden_states, *, padding_mask=None, input_ids=None):
+        """Run the captured router and postprocess stages around eager expert computation."""
+        router_outputs = self._forward_mlp_router(
+            hidden_states, padding_mask=padding_mask, input_ids=input_ids
+        )
+        residual, hidden_states, probs, shared_expert_output, *token_dispatcher_attr_outputs = (
+            router_outputs
+        )
+
+        # CUDA outputs remain ordered by the graph-completion event. Only host outputs need
+        # a CPU-blocking wait before the eager dispatcher can consume them.
+        self._synchronize_router_host_outputs(token_dispatcher_attr_outputs)
+
+        expert_output, mlp_bias = self._forward_mlp_expert_compute(
+            hidden_states, probs, token_dispatcher_attr_outputs
+        )
+        return self._forward_mlp_postprocess(
+            residual, expert_output, shared_expert_output, mlp_bias
+        )
 
     def _forward_mlp(
         self,
@@ -2105,31 +2131,6 @@ class MoETransformerLayer(TransformerLayer):
                 "alongside inference."
             )
 
-        def _forward_mlp_partial_cudagraphs(
-            hidden_states, inference_context=None, padding_mask=None, input_ids=None
-        ):
-            router_outputs = self._forward_mlp_router(
-                hidden_states, padding_mask=padding_mask, input_ids=input_ids
-            )
-            (
-                residual,
-                hidden_states,
-                probs,
-                shared_expert_output,
-                *token_dispatcher_attr_outputs,
-            ) = router_outputs
-
-            # CUDA outputs remain ordered by the graph-completion event. Only host outputs need
-            # a CPU-blocking wait before the eager dispatcher can consume them.
-            self._synchronize_router_host_outputs(token_dispatcher_attr_outputs)
-
-            expert_output, mlp_bias = self._forward_mlp_expert_compute(
-                hidden_states, probs, token_dispatcher_attr_outputs
-            )
-            return self._forward_mlp_postprocess(
-                residual, expert_output, shared_expert_output, mlp_bias
-            )
-
         if self.use_partial_cudagraphs:
             hidden_states, padding_mask, input_ids, moe_unflatten_mbs = (
                 self._maybe_unflatten_for_moe(
@@ -2137,7 +2138,7 @@ class MoETransformerLayer(TransformerLayer):
                 )
             )
 
-            result = _forward_mlp_partial_cudagraphs(
+            result = self._forward_partial_mlp(
                 hidden_states, padding_mask=padding_mask, input_ids=input_ids
             )
 

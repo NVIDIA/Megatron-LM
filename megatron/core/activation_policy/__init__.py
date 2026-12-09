@@ -1,10 +1,14 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Activation memory policies: recompute and offloading of activations.
 
-A module declares its :mod:`.strategies` in ``MegatronModule.activation_strategies``, built from
-its config (for example ``TransformerConfig.recompute_selected``); they are installed once the
-module is constructed. Registration binds the selected callables on their owner. Checkpointed children
-use the ordinary module call, including their PyTorch hooks.
+Layers apply policies in their constructors after building their children.
+``ActivationStrategy`` owns installation and cleanup. Each concrete policy selects its hook
+types and ordering and defines what happens during execution.
+Calling ``apply_checkpoint_strategies(strategies=policy, module=child)`` installs hooks
+on that instance, including its aliases. The layer retains the policy handle for configuring
+release events or detaching hooks.
+For a function or bound method, assign the callable returned by
+``register_activation_strategy_on_function(function, strategy=policy)`` during setup.
 
 The mechanisms behind the strategies live in :mod:`.recompute` and :mod:`.offload`.
 
@@ -16,12 +20,13 @@ model code.
 import importlib
 
 _EXPORTS = {
-    "CheckpointStrategy": "strategies",
+    "ActivationStrategy": "runtime",
+    "apply_checkpoint_strategies": "runtime",
+    "register_activation_strategy_on_function": "runtime",
+    "CheckpointWithOutputStrategy": "strategies",
     "CheckpointWithoutOutputStrategy": "strategies",
-    "Event": "runtime",
     "Strategy": "strategies",
-    "has_strategy": "runtime",
-    "installed_strategies": "runtime",
+    "TensorParallelCheckpointStrategy": "strategies",
 }
 
 __all__ = sorted(_EXPORTS)

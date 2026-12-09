@@ -5,7 +5,7 @@ from contextlib import nullcontext
 import pytest
 import torch
 
-from megatron.core.activation_policy import CheckpointWithoutOutputStrategy, installed_strategies
+from megatron.core.activation_policy import CheckpointWithoutOutputStrategy
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -546,10 +546,9 @@ class TestHybridStackMHC:
         stack, out, dx, grads = run(recompute=True)
 
         layer = stack.layers[0].inner_layer
-        (strategy,) = installed_strategies(layer)[layer.pre_mlp_layernorm]
+        strategy = layer.pre_mlp_layernorm_recompute
         assert isinstance(strategy, CheckpointWithoutOutputStrategy)
-        assert strategy is layer.pre_mlp_layernorm_recompute
-        assert strategy._checkpoint is None
+        assert not strategy._pending
         assert torch.equal(out, ref_out)
         assert torch.equal(dx, ref_dx)
         assert grads.keys() == ref_grads.keys()

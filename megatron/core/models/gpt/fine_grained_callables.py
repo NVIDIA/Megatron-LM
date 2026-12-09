@@ -283,8 +283,13 @@ def build_transformer_layer_callables(layer: TransformerLayer):
     pre_dispatch_func = submodule_pre_dispatch_forward
     dispatch_func = submodule_dispatch_forward if is_moe else raise_not_implemented
     mlp_func = submodule_moe_forward if is_moe else mlp_wrapper
-    if is_moe and hasattr(layer, "pre_mlp_layernorm_recompute"):
-        mlp_func = layer.pre_mlp_layernorm_recompute.wrap_release(mlp_func)
+    if layer.pre_mlp_layernorm_recompute:
+        if is_moe:
+            pre_dispatch_func, mlp_func = layer.pre_mlp_layernorm_recompute.release_across_stages(
+                pre_dispatch_func, mlp_func
+            )
+        else:
+            mlp_func = layer.pre_mlp_layernorm_recompute.release_after(mlp_func)
     combine_func = submodule_combine_forward if is_moe else raise_not_implemented
 
     layer.init_backward_dw_wrapper()

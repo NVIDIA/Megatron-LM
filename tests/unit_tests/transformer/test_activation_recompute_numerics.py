@@ -2,8 +2,8 @@
 
 """Numerical parity of activation recomputation against the no-recompute baseline.
 
-Every recompute path that routes through ``precision_aware_checkpoint`` -- full-layer
-recompute, selective MLP / MoE / shared-expert recompute, and MTP recompute -- must
+Full-layer
+recompute, selective MLP / MoE / shared-expert recompute, and MTP recompute must
 reproduce the baseline loss and every parameter gradient under BF16, MXFP8, and NVFP4.
 """
 
@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from megatron.core import recompute as recompute_module
-from megatron.core.activation_policy import strategies as strategies_module
+from megatron.core.activation_policy.recompute import checkpointing
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_spec,
     get_gpt_mtp_block_spec,
@@ -55,7 +55,7 @@ pytestmark = [pytest.mark.internal, pytest.mark.launch_on_gb200]
 
 _FULL = {"recompute_granularity": "full", "recompute_method": "uniform", "recompute_num_layers": 1}
 
-# case id -> (model kind, recompute args, modules whose precision_aware_checkpoint must fire)
+# case id -> (model kind, recompute args, expected checkpoint backends)
 _RECOMPUTE_CASES = {
     "full": ("dense", _FULL, {"recompute"}),
     "full_distribute_saved_activations": (
@@ -84,7 +84,6 @@ _RECOMPUTE_CASES = {
 }
 
 _CALL_SITE_MODULES = {
-    "activation_policy": strategies_module,
     "recompute": recompute_module,
     "moe_layer": moe_layer_module,
     "multi_token_prediction": mtp_module,
@@ -275,8 +274,7 @@ class TestActivationRecomputeNumerics:
 
     @staticmethod
     def spy_on_checkpoint(monkeypatch):
-        """Record which call sites reach precision_aware_checkpoint, and with what, plus
-        which checkpoint primitive each call dispatched to.
+        """Record each native checkpoint call or hook region and its precision backend.
 
         Parity alone cannot tell "recomputed correctly" from "never checkpointed": both
         match the baseline. The primitive record proves every call really checkpointed.
@@ -300,6 +298,23 @@ class TestActivationRecomputeNumerics:
                 return real_checkpoint(function, config, tp_group, *args, **kwargs)
 
             monkeypatch.setattr(module, "precision_aware_checkpoint", spy)
+
+        real_hook_init = checkpointing.HookedCheckpoint.__init__
+
+        def hook_spy(frame, forward, tensors, **kwargs):
+            calls.append(
+                {
+                    "site": "activation_policy",
+                    "tp_group": kwargs["tp_group"],
+                    "distribute_saved_activations": kwargs["distribute_saved_activations"],
+                }
+            )
+            primitives.append(
+                ("hook_te" if kwargs["use_te"] else "hook", kwargs["distribute_saved_activations"])
+            )
+            real_hook_init(frame, forward, tensors, **kwargs)
+
+        monkeypatch.setattr(checkpointing.HookedCheckpoint, "__init__", hook_spy)
 
         real_tp_checkpoint = transformer_utils.tensor_parallel.checkpoint
 
@@ -376,14 +391,24 @@ class TestActivationRecomputeNumerics:
             assert all(
                 call["distribute_saved_activations"] == want_distributed for call in calls
             ), f"unexpected distribute_saved_activations: {calls}"
-            assert all(call["tp_group"] is not None for call in calls), "missing TP group"
-            # FP8 and FP4 recompute must go through TE's checkpoint; everything else
-            # through tensor_parallel.checkpoint -- one primitive call per checkpoint.
+            assert all(
+                call["tp_group"] is not None
+                for call in calls
+                if call["site"] != "activation_policy" or want_distributed
+            ), "missing TP group"
+            # Native and hook-backed regions must each use the configured precision.
             expected_primitive = (
                 "te_checkpoint" if precision in ("mxfp8", "nvfp4") else "tensor_parallel.checkpoint"
             )
             # ...and must forward distribute_saved_activations unchanged.
-            expected_primitives = [(expected_primitive, want_distributed)] * len(calls)
+            hook_primitive = "hook_te" if precision in ("mxfp8", "nvfp4") else "hook"
+            expected_primitives = [
+                (
+                    hook_primitive if call["site"] == "activation_policy" else expected_primitive,
+                    want_distributed,
+                )
+                for call in calls
+            ]
             assert (
                 primitives == expected_primitives
             ), f"expected {expected_primitives}, got {primitives}"

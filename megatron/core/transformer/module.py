@@ -2,7 +2,6 @@
 
 """Megatron Module."""
 
-import functools
 from typing import Any, Optional, Tuple
 
 import torch
@@ -10,7 +9,6 @@ from torch.autograd import Variable
 from torch.nn.parameter import Parameter
 
 from megatron.core import parallel_state
-from megatron.core.activation_policy.runtime import ActivationStrategies
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
@@ -79,32 +77,6 @@ class MegatronModule(torch.nn.Module):
         super().__init__()
         self.config = config
 
-    def __init_subclass__(cls, **kwargs):
-        """Declare strategies after the concrete layer has finished building its children."""
-        super().__init_subclass__(**kwargs)
-        if cls.activation_strategies is MegatronModule.activation_strategies:
-            return
-
-        init = cls.__init__
-        declaration = vars(cls).get("activation_strategies")
-
-        @functools.wraps(init)
-        def initialize(self, *args, **kwargs):
-            init(self, *args, **kwargs)
-            # Only a constructor that actually ran can supply a declaration.
-            if declaration is type(self).activation_strategies:
-                self._pending_activation_declaration = declaration
-            if cls is type(self):
-                pending = vars(self).pop("_pending_activation_declaration", None)
-                if pending is not None:
-                    pending(self)
-
-        cls.__init__ = initialize
-
-    @functools.cached_property
-    def _activation_strategies(self):
-        return ActivationStrategies(self)
-
     @classmethod
     def estimate_flops(
         cls,
@@ -125,22 +97,6 @@ class MegatronModule(torch.nn.Module):
         raise NotImplementedError(
             f"{cls.__name__} must implement estimate_flops for layer FLOP accounting."
         )
-
-    def activation_strategies(self) -> None:
-        """Declare policies for this module with ``register_activation_strategy``.
-
-        Called once after construction. Subclasses can call super().activation_strategies()
-        and amend the inherited strategy handles.
-        """
-
-    def register_activation_strategy(self, strategy):
-        """Apply a strategy to its region and return the handle used to amend or remove it."""
-        self._activation_strategies.register(strategy)
-        return strategy
-
-    def remove_activation_strategy(self, strategy):
-        """Remove a registered strategy and its release boundaries."""
-        self._activation_strategies.remove(strategy)
 
     def refresh_cache(self) -> None:
         """Refresh state derived from parameters after an in-place weight refit.

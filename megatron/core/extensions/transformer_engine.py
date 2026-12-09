@@ -4411,9 +4411,9 @@ def te_supports_deterministic_moe_aux_loss() -> bool:
 
 def configure_layernorm_recompute_inputs(layer):
     """Make FP8/FP4 consumers save the norm output that replay will rebuild."""
-    if hasattr(layer, "input_layernorm_recompute"):
+    if layer.input_layernorm_recompute:
         layer.self_attention.set_for_recompute_input_layernorm()
-    if hasattr(layer, "pre_mlp_layernorm_recompute"):
+    if layer.pre_mlp_layernorm_recompute:
         if layer.is_moe_layer:
             layer.mlp.set_for_recompute_pre_mlp_layernorm()
         else:

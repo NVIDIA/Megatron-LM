@@ -2106,12 +2106,14 @@ class CudaGraphManager(torch.nn.Module):
 
     def call_ddp_preforward_hook(self, module):
         """Call any DDP pre-forward hooks which are used to launch async data parallel
-        param gather. Any other pre-forward hooks are not allowed."""
+        param gather. Captured activation hooks have already run during graph recording."""
 
         from megatron.core.distributed import distributed_data_parallel
 
         if module._forward_pre_hooks:
             for _, hook in module._forward_pre_hooks.items():
+                if getattr(hook, "_cuda_graph_captured_forward_hook", False) is True:
+                    continue
                 assert (
                     inspect.getmodule(hook) == distributed_data_parallel
                 ), "Tried to cudagraph a module with user registered pre-forward hooks, \

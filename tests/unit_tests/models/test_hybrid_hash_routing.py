@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from megatron.core import tensor_parallel
+from megatron.core.activation_policy import CheckpointWithoutOutputStrategy
 from megatron.core.context_parallel.utils import ContextParallelBatch
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_allocation import PipelineSplit
@@ -254,7 +255,10 @@ def test_hybrid_stack_full_recompute_preserves_ids_and_non_transformer_signature
 def test_hybrid_mhc_runs_full_layer_for_multiple_branches(extra_branch):
     layer = RecordingHashMlpTransformerLayer()
     setattr(layer, extra_branch, torch.nn.Linear(8, 8))
-    layer.pre_mlp_layernorm_recompute = mock.Mock()
+    layer.pre_mlp_layernorm = torch.nn.Identity()
+    policy = layer.pre_mlp_layernorm_recompute = CheckpointWithoutOutputStrategy(
+        layer.pre_mlp_layernorm, exit_event=layer
+    )
     layer.forward = mock.Mock(side_effect=lambda value, **kwargs: (value * 2, None))
     wrapper = wrap_with_passthrough_mhc(layer)
 
@@ -262,7 +266,7 @@ def test_hybrid_mhc_runs_full_layer_for_multiple_branches(extra_branch):
     output, _ = wrapper(value, attention_mask=None)
     torch.testing.assert_close(output, value * 2)
     layer.forward.assert_called_once()
-    layer.pre_mlp_layernorm_recompute.release_on_exit.assert_not_called()
+    assert wrapper.inner_layer.pre_mlp_layernorm_recompute is policy
 
 
 def test_hybrid_mhc_wrapper_passes_ids_and_recompute_manager_to_mlp_branch():

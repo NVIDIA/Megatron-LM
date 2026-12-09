@@ -28,6 +28,15 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
     def register_te_cuda_graph(self):
         """Initialize Transformer graph state and validate its activation offload scopes."""
         super().register_te_cuda_graph()
+        if (
+            self.pre_mlp_layernorm_recompute
+            and self.is_moe_layer
+            and CudaGraphModule.moe_router in self.config.cuda_graph_modules
+        ):
+            # Partial MoE capture returns its graph outputs as a list, before the residual add.
+            self.pre_mlp_layernorm_recompute.also_release_on_exit(
+                self.mlp, select_output=lambda output: output if isinstance(output, list) else None
+            )
         # Batch-first shape of the padding_mask this layer received in eager execution (the
         # cuda_graph_warmup_steps), recorded in _forward_attention before any MLP chunking.
         self._te_cuda_graph_padding_mask_shape_seen: Optional[tuple[int, ...]] = None
@@ -406,15 +415,6 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         megakernel = self._cuda_graph_megakernel()
         if megakernel is not None:
             megakernel.cuda_graphs_deleted()
-
-    def _configure_te_router_recompute(self, strategy):
-        """A partial router capture bypasses the MLP residual add."""
-        if self.is_moe_layer and CudaGraphModule.moe_router in self.config.cuda_graph_modules:
-            # The last output is the residual. Each preceding graph output can trigger replay.
-            strategy.also_release_on_exit(
-                self._te_cuda_graph_mlp_capture_output,
-                select_output=lambda outputs: outputs[:-1] if outputs is not None else None,
-            )
 
     def _te_cuda_graph_mlp_capture_output(self, mlp_output_with_bias, residual):
         """Return partial-capture outputs, or None to continue normal execution."""

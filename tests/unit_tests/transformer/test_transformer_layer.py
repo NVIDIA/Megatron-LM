@@ -10,12 +10,14 @@ import torch
 
 from megatron.core import parallel_state
 from megatron.core.activation_policy import (
-    CheckpointStrategy,
     CheckpointWithoutOutputStrategy,
-    has_strategy,
+    CheckpointWithOutputStrategy,
 )
-from megatron.core.activation_policy import runtime as activation_runtime
-from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
+from megatron.core.dist_checkpointing.mapping import (
+    ShardedObject,
+    ShardedTensor,
+    ShardedTensorFactory,
+)
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.inference.contexts import StaticInferenceContext
 from megatron.core.inference.utils import InferenceMode
@@ -25,6 +27,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_submodules,
 )
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
+from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
 from megatron.core.tensor_parallel.random import (
     HAVE_TE,
     CheckpointWithoutOutputManager,
@@ -56,6 +59,14 @@ from megatron.core.transformer.transformer_layer import (
 )
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils
+
+
+def _local_submodules_with_torch_norms(num_experts=None):
+    return dataclasses.replace(
+        get_gpt_layer_local_submodules(num_experts=num_experts),
+        input_layernorm=WrappedTorchNorm,
+        pre_mlp_layernorm=WrappedTorchNorm,
+    )
 
 
 def _make_mhc_layer_spec(*, stages="both", **kwargs):
@@ -133,9 +144,7 @@ class TestParallelTransformerLayer:
         assert num_weights == 1884
 
     def test_mlp_recompute_is_an_activation_strategy(self):
-        assert not has_strategy(
-            self.parallel_transformer_layer, self.parallel_transformer_layer.mlp, CheckpointStrategy
-        )
+        assert self.parallel_transformer_layer.mlp_recompute is None
         config = dataclasses.replace(
             self.parallel_transformer_layer.config,
             recompute_granularity="selective",
@@ -143,7 +152,57 @@ class TestParallelTransformerLayer:
         )
         layer = TransformerLayer(config, get_gpt_layer_with_transformer_engine_submodules())
         assert layer.recompute_mlp
-        assert has_strategy(layer, layer.mlp, CheckpointStrategy)
+        assert isinstance(layer.mlp_recompute, CheckpointWithOutputStrategy)
+
+    def test_recompute_preserves_gated_mlp_shards(self):
+        config = dataclasses.replace(
+            self.parallel_transformer_layer.config,
+            gated_linear_unit=True,
+            activation_func=torch.nn.functional.silu,
+        )
+        plain = TransformerLayer(config, _local_submodules_with_torch_norms())
+        wrapped = TransformerLayer(
+            dataclasses.replace(
+                config, recompute_granularity="selective", recompute_modules=["mlp"]
+            ),
+            _local_submodules_with_torch_norms(),
+        )
+        wrapped.load_state_dict(plain.state_dict(), strict=True)
+        offsets = ((0, 1, 2),)
+        expected = plain.sharded_state_dict("decoder.", offsets)
+        actual = wrapped.sharded_state_dict("decoder.", offsets)
+        assert actual.keys() == expected.keys()
+        assert isinstance(actual["decoder.mlp.linear_fc1.weight"], ShardedTensorFactory)
+        for key in expected:
+            if not key.startswith("decoder.mlp."):
+                continue
+            left, right = actual[key], expected[key]
+            assert type(left) is type(right)
+            if isinstance(right, ShardedTensorFactory):
+                assert left.key == right.key and left.replica_id == right.replica_id
+                pairs = zip(left.build(), right.build(), strict=True)
+            else:
+                pairs = [(left, right)]
+            for wrapped_shard, plain_shard in pairs:
+                assert wrapped_shard.without_data() == plain_shard.without_data()
+                if isinstance(plain_shard, ShardedTensor):
+                    torch.testing.assert_close(wrapped_shard.data, plain_shard.data)
+
+    def test_selective_layernorm_recompute_rejects_apex(self):
+        from megatron.core.ops.norm import fused_layer_norm
+
+        config = self.parallel_transformer_layer.config
+        with patch.object(fused_layer_norm, "HAVE_FUSED_LAYER_NORM", True):
+            submodules = get_gpt_layer_local_submodules()
+            layer = TransformerLayer(config, submodules)
+            assert isinstance(layer.input_layernorm, fused_layer_norm.FusedLayerNorm)
+            config = dataclasses.replace(
+                config, recompute_granularity="selective", recompute_modules=["layernorm"]
+            )
+            with pytest.raises(
+                TypeError, match="CheckpointWithoutOutputStrategy on FusedLayerNorm"
+            ):
+                TransformerLayer(config, submodules)
 
     def test_te_router_graph_skips_only_moe_pre_mlp_norm(self):
         config = TransformerConfig(
@@ -160,13 +219,42 @@ class TestParallelTransformerLayer:
             attention_dropout=0,
         )
         for num_experts in (None, 2):
-            layer = TransformerLayer(
-                config, get_gpt_layer_local_submodules(num_experts=num_experts)
-            )
-            assert has_strategy(layer, layer.input_layernorm, CheckpointWithoutOutputStrategy)
-            assert has_strategy(
-                layer, layer.pre_mlp_layernorm, CheckpointWithoutOutputStrategy
-            ) == (num_experts is None)
+            layer = TransformerLayer(config, _local_submodules_with_torch_norms(num_experts))
+            assert isinstance(layer.input_layernorm_recompute, CheckpointWithoutOutputStrategy)
+            assert (layer.pre_mlp_layernorm_recompute is not None) == (num_experts is None)
+
+    @pytest.mark.parametrize("scheduled", [False, True])
+    def test_chunked_mlp_releases_norm_after_all_chunks(self, scheduled):
+        from megatron.core.models.gpt.fine_grained_callables import (
+            build_transformer_layer_callables,
+        )
+
+        config = dataclasses.replace(
+            self.parallel_transformer_layer.config,
+            mlp_chunks_for_training=2,
+            recompute_granularity="selective",
+            recompute_modules=["layernorm"],
+        )
+        layer = TransformerLayer(config, _local_submodules_with_torch_norms()).cuda()
+        norm_outputs = []
+        layer.pre_mlp_layernorm.register_forward_hook(
+            lambda module, args, output: norm_outputs.append(output)
+        )
+        chunk_sizes = []
+        layer.mlp.register_forward_pre_hook(
+            lambda module, args: chunk_sizes.append(args[0].size(0))
+        )
+        x = torch.randn(8, 2, config.hidden_size, device="cuda", requires_grad=True)
+        if scheduled:
+            forward_funcs, _ = build_transformer_layer_callables(layer)
+            output = forward_funcs[2](None, x)
+        else:
+            output, _ = layer(x, attention_mask=None)
+        assert chunk_sizes == [4, 4]
+        assert norm_outputs[0].untyped_storage().nbytes() == 0
+        output.sum().backward()
+        assert norm_outputs[0].untyped_storage().nbytes() > 0
+        assert x.grad is not None
 
     def test_te_router_capture_releases_norm_on_graph_outputs(self):
         config = TransformerConfig(
@@ -180,22 +268,27 @@ class TestParallelTransformerLayer:
             recompute_granularity="selective",
             recompute_modules=["layernorm"],
         )
-        layer = TransformerLayer(config, get_gpt_layer_local_submodules(num_experts=2)).cuda()
+        layer = TransformerLayer(config, _local_submodules_with_torch_norms(num_experts=2)).cuda()
         residual = torch.randn(8, 2, 128, device="cuda", requires_grad=True)
         normed = layer.pre_mlp_layernorm(residual)
         branches = [normed.sin(), normed.square()]
         capture = layer._te_cuda_graph_mlp_capture_output
-        assert capture(branches, residual) is None
+        with patch.object(layer.mlp, "forward", return_value=(branches[0], None)):
+            assert capture(layer.mlp(normed), residual) is None
         assert normed.untyped_storage().nbytes() > 0
-        with patch("megatron.core.transformer.cuda_graphs.is_graph_capturing", return_value=True):
-            outputs = capture(branches, residual)
+        with (
+            patch("megatron.core.transformer.cuda_graphs.is_graph_capturing", return_value=True),
+            patch.object(layer.mlp, "forward", return_value=branches),
+        ):
+            outputs = capture(layer.mlp(normed), residual)
         assert outputs[-1] is residual
         assert normed.untyped_storage().nbytes() == 0
         outputs[1].sum().backward()
         assert normed.untyped_storage().nbytes() > 0
         assert torch.isfinite(residual.grad).all()
 
-    def test_layernorm_recompute_is_an_activation_strategy_and_matches(self):
+    @pytest.mark.parametrize("modules", [["layernorm"], ["layernorm", "mlp"]])
+    def test_layernorm_recompute_is_an_activation_strategy_and_matches(self, modules):
         def build(recompute):
             model_parallel_cuda_manual_seed(123)
             config = TransformerConfig(
@@ -206,10 +299,10 @@ class TestParallelTransformerLayer:
                 hidden_dropout=0.0,
                 attention_dropout=0.0,
                 recompute_granularity="selective" if recompute else None,
-                recompute_modules=["layernorm"] if recompute else None,
+                recompute_modules=modules if recompute else None,
             )
             # The local spec has separate norm modules (the TE spec fuses them into the linears).
-            return TransformerLayer(config, get_gpt_layer_local_submodules()).cuda()
+            return TransformerLayer(config, _local_submodules_with_torch_norms()).cuda()
 
         def run(layer, recompute):
             x = torch.randn(
@@ -220,10 +313,11 @@ class TestParallelTransformerLayer:
             output, _ = layer(x, attention_mask=mask)
             if recompute:
                 # Both norm outputs were released at their residual adds: nothing is pending.
-                assert layer.input_layernorm_recompute._checkpoint is None
-                assert layer.pre_mlp_layernorm_recompute._checkpoint is None
+                assert not layer.input_layernorm_recompute._pending
+                assert not layer.pre_mlp_layernorm_recompute._pending
             else:
-                assert not activation_runtime.installed_strategies(layer)
+                assert layer.input_layernorm_recompute is None
+                assert layer.pre_mlp_layernorm_recompute is None
             output.sum().backward()
             grads = {name: p.grad.clone() for name, p in layer.named_parameters()}
             return output.detach(), x.grad, grads
@@ -231,8 +325,8 @@ class TestParallelTransformerLayer:
         reference = build(False)
         layer = build(True)
         layer.load_state_dict(reference.state_dict())
-        for norm in (layer.input_layernorm, layer.pre_mlp_layernorm):
-            assert has_strategy(layer, norm, CheckpointWithoutOutputStrategy)
+        for policy in (layer.input_layernorm_recompute, layer.pre_mlp_layernorm_recompute):
+            assert isinstance(policy, CheckpointWithoutOutputStrategy)
         ref_out, ref_dx, ref_grads = run(reference, recompute=False)
         out, dx, grads = run(layer, recompute=True)
         # The norm outputs went through the strategies, not the in-layer checkpoint.
@@ -716,6 +810,7 @@ class TestTransformerLayerCudaGraphManagers:
             assert len(manager.cudagraph_runners) == (2 if recompute_moe else 1)
             assert all(runner.fwd_graph is not None for runner in manager.cudagraph_runners)
 
+        partial_cg_layer.transition_cudagraph_scope("partial")
         partial_cg_layer.zero_grad(set_to_none=True)
         hidden_states.grad = None
         partial_cg_output, _ = partial_cg_layer(hidden_states.clone(), attention_mask=None)

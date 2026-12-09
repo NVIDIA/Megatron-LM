@@ -246,14 +246,15 @@ def test_ordinary_tuple_norm_preserves_selected_residual_and_gradients(
     observe = torch.nn.Identity()
     if recompute:
         # As TransformerLayer installs it for "layernorm" recompute.
-        policy = CheckpointWithoutOutputStrategy(region=norm, release_event=observe)
-        actual.register_activation_strategy(policy)
+        CheckpointWithoutOutputStrategy(norm, exit_event=observe)
     value = torch.randn(2, 1, 4, device=norm.weight.device, requires_grad=True)
     saved_value = value.detach().clone()
     expected_branch = saved_value.square()
     expected_sum = expected_branch + saved_value
     branch, residual, state = _read(actual, value, is_mlp)
-    assert state == () and residual is norm.selected[0]
+    assert state == () and residual.data_ptr() == norm.selected[0].data_ptr()
+    if not recompute:
+        assert residual is norm.selected[0]
     assert residual is not value and residual.data_ptr() == value.data_ptr()
     torch.testing.assert_close(residual, value)
     boundary = (branch + residual).square().sum()
