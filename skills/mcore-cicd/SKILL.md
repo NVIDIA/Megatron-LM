@@ -14,6 +14,11 @@ metadata:
 
 For PR-label or trigger questions, lead with the exact values:
 
+- `/ci <full-sha>` (PR comment, write access) starts CI on that head. Every new
+  commit needs a new `/ci`. `/review <full-sha>` or `/review-approve <full-sha>`
+  requests an Autobot review. Both copy the head to `pull-request/<N>` first
+  when needed; never post `/ok to test` yourself, because it only copies the
+  head and starts no costly CI.
 - `Run Merge-Queue jobs`: selects the actual merge-group configuration:
   `scope=L1`, `n_repeat=1`, `lightweight=false`, `cadence=mergegroup`, no cadence
   bypass, full unit buckets, dev images, AWS H100 routing, MBridge L1, no NeMo RL.
@@ -44,13 +49,17 @@ For PR-label or trigger questions, lead with the exact values:
 
 The main workflow is `.github/workflows/cicd-main.yml`. It triggers on pushes
 to branches matching `pull-request/[0-9]+` and `deploy-release/*`, on merge
-groups, and on manual dispatch.
+groups, and on manual dispatch. On `pull-request/*` pushes, costly jobs wait at
+`cicd-wait-for-ci-command` until `/ci <full-sha>` on the PR approves the
+protected `public-ci` environment, then at `cicd-wait-in-queue` for the `test`
+concurrency queue.
 
 ```text
 is-not-external-contributor
   └─ pre-flight
        └─ configure          # determines scope, container tag, n_repeat
             ├─ linting
+            │    └─ cicd-wait-for-ci-command → cicd-wait-in-queue  # `/ci <sha>` gate, then `test` queue; costly jobs wait on both
             ├─ cicd-container-build
             │    ├─ cicd-parse-unit-tests → cicd-unit-tests-latest
             │    ├─ cicd-parse-integration-tests-h100 → cicd-integration-tests-latest-h100
@@ -96,7 +105,8 @@ functional-test slot and are held when `ALLOW_PR_RUN_ALL_TESTS=false`.
 | **`Run NeMoRL tests`** | Also triggers NeMo RL's Megatron functional test suite outside merge-queue mode |
 
 Adding a label does not itself start `cicd-main.yml`; apply it before the next
-synthetic PR push or rerun the workflow after applying it.
+synthetic PR push or rerun the workflow after applying it. A rerun at the same
+head needs no new `/ci`.
 
 For combining queued changes into one validation PR, use
 [batch-and-test-mergequeue-prs](../batch-and-test-mergequeue-prs/SKILL.md).

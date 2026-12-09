@@ -133,7 +133,7 @@ jobs:
           signoff: true
           committer: "github-actions[bot] <github-actions[bot]@users.noreply.github.com>"
 
-      - name: Post /ok to test comment
+      - name: Post /ci comment
         env:
           GH_TOKEN: ${{ secrets.PAT }}
         run: |
@@ -143,7 +143,7 @@ jobs:
             exit 0
           fi
           SHA="${{ steps.create-pull-request.outputs.pull-request-head-sha }}"
-          gh pr comment "$PR_NUMBER" --body "/ok to test $SHA"
+          gh pr comment "$PR_NUMBER" --body "/ci $SHA"
 
       - name: Wait for CI checks
         env:

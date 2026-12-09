@@ -267,6 +267,7 @@ class TestAllReduceLNGrads:
             vocab_size=100,
             max_sequence_length=4,
             share_embeddings_and_output_weights=share_embeddings_and_output_weights,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def setup_method(self, method):
@@ -325,10 +326,14 @@ class TestAllReduceLNGrads:
 
 
 def test_shard_embedding_grad_allreduce_keeps_positional_args():
-    """The new field is keyword-only, so older positional calls keep their meaning."""
-    config = DistributedDataParallelConfig(False, False, False, False, True, 1, True)
-    assert config.use_distributed_optimizer is True
-    assert config.num_distributed_optimizer_instances == 1
+    """The new field is keyword-only, so positional calls keep their meaning."""
+    params = inspect.signature(DistributedDataParallelConfig).parameters
+    assert params["shard_embedding_grad_allreduce"].kind is inspect.Parameter.KEYWORD_ONLY
+    positional = [n for n, p in params.items() if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD]
+    # Pass every field up to check_for_nan_in_grad by position, as older callers do.
+    defaults = DistributedDataParallelConfig()
+    n = positional.index("check_for_nan_in_grad")
+    config = DistributedDataParallelConfig(*[getattr(defaults, f) for f in positional[:n]], True)
     assert config.check_for_nan_in_grad is True
     assert config.shard_embedding_grad_allreduce is False
     assert DistributedDataParallelConfig(
