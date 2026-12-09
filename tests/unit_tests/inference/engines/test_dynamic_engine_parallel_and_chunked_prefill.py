@@ -424,6 +424,45 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         unwrapped.compute_mtp_single_step = deterministic_mtp
 
     @staticmethod
+    def _assert_commit_graphs_share_static_inputs(env):
+        """Every captured commit-pass graph reads leading slices of the same three buffers.
+
+        The CUDA graph manager keeps a graph's captured inputs alive, so per-graph input
+        tensors would hold memory for the sum of all captured request counts. Each commit
+        graph's hidden states, token ids and positions must instead start at offset 0 of the
+        controller's shared buffers, which are sized for the largest commit graph.
+        """
+        controller = env.engine.controller
+        manager = controller._language_model._mtp_cudagraph_manager
+        runners = {
+            key[1]: runner
+            for key, runner in manager.custom_cudagraphs_lookup_table.items()
+            if isinstance(key, tuple) and key[0] == "mtp_commit" and runner is not None
+        }
+        assert len(runners) > 1, f"expected several commit graphs, got {sorted(runners)}"
+        buffers = {
+            "hidden_states": controller._mtp_commit_hidden_buf,
+            "next_token_ids": controller._mtp_commit_token_ids_buf,
+            "position_ids": controller._mtp_commit_position_ids_buf,
+        }
+        rows_per_request = controller.num_speculative_tokens
+        if controller._sp_enabled:
+            assert all(n % controller._tp_size == 0 for n in runners)
+        largest_rows = max(runners) * rows_per_request
+        hidden_rows = largest_rows // (controller._tp_size if controller._sp_enabled else 1)
+        assert buffers["hidden_states"].shape[0] == hidden_rows
+        assert buffers["next_token_ids"].shape[-1] == largest_rows
+        for padded_count, runner in runners.items():
+            for name, buffer in buffers.items():
+                captured = runner.fwd_graph_input_kwargs[name]
+                assert (
+                    captured.untyped_storage().data_ptr() == buffer.untyped_storage().data_ptr()
+                ), f"commit graph {padded_count}: {name} is not a slice of the shared buffer"
+                assert captured.storage_offset() == 0
+                assert captured.numel() <= buffer.numel()
+                assert captured.is_contiguous()
+
+    @staticmethod
     def _check_commit_graph_replays(env):
         """Check every replay of the fixed-shape commit-pass graph against eager execution.
 
@@ -509,9 +548,13 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
     @pytest.mark.skipif(
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
-    @pytest.mark.parametrize("num_cuda_graphs", [None, 4], ids=["eager", "cuda_graphs"])
+    @pytest.mark.parametrize(
+        "layout,num_cuda_graphs",
+        [("ep2", None), ("ep2", 4), ("ep2_mxfp8", 4), ("tp2_sp", 4)],
+        ids=["eager", "cuda_graphs", "cuda_graphs_mxfp8", "cuda_graphs_tp2_sp"],
+    )
     @torch.inference_mode()
-    def test_mtp_kv_cache_decode_refresh_with_forced_acceptance(self, num_cuda_graphs):
+    def test_mtp_kv_cache_decode_refresh_with_forced_acceptance(self, layout, num_cuda_graphs):
         """Exercise the decode-REFRESH branch of `_mtp_commit_pass`, which needs acceptance.
 
         Every other MTP KV cache test here runs on randomly initialised weights, where the MTP
@@ -527,20 +570,49 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         With CUDA graphs, graphed decode-only steps replay the fixed-shape commit-pass graph
         instead; `_check_commit_graph_replays` compares each replay's KV writes with an eager
         run of the same commit. Requests arrive and finish at different steps, so replays see
-        different batches, positions and padding requests.
+        different batches, positions and padding requests. The graphed layouts are EP=2 (BF16,
+        and inference-optimized GPT MoE with MXFP8 experts over the NVLS dispatcher) and TP=2 with
+        sequence parallelism, where each rank's commit graph reads its shard of the rows.
         """
         from tests.unit_tests.inference.engines.test_dynamic_engine import DynamicEngineTestConfig
 
         skip_if_mamba_sequence_packing_not_available("hybrid")
         if int(os.environ.get("WORLD_SIZE", "1")) < 2:
             pytest.skip("Test requires at least 2 GPUs")
+        if layout == "ep2_mxfp8" and torch.cuda.get_device_capability()[0] < 10:
+            pytest.skip("MXFP8 parameter storage requires Blackwell")
+        hybrid = {
+            "model_provider": "hybrid",
+            # An attention (not recurrent) MTP head is what enables the draft KV cache.
+            "mtp_layer_pattern": "*-",
+        }
+        layout_config = {
+            "ep2": {**hybrid, "expert_model_parallel_size": 2},
+            # The hybrid test model keeps Transformer Engine layers that cannot hold MCore MXFP8
+            # weights; the GPT MoE model quantizes its routed experts.
+            "ep2_mxfp8": {
+                "model_provider": "gpt",
+                "use_moe_layer_spec": True,
+                "moe_grouped_gemm": True,
+                "hidden_size": 128,
+                "expert_model_parallel_size": 2,
+                "transformer_impl": "inference_optimized",
+                "inference_moe_token_dispatcher_type": "nvls",
+                "moe_router_dtype": "fp32",
+                "fp8": True,
+                "fp8_recipe": "mxfp8",
+            },
+            # The inference-optimized transformer requires SP when tp_size > 1.
+            "tp2_sp": {
+                **hybrid,
+                "tensor_model_parallel_size": 2,
+                "sequence_parallel": True,
+                "transformer_impl": "inference_optimized",
+            },
+        }[layout]
 
         num_tokens_to_generate = 6
         test_config = DynamicEngineTestConfig(
-            model_provider="hybrid",
-            # An attention (not recurrent) MTP head is what enables the draft KV cache.
-            mtp_layer_pattern="*-",
-            expert_model_parallel_size=2,
             num_speculative_tokens=2,
             mtp_use_repeated_layer=True,
             num_requests=4,
@@ -552,16 +624,20 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
             materialize_only_last_token_logits=False,
             num_cuda_graphs=num_cuda_graphs,
             force_build_cuda_graphs=num_cuda_graphs is not None,
-            # Local CUDA graphs + EP > 1 require expert padding (see the test above).
-            moe_pad_experts_for_cuda_graph_inference=num_cuda_graphs is not None,
+            # Local CUDA graphs + EP > 1 require expert padding with the local MoE (see the test
+            # above); the inference-optimized MoE never drops tokens.
+            moe_pad_experts_for_cuda_graph_inference=num_cuda_graphs is not None
+            and layout == "ep2",
             # EP ranks hold identical requests; a shared seed keeps their step counts equal.
             offset_sampling_seed_by_dp_rank=False,
+            **layout_config,
         )
         env = self._build_test_env(test_config)
         self._assert_mtp_kv_cache_active(env)
-        replay_stats = (
-            self._check_commit_graph_replays(env) if num_cuda_graphs is not None else None
-        )
+        replay_stats = None
+        if num_cuda_graphs is not None:
+            self._assert_commit_graphs_share_static_inputs(env)
+            replay_stats = self._check_commit_graph_replays(env)
         self._force_full_draft_acceptance(env)
 
         # Mirrors `_run_test`'s driver; inlined so the patch lands between build and run.
@@ -584,6 +660,13 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
                 f"Request {request.request_id} generated {len(request.output)} tokens, expected "
                 f"{num_tokens_to_generate}; accepted drafts must not change the emitted count"
             )
+        if layout == "ep2_mxfp8":
+            experts = [
+                module
+                for module in env.engine.controller.inference_wrapped_model.model.modules()
+                if type(module).__name__ == "InferenceGroupedMLP"
+            ]
+            assert experts and all(module._uses_mxfp8_weights for module in experts)
         if replay_stats is not None:
             assert replay_stats["replays"] > 0, "the commit-pass graph was never replayed"
             assert len(replay_stats["layouts"]) > 1, "every replay saw the same batch layout"
