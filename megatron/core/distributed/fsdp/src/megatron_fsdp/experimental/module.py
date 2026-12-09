@@ -359,7 +359,8 @@ class FsdpModule:
                 continue
             fsdp_module = cast(FsdpModule, next_event.module)
             # If we're below the target, gather the entire next module.
-            # That gather can put us over the target.
+            # That gather can put us over the target. Keep this behavior from
+            # MFSDP v1 for now to avoid changing which gathers are issued.
             fsdp_module.unshard(phase, wait=False)
             if prefetch_size is None:
                 # An unspecified budget prefetches just one successor.
