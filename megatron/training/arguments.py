@@ -3833,6 +3833,23 @@ def _add_training_args(parser):
         help='Disable pinning of CPU memory for parameters.',
     )
     group.add_argument(
+        '--main-params-rounding',
+        type=str,
+        default='nearest',
+        choices=['nearest', 'stochastic'],
+        help='Rounding used when copying FP32 main params back to BF16 model '
+        'params after each optimizer step. "stochastic" keeps BF16 weights equal '
+        'to the main params in expectation so small updates are not lost; it '
+        'changes training numerics and requires --bf16 and '
+        '--use-distributed-optimizer.',
+    )
+    group.add_argument(
+        '--main-params-rounding-seed',
+        type=int,
+        default=0,
+        help='Seed for --main-params-rounding stochastic.',
+    )
+    group.add_argument(
         '--chunked-optimizer-state-offload',
         action='store_true',
         help='Keep selected optimizer tensor states and master weights in CPU memory between '
