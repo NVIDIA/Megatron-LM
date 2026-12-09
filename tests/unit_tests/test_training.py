@@ -13,7 +13,9 @@ from megatron.core.tokenizers.utils.build_tokenizer import vocab_size_with_paddi
 from megatron.training import training
 from megatron.training.checkpointing import save_grads
 from megatron.training.config import (
+    AlgorithmConfigContainer,
     CheckpointConfig,
+    RLConfig,
     StragglerDetectionConfig,
     TrainingConfig,
     ValidationConfig,
@@ -21,6 +23,7 @@ from megatron.training.config import (
 from megatron.training.global_vars import (
     _set_train_state,
     destroy_global_vars,
+    get_root_config_container,
     get_train_state,
     set_args,
 )
@@ -143,7 +146,7 @@ def test_entrypoint_loss_checks_read_rerun_config(
         run_config.rerun_state_machine.spiky_loss_factor = loss_factor
     values = torch.ones(2, device="cuda")
     if module_name in ("pretrain_gpt", "pretrain_hybrid"):
-        result = entrypoint.build_loss_func(run_config)(values, values)
+        result = entrypoint.build_loss_func(get_root_config_container())(values, values)
         expected_nan_checks = 2
     elif module_name == "train_rl":
         result = entrypoint.loss_func(values, values, values, values, values, values, 1, values)
@@ -261,8 +264,13 @@ def test_native_builder_uses_dist_and_ddp_configs(
     # its wrapper; --no-load-optim is checkpoint policy only.
     run_config.validation.skip_train = skip_train
     run_config.checkpoint.load_optim = False
-    run_config.rl.perform_rl_step, run_config.rl.rl_rollout_only = rl_step, True
-    run_config.rl.rl_skip_optimizer = rl_skip_optimizer
+    # The RL section sits beside the training container: the run's root container answers
+    # whether setup builds an optimizer.
+    get_root_config_container().algorithm = AlgorithmConfigContainer(
+        rl=RLConfig(
+            perform_rl_step=rl_step, rl_rollout_only=True, rl_skip_optimizer=rl_skip_optimizer
+        )
+    )
     builder = Mock()
     from megatron.training.models import GPTModelConfig
 

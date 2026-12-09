@@ -10,7 +10,7 @@ import torch
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 
 if TYPE_CHECKING:
-    from megatron.training.config import PretrainConfigContainer
+    from megatron.training.config import RootConfigContainer
     from megatron.training.config.resilience_config import RerunStateMachineConfig
 
 
@@ -75,16 +75,19 @@ def _checked_loss(
     return loss, num_tokens, report
 
 
-def build_loss_func(cfg: "PretrainConfigContainer") -> LossFunction:
+def build_loss_func(root: "RootConfigContainer") -> LossFunction:
     """Build the configured loss callback, defaulting to ordinary LM loss.
 
+    `root` is the run's root container: its algorithm sections select the loss, and its
+    training container holds the loss checks.
     The caller owns the callback and passes it to forward_step. The offline callback
     retains its reader across microbatches; no state is attached to the model or config.
     Online KD is selected only by the explicit distillation config, never model inspection.
     """
+    algorithm = root.algorithm
     loss_func = language_model_loss
 
-    offline_kd_cfg = cfg.offline_distillation
+    offline_kd_cfg = None if algorithm is None else algorithm.offline_distillation
     if offline_kd_cfg is not None and offline_kd_cfg.student_load is not None:
         from megatron.training.distillation import LossFuncCallable
 
@@ -97,10 +100,10 @@ def build_loss_func(cfg: "PretrainConfigContainer") -> LossFunction:
             ignore_errors=load_cfg.ignore_errors,
             ignore_hash=load_cfg.ignore_hash,
         )
-    elif cfg.distillation is not None:
+    elif algorithm is not None and algorithm.distillation is not None:
         from megatron.post_training.loss_func import loss_func as modelopt_loss
 
         # ModelOpt retains its own train/eval behavior and parallel reductions.
         loss_func = modelopt_loss
 
-    return partial(_checked_loss, loss_func=loss_func, checks=cfg.rerun_state_machine)
+    return partial(_checked_loss, loss_func=loss_func, checks=root.training.rerun_state_machine)

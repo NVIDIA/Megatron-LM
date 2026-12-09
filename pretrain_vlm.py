@@ -37,8 +37,12 @@ from megatron.training import (
     print_rank_0,
     set_startup_timestamps,
 )
-from megatron.training.argument_utils import pretrain_cfg_container_from_args
-from megatron.training.arguments import parse_and_validate_args
+from megatron.training.argument_utils import (
+    offline_distillation_config_from_args,
+    pretrain_cfg_container_from_args,
+)
+from megatron.training.arguments import add_logits_distillation_args, parse_and_validate_args
+from megatron.training.config import AlgorithmConfigContainer, RootConfigContainer
 from megatron.training.config.container import InferenceConfigContainer
 from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.losses import build_loss_func, language_model_loss
@@ -561,8 +565,11 @@ if __name__ == "__main__":
     # Register startup timestamps for timing report in pretrain()
     set_startup_timestamps(program_start=_PROGRAM_START_TIME, main_entry=_MAIN_ENTRY_TIME)
 
+    def _add_entry_args(parser):
+        return add_logits_distillation_args(add_vlm_extra_args(parser))
+
     args = parse_and_validate_args(
-        extra_args_provider=add_vlm_extra_args, args_defaults={'tokenizer_type': 'GPT2BPETokenizer'}
+        extra_args_provider=_add_entry_args, args_defaults={'tokenizer_type': 'GPT2BPETokenizer'}
     )
     from megatron.training.argument_utils import model_config_from_args
 
@@ -574,12 +581,18 @@ if __name__ == "__main__":
     )
     train_valid_test_datasets_provider.is_distributed = True
     full_config = pretrain_cfg_container_from_args(args, model_cfg)
-    set_run_config(full_config)
+    offline_distillation = offline_distillation_config_from_args(args)
+    # The run's root container; it has an algorithm member only when the run distills.
+    algorithm = None
+    if offline_distillation is not None:
+        algorithm = AlgorithmConfigContainer(offline_distillation=offline_distillation)
+    root_config = RootConfigContainer(training=full_config, algorithm=algorithm)
+    set_run_config(root_config)
     pretrain(
         full_config,
         train_valid_test_datasets_provider,
         ModelType.encoder_or_decoder,
-        partial(forward_step, loss_func=build_loss_func(full_config)),
+        partial(forward_step, loss_func=build_loss_func(root_config)),
         model_provider,
         get_embedding_ranks=llava_embedding_ranks,
         get_position_embedding_ranks=llava_position_embedding_ranks,
