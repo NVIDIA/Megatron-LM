@@ -24,8 +24,8 @@ from torch.nn.attention.flex_attention import create_block_mask, create_mask
 
 pytest.importorskip("transformers", minversion="5.23")
 
-from megatron.bridge.models.inkling.modeling_inkling2 import attention
-from megatron.bridge.models.inkling.modeling_inkling2.ops import document_ids
+from megatron.bridge.models.inkling.inkling2.modeling import attention
+from megatron.bridge.models.inkling.inkling2.modeling.ops import document_ids
 
 pytestmark = [
     pytest.mark.unit,

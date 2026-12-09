@@ -19,15 +19,15 @@ import torch
 
 pytest.importorskip("transformers", minversion="5.23")
 
-from megatron.bridge.models.inkling.modeling_inkling2 import ops
-from megatron.bridge.models.inkling.modeling_inkling2.attention import (
+from megatron.bridge.models.inkling.inkling2.modeling import ops
+from megatron.bridge.models.inkling.inkling2.modeling.attention import (
     context_parallel_relative_sink_attention,
     relative_sink_attention,
 )
-from megatron.bridge.models.inkling.modeling_inkling2.context_parallel import (
+from megatron.bridge.models.inkling.inkling2.modeling.context_parallel import (
     context_parallel_layout,
 )
-from megatron.bridge.models.inkling.modeling_inkling2.vision import Inkling2VisionAttention
+from megatron.bridge.models.inkling.inkling2.modeling.vision import Inkling2VisionAttention
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
     assert_module_replays_bit_exact,
@@ -310,7 +310,7 @@ def test_vision_attention_replay():
 def test_loop_controller_replay():
     from types import SimpleNamespace
 
-    from megatron.bridge.models.inkling.modeling_inkling2.loop import Inkling2LoopController
+    from megatron.bridge.models.inkling.inkling2.modeling.loop import Inkling2LoopController
 
     seeded()
     config = SimpleNamespace(

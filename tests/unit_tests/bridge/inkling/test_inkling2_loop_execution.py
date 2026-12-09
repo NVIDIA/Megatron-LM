@@ -13,7 +13,7 @@ pytest.importorskip("transformers", minversion="5.24")
 
 from transformers import Inkling2LoopConfig, Inkling2LoopForConditionalGeneration
 
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.auto_bridge import AutoBridge
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.moe.router_replay import RouterReplayAction
 from tests.unit_tests.test_utilities import Utils

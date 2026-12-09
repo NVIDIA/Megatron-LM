@@ -12,7 +12,7 @@ pytest.importorskip("transformers", minversion="5.24")
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopMessageGate
 
-from megatron.bridge.models.inkling.modeling_inkling2.loop import (
+from megatron.bridge.models.inkling.inkling2.modeling.loop import (
     Inkling2LoopController,
     Inkling2LoopQueries,
     Inkling2LoopStack,
@@ -103,7 +103,7 @@ def test_loop_flops_count_visits_and_controllers_without_repeating_the_head():
 
 
 def test_loop_rejects_core_record_that_discards_earlier_visits():
-    from megatron.bridge.models.inkling.modeling_inkling2.loop import _replay_slice
+    from megatron.bridge.models.inkling.inkling2.modeling.loop import _replay_slice
     from megatron.core.transformer.moe.router_replay import RouterReplayAction
 
     replay = SimpleNamespace(router_replay_action=RouterReplayAction.RECORD)

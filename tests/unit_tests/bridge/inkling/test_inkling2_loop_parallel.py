@@ -10,7 +10,7 @@ pytest.importorskip("transformers", minversion="5.24")
 
 from transformers import Inkling2LoopForConditionalGeneration
 
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.auto_bridge import AutoBridge
 from megatron.core.distributed import (
     DistributedDataParallel,
     DistributedDataParallelConfig,

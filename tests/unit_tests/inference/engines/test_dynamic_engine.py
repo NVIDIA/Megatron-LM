@@ -10632,6 +10632,113 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
     @torch.inference_mode()
+    def test_speculative_cuda_graph_warmup_leaves_idle_draft_state(self, monkeypatch):
+        """CUDA-graph warmup leaves the speculative state that a completed step leaves.
+
+        Warmup verifies the drafts of dummy decode requests. Every dummy draft is made to match
+        its sampled token, so warmup marks them all accepted. The engine must still start with no
+        accepted drafts: its first step is prefill-only, replayed on a mixed graph with a padded
+        prefill slot, and must run and produce the same greedy tokens as eager execution. Requests
+        run one at a time, so no step mixes prefill and decode requests.
+        """
+        pytest.importorskip("flashinfer")
+        from megatron.core.inference.sampling.flashinfer_sampling import FlashInferSampling
+
+        in_warmup = [False]
+        real_create_cuda_graphs = DynamicInferenceEngine.create_cuda_graphs
+
+        def create_cuda_graphs(self, *args, **kwargs):
+            in_warmup[0] = True
+            try:
+                return real_create_cuda_graphs(self, *args, **kwargs)
+            finally:
+                in_warmup[0] = False
+
+        real_sample_speculative = FlashInferSampling.sample_speculative
+
+        def sample_speculative(self, *args, **kwargs):
+            tokens = real_sample_speculative(self, *args, **kwargs)
+            # Warmup's dummy drafts are token 0: sampling token 0 accepts all of them.
+            return torch.zeros_like(tokens) if in_warmup[0] else tokens
+
+        monkeypatch.setattr(DynamicInferenceEngine, "create_cuda_graphs", create_cuda_graphs)
+        monkeypatch.setattr(FlashInferSampling, "sample_speculative", sample_speculative)
+
+        def run(num_cuda_graphs):
+            test_config = DynamicEngineTestConfig(
+                num_requests=4,
+                min_prompt_length=8,
+                max_prompt_length=24,
+                num_tokens_to_generate=8,
+                num_speculative_tokens=2,
+                materialize_only_last_token_logits=False,
+                model_provider="gpt",
+                position_embedding_type="none",
+                sampling_backend="flashinfer",
+                async_sched_mode=AsyncScheduleMode.LEGACY,
+                context_max_requests=8,
+                num_cuda_graphs=num_cuda_graphs,
+                force_build_cuda_graphs=num_cuda_graphs is not None,
+                # A fixed two-prefill mixed ladder: a lone prefill fills one of two prefill slots.
+                cuda_graph_sizing_distribution=CudaGraphSizingDistribution.LINEAR,
+                cuda_graph_mixed_prefill_count=2,
+            )
+            env = self._build_test_env(test_config)
+            controller = env.engine.controller
+            context = env.engine.context
+            idle_state = (
+                controller._accepted_tokens_per_request.clone(),
+                controller._accepted_token_counts_per_request.clone(),
+            )
+            steps = []
+            real_init = context.initialize_attention_state
+
+            def initialize_attention_state(*args, **kwargs):
+                out = real_init(*args, **kwargs)
+                steps.append(
+                    (
+                        context.num_prefill_requests,
+                        context.num_decode_requests,
+                        context.using_cuda_graph_this_step(),
+                        context.padded_batch_dimensions.prefill_req_count,
+                    )
+                )
+                return out
+
+            context.initialize_attention_state = initialize_attention_state
+            # One request at a time: its first step is a lone prefill, the rest decode-only.
+            for request in env.requests:
+                request.sampling_params.top_k = 1
+                env.engine._add_request(request)
+                request.state = "pending"
+                self._run_step(env)
+                if len(steps) == 1:
+                    # The state a completed step leaves equals the state warmup left.
+                    assert torch.equal(controller._accepted_tokens_per_request, idle_state[0])
+                    assert torch.equal(controller._accepted_token_counts_per_request, idle_state[1])
+                while env.engine.has_unfinished_requests():
+                    self._run_step(env)
+            assert all(request.status == Status.COMPLETED for request in env.requests)
+            return (
+                idle_state,
+                steps[0],
+                [list(request.generated_tokens) for request in env.requests],
+            )
+
+        (accepted, counts), first_step, graphed_tokens = run(num_cuda_graphs=4)
+        assert (accepted == -1).all() and (counts == 0).all()
+        num_prefill, num_decode, graphed, padded_prefill = first_step
+        assert (num_prefill, num_decode, graphed) == (1, 0, True)
+        assert padded_prefill > num_prefill
+
+        _, _, eager_tokens = run(num_cuda_graphs=None)
+        assert graphed_tokens == eager_tokens
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @torch.inference_mode()
     def test_speculative_logprobs_alignment_under_length_truncation(self):
         """Test that log probs count matches generated_tokens when speculative
         tokens are trimmed by num_tokens_to_generate (not by stop words).

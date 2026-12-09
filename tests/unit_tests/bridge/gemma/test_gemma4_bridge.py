@@ -24,12 +24,12 @@ import pytest
 import torch
 from transformers import Gemma4TextConfig
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge, _infer_attn_pattern
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseModelConfig, Gemma4ModelConfig
 from megatron.bridge.models.gemma.modules import _is_local_attn_layer
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from tests.unit_tests.test_utilities import Utils
 
 # ===========================================================================

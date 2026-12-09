@@ -27,11 +27,14 @@ pytest.importorskip("transformers", minversion="5.24")
 
 from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopConfig
 
-from megatron.bridge.models.conversion.model_bridge import get_model_bridge
-from megatron.bridge.models.conversion.param_mapping import ReplicatedMapping
-from megatron.bridge.models.inkling import Inkling2ModelConfig
-from megatron.bridge.models.inkling.inkling2_bridge import LOOP_ARCHITECTURE, Inkling2LoopBridge
-from megatron.bridge.models.inkling.modeling_inkling2.loop import (
+from megatron.bridge.conversion.model_bridge import get_model_bridge
+from megatron.bridge.conversion.param_mapping import ReplicatedMapping
+from megatron.bridge.models.inkling.inkling2 import Inkling2ModelConfig
+from megatron.bridge.models.inkling.inkling2.inkling2_bridge import (
+    LOOP_ARCHITECTURE,
+    Inkling2LoopBridge,
+)
+from megatron.bridge.models.inkling.inkling2.modeling.loop import (
     decoder_block_runs,
     loop_core_blocks,
 )
@@ -209,10 +212,7 @@ def test_finalize_accepts_single_pass_and_empty_coda(bridge, hf_config, passes, 
 
 
 def test_plain_export_keeps_loop_queries_and_gate_projections_fp32(bridge, monkeypatch):
-    from megatron.bridge.models.conversion.model_bridge import (
-        MegatronModelBridge,
-        WeightConversionTask,
-    )
+    from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
 
     names = [
         m.megatron_param
