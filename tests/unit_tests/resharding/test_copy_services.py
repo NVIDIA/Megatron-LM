@@ -9,6 +9,7 @@ Covers:
 - NCCL communicator initialization on ranks with no local operations.
 """
 
+import os
 from unittest.mock import Mock
 
 import pytest
@@ -460,3 +461,15 @@ def test_nixl_refit_stuck_write_times_out():
         service.run()
     # The settled WRITE is released; the one still in flight may still access its buffers.
     assert agent.released == ["peer1"]
+
+
+def test_nixl_refit_rejects_ucx_tls_without_cuda_transport(monkeypatch):
+    """A host-only UCX_TLS pin fails refit setup instead of being rewritten in place:
+    UCX_TLS is read once per process and shared with every other NIXL user."""
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    group = Mock()
+    group.rank.return_value, group.size.return_value = 0, 1
+
+    with pytest.raises(RuntimeError, match=r"NIXL refit: UCX_TLS='tcp'.*add cuda_copy,cuda_ipc"):
+        NixlCopyService(group=group)
+    assert os.environ["UCX_TLS"] == "tcp"

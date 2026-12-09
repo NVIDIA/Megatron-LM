@@ -33,7 +33,7 @@ from megatron.core.inference.disaggregation.transfer_backends.base import (
     compute_buffer_geometry,
 )
 from megatron.core.inference.disaggregation.utils import transfer_peer_records
-from megatron.core.nixl_transfers import NixlTransfers, post_xfer
+from megatron.core.nixl_transfers import NixlTransfers, post_xfer, validate_ucx_tls_for_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -119,31 +119,8 @@ def _validate_ucx_transport_config(memory_buffer: torch.Tensor) -> None:
     # stale host classifications for reused CUDA virtual addresses.
     os.environ.setdefault("UCX_MEMTYPE_CACHE", "n")
 
-    if not memory_buffer.is_cuda:
-        return
-
-    configured_tls = os.environ.get("UCX_TLS")
-    if not configured_tls:
-        return
-
-    tokens = {
-        token.strip().lower().lstrip("\\")
-        for token in configured_tls.lstrip("^").split(",")
-        if token.strip()
-    }
-    cuda_transports = {"cuda_copy", "cuda_ipc", "gdr_copy"}
-    if configured_tls.startswith("^"):
-        excludes_all_cuda = "cuda" in tokens or cuda_transports.issubset(tokens)
-        if not excludes_all_cuda:
-            return
-    elif "all" in tokens or "cuda" in tokens or tokens & cuda_transports:
-        return
-
-    raise RuntimeError(
-        f"UCX_TLS={configured_tls!r} does not enable a CUDA transport for NIXL GPU "
-        "buffers. Remove the override to let UCX select transports automatically, or "
-        "include a CUDA transport such as cuda_copy or cuda_ipc."
-    )
+    if memory_buffer.is_cuda:
+        validate_ucx_tls_for_cuda("NIXL disaggregated inference")
 
 
 def _validate_nixl_cuda_support(agent: Any, memory_buffer: torch.Tensor) -> None:

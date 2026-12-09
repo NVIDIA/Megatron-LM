@@ -2,22 +2,17 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
-from megatron.core.nixl_transfers import NixlTransfers
+from megatron.core.nixl_transfers import NixlTransfers, validate_ucx_tls_for_cuda
 
 from .base import CopyService, RecvOp, SendOp, match_local_ops_by_task_id
 
 logger = logging.getLogger(__name__)
-
-# Transports that let UCX read/write CUDA memory. Without one of these UCX sees
-# a GPU pointer as host memory and segfaults mid-transfer.
-_CUDA_UCX_TRANSPORTS = ("cuda_copy", "cuda_ipc")
 
 # Upper bound on one refit's WRITEs, from the first submission until every WRITE has
 # settled. Generous for large weight volumes over RDMA; it only has to turn a wedged
@@ -27,23 +22,6 @@ _WRITE_TIMEOUT_S = 600.0
 # (addr, len_bytes, device_id) for a registered region. Exchanged between ranks
 # so a sender can WRITE straight into a receiver's destination buffer.
 _MemDesc = Tuple[int, int, int]
-
-
-def _ensure_cuda_ucx_transports() -> None:
-    """Add cuda transports to UCX_TLS if it's pinned to a host-only allowlist.
-
-    UCX reads UCX_TLS once at agent init. Deployments often set it to e.g. "tcp",
-    which can't touch GPU memory. Only augment a plain inclusion list; leave an
-    unset value (defaults to "all") or an exclusion list ("^...") alone.
-    """
-    tls = os.environ.get("UCX_TLS")
-    if not tls:
-        return
-    tokens = [t.strip() for t in tls.split(",") if t.strip()]
-    if not tokens or tokens[0].startswith("^") or any("cuda" in t for t in tokens):
-        return
-    os.environ["UCX_TLS"] = tls + "," + ",".join(_CUDA_UCX_TRANSPORTS)
-    logger.warning("UCX_TLS=%r has no cuda transport; using %r", tls, os.environ["UCX_TLS"])
 
 
 class NixlCopyService(CopyService):
@@ -81,6 +59,12 @@ class NixlCopyService(CopyService):
         # cross-world PGs.
         self.group = group
 
+        # Refit moves model weights, which live in CUDA memory whenever CUDA is available.
+        # UCX_TLS is process-wide and read once, so a host-only pin is an error rather
+        # than something to rewrite behind the other NIXL users' backs.
+        if torch.cuda.is_available():
+            validate_ucx_tls_for_cuda("NIXL refit")
+
         try:
             from nixl._api import nixl_agent, nixl_agent_config
         except ImportError as e:
@@ -88,8 +72,6 @@ class NixlCopyService(CopyService):
                 "NixlCopyService requires the 'nixl' package; install it or use "
                 "another refit backend (nccl/gloo/nvshmem)."
             ) from e
-
-        _ensure_cuda_ucx_transports()
 
         # Name by group rank, which is unique across the (possibly cross-world)
         # group. dist.get_rank() would collide: separate worlds each have a rank 0.

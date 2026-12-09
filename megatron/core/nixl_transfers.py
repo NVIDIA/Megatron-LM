@@ -18,6 +18,7 @@ tracks the handles posted on one agent and settles them in submission order:
 """
 
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Any, List, Optional
@@ -28,6 +29,48 @@ logger = logging.getLogger(__name__)
 # fabric failure, so cap the wait.
 DEFAULT_POLL_INTERVAL_S = 0.0005  # 0.5 ms
 DEFAULT_TIMEOUT_S = 30.0
+
+# UCX transports that move CUDA memory. "cuda" is UCX's alias for all of them.
+_UCX_CUDA_TRANSPORTS = frozenset({"cuda_copy", "cuda_ipc", "gdr_copy"})
+
+
+def validate_ucx_tls_for_cuda(component: str) -> None:
+    """Raise if ``UCX_TLS`` pins UCX to transports that cannot move CUDA memory.
+
+    Call before creating a NIXL agent that will transfer CUDA memory. UCX reads
+    ``UCX_TLS`` once per process, when the first agent starts, so every NIXL user in
+    the process (refit, disaggregated inference) gets the same transports. Without a
+    CUDA transport UCX treats GPU pointers as host memory and fails mid-transfer.
+
+    Args:
+        component: Named in the error message, e.g. ``"NIXL refit"``.
+
+    Raises:
+        RuntimeError: naming the transports to add (or to stop excluding).
+    """
+    configured = os.environ.get("UCX_TLS")
+    if not configured:
+        return
+    tokens = {
+        token.strip().lower().lstrip("\\")
+        for token in configured.lstrip("^").split(",")
+        if token.strip()
+    }
+    if configured.startswith("^"):
+        excluded = sorted(tokens & (_UCX_CUDA_TRANSPORTS | {"cuda"}))
+        if "cuda" not in tokens and not _UCX_CUDA_TRANSPORTS.issubset(tokens):
+            return
+        fix = f"remove {','.join(excluded)} from the UCX_TLS exclusion list"
+    else:
+        if "all" in tokens or "cuda" in tokens or tokens & _UCX_CUDA_TRANSPORTS:
+            return
+        fix = f"add cuda_copy,cuda_ipc (UCX_TLS={configured},cuda_copy,cuda_ipc)"
+    raise RuntimeError(
+        f"{component}: UCX_TLS={configured!r} does not enable a CUDA transport, but NIXL "
+        f"transfers CUDA memory. To fix, {fix}, or unset UCX_TLS to let UCX select "
+        "transports. UCX_TLS is read once per process, so it applies to every NIXL user "
+        "in this process."
+    )
 
 
 def post_xfer(agent: Any, xfer: Any, context: str) -> None:
