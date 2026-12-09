@@ -65,6 +65,9 @@ def initialize_logging(monkeypatch, run_config, tracking_sdks):
     """Exercise container validation/finalization and the real logger enablement check."""
     monkeypatch.setattr(global_vars, "_GLOBAL_EXPERIMENT_WRITER", None)
     monkeypatch.setattr(global_vars, "safe_get_world_size", lambda: 1)
+    # The writer is created only on rank == world_size - 1; pin the rank so the test also
+    # passes on non-zero ranks of the 8-process unit-test launch.
+    monkeypatch.setattr(global_vars, "safe_get_rank", lambda: 0)
     run_config.train.micro_batch_size = 1
 
     def initialize(cli_args=()):
