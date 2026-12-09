@@ -309,6 +309,9 @@ class TextGenerationController(MTPControllerMixin):
         self.mtp_draft_sample_method = getattr(
             inference_config, "mtp_draft_sample_method", "greedy"
         )
+        validate_mtp_disaggregation = getattr(inference_config, "validate_mtp_disaggregation", None)
+        if validate_mtp_disaggregation is not None:
+            validate_mtp_disaggregation()
 
         pg_collection = inference_config.pg_collection
         if pg_collection is not None:
