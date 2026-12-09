@@ -1079,6 +1079,8 @@ def test_grad_shard_range_matches_optimizer(
             assert shard_start <= in_bucket.start < in_bucket.end <= shard_end
 
     # The reduce-scatter writes into, and the all-gather reads from, the same shard of each bucket.
+    from megatron.core.distributed import param_and_grad_buffer as param_and_grad_buffer_module
+
     with (
         mock.patch.object(
             param_and_grad_buffer_module,

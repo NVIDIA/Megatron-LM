@@ -83,6 +83,16 @@ def shard_buffer(buffer: torch.Tensor, data_parallel_world_size: int):
     return sharded_buffer
 
 
+def _shard_range(numel: int, shard_rank: int, num_shards: int) -> Tuple[int, int]:
+    """Element range [start, end) of the ``shard_rank``-th of ``num_shards`` equal shards of a
+    bucket buffer with ``numel`` elements. The only place that computes a bucket shard: the
+    reduce-scatter, the all-gather, the distributed optimizer and the sharded embedding-grad
+    all-reduce all get their shard from here."""
+    assert numel % num_shards == 0, f"Each bucket's buffer size should be divisible by {num_shards}"
+    shard_size = numel // num_shards
+    return (shard_rank * shard_size, (shard_rank + 1) * shard_size)
+
+
 def _param_uses_quantized_storage(param: torch.nn.Parameter) -> bool:
     """Return whether the parameter owns TE quantized storage instead of plain tensor storage."""
     # In TE2, is_float8tensor() checks QuantizedTensor, so it includes plain MXFP8Tensor.
@@ -161,14 +171,10 @@ class _ParamAndGradBucket:
         equal shards of this bucket's grad_data (or param_data).
 
         This is the shard that the distributed optimizer of that rank owns, and the local view
-        that its reduce-scatter and all-gather use. All of them get the shard from this method.
+        that its reduce-scatter and all-gather use (see ``_shard_range``).
         """
         data = self.grad_data if buffer_type == BufferType.GRAD else self.param_data
-        assert (
-            data.numel() % num_shards == 0
-        ), f"Each bucket's buffer size should be divisible by {num_shards}"
-        shard_size = data.numel() // num_shards
-        return (shard_rank * shard_size, (shard_rank + 1) * shard_size)
+        return _shard_range(data.numel(), shard_rank, num_shards)
 
     @torch.no_grad()
     def _stage_layerwise_mxfp8_params(self, local_data_view: torch.Tensor, local_rank: int) -> None:
@@ -360,16 +366,16 @@ class _ParamAndGradBucketGroup:
 
     def _local_shard_view(self, idx: int, buffer_type: BufferType) -> torch.Tensor:
         """This rank's shard of bucket ``idx``'s param_data or grad_data (cached view), as given
-        by ``_ParamAndGradBucket.get_shard_range``."""
+        by ``_shard_range`` (the same range as ``_ParamAndGradBucket.get_shard_range``)."""
         if buffer_type == BufferType.GRAD:
             cache, data = self.cached_grad_buffer_shard_list, self.buckets[idx].grad_data
         else:
             cache, data = self.cached_param_buffer_shard_list, self.buckets[idx].param_data
         if cache[idx] is None:
-            start, end = self.buckets[idx].get_shard_range(
+            start, end = _shard_range(
+                data.numel(),
                 self.intra_distributed_optimizer_instance_rank,
                 self.intra_distributed_optimizer_instance_size,
-                buffer_type,
             )
             cache[idx] = data[start:end]
         return cache[idx]
