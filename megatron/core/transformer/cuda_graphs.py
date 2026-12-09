@@ -2087,17 +2087,8 @@ class CudaGraphManager(torch.nn.Module):
 
         if function_name is not None:
             func = getattr(base_module, function_name)
-
-            def wrapped_func(*args, eager=False, cache_key=None, **kwargs):
-                if eager:
-                    return func(*args, **kwargs)
-                out = self(base_module, args, kwargs, cache_key=cache_key)
-                # Unwrap single-element tuple to match the original function's return type.
-                if isinstance(out, tuple) and len(out) == 1:
-                    return out[0]
-                return out
-
-            setattr(base_module, function_name, wrapped_func)
+            # A partial, not a closure, so a copy of the module calls its own manager.
+            setattr(base_module, function_name, partial(self._call_function, base_module, func))
         else:
             func = None
         self.func = func
@@ -2240,6 +2231,16 @@ class CudaGraphManager(torch.nn.Module):
         if runner.mempool is None:
             runner.mempool = CudaGraphManager.global_mempool
         return runner
+
+    def _call_function(self, base_module, func, *args, eager=False, cache_key=None, **kwargs):
+        """Run the wrapped `function_name` of `base_module`, graphed unless `eager`."""
+        if eager:
+            return func(*args, **kwargs)
+        out = self(base_module, args, kwargs, cache_key=cache_key)
+        # Unwrap single-element tuple to match the original function's return type.
+        if isinstance(out, tuple) and len(out) == 1:
+            return out[0]
+        return out
 
     def __call__(self, megatron_module, args, kwargs, cache_key=None):
         """Calls the forward pass of the cudagraphed module.

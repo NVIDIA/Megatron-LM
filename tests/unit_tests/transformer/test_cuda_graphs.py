@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import contextlib
+import copy
 import gc
 import inspect
 import logging
@@ -4123,6 +4124,33 @@ class TestInlineCaptureManager:
         _probe_cudagraph_needs_generator_registration()
         assert gc_enabled_in_capture == [False, False]
         assert gc.isenabled()
+
+    def test_copy_calls_its_own_manager(self):
+        """A deep copy of a module whose function a manager wraps must run that function
+        through the copy's manager on the copy's module, not through the original's."""
+        config = self._make_config()
+        module = _SimpleModule(config).cuda().eval()
+        module.my_op_graphs = CudaGraphManager(
+            config,
+            base_module=module,
+            function_name="my_op",
+            inline_capture=True,
+            num_warmup_steps=0,
+            need_backward=False,
+        )
+        clone = copy.deepcopy(module)
+        with torch.no_grad():
+            clone.linear.weight.mul_(2)
+
+        x = torch.randn(4, config.hidden_size, device="cuda")
+        with torch.inference_mode():
+            expected = clone.linear(x)
+            assert torch.equal(clone.my_op(x, eager=True), expected)
+            assert torch.equal(clone.my_op(x), expected)
+
+        assert len(clone.my_op_graphs.cudagraph_runners) == 1
+        assert clone.my_op_graphs.cudagraph_runners[0].base_module is clone
+        assert not module.my_op_graphs.cudagraph_runners
 
     @torch.inference_mode()
     def test_eager_bypass(self):
