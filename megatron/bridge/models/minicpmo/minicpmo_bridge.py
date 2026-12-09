@@ -11,9 +11,9 @@ from typing import Any
 
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     GatedMLPMapping,
     QKVMapping,
@@ -21,8 +21,8 @@ from megatron.bridge.models.conversion.param_mapping import (
 )
 from megatron.bridge.models.minicpmo.config_validation import validate_minicpmo_config
 from megatron.bridge.models.minicpmo.minicpmo_config import MiniCPMOModelConfig
-from megatron.bridge.models.minicpmo.modeling_minicpmo.model import MiniCPMOModel
-from megatron.bridge.models.qwen.qwen3_bridge import Qwen3Bridge
+from megatron.bridge.models.minicpmo.modeling.model import MiniCPMOModel
+from megatron.bridge.models.qwen.qwen3.qwen3_bridge import Qwen3Bridge
 
 
 @MegatronModelBridge.register_bridge(source="MiniCPMO", target=MiniCPMOModel, model_type="minicpmo")
