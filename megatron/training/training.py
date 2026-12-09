@@ -66,6 +66,7 @@ from megatron.core.enums import ModelType
 from megatron.core.fp8_utils import correct_amax_history_if_needed
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper, get_shared_capture_stream
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.model_initialization import initialize_muon_h_parameters
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
     is_gated_delta_net_variant,
     is_linear_attention_variant,
@@ -2242,9 +2243,23 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
     args = get_args()
     if config is None:
         config = cfg.model.transformer
+    muon_h_radius = config.muon_h_radius
+    muon_h_eps = config.muon_h_eps
+    initialize_hyperball = config.perform_initialization and (
+        config.muon_h_init or muon_h_radius is not None
+    )
+    if initialize_hyperball and config.init_model_with_meta_device and ddp_config is not None and (
+        isinstance(ddp_config, TorchFullyShardedDataParallelConfig) or ddp_config.use_megatron_fsdp
+    ):
+        raise ValueError(
+            "Muon Hyperball initialization requires materialized parameters before FSDP "
+            "wrapping; disable init_model_with_meta_device or perform_initialization"
+        )
     if args is not None:
         args.model_type = model_type
     if pg_collection is None:
+        if initialize_hyperball:
+            raise ValueError("Muon Hyperball initialization requires an explicit ProcessGroupCollection")
         if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
             raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -2340,6 +2355,11 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         for model_module in model:
             model_module.cuda(torch.cuda.current_device())
 
+    if not config.init_model_with_meta_device and initialize_hyperball:
+        initialize_muon_h_parameters(
+            model, radius=muon_h_radius, eps=muon_h_eps, pg_collection=pg_collection
+        )
+
     # Fp16 conversion.
     if config.fp16 or config.bf16:
         config = get_model_config(model[0])
@@ -2351,6 +2371,10 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         and (isinstance(ddp_config, TorchFullyShardedDataParallelConfig) or ddp_config.use_megatron_fsdp)
     ):
         model = [to_empty_if_meta_device(model_module, device=torch.device("cuda")) for model_module in model]
+        if initialize_hyperball:
+            initialize_muon_h_parameters(
+                model, radius=muon_h_radius, eps=muon_h_eps, pg_collection=pg_collection
+            )
 
     # Before TE2.x: The model_module.bfloat16()/model_module.half() above will call the inplace
     #               copy of TE's Float8Tensor, which will write an unwanted value (amax calculated
@@ -2664,6 +2688,7 @@ def setup_model_and_optimizer(
             config_overrides=optim_cfg_overrides,
             use_gloo_process_groups=cfg.dist.use_gloo_process_groups,
             dump_param_to_param_group_map=cfg.logger.dump_param_to_param_group_map,
+            pg_collection=(pg_collection if optim_cfg.optimizer in ("muon_h", "muon_ht") else None),
         )
         opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
 

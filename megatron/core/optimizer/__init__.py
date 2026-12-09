@@ -65,6 +65,9 @@ from .distrib_optimizer import DistributedOptimizer
 from .emerging_optimizers import (
     _EMERGING_OPTIMIZERS,
     HAVE_EMERGING_OPTIMIZERS,
+    MuonHFloat16Optimizer,
+    MuonHFP32Optimizer,
+    TensorParallelMuonH,
     _create_emerging_optimizer,
     _create_fsdp_emerging_optimizer,
 )
@@ -846,7 +849,7 @@ def _get_default_param_overrides(config: OptimizerConfig, eopt_name: str) -> Dic
     deep-copy the registry defaults before rewriting so we never mutate shared state.
     """
     default_param_overrides = copy.deepcopy(_EMERGING_OPTIMIZERS[eopt_name].default_param_overrides)
-    if eopt_name in ('muon', 'adaptive_muon'):
+    if eopt_name in ('muon', 'muon_h', 'muon_ht', 'adaptive_muon'):
         for override in default_param_overrides.values():
             if override.get('optimizer') in ('adam', 'lion'):
                 override['optimizer'] = config.muon_scalar_optimizer
@@ -1088,12 +1091,15 @@ def _get_megatron_emerging_optimizer(
             if use_layer_wise:
                 layer_wise_base_results.append((optimizer, init_state_fn))
                 continue
+            hyperball = isinstance(optimizer, TensorParallelMuonH)
             if config.bf16:
-                optimizer = Float16OptimizerWithFloat16Params(
-                    optimizer, config, None, init_state_fn
+                wrapper_cls = (
+                    MuonHFloat16Optimizer if hyperball else Float16OptimizerWithFloat16Params
                 )
+                optimizer = wrapper_cls(optimizer, config, None, init_state_fn)
             else:
-                optimizer = FP32Optimizer(optimizer, config, init_state_fn)
+                fp32_wrapper_cls = MuonHFP32Optimizer if hyperball else FP32Optimizer
+                optimizer = fp32_wrapper_cls(optimizer, config, init_state_fn)
             setattr(optimizer, 'grad_stats_parallel_group', model_parallel_group)
             tp_group = pg_collection.tp
             expert_tp_group = getattr(pg_collection, 'expt_tp', tp_group)
@@ -1339,6 +1345,10 @@ def get_megatron_optimizer(
     # construction, so the global-state fallback lives here and nowhere deeper: every helper below
     # receives an explicit collection. See docs/developer/parallel-state-deprecation.md.
     if pg_collection is None:
+        if config.optimizer in ('muon_h', 'muon_ht'):
+            raise ValueError(
+                f"optimizer='{config.optimizer}' requires an explicit ProcessGroupCollection"
+            )
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
     # During setup, construction peers share compatibility errors and check that their norm

@@ -433,6 +433,9 @@ def core_transformer_config_from_args(args, config_class=None):
     for f in dataclasses.fields(config_class):
         if hasattr(args, f.name):
             kw_args[f.name] = getattr(args, f.name)
+    kw_args["muon_h_init"] = kw_args.get("muon_h_init", False) or getattr(
+        args, "optimizer", None
+    ) in ("muon_h", "muon_ht")
     # Keep the physical row/pack bound separate from the dataset's truncation limit.
     # Existing scripts specifying only --seq-length retain their original execution width.
     if kw_args.get('max_seq_length_per_sample') is None:
