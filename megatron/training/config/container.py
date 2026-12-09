@@ -1401,6 +1401,15 @@ class RootConfigContainer(ConfigContainerBase):
             raise ValueError("A root container needs a training or an inference container.")
         if self.algorithm is not None and self.training is None:
             raise ValueError("Algorithm sections apply to a training container.")
+        if self.training is not None:
+            sections = {f.name for f in dataclass_fields(AlgorithmConfigContainer) if f.init}
+            misplaced = sorted(sections & vars(self.training).keys())
+            if misplaced:
+                raise ValueError(
+                    f"{misplaced} set on the training container, where nothing reads it. "
+                    "Algorithm sections go under the run's root: "
+                    "RootConfigContainer(training=..., algorithm=AlgorithmConfigContainer(...))."
+                )
         self._validate_rl()
         validated = None
         if self.training is not None:
