@@ -5369,6 +5369,20 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
     @pytest.mark.skipif(
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
+    def test_shutdown_without_coordinator(self) -> None:
+        """An engine that never started a coordinator has no ZMQ context; shutdown() still
+        completes."""
+        engine = self._build_test_env(DynamicEngineTestConfig()).engine
+        assert not hasattr(engine, "zmq_context")
+
+        asyncio.run(engine.shutdown())
+
+        assert engine.state == EngineState.STOPPED
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
     @pytest.mark.parametrize("model_provider", ["gpt", "hybrid"])
     def test_block_overflow(self, model_provider: str) -> None:
         """Test block overflow."""
