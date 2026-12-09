@@ -62,6 +62,8 @@ def test_finetune_data_files_argument_accepts_multiple_files():
 def test_streaming_finetune_loads_explicit_splits(tmp_path, monkeypatch, streaming_args):
     tokenizers = pytest.importorskip("tokenizers")
     streaming = pytest.importorskip("modelopt.torch.speculative.plugins.hf_streaming_dataset")
+    if not hasattr(streaming, "MegatronEagleVllmStreamingDataset"):
+        pytest.skip("requires ModelOpt with MegatronEagleVllmStreamingDataset")
     tokenizer = transformers.PreTrainedTokenizerFast(
         tokenizer_object=tokenizers.Tokenizer(tokenizers.models.WordLevel({"[EOS]": 0})),
         eos_token="[EOS]",
@@ -99,13 +101,16 @@ def streaming_args():
         eagle_streaming_answer_only_loss=False,
         export_offline_model=True,
         load="checkpoint",
-        export_model_type="GPTModel",
+        export_model_type=None,
+        hybrid_layer_pattern=None,
         offline_distillation_data=None,
         micro_batch_size=1,
         bf16=True,
         context_parallel_size=1,
         pipeline_model_parallel_size=1,
         dynamic_context_parallel=False,
+        reset_attention_mask=False,
+        reset_position_ids=False,
         dataloader_type="single",
         full_validation=False,
         eval_iters=0,
@@ -116,11 +121,15 @@ def streaming_args():
     ("options", "error"),
     [
         ({"eagle_streaming_server_urls": None}, "--eagle-streaming-server-urls"),
+        ({"eagle_streaming_server_urls": " , "}, "at least one non-empty URL"),
         ({"eagle_streaming_train_data": None}, "--eagle-streaming-train-data"),
         ({"export_model_type": "HybridModel"}, "offline EAGLE GPTModel checkpoint"),
+        ({"hybrid_layer_pattern": "M*"}, "offline EAGLE GPTModel checkpoint"),
         ({"offline_distillation_data": "dump"}, "--offline-distillation-data"),
         ({"micro_batch_size": 2}, "--micro-batch-size 1"),
         ({"context_parallel_size": 2}, "BF16 and CP=PP=1"),
+        ({"reset_attention_mask": True}, "--reset-attention-mask"),
+        ({"reset_position_ids": True}, "--reset-position-ids"),
         ({"dataloader_type": "external"}, "built-in sampler"),
         ({"eval_iters": 1}, "--eagle-streaming-valid-data"),
     ],
@@ -129,6 +138,22 @@ def test_eagle_streaming_args_reject_unsupported_configuration(streaming_args, o
     vars(streaming_args).update(options)
     with pytest.raises(ValueError, match=error):
         validate_eagle_streaming_args(streaming_args)
+
+
+@pytest.mark.parametrize("model", [SimpleNamespace(), SimpleNamespace(eagle_offline=False)])
+def test_streaming_forward_rejects_non_offline_eagle_checkpoint(monkeypatch, streaming_args, model):
+    monkeypatch.setattr(finetune, "get_args", lambda: streaming_args)
+    monkeypatch.setattr(
+        finetune,
+        "get_run_config",
+        lambda: SimpleNamespace(
+            model=SimpleNamespace(transformations=SimpleNamespace(original_num_layers=4))
+        ),
+    )
+    monkeypatch.setattr(finetune, "get_timers", lambda: None)
+
+    with pytest.raises(ValueError, match="offline EAGLE"):
+        finetune.forward_step(iter(()), model)
 
 
 @pytest.mark.parametrize("source", ["streaming", "disk", "sft"])

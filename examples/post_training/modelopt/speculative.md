@@ -48,14 +48,13 @@ for more details. The final output is stored as `jsonlines` in an OpenAI chat co
 
 ### Stream teacher features to EAGLE3 (experimental)
 
-Use a [ModelOpt vLLM teacher server](https://github.com/WEIXILIN0307/Model-Optimizer/blob/0e6a792cfccf0bda1ebaecfec8f9b8d294858d62/examples/speculative_decoding/README.md#test-against-a-live-qwen3-server)
+Use a [ModelOpt vLLM teacher server](https://github.com/NVIDIA/Model-Optimizer/blob/main/examples/speculative_decoding/README.md#megatron-eagle3-teacher-features)
 and an offline EAGLE3 GPTModel checkpoint prepared with
 `convert_speculative.py --algorithm eagle3 --export-offline-model`. The checkpoint and server
-must use the same teacher weights and tokenizer. Install ModelOpt at
-`0e6a792cfccf0bda1ebaecfec8f9b8d294858d62` from
-[#3473](https://github.com/NVIDIA/Model-Optimizer/pull/3473), and install NIXL
-with the same backend version and CUDA major in the producer and trainer so
-they can deserialize the same transfer descriptors.
+must use the same teacher weights and tokenizer. Install a ModelOpt build containing
+`MegatronEagleVllmStreamingDataset` (NVIDIA/Model-Optimizer#3473), and install NIXL with the same
+backend version and CUDA major in the producer and trainer so they can deserialize the same
+transfer descriptors.
 
 The following one-step Qwen3-0.6B smoke test assumes the server is already running on a separate
 GPU at port 18876 under the name `qwen3-teacher`. Set `TEACHER_MODEL` to the local teacher
@@ -73,7 +72,7 @@ torchrun --standalone --nproc-per-node=1 examples/post_training/modelopt/finetun
     --rotary-base 1000000 --swiglu --disable-bias-linear --make-vocab-size-divisible-by 1187 \
     --seq-length 256 --max-position-embeddings 1024 --bf16 \
     --tokenizer-type HuggingFaceTokenizer --tokenizer-model "$TEACHER_MODEL" \
-    --export-offline-model --export-model-type GPTModel --ckpt-format torch_dist \
+    --export-offline-model --ckpt-format torch_dist \
     --load "$OFFLINE_EAGLE_CKPT" --exit-on-missing-checkpoint --finetune --no-load-optim --no-load-rng \
     --save eagle-smoke --save-interval 1 --no-save-optim --no-save-rng \
     --micro-batch-size 1 --global-batch-size 1 --train-iters 1 --lr 1e-4 --lr-decay-style constant \
@@ -90,15 +89,18 @@ and an unshifted loss mask, plus `S` BF16 rows for each feature tensor. Megatron
 and mask once to build next-token training batches and passes the final residual to ModelOpt with
 `base_hidden_prenorm=True` so ModelOpt applies the saved teacher final norm before the LM head.
 
-Use BF16, micro-batch size 1, CP=PP=1, and one conversation per sample. The trainer reads the
-JSONL through the streaming flags. Here `--mock-data` satisfies Megatron's generic data-source
-validation. The capture slot must hold the full prompt and the server must allow one extra
-generation token. For same-host UCX, set `NIXL_BACKENDS=UCX` and `UCX_TLS=tcp,sm,self,cuda_copy`
-on both processes. Supply `--eagle-streaming-valid-data` when using nonzero `--eval-iters`.
-For TP2, select two trainer GPUs and set `--nproc-per-node=2` and
-`--tensor-model-parallel-size 2`. Keep the teacher on a separate GPU. Each TP
-group reads one sample at its source and broadcasts the IDs, mask and features.
-A terminal error from the source rank exits the training job through the normal
+Use BF16, micro-batch size 1, CP=PP=1, and one conversation per sample (without
+`--reset-attention-mask` or `--reset-position-ids`). The trainer reads the JSONL through the
+streaming flags; `--mock-data` only satisfies Megatron's generic data-source validation. With
+`--dataloader-type single`, each JSONL split is consumed once, so its row count must cover all
+requested training or validation samples (and any resumed `consumed_samples`); use
+`--dataloader-type cyclic` for multi-epoch runs or repeated validation (with at least `DP` rows per
+split). The capture slot must hold the full prompt and the server must allow one extra generation
+token. For same-host UCX, set `NIXL_BACKENDS=UCX` and `UCX_TLS=tcp,sm,self,cuda_copy` on both
+processes. Supply `--eagle-streaming-valid-data` when using nonzero `--eval-iters`. For TP2,
+select two trainer GPUs and set `--nproc-per-node=2` and `--tensor-model-parallel-size 2`. Keep the
+teacher on a separate GPU. Each TP group reads one sample at its source and broadcasts the IDs,
+mask and features. A terminal error from the source rank exits the training job through the normal
 `torchrun` worker-failure path.
 
 Optional test data uses `--eagle-streaming-test-data`. To supervise only assistant tokens, use

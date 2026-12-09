@@ -28,7 +28,7 @@ from megatron.post_training.model_config import (
 from megatron.post_training.non_loss_data_func import report_draft_acceptance_length
 from megatron.training import get_args, get_timers, pretrain
 from megatron.training.global_vars import get_run_config, set_run_config
-from megatron.training.utils import print_rank_0
+from megatron.training.utils import is_hybrid_model, print_rank_0
 
 REMOVE_THINK_CHAT_TEMPLATE = (
     "{% if '</think>' in content %}{% set content = content.split('</think>')[-1] %}{% endif %}"
@@ -637,9 +637,16 @@ def validate_eagle_streaming_args(args):
         ):
             raise ValueError("EAGLE streaming options require --eagle-streaming-server-urls.")
         return
+    if not [url for url in args.eagle_streaming_server_urls.split(",") if url.strip()]:
+        raise ValueError("--eagle-streaming-server-urls must contain at least one non-empty URL.")
     if not args.eagle_streaming_model or not args.eagle_streaming_train_data:
         raise ValueError("Streaming requires --eagle-streaming-model and --eagle-streaming-train-data.")
-    if not args.export_offline_model or not args.load or args.export_model_type != "GPTModel":
+    if (
+        not args.export_offline_model
+        or not args.load
+        or args.export_model_type not in (None, "GPTModel")
+        or is_hybrid_model(args)
+    ):
         raise ValueError("Streaming requires loading an offline EAGLE GPTModel checkpoint.")
     if args.offline_distillation_data is not None:
         raise ValueError("Choose one of streaming and --offline-distillation-data.")
@@ -652,6 +659,10 @@ def validate_eagle_streaming_args(args):
         or args.dynamic_context_parallel
     ):
         raise ValueError("EAGLE streaming requires BF16 and CP=PP=1.")
+    if args.reset_attention_mask or args.reset_position_ids:
+        raise ValueError(
+            "EAGLE streaming does not support --reset-attention-mask or --reset-position-ids."
+        )
     if args.dataloader_type == "external" or args.full_validation:
         raise ValueError("EAGLE streaming requires a built-in sampler without full validation.")
     if args.eval_iters and not args.eagle_streaming_valid_data:
