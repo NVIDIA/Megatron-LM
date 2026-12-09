@@ -216,6 +216,7 @@ class TestDiffusionGemmaModelConfigFromHF:
             "diffusion_noise_max",
             "diffusion_weight_clip",
             "diffusion_self_conditioning_prob",
+            "diffusion_self_conditioning_shared_draw",
             "diffusion_decoder_loss_weight",
             "diffusion_encoder_loss_weight",
         }

@@ -104,9 +104,16 @@ class DiffusionGemmaModelConfig(Gemma4VLModelConfig):
     """Upper bound on the reweighted variants' time weight, which grows as 1 / (1 - t)."""
 
     diffusion_self_conditioning_prob: float = 0.0
-    """Probability that a microbatch is denoised with self-conditioning: a detached first pass whose
-    canvas logits feed the gradient pass. One draw per microbatch is shared by every rank that runs
-    the forward's collectives together, so ranks skip the first pass together."""
+    """Probability that an example is denoised with self-conditioning: its gradient pass reads the
+    canvas logits of a detached first pass. As in DiffusionGemma's reference SFT, each example draws
+    its own coin, and the first pass runs whenever the probability is positive, so every rank runs
+    the same forwards."""
+
+    diffusion_self_conditioning_shared_draw: bool = False
+    """Draw one coin per microbatch, shared by every rank that runs the forward's collectives
+    together, and skip the first pass when it says no. Each example keeps the configured probability
+    and the skipped passes save their cost, but the examples of a microbatch (with one microbatch per
+    rank, a whole step) share the outcome, which adds step-to-step gradient variance."""
 
     diffusion_decoder_loss_weight: float = 1.0
     diffusion_encoder_loss_weight: float = 1.0

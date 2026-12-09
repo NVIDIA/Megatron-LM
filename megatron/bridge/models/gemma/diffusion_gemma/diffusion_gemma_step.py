@@ -227,11 +227,11 @@ def _noise_generators(model: Any, pg_collection: Any) -> tuple[torch.Generator, 
     """Return the per-replica noise generator and the forward-group self-conditioning generator.
 
     The noise generator is keyed by (seed, phase, step, microbatch, data-parallel rank): tensor and
-    expert parallel peers in one replica draw identical noise, replicas draw distinct noise, and
-    keying by the step lets a resumed run reproduce the corruption without saving generator state.
-    The self-conditioning generator is keyed by the lowest global rank of the forward group instead,
-    so every rank that must run the same forwards (MoE all-to-all, tensor-parallel collectives) draws
-    the same decision.
+    expert parallel peers in one replica draw identical noise (and per-example self-conditioning
+    coins), replicas draw distinct noise, and keying by the step lets a resumed run reproduce the
+    corruption without saving generator state. The shared-draw self-conditioning generator is keyed
+    by the lowest global rank of the forward group instead, so every rank that must run the same
+    forwards (MoE all-to-all, tensor-parallel collectives) draws the same decision.
     """
     cfg = get_run_config()
     mode = "train" if getattr(model, "training", True) else "eval"
@@ -306,12 +306,19 @@ def forward_step(
     self_conditioning_mask = batch.get("self_conditioning_mask")
     probability = float(model_config.diffusion_self_conditioning_prob)
     if self_conditioning_mask is None and probability > 0.0:
-        # One draw per microbatch for the whole forward group: when it says no, every rank skips the
-        # detached first pass together, which MoE all-to-all requires. Each example is still
-        # self-conditioned with the configured probability.
-        use = bool(torch.rand((), generator=decision) < probability)
-        if use:
-            self_conditioning_mask = torch.ones((x0.shape[0],), dtype=torch.bool, device=x0.device)
+        if model_config.diffusion_self_conditioning_shared_draw:
+            # One draw per microbatch for the whole forward group: when it says no, every rank skips
+            # the detached first pass together, which MoE all-to-all requires.
+            if bool(torch.rand((), generator=decision) < probability):
+                self_conditioning_mask = torch.ones(
+                    (x0.shape[0],), dtype=torch.bool, device=x0.device
+                )
+        else:
+            # One coin per example, from the replica's noise stream after the corruption draws, so
+            # tensor-parallel peers agree. The first pass then always runs, even when no example
+            # on this rank is selected, so every rank runs the same forwards.
+            draws = torch.rand((x0.shape[0],), generator=noise, device=noise.device)
+            self_conditioning_mask = (draws < probability).to(x0.device)
     pixel_values = batch.get("pixel_values")
     if pixel_values is not None and torch.is_floating_point(pixel_values):
         pixel_values = pixel_values.to(transformer.params_dtype)

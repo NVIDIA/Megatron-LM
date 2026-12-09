@@ -80,6 +80,7 @@ def _run_config(**overrides):
         "diffusion_decoder_loss_weight": 0.5,
         "diffusion_encoder_loss_weight": 0.25,
         "diffusion_self_conditioning_prob": 0.0,
+        "diffusion_self_conditioning_shared_draw": False,
     }
     model.update(overrides)
     return SimpleNamespace(
@@ -365,7 +366,9 @@ def test_one_shared_draw_runs_or_skips_the_first_pass_for_the_whole_microbatch(
     monkeypatch, draw, passes
 ):
     run_config = _run_config(
-        diffusion_self_conditioning_prob=0.5, diffusion_encoder_loss_weight=0.0
+        diffusion_self_conditioning_prob=0.5,
+        diffusion_self_conditioning_shared_draw=True,
+        diffusion_encoder_loss_weight=0.0,
     )
     _patch_forward_dependencies(monkeypatch, _batch(), run_config)
     monkeypatch.setattr(
@@ -391,6 +394,57 @@ def test_one_shared_draw_runs_or_skips_the_first_pass_for_the_whole_microbatch(
         assert "self_conditioning_mask" not in last and "self_conditioning_logits" not in last
     assert "encoder_target_ids" not in last
     assert output[3].shape == (2,)
+
+
+@pytest.mark.parametrize("probability, selected", [(1e-9, False), (1.0, True)])
+def test_per_example_draws_always_run_the_first_pass(monkeypatch, probability, selected):
+    # The reference draws a coin per example; the first pass runs even when no coin says yes,
+    # so every rank runs the same forwards.
+    run_config = _run_config(diffusion_self_conditioning_prob=probability)
+    _patch_forward_dependencies(monkeypatch, _batch(), run_config)
+    monkeypatch.setattr(
+        step,
+        "_noise_generators",
+        lambda model, pg: (torch.Generator().manual_seed(0), torch.Generator().manual_seed(1)),
+    )
+    model = _Model()
+    step.forward_step(iter([]), model)
+
+    assert len(model.calls) == 2
+    first, second = model.calls
+    assert not first["grad_enabled"] and second["grad_enabled"]
+    assert second["kwargs"]["self_conditioning_mask"].tolist() == [selected, selected]
+    assert not second["kwargs"]["self_conditioning_logits"].requires_grad
+
+
+def test_per_example_draws_are_independent_within_a_microbatch(monkeypatch):
+    batch = {**_batch(), "input_ids": torch.ones(8, 4, dtype=torch.long)}
+    batch.update(
+        attention_mask=torch.ones(8, 4, dtype=torch.long),
+        pixel_values=None,
+        image_position_ids=None,
+        mm_token_type_ids=None,
+        canvas_ids=torch.ones(8, 2, dtype=torch.long),
+        canvas_mask=torch.ones(8, 2),
+    )
+    _patch_forward_dependencies(
+        monkeypatch, batch, _run_config(diffusion_self_conditioning_prob=0.5)
+    )
+    seeds = iter(range(200))
+    monkeypatch.setattr(
+        step,
+        "_noise_generators",
+        lambda model, pg: (torch.Generator().manual_seed(next(seeds)), torch.Generator()),
+    )
+    masks = []
+    for _ in range(200):
+        model = _Model()
+        step.forward_step(iter([]), model)
+        masks.append(model.calls[-1]["kwargs"]["self_conditioning_mask"])
+    masks = torch.stack(masks).float()  # [microbatches, examples]
+    assert 0.45 < masks.mean() < 0.55  # each example keeps the configured probability
+    mixed = ((masks.sum(dim=1) > 0) & (masks.sum(dim=1) < 8)).float().mean()
+    assert mixed > 0.9  # examples of one microbatch disagree, unlike the shared draw
 
 
 def test_forward_step_rejects_schedule_plans_and_unpadded_sequence_parallel_inputs(monkeypatch):
