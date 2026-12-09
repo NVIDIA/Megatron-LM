@@ -19,7 +19,7 @@ from collections import namedtuple
 
 import pytest
 
-from megatron.bridge.models.conversion.utils import (
+from megatron.bridge.conversion.utils import (
     carry_rope_into_rope_parameters,
     conform_config_to_reference,
     mcore_to_hf_window_size,
@@ -206,7 +206,7 @@ def test_weight_comparison_preserves_differences_between_fp32_and_bf16(source_is
     import torch
     from rich.console import Console
 
-    from megatron.bridge.models.conversion.utils import weights_verification_table
+    from megatron.bridge.conversion.utils import weights_verification_table
 
     bf16 = {"equal": torch.tensor([1.0], dtype=torch.bfloat16)}
     bf16["different"] = bf16["equal"].clone()

@@ -31,6 +31,7 @@ from megatron.core.inference.disaggregation.pending_handoff_imports import (
     HandoffRequestMetadata,
     PendingKvImport,
     PendingSSMImport,
+    publishable_block_count,
 )
 from megatron.core.inference.disaggregation.ssm_reshard import SSMShardLayout, SSMStateDims
 from megatron.core.inference.disaggregation.transfer_backends.base import (
@@ -1039,7 +1040,9 @@ class InferenceStateHandoffMixin:
             handoff.hashes, handoff.num_blocks, handoff.prompt
         )
 
-        hashes_to_import = handoff.hashes[len(cached_blocks) : shared_block_count]
+        hashes_to_import = handoff.hashes[
+            len(cached_blocks) : publishable_block_count(handoff.num_blocks, shared_block_count)
+        ]
         num_blocks_to_import = handoff.num_blocks - len(cached_blocks)
         resume_tokens = handoff.resume_tokens
         resume_log_probs = handoff.resume_log_probs
@@ -1207,7 +1210,7 @@ class InferenceStateHandoffMixin:
 
     def _find_cached_handoff_prefix(
         self, hashes: list[int], num_blocks: int, prompt: list[int]
-    ) -> tuple[list[int], int]:
+    ) -> tuple[list[int], int | None]:
         """Find the contiguous handoff prefix already cached on decode.
 
         With the MTP KV cache, a block's final draft slot pairs its last token with the token
@@ -1219,7 +1222,7 @@ class InferenceStateHandoffMixin:
 
         Returns:
             (tuple): the cached block ids to reuse, and how many leading prompt blocks this
-            import may publish in the prefix cache.
+            import may publish in the prefix cache (None: no limit, nothing was declined).
         """
 
         mtp_next_token = None
@@ -1239,7 +1242,7 @@ class InferenceStateHandoffMixin:
                     # Another request owns this hash with a different draft slot.
                     return cached_blocks, len(cached_blocks)
             cached_blocks.append(int(block_id))
-        return cached_blocks, num_blocks
+        return cached_blocks, None
 
     def _handoff_capacity_available(self, num_blocks: int, cached_blocks: list[int]) -> bool:
         """Check capacity in the rank-local mirror of model-parallel allocator state.
@@ -1368,7 +1371,7 @@ class InferenceStateHandoffMixin:
         local_blocks = pending.local_blocks
         cached_prefix_block_count = pending.cached_prefix_block_count
         hashed_block_count = min(len(local_blocks), len(pending.hashes))
-        registration_end = min(hashed_block_count, pending.shared_block_count)
+        registration_end = publishable_block_count(hashed_block_count, pending.shared_block_count)
         num_hashes_to_register = registration_end - cached_prefix_block_count
 
         if num_hashes_to_register > 0:
@@ -1530,8 +1533,8 @@ class InferenceStateHandoffMixin:
         Side: decode engine; pull and push transport paths.
         """
 
-        registration_end = min(
-            len(pending.local_blocks), len(pending.hashes), pending.shared_block_count
+        registration_end = publishable_block_count(
+            min(len(pending.local_blocks), len(pending.hashes)), pending.shared_block_count
         )
         owned_blocks = pending.local_blocks + pending.continuation_blocks
         if owned_blocks:

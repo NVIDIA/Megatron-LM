@@ -628,6 +628,7 @@ class DynamicInferenceEngine(
             mtp_pass_depth = not unwrapped.mtp.mtp_use_repeated_layer
             mtp_warmup_depths = range(controller.num_mtp_depths) if mtp_pass_depth else [None]
             mtp_seen_batch_sizes = set()
+            mtp_commit_seen_batch_sizes = set()
 
         tbar = enumerate(context.cuda_graph_batch_dimensions_list)
         if HAVE_TQDM:
@@ -723,33 +724,21 @@ class DynamicInferenceEngine(
                                 context.mtp_metadata.advance_decode_step()
                             context.mtp_metadata.end_forward()
 
-                            # Fixed-shape commit-pass graph: num_speculative_tokens rows per
-                            # request, every row on the dummy block (see
-                            # `_mtp_commit_pass_graphed`). Replayed on graphed decode-only steps.
-                            if controller._mtp_commit_graph_supported():
-                                commit_rows = n * controller.num_speculative_tokens
-                                context._mtp_setup_commit_graphed(n, n)
-                                unwrapped.compute_mtp_single_step(
-                                    hidden_states=torch.zeros(
-                                        (
-                                            commit_rows // tp_size if sp_enabled else commit_rows,
-                                            1,
-                                            model_config.hidden_size,
-                                        ),
-                                        device=device,
-                                        dtype=model_config.params_dtype,
-                                    ),
-                                    next_token_ids=torch.zeros(
-                                        (1, commit_rows), device=device, dtype=torch.long
-                                    ),
-                                    position_ids=torch.zeros(
-                                        (1, commit_rows), device=device, dtype=torch.long
-                                    ),
-                                    mtp_inference_context=context,
-                                    cache_key=("mtp_commit", n),
-                                    compute_logits=False,
-                                )
-                                context.mtp_metadata.end_forward()
+                    # Fixed-shape commit-pass graph: num_speculative_tokens rows per request,
+                    # every row on the dummy block (see `_mtp_commit_pass_graphed`). It is replayed
+                    # only on graphed decode-only steps (`_mtp_commit_graphed_this_step` needs the
+                    # padded step to have no prefill requests), keyed by the decode-only bucket's
+                    # request count, so mixed and prefill buckets do not capture it. The EP-dummy
+                    # commit captures it, on the static inputs every commit graph shares.
+                    if (
+                        context.enable_mtp_kv_cache
+                        and controller._mtp_commit_graph_supported()
+                        and cuda_graph_batch_dimension.prefill_req_count == 0
+                        and n > 0
+                        and n not in mtp_commit_seen_batch_sizes
+                    ):
+                        mtp_commit_seen_batch_sizes.add(n)
+                        controller._mtp_dummy_commit_graphed_forward(context, unwrapped, n)
 
                 context.reset()
 
@@ -771,6 +760,11 @@ class DynamicInferenceEngine(
 
         if mtp_warmup_enabled and mtp_seen_batch_sizes:
             logger.info("> MTP CUDA graph warmup: %d batch size(s)", len(mtp_seen_batch_sizes))
+
+        # Warmup ran the speculative verify path on dummy decode requests without the end of a
+        # real step, so dummy drafts that happened to match their sampled token are still marked
+        # accepted. Leave the controller as a completed step would.
+        controller._reset_mtp_step_state()
 
         # Memory usage.
         time_end = time.time()
