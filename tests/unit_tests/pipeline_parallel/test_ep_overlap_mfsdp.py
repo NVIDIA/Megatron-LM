@@ -328,8 +328,7 @@ def test_schedule_finishes_shared_and_nested_units_once():
         def is_root(self):
             return False
 
-        def unshard(self, *, wait: bool) -> None:
-            assert wait
+        def unshard(self):
             self.unsharded = True
 
         def reshard(self):
@@ -360,7 +359,7 @@ def test_schedule_finishes_shared_and_nested_units_once():
 
     # Exercise the actual schedule callback: the outer layer's reshard must also
     # release nested experts, including each repeated forward of a shared layer.
-    root.unshard(wait=True)
+    root.unshard()
     for plan in plans:
         with torch.no_grad():
             plan.layer(torch.ones(()))

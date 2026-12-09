@@ -29,7 +29,7 @@ Persistent hooks run when PyTorch invokes a submodule. Schedule callbacks run wh
 The persistent hooks walk the module tree while tracking the nearest enclosing
 `FsdpModule`. A nested FSDP unit becomes the owner of its own parameters. Before
 a parameter-bearing submodule runs forward or backward, its hook calls the
-owner's `unshard(wait=True)`.
+owner's `unshard()`.
 
 Root-owned parameters need extra stream preparation. Their forward demand hook orders the all-gather after the current stream. Their backward demand hook calls `FsdpContext.pre_backward()` before unsharding, which makes the reduction stream wait on the current stream so that it is included when a CUDA Graph is being captured.
 
@@ -63,12 +63,12 @@ sequenceDiagram
     participant C as FsdpContext
 
     S->>H: Parameter-bearing submodule forward
-    H->>U: unshard(wait=True)
+    H->>U: unshard()
     Note over S,U: moe_combine.forward() or dense mlp.forward() returns
     S->>U: Forward callback: reshard()
 
     S->>H: Parameter-bearing submodule backward
-    H->>U: unshard(wait=True)
+    H->>U: unshard()
     Note over S,U: pre_dispatch_computation.backward() completes<br/>and delayed backward_dw(), if enabled, completes
     S->>S: Layer callback: finish_layer()
     S->>U: Captured units: reshard() then post_accumulate_grad()
