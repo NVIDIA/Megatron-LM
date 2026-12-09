@@ -81,6 +81,15 @@ def tp_size(request):
     Utils.destroy_model_parallel()
 
 
+@pytest.fixture
+def model_tp_size(request):
+    """Tensor-parallel size given by indirect parametrization."""
+    Utils.initialize_model_parallel(request.param, 1)
+    model_parallel_cuda_manual_seed(123, inference_rng_tracker=True, force_reset_rng=True)
+    yield request.param
+    Utils.destroy_model_parallel()
+
+
 @pytest.fixture(params=["inherited", "fp8_param"])
 def scope_recipe(request):
     """The example precision file, and a copy whose MXFP8 entry sets ``fp8_param: true``.
@@ -139,7 +148,8 @@ class TestMXFP8ModuleScope:
 
         # An explicit fp8_param selects MXFP8 storage regardless of the enclosing context, so
         # like the first/last BF16 layers, keep_mtp_in_bf16 then keeps only the MTP block's
-        # unselected linears in BF16 (param_storage_follows_model_init would follow it).
+        # unselected linears in BF16 (param_storage_follows_model_init would follow it). This is
+        # what a training-built model stores; see test_mtp_storage_matches_training_model.
         explicit = scope_recipe.configs["mxfp8"]["training_recipe"].get("fp8_param", False)
         expected = {n for n in mxfp8 | bf16 if _SELECTED.search(n) and (explicit or not _in_mtp(n))}
         assert mxfp8 == expected
@@ -176,6 +186,67 @@ class TestMXFP8ModuleScope:
         if weight.padded_data is not None:
             aligned = MXFP8Tensor(weight.padded_data, weight.scale, backend=weight.backend)
             assert torch.equal(out, mm_mxfp8(x, aligned)[..., : weight.shape[0]])
+
+    @pytest.mark.parametrize("model_tp_size", [1, 2], ids=lambda tp: f"tp{tp}", indirect=True)
+    def test_mtp_storage_matches_training_model(self, model_tp_size, scope_recipe):
+        """The MTP block stores MXFP8 parameters exactly where a training-built model does.
+
+        Under keep_mtp_in_bf16 the training model's MTP block has no FP8 init context, but the
+        TE wrapper's per-module recipe still stores MXFP8 parameters where it sets fp8_param. The
+        main decoder can differ under the example recipe: inference inherits the global MXFP8
+        storage there, training keeps its BF16 default. The default 64 SSM heads give an in_proj
+        that TE can store at TP1/2 (10304 rows), so both models build with the same storage rules.
+        """
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor as TEMXFP8Tensor
+
+        from megatron.core.inference.quantization.utils import MCORE_MXFP8_DEFERRED_ATTR
+        from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+        from megatron.core.transformer.enums import InferenceCudaGraphScope
+
+        def mxfp8_storage(impl):
+            overrides = dict(
+                num_layers=3,
+                fp8="e4m3",
+                fp8_recipe="mxfp8",
+                fp8_param=True,
+                quant_recipe=scope_recipe,
+                mtp_num_layers=1,
+                keep_mtp_in_bf16=True,
+                tensor_model_parallel_size=model_tp_size,
+                sequence_parallel=model_tp_size > 1,
+            )
+            if impl == "training":
+                overrides.update(
+                    transformer_impl="transformer_engine",
+                    cuda_graph_impl="none",
+                    inference_cuda_graph_scope=InferenceCudaGraphScope.none,
+                )
+            else:
+                overrides.update(inference_grouped_gemm_backend="torch")
+            spec = hybrid_stack_spec if impl == "training" else hybrid_inference_stack_spec
+            with torch.enable_grad() if impl == "training" else torch.no_grad():
+                model = HybridModel(
+                    config=_make_base_config(**overrides),
+                    hybrid_stack_spec=spec,
+                    vocab_size=128,
+                    max_sequence_length=64,
+                    hybrid_layer_pattern="M*E/*E",
+                    pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+                )
+            return {
+                name
+                for name, param in model.named_parameters()
+                if isinstance(param, TEMXFP8Tensor)
+                or isinstance(param.data, TEMXFP8Tensor)
+                or getattr(param, MCORE_MXFP8_DEFERRED_ATTR, False)
+            }
+
+        training, inference = mxfp8_storage("training"), mxfp8_storage("inference")
+        explicit = scope_recipe.configs["mxfp8"]["training_recipe"].get("fp8_param", False)
+        assert {n for n in inference if _in_mtp(n)} == {n for n in training if _in_mtp(n)}
+        assert any(_in_mtp(n) for n in training) == explicit
+        if explicit:
+            assert inference == training
 
 
 # Per-module storage options of an MXFP8 entry, and whether TE stores the module's parameters in
