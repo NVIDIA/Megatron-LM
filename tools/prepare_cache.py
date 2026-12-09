@@ -17,7 +17,7 @@ from megatron.core.datasets.utils import compile_helpers
 from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
 from megatron.training import argument_utils
 from megatron.training.argument_utils import _default_config_from_args
-from megatron.training.arguments import parse_args, validate_args
+from megatron.training.arguments import add_logits_distillation_args, parse_args, validate_args
 from megatron.training.config import TrainingConfig, ValidationConfig
 from megatron.training.config.container import update_train_iters
 from megatron.training.global_vars import set_args, unset_global_variables
@@ -49,6 +49,7 @@ def add_prepare_cache_args(parser: argparse.ArgumentParser) -> argparse.Argument
 
 def _extra_args_provider(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser = add_prepare_cache_args(parser)
+    parser = add_logits_distillation_args(parser)
     if has_nvidia_modelopt:
         parser = add_modelopt_args(parser)
     return parser
