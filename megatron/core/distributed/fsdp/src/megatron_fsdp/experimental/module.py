@@ -352,7 +352,7 @@ class FsdpModule:
         """Prefetch weights for future hooks in this pass."""
 
         def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
-            for event in order.successors():
+            for event in order.remaining():
                 phase = _weight_prefetch_phase(event.kind)
                 if phase is not None:
                     yield cast(FsdpModule, event.module), phase
@@ -495,7 +495,7 @@ class FsdpModule:
             # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
             # Keep using backward order here. A follow-up could use the next
             # post_accumulate_grad event to choose which module's buffer to allocate early.
-            for next_event in order.successors():
+            for next_event in order.remaining():
                 phase = _weight_prefetch_phase(next_event.kind)
                 if phase is None:
                     continue
