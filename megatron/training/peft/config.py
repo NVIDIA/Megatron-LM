@@ -4,12 +4,13 @@
 
 from dataclasses import dataclass, field
 from math import isfinite
+from typing import Literal
 
 import torch
 
 
 @dataclass
-class LoRA:
+class LoRAConfig:
     """Configure low-rank adapters on selected linear projections."""
 
     target_modules: list[str] = field(
@@ -29,13 +30,13 @@ class LoRA:
     dropout: float = 0.0
     """Dropout probability on the adapter branch."""
 
-    dropout_position: str = "pre"
+    dropout_position: Literal["pre", "post"] = "pre"
     """Apply dropout before or after the low-rank projections."""
 
-    lora_A_init_method: str = "xavier"
+    lora_A_init_method: Literal["xavier", "normal", "kaiming", "zero"] = "xavier"
     """Initialization for the input projection: xavier, normal, kaiming or zero."""
 
-    lora_B_init_method: str = "zero"
+    lora_B_init_method: Literal["xavier", "normal", "kaiming", "zero"] = "zero"
     """Initialization for the output projection."""
 
     lora_dtype: torch.dtype | None = None

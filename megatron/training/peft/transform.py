@@ -30,7 +30,7 @@ from megatron.core.transformer.peft.utils import (
 )
 from megatron.core.transformer.peft.wrappers import AdapterWrapper
 
-from .config import LoRA
+from .config import LoRAConfig
 from .utils import matches, selected_components
 
 
@@ -175,7 +175,7 @@ def _set_gdn_in_proj_splits(chunk):
             adapter.gdn_in_proj_split = (tuple(sections), tuple(names))
 
 
-def apply_lora(model, config: LoRA, *, pg_collection, training=True):
+def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
     """Freeze a built model and attach fresh adapters, respecting current recipe settings."""
     config.validate()
     chunks = model if isinstance(model, list) else [model]

@@ -11,12 +11,14 @@ than full-parameter fine-tuning.
 
 Start with a training recipe whose model configuration and tokenizer match your
 pretrained checkpoint. Configure your fine-tuning dataset through `cfg.data`,
-then add LoRA to the recipe before returning its `PretrainConfigContainer`:
+then set `cfg.model.peft` before returning its `PretrainConfigContainer`.
+Adapter settings are serialized with the model config; base loading and checkpoint
+policy remain in the training container:
 
 ```python
-from megatron.training.peft import LoRA
+from megatron.training.peft import LoRAConfig
 
-cfg.peft = LoRA(
+cfg.model.peft = LoRAConfig(
     target_modules=["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"],
     dim=16,
     alpha=32,
@@ -74,7 +76,7 @@ Use module names to target all matching layers, or full-path wildcard patterns
 to select specific layers. `exclude_modules` takes precedence over targets:
 
 ```python
-cfg.peft = LoRA(
+cfg.model.peft = LoRAConfig(
     target_modules=["linear_qkv", "linear_proj"],
     exclude_modules=["*.layers.0.*"],
     dim=16,
@@ -89,7 +91,7 @@ independent adapters for those components while leaving the base projections
 fused, enable the corresponding canonical options:
 
 ```python
-cfg.peft = LoRA(
+cfg.model.peft = LoRAConfig(
     canonical_qkv_projections=True,
     canonical_mlp_projections=True,
     target_modules=[

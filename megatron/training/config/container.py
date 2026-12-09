@@ -72,7 +72,6 @@ from megatron.training.models import (
 )
 from megatron.training.models.base import ModelConfig
 from megatron.training.models.distillation import DistillationConfig, validate_distillation_student
-from megatron.training.peft import LoRA
 
 T = TypeVar("T", bound="ConfigContainerBase")
 logger = logging.getLogger(__name__)
@@ -323,9 +322,6 @@ class PretrainConfigContainer(ConfigContainerBase):
     fault_tolerance: FaultToleranceConfig = field(default_factory=FaultToleranceConfig)
     distillation: DistillationConfig | None = None
     """ModelOpt knowledge distillation (teacher and loss). ``None`` disables it."""
-
-    peft: "LoRA | None" = None
-    """Native low-rank adapters; None preserves full-parameter training."""
 
     offline_distillation: OfflineDistillationConfig | None = None
     """Offline logits KD: exactly one of teacher_save or student_load. None disables it."""
@@ -578,9 +574,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.
         transformer = effective.model.transformer
-        if self.peft is not None:
-            if not isinstance(self.model, ModelConfig):
-                raise ValueError("Native PEFT requires a builder-backed model config")
+        if isinstance(self.model, ModelConfig) and self.model.peft is not None:
             if self.checkpoint.pretrained_checkpoint is None:
                 raise ValueError("PEFT requires checkpoint.pretrained_checkpoint for the frozen base")
             if self.checkpoint.ckpt_format != "torch_dist":
@@ -611,7 +605,7 @@ class PretrainConfigContainer(ConfigContainerBase):
                 else torch.bfloat16 if transformer.bf16
                 else transformer.params_dtype
             )
-            if self.peft.lora_dtype not in (None, torch.float32, model_dtype):
+            if self.model.peft.lora_dtype not in (None, torch.float32, model_dtype):
                 raise ValueError("LoRA dtype must match model precision or be float32")
         if (
             transformer.max_seq_length_per_sample is not None

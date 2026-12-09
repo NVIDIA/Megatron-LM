@@ -2,6 +2,6 @@
 
 """Native parameter-efficient fine-tuning configuration."""
 
-from .config import LoRA
+from .config import LoRAConfig
 
-__all__ = ["LoRA"]
+__all__ = ["LoRAConfig"]

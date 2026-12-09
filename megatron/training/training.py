@@ -2498,7 +2498,8 @@ def setup_model_and_optimizer(
     use_model_builder = (
         model_provider_func is None and cfg_container is not None and isinstance(cfg.model, ModelConfig)
     )
-    if cfg.peft is not None and not use_model_builder:
+    peft_config = getattr(cfg.model, "peft", None)
+    if peft_config is not None and not use_model_builder:
         raise ValueError("Native PEFT requires the config-driven model builder")
 
     def _build_model_wrapper(wrap_with_ddp: bool, transformer_config=None):
@@ -2538,16 +2539,11 @@ def setup_model_and_optimizer(
                     ],
                 )
 
-            if cfg.peft is not None:
+            if peft_config is not None:
                 from megatron.training.peft.utils import prepare_lora_model
 
-                # Build-time hooks are not recipe fields and must not accumulate on cfg.model.
-                model_config = dataclasses.replace(
-                    model_config,
-                    pre_wrap_hooks=[
-                        *model_config.pre_wrap_hooks,
-                        functools.partial(prepare_lora_model, config=cfg),
-                    ],
+                model_config.pre_wrap_hooks.append(
+                    functools.partial(prepare_lora_model, config=cfg)
                 )
             builder = builder_cls(model_config)
             layout_kwargs = {}
@@ -2759,7 +2755,7 @@ def setup_model_and_optimizer(
     if (
         cfg.checkpoint.load is not None or cfg.checkpoint.pretrained_checkpoint is not None
     ) and not getattr(args, 'moe_use_upcycling', False) and (
-        cfg.peft is None or checkpoint_exists(cfg.checkpoint.load)
+        peft_config is None or checkpoint_exists(cfg.checkpoint.load)
     ):
         one_logger and one_logger.log_metrics(
             {'load_checkpoint_start_time': one_logger_utils.get_timestamp_in_ms()}
@@ -2812,7 +2808,7 @@ def setup_model_and_optimizer(
         train_state.resume_iteration = 0
         train_state.num_floating_point_operations_so_far = 0
         train_state.resume_num_floating_point_operations = 0.0
-        if cfg.peft is not None:
+        if peft_config is not None:
             train_state.effective_finetune = True
     # Paired with the report after the model/optimizer build: the delta is what loading the
     # checkpoint cost. On the from-scratch path, iteration is 0 and this is the baseline.

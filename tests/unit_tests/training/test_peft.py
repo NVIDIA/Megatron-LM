@@ -14,14 +14,15 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.peft.lora import LoRALinearSplitQKV
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.training.peft import LoRA
+from megatron.training.models import GPTModelConfig, HybridModelConfig
+from megatron.training.peft import LoRAConfig
 from megatron.training.peft.transform import apply_lora
 from megatron.training.peft.utils import checkpoint_kwargs
 from tests.unit_tests.test_utilities import Utils
 
 
 def test_validation_does_not_modify_recipe():
-    config = LoRA(canonical_qkv_projections=True)
+    config = LoRAConfig(canonical_qkv_projections=True)
     config.target_modules = ["linear_q", "linear_v"]
     before = deepcopy(config)
     config.validate()
@@ -40,7 +41,7 @@ def test_lora_freezes_base_and_updates_only_adapter():
     x = torch.randn(3, 8)
     expected = model(x).detach()
     base = model[0].weight.detach().clone()
-    apply_lora(model, LoRA(target_modules=["0"], dim=2), pg_collection=None)
+    apply_lora(model, LoRAConfig(target_modules=["0"], dim=2), pg_collection=None)
     torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
     optimizer = torch.optim.SGD((p for p in model.parameters() if p.requires_grad), lr=0.1)
     model(x).square().sum().backward()
@@ -55,7 +56,7 @@ def test_lora_freezes_base_and_updates_only_adapter():
 
 def test_target_mutation_and_exclusion_are_applied_at_build_time():
     model = nn.ModuleDict({"first": nn.Linear(4, 4), "second": nn.Linear(4, 4)})
-    config = LoRA(target_modules=["not_present"])
+    config = LoRAConfig(target_modules=["not_present"])
     config.target_modules = ["*"]
     config.exclude_modules = ["second"]
     apply_lora(model, config, pg_collection=None)
@@ -71,7 +72,7 @@ def test_float32_adapters_survive_bfloat16_wrapping():
     transformer.finalize_model_grads_func = custom_finalizer
     model.config = transformer
     apply_lora(
-        model, LoRA(target_modules=["0"], dim=2, lora_dtype=torch.float32), pg_collection=None
+        model, LoRAConfig(target_modules=["0"], dim=2, lora_dtype=torch.float32), pg_collection=None
     )
     wrapped = Float16Module(transformer, model)
     assert transformer.finalize_model_grads_func is custom_finalizer
@@ -83,14 +84,21 @@ def test_float32_adapters_survive_bfloat16_wrapping():
     assert wrapped.module[0].adapter.linear_out.weight.grad is not None
 
 
-def test_peft_config_roundtrip_and_checkpoint_selection(run_config):
-    run_config.peft = LoRA(
+@pytest.mark.parametrize("model_cls", [GPTModelConfig, HybridModelConfig])
+def test_peft_config_roundtrip_and_checkpoint_selection(run_config, model_cls):
+    run_config.model = model_cls(transformer=run_config.model.transformer)
+    run_config.model.peft = LoRAConfig(
         target_modules=["0"], dim=2, canonical_qkv_projections=True, experts_shared_outer_loras=True
     )
     restored = type(run_config).from_dict(run_config.to_dict())
-    assert restored.peft == run_config.peft
+    assert restored.model.peft == run_config.model.peft
+    restored_model = model_cls.from_dict(run_config.model.as_dict())
+    assert restored_model.peft == run_config.model.peft
+    restored_model.peft.dropout = 1.0
+    with pytest.raises(ValueError, match="dropout"):
+        restored_model.validate()
     model = nn.Sequential(nn.Linear(4, 4))
-    apply_lora(model, run_config.peft, pg_collection=None)
+    apply_lora(model, run_config.model.peft, pg_collection=None)
     select = checkpoint_kwargs(model, run_config)["adapter_key_filter"]
     selected = {name for name in model.state_dict() if select(name)}
     assert selected == {"0.adapter.linear_in.weight", "0.adapter.linear_out.weight"}
@@ -129,7 +137,7 @@ def test_parallel_qkv_adapter_matches_explicit_delta(canonical, tp_size):
         baseline = model.linear_qkv(x)[0].detach()
         apply_lora(
             model,
-            LoRA(
+            LoRAConfig(
                 target_modules=["linear_q" if canonical == "query_only" else "linear_qkv"],
                 dim=2,
                 alpha=2,

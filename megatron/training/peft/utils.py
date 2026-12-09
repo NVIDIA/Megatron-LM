@@ -8,7 +8,7 @@ import torch
 
 from megatron.core.utils import unwrap_model
 
-from .config import LoRA
+from .config import LoRAConfig
 
 
 def matches(pattern: str, path: str) -> bool:
@@ -18,7 +18,7 @@ def matches(pattern: str, path: str) -> bool:
     )
 
 
-def selected_components(config: LoRA, path: str) -> tuple[set[str], set[str]]:
+def selected_components(config: LoRAConfig, path: str) -> tuple[set[str], set[str]]:
     """Return selected logical projections and the user patterns that selected them."""
     if any(matches(pattern, path) for pattern in config.exclude_modules):
         return set(), set()
@@ -82,7 +82,7 @@ def prepare_lora_model(model, *, config):
         chunks = [chunks]
     pg_collection = chunks[0].pg_collection
     load_base_weights(chunks, config, pg_collection)
-    apply_lora(chunks, config.peft, pg_collection=pg_collection)
+    apply_lora(chunks, config.model.peft, pg_collection=pg_collection)
     return model
 
 
@@ -96,7 +96,7 @@ def checkpoint_kwargs(model, config):
     are unchanged by Core's adapter wrappers, so remove only their runtime wrapper
     components when selecting any additional trainable base parameters.
     """
-    if config.peft is None:
+    if getattr(config.model, "peft", None) is None:
         return {}
     chunks = unwrap_model(model)
     if not isinstance(chunks, list):

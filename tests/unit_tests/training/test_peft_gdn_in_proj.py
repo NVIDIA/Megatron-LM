@@ -14,7 +14,7 @@ from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTenso
 from megatron.core.transformer.peft import adapters
 from megatron.core.transformer.peft.adapters import ParallelLinearAdapter
 from megatron.core.transformer.peft.lora import LoRALinear
-from megatron.training.peft import LoRA, transform
+from megatron.training.peft import LoRAConfig, transform
 
 # Global in_proj output sections of a GDN layer (q, k, v, z, beta, alpha); adapter rank 3.
 SECTIONS = (8, 8, 16, 16, 4, 4)
@@ -118,7 +118,7 @@ def test_apply_lora_gives_gdn_in_proj_adapters_their_sections(monkeypatch):
 
     monkeypatch.setattr(transform, "_wrap", wrap)
     transform.apply_lora(
-        model, LoRA(target_modules=["in_proj"]), pg_collection=None, training=False
+        model, LoRAConfig(target_modules=["in_proj"]), pg_collection=None, training=False
     )
 
     assert built[0].gdn_in_proj_split == ((4, 4, 8, 8, 2, 2), NAMES)
