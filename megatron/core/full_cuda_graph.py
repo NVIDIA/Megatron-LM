@@ -4,8 +4,8 @@
 
 import gc
 import logging
-from contextlib import contextmanager, nullcontext
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Optional
 
 import torch
