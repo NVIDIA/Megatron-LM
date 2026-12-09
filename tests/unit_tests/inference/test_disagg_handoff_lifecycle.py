@@ -246,6 +246,9 @@ class _HandoffHarness(InferenceStateHandoffMixin, _SchedulerHarness):
     def get_request(self, request_id):
         return self.requests[request_id]
 
+    _accept_prefilled_token = DynamicInferenceEngine._accept_prefilled_token
+    _complete_without_forward = DynamicInferenceEngine._complete_without_forward
+
     def _terminating_token_ids(self, request):
         termination_id = request.sampling_params.termination_id
         explicit = frozenset(request.sampling_params.stop_token_ids or ())
@@ -751,7 +754,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
 
     decode = _HandoffHarness(handoff_loop)
     decode._generation_epoch = decode_epoch
-    decode._complete_handoff_request_without_forward = mock.Mock()
+    decode._complete_without_forward = mock.Mock()
     decode.add_request_with_kv_handoff(
         70,
         [1, 2, 3, 4],
@@ -1404,7 +1407,7 @@ def test_handoff_finishes_without_an_extra_decode_step(
         engine.requests[request_id] = RequestEntry(
             record=DynamicInferenceRequestRecord.from_request(request), future=request_future
         )
-        InferenceStateHandoffMixin._complete_handoff_request_without_forward(engine, request_id)
+        DynamicInferenceEngine._complete_without_forward(engine, request_id)
 
     def add_request(
         request_id, _prompt, _sampling_params, precomputed_block_hashes=None, offload_params=None
@@ -1434,7 +1437,7 @@ def test_handoff_finishes_without_an_extra_decode_step(
             "admit_prefilled_decode"
         ) as admit,
         mock.patch.object(
-            engine, "_complete_handoff_request_without_forward", side_effect=complete_request
+            engine, "_complete_without_forward", side_effect=complete_request
         ) as complete,
     ):
         engine._finalize_kv_handoff_import(pending)
@@ -1483,7 +1486,7 @@ def test_immediate_handoff_completion_resolves_request_future(handoff_loop, use_
     engine.context = mock.Mock()
     tokenizer = SimpleNamespace(eod=None, detokenize=mock.Mock(return_value="answer"))
 
-    engine._complete_handoff_request_without_forward(7)
+    engine._complete_without_forward(7)
 
     assert request.status == Status.COMPLETED
     assert request.generated_length == 1

@@ -42,7 +42,6 @@ from megatron.core.inference.disaggregation.utils import (
     transfer_block_count,
 )
 from megatron.core.inference.inference_request import (
-    DynamicInferenceEvent,
     DynamicInferenceEventType,
     Status,
     compute_block_hashes_batched,
@@ -1341,45 +1340,17 @@ class InferenceStateHandoffMixin:
             self.waiting_request_ids.pop()
             self._validate_decode_ready_handoff(pending)
             first_token = pending.resume_tokens[0]
-            if request.sampling_params.num_tokens_to_generate > 0:
-                request.generated_tokens.append(first_token)
-                if pending.resume_log_probs:
-                    request.generated_log_probs = list(pending.resume_log_probs)
-                if self.track_generated_token_events:
-                    first_token_event = request.add_event_generated_token(first_token)
-                else:
-                    first_token_event = DynamicInferenceEvent(
-                        type=DynamicInferenceEventType.GENERATED_TOKEN,
-                        payload={"token_id": first_token},
-                    )
-                request.ttft = first_token_event.timestamp - request.event_add_engine.timestamp
-
-                stop_word_hit = False
-                if request.stop_word_ids:
-                    stop_word_hit, _, _ = self._check_stop_words_for_request_post_append(request)
-                # Match on every model-declared EOS, not just the request's single
-                # termination_id, so an imported prefill that already produced e.g.
-                # `<|im_end|>` stops here instead of resuming decode past it.
-                if first_token in self._terminating_token_ids(request) or stop_word_hit:
-                    # Preserve the cause even when the matched string was stripped.
-                    request.finish_reason = "stop"
-                if self.context.num_speculative_tokens > 0 and request.generated_tokens:
-                    # The prefill engine's step emitted this token; record it as a collocated
-                    # engine would, after stop-word trimming, so acceptance_step_lengths sums
-                    # to the generated length.
-                    request.acceptance_step_lengths.append(1)
-
+            if request.sampling_params.num_tokens_to_generate > 0 and pending.resume_log_probs:
+                request.generated_log_probs = list(pending.resume_log_probs)
+            finished = self._accept_prefilled_token(request, first_token)
             request.num_cached_tokens = len(pending.prompt)
-            finished = request.finish_reason == "stop" or (
-                len(request.generated_tokens) >= request.sampling_params.num_tokens_to_generate
-            )
             if pending.request_metadata is not None:
                 pending.request_metadata.restore(
                     request, None if finished else self._generation_epoch
                 )
             if finished:
                 self._release_pending_kv_import(pending)
-                self._complete_handoff_request_without_forward(pending.request_id)
+                self._complete_without_forward(pending.request_id)
             else:
                 admit_prefilled_decode(
                     self.context,
@@ -1410,19 +1381,6 @@ class InferenceStateHandoffMixin:
                 pending.future.set_result(src.result())
 
         request_future.add_done_callback(_relay_result)
-
-    def _complete_handoff_request_without_forward(self, request_id: int) -> None:
-        """Complete an imported request whose transferred token already satisfies it."""
-
-        request_entry = self.requests.pop(request_id)
-        request = request_entry.record[-1]
-        self._set_finish_reason(request)
-        request.generated_length = len(request.generated_tokens)
-        request.status = Status.COMPLETED
-        self._complete_request(request_entry, reply_now=True)
-
-        if self.use_coordinator and self.is_mp_coordinator:
-            self._partial_emit_lengths.pop(request_id, None)
 
     def _release_pending_kv_import(self, pending: PendingKvImport) -> None:
         """Release storage owned by an unadmitted decode import.
