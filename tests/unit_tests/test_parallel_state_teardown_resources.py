@@ -233,10 +233,10 @@ def test_gtp_pool_teardown_skips_destroyed_groups(monkeypatch):
 
 def test_gtp_teardown_discards_pending_gradients_and_cache(recorded_teardown, monkeypatch):
     param = Mock()
-    param._get_cache_key.return_value = ("old_group",)
+    param._rs_cache_key.return_value = ("old_group",)
     param.flush_accumulated_wgrad.side_effect = AssertionError("used the destroyed group")
     cache = gtp.GTPWeightCache()
-    cache.reserve(param, torch.float32, fwd=True)
+    cache.reserve(param, torch.float32)
     monkeypatch.setattr(gtp, "_GTP_CACHE", cache)
     monkeypatch.setattr(gtp, "_GTP_PARAMS", [param])
     monkeypatch.setattr(gtp, "_GTP_PENDING_WGRAD_ACCUM", {param})
@@ -244,8 +244,7 @@ def test_gtp_teardown_discards_pending_gradients_and_cache(recorded_teardown, mo
     monkeypatch.setattr(gtp, "_AG_STREAMS", {"old_group": object()})
     monkeypatch.setattr(gtp, "_RS_STREAMS", {"old_group": object()})
     monkeypatch.setattr(gtp, "_wgrad_buf_pool", {"old_group": [object()]})
-    monkeypatch.setattr(gtp.GTPShardedParam, "_chain_state", {"old_group": param})
-    monkeypatch.setattr(gtp.GTPShardedParam, "_recompute_chain_state", {"old_group": param})
+    monkeypatch.setattr(gtp, "_PREFETCH_CHAINS", {"old_group": object()})
     monkeypatch.setattr(gtp_cuda_graphs, "_GRAPH_WGRAD_RINGS", {"old_group": [object()]})
     monkeypatch.setattr(gtp_cuda_graphs, "_CG_MEMPOOL", object())
     ps.register_model_parallel_teardown(ps.TeardownStage.RESET_STATE, gtp._destroy_gtp_state)
@@ -261,8 +260,7 @@ def test_gtp_teardown_discards_pending_gradients_and_cache(recorded_teardown, mo
     assert param._wgrad_accum_buf is None
     assert not gtp._GTP_PENDING_WGRAD_ACCUM
     assert not gtp._GTP_PARAMS and not gtp._inflight_comm_params
-    assert not gtp.GTPShardedParam._chain_state
-    assert not gtp.GTPShardedParam._recompute_chain_state
+    assert not gtp._PREFETCH_CHAINS
     assert not gtp._AG_STREAMS and not gtp._RS_STREAMS and not gtp._wgrad_buf_pool
     assert not gtp_cuda_graphs._GRAPH_WGRAD_RINGS
     assert gtp_cuda_graphs._CG_MEMPOOL is None

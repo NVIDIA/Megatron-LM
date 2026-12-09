@@ -99,7 +99,6 @@ def _in_pool(t, group):
 _CONFIG_FIELDS = (
     "reduce_scatter_with_fp32_accumulation",
     "pad_for_alignment",
-    "check_param_states",
     "calculate_per_token_loss",
 )
 
@@ -772,7 +771,6 @@ def _worker_repeated_wgrad_full_iteration(rank, world_size, port):
     layer = _make_gtp_linear(64, 128, group)
     gtp_module.classify_gtp_chains(layer)
     weight = layer.weight
-    weight.prev_w = object()  # Keep each reduction asynchronous until the next use.
     weight.main_grad = torch.zeros(weight.shape, dtype=torch.float32, device="cuda")
     source = torch.full(weight._unsharded_shape, float(rank), device="cuda")
     pointers = []
@@ -783,7 +781,8 @@ def _worker_repeated_wgrad_full_iteration(rank, world_size, port):
             buffer = weight.get_wgrad_tensor()
             pointers.append(buffer.data_ptr())
             buffer.copy_(source)
-            weight.wgrad_reduce_scatter(buffer)
+            # Asynchronous: each reduction stays in flight until the next use.
+            weight.wgrad_reduce_scatter(buffer, async_op=True)
         weight._wait_reduce_scatter(finalize_grad=True)
         # Like training's gradient finalization, join the whole RS stream,
         # including the main_grad addition after the send-buffer reuse event.

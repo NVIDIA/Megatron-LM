@@ -32,7 +32,10 @@ from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 if not HAVE_GTP:
     pytest.skip("GTP requires TransformerEngine >= 2.19", allow_module_level=True)
 
-from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTPShardedParam
+from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+    _PREFETCH_CHAINS,
+    GTPShardedParam,
+)
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
     _run_distributed,
     _torchrun_dist_init,
@@ -305,7 +308,7 @@ def _worker(rank, world_size, port, calculate_per_token_loss=False):
     base_grads = _full_main_grads(base_stack)
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
 
     # ---------- Phase B: GTP_remat=2 DP=2 (replicate>1!) ----------
     ps.initialize_model_parallel(
@@ -335,7 +338,7 @@ def _worker(rank, world_size, port, calculate_per_token_loss=False):
     gtp_grads = _full_main_grads(gtp_stack)
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
 
     # ---------- Compare reduced gradients on rank 0 ----------
     if rank == 0:
@@ -572,7 +575,7 @@ def _worker_distopt(rank, world_size, port):
     base_gn = _run_step_distopt(base_ddp, base_optim, rank)
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
 
     # ---------- Phase B: GTP_remat=2 DP=2, dist-opt + Adam ----------
     ps.initialize_model_parallel(
@@ -596,7 +599,7 @@ def _worker_distopt(rank, world_size, port):
     gtp_gn = _run_step_distopt(gtp_ddp, gtp_optim, rank)
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
 
     if rank == 0:
         ratio = gtp_gn / max(base_gn, 1e-12)
@@ -687,7 +690,7 @@ def _worker_depth_grad_invariance(rank, world_size, port, moe=False):
 
     num_microbatches = 4
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state = {}
+    _PREFETCH_CHAINS.clear()
     if moe:
         ps.initialize_model_parallel(
             tensor_model_parallel_size=1,
@@ -772,7 +775,7 @@ def _worker_depth_grad_invariance(rank, world_size, port, moe=False):
         assert delta <= tol, f"depth={depth}: max|delta|={delta:.6g} on {name} > tol={tol:.6g}"
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state = {}
+    _PREFETCH_CHAINS.clear()
 
 
 def _worker_moe_distopt(rank, world_size, port):
@@ -813,7 +816,7 @@ def _worker_moe_distopt(rank, world_size, port):
     base_gn = _run_step_distopt(base_ddp, base_optim, rank)
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
 
     # ---------- Phase B: GTP2/EGTP2, EP2 (EGTP_remat actually shards experts) ----------
     ps.initialize_model_parallel(
@@ -857,7 +860,7 @@ def _worker_moe_distopt(rank, world_size, port):
     moe_gn = _run_step_distopt(moe_ddp, moe_optim, rank)
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
 
     if rank == 0:
         ratio = moe_gn / max(base_gn, 1e-12)
@@ -917,7 +920,7 @@ def _worker_moe_gtp_egtp_mismatch(rank, world_size, port, gtp, egtp):
     base_gn = _run_step_distopt(base_ddp, base_optim, rank)
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
 
     # ---------- Phase B: GTP={gtp}/EGTP={egtp}, EP2 (mismatched) ----------
     ps.initialize_model_parallel(
@@ -958,7 +961,7 @@ def _worker_moe_gtp_egtp_mismatch(rank, world_size, port, gtp, egtp):
     moe_gn = _run_step_distopt(moe_ddp, moe_optim, rank)
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
 
     if rank == 0:
         ratio = moe_gn / max(base_gn, 1e-12)
@@ -1035,7 +1038,7 @@ def _run_gtp2_phase(rank, saved, fp32_accum):
     ]
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
     return grad_norms
 
 
@@ -1066,7 +1069,7 @@ def _worker_fp32accum(rank, world_size, port):
     saved = {n: p.data.clone() for n, p in ref_stack.named_parameters()}
     del ref_stack
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
 
     plain_gns = _run_gtp2_phase(rank, saved, fp32_accum=False)
     fp32_gns = _run_gtp2_phase(rank, saved, fp32_accum=True)
@@ -1097,7 +1100,7 @@ def _reset_gtp_global_state():
     """
     import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp_module
 
-    GTPShardedParam._chain_state.clear()
+    _PREFETCH_CHAINS.clear()
     gtp_module.get_global_GTP_cache().clear()
     gtp_module._wgrad_buf_pool.clear()
     gtp_module._inflight_comm_params.clear()
