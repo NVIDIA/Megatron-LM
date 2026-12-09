@@ -460,7 +460,15 @@ class DiffusionGemmaModel(Gemma4VLModel):
         )
         hidden = torch.cat((segment_embeds, canvas_embeds), dim=0)  # [S, B, H]
         encoder_blocked = self._encoder_blocked_mask(segment_ids, segment_types, segment_valid)
-        attention_mask = joint_attention_mask(encoder_blocked, prompt_valid, canvas_length, window)
+        full_encoder_blocked = None
+        if not self.config.global_image_bidirectional_attention:
+            # encode()'s global layers then keep image tokens causal: no token counts as image.
+            full_encoder_blocked = self._encoder_blocked_mask(
+                segment_ids, torch.zeros_like(segment_ids), segment_valid
+            )
+        attention_mask = joint_attention_mask(
+            encoder_blocked, prompt_valid, canvas_length, window, full_encoder_blocked
+        )
         rotary = self.language_model.rotary_pos_emb(
             max(encoder_length, prompt_length + canvas_length)
         )

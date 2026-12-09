@@ -107,6 +107,7 @@ def _bare_model(*, language_model=None, **config):
         hidden_size=4,
         fine_grained_activation_offloading=False,
         moe_paged_stash=False,
+        global_image_bidirectional_attention=True,
     )
     model.config = SimpleNamespace(**{**defaults, **config})
     model.language_model = language_model or _LanguageModel()
@@ -524,6 +525,37 @@ def test_forward_encoder_loss_is_zero_when_no_target_is_scored():
         encoder_target_mask=torch.tensor([[0, 0]]),
     )
     assert output.encoder_loss.item() == 0.0
+
+
+@pytest.mark.parametrize("global_image_attention", [True, False])
+def test_forward_opens_image_blocks_in_global_layers_only_when_configured(global_image_attention):
+    # encode()'s sliding layers always open image blocks; its global layers open them only with
+    # global_image_bidirectional_attention, and keep image tokens causal otherwise.
+    language_model = _LanguageModel(weight=torch.eye(3, 2))
+    language_model.rotary_pos_emb = lambda length: torch.zeros(length, 1, 1, 1)
+    model = _bare_model(
+        language_model=language_model,
+        tensor_model_parallel_size=1,
+        window_size=8,
+        image_token_id=7,
+        text_config=SimpleNamespace(vocab_size=3, use_bidirectional_attention="vision"),
+        global_image_bidirectional_attention=global_image_attention,
+    )
+    model._embed_inputs = lambda ids, **kwargs: (torch.zeros(ids.shape[1], 1, 2), ids)
+    model._decoder_embeddings = lambda ids, logits, mask: torch.zeros(ids.shape[1], 1, 2)
+    model(
+        input_ids=torch.tensor([[10, 7, 7, 11]]),
+        decoder_input_ids=torch.tensor([[1, 2]]),
+        mm_token_type_ids=torch.tensor([[0, 1, 1, 0]]),
+    )
+    mask = language_model.decoder.calls[-1][1]  # [B, 2, S, S], True = blocked
+    causal = torch.ones(4, 4, dtype=torch.bool).triu(1)
+    image_open = causal.clone()
+    image_open[1, 2] = False  # the first image token sees the second
+    assert torch.equal(mask[0, 0, :4, :4], image_open)  # sliding layers
+    assert torch.equal(mask[0, 1, :4, :4], image_open if global_image_attention else causal)
+    # Noisy rows see the whole prompt and canvas in both layer types.
+    assert not mask[0, :, 4:, :].any()
 
 
 @pytest.mark.parametrize("enabled", [True, False])

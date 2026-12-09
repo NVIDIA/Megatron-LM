@@ -275,6 +275,25 @@ class TestDiffusionGemmaModelConfigFromHF:
         with pytest.raises(ValueError, match="neither pipeline nor context parallelism"):
             model_config.finalize()
 
+    @pytest.mark.parametrize(
+        "settings, match",
+        [
+            ({"moe_expert_capacity_factor": 1.0}, "token dropping"),
+            ({"moe_router_load_balancing_type": "sinkhorn"}, "sinkhorn"),
+            ({"moe_router_load_balancing_type": ["quantile_balancing"]}, "quantile_balancing"),
+        ],
+        ids=["capacity", "sinkhorn", "quantile"],
+    )
+    def test_finalize_rejects_routing_that_depends_on_other_tokens(self, settings, match):
+        """The single pass routes clean targets with the noisy canvas; routing must be per token."""
+        model_config = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config())
+        assert model_config.transformer.moe_expert_capacity_factor is None
+        for name, value in settings.items():
+            setattr(model_config, name, value)
+
+        with pytest.raises(ValueError, match=match):
+            model_config.finalize()
+
     def test_single_pass_settings_default_on(self):
         transformer = DiffusionGemmaBridge().hf_config_to_model_config(_hf_config()).transformer
         assert transformer.per_layer_type_attention_mask is True

@@ -89,7 +89,7 @@ def model_parallel():
     Utils.destroy_model_parallel()
 
 
-def _build(recompute: bool):
+def _build(recompute: bool, **overrides):
     from megatron.bridge.models.diffusion_gemma.diffusion_gemma_bridge import DiffusionGemmaBridge
     from megatron.bridge.models.diffusion_gemma.diffusion_gemma_builder import (
         DiffusionGemmaModelBuilder,
@@ -108,6 +108,8 @@ def _build(recompute: bool):
         config.recompute_granularity = "full"
         config.recompute_method = "uniform"
         config.recompute_num_layers = 1
+    for name, value in overrides.items():
+        setattr(config, name, value)
     config.finalize()
     torch.manual_seed(0)
     model_parallel_cuda_manual_seed(42)
@@ -170,6 +172,72 @@ def test_single_pass_matches_encode_then_decode(model_parallel):
         atol=5e-3,
     )
     torch.testing.assert_close(joint.logits, logits, rtol=5e-3, atol=5e-3)
+
+
+def _image_inputs():
+    """One prompt with a 16x16 image (4 soft tokens) between text tokens, longer than the window."""
+    image = torch.linspace(-1.0, 1.0, 3 * 16 * 16).reshape(3, 4, 4, 4, 4)  # c, ph, p, pw, p
+    pixel_values = image.permute(1, 3, 2, 4, 0).reshape(1, 16, 48)
+    grid_x, grid_y = torch.meshgrid(torch.arange(4), torch.arange(4), indexing="xy")
+    input_ids = torch.tensor([[2, 17, 2001, 2000, 2000, 2000, 2000, 2002, 44, 91, 105, 106]])
+    generator = torch.Generator().manual_seed(2)
+    return {
+        name: tensor.cuda()
+        for name, tensor in dict(
+            input_ids=input_ids,
+            encoder_attention_mask=torch.ones_like(input_ids, dtype=torch.bool),
+            mm_token_type_ids=(input_ids == 2000).long(),
+            pixel_values=pixel_values,
+            image_position_ids=torch.stack((grid_x, grid_y), dim=-1).reshape(1, 16, 2),
+            decoder_input_ids=torch.randint(3, 1999, (1, _CANVAS), generator=generator),
+        ).items()
+    }
+
+
+@pytest.mark.parametrize("global_image_attention", [True, False])
+def test_single_pass_matches_encode_then_decode_with_an_image(
+    model_parallel, global_image_attention
+):
+    # Global layers open the image block only with global_image_bidirectional_attention.
+    model = _build(
+        recompute=False, global_image_bidirectional_attention=global_image_attention
+    ).eval()
+    inputs = _image_inputs()
+    with torch.no_grad():
+        joint = model(**inputs)
+        encoded = model.encode(
+            input_ids=inputs["input_ids"],
+            mm_token_type_ids=inputs["mm_token_type_ids"],
+            pixel_values=inputs["pixel_values"],
+            image_position_ids=inputs["image_position_ids"],
+            attention_mask=inputs["encoder_attention_mask"],
+            return_key_values=True,
+        )
+        logits = model.decode(
+            inputs["decoder_input_ids"],
+            encoded.key_values,
+            encoder_length=inputs["input_ids"].shape[1],
+            encoder_attention_mask=inputs["encoder_attention_mask"],
+        )
+    # TF32 rounding, as in test_single_pass_matches_encode_then_decode.
+    torch.testing.assert_close(
+        joint.encoder_last_hidden_state, encoded.last_hidden_state, rtol=5e-3, atol=5e-3
+    )
+    torch.testing.assert_close(joint.logits, logits, rtol=5e-3, atol=5e-3)
+
+
+def test_clean_targets_do_not_change_the_noisy_canvas(model_parallel):
+    # The clean canvas shares the pass (and, with per-token routing, nothing else) with the noisy
+    # canvas: other targets change the encoder loss, not the noisy logits.
+    model = _build(recompute=False).eval()
+    inputs = _inputs()
+    other_targets = torch.flip(inputs["encoder_target_ids"], dims=(1,))
+    with torch.no_grad():
+        output = model(**inputs)
+        other = model(**dict(inputs, encoder_target_ids=other_targets))
+    assert not torch.equal(output.encoder_loss, other.encoder_loss)
+    # Expert GEMMs see other token counts per expert, so the logits agree to TF32 rounding.
+    torch.testing.assert_close(other.logits, output.logits, rtol=5e-3, atol=5e-3)
 
 
 def test_full_recompute_leaves_gradients_unchanged(model_parallel):

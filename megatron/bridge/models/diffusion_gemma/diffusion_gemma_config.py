@@ -50,11 +50,26 @@ class DiffusionGemmaTransformerConfig(Gemma4VLTransformerConfig):
     then full), applied as given. ``DiffusionGemmaModel.forward()`` passes one."""
 
     def finalize(self) -> None:
-        """Reject parallelism the single-pass forward does not implement, then validate."""
+        """Reject what the single-pass forward does not implement, then validate."""
         if self.pipeline_model_parallel_size > 1 or self.context_parallel_size > 1:
             raise ValueError(
                 "DiffusionGemma supports neither pipeline nor context parallelism: its forward "
                 "runs the whole layer stack over one [prompt | canvas] sequence."
+            )
+        balancing = self.moe_router_load_balancing_type
+        balancing = balancing if isinstance(balancing, list) else [balancing]
+        coupled = sorted({"sinkhorn", "quantile_balancing"}.intersection(balancing))
+        if self.moe_expert_capacity_factor is not None or coupled:
+            setting = (
+                f"moe_router_load_balancing_type={coupled}"
+                if coupled
+                else "moe_expert_capacity_factor (token dropping)"
+            )
+            raise ValueError(
+                f"DiffusionGemma does not support {setting}: its forward routes the prompt, the "
+                "clean targets and the noisy canvas through each MoE layer together, so each "
+                "token's experts must not depend on the other tokens, or the targets would change "
+                "the noisy canvas's outputs."
             )
         super().finalize()
 
