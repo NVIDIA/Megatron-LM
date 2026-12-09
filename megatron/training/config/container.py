@@ -537,9 +537,11 @@ class PretrainConfigContainer(ConfigContainerBase):
         # On its own, a training container builds no optimizer only under skip_train.
         self._validate(builds_optimizer=not self.validation.skip_train)
 
-    def _validate(self, *, builds_optimizer: bool) -> None:
+    def _validate(self, *, builds_optimizer: bool) -> "PretrainConfigContainer":
         """`validate()`, told whether the run builds an optimizer: a root container knows of
-        algorithm sections that build none (`RootConfigContainer.builds_optimizer`)."""
+        algorithm sections that build none (`RootConfigContainer.builds_optimizer`).
+
+        Returns the container the rules ran on: a modified copy of this one."""
         if self.model is None:
             raise ValueError("Training requires a model config")
         if getattr(self.model, "transformer", None) is None:
@@ -661,6 +663,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             weight_decay=self.optimizer.weight_decay,
         )
         effective._validate_data_section()
+        return effective
 
     def _validate_checkpoint(self) -> None:
         """Check the checkpoint format and optimizer policy against the sections that own the
@@ -1399,16 +1402,18 @@ class RootConfigContainer(ConfigContainerBase):
         if self.algorithm is not None and self.training is None:
             raise ValueError("Algorithm sections apply to a training container.")
         self._validate_rl()
+        validated = None
         if self.training is not None:
             # The training container cannot see the algorithm sections: it is told whether the
             # run builds an optimizer, and checks the load policy finalization derives from it.
-            self.training._validate(builds_optimizer=self.builds_optimizer())
+            # It returns the container its rules ran on, with the settings as they will run.
+            validated = self.training._validate(builds_optimizer=self.builds_optimizer())
         if self.inference is not None:
             self.inference.validate()
         if self.algorithm is not None:
             self.algorithm.validate()
         # After the members: the distillation section's own validation resolves the teacher.
-        self._validate_distillation()
+        self._validate_distillation(validated)
         self._validate_offline_distillation()
 
     def _finalize(self) -> None:
@@ -1523,12 +1528,11 @@ class RootConfigContainer(ConfigContainerBase):
             warn_rank_0('enabling --no-load-optim: the run builds no optimizer.')
             training.checkpoint.load_optim = False
 
-    def _validate_distillation(self) -> None:
+    def _validate_distillation(self, training: PretrainConfigContainer | None) -> None:
         """Check distillation against the student model and training settings."""
         distillation = None if self.algorithm is None else self.algorithm.distillation
         if distillation is None:
             return
-        training = self.training
         if training.model is not None:
             validate_distillation_student(distillation, training.model)
         if training.train.manual_gc:

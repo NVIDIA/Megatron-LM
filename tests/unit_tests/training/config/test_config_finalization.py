@@ -35,6 +35,7 @@ from megatron.training.models import (
     T5ModelConfig,
 )
 from megatron.training.models.base import ModelConfig
+from megatron.training.models.distillation import DistillationConfig
 
 
 @pytest.mark.parametrize("as_string", [False, True], ids=["object", "recipe"])
@@ -236,6 +237,37 @@ def test_comm_overlap_validation_uses_private_effective_configs(
         # Serialization omits the dynamically captured user overrides.
         assert vars(cfg.comm_overlap) == overlap_before
         assert not cfg._finalized
+
+
+@pytest.mark.parametrize(
+    "live,section,refused",
+    [(False, True, True), (True, False, False)],
+    ids=["section-enables", "section-disables"],
+)
+def test_distillation_rule_reads_the_validated_training_container(
+    run_config, monkeypatch, live, section, refused
+):
+    # The root's distillation rule checks the student as it will train: with comm_overlap
+    # applied, which validation does on a private copy, not as the live container has it.
+    monkeypatch.setattr("megatron.training.config.comm_overlap.HAVE_TE", True)
+    transformer = run_config.model.transformer
+    transformer.tensor_model_parallel_size = 2
+    transformer.sequence_parallel = True
+    transformer.tp_comm_overlap = live
+    run_config.comm_overlap = CommOverlapConfig(tp_comm_overlap=section)
+    teacher = GPTModelConfig(transformer=copy.deepcopy(transformer), seq_length=16, vocab_size=128)
+    root = RootConfigContainer(
+        training=run_config,
+        algorithm=AlgorithmConfigContainer(
+            distillation=DistillationConfig(teacher_load="/teacher", teacher_model=teacher)
+        ),
+    )
+
+    if refused:
+        with pytest.raises(ValueError, match="incompatible with tp_comm_overlap"):
+            root.validate()
+    else:
+        root.validate()
 
 
 def test_comm_overlap_explicit_disable_overrides_optimizer_during_validation(
