@@ -27,16 +27,22 @@ from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
-from megatron.bridge.models.qwen.modeling_qwen4_exp.model import _Qwen4ExpMultimodalRotaryEmbedding
-from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa import QSAIndexer
-from megatron.bridge.models.qwen.qwen4_exp_bridge import Qwen4ExpBridge, Qwen4ExpTextBridge
-from megatron.bridge.models.qwen.qwen4_exp_builder import (
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.models.qwen.qwen4_exp.modeling.model import _Qwen4ExpMultimodalRotaryEmbedding
+from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import QSAIndexer
+from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import (
+    Qwen4ExpBridge,
+    Qwen4ExpTextBridge,
+)
+from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_builder import (
     Qwen4ExpModelBuilder,
     Qwen4ExpVLModelBuilder,
 )
-from megatron.bridge.models.qwen.qwen4_exp_config import Qwen4ExpModelConfig, Qwen4ExpVLModelConfig
+from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import (
+    Qwen4ExpModelConfig,
+    Qwen4ExpVLModelConfig,
+)
 from megatron.core.packed_seq_params import PackedSeqParams
 from tests.unit_tests.bridge.qwen.test_qwen4_exp_bridge import _text_config_dict
 
