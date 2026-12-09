@@ -97,3 +97,7 @@ class ExecutionOrder:
         if not self._items:
             raise RuntimeError("Cannot advance an empty FSDP execution order.")
         self._position = (self._position + 1) % len(self._items)
+
+    def rewind(self) -> None:
+        """Move the cursor back to the first event."""
+        self._position = 0
