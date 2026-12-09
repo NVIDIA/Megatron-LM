@@ -4,7 +4,6 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Dict
 
 import torch
 
@@ -202,9 +201,6 @@ def grouped_gather_along_first_dim(
     return weights_all
 
 
-_COALESCED_PER_OP_COMPLETION: Dict[int, bool] = {}
-
-
 def _coalesced_per_op_handles_complete(group) -> bool:
     """Which handle of a device-coalesced region is the completion of its collectives.
 
@@ -221,15 +217,14 @@ def _coalesced_per_op_handles_complete(group) -> bool:
     A consumer that reads a coalesced collective's output on its own stream must wait the
     handle that this returns ``True`` or ``False`` for, or it reads unwritten memory.
     """
-    key = id(group)
-    if key not in _COALESCED_PER_OP_COMPLETION:
-        backend = group._get_backend(torch.device("cuda", torch.cuda.current_device()))
-        # TORCH_DISTRIBUTED_DEBUG=DETAIL wraps the backend in a _ProcessGroupWrapper, which
-        # forwards every collective, and returns the works, of the backend it wraps.
-        while hasattr(backend, "wrapped_pg"):
-            backend = backend.wrapped_pg
-        _COALESCED_PER_OP_COMPLETION[key] = type(backend).__name__ == "ProcessGroupNCCL2"
-    return _COALESCED_PER_OP_COMPLETION[key]
+    # Not cached: a cache keyed by id(group) would outlive the group, and a later group with the
+    # same id but another backend would inherit the wrong answer.
+    backend = group._get_backend(torch.device("cuda", torch.cuda.current_device()))
+    # TORCH_DISTRIBUTED_DEBUG=DETAIL wraps the backend in a _ProcessGroupWrapper, which
+    # forwards every collective, and returns the works, of the backend it wraps.
+    while hasattr(backend, "wrapped_pg"):
+        backend = backend.wrapped_pg
+    return type(backend).__name__ == "ProcessGroupNCCL2"
 
 
 class GTPCompositeWorkHandle:
