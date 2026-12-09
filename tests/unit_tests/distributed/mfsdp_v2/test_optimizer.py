@@ -258,9 +258,13 @@ def test_fused_grad_norm_with_mixed_shard_layouts(
 
     norm = optimizer.get_grad_norm()
 
-    sharded_squared = (
-        4 * fp32_value**2 + 5 * 3**2 + 3 * bf16_value**2 + 7 * 7**2 + 2 * 8**2 + 4 * 6**2
-    )
-    expected_squared = sharded_squared * world_size + 3 * 4**2
-    expected = torch.tensor(expected_squared, dtype=torch.float32, device=device).sqrt()
-    torch.testing.assert_close(norm, expected, equal_nan=True)
+    # Shard pieces are disjoint across ranks, so each rank's square sum is added.
+    # Replicated pieces are identical copies, so the square sum is counted once.
+    expected_squared = torch.zeros((), dtype=torch.float32, device=device)
+    for local_grad, placement in local_grads:
+        local_squared = local_grad.detach().float().pow(2).sum()
+        if placement.is_shard():
+            expected_squared += local_squared * world_size
+        else:
+            expected_squared += local_squared
+    torch.testing.assert_close(norm, expected_squared.sqrt(), equal_nan=True)
