@@ -5383,10 +5383,16 @@ def train(
                 gc.collect()
             prefix = f'iteration {iteration}'
             timers('eval-time', log_level=0).start(barrier=True)
+            consumed_before_eval = train_state.consumed_valid_samples
             run_eval(prefix=prefix, iteration=iteration, verbose=False, write_to_tensorboard=True)
 
             eval_duration += timers('eval-time').elapsed()
-            eval_iterations += sum(cfg.validation.eval_iters) if isinstance(cfg.validation.eval_iters, list) else cfg.validation.eval_iters
+            if _uses_full_windowed_validation(cfg):
+                eval_iterations += (
+                    train_state.consumed_valid_samples - consumed_before_eval
+                ) // cfg.validation.eval_global_batch_size
+            else:
+                eval_iterations += sum(cfg.validation.eval_iters) if isinstance(cfg.validation.eval_iters, list) else cfg.validation.eval_iters
             timers('eval-time').stop()
             one_logger_utils.track_e2e_metrics()
 
@@ -5767,6 +5773,46 @@ def evaluate(
     return total_loss_dict, collected_non_loss_data, False
 
 
+def _uses_full_windowed_validation(cfg):
+    """Whether validation iterates complete passes through the windowed GPT dataset."""
+    return (
+        cfg.validation.full_validation
+        and cfg.data.dataset is not None
+        and cfg.data.dataset.windowed_validation
+    )
+
+
+class _WindowedValidationIterator(RerunDataIterator):
+    """Cycle through complete passes and retain their global batch count."""
+
+    def __init__(self, loader):
+        super().__init__(cyclic_iter(loader))
+        self.num_eval_iters = loader.batch_sampler.num_global_batches
+
+
+def _get_windowed_validation_iterators(data_iterator, *, multiple_validation_sets, virtual_pipeline):
+    """Group virtual stages by validation set and share counts with ranks that have no loader."""
+    stages = data_iterator if virtual_pipeline else [data_iterator]
+    sets_by_stage = [(stage or []) if multiple_validation_sets else [stage] for stage in stages]
+    num_sets = 1
+    if multiple_validation_sets:
+        local_sets = max((len(sets) for sets in sets_by_stage), default=0)
+        count = torch.tensor([local_sets], dtype=torch.long, device='cuda')
+        torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.MAX)
+        num_sets = count.item()
+    iterators = []
+    local_counts = []
+    for i in range(num_sets):
+        stages_for_set = [sets[i] if i < len(sets) else None for sets in sets_by_stage]
+        iterators.append(stages_for_set if virtual_pipeline else stages_for_set[0])
+        local_counts.append(
+            max((it.num_eval_iters for it in stages_for_set if it is not None), default=0)
+        )
+    counts = torch.tensor(local_counts, dtype=torch.long, device='cuda')
+    torch.distributed.all_reduce(counts, op=torch.distributed.ReduceOp.MAX)
+    return iterators, counts.tolist()
+
+
 def evaluate_and_print_results(
     prefix,
     forward_step_func,
@@ -5797,14 +5843,18 @@ def evaluate_and_print_results(
 
     wandb_writer = get_wandb_writer()
 
-    data_iterators = data_iterator if cfg.validation.multiple_validation_sets else [data_iterator]
+    windowed = _uses_full_windowed_validation(cfg)
+    multiple_sets = cfg.validation.multiple_validation_sets and not (windowed and is_test)
+    data_iterators = data_iterator if multiple_sets else [data_iterator]
+    eval_iters = cfg.validation.eval_iters if multiple_sets else [cfg.validation.eval_iters]
 
-    if not cfg.validation.multiple_validation_sets:
-        eval_iters = [cfg.validation.eval_iters]
-    else:
-        eval_iters = cfg.validation.eval_iters
-
-    if cfg.validation.full_validation:
+    if windowed and not is_test:
+        data_iterators, eval_iters = _get_windowed_validation_iterators(
+            data_iterator,
+            multiple_validation_sets=multiple_sets,
+            virtual_pipeline=cfg.model.transformer.virtual_pipeline_model_parallel_size is not None,
+        )
+    elif cfg.validation.full_validation and not windowed:
         assert len(eval_iters) == len(data_iterators)
 
         # with full validation we need to distribute eval_iters to all ranks
@@ -5815,12 +5865,7 @@ def evaluate_and_print_results(
         torch.distributed.broadcast(eval_iters, 0)
         eval_iters = eval_iters.tolist()
         cfg.validation.eval_iters = eval_iters[0] if not cfg.validation.multiple_validation_sets else eval_iters
-    elif not cfg.validation.multiple_validation_sets:
-        eval_iters = [cfg.validation.eval_iters]
-    else:
-        eval_iters = cfg.validation.eval_iters
-
-    if cfg.validation.validation_set_names:
+    if cfg.validation.validation_set_names and not (windowed and is_test):
         assert cfg.validation.multiple_validation_sets, \
             "--validation-set-names requires --multiple-validation-sets"
         assert len(cfg.validation.validation_set_names) == len(data_iterators), \
@@ -5828,10 +5873,12 @@ def evaluate_and_print_results(
             f"the number of validation datasets ({len(data_iterators)})"
 
     callback_manager.trigger(start_event)
-
+    total_loss_dict = {}
     for index, (iterator, iterations) in enumerate(zip(data_iterators, eval_iters)):
+        if windowed and not is_test and iterations == 0:
+            continue
         suffix = ""
-        if cfg.validation.multiple_validation_sets:
+        if multiple_sets:
             if cfg.validation.validation_set_names:
                 suffix = f"-{cfg.validation.validation_set_names[index]}"
             else:
@@ -6035,6 +6082,11 @@ def build_train_valid_test_data_loaders(
     else:
         do_train, do_valid, do_test = False, False, False
 
+    if _uses_full_windowed_validation(cfg):
+        has_loader = any(dl is not None for dl in (valid_dataloaders or []))
+        available = torch.tensor([has_loader], dtype=torch.long, device='cuda')
+        torch.distributed.all_reduce(available, op=torch.distributed.ReduceOp.MAX)
+        do_valid = bool(available.item())
     broadcast_data_flags(do_train=do_train, do_valid=do_valid, do_test=do_test)
     return train_dataloader, valid_dataloaders, test_dataloader
 
@@ -6110,7 +6162,12 @@ def build_train_valid_test_data_iterators(
     else:
         train_data_iterator = None
 
-    if valid_dataloaders is not None:
+    if valid_dataloaders is not None and _uses_full_windowed_validation(cfg):
+        per_set = [
+            _WindowedValidationIterator(dl) if dl is not None else None for dl in valid_dataloaders
+        ]
+        valid_data_iterators = per_set if cfg.validation.multiple_validation_sets else per_set[0]
+    elif valid_dataloaders is not None:
         # when using full validation, we need to override eval iters with the
         # MAX length across DP ranks so all ranks run the same number of steps
         if cfg.validation.full_validation:

@@ -77,6 +77,37 @@ def test_full_parser_has_no_duplicate_option_strings():
             seen[option] = action.dest
 
 
+@pytest.mark.parametrize(
+    "flags,enabled,overlap",
+    [
+        ([], False, None),
+        (["--windowed-validation"], True, None),
+        (["--windowed-validation", "--validation-window-overlap", "7"], True, 7),
+    ],
+)
+def test_windowed_validation_flags_reach_dataset_config(flags, enabled, overlap):
+    args = _full_parser().parse_args(["--seq-length", "16", "--mock-data", *flags])
+    data = gpt_data_config_from_args(args)
+    data.validate()
+    assert data.dataset.windowed_validation is enabled
+    assert data.dataset.validation_window_overlap == overlap
+
+
+@pytest.mark.parametrize("family_flag", ["--sft", "--use-varlen-dataset", "--fim-data"])
+def test_windowed_validation_requires_gpt_dataset(family_flag):
+    flags = ["--seq-length", "16", "--data-path", "a", "--split", "9,1,0"]
+    args = _full_parser().parse_args([*flags, "--windowed-validation", family_flag])
+    with pytest.raises(ValueError, match="requires the GPT dataset family"):
+        gpt_data_config_from_args(args).validate()
+
+
+def test_windowed_validation_requires_builtin_loader():
+    flags = ["--seq-length", "16", "--mock-data", "--windowed-validation"]
+    args = _full_parser().parse_args([*flags, "--dataloader-type", "external"])
+    with pytest.raises(ValueError, match="built-in GPT dataloader"):
+        gpt_data_config_from_args(args).validate()
+
+
 def _validated(extra):
     argv = ["test_data_arguments.py", *MODEL_ARGV, *extra]
     with patch("sys.argv", argv):

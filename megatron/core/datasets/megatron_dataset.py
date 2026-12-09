@@ -36,6 +36,8 @@ class MegatronDataset(ABC, torch.utils.data.Dataset):
         index_split (Split): The indices Split
 
         config (BlendedMegatronDatasetConfig): The config
+
+        extra_config_attributes (tuple[str, ...]): Additional config keys that identify this split
     """
 
     def __init__(
@@ -46,6 +48,8 @@ class MegatronDataset(ABC, torch.utils.data.Dataset):
         num_samples: Optional[int],
         index_split: Split,
         config: BlendedMegatronDatasetConfig,
+        *,
+        extra_config_attributes: tuple[str, ...] = (),
     ) -> None:
         self.dataset = dataset
         self.dataset_path = dataset_path
@@ -60,7 +64,7 @@ class MegatronDataset(ABC, torch.utils.data.Dataset):
         self.unique_identifiers["dataset_path"] = self.dataset_path
         self.unique_identifiers["num_samples"] = self.num_samples
         self.unique_identifiers["index_split"] = self.index_split.name
-        for attr in self._key_config_attributes():
+        for attr in (*self._key_config_attributes(), *extra_config_attributes):
             self.unique_identifiers[attr] = getattr(self.config, attr)
 
         self.unique_description = json.dumps(
