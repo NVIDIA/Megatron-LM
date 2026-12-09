@@ -29,7 +29,10 @@ class ParamNormRule(ABC):
 
     @abstractmethod
     def validation_key(self) -> tuple:
-        """Return a tuple of rank-stable settings (None, bool, int, float or str)."""
+        """Return rank-stable settings (None, bool, int, non-NaN float or str).
+
+        Each setting's type and the sign of a floating-point zero are significant.
+        """
 
     @abstractmethod
     def multipliers(self, norms: torch.Tensor) -> torch.Tensor:
@@ -70,14 +73,19 @@ class EmbeddingMinNorm(ParamNormRule):
 
     def validation_key(self) -> tuple:
         """Only the threshold changes the multipliers."""
-        if not math.isfinite(self.threshold) or self.threshold <= 0:
+        if (
+            type(self.threshold) not in (bool, int, float)
+            or not math.isfinite(self.threshold)
+            or self.threshold <= 0
+        ):
             raise ValueError("EmbeddingMinNorm requires a finite positive threshold")
-        return (self.threshold,)
+        return (float(self.threshold),)
 
     def multipliers(self, norms: torch.Tensor) -> torch.Tensor:
         """Return one multiplier per row and record the pre-projection norms in ``stats``."""
-        rows_to_scale = (norms > 0.0) & (norms < self.threshold)
-        target_norm = 2.0 * self.threshold
+        threshold = float(self.threshold)
+        rows_to_scale = (norms > 0.0) & (norms < threshold)
+        target_norm = 2.0 * threshold
         if self.stats is not None:
             self.stats.record(norms, rows_to_scale, target_norm)
         return torch.where(
@@ -113,7 +121,12 @@ class ParamNormConstraint:
                 f"{rule_type.__qualname__}.validation_key() must return a tuple of "
                 "None, bool, int, non-NaN float or str settings"
             )
-        return self.vector_axis, rule_type.__module__, rule_type.__qualname__, settings
+        # Python equates False, 0 and 0.0, and treats the two floating-point zeros as equal.
+        typed_settings = tuple(
+            (type(value).__name__, repr(value) if type(value) is float else value)
+            for value in settings
+        )
+        return self.vector_axis, rule_type.__module__, rule_type.__qualname__, typed_settings
 
 
 class ParamNormRecipe(ABC):

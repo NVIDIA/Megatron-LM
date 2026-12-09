@@ -4,7 +4,7 @@ import argparse
 import json
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 import torch
@@ -141,6 +141,16 @@ def test_embedding_min_norm_leaves_zero_at_and_above_threshold_unchanged(monkeyp
     stats = DistributedOptimizer._consume_embedding_min_norm_stats(optimizer)
     torch.testing.assert_close(stats, torch.tensor([1.0, 8.0, 2.25, 2.0], dtype=torch.float64))
     assert DistributedOptimizer._consume_embedding_min_norm_stats(optimizer) is None
+
+
+def test_embedding_min_norm_projects_equivalent_integer_and_float_thresholds():
+    # This integer exceeds PyTorch's scalar integer range but is representable as a float.
+    threshold = 2**64
+    norms = torch.tensor([1.0, float(threshold)])
+    expected = torch.tensor([2.0 * threshold, 1.0])
+    for value in (threshold, float(threshold)):
+        rule = EmbeddingMinNorm(value)
+        torch.testing.assert_close(rule.multipliers(norms), expected)
 
 
 def test_embedding_min_norm_nonowner_still_enters_collective(monkeypatch):
@@ -662,7 +672,11 @@ def test_factory_validates_flag_without_recipe(monkeypatch, factory_peers) -> No
 def test_factory_names_muon_owner_of_caller_recipe(monkeypatch, factory_peers):
     monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
     monkeypatch.setattr(optimizer_factory, "_get_default_param_overrides", lambda *_: {})
-    monkeypatch.setattr(optimizer_factory, "_create_emerging_optimizer", lambda *_: (None, None))
+    monkeypatch.setattr(
+        optimizer_factory,
+        "_create_emerging_optimizer",
+        create_autospec(optimizer_factory._create_emerging_optimizer, return_value=(None, None)),
+    )
     monkeypatch.setattr(optimizer_factory, "FP32Optimizer", lambda *_: SimpleNamespace())
     monkeypatch.setattr(optimizer_factory, "ChainedOptimizer", list)
     last = factory_peers.size() - 1
