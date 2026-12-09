@@ -203,7 +203,7 @@ class DBuffer:
         # for a later reallocate_storage().
         self._resize_storage(0)
 
-    def rendezvous(self, mesh_axis: int):
+    def rendezvous(self, mesh_axis: int) -> symm_mem._SymmetricMemory:
         """Rendezvous this local buffer for symmetric-memory collectives."""
         group = self.mesh.get_group(mesh_axis)
         return symm_mem.rendezvous(self.local_buffer, group=group.group_name)

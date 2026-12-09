@@ -16,6 +16,7 @@
 
 import torch
 import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
 
 from .symm_mem_utils import view_offset
 
@@ -36,7 +37,9 @@ class _DevicePointer:
         }
 
 
-def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
+def _multicast_to_peers(
+    handle: symm_mem._SymmetricMemory, shard: torch.Tensor, out: torch.Tensor, start: int
+) -> None:
     """Write ``shard`` once to ``out[start:]``'s NVLS multicast address, reaching every peer.
 
     NVSwitch replicates the write into every peer's ``out``, including this rank's own, so
@@ -62,7 +65,9 @@ def _multicast_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: i
     multicast.view(out.dtype).copy_(shard)
 
 
-def _copy_to_peers(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
+def _copy_to_peers(
+    handle: symm_mem._SymmetricMemory, shard: torch.Tensor, out: torch.Tensor, start: int
+) -> None:
     """Copy ``shard`` into ``out[start:]`` on every peer, one copy per peer buffer.
 
     Needs only each peer's buffer mapping, but this rank sends its shard over NVLink once
@@ -113,7 +118,9 @@ def staged_all_gather(
     torch._foreach_copy_(destinations, sources)
 
 
-def symmetric_all_gather(handle, shard: torch.Tensor, out: torch.Tensor, start: int) -> None:
+def symmetric_all_gather(
+    handle: symm_mem._SymmetricMemory, shard: torch.Tensor, out: torch.Tensor, start: int
+) -> None:
     """Write ``shard`` straight into ``out[start:]`` on every peer of ``handle``'s group.
 
     ``handle`` is a rendezvous handle for ``out`` with full LSA coverage across peers.
