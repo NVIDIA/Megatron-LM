@@ -1195,6 +1195,13 @@ class PretrainConfigContainer(ConfigContainerBase):
         if transformer is not None:
             transformer.fp8_param = self.ddp.fp8_param_gather
             transformer.fp4_param = self.ddp.fp4_param_gather
+            # Capture eval-mode local CUDA graphs only for runs that replay them: periodic
+            # validation, or RL logprobs computed with training graphs.
+            validation = self.validation
+            if (
+                validation.eval_interval and (validation.eval_iters or validation.full_validation)
+            ) or self.rl.rl_training_cuda_graphs:
+                transformer.cuda_graph_capture_eval = True
             if transformer.virtual_pipeline_model_parallel_size is None:
                 self.ddp.align_param_gather = False
             if self.ddp.use_megatron_fsdp:
