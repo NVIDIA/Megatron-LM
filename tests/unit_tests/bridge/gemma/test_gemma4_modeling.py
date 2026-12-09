@@ -1461,7 +1461,7 @@ class TestGemma4TEDotProductAttentionOnGPU:
 
     @pytest.mark.parametrize("layer_number", [1, 2], ids=["sliding", "global"])
     def test_left_padding_matches_the_unpadded_sequence(self, layer_number):
-        from megatron.bridge.models.gemma_vl.gemma4_vl_config import Gemma4VLTransformerConfig
+        from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import Gemma4VLTransformerConfig
 
         config = Gemma4VLTransformerConfig(
             num_layers=2,

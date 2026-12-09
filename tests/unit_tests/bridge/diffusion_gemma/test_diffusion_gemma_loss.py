@@ -18,8 +18,8 @@
 import pytest
 import torch
 
-from megatron.bridge.models.diffusion_gemma.diffusion_gemma_step import corrupt_canvas
-from megatron.bridge.models.diffusion_gemma.loss import (
+from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_step import corrupt_canvas
+from megatron.bridge.models.gemma.diffusion_gemma.loss import (
     VARIANTS,
     diffusion_sft_logps,
     diffusion_sft_loss,
@@ -78,7 +78,9 @@ def test_reweighted_loss_matches_inverse_alpha_weight():
 
 
 def test_megatron_loss_contract_preserves_per_example_mean():
-    from megatron.bridge.models.diffusion_gemma.diffusion_gemma_step import diffusion_loss_function
+    from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_step import (
+        diffusion_loss_function,
+    )
 
     torch.manual_seed(1)
     logits = torch.randn(3, 4, 11)
@@ -96,7 +98,7 @@ def test_megatron_loss_contract_preserves_per_example_mean():
 
 
 def test_examples_left_pad_prompts_right_pad_canvas_and_respect_tp_multiple():
-    from megatron.bridge.models.diffusion_gemma.data import pad_example
+    from megatron.bridge.models.gemma.diffusion_gemma.data import pad_example
 
     first, second = (
         pad_example(example, pad_token_id=0, canvas_length=4, pad_to_multiple_of=4)
@@ -120,7 +122,9 @@ def test_examples_left_pad_prompts_right_pad_canvas_and_respect_tp_multiple():
 
 
 def test_combined_objective_keeps_loss_reporting_and_normalization_consistent():
-    from megatron.bridge.models.diffusion_gemma.diffusion_gemma_step import diffusion_loss_function
+    from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_step import (
+        diffusion_loss_function,
+    )
 
     logits = torch.zeros(2, 3, 7, requires_grad=True)
     x0 = torch.zeros(2, 3).long()
@@ -144,7 +148,7 @@ def test_combined_objective_keeps_loss_reporting_and_normalization_consistent():
 
 
 def test_eval_passes_do_not_shift_training_noise_across_resume():
-    from megatron.bridge.models.diffusion_gemma import diffusion_gemma_step as step
+    from megatron.bridge.models.gemma.diffusion_gemma import diffusion_gemma_step as step
 
     def run(with_validation):
         step._MICROBATCH_COUNTERS["train"].update(step=None, index=0)
@@ -169,7 +173,7 @@ def test_eval_passes_do_not_shift_training_noise_across_resume():
 
 
 def test_noise_seed_separates_phase_step_microbatch_and_rank():
-    from megatron.bridge.models.diffusion_gemma.diffusion_gemma_step import noise_seed
+    from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_step import noise_seed
 
     base = dict(seed=7, mode="train", step=2, microbatch=0, rank_key=0)
     seeds = {

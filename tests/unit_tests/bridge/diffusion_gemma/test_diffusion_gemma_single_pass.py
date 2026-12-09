@@ -90,8 +90,10 @@ def model_parallel():
 
 
 def _build(recompute: bool, **overrides):
-    from megatron.bridge.models.diffusion_gemma.diffusion_gemma_bridge import DiffusionGemmaBridge
-    from megatron.bridge.models.diffusion_gemma.diffusion_gemma_builder import (
+    from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_bridge import (
+        DiffusionGemmaBridge,
+    )
+    from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_builder import (
         DiffusionGemmaModelBuilder,
     )
     from megatron.core.process_groups_config import ProcessGroupCollection

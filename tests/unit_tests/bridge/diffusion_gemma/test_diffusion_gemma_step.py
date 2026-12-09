@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.diffusion_gemma import diffusion_gemma_step as step
+from megatron.bridge.models.gemma.diffusion_gemma import diffusion_gemma_step as step
 
 pytestmark = pytest.mark.unit
 

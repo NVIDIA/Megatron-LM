@@ -25,7 +25,7 @@ import torch
 from PIL import Image
 from torch.utils.data import default_collate
 
-from megatron.bridge.models.diffusion_gemma.data import (
+from megatron.bridge.models.gemma.diffusion_gemma.data import (
     DiffusionGemmaDataConfig,
     DiffusionGemmaJSONLDataset,
     MockDiffusionGemmaDataset,

@@ -21,14 +21,18 @@ class _SelectionOutput:
 
     def pytest_collection_finish(self, session) -> None:
         # " single_rank" after a node id tells run_ci_test.sh which selected tests have that
-        # marker: its one-GPU shards get those ids only.
-        selected_tests = sorted(
-            {
-                item.nodeid + (" single_rank" if item.get_closest_marker("single_rank") else "")
-                for item in session.items
-            }
-        )
-        self.output.write_text("".join(f"{nodeid}\n" for nodeid in selected_tests))
+        # marker: its one-GPU shards get those ids only. " ranks=N" gives a large test's ranks
+        # (its marker's, one by default) for the unit-tests-large scope, which collects with
+        # this plugin through the unit tests' conftest. Testmon never selects a large test.
+        selected_tests = set()
+        for item in session.items:
+            nodeid = item.nodeid
+            if item.get_closest_marker("single_rank"):
+                nodeid += " single_rank"
+            if large := item.get_closest_marker("large"):
+                nodeid += f" ranks={large.kwargs.get('ranks', 1)}"
+            selected_tests.add(nodeid)
+        self.output.write_text("".join(f"{nodeid}\n" for nodeid in sorted(selected_tests)))
 
 
 def _database(cache_dir: Path, phase: str) -> Path:
