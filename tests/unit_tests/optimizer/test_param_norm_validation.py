@@ -772,6 +772,48 @@ def test_tied_copies_on_one_rank_need_one_rule(
         )
 
 
+@pytest.mark.parametrize(
+    "left,right",
+    [(False, 0.0), (True, 1), (1, 1.0), (-0.0, 0.0)],
+    ids=["bool-float", "bool-int", "int-float", "signed-zero"],
+)
+def test_tied_copies_distinguish_custom_rule_settings(groups, left, right) -> None:
+    peers, local = groups
+    first = peers.rank() == 0
+    settings = (left, right) if first else (right, left)
+
+    def recipe(chunk):
+        return [
+            norm_binding.ParamNormConstraint.rows(param, _KeyRule((value,)))
+            for param, value in zip(chunk.parameters(), settings, strict=True)
+        ]
+
+    with pytest.raises(ValueError, match="on rank 0: Trainable tied copies on one rank must"):
+        _setup(
+            _two_tied_tables("input" if first else "output"),
+            dp=local,
+            peers=peers,
+            threshold=None,
+            recipe=recipe,
+            pg=ProcessGroupCollection(embd=peers),
+        )
+
+
+def test_tied_endpoints_must_agree_on_their_common_floor(groups) -> None:
+    peers, local = groups
+    first = peers.rank() == 0
+    threshold = 1.0 if first else 2.0
+    with pytest.raises(ValueError, match="differ in tied group"):
+        _setup(
+            _two_tied_tables("input" if first else "output"),
+            dp=local,
+            peers=peers,
+            threshold=None,
+            recipe=_FloorsInOrder(threshold, threshold),
+            pg=ProcessGroupCollection(embd=peers),
+        )
+
+
 def test_flag_tied_copies_on_one_rank_need_one_rule(groups) -> None:
     """The flag may not floor one tied copy and skip another, even in the same order everywhere.
 
@@ -789,8 +831,12 @@ def test_flag_tied_copies_on_one_rank_need_one_rule(groups) -> None:
         optimizer = _optimizer(chunk, config, local)
         optimizer._configure_param_norm_constraints(check)
         check.record_distributed_optimizer(optimizer._param_norm_plan, local, stub=False)
-    with pytest.raises(ValueError, match="on rank 0: Trainable tied copies on one rank must"):
+    with pytest.raises(
+        ValueError, match="on rank 0: Trainable tied copies on one rank must"
+    ) as exc:
         check.validate()
+    assert "chunk0.input_0:" in str(exc.value)
+    assert "chunk1.input_1: unselected" in str(exc.value)
 
 
 def test_tied_copy_outside_the_model_group_needs_the_rule(groups) -> None:
@@ -818,7 +864,7 @@ def test_tied_copy_counts_must_agree_across_endpoints(groups) -> None:
     "threshold,recipe,row",
     [
         (1.0, None, [1.2, 1.6]),
-        (None, _FloorsInOrder(1.0, 1.0), [1.2, 1.6]),
+        (None, _FloorsInOrder(1, 1.0), [1.2, 1.6]),
         (None, _FloorsInOrder(None, None), [0.3, 0.4]),
     ],
     ids=["floor", "recipe", "recipe-skips-both"],
