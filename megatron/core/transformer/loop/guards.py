@@ -436,7 +436,7 @@ def validate_hybrid_loop_config(config: "TransformerConfig") -> None:
             selective
             and any(
                 module not in _LOOP_RULED_RECOMPUTE_MODULES
-                and not (module == "layernorm" and fixed_glm_loop(config))
+                and not (module in ("layernorm", "mla_up_proj") and fixed_glm_loop(config))
                 for module in _recompute_modules(config)
             )
         ),

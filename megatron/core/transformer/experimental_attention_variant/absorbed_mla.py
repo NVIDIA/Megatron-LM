@@ -891,10 +891,12 @@ class AbsorbedMLASelfAttention(Attention):
             # and therefore identical between the forward pass and the replay.
             quantization = self.config.fp8 or self.config.fp4
             self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=quantization)
-            if getattr(self.core_attention, "mtp_latent_kv_share", False):
-                # With latent-KV sharing, the source K must outlive this attention call.
-                # Including it in CheckpointWithoutOutput would clear its storage after
-                # forward, so every depth checkpoints Q only and constructs/reuses K outside.
+            if getattr(self.core_attention, "mtp_latent_kv_share", False) or getattr(
+                self.config, "loop_reuse_sparse_kv", False
+            ):
+                # With latent-KV sharing or cross-loop sparse-KV reuse, the source K must
+                # outlive this attention call. Including it in CheckpointWithoutOutput would
+                # clear its storage after forward, so checkpoint Q only and construct K outside.
                 q_absorbed = self.qkv_up_checkpoint.checkpoint(
                     q_up_proj_and_rope_apply, q_compressed, rotary_pos_emb
                 )
