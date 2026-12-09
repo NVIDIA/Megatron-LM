@@ -4,10 +4,10 @@
 
 With ``overlap_param_gather=True`` DDP publishes a bucket group only from the forward pre-hook
 of a module owning one of its parameters. GTP prefetches ahead of that module, and its gather
-input is ``next_w.data`` -- a view into the bucket's ``param_data``. So when the consumed weight
-and the prefetch target sit in different bucket groups, GTP reads a buffer whose all-gather is
-still in flight or not yet dispatched, and whose post-gather quantize has not run: it gathers
-last iteration's weights.
+input is the next weight's ``.data`` -- a view into the bucket's ``param_data``. So when the
+consumed weight and the prefetch target sit in different bucket groups, GTP reads a buffer whose
+all-gather is still in flight or not yet dispatched, and whose post-gather quantize has not run:
+it gathers last iteration's weights.
 
 This is the base prefetch, not the grouped-expert optimization. Default chains look one weight
 ahead, grouped-expert chains one MoE block; reading further ahead just widens the window.
@@ -118,8 +118,8 @@ def _record_prefetches(ddp_model, targets):
     """Log DDP bucket state at the exact instant GTP reads a prefetched weight's storage.
 
     The measurement point is ``get_padded_shard`` -- the call that produces the all-gather
-    input (``generalized_tensor_parallelism.py``, "build gather inputs") -- not the entry to
-    ``_all_gather_weight``. Anything the gather does to publish the shard beforehand therefore
+    input (``generalized_tensor_parallelism.py``, "Gather inputs") -- not the entry to
+    ``_gather_into``. Anything the gather does to publish the shard beforehand therefore
     counts, which keeps the test measuring the read rather than a particular fix's placement.
     Scoped to asynchronous forward gathers, i.e. one-block-ahead prefetches.
 
@@ -131,20 +131,18 @@ def _record_prefetches(ddp_model, targets):
     Returns ``(records, restore)``.
     """
     cls = gtp_module.GTPShardedParam
-    original_gather = cls._all_gather_weight
+    original_gather = cls._gather_into
     original_shard = cls.get_padded_shard
     records = []
     watched = {id(p) for p in targets}
     names = _param_names(ddp_model)
     inside_prefetch = [False]
 
-    def patched_gather(self, *args, **kwargs):
-        async_op = kwargs.get("async_op", args[0] if args else False)
-        fwd = kwargs.get("fwd", args[1] if len(args) > 1 else True)
+    def patched_gather(self, buffer, kind, *, prefetch, nvtx_label=None):
         previous = inside_prefetch[0]
-        inside_prefetch[0] = bool(async_op and fwd)
+        inside_prefetch[0] = prefetch and kind == "fwd"
         try:
-            return original_gather(self, *args, **kwargs)
+            return original_gather(self, buffer, kind, prefetch=prefetch, nvtx_label=nvtx_label)
         finally:
             inside_prefetch[0] = previous
 
@@ -162,11 +160,11 @@ def _record_prefetches(ddp_model, targets):
             )
         return original_shard(self)
 
-    cls._all_gather_weight = patched_gather
+    cls._gather_into = patched_gather
     cls.get_padded_shard = patched_shard
 
     def restore():
-        cls._all_gather_weight = original_gather
+        cls._gather_into = original_gather
         cls.get_padded_shard = original_shard
 
     return records, restore
@@ -192,7 +190,7 @@ def _gtp_env():
         torch.cuda.synchronize()
         torch.distributed.barrier()
         ps.destroy_model_parallel()
-        gtp_module.GTPShardedParam._chain_state.clear()
+        gtp_module._PREFETCH_CHAINS.clear()
         gtp_module.get_global_GTP_cache().clear()
         ps.initialize_model_parallel()
 
@@ -325,7 +323,7 @@ def _worker_recompute_skips_readiness(rank, world_size, _port):
         # Baseline: a genuine forward gather must consult readiness, otherwise this test could
         # pass simply because the call site was deleted.
         gtp_module.in_activation_recompute_phase = lambda: False
-        weights[0]._all_gather_weight(async_op=False, fwd=True)
+        weights[0].all_gather_and_prefetch()
         assert calls, (
             f"[rank {rank}] a real forward gather did not consult param readiness -- the call "
             "site is gone, so the recompute assertion below would be vacuous"
@@ -334,7 +332,7 @@ def _worker_recompute_skips_readiness(rank, world_size, _port):
         # The actual guarantee: inside recompute, readiness must not be consulted at all.
         calls.clear()
         gtp_module.in_activation_recompute_phase = lambda: True
-        weights[0]._all_gather_weight(async_op=False, fwd=True)
+        weights[0].all_gather_and_prefetch()
         assert not calls, (
             f"[rank {rank}] activation-recompute asked DDP to publish parameters "
             f"({len(calls)} call(s)); recompute runs inside backward, where the shards are "
@@ -365,7 +363,7 @@ class _MoEBlock(torch.nn.Module):
 def _worker_grouped_one_block_ahead(rank, world_size, _port):
     """Grouped-expert chains prefetch one MoE BLOCK ahead -- the widest window.
 
-    ``next_w`` links the same weight role across consecutive blocks, so consuming block 0's fc1
+    The chain's next use is the same weight role in the next block, so consuming block 0's fc1
     gathers block 1's fc1 while an entire block of compute still separates it from that module's
     DDP pre-hook. Also the only route where ``ensure_params_ready`` receives several parameters
     at once (one per expert), exercising the dedup path through the real GTP call.
@@ -398,7 +396,7 @@ def _worker_grouped_one_block_ahead(rank, world_size, _port):
             is not ddp_model.param_to_bucket_group[anchors[1]]
         ), "test precondition: the two blocks' fc1 weights must land in different bucket groups"
 
-        # First pass links block0.fc1 -> block1.fc1 in the grouped chain; prefetch fires after.
+        # First pass orders block0.fc1 -> block1.fc1 on the grouped chain; prefetch fires after.
         ddp_model.start_param_sync(force_sync=True)
         for a in anchors:
             a.all_gather_and_prefetch(fwd=True)

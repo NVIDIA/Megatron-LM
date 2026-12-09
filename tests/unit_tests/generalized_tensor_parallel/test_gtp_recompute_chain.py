@@ -1,19 +1,19 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Regression tests for the GTP recompute-forward prefetch chain.
+"""Regression tests for GTP recompute uses.
 
-Weights re-gathered during an activation-recompute forward form their own chain and prefetch one
-node ahead, so two adjacent nodes sharing a gather buffer is a data race: the prefetch of node
-i+1 overwrites the weight node i is still reading. In training that shows up as silently wrong
+Weights re-gathered during an activation-recompute forward are recompute uses of their chain,
+with gather buffers of their own, ordered by their first use. A chain prefetches one use ahead,
+so two adjacent recompute uses sharing a gather buffer is a data race: the prefetch of use i+1
+overwrites the weight use i is still reading. In training that shows up as silently wrong
 recomputed activations, exploding grad norm, then NaN.
 
 The buffer tests are the regression guard. The clobber is a stream race, so a numerical test
-only trips when the timing lines up -- removing the parity fails the buffer tests but not the
-numerical one at this size. TestGroupedDoubleBuffer asserts cache keys for the same reason.
+only trips when the timing lines up.
 
 Test groups
 -----------
-TestGTPRecomputeChainBuffers         - adjacent recompute nodes never share a gather buffer
+TestGTPRecomputeChainBuffers         - adjacent recompute uses never share a gather buffer
 TestGTPRecomputeCorrectness          - recompute reproduces the non-recompute dgrad and wgrads
 TestGroupedGTPRecomputeChainBuffers  - same invariant per expert on a grouped chain
 """
@@ -42,30 +42,35 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
 # Topology matters. Each block is one recomputed square GEMM followed by two NON-recomputed
 # GEMMs of a different shape:
 #
-#   fwd chain:        A0 (H,H) -> B0 (O,H) -> C0 (H,O) -> A1 (H,H) -> ...   heterogeneous
-#   recompute chain:  A0 -------------------------------> A1 -> ...         homogeneous
+#   forward uses:     A0 (H,H) -> B0 (O,H) -> C0 (H,O) -> A1 (H,H) -> ...   heterogeneous
+#   recompute uses:   A0 -------------------------------> A1 -> ...         homogeneous
 #
 # The differently-shaped B/C are what make this a real test: without them the A weights are
-# adjacent in the FORWARD chain too, _ensure_no_shared_buffer_with separates them there,
-# and the recompute-chain guard becomes redundant -- so the test would pass even when broken.
+# adjacent in the FORWARD order too, which gives them distinct forward buffers, so a recompute
+# that wrongly reused the forward buffers would still pass.
 HIDDEN = 512
 OTHER = 256
 NUM_LAYERS = 4
 DTYPE = torch.bfloat16
 
 
-def _recompute_buffer_addr(param):
-    """Address of the buffer this weight gathers into on the recompute chain, or None.
+def _recompute_order(param):
+    """The weights of ``param``'s chain in the order of their first recompute use."""
+    chain = gtp_module._PREFETCH_CHAINS.get(param.chain_id)
+    return [] if chain is None else chain.first_use_order["recompute"]
+
+
+def _recompute_buffer_addr(param, expert=0):
+    """Address of the buffer this weight (expert ``expert`` of a grouped weight) gathers into
+    for its recompute use, or None.
 
     Test-only: the production code has no reason to know a buffer's address.
     """
-    ticket = getattr(param, "_ag_ticket_recompute", None)
-    if ticket is None:  # ticket ids start at 0, so compare against None
+    chain = gtp_module._PREFETCH_CHAINS.get(param.chain_id)
+    buffer = None if chain is None else chain.buffers.get((id(param), "recompute"))
+    if buffer is None or buffer.tensors is None:
         return None
-    slot = gtp_module.get_global_GTP_cache()._slots.get(ticket)
-    buf = slot.buf if slot is not None else None
-    if buf is None:
-        return None
+    buf = buffer.tensors[expert]
     raw = getattr(buf, "_rowwise_data", None)
     if raw is None:
         raw = getattr(buf, "_data", buf)
@@ -125,7 +130,7 @@ def _forward_backward(layers, x, recompute, checkpoint_kind="cwo"):
 
 
 def _worker_adjacent_nodes_use_distinct_buffers(rank, world_size, port, checkpoint_kind):
-    """Every adjacent pair of recompute-chain nodes must gather into different buffers."""
+    """Every adjacent pair of recompute uses must gather into different buffers."""
     torch.manual_seed(0)
     gtp_module.reset_gtp_state()
     layers = _build_layers(world_size)
@@ -134,25 +139,18 @@ def _worker_adjacent_nodes_use_distinct_buffers(rank, world_size, port, checkpoi
     x = torch.randn(8, HIDDEN, dtype=DTYPE, device="cuda", requires_grad=True)
     dist.broadcast(x, src=0)
 
-    # First pass builds the chain (all gathers on demand); the second uses it.
+    # First pass orders the uses (all gathers on demand); the second prefetches along it.
     for _ in range(2):
         _forward_backward(layers, x, recompute=True, checkpoint_kind=checkpoint_kind)
 
-    chain = []
-    node = recomputed[-1].weight
-    while node is not None and node._recompute_prev is not None:
-        node = node._recompute_prev
-    while node is not None:
-        chain.append(node)
-        node = node._recompute_next
-
-    assert len(chain) == NUM_LAYERS, f"recompute chain has {len(chain)} nodes, want {NUM_LAYERS}"
+    chain = _recompute_order(recomputed[0].weight)
+    assert len(chain) == NUM_LAYERS, f"{len(chain)} recompute uses, want {NUM_LAYERS}"
 
     addrs = [_recompute_buffer_addr(w) for w in chain]
     assert all(a is not None for a in addrs), f"unallocated recompute buffer: {addrs}"
     shared = [i for i in range(len(addrs) - 1) if addrs[i] == addrs[i + 1]]
     assert not shared, (
-        f"recompute-chain nodes {shared} share a gather buffer with their successor "
+        f"recompute uses {shared} share a gather buffer with their successor "
         f"(addrs={[hex(a) for a in addrs]}); the one-ahead prefetch would clobber the weight "
         "still being read"
     )
@@ -237,13 +235,12 @@ def _worker_grouped_adjacent_nodes_use_distinct_buffers(rank, world_size, port):
     """Same invariant on a grouped one-block-ahead chain, per expert.
 
     Two details make this a real test rather than a tautology:
-      * only a SUBSET of blocks is recomputed. The grouped chain's own _double_buffer_parity is
-        drawn in FORWARD order over every block, so recomputing all of them leaves the recompute
-        chain alternating by accident and the test passes even when unguarded. Skipping a block
-        makes two same-parity weights adjacent on the recompute chain -- the real collision.
-      * buffers are compared per EXPERT: grouped weights gather as a batch and the cache key
-        carries expert_idx, so expert k of block N collides with expert k of block N+1, not with
-        the anchor.
+      * only a SUBSET of blocks is recomputed. Forward buffers alternate in FORWARD order over
+        every block, so recomputing all of them leaves the recompute uses alternating by accident
+        and the test passes even if they reused forward buffers. Skipping a block makes two
+        weights with the same forward buffer adjacent in recompute order -- the real collision.
+      * buffers are compared per EXPERT: grouped weights gather as a batch into one buffer per
+        expert, so expert k of block N collides with expert k of block N+1.
     """
     torch.manual_seed(0)
     gtp_module.reset_gtp_state()
@@ -280,24 +277,24 @@ def _worker_grouped_adjacent_nodes_use_distinct_buffers(rank, world_size, port):
                 h = torch.nn.functional.gelu(call(h))
         h.float().sum().backward()
 
-    for _ in range(2):  # first pass builds the chain, second uses it
+    for _ in range(2):  # first pass orders the uses, second prefetches along them
         fwd_bwd()
 
     chain = [blocks[i].weight0 for i in sorted(RECOMPUTED_BLOCKS)]
-    assert all(
-        a._recompute_initialized for a in chain
-    ), "grouped weights never gathered under recompute -- the chain was not built"
+    assert sorted(map(id, _recompute_order(chain[0]))) == sorted(
+        map(id, chain)
+    ), "grouped weights never gathered under recompute"
 
     failures = []
     for expert in range(NUM_GEMMS):
-        addrs = [_recompute_buffer_addr(a.weight_list[expert]) for a in chain]
+        addrs = [_recompute_buffer_addr(a, expert) for a in chain]
         if any(a is None for a in addrs):
             failures.append(f"expert {expert}: unallocated buffer {addrs}")
             continue
         shared = [i for i in range(len(addrs) - 1) if addrs[i] == addrs[i + 1]]
         if shared:
             failures.append(
-                f"expert {expert}: chain nodes {shared} share a buffer with their successor "
+                f"expert {expert}: recompute uses {shared} share a buffer with their successor "
                 f"({[hex(a) for a in addrs]})"
             )
     assert not failures, "grouped recompute chain collides:\n  " + "\n  ".join(failures)
