@@ -50,6 +50,9 @@ MODEL_ARGS:
   --moe-router-load-balancing-type: aux_loss
   --moe-aux-loss-coeff: 0.0
   --untie-embeddings-and-output-weights: true
+  # Biases are on (no --disable-bias-linear), as in the GPT-OSS conversion. TEGroupedMLP does not support
+  # bias_dropout_fusion with biases, and the GPT-OSS bridge sets bias_dropout_fusion=False.
+  --no-bias-dropout-fusion: true
   --normalization: RMSNorm
   --position-embedding-type: yarn
   --rotary-base: 150000
