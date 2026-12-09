@@ -358,6 +358,8 @@ class FsdpModule:
             if phase is None:
                 continue
             fsdp_module = cast(FsdpModule, next_event.module)
+            # Prefetch whole modules until the target is reached. The last module
+            # may take the total over the target, like bucket groups in FSDP v1.
             fsdp_module.unshard(phase, wait=False)
             if prefetch_size is None:
                 # An unspecified budget prefetches just one successor.
