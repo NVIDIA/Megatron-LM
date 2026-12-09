@@ -59,6 +59,7 @@ from ..models.common.embeddings.yarn_rotary_pos_embedding import (
     _yarn_get_concentration_factor_from_config,
 )
 from .enums import AttnMaskType
+from .qkv_layout import QKVLayout, set_qkv_layout
 from .transformer_config import TransformerConfig
 
 try:
@@ -2086,6 +2087,7 @@ class SelfAttention(Attention):
             pg_collection=self.pg_collection,
             name=(name + ".linear_qkv") if name is not None else None,
         )
+        set_qkv_layout(self.linear_qkv, QKVLayout.from_transformer_config(self.config))
 
         # Resolve which norm class to use for Q and K.
         # Config selects the default norm class; spec overrides if set.

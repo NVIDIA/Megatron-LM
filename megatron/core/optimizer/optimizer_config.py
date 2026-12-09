@@ -328,18 +328,20 @@ class OptimizerConfig:
     """Whether to split QKV parameters for Muon optimizer."""
 
     muon_split_qkv_per_head: bool = False
-    """Orthogonalize each head of a split QKV weight (each Q, gate, K and V head) on its own
-    instead of each projection. Requires ``muon_split_qkv``. Changes the update rule, so it is
-    off by default. Heads are cut from the full logical rows: GTP_remat shards are gathered
-    first (on every rank of the group). Like the projection split, it applies only when every
-    tensor-parallel rank holds whole query groups; otherwise the local weight is orthogonalized
-    as a whole."""
+    """Whether to orthogonalize each Q, gate, K, and V head independently. Requires
+    ``muon_split_qkv``. Uniform head sizes use the batched Newton-Schulz implementation
+    and require Emerging-Optimizers 0.3.0 or newer. With SYRK, batching requires 0.5.0a0
+    or newer; earlier versions process heads individually. By default, Muon orthogonalizes the
+    Q, gate, K, and V projection matrices separately. Heads are cut from the full logical
+    rows after gathering TP/GTP shards; all ranks participate in the required collectives.
+    Not supported with ``muon_tp_mode='layer_sharded'``."""
 
     muon_split_mla_qkv: bool = False
     """Split MLA up-projection weights (the query and key-value up-projections of MLA and
     absorbed MLA) by head component for Muon, like fused QKV weights. Requires
     ``muon_split_qkv``. Off by default, which keeps orthogonalizing them as whole matrices.
-    Combine with ``muon_split_qkv_per_head`` to orthogonalize each MLA head on its own."""
+    Combine with ``muon_split_qkv_per_head`` to orthogonalize each component of each MLA
+    head independently."""
 
     muon_nesterov: bool = False
     """Whether to use Nesterov-style momentum in the internal SGD."""
@@ -362,7 +364,9 @@ class OptimizerConfig:
     each shard independently, which makes the update rule depend on the parallelism config;
     "duplicated" and "distributed" both orthogonalize the whole matrix, so results do not
     change as TP changes. "auto" select between duplicated and distributed mode per-weight for
-    dense weights. "layer_sharded" uses LayerShardedMuon instead of TensorParallelMuon:
+    dense weights. For QKV weights, ``distributed`` applies only to projection splits with
+    complete local query groups and no GTP; other QKV layouts fall back to non-TP NS with a
+    warning. "layer_sharded" uses LayerShardedMuon instead of TensorParallelMuon:
     each 2D weight is assigned one NS home rank in the (GTP_remat x TP) domain — i.e. the
     GTP domain — all_to_all stages over the gtp_remat and tp groups assemble the complete
     (P, Q) momentum on the home, the exact same full-matrix Newton-Schulz as duplicated

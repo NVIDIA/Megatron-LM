@@ -44,6 +44,7 @@ from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
 from megatron.core.transformer.module import estimate_layer_flops
+from megatron.core.transformer.qkv_layout import set_mla_up_projection_layouts
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.utils import deprecate_inference_params, get_pg_size, is_te_min_version
@@ -427,6 +428,8 @@ class AbsorbedMLASelfAttention(Attention):
                 tp_group=pg_collection.tp,
                 name=(name + ".linear_kv_up_proj") if name is not None else None,
             )
+
+        set_mla_up_projection_layouts(self)
 
         if self.config.q_lora_rank is not None:
             self.q_layernorm = build_module(
