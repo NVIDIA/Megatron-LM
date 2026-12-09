@@ -1399,6 +1399,7 @@ def get_megatron_optimizer(
             or omit it everywhere. The factory evaluates it once per local chunk. Selected weights
             must belong to a DistributedOptimizer. Unsupported modes reject an explicit recipe
             even when it selects nothing. The plan owns the counters for built-in rules.
+            Two rules match when their classes and ``validation_key()`` results match.
             All trainable tied embedding copies on one rank must share one rule or all be left
             unselected. Weights marked ``pipeline_parallel`` or ``flextron_router_pp_sync``,
             such as Flextron routers, are rejected at any pipeline size. Setup does not check

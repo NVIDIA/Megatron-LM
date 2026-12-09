@@ -8,6 +8,7 @@ get_megatron_optimizer uses ParamNormCheck to validate setup across ranks.
 
 import logging
 import math
+import numbers
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
@@ -29,9 +30,12 @@ class ParamNormRule(ABC):
 
     @abstractmethod
     def validation_key(self) -> tuple:
-        """Return rank-stable settings (None, bool, int, non-NaN float or str).
+        """Return a tuple of every setting that changes ``multipliers``.
 
-        Each setting's type and the sign of a floating-point zero are significant.
+        Setup treats two rules of one class with equal keys as one rule. It compares settings
+        by type and value, so 1, 1.0 and True differ, as do 0.0 and -0.0. Each setting must be
+        None or exactly a bool, int, non-NaN float or str, so subclasses and NumPy scalars are
+        rejected. A subclass that adds a setting must extend its parent's key.
         """
 
     @abstractmethod
@@ -72,12 +76,13 @@ class EmbeddingMinNorm(ParamNormRule):
     )
 
     def validation_key(self) -> tuple:
-        """Only the threshold changes the multipliers."""
-        if (
-            type(self.threshold) not in (bool, int, float)
-            or not math.isfinite(self.threshold)
-            or self.threshold <= 0
-        ):
+        """Return the threshold as a float, so 1, 1.0 and np.float64(1.0) are one rule."""
+        if not isinstance(self.threshold, numbers.Real):
+            raise TypeError(
+                "EmbeddingMinNorm threshold must be a real number, "
+                f"not {type(self.threshold).__name__}"
+            )
+        if not math.isfinite(self.threshold) or self.threshold <= 0:
             raise ValueError("EmbeddingMinNorm requires a finite positive threshold")
         return (float(self.threshold),)
 
