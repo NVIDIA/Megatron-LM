@@ -54,6 +54,7 @@ class TEFusedMoEOp(MegakernelBackend):
         )
         self._native_experts = (routed_experts, shared_experts)
         self._mega_op = None
+        self._mega_op_parameters = None
         self._ep_config = None
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
@@ -64,6 +65,32 @@ class TEFusedMoEOp(MegakernelBackend):
         """Discard per-layer state before the runner releases the shared EP context."""
         self._ep_config = None
         self._mega_op = None
+        self._mega_op_parameters = None
+
+    def _get_megamoe_op(self, buffer):
+        """Reuse the operation graph, with an independent EP buffer for every invocation.
+
+        TE saves the current buffer in each invocation's autograd context. Updating
+        the dispatch/combine bindings therefore does not overwrite the state of an
+        earlier microbatch whose backward has not run yet. Native expert pre-hooks
+        still execute on every call, including parameter gathering and main_grad setup.
+        """
+        experts, _ = self._native_experts
+        parameters = tuple(
+            (name, id(param), param.device, param.dtype, param.requires_grad)
+            for linear in (experts.linear_fc1, experts.linear_fc2)
+            for name, param in linear.named_parameters(recurse=False)
+        )
+        # A checkpoint loaded with assign=True, or module conversion, can replace
+        # parameters. Rebind the graph then; ordinary gathers update the same objects.
+        if self._mega_op is None or parameters != self._mega_op_parameters:
+            self._mega_op = (self._make_megamoe_op(buffer),)
+            self._mega_op_parameters = parameters
+        (mega_op,) = self._mega_op
+        mega_op[0].buffer = mega_op[-1].buffer = buffer
+        if mega_op.training != self.training:
+            mega_op.train(self.training)
+        return mega_op
 
     def _initialize_ep(self, num_tokens: int) -> None:
         """Size the NCCL EP context once and verify its explicit process-group owner."""
@@ -187,9 +214,7 @@ class TEFusedMoEOp(MegakernelBackend):
             dispatch_fwd_quant_recipe=config.dispatch_fwd_quant_recipe,
             combine_bwd_quant_recipe=config.combine_bwd_quant_recipe,
         )
-        self._mega_op = (self._make_megamoe_op(buffer),)
-        (mega_op,) = self._mega_op
-        mega_op.train(self.training)
+        mega_op = self._get_megamoe_op(buffer)
         weights, indices = routing_map_to_indices(
             probs.reshape(-1, self.config.num_moe_experts).contiguous(),
             routing_map.reshape(-1, self.config.num_moe_experts).contiguous(),
