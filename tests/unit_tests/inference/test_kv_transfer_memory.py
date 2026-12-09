@@ -72,14 +72,19 @@ class TestCreateTransferMemPool:
         assert transfer_memory.create_transfer_mem_pool(None, "prefill", "nixl") is None
         assert transfer_memory.create_transfer_mem_pool(True, "decode", "nixl") == "pool"
 
-    def test_build_failure_falls_back_unless_required(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "error",
+        [RuntimeError("no nvcc"), PermissionError(30, "Read-only file system")],
+        ids=["build_failure", "read_only_build_dir"],
+    )
+    def test_build_failure_falls_back_unless_required(self, monkeypatch, error):
         def broken_pool(symmetric=True):
-            raise RuntimeError("no nvcc")
+            raise error
 
         monkeypatch.setattr(vmm_symm_allocator, "create_vmm_mem_pool", broken_pool)
         monkeypatch.setattr(transfer_memory, "fabric_handles_available", lambda: True)
         assert transfer_memory.create_transfer_mem_pool(None, "decode", "nixl") is None
-        with pytest.raises(RuntimeError, match="no nvcc"):
+        with pytest.raises(type(error)):
             transfer_memory.create_transfer_mem_pool(True, "decode", "nixl")
 
 

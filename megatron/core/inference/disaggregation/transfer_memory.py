@@ -86,7 +86,9 @@ def create_transfer_mem_pool(
 
     try:
         return vmm_symm_allocator.create_vmm_mem_pool(symmetric=False)
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
+        # OSError: the allocator extension's build directory can be unwritable (read-only
+        # install). Auto mode falls back; an explicit request still fails loudly.
         if fabric_memory:
             raise
         logger.warning(
