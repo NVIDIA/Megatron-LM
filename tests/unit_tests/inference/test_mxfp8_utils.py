@@ -1384,6 +1384,7 @@ requires_blackwell_scaled_mm = pytest.mark.skipif(
 )
 
 
+@pytest.mark.launch_on_gb200
 class TestRowPaddedMXFP8Weights:
     """Weights whose output dimension is not a multiple of the GEMM alignment.
 

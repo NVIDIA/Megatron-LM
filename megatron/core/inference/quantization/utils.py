@@ -40,7 +40,7 @@ except ImportError:
 
 
 # Set on a high-precision weight that the MXFP8 storage policy selected but TE could not
-# store in MXFP8 (see inference_layers._deferred_mxfp8_storage_context); the conversions
+# store in MXFP8 (see inference_layers._resolve_unaligned_mxfp8_storage); the conversions
 # below quantize it to MCore MXFP8 like a TE MXFP8 weight.
 MCORE_MXFP8_DEFERRED_ATTR = "_mcore_mxfp8_deferred"
 

@@ -52,7 +52,8 @@ does not depend on gradient mode or `model.eval()`.
 
 With `transformer_impl="inference_optimized"`, a linear whose local (tensor-parallel)
 weight shard TE cannot store in MXFP8, because a dimension is not a multiple of 32, is
-built in BF16 instead. If the MXFP8 storage policy selects it, it is quantized to MCore
+built in BF16 instead. If the MXFP8 storage policy selects it (the global policy, or a
+per-module recipe, e.g. with `fp8_param: true`), it is quantized to MCore
 MXFP8 storage when the checkpoint is converted for inference
 (`quantize_model_to_mxfp8`), with its rows zero-padded for the GEMM, so the selected
 module scope does not depend on the tensor-parallel size. See

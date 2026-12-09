@@ -1,5 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-from contextlib import nullcontext
+import dataclasses
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Callable, Optional, Tuple, Union
 
 import torch
@@ -10,6 +12,7 @@ from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
     TELayerNormColumnParallelLinear,
     TELinear,
+    TEQuantizationParams,
     TERowParallelLinear,
 )
 from megatron.core.inference.communication.torch_symm_triton import (
@@ -31,6 +34,7 @@ from megatron.core.ops.collectives.ordered_reduce import (
 )
 from megatron.core.ops.linear.ordered import row_parallel_shard_partials
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_parallel.mappings import (
     gather_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
@@ -73,27 +77,60 @@ def _te_rms_norm_kernel(x: torch.Tensor, weight: torch.Tensor, eps: float):
     return out.to(x.dtype)
 
 
-def _deferred_mxfp8_storage_context(
+# Set while an inference linear whose weight TE cannot store in MXFP8 runs its TE constructor;
+# see _DeferredMXFP8StorageMixin.
+_BUILD_WEIGHT_IN_HIGH_PRECISION: ContextVar[bool] = ContextVar(
+    "inference_linear_build_weight_in_high_precision", default=False
+)
+
+
+def _stores_mxfp8_params(config: TransformerConfig, name: Optional[str]) -> bool:
+    """Return whether TE would store a linear's parameters in MXFP8 under the current context.
+
+    Resolves the module's storage policy the way the TE wrapper's constructor does
+    (``_get_fp8_model_init_for_quant_params``): a per-module precision recipe that sets a
+    storage option overrides the enclosing model-init context, which otherwise decides.
+    Only called with an MXFP8 recipe, so an enclosing context that stores quantized
+    parameters stores MXFP8 (``get_fp8_context(config, is_init=True)``).
+    """
+    enclosing = FP8GlobalStateManager.with_fp8_parameters()
+    quant_config = get_quant_config_or_none(name, config.quant_recipe)
+    if quant_config is None:
+        return enclosing
+    qparams = TEQuantizationParams.parse_from_config(quant_config, model_config=config)
+    recipe = qparams.training_recipe
+    if not torch.is_grad_enabled() and qparams.evaluation_recipe is not None:
+        recipe = qparams.evaluation_recipe
+    if recipe.inherit_model_init_context:
+        return enclosing
+    if recipe.fp8_quantization_recipe != Fp8Recipe.mxfp8 or not recipe.fp8_param:
+        return False
+    return enclosing or not recipe.param_storage_follows_model_init
+
+
+def _resolve_unaligned_mxfp8_storage(
     config: TransformerConfig,
+    name: Optional[str],
     input_size: int,
     output_size: int,
     parallel_mode: Optional[str],
     tp_group: Optional[torch.distributed.ProcessGroup],
     is_expert: bool,
-) -> Tuple[object, bool]:
-    """Return the build context for a linear whose local weight TE cannot store in MXFP8.
+) -> Tuple[bool, bool]:
+    """Decide how to build a linear whose local weight TE may not be able to store in MXFP8.
 
     TE MXFP8 parameter storage needs both local weight dimensions to be multiples of the
     MXFP8 block (32). A tensor-parallel shard of a fused projection need not be: an SSM
-    in_proj of 18528 rows gives 4632 rows per rank at TP4 and 2316 at TP8. Such a weight is
-    built in high precision instead; if the MXFP8 storage policy selects it,
-    ``_defer_mxfp8_weight`` marks it and ``quantize_model_to_mxfp8`` quantizes it to MCore
-    MXFP8 storage (row-padded for the GEMM) after the checkpoint loads. MCore MXFP8 only
-    blocks the input dimension, so that one must still be a multiple of 32.
+    in_proj of 18528 rows gives 4632 rows per rank at TP4 and 2316 at TP8. If the module's
+    storage policy (global or per-module) selects MXFP8 for such a weight, it is built in high
+    precision instead and, when MCore MXFP8 can hold it, marked so that
+    ``quantize_model_to_mxfp8`` quantizes it to MCore MXFP8 storage (row-padded for the GEMM)
+    after the checkpoint loads. MCore MXFP8 only blocks the input dimension, so that one must
+    still be a multiple of 32.
 
     Args:
-        config: The module's config; only MXFP8 storage under an enclosing model-init
-            context that stores quantized parameters is affected.
+        config: The module's config.
+        name: The module's name, used to match the per-module precision recipe.
         input_size: Global input size of the linear.
         output_size: Global output size of the linear.
         parallel_mode: "column" or "row" when the weight is tensor-parallel sharded.
@@ -101,16 +138,13 @@ def _deferred_mxfp8_storage_context(
         is_expert: Whether the linear belongs to an expert.
 
     Returns:
-        The context to build the TE module in, and whether the weight is a deferral
-        candidate.
+        Whether to build the weight in high precision, and whether to mark it for MCore
+        MXFP8 quantization at load time.
     """
-    if not (
-        HAVE_TE
-        and config.fp8
-        and config.fp8_recipe == Fp8Recipe.mxfp8
-        and FP8GlobalStateManager.with_fp8_parameters()
-    ):
-        return nullcontext(), False
+    # Not gated on config.fp8: a block kept out of FP8 (keep_mtp_in_bf16 clears it on a copy
+    # of the config) still stores MXFP8 parameters where a per-module recipe sets fp8_param.
+    if not (HAVE_TE and config.fp8_recipe == Fp8Recipe.mxfp8):
+        return False, False
     out_features, in_features = output_size, input_size
     if parallel_mode in ("column", "row"):
         tp_size = dist.get_world_size(
@@ -121,31 +155,77 @@ def _deferred_mxfp8_storage_context(
         else:
             in_features //= tp_size
     if out_features % MXFP8_BLOCK_SIZE == 0 and in_features % MXFP8_BLOCK_SIZE == 0:
-        return nullcontext(), False
-    return fp8_model_init(enabled=False), in_features % MXFP8_BLOCK_SIZE == 0
+        return False, False
+    if not _stores_mxfp8_params(config, name):
+        return False, False
+    return True, in_features % MXFP8_BLOCK_SIZE == 0
 
 
-def _defer_mxfp8_weight(module: torch.nn.Module, candidate: bool) -> None:
-    """Mark a high-precision weight for MCore MXFP8 quantization at load time.
+def _with_inherited_param_storage(qparams: TEQuantizationParams) -> TEQuantizationParams:
+    """Copy precision params whose recipes take parameter storage from the model-init context."""
 
-    Called after construction with ``candidate`` from ``_deferred_mxfp8_storage_context``.
-    The weight is marked only when the module's storage policy selects MXFP8: the enclosing
-    model-init context (already checked by the candidate) unless a per-module precision
-    recipe overrides it.
+    def inherit(recipe):
+        if recipe is None:
+            return None
+        return dataclasses.replace(
+            recipe,
+            inherit_model_init_context=True,
+            fp8_param=False,
+            fp4_param=False,
+            param_storage_follows_model_init=False,
+        )
+
+    return TEQuantizationParams(
+        training_recipe=inherit(qparams.training_recipe),
+        evaluation_recipe=inherit(qparams.evaluation_recipe),
+    )
+
+
+class _DeferredMXFP8StorageMixin:
+    """Builds an inference linear in high precision when TE cannot store its weight in MXFP8.
+
+    The TE wrapper's constructor enters the per-module recipe's own model-init context, which
+    would re-enable MXFP8 storage under an enclosing disabled context. While such a weight is
+    built, ``finish_init`` therefore has the module's recipe inherit parameter storage from
+    the enclosing context; the recipe the wrapper parsed is restored after construction.
     """
-    if not candidate or getattr(module, "weight", None) is None:
-        return
-    qparams = getattr(module, "te_quant_params", None)
-    if qparams is not None:
-        recipe = qparams.training_recipe
-        if not torch.is_grad_enabled() and qparams.evaluation_recipe is not None:
-            recipe = qparams.evaluation_recipe
-        if not (
-            recipe.inherit_model_init_context
-            or (recipe.fp8_quantization_recipe == Fp8Recipe.mxfp8 and recipe.fp8_param)
-        ):
+
+    def finish_init(self, quantization_config):
+        """Parse the per-module precision recipe; see the class docstring."""
+        super().finish_init(quantization_config)
+        if _BUILD_WEIGHT_IN_HIGH_PRECISION.get() and self.te_quant_params is not None:
+            self._policy_te_quant_params = self.te_quant_params
+            self.te_quant_params = _with_inherited_param_storage(self.te_quant_params)
+
+    @contextmanager
+    def _mxfp8_storage_policy(
+        self,
+        config: TransformerConfig,
+        name: Optional[str],
+        input_size: int,
+        output_size: int,
+        parallel_mode: Optional[str],
+        tp_group: Optional[torch.distributed.ProcessGroup],
+        is_expert: bool,
+    ):
+        """Context for the TE constructor; see ``_resolve_unaligned_mxfp8_storage``."""
+        high_precision, defer = _resolve_unaligned_mxfp8_storage(
+            config, name, input_size, output_size, parallel_mode, tp_group, is_expert
+        )
+        if not high_precision:
+            yield
             return
-    setattr(module.weight, MCORE_MXFP8_DEFERRED_ATTR, True)
+        token = _BUILD_WEIGHT_IN_HIGH_PRECISION.set(True)
+        try:
+            with fp8_model_init(enabled=False):
+                yield
+        finally:
+            _BUILD_WEIGHT_IN_HIGH_PRECISION.reset(token)
+        if hasattr(self, "_policy_te_quant_params"):
+            self.te_quant_params = self._policy_te_quant_params
+            del self._policy_te_quant_params
+        if defer and getattr(self, "weight", None) is not None:
+            setattr(self.weight, MCORE_MXFP8_DEFERRED_ATTR, True)
 
 
 def _apply_linear(
@@ -163,7 +243,7 @@ def _apply_linear(
     return torch.matmul(x, weight.t(), **kwargs)
 
 
-class InferenceLinear(TELinear):
+class InferenceLinear(_DeferredMXFP8StorageMixin, TELinear):
     """Inference optimized version of TELinear."""
 
     def __init__(
@@ -185,10 +265,9 @@ class InferenceLinear(TELinear):
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
-        storage_context, defer_mxfp8 = _deferred_mxfp8_storage_context(
-            config, input_size, output_size, parallel_mode, tp_group, is_expert
-        )
-        with storage_context:
+        with self._mxfp8_storage_policy(
+            config, name, input_size, output_size, parallel_mode, tp_group, is_expert
+        ):
             super().__init__(
                 input_size,
                 output_size,
@@ -206,7 +285,6 @@ class InferenceLinear(TELinear):
                 # TELinear takes the resolved group rather than the collection.
                 gtp_remat_group=resolve_gtp_remat_group(pg_collection, is_expert),
             )
-        _defer_mxfp8_weight(self, defer_mxfp8)
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, None]:
         """Forward pass."""
@@ -217,7 +295,9 @@ class InferenceLinear(TELinear):
         return x, None
 
 
-class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
+class InferenceLayerNormColumnParallelLinear(
+    _DeferredMXFP8StorageMixin, TELayerNormColumnParallelLinear
+):
     """
     Inference optimized version of TELayerNormColumnParallelLinear.
     """
@@ -241,10 +321,9 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
-        storage_context, defer_mxfp8 = _deferred_mxfp8_storage_context(
-            config, input_size, output_size, "column", tp_group, is_expert
-        )
-        with storage_context:
+        with self._mxfp8_storage_policy(
+            config, name, input_size, output_size, "column", tp_group, is_expert
+        ):
             super().__init__(
                 input_size,
                 output_size,
@@ -261,7 +340,6 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
                 name=name,
                 pg_collection=pg_collection,
             )
-        _defer_mxfp8_weight(self, defer_mxfp8)
         self.tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self.tp_size = dist.get_world_size(self.tp_group)
 
@@ -379,7 +457,7 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
         return x, None
 
 
-class InferenceColumnParallelLinear(TEColumnParallelLinear):
+class InferenceColumnParallelLinear(_DeferredMXFP8StorageMixin, TEColumnParallelLinear):
     """
     Inference optimized version of TEColumnParallelLinear.
     """
@@ -403,10 +481,9 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
-        storage_context, defer_mxfp8 = _deferred_mxfp8_storage_context(
-            config, input_size, output_size, "column", tp_group, is_expert
-        )
-        with storage_context:
+        with self._mxfp8_storage_policy(
+            config, name, input_size, output_size, "column", tp_group, is_expert
+        ):
             super().__init__(
                 input_size,
                 output_size,
@@ -423,7 +500,6 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
                 name=name,
                 pg_collection=pg_collection,
             )
-        _defer_mxfp8_weight(self, defer_mxfp8)
         self.tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self.tp_size = dist.get_world_size(self.tp_group)
 
@@ -508,7 +584,7 @@ class InferenceColumnParallelLinear(TEColumnParallelLinear):
         return x, None
 
 
-class InferenceRowParallelLinear(TERowParallelLinear):
+class InferenceRowParallelLinear(_DeferredMXFP8StorageMixin, TERowParallelLinear):
     """
     Inference optimized version of TERowParallelLinear.
     """
@@ -530,10 +606,9 @@ class InferenceRowParallelLinear(TERowParallelLinear):
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         assert HAVE_TE, "--transformer-impl=inference_optimized requires transformer engine"
-        storage_context, defer_mxfp8 = _deferred_mxfp8_storage_context(
-            config, input_size, output_size, "row", tp_group, is_expert
-        )
-        with storage_context:
+        with self._mxfp8_storage_policy(
+            config, name, input_size, output_size, "row", tp_group, is_expert
+        ):
             super().__init__(
                 input_size,
                 output_size,
@@ -548,7 +623,6 @@ class InferenceRowParallelLinear(TERowParallelLinear):
                 name=name,
                 pg_collection=pg_collection,
             )
-        _defer_mxfp8_weight(self, defer_mxfp8)
         self.tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self.tp_size = dist.get_world_size(self.tp_group)
         assert (
