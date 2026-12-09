@@ -433,6 +433,10 @@ def core_transformer_config_from_yaml(args, transfomer_key = "language_model"):
         execution_bound = getattr(args, "seq_length", None)
     # Combine transfomer config with model parallel args
     args = SimpleNamespace(**vars(getattr(args, transfomer_key)), **vars(args.model_parallel))
+    # YAML configs written before moe_paged_stash_page_copy existed do not have the key. Use
+    # None (the TransformerConfig default: choose the copy kernels by row width).
+    if not hasattr(args, 'moe_paged_stash_page_copy'):
+        args.moe_paged_stash_page_copy = None
     # Translate args to core transformer configuration
     kw_args = core_config_from_args(args, TransformerConfig)    
     kw_args['max_seq_length_per_sample'] = execution_bound

@@ -135,6 +135,32 @@ def _pad_token_counts_to_align_size(
     return t + (-t % pad_multiple)
 
 
+@pytest.mark.parametrize("page_copy", ["omitted", None, True, False])
+def test_yaml_config_page_copy_key(run_config, page_copy):
+    """YAML configs written before moe_paged_stash_page_copy existed still load, with
+    automatic kernel selection (None). A value in the config is kept."""
+    from argparse import ArgumentParser, Namespace
+
+    from megatron.training import arguments
+    from megatron.training.yaml_arguments import core_transformer_config_from_yaml
+
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    args = parser.parse_args([])
+    args.params_dtype = torch.float32
+    language_model = vars(TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4))
+    del language_model["moe_paged_stash_page_copy"]
+    if page_copy != "omitted":
+        language_model["moe_paged_stash_page_copy"] = page_copy
+    args.language_model = Namespace(**language_model)
+    args.language_model.activation_func = "gelu"
+    args.language_model.embedding_init_method = "xavier_uniform"
+    args.model_parallel = Namespace()
+    config = core_transformer_config_from_yaml(args)
+    expected = None if page_copy == "omitted" else page_copy
+    assert config.moe_paged_stash_page_copy is expected
+
+
 class TestStashBufferDtype:
     def test_native_dtypes_are_kept(self):
         for dtype in (torch.bfloat16, torch.float32, torch.int64, torch.bool):
