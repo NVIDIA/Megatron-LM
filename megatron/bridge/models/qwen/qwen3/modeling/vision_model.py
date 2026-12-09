@@ -341,6 +341,9 @@ class Qwen3VLVisionModel(VisionModule):
         assert self.input_tensor is None
         assert inference_params is None
 
+        if grid_thw.shape[0] == 0:
+            return self._empty_output(hidden_states)
+
         hidden_states = self.patch_embed(hidden_states)
 
         pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
@@ -405,6 +408,44 @@ class Qwen3VLVisionModel(VisionModule):
         hidden_states = torch.split(hidden_states, split_sizes)
         hidden_states = torch.cat(hidden_states, dim=0)
         return hidden_states, deepstack_feature_lists
+
+    def _empty_output(
+        self, hidden_states: Optional[torch.Tensor] = None
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Return zero-token outputs when a rank receives no images in a microbatch.
+
+        Shapes and dtype match the merged outputs of zero images. Trainable parameters
+        are anchored into the autograd graph with zero weight so DDP backward reaches
+        the same parameters (with zero gradients) as on ranks that processed images.
+        """
+        weight = self.pos_embed.weight
+        device = hidden_states.device if hidden_states is not None else weight.device
+        out_dtype = (
+            torch.get_autocast_dtype(device.type)
+            if torch.is_autocast_enabled(device.type)
+            else weight.dtype
+        )
+        if torch.is_grad_enabled():
+            trainable = [
+                p.reshape(-1)[0].to(dtype=out_dtype)
+                for p in self.parameters()
+                if p.requires_grad and p.numel() > 0
+            ]
+        else:
+            trainable = []
+        anchor = (
+            (torch.stack(trainable) * 0).sum()
+            if trainable
+            else weight.new_zeros((), dtype=out_dtype)
+        )
+
+        def _empty() -> torch.Tensor:
+            return (
+                torch.zeros((0, self.config.out_hidden_size), device=device, dtype=out_dtype)
+                + anchor
+            )
+
+        return _empty(), [_empty() for _ in self.config.deepstack_visual_indexes]
 
     def build_packed_seq_params(self, grid_thw: Optional[torch.Tensor]) -> PackedSeqParams:
         # NOTE: each frame is a sequence (rather than each grid)
