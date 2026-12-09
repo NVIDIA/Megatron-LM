@@ -7,6 +7,8 @@ from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 from typing import Any, Mapping, Type, TypeVar
 
+from megatron.training.config.comm_overlap import CommOverlapConfig
+from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
 import torch
 
 try:
@@ -325,6 +327,12 @@ class PretrainConfigContainer(ConfigContainerBase):
     offline_distillation: OfflineDistillationConfig | None = None
     """Offline logits KD: exactly one of teacher_save or student_load. None disables it."""
 
+    mixed_precision: MixedPrecisionConfig | str | None = None
+    """Convenience config coordinating model, optimizer, and DDP precision, or a registered recipe name."""
+
+    comm_overlap: CommOverlapConfig | None = None
+    """Convenience config coordinating communication overlap across model, optimizer, and DDP configs."""
+
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""
         launch_world_size = safe_get_world_size()
@@ -384,6 +392,9 @@ class PretrainConfigContainer(ConfigContainerBase):
             name: getattr(self.model.transformer, name)
             for name in ("fp16", "bf16", "params_dtype", "fp8_recipe")
         }
+        # An inactive model recipe must not select the optimizer's quantized path.
+        if not self.model.transformer.fp8 and not self.model.transformer.fp4:
+            precision["fp8_recipe"] = None
         return replace(self.optimizer, **precision)
 
     def _resolve_batch_sizes(
@@ -448,10 +459,10 @@ class PretrainConfigContainer(ConfigContainerBase):
             horizon = self.scheduler.max_steps
             if horizon is not None:
                 self.scheduler.lr_decay_iters = horizon
-                if self.scheduler.lr_decay_style == "WSD" and self.scheduler.lr_wsd_decay_iters is None:
-                    self.scheduler.lr_wsd_decay_iters = horizon
             elif self.scheduler.lr_decay_iters is None:
                 self.scheduler.lr_decay_iters = self.train.train_iters
+            if self.scheduler.lr_decay_style == "WSD" and self.scheduler.lr_wsd_decay_iters is None:
+                self.scheduler.lr_wsd_decay_iters = self.scheduler.lr_decay_iters
             if self.train.step_batch_size_schedule is not None:
                 # Each step advances the scheduler by the scheduled global batch size, so convert
                 # iteration counts into the samples the schedule consumes over those iterations.
@@ -516,18 +527,32 @@ class PretrainConfigContainer(ConfigContainerBase):
             raise ValueError("Training requires a model config")
         if getattr(self.model, "transformer", None) is None:
             raise ValueError("Training requires model.transformer to be configured")
+
         effective = self
         transformer = self.model.transformer
-        if not self._finalized and callable(getattr(transformer, "finalize", None)):
-            # Deferred recipes have not derived topology or initialization settings yet.
-            # Validate their resolved values without changing the user's editable config.
-            # Copy the outer dataclass explicitly: its attribute forwarding can delegate
-            # __deepcopy__ to the nested transformer and return the wrong config type.
+        finalize_model = not self._finalized and callable(getattr(transformer, "finalize", None))
+        if self.mixed_precision is not None or self.comm_overlap is not None or finalize_model:
+            # Copy the outer dataclass explicitly: attribute forwarding can delegate
+            # __deepcopy__ to the transformer and return the wrong config type.
             effective = replace(
                 self,
                 model=replace(self.model, transformer=copy.deepcopy(transformer)),
+                optimizer=copy.deepcopy(self.optimizer),
+                ddp=copy.deepcopy(self.ddp),
                 rng=replace(self.rng),
             )
+
+        # Apply convenience overrides before resolving deferred model settings.
+        if self.mixed_precision is not None:
+            effective_mp = copy.copy(get_mixed_precision_config(self.mixed_precision))
+            effective_mp.validate()
+            effective_mp.setup(effective.model, effective.optimizer, effective.ddp)
+        if self.comm_overlap is not None:
+            effective_comm = copy.deepcopy(self.comm_overlap)
+            effective_comm.finalize()
+            effective_comm.setup(effective.model, effective.optimizer, effective.ddp)
+
+        if finalize_model:
             # Core post-init also sets this process-wide precision flag. Validation
             # must leave it alone, including when a config check raises.
             matmul = torch.backends.cuda.matmul
@@ -536,14 +561,14 @@ class PretrainConfigContainer(ConfigContainerBase):
                 ConfigContainerBase._finalize(effective)
             finally:
                 matmul.allow_bf16_reduced_precision_reduction = allow_bf16_reduction
-        optimizer = effective._optimizer_with_model_precision()
+        effective_optim = effective._optimizer_with_model_precision()
         if self.train.freeze_all_layers:
             # Resolve aliases on the private copy first: Muon derives its layer-wise path
             # from use_distributed_optimizer, which the frozen policy then disables.
-            optimizer.finalize_optimizer_config()
-            optimizer = replace(optimizer, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
+            effective_optim.finalize_optimizer_config()
+            effective_optim = replace(effective_optim, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
         # Every optimizer check sees the policy that will run; the live config stays unchanged.
-        effective = replace(effective, optimizer=optimizer)
+        effective = replace(effective, optimizer=effective_optim)
         if not self.builds_optimizer():
             effective.checkpoint = replace(self.checkpoint, load_optim=False)
         ConfigContainerBase.validate(effective)
@@ -594,8 +619,8 @@ class PretrainConfigContainer(ConfigContainerBase):
         global_batch_size, _, _ = effective._resolve_batch_sizes()
         effective._validate_ddp_config()
         effective._validate_rl_config(global_batch_size)
-        optimizer.validate_run(
-            ddp_config=self.ddp,
+        effective_optim.validate_run(
+            ddp_config=effective.ddp,
             use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
             ckpt_format=self.checkpoint.ckpt_format,
         )
@@ -605,14 +630,14 @@ class PretrainConfigContainer(ConfigContainerBase):
             self.checkpoint.ckpt_convert_format == "torch"
             and self.checkpoint.save_optim
             and not self.validation.skip_train
-            and optimizer.uses_layer_wise_distributed_optimizer()
+            and effective_optim.uses_layer_wise_distributed_optimizer()
         ):
             raise ValueError(
                 "--ckpt-convert-format torch does not save the state of the DistributedOptimizer "
                 "that the LayerWise layouts chain next to the layer-wise optimizer. Use "
                 "--ckpt-convert-format torch_dist, or --no-save-optim to convert the model only."
             )
-        optimizer.validate_model(
+        effective_optim.validate_model(
             moe_single_grouped_weight=transformer.moe_single_grouped_weight,
             virtual_pipeline_model_parallel_size=transformer.virtual_pipeline_model_parallel_size,
         )
@@ -1014,6 +1039,19 @@ class PretrainConfigContainer(ConfigContainerBase):
             )
 
     def _finalize(self) -> None:
+        # Apply convenience configs, if provided, as firstmost step so that model, ddp, 
+        # and optimizer precision settings are accurate for the rest of finalization.
+        if self.mixed_precision is not None:
+            self.mixed_precision = get_mixed_precision_config(self.mixed_precision)
+            self.mixed_precision.validate()
+            self.mixed_precision.setup(self.model, self.optimizer, self.ddp)
+        if self.comm_overlap is not None:
+            self.comm_overlap.data_parallel_size = self.get_data_parallel_size()
+            self.comm_overlap.finalize()
+            self.comm_overlap.setup(self.model, self.optimizer, self.ddp)
+            # DP-dependent defaults and overrides are now available to validators.
+            self.validate()
+
         # Checkpoint derivations. The conditions are validate_args', and the warning fires only
         # when a value changes, so a CLI run, whose arguments validate_args already normalized,
         # stays silent.

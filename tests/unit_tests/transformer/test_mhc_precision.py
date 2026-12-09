@@ -6,6 +6,8 @@ import torch
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.fixture(autouse=True)
 def fresh_mhc_compile_cache():

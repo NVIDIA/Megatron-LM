@@ -467,6 +467,7 @@ class LanguageModule(MegatronModule):
         eager: bool = False,
         cache_key=None,
         mtp_inference_context=None,
+        compute_logits: bool = True,
     ) -> tuple:
         """Compute a single MTP depth for speculative decoding.
 
@@ -484,9 +485,15 @@ class LanguageModule(MegatronModule):
                 function signature. Explictly including them removes the need for a monkey-patch,
                 and makes it straightforward to call the same method with and without eager mode.
                 These arguments are consumed by `CudaGraphManager`, if it exists.
+            mtp_inference_context: Inference context whose metadata routes the MTP layer's
+                draft-attention KV writes and reads, when the MTP KV cache is enabled.
+            compute_logits (bool): Run the output layer. The speculative-decoding commit pass
+                passes False: it needs only the MTP layer's KV writes, so the output layer and its
+                logits are skipped.
 
         Returns:
-            tuple: (new_hidden_states, logits [N, 1, vocab_size]).
+            tuple: (new_hidden_states, logits [N, 1, vocab_size]), with logits None when
+            `compute_logits` is False.
         """
         # CudaGraphManager consumes these args, if it exists
         del eager, cache_key
@@ -498,6 +505,8 @@ class LanguageModule(MegatronModule):
             embedding=self.embedding,
             inference_context=mtp_inference_context,
         )
+        if not compute_logits:
+            return mtp_hidden, None
 
         output_weight = None
         if self.share_embeddings_and_output_weights:

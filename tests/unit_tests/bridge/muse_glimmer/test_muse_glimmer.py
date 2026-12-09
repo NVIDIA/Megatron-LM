@@ -19,12 +19,12 @@ from transformer_engine.pytorch import LayerNorm as TELayerNorm
 from transformer_engine.pytorch import RMSNorm as TERMSNorm
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.param_mapping import (
     RMSNorm2ZeroCenteredRMSNormMapping,
     merge_qkv_weights,
     split_qkv_weights,
 )
-from megatron.bridge.models.muse_glimmer import (
+from megatron.bridge.models.muse.muse_glimmer import (
     MuseGlimmerConfig,
     MuseGlimmerModel,
     MuseGlimmerModelBuilder,
@@ -33,12 +33,12 @@ from megatron.bridge.models.muse_glimmer import (
     MuseGlimmerTransformerConfig,
     MuseGlimmerVisionConfig,
 )
-from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model import (
+from megatron.bridge.models.muse.muse_glimmer.modeling.model import (
     MuseGlimmerVisionAttention,
     MuseGlimmerVisionModel,
     get_muse_glimmer_hybrid_stack_spec,
 )
-from megatron.bridge.models.muse_glimmer.muse_glimmer_bridge import (
+from megatron.bridge.models.muse.muse_glimmer.muse_glimmer_bridge import (
     MuseGlimmerBridge,
     MuseGlimmerQKVGMapping,
 )
@@ -249,7 +249,9 @@ def test_autobridge_selects_string_registration_and_serializes_config() -> None:
 
     assert isinstance(auto_bridge._model_bridge, MuseGlimmerBridge)
     assert isinstance(model_config, MuseGlimmerModelConfig)
-    assert model_config.builder == "megatron.bridge.models.muse_glimmer.MuseGlimmerModelBuilder"
+    assert (
+        model_config.builder == "megatron.bridge.models.muse.muse_glimmer.MuseGlimmerModelBuilder"
+    )
 
     restored = MuseGlimmerModelConfig.from_dict(model_config.as_dict())
     assert isinstance(restored, MuseGlimmerModelConfig)
@@ -385,11 +387,10 @@ def test_vision_attention_matches_eager_reference_with_finite_backward() -> None
 
     with (
         patch(
-            "megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model.F.softmax",
-            wraps=real_softmax,
+            "megatron.bridge.models.muse.muse_glimmer.modeling.model.F.softmax", wraps=real_softmax
         ) as softmax,
         patch(
-            "megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model.F.scaled_dot_product_attention",
+            "megatron.bridge.models.muse.muse_glimmer.modeling.model.F.scaled_dot_product_attention",
             side_effect=AssertionError("Muse vision attention must use the HF eager path"),
         ),
     ):
@@ -429,7 +430,7 @@ def test_vision_layer_recomputation_is_training_only() -> None:
     grid_thw = torch.tensor([[1, 4, 4]], device="cuda")
 
     with patch(
-        "megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model.torch_checkpoint",
+        "megatron.bridge.models.muse.muse_glimmer.modeling.model.torch_checkpoint",
         side_effect=lambda function, *args, **kwargs: function(*args),
     ) as checkpoint:
         model = MuseGlimmerVisionModel(
@@ -512,7 +513,7 @@ def test_builder_constructs_native_hybrid_model_on_cpu(tiny_hybrid_model: MuseGl
     expected_output = torch.randn(5, 2, 64)
     with (
         patch(
-            "megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model.slice_batch_for_context_parallel",
+            "megatron.bridge.models.muse.muse_glimmer.modeling.model.slice_batch_for_context_parallel",
             side_effect=lambda **kwargs: (
                 kwargs["inputs_embeds"],
                 kwargs["labels"],
@@ -540,7 +541,7 @@ def test_builder_constructs_native_hybrid_model_on_cpu(tiny_hybrid_model: MuseGl
         ) as embedding_forward,
         patch.object(HybridModel, "forward", return_value=expected_output),
         patch(
-            "megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model.slice_batch_for_context_parallel",
+            "megatron.bridge.models.muse.muse_glimmer.modeling.model.slice_batch_for_context_parallel",
             side_effect=lambda **kwargs: (
                 kwargs["inputs_embeds"],
                 kwargs["labels"],
@@ -581,7 +582,7 @@ def test_checkpoint_schema_omits_only_empty_backend_norm_state(
     with (
         patch.object(HybridModel, "sharded_state_dict", return_value=state),
         patch(
-            "megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model.get_pg_rank",
+            "megatron.bridge.models.muse.muse_glimmer.modeling.model.get_pg_rank",
             side_effect=[3, 4],
         ),
     ):
@@ -607,7 +608,7 @@ def test_checkpoint_schema_rejects_stateful_backend_norm_state(
     with (
         patch.object(HybridModel, "sharded_state_dict", return_value=state),
         patch(
-            "megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model.get_pg_rank",
+            "megatron.bridge.models.muse.muse_glimmer.modeling.model.get_pg_rank",
             side_effect=[3, 4],
         ),
         pytest.raises(ValueError, match="Transformer Engine norm extra state must be empty"),

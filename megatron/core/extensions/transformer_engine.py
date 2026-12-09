@@ -23,6 +23,7 @@ from torch import Tensor
 from torch.nn.parameter import Parameter
 from typing_extensions import override
 
+from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
@@ -70,6 +71,7 @@ from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.module import is_first_microbatch_tracked
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
+    check_te_flash_attention_4_window,
     ensure_metadata_has_dp_cp_group,
     is_layer_window_attention,
     make_sharded_tensors_for_checkpoint,
@@ -620,6 +622,30 @@ def _get_should_context_be_quantized_params(
     else:
         return _get_should_context_be_quantized_recipe(
             qparams.training_recipe, is_context_quantized
+        )
+
+
+def _check_batch_invariant_gemm_precision(module) -> None:
+    """Reject a dense TE module whose per-module precision is FP8 or FP4 under the triton
+    batch-invariant backend, which replaces TE's dense GEMM with a BF16 kernel.
+
+    TransformerConfig rejects a global FP8/FP4 recipe; a quant_recipe resolves per module.
+    """
+    config = module.config
+    if not (
+        config.batch_invariant_mode
+        and config.batch_invariant_backend == "triton"
+        and config.transformer_impl == "transformer_engine"
+    ):
+        return
+    if any(
+        _get_should_context_be_quantized_params(module.te_quant_params, training, False)
+        for training in (True, False)
+    ):
+        raise ValueError(
+            "batch_invariant_backend='triton' runs TE's dense GEMMs on a BF16 batch-invariant "
+            "kernel and does not support the FP8/FP4 precision quant_recipe gives this "
+            "module; use batch_invariant_backend='te_native'."
         )
 
 
@@ -1739,6 +1765,7 @@ class TELinear(te.pytorch.Linear):
             self.te_quant_params = TEQuantizationParams.parse_from_config(
                 quantization_config, model_config=self.config
             )
+        _check_batch_invariant_gemm_precision(self)
 
     def will_execute_quantized(self, is_context_quantized: bool) -> bool:
         """Returns whether the module is configured to execute quantized."""
@@ -2011,6 +2038,7 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
             self.te_quant_params = TEQuantizationParams.parse_from_config(
                 quantization_config, model_config=self.config
             )
+        _check_batch_invariant_gemm_precision(self)
 
     def will_execute_quantized(self, is_context_quantized: bool) -> bool:
         """Returns whether the module is configured to execute quantized."""
@@ -2616,6 +2644,10 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 "Transformer Engine is not installed. "
                 "Please install it with `pip install transformer-engine`."
             )
+        # Refuse, before building anything, a TE/FlashAttention-4 pairing that would zero this
+        # layer's causal attention. Checked here, where TE attention is built, and not from the
+        # config: the layer spec, not config.transformer_impl, decides whether TE attention runs.
+        check_te_flash_attention_4_window(config, attn_mask_type, layer_number)
 
         self.config = config
         self.te_forward_mask_type = False
@@ -4304,7 +4336,8 @@ def te_checkpoint(
             initial_forward = False
             return forward_func(*forward_args, **forward_kwargs)
 
-        with suspend_tensor_observations():
+        # Preserve MCore's replay marker even if a nested checkpoint clears TE's phase flag.
+        with activation_recompute_context(), suspend_tensor_observations():
             return forward_func(*forward_args, **forward_kwargs)
 
     if is_te_min_version("1.5.0"):

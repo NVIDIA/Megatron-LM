@@ -2134,6 +2134,8 @@ def wrap_model_chunks_with_ddp(
             FsdpContext(
                 gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                 runtime_policy=RuntimePolicy(
+                    prefetch_order=FullyShardedDataParallelV2.prefetch_order_for(config),
+                    autograd_completes_execution=False,
                     use_symmetric_memory=ddp_config.nccl_ub,
                     overlap_outer_communication=ddp_config.overlap_outer_communication,
                 )
@@ -3745,7 +3747,7 @@ def training_log(
             )
             pg_collection = pg_collection.get_language_model_collection()
         if pg_collection is None:
-            # Compatibility path for legacy training entrypoints such as tasks/finetune_utils.py.
+            # Compatibility path for legacy training entrypoints that do not pass process groups.
             # The core logger still receives explicit groups and does not read MPU globals.
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(
                 required_pgs=['pp', 'dp', 'dp_cp', 'gtp_remat']

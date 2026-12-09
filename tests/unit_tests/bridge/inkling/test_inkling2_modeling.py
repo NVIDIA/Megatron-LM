@@ -25,8 +25,8 @@ import torch
 
 pytest.importorskip("transformers", minversion="5.23")
 
-from megatron.bridge.models.inkling.modeling_inkling2 import attention, layers, ops
-from megatron.bridge.models.inkling.modeling_inkling2.model import (
+from megatron.bridge.models.inkling.inkling2.modeling import attention, layers, ops
+from megatron.bridge.models.inkling.inkling2.modeling.model import (
     Inkling2Model,
     reject_document_masks,
 )
