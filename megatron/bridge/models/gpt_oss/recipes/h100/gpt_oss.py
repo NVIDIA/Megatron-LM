@@ -29,7 +29,7 @@ Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 Run a recipe with MLM's examples/bridge/recipes/run_recipe.py, launched with
 torch.distributed.run on the recipe's GPU count, and pass the text forward step:
 
-    --recipe megatron.bridge.recipes.gpt_oss:<recipe name>
+    --recipe megatron.bridge.models.gpt_oss.recipes.h100.gpt_oss:<recipe name>
     --forward-step megatron.training.forward_steps.llm_step:forward_step
 
 Native configs carry no process environment. Bridge launches these recipes
@@ -42,7 +42,7 @@ with the variables below; export them before launching.
 import torch
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.recipes.common import _pretrain_common
+from megatron.bridge.models.common.recipes.common import _pretrain_common
 from megatron.training.config import PretrainConfigContainer
 
 

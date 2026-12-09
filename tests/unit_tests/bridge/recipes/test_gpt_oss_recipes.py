@@ -8,7 +8,7 @@ import pytest
 import torch
 from transformers import GptOssConfig
 
-from megatron.bridge.recipes.gpt_oss import (
+from megatron.bridge.models.gpt_oss.recipes.h100.gpt_oss import (
     gpt_oss_20b_pretrain_16gpu_h100_bf16_config,
     gpt_oss_20b_pretrain_16gpu_h100_fp8cs_config,
     gpt_oss_120b_pretrain_64gpu_h100_bf16_config,
@@ -76,7 +76,7 @@ HF_CONFIGS = {"openai/gpt-oss-20b": _gpt_oss(24, 32), "openai/gpt-oss-120b": _gp
 def offline_hf_configs(monkeypatch):
     """Keep the tests offline while exercising the real Bridge config conversion."""
     monkeypatch.setattr(
-        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry",
+        "megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry",
         lambda path, *args, **kwargs: GptOssConfig(**HF_CONFIGS[path]),
     )
 
@@ -245,7 +245,7 @@ def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
     run_recipe.main(
         [
             "--recipe",
-            f"megatron.bridge.recipes.gpt_oss:{name}",
+            f"megatron.bridge.models.gpt_oss.recipes.h100.gpt_oss:{name}",
             "--forward-step",
             "megatron.training.forward_steps.llm_step:forward_step",
             "--dry-run",
