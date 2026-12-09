@@ -314,7 +314,7 @@ def test_kda_export_fsdp_tp2_regroups_materialized_rank_pieces(trailing_shape):
 
     with (
         patch.object(MegatronParamMapping, "tp_size", new_callable=PropertyMock, return_value=2),
-        patch.object(glm53flash_bridge, "_module_uses_fsdp", return_value=True),
+        patch.object(glm53flash_bridge, "_module_uses_fsdp_v1", return_value=True),
         patch.object(
             mapping._tp_mapping,
             "gather_from_tp_ranks",
@@ -401,7 +401,7 @@ def _export_eh(order, e, h, *, tp_size, materialized, gather=None):
         patch.object(
             MegatronParamMapping, "tp_size", new_callable=PropertyMock, return_value=tp_size
         ),
-        patch.object(glm53flash_bridge, "_module_uses_fsdp", return_value=materialized),
+        patch.object(glm53flash_bridge, "_module_uses_fsdp_v1", return_value=materialized),
     ):
         for index in order:
             mapping = mappings[index]
