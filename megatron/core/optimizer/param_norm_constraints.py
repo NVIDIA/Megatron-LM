@@ -456,6 +456,16 @@ def _bind_param_norm_constraint(
         raise NotImplementedError(
             f"Parameter norm layouts for grouped, N-D or expert weights are not implemented: {name}"
         )
+    # finalize_model_grads can keep weights with these markers equal across pipeline stages and
+    # virtual chunks. Setup does not compare the rules of such copies, and a marker does not say
+    # whether copies exist, so marked weights are rejected at any pipeline size.
+    if getattr(parameter, "pipeline_parallel", False) or getattr(
+        parameter, "flextron_router_pp_sync", False
+    ):
+        raise NotImplementedError(
+            "Parameter norm constraints on weights marked for pipeline-stage gradient sync "
+            f"(pipeline_parallel or flextron_router_pp_sync) are not implemented: {name}"
+        )
     if parameter.ndim < 2 or parameter.shape[1] == 0:
         raise ValueError(f"Parameter norm constraints need a 2-D weight with nonempty rows: {name}")
     if parameter.dtype not in (torch.float32, torch.float16, torch.bfloat16):
@@ -518,7 +528,9 @@ class ParamNormCheck:
     - each selected parameter has exactly one DistributedOptimizer owner;
     - for each optimizer and group, every expected peer reports the same ordered entries (an
       empty report is data), and no stub peer skips a reduction that an active peer schedules;
-    - per embedding group, the trainable shared-embedding copies have the same rules.
+    - per embedding group, the trainable shared-embedding copies have the same rules. Setup
+      cannot match a rank's tied copies to copies on other ranks, so they must all share one
+      rule or all be unselected.
 
     Tied copies use the model's ``embd_group`` or the optimizer's ``pg_collection.embd``.
     When both identify a group, their member ranks must agree. An active tied group must lie
@@ -689,20 +701,33 @@ class ParamNormCheck:
         return tables
 
     def _tied_report(self, constraints):
-        """Return the embedding group and the rule of each trainable tied copy, or None.
+        """Return the embedding group and one rule per trainable tied copy in it, or None.
 
-        A copy the recipe skips reports None. A frozen copy, such as a distillation teacher's,
-        is not updated and is left out. A copy with a rule needs a known embedding group.
+        Setup cannot match this rank's copies to copies on other ranks, so every trainable tied
+        copy here needs the same rule, or none if the recipe skips them all. A frozen copy, such
+        as a distillation teacher's, is not updated and is left out. A copy with a rule needs a
+        known embedding group.
         """
         constrained = {c.parameter: c for c in constraints}
-        copies = dict.fromkeys(
-            param
-            for chunk in self.model_chunks
-            for param in chunk.parameters()
-            if param.requires_grad and getattr(param, "shared_embedding", False)
-        )
+        copies = {}  # Each trainable tied copy, named as recipe declarations are named.
+        for index, chunk in enumerate(self.model_chunks):
+            prefix = f"chunk{index}." if len(self.model_chunks) > 1 else ""
+            for name, param in chunk.named_parameters():
+                if param.requires_grad and getattr(param, "shared_embedding", False):
+                    copies.setdefault(param, prefix + name)
         if not copies:
             return None
+        rules = [constrained[p].validation_key() if p in constrained else None for p in copies]
+        if any(rule != rules[0] for rule in rules):
+            listed = "; ".join(
+                f"{name}: {'unselected' if rule is None else rule}"
+                for name, rule in zip(copies.values(), rules)
+            )
+            raise ValueError(
+                "Trainable tied copies on one rank must share one norm rule or all be "
+                "unselected, because setup cannot match them to copies on other ranks; "
+                f"here they do not ({listed})"
+            )
         model_groups = _model_embedding_groups(self.model_chunks, copies)
         embd = self.pg_collection.embd
         groups = set(model_groups.values())
@@ -725,8 +750,8 @@ class ParamNormCheck:
             )
         if not memberships:
             return None
-        rules = [constrained[p].validation_key() if p in constrained else None for p in copies]
-        return memberships.pop(), sorted(rules, key=repr)
+        # One entry per copy in the group, so peers also compare how many copies they train.
+        return memberships.pop(), [rules[0]] * len(copies)
 
 
 def _model_embedding_groups(model_chunks, copies):

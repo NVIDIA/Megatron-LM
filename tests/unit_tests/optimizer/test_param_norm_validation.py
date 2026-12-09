@@ -729,6 +729,119 @@ def test_tied_copies_agree_per_embedding_group(groups, tp_dp_groups, case, sourc
     torch.testing.assert_close(student, torch.tensor([[0.6, 0.8]]) * 2 * threshold)
 
 
+class _FloorsInOrder(norm_binding.ParamNormRecipe):
+    """Floor a chunk's parameters at these thresholds in order; None leaves one unselected."""
+
+    def __init__(self, *thresholds: float | None) -> None:
+        self.thresholds = thresholds
+
+    def __call__(self, chunk: torch.nn.Module) -> list[norm_binding.ParamNormConstraint]:
+        return [
+            norm_binding.ParamNormConstraint.rows(param, norm_binding.EmbeddingMinNorm(threshold))
+            for param, threshold in zip(chunk.parameters(), self.thresholds, strict=True)
+            if threshold is not None
+        ]
+
+
+def _two_tied_tables(stage: str) -> torch.nn.Module:
+    """Two trainable tied tables, named by their pipeline endpoint as stages name them."""
+    return _chunk(
+        [(f"{stage}_{index}", _marked([[0.3, 0.4]], shared_embedding=True)) for index in range(2)]
+    )
+
+
+@pytest.mark.parametrize(
+    "rank0,others",
+    [((1.0, 2.0), (2.0, 1.0)), ((1.0, None), (None, 1.0))],
+    ids=["swapped-floors", "floor-swapped-with-none"],
+)
+def test_tied_copies_on_one_rank_need_one_rule(
+    groups, rank0: tuple[float | None, ...], others: tuple[float | None, ...]
+) -> None:
+    """Peers cannot pair a rank's tied copies with their own, so swapped rules must fail."""
+    peers, local = groups
+    first = peers.rank() == 0
+    with pytest.raises(ValueError, match="on rank 0: Trainable tied copies on one rank must"):
+        _setup(
+            _two_tied_tables("input" if first else "output"),
+            dp=local,
+            peers=peers,
+            threshold=None,
+            recipe=_FloorsInOrder(*(rank0 if first else others)),
+            pg=ProcessGroupCollection(embd=peers),
+        )
+
+
+def test_flag_tied_copies_on_one_rank_need_one_rule(groups) -> None:
+    """The flag may not floor one tied copy and skip another, even in the same order everywhere.
+
+    Each copy sits in its own model chunk, as with virtual pipeline stages, so the check must
+    span a rank's chunks.
+    """
+    peers, local = groups
+    tables = _two_tied_tables("input" if peers.rank() == 0 else "output").named_parameters()
+    chunks = [_chunk([table]) for table in tables]
+    next(chunks[1].parameters()).is_word_embedding_parameter = False
+    config = OptimizerConfig(use_distributed_optimizer=True, embedding_min_norm=1.0)
+    check = ParamNormCheck(chunks, config, ProcessGroupCollection(embd=peers), peers)
+    for chunk in chunks:  # One optimizer per chunk, as the overlap split builds them.
+        _get_param_groups([chunk], config, {}, peers, check)
+        optimizer = _optimizer(chunk, config, local)
+        optimizer._configure_param_norm_constraints(check)
+        check.record_distributed_optimizer(optimizer._param_norm_plan, local, stub=False)
+    with pytest.raises(ValueError, match="on rank 0: Trainable tied copies on one rank must"):
+        check.validate()
+
+
+def test_tied_copy_outside_the_model_group_needs_the_rule(groups) -> None:
+    """Without pg_collection.embd, a tied copy that no module groups must still share the rule."""
+    peers, local = groups
+    model = _chunk([("grouped", _marked([[0.3, 0.4]], shared_embedding=True))])
+    model.embd_group = peers
+    chunk = _chunk([("ungrouped", _marked([[0.3, 0.4]], shared_embedding=True))])
+    chunk.module = model
+    with pytest.raises(ValueError, match="on rank 0: Trainable tied copies on one rank must"):
+        _setup(chunk, dp=local, peers=peers, threshold=None, recipe=_FloorsInOrder(None, 1.0))
+
+
+def test_tied_copy_counts_must_agree_across_endpoints(groups) -> None:
+    """Endpoints that train different numbers of tied copies fail, even with one shared rule."""
+    peers, local = groups
+    first = peers.rank() == 0
+    chunk = _two_tied_tables("input" if first else "output")
+    list(chunk.parameters())[1].requires_grad_(first)
+    with pytest.raises(ValueError, match="differ in tied group"):
+        _setup(chunk, dp=local, peers=peers, pg=ProcessGroupCollection(embd=peers))
+
+
+@pytest.mark.parametrize(
+    "threshold,recipe,row",
+    [
+        (1.0, None, [1.2, 1.6]),
+        (None, _FloorsInOrder(1.0, 1.0), [1.2, 1.6]),
+        (None, _FloorsInOrder(None, None), [0.3, 0.4]),
+    ],
+    ids=["floor", "recipe", "recipe-skips-both"],
+)
+def test_tied_copies_on_one_rank_with_one_rule_stay_equal(
+    groups, threshold: float | None, recipe: norm_binding.ParamNormRecipe | None, row: list[float]
+) -> None:
+    """Every endpoint floors both tied tables alike, or skips both, however peers pair them."""
+    peers, local = groups
+    chunk = _two_tied_tables("input" if peers.rank() == 0 else "output")
+    optimizer = _setup(
+        chunk,
+        dp=local,
+        peers=peers,
+        threshold=threshold,
+        recipe=recipe,
+        pg=ProcessGroupCollection(embd=peers),
+    )
+    DistributedOptimizer._post_optimizer_step(optimizer)
+    for table in chunk.parameters():
+        torch.testing.assert_close(table, torch.tensor([row]))
+
+
 @pytest.mark.parametrize("conflict", [False, True], ids=["singleton-model", "cross-rank-model"])
 def test_singleton_optimizer_embedding_group(groups, conflict):
     """A singleton optimizer group is valid only when it agrees with the model's tie."""
