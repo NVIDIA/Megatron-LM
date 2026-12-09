@@ -275,6 +275,8 @@ def test_shared_weight_declarations_must_agree_on_vector_axis(output_axis):
     [
         ((2, 2, 2), {}, None, NotImplementedError, "N-D"),
         ((2, 2), dict(allreduce=False), None, NotImplementedError, "expert"),
+        ((2, 2), dict(pipeline_parallel=True), None, NotImplementedError, "pipeline"),
+        ((2, 2), dict(flextron_router_pp_sync=True), None, NotImplementedError, "pipeline"),
         ((2, 2), dict(grouped=True), None, NotImplementedError, "grouped"),
         ((2,), {}, None, ValueError, "2-D weight"),
         ((2, 0), {}, None, ValueError, "nonempty rows"),
@@ -283,7 +285,19 @@ def test_shared_weight_declarations_must_agree_on_vector_axis(output_axis):
         ((2, 2), dict(is_gtp_weight_remat=True), None, ValueError, "Missing gtp_remat group"),
         ((2, 2), {}, (1, 5), ValueError, "outside"),
     ],
-    ids=["3-d", "expert", "grouped", "1-d", "zero-width", "tp-dim", "no-tp-dim", "no-gtp", "range"],
+    ids=[
+        "3-d",
+        "expert",
+        "pp-replica",
+        "flextron-router",
+        "grouped",
+        "1-d",
+        "zero-width",
+        "tp-dim",
+        "no-tp-dim",
+        "no-gtp",
+        "range",
+    ],
 )
 def test_binder_rejects_unimplemented_layouts_and_invalid_inputs(
     shape, attrs, local_range, error, match, monkeypatch

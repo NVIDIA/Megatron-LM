@@ -1399,6 +1399,11 @@ def get_megatron_optimizer(
             or omit it everywhere. The factory evaluates it once per local chunk. Selected weights
             must belong to a DistributedOptimizer. Unsupported modes reject an explicit recipe
             even when it selects nothing. The plan owns the counters for built-in rules.
+            All trainable tied embedding copies on one rank must share one rule or all be left
+            unselected. Weights marked ``pipeline_parallel`` or ``flextron_router_pp_sync``,
+            such as Flextron routers, are rejected at any pipeline size. Setup does not check
+            other weights that pipeline stages keep equal, such as position embeddings when
+            ``pg_collection.pos_embd`` spans stages; give each of their copies the same rule.
             This keyword and ``config.embedding_min_norm`` are mutually exclusive.
 
     Returns:
