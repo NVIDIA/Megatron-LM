@@ -464,12 +464,11 @@ class FsdpModule:
         context = self.context
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_BACKWARD)
         order = context.execution_order
-        lookahead = None
-        if context.is_recording_execution_order:
+        recording = context.is_recording_execution_order
+        if recording:
             order.append(event)
         else:
             order.expect(event)
-            lookahead = order
 
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
@@ -478,8 +477,8 @@ class FsdpModule:
             context.pre_backward()
 
         self.unshard(Phase.BACKWARD, wait=True)
-        if lookahead is not None:
-            self._prefetch_parameter_groups(lookahead, self._schedule_policy.backward_prefetch_size)
+        if not recording:
+            self._prefetch_parameter_groups(order, self._schedule_policy.backward_prefetch_size)
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
@@ -489,17 +488,17 @@ class FsdpModule:
         # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
         context.current_stream().wait_event(self._partial_grad_preallocated)
 
-        if lookahead is not None:
+        if not recording:
             # Allocate the next backward module's fused inputs before this module's
             # reduce-scatter. Gradient-pack hooks do not mark a new backward.
-            for next_event in lookahead.successors():
+            for next_event in order.successors():
                 phase = _weight_prefetch_phase(next_event.kind)
                 if phase is None:
                     continue
                 if phase is Phase.BACKWARD:
                     cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
                 break
-            lookahead.advance()
+            order.advance()
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
