@@ -13,7 +13,7 @@ import contextlib
 import pytest
 import torch
 
-from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.model import (
+from megatron.bridge.models.minimax.minimax_m3.modeling.model import (
     MiniMaxM3Vision3DRotaryEmbedding,
     MiniMaxM3VisionAttention,
 )
