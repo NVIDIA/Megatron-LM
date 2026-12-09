@@ -182,6 +182,33 @@ class TEFusedMoEOp(MegakernelBackend):
         mega_op.register_forward_pre_hook(experts._make_fused_impl_pre_forward_hook())
         return mega_op
 
+    def _routing_inputs(self, probs, routing_map, padding_mask):
+        """Accept compact router pairs, retaining the authoritative dense-map fallback."""
+        topk = self.config.moe_router_topk
+        if routing_map.dtype in (torch.int32, torch.int64) and routing_map.shape[-1] == topk:
+            if probs.shape != routing_map.shape:
+                raise ValueError(
+                    "Compact routing probabilities and indices must have the same shape"
+                )
+            indices = routing_map.reshape(-1, topk).contiguous()
+            weights = probs.reshape(-1, topk).float().contiguous()
+            if padding_mask is not None:
+                if padding_mask.ndim != 2 or padding_mask.numel() != indices.shape[0]:
+                    raise ValueError("padding_mask must be [batch, seq] with one entry per token")
+                if padding_mask.device != weights.device:
+                    raise ValueError("padding_mask must be on the probs device")
+                # Hidden states/router rows are sequence-first; the layer mask is batch-first.
+                mask = padding_mask.transpose(0, 1).reshape(-1, 1).bool()
+                indices = indices.masked_fill(mask, -1)
+                weights = weights.masked_fill(mask, 0)
+            return weights, indices
+        return routing_map_to_indices(
+            probs.reshape(-1, self.config.num_moe_experts).contiguous(),
+            routing_map.reshape(-1, self.config.num_moe_experts).contiguous(),
+            topk,
+            padding_mask,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -215,12 +242,7 @@ class TEFusedMoEOp(MegakernelBackend):
             combine_bwd_quant_recipe=config.combine_bwd_quant_recipe,
         )
         mega_op = self._get_megamoe_op(buffer)
-        weights, indices = routing_map_to_indices(
-            probs.reshape(-1, self.config.num_moe_experts).contiguous(),
-            routing_map.reshape(-1, self.config.num_moe_experts).contiguous(),
-            config.top_k,
-            padding_mask,
-        )
+        weights, indices = self._routing_inputs(probs, routing_map, padding_mask)
         experts, shared_experts = self._native_experts
         fc1_recipe = _get_fp8_autocast_recipe_for_quant_params(
             experts.linear_fc1.te_quant_params, experts.linear_fc1.training
