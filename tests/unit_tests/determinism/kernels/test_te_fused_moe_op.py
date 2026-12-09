@@ -13,7 +13,8 @@ from tests.unit_tests.transformer.moe.test_te_fused_moe_op import te_config
 
 
 @pytest.mark.launch_on_gb200
-def test_te_fused_moe_op_replay():
+@pytest.mark.parametrize("compact_routes", [False, True])
+def test_te_fused_moe_op_replay(compact_routes):
     """Compare output, input, router, and expert gradients byte-for-byte across replays."""
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
@@ -33,7 +34,11 @@ def test_te_fused_moe_op_replay():
     Utils.initialize_model_parallel(expert_model_parallel_size=2)
     try:
         model_parallel_cuda_manual_seed(1234)
-        config = te_config(deterministic_mode=True, moe_expert_rank_capacity_factor=8.0)
+        config = te_config(
+            deterministic_mode=True,
+            moe_expert_rank_capacity_factor=8.0,
+            moe_router_fusion=compact_routes,
+        )
         groups = ProcessGroupCollection.use_mpu_process_groups()
         submodules = get_submodules(
             get_gpt_layer_with_transformer_engine_submodules(
