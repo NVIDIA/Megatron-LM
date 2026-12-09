@@ -292,14 +292,24 @@ class FsdpModule:
         recording = context.is_recording_execution_order
 
         def should_prefetch() -> bool:
-            # Evaluation needs a forward-only trace.
-            if recording or not module.training:
+            """Whether this call can prefetch using the established training trace."""
+            if recording:
                 return False
-            # Registration order does not include checkpoint recomputation.
-            return not is_recomputing or context.prefetch_order is PrefetchOrder.RECORDED
+            # Evaluation usually runs forward only, so it needs a different execution
+            # order from the training trace, which includes backward events.
+            # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
+            # TODO: Use a separate forward-only execution order to restore that overlap.
+            if not module.training:
+                return False
+            if context.prefetch_order is PrefetchOrder.RECORDED:
+                return True
+            # A REGISTRATION order has no recomputation events.
+            return not is_recomputing
 
         prefetch = should_prefetch()
         if recording:
+            # The first iteration is training. Include recomputation so replay
+            # prefetches its forward weight planes.
             order.append(event)
         elif prefetch:
             order.expect(event)
