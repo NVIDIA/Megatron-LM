@@ -741,9 +741,7 @@ class InferenceConfig:
     keeps no draft distributions. "probabilistic" samples the draft from the request's filtered
     draft distribution q (temperature / top-k / top-p) and, under `mtp_verification='rejection'`,
     keeps q for verification (num_mtp_depths x max_requests x vocab fp32), raising acceptance to
-    sum_x min(p, q). Greedy (top_k=1) requests draft the argmax either way. "probabilistic" with
-    rejection verification is not yet supported with disaggregated inference (see
-    `validate_mtp_disaggregation`)."""
+    sum_x min(p, q). Greedy (top_k=1) requests draft the argmax either way."""
 
     enable_prefix_caching: bool = False
     """Whether to enable prefix caching for KV cache block sharing."""
@@ -970,32 +968,6 @@ class InferenceConfig:
     inference_shortcut_moe_overlap: bool = False
     """Overlap routed Shortcut MoE work with the ordinary predecessor forward."""
 
-    def validate_mtp_disaggregation(self) -> None:
-        """Reject probabilistic-draft rejection verification under disaggregated serving.
-
-        Verifying a probabilistic draft by rejection sampling needs the draft distributions q it
-        was sampled from. A disaggregated decode engine does not yet receive q with a prefill
-        handoff, so the imported request's first drafts could only be verified by exact match,
-        a silent drop in acceptance. Until the disaggregated MTP draft-distribution handoff
-        lands, this combination is an error. Called again once the engine has its
-        `disaggregation_role`, since that may be set after construction.
-        """
-        disaggregated = (
-            self.disaggregation_shards is not None or self.disaggregation_role is not None
-        )
-        if (
-            disaggregated
-            and self.num_speculative_tokens > 0
-            and self.mtp_verification == "rejection"
-            and self.mtp_draft_sample_method == "probabilistic"
-        ):
-            raise ValueError(
-                "mtp_verification='rejection' with mtp_draft_sample_method='probabilistic' is "
-                "not yet supported with disaggregated inference: it requires the disaggregated "
-                "MTP draft-distribution handoff, which is not implemented yet. Use "
-                "mtp_draft_sample_method='greedy' or mtp_verification='exact_match'."
-            )
-
     def validate_shortcut_moe_model(self, model_config) -> None:
         """Validate model compatibility before engine setup and CUDA graph capture."""
         if not self.inference_shortcut_moe_overlap:
@@ -1124,8 +1096,6 @@ class InferenceConfig:
                 f"Unsupported mtp_draft_sample_method {self.mtp_draft_sample_method!r}. "
                 "Supported values: greedy, probabilistic."
             )
-
-        self.validate_mtp_disaggregation()
 
         if self.sampling_backend == 'flashinfer':
             try:
