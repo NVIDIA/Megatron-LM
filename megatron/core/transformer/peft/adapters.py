@@ -170,6 +170,8 @@ class ParallelLinearAdapter(nn.Module):
             pg_collection, required_pgs=["ep", "expt_tp", "expt_dp"] if is_expert else ["tp"]
         )
         self.tp_group = self.pg_collection.expt_tp if is_expert else self.pg_collection.tp
+        if is_expert and get_pg_size(self.tp_group) > 1:
+            raise NotImplementedError("Expert LoRA requires expert tensor parallel size 1")
         self.ep_group = getattr(self.pg_collection, "ep", None)
         self.expert_dp_group = getattr(self.pg_collection, "expt_dp", None)
         _sequence_parallel = model_parallel_config.sequence_parallel

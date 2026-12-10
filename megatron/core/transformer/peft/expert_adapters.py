@@ -461,14 +461,16 @@ class GroupedExpertLinearAdapter(nn.Module):
         output_features = self.linear_out.weight.shape[1]
         if self.input_is_parallel:
             output_features *= expert_tp_size
-        if x.shape[0] == 0:
+        fp8_enabled = self._is_te_fp8_enabled()
+        use_te_fp8 = fp8_enabled and self._can_use_te_grouped_linear_fp8(x)
+        # Empty ranks must still run both TE projections: their delayed-scaling
+        # metadata participates in the same amax reductions as nonempty peers.
+        if x.shape[0] == 0 and not use_te_fp8:
             linear_in_weight = self.linear_in()
             linear_out_weight = self.linear_out()
             grad_anchor = linear_in_weight.reshape(-1)[0] + linear_out_weight.reshape(-1)[0]
             return (x.new_empty((0, output_features)) + grad_anchor * 0.0) * (self.alpha / self.dim)
 
-        fp8_enabled = self._is_te_fp8_enabled()
-        use_te_fp8 = fp8_enabled and self._can_use_te_grouped_linear_fp8(x)
         use_grouped_mm = not fp8_enabled and self._can_use_grouped_mm(x)
         if not use_te_fp8 and not use_grouped_mm:
             return self._forward_per_expert(
@@ -499,9 +501,12 @@ class GroupedExpertLinearAdapter(nn.Module):
             padded_splits.append(expert_input.shape[0])
             pad_lengths.append(pad_len)
 
-        grouped_input = (
-            grouped_inputs[0] if len(grouped_inputs) == 1 else torch.cat(grouped_inputs, dim=0)
-        )
+        if not grouped_inputs:
+            grouped_input = x
+        else:
+            grouped_input = (
+                grouped_inputs[0] if len(grouped_inputs) == 1 else torch.cat(grouped_inputs, dim=0)
+            )
         if self.config.cpu_offloading and self.config.cpu_offloading_activations:
             grouped_input.activation_offloading = True
 

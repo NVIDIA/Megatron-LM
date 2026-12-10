@@ -322,6 +322,11 @@ class TEFusedLoRALinear(LoRALinear):
             or args
             or kwargs
             or x.dtype != self.adapter.linear_in.weight.dtype
+            # Rebuilding the base projection as TE ops would bypass these
+            # contracts. Keep its ordinary forward for deferred bias/precision.
+            or getattr(self.to_wrap, "skip_bias_add", False)
+            or getattr(self.to_wrap, "return_bias", False)
+            or getattr(self.to_wrap, "te_quant_params", None) is not None
         ):
             return super().forward(x, *args, **kwargs)
 

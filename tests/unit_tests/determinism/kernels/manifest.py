@@ -120,7 +120,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(K + "test_peft_backends.py",),
         kind="dispatch",
-        notes="Public TE FP8, BF16 grouped GEMM and TE operation-fused LoRA forward/backward.",
+        notes="TE FP8, grouped GEMM, fused LoRA, TP2 input regather and row A2A forward/backward.",
     ),
     KernelEntry(
         name="peft_shared_outer",

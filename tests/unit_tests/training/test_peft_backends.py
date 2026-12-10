@@ -6,10 +6,16 @@ import pytest
 import torch
 from torch import nn
 
-from megatron.core.extensions.transformer_engine import TELinear
+from megatron.core.extensions.transformer_engine import (
+    TELinear,
+    TEQuantizationParams,
+    TEQuantizationRecipe,
+)
+from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.transformer.peft.adapters import ParallelLinearAdapter
 from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
 from megatron.core.transformer.peft.fused_lora import TEFusedLoRALinear, TEFusedLoRAMergeLinear
 from megatron.core.transformer.peft.lora import LoRALinear
@@ -32,7 +38,7 @@ def groups():
         Utils.destroy_model_parallel()
 
 
-def make_fused_layer(groups, merge_only=False, dtype=torch.bfloat16):
+def make_fused_layer(groups, merge_only=False, dtype=torch.bfloat16, deferred_bias=False):
     config = TransformerConfig(
         num_layers=1,
         hidden_size=64,
@@ -47,9 +53,9 @@ def make_fused_layer(groups, merge_only=False, dtype=torch.bfloat16):
         64,
         config=config,
         parallel_mode="duplicated",
-        bias=False,
+        bias=deferred_bias,
         init_method=config.init_method,
-        skip_bias_add=False,
+        skip_bias_add=deferred_bias,
         skip_weight_param_allocation=False,
         tp_group=None,
     )
@@ -69,6 +75,126 @@ def make_fused_layer(groups, merge_only=False, dtype=torch.bfloat16):
     if merge_only:
         layer = TEFusedLoRAMergeLinear(layer.to_wrap, layer.adapter, pg_collection=groups)
     return layer
+
+
+def test_fused_lora_preserves_deferred_bias_for_gelu(groups):
+    layer = make_fused_layer(groups, deferred_bias=True)
+    with torch.no_grad():
+        layer.to_wrap.bias.fill_(0.25)
+    reference = LoRALinear(layer.to_wrap, layer.adapter, pg_collection=groups)
+    x = torch.randn(16, 1, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    actual, bias = layer(x)
+    expected, expected_bias = reference(x)
+    assert bias is not None
+    torch.testing.assert_close(bias, expected_bias, rtol=0, atol=0)
+    actual = bias_gelu_impl(actual, bias)
+    expected = bias_gelu_impl(expected, expected_bias)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual.sum().backward()
+    assert torch.isfinite(x.grad).all()
+
+
+def test_fused_lora_preserves_bf16_override_inside_fp8(groups):
+    import transformer_engine.pytorch as te
+    from transformer_engine.common.recipe import Float8CurrentScaling
+
+    layer = make_fused_layer(groups)
+    layer.to_wrap.te_quant_params = TEQuantizationParams(
+        training_recipe=TEQuantizationRecipe(), evaluation_recipe=None
+    )
+    reference = LoRALinear(layer.to_wrap, layer.adapter, pg_collection=groups)
+    x = torch.randn(16, 1, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with te.fp8_autocast(enabled=True, fp8_recipe=Float8CurrentScaling()):
+        expected = reference(x)[0]
+        actual = layer(x)[0]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual.sum().backward()
+    assert torch.isfinite(x.grad).all()
+
+
+def test_shared_expert_lora_rejects_etp_greater_than_one():
+    if Utils.world_size < 2:
+        pytest.skip("Requires two tensor-parallel ranks")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2, expert_tensor_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=32,
+            num_attention_heads=4,
+            tensor_model_parallel_size=2,
+            expert_tensor_parallel_size=2,
+        )
+        with pytest.raises(NotImplementedError, match="expert tensor parallel size 1"):
+            ParallelLinearAdapter(
+                32,
+                32,
+                16,
+                base_linear_name="mlp.experts.linear_fc2",
+                is_expert=True,
+                input_is_parallel=True,
+                model_parallel_config=config,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_delayed_fp8_expert_with_initially_empty_rank():
+    """Empty EP ranks join the same forward/backward amax reductions from step one."""
+    import transformer_engine.pytorch as te
+    from transformer_engine.common.recipe import DelayedScaling
+
+    if Utils.world_size < 2:
+        pytest.skip("Requires two expert-parallel ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2, expert_tensor_parallel_size=1)
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=32,
+            num_attention_heads=4,
+            expert_model_parallel_size=2,
+            expert_tensor_parallel_size=1,
+            num_moe_experts=4,
+        )
+        adapter = GroupedExpertLinearAdapter(
+            32,
+            64,
+            32,
+            num_local_experts=2,
+            base_linear_name="mlp.experts.linear_fc1",
+            activation="identity",
+            row_init_method="normal",
+            model_parallel_config=config,
+            params_device=torch.device("cuda"),
+            params_dtype=torch.bfloat16,
+            pg_collection=groups,
+        )
+        # Dense projections register FP8 state even on ranks with no routed tokens.
+        base = te.Linear(32, 32, bias=False, params_dtype=torch.bfloat16, device="cuda")
+        for step in range(2):
+            # Swap the empty rank on the next microbatch to exercise initialized history too.
+            empty = groups.ep.rank() == step
+            splits = [0, 0] if empty else [16, 16]
+            x = torch.randn(
+                sum(splits), 32, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            )
+            with te.fp8_autocast(enabled=True, fp8_recipe=DelayedScaling(), fp8_group=groups.ep):
+                base_out = base(torch.ones(16, 32, device="cuda", dtype=torch.bfloat16))
+                out = adapter(x, splits)
+            assert out.shape == (sum(splits), 64)
+            assert torch.isfinite(out).all()
+            (out.sum() + base_out.sum()).backward()
+            for parameter in adapter.parameters():
+                assert parameter.grad is not None
+                assert torch.isfinite(parameter.grad).all()
+                if empty:
+                    assert torch.count_nonzero(parameter.grad) == 0
+            adapter.zero_grad(set_to_none=True)
+            base.zero_grad(set_to_none=True)
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("merge_only", [False, True], ids=["dense", "shared_expert"])

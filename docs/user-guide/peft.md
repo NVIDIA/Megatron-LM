@@ -41,7 +41,7 @@ example, if your factory is `lora_recipe()` in `my_recipes.py`, run from the
 repository root with that module on your Python path:
 
 ```bash
-python -m torch.distributed.run --nproc_per_node=2 scripts/run_recipe.py \
+python -m torch.distributed.run --nproc_per_node=2 examples/bridge/recipes/run_recipe.py \
     --recipe my_recipes:lora_recipe
 ```
 
@@ -115,8 +115,8 @@ require a dense gated MLP.
 
 For grouped expert MLP layers, `share_expert_adapters=True` shares an adapter
 across local experts on each expert-parallel rank. Set it to `False` to create
-separate adapters for each local expert; this requires expert tensor parallelism
-of one.
+separate adapters for each local expert. All expert adapters currently require
+expert tensor parallelism of one; expert parallelism greater than one is supported.
 
 To share only the outer projections, set `experts_shared_outer_loras=True`:
 
