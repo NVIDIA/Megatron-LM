@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Muon precision routing adapted from NVIDIA/Megatron-LM #7553 (BSD-3-Clause):
+# https://github.com/NVIDIA/Megatron-LM/commit/9dc9c555999dfa89d376d27e71a0f59f39a896a4
 
 """Megatron optimizer."""
 
@@ -596,7 +598,7 @@ class MegatronOptimizer(ABC):
 
     def _uses_decoupled_grad(self, param_list) -> bool:
         """Whether clip_grad_norm/count_zeros should read `.decoupled_grad` instead of `.grad`."""
-        if hasattr(param_list[0], "_mfsdp_parameter_group"):
+        if not param_list or hasattr(param_list[0], "_mfsdp_parameter_group"):
             # MFSDP v2 always reduces directly into `.grad`.
             return False
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
@@ -1881,7 +1883,19 @@ class ChainedOptimizer(MegatronOptimizer):
                     for model_chunk in optimizer.model_chunks:
                         if model_chunk not in self.model_chunks:
                             self.model_chunks.append(model_chunk)
-                assert self.config == getattr(optimizer, 'config', None)
+                child_config = getattr(optimizer, 'config', None)
+                if child_config != self.config:
+                    # Layer-wise Muon and its scalar Adam children differ only in precision.
+                    assert isinstance(self.config, OptimizerConfig)
+                    assert isinstance(child_config, OptimizerConfig)
+                    assert (
+                        self.config.use_precision_aware_optimizer
+                        != child_config.use_precision_aware_optimizer
+                    )
+                    assert (
+                        self.config.without_precision_aware_optimizer()
+                        == child_config.without_precision_aware_optimizer()
+                    )
             # If all optimizers are stub optimizers, the ChainedOptimizer is also a stub optimizer
             self.is_stub_optimizer = all(
                 getattr(optimizer, 'is_stub_optimizer', False) for optimizer in chained_optimizers
@@ -2316,7 +2330,11 @@ class ChainedOptimizer(MegatronOptimizer):
 
     @torch.no_grad()
     def count_zeros(self):
-        if self.grads_states_parallel_group_is_shared():
+        # Fusing the count requires both one process group and one gradient source.
+        if self.grads_states_parallel_group_is_shared() and all(
+            child.config.use_precision_aware_optimizer == self.config.use_precision_aware_optimizer
+            for child in self.chained_optimizers
+        ):
             params = []
             for optimizer in self.chained_optimizers:
                 params += optimizer.get_parameters()
@@ -2431,8 +2449,8 @@ class ChainedOptimizer(MegatronOptimizer):
             if len(parameters) == 0:
                 continue
 
-            # All members share this config (asserted in __init__).
-            use_decoupled_grad = self._uses_decoupled_grad(parameters)
+            # Each optimizer clips the gradient it will consume on its own update.
+            use_decoupled_grad = optimizer._uses_decoupled_grad(parameters)
             if optimizer.config.dsa_indexer_clip_grad is not None:
                 indexer_clip_grad = optimizer.config.dsa_indexer_clip_grad
                 indexer_params, non_indexer_params = optimizer.get_dsa_split_parameters()

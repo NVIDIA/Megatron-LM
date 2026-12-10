@@ -1368,7 +1368,8 @@ class TestLayerWiseChain:
         yield
         Utils.destroy_model_parallel()
 
-    def test_domain_optimizer_comes_last(self):
+    @pytest.mark.parametrize('precision_aware', [False, True], ids=['fp32_adam', 'bf16_adam'])
+    def test_domain_optimizer_comes_last(self, precision_aware):
         from megatron.training.training import wrap_model_chunks_with_ddp
 
         _require_ranks()
@@ -1390,6 +1391,10 @@ class TestLayerWiseChain:
                 bf16=True,
                 use_distributed_optimizer=False,
                 clip_grad=1.0,
+                log_num_zeros_in_grad=True,
+                use_precision_aware_optimizer=precision_aware,
+                exp_avg_dtype=torch.bfloat16 if precision_aware else torch.float32,
+                exp_avg_sq_dtype=torch.bfloat16 if precision_aware else torch.float32,
                 muon_tp_mode='duplicated',
                 use_layer_wise_distributed_optimizer=True,
             ),
@@ -1425,7 +1430,16 @@ class TestLayerWiseChain:
         table = model.module.table
         table_before = table.detach().clone()
         num_owned = _world_sum(_owned_numel(table_optimizer))
-        _train(model, optimizer, steps=1)
+        _train(model, optimizer, steps=2)
+        assert not children[0].config.use_precision_aware_optimizer
+        assert all(p.dtype == torch.float32 for p in children[0].get_parameters())
+        for child in (dense, expert, table_optimizer):
+            assert child.config.use_precision_aware_optimizer == precision_aware
+            states = list(child.optimizer.state.values())
+            assert _world_sum(len(states)) > 0
+            for state in states:
+                dtype = torch.bfloat16 if precision_aware else torch.float32
+                assert state['exp_avg'].dtype == state['exp_avg_sq'].dtype == dtype
         replicas_match = check_param_hashes_across_dp_replicas([model], cross_check=True)
 
         # Each element of the table is owned once over its replicas, which stay identical.
