@@ -171,7 +171,11 @@ def _tokenizer_identity_and_size() -> tuple[dict[str, Any], int]:
 
     tokenizer = get_tokenizer()
     inner = getattr(tokenizer, "_tokenizer", None)
-    for candidate in (getattr(inner, "tokenizer", None), inner):
+    for candidate in (
+        getattr(inner, "tokenizer", None),
+        getattr(inner, "_hf_tokenizer", None),  # SFTTokenizer, including the gigatoken path.
+        inner,
+    ):
         if (
             candidate is not None
             and hasattr(candidate, "get_vocab")
