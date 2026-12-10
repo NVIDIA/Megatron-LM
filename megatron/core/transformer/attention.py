@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -86,22 +87,15 @@ if not HAVE_FA3:
     except ImportError as e:
         pass
 
-# The FA4 version is tracked by the `flash-attn-4` distribution metadata,
-# not `flash_attn.__version__` (which reports the 2.x version) or
-# `flash_attn.cute.__version__` (which is 0.0.0), so we cannot use
-# `is_fa_min_version` here.
+# FA4 is its own flash-attn-4 distribution, installed into the flash_attn namespace;
+# family=4 reads its version (flash_attn.__version__ is FA2's).
 _MIN_FA4_VERSION = "4.0.0b20"
 flash_attn4_varlen_func = None
 try:
-    from importlib.metadata import PackageNotFoundError
-    from importlib.metadata import version as _get_dist_version
-
-    from packaging.version import Version as _Version
-
-    HAVE_FA4 = _Version(_get_dist_version("flash-attn-4")) >= _Version(_MIN_FA4_VERSION)
+    HAVE_FA4 = is_fa_min_version(_MIN_FA4_VERSION, family=4)
     if HAVE_FA4:
         from flash_attn.cute import flash_attn_varlen_func as flash_attn4_varlen_func
-except (ImportError, PackageNotFoundError):
+except ImportError:
     HAVE_FA4 = False
 
 try:
@@ -146,6 +140,20 @@ try:
 except ImportError:
     HAVE_FUSED_QKV_QKNORM_ROPE = False
     fused_qkv_qknorm_rope = None
+
+
+@functools.lru_cache(maxsize=None)
+def _fa4_can_split_kv(device_index: Optional[int]) -> bool:
+    """Whether FlashAttention-4 can split the KV sequence on a device.
+
+    FA4 splits KV only on SM100/SM110 (flash-attn-4 4.0.0b36, flash_attn/cute/interface.py). Its
+    Hopper forward asserts against split-KV, which dynamic inference requests past ~512 KV tokens,
+    or at any length under CUDA graphs. Cached per device, so the attention forward does not query
+    the device.
+    """
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(device_index)[0] in (10, 11)
 
 
 class LinearQkvInterface(Protocol):
@@ -298,6 +306,32 @@ class CrossAttentionSubmodules:
     linear_proj: LinearProjBuilder
 
 
+def resolve_absorbed_mla_decode_kernel(config: MLATransformerConfig) -> Tuple[Optional[str], str]:
+    """Return the kernel that runs absorbed MLA decode over the cached latents on this device, and
+    why none does when it returns None.
+
+    ``"flash_mla"`` is FlashMLA's dense decode. It exists only for SM90, where it takes DeepSeek's
+    latent shape (``kv_lora_rank`` 512 plus a 64-dim RoPE part); on any other device it raises at
+    its first call, and upstream FlashMLA has removed it. With None, the layer's decode steps
+    up-project the cached latents and run unabsorbed attention, like every other step.
+    """
+    if (config.kv_lora_rank, config.qk_pos_emb_head_dim) != (512, 64):
+        return None, (
+            "FlashMLA's dense decode takes kv_lora_rank 512 with a 64-dim RoPE part, not "
+            f"{config.kv_lora_rank} with {config.qk_pos_emb_head_dim}"
+        )
+    if not torch.cuda.is_available():
+        return None, "CUDA is not available"
+    major, minor = torch.cuda.get_device_capability()
+    if (major, minor) != (9, 0):
+        return None, (
+            f"FlashMLA's dense decode runs only on SM90, not on compute capability {major}.{minor}"
+        )
+    if not HAVE_FMLA:
+        return None, "flash_mla is not installed"
+    return "flash_mla", ""
+
+
 class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
     """Attention layer abstract class.
 
@@ -333,6 +367,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         self.attention_type = attention_type
         self.batch_invariant_mode = config.batch_invariant_mode
         self.flash_attention_version = config.flash_attention_version
+        if torch.cuda.is_available() and not config.use_cpu_initialization:
+            # Read the device for FlashAttention-4's num_splits here, off the forward path. A layer
+            # built under CPU initialization must not query the CUDA device; its first forward
+            # reads it instead.
+            _fa4_can_split_kv(torch.cuda.current_device())
 
         # Cache the YaRN concentration factor (a.k.a. attention factor / mscale),
         # which is a pure function of the config and is reused on every forward
@@ -797,11 +836,10 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 self.layer_number - pp_layer_offset, key, value
             )
 
-            if (
-                getattr(self.config, "cache_mla_latents", None)
-                and not inference_context.is_decode_only()
-            ):
-                # Doing unabsorbed MLA Attention with cached mla latents (prefill/mixed mode)
+            cache_mla_latents = getattr(self.config, "cache_mla_latents", None)
+            if cache_mla_latents and not self._absorbs_cached_latents(inference_context):
+                # Doing unabsorbed MLA Attention with cached mla latents (prefill/mixed mode, and
+                # every step in batch-invariant mode)
                 kv_cache, _, block_table = inference_context.key_value_cache(
                     self.layer_number - pp_layer_offset
                 )
@@ -1128,6 +1166,14 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         # Auto: prefer the newest available generation.
         return HAVE_FA4, (HAVE_FA3 and not HAVE_FA4)
 
+    def _fa4_num_splits(self, device: torch.device) -> int:
+        """``num_splits`` for FlashAttention-4: 0 lets its heuristic split the KV sequence.
+
+        Split-KV stays off (1) in batch-invariant mode, which needs a fixed reduction order,
+        and where FA4 cannot split KV.
+        """
+        return 0 if _fa4_can_split_kv(device.index) and not self.batch_invariant_mode else 1
+
     def flash_decode_and_prefill(
         self,
         q: Tensor,
@@ -1207,7 +1253,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     softmax_scale=softmax_scale,
                     causal=True,
                     window_size=window_size,
-                    num_splits=0 if not self.batch_invariant_mode else 1,
+                    num_splits=self._fa4_num_splits(q.device),
                     return_lse=need_lse,
                     **softcap_kwargs,
                 )
@@ -1355,7 +1401,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                         softmax_scale=softmax_scale,
                         causal=True,
                         window_size=window_size,
-                        num_splits=0 if not self.batch_invariant_mode else 1,
+                        num_splits=self._fa4_num_splits(q.device),
                         return_lse=need_lse,
                         **softcap_kwargs,
                     )

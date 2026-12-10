@@ -62,11 +62,7 @@ from megatron.core.utils import (
     resolve_gtp_pad_for_alignment,
     unwrap_model,
 )
-from megatron.training.argument_utils import (
-    _default_config_from_args,
-    checkpoint_config_from_args,
-    project_checkpoint_policy,
-)
+from megatron.training.argument_utils import checkpoint_config_from_args, project_checkpoint_policy
 from megatron.training.config import CheckpointConfig, PretrainConfigContainer, TokenizerConfig
 from megatron.training.global_vars import get_run_config, get_tokenizer, get_train_state
 from megatron.training.utils.checkpoint_utils import (
@@ -318,6 +314,7 @@ def check_checkpoint_args(
     args = get_args()
     use_dist_ckpt = (cfg.checkpoint.ckpt_format if ckpt_format is None else ckpt_format) != 'torch'
     skip_args = skip_args or set()
+    checkpoint_model = (checkpoint_config or {}).get('model') or {}
 
     def _compare(
         arg_name, old_arg_name=None, default=None, *, config_section=None, config_name=None
@@ -339,12 +336,21 @@ def check_checkpoint_args(
                 saved_config = (saved_config or {}).get(section) or {}
         else:
             saved_config = {}
-        if config_name in saved_config:
-            checkpoint_value = saved_config[config_name]
-        elif default is not None:
-            checkpoint_value = getattr(checkpoint_args, ckpt_arg_name, default)
-        else:
-            checkpoint_value = getattr(checkpoint_args, ckpt_arg_name)
+        checkpoint_value = saved_config.get(config_name, _MISSING_CONFIG_VALUE)
+        if checkpoint_value is _MISSING_CONFIG_VALUE and config_section == 'model.transformer':
+            # Older Bridge checkpoints store transformer fields directly under model.
+            checkpoint_value = _checkpoint_model_arg(checkpoint_model, config_name)
+        if checkpoint_value is _MISSING_CONFIG_VALUE:
+            if checkpoint_args is None and 'transformer' not in checkpoint_model:
+                # Legacy args-less conversion checkpoints were loaded without these checks.
+                # Compare available metadata, but do not invent values for missing fields.
+                return
+            if default is not None:
+                checkpoint_value = getattr(checkpoint_args, ckpt_arg_name, default)
+            elif checkpoint_args is None:
+                raise ValueError(f'Checkpoint is missing {config_section}.{config_name}')
+            else:
+                checkpoint_value = getattr(checkpoint_args, ckpt_arg_name)
         current_value = getattr(current_config, config_name)
         error_message = (
             '{} value from checkpoint ({}) is not equal to the input value ({}).'.format(
@@ -359,7 +365,11 @@ def check_checkpoint_args(
     _compare('gdp_num_householder', default=3, config_section='model.transformer')
     # Preserve the existing load policy: changing RoPE to YaRN is supported.
     # Exact position_embedding_type equality would introduce a new restriction.
-    _compare('add_position_embedding', default=True)
+    # This deprecated CLI boolean is not equivalent to position_embedding_type:
+    # --no-position-embedding is accepted with RoPE and does not turn RoPE off.
+    # Preserve the old CLI-to-CLI comparison, without inventing it for native configs.
+    if args is not None and checkpoint_args is not None:
+        _compare('add_position_embedding', default=True)
     if cfg.model.transformer.wide_residual is not None or hasattr(
         checkpoint_args, 'wide_residual_num_streams'
     ):
@@ -389,7 +399,11 @@ def check_checkpoint_args(
         _compare('tokenizer_type', config_section='tokenizer')
     if cfg.rng.data_parallel_random_init:
         _compare('data_parallel_random_init', config_section='rng')
-    if check_training_state and args.phase_transition_iterations:
+    if (
+        check_training_state
+        and isinstance(cfg, PretrainConfigContainer)
+        and cfg.train.phase_transition_iterations
+    ):
         _compare('global_batch_size', config_section='train')
     if get_checkpoint_version() < 3.0:
         _compare('tensor_model_parallel_size', old_arg_name='model_parallel_size', config_section='model.transformer')
@@ -905,14 +919,17 @@ def save_checkpoint(
     if tp_group is None and pp_group is None:
         tp_group = mpu.get_tensor_model_parallel_group()
         pp_group = mpu.get_pipeline_model_parallel_group()
-    rng_state = get_rng_state(
-        save_format,
-        tp_group,
-        pp_group,
-        dp_cp_group=dp_cp_group,
-        dp_group=dp_group,
-        key_prefix=rng_state_key_prefix,
-    )
+
+    rng_state = None
+    if checkpoint.save_rng:
+        rng_state = get_rng_state(
+            save_format,
+            tp_group,
+            pp_group,
+            dp_cp_group=dp_cp_group,
+            dp_group=dp_group,
+            key_prefix=rng_state_key_prefix,
+        )
 
     # Collect rerun state across all ranks
     rerun_state_machine = get_rerun_state_machine()
@@ -1024,8 +1041,9 @@ def save_checkpoint(
                 # Adapter-only checkpoint: keep only the adapter weights (plus router expert bias).
                 state_dict = apply_peft_adapter_filter_to_state_dict(state_dict, adapter_key_filter)
 
-        validate_glu_checkpoint_backend(args, ckpt_format=ckpt_format)
-        state_dict = prepare_glu_checkpoint_for_save(state_dict, args)
+        model_config = cfg.model.transformer if cfg.model is not None else args
+        validate_glu_checkpoint_backend(model_config, ckpt_format=ckpt_format)
+        state_dict = prepare_glu_checkpoint_for_save(state_dict, model_config)
         state_dict['num_floating_point_operations_so_far'] = num_floating_point_operations_so_far
         if ckpt_type == CheckpointType.GLOBAL and ckpt_format == 'torch_dist':
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
@@ -1236,7 +1254,7 @@ def save_checkpoint(
     maybe_save_dataloader_state(
         train_data_iterator,
         iteration,
-        getattr(args, 'dataloader_save', None),
+        getattr(getattr(getattr(cfg, 'data', None), 'dataloader', None), 'dataloader_save', None),
         tp_group=tp_group,
         pp_group=pp_group,
         dp_group=dp_gtp_remat_group,
@@ -1347,8 +1365,7 @@ def save_checkpoint(
                     and save_format == 'torch_dist'
                     and iteration > 0
                 ):
-                    config = _default_config_from_args(TokenizerConfig, args)
-                    save_tokenizer_assets(get_tokenizer(), config, checkpoint_name)
+                    save_tokenizer_assets(get_tokenizer(), cfg.tokenizer, checkpoint_name)
                 if cfg.logger.log_progress and checkpoint.async_save:
                     append_to_progress_log(
                         save_root, f'Saved async checkpoint\tIteration: {iteration}', barrier=False
@@ -1783,20 +1800,8 @@ def maybe_save_dataloader_state(
     state_file_rank = 0 if is_save_state_rank_independent else dp_rank
     if dp_rank == 0:
         print(f'saving dataloader checkpoint at iteration {iteration} to {dataloader_save_path}')
-    data_state_save_path = get_checkpoint_name(
-        dataloader_save_path,
-        iteration,
-        pipeline_parallel=(
-            get_pg_size(pp_group) > 1
-            if pp_group is not None
-            else mpu.get_pipeline_model_parallel_world_size() > 1
-        ),
-        # Dataloader state is sharded only by DP rank. Keep it in the canonical TP0/PP0 directory.
-        tensor_rank=0,
-        pipeline_rank=0,
-        expert_parallel=False,
-        expert_rank=0,
-        basename=f'train_dataloader_dprank{state_file_rank:03d}.pt',
+    data_state_save_path = _dataloader_state_file_name(
+        dataloader_save_path, iteration, pp_group, state_file_rank
     )
 
     data_parallel_group = dp_group if dp_group is not None else mpu.get_data_parallel_group()
@@ -1813,6 +1818,95 @@ def maybe_save_dataloader_state(
     dataloader_save_dict = {}
     dataloader_save_dict['dataloader_state_dict'] = train_dataloader_state_dict
     torch.save(dataloader_save_dict, data_state_save_path)
+
+
+def _dataloader_state_file_name(dataloader_path, iteration, pp_group, state_file_rank):
+    """Path of one data-parallel rank's dataloader state file, in the canonical TP0/PP0 directory."""
+    return get_checkpoint_name(
+        dataloader_path,
+        iteration,
+        pipeline_parallel=(
+            get_pg_size(pp_group) > 1
+            if pp_group is not None
+            else mpu.get_pipeline_model_parallel_world_size() > 1
+        ),
+        # Dataloader state is sharded only by DP rank. Keep it in the canonical TP0/PP0 directory.
+        tensor_rank=0,
+        pipeline_rank=0,
+        expert_parallel=False,
+        expert_rank=0,
+        basename=f'train_dataloader_dprank{state_file_rank:03d}.pt',
+    )
+
+
+def maybe_load_dataloader_state(
+    train_iterator,
+    iteration,
+    dataloader_load_path,
+    *,
+    pp_group=None,
+    dp_group=None,
+    strict=False,
+):
+    """Restores dataloader state written by `maybe_save_dataloader_state`, if there is any.
+
+    Mirrors the save side: reads `train_dataloader_dprank{rank}.pt` from the canonical TP0/PP0
+    directory of `iteration`, or `train_dataloader_dprank000.pt` if the dataloader declares
+    `is_save_state_rank_independent`. Must be called before the iterator is consumed.
+
+    Does nothing if there is no iterator, no path, or the iterable has no `restore_state`.
+    Missing or unreadable state is reported and training continues from the start of the
+    dataloader, unless `strict` is set, in which case it raises.
+
+    Args:
+        train_iterator (iterable): Train dataloader iterator.
+        iteration (int): Iteration the model checkpoint was loaded at.
+        dataloader_load_path (str): Root directory holding the dataloader state.
+        pp_group (ProcessGroup): Pipeline-parallel group, or MPU fallback when unset.
+        dp_group (ProcessGroup): Full data-distribution group (dp x gtp_remat), matching the
+            one used on save, or MPU fallback when unset.
+        strict (bool): Raise instead of continuing when state is missing or cannot be restored.
+    """
+    if train_iterator is None or not dataloader_load_path:
+        return
+    iterable = getattr(train_iterator, 'iterable', train_iterator)
+    if not hasattr(iterable, 'restore_state'):
+        if strict:
+            raise RuntimeError(
+                f'Could not find a restore_state for the train_iterator of type '
+                f'{type(train_iterator)}'
+            )
+        return
+
+    dp_rank = get_pg_rank(dp_group) if dp_group is not None else mpu.get_data_parallel_rank()
+    state_file_rank = (
+        0 if getattr(iterable, 'is_save_state_rank_independent', False) else dp_rank
+    )
+    state_path = _dataloader_state_file_name(
+        dataloader_load_path, iteration, pp_group, state_file_rank
+    )
+
+    if not os.path.exists(state_path):
+        message = f'Dataloader state {state_path} does not exist'
+        if strict:
+            raise FileNotFoundError(f'{message}; refusing to resume without dataloader state.')
+        if dp_rank == 0:
+            print_rank_0(f'{message}; continuing without restoring dataloader state.')
+        return
+
+    try:
+        state = torch.load(state_path, map_location='cpu', weights_only=False)
+        iterable.restore_state(state['dataloader_state_dict'])
+    except Exception as e:
+        if strict:
+            raise RuntimeError(f'Failed to restore dataloader state from {state_path}') from e
+        if dp_rank == 0:
+            print_rank_0(
+                f'Failed to restore dataloader state from {state_path}: {e}. '
+                'Continuing without restoring dataloader state.'
+            )
+        return
+    print_rank_0(f'restored dataloader state from {state_path}')
 
 
 def generate_state_dict(
@@ -1848,15 +1942,28 @@ def generate_state_dict(
     # Bridge) stay right when the live namespace and the run config disagree. The live namespace
     # is not written.
     state_dict = {}
-    state_dict['args'] = project_checkpoint_policy(
-        args, checkpoint, **{name: value for name, value in saved_policy.items() if value is not None}
-    )
-    # Preserve the resolved vocabulary for checkpoint-args readers without updating runtime args
-    # (#8401); the projection above is already a copy of the namespace.
-    padded_vocab_size = get_run_config().tokenizer.padded_vocab_size
-    if getattr(args, 'padded_vocab_size', None) != padded_vocab_size:
-        state_dict['args'].padded_vocab_size = padded_vocab_size
+    if args is not None:
+        state_dict['args'] = project_checkpoint_policy(
+            args, checkpoint,
+            **{name: value for name, value in saved_policy.items() if value is not None},
+        )
+        # CLI compatibility metadata is optional. Native runs save run_config instead.
+        state_dict['args'].padded_vocab_size = get_run_config().tokenizer.padded_vocab_size
     state_dict['checkpoint_version'] = 3.1
+    if ckpt_format == 'torch_dist':
+        cfg = get_run_config()
+        # Launch topology is runtime metadata, not user configuration. RNG/rerun
+        # restoration needs it even when the checkpoint has no CLI namespace.
+        # Other formats do not consume this metadata; adding it to their strict
+        # load templates would reject existing checkpoints that lack these keys.
+        state_dict['parallel_state'] = {
+            'world_size': safe_get_world_size(),
+            'data_parallel_size': (
+                cfg.get_data_parallel_size()
+                if isinstance(cfg, PretrainConfigContainer)
+                else mpu.get_data_parallel_world_size(with_gtp_remat=False)
+            ),
+        }
     if iteration is not None:
         state_dict['iteration'] = iteration
 
@@ -2240,7 +2347,7 @@ def _load_global_dist_base_checkpoint(
     if rank0:
         checkpoint_name = find_checkpoint_rank_0(load_dir, iteration, release)
         state_dict = dist_checkpointing.load_common_state_dict(
-            checkpoint_name, cache_metadata=args.ckpt_assume_constant_structure
+            checkpoint_name, cache_metadata=checkpoint.ckpt_assume_constant_structure
         )
         return state_dict, checkpoint_name, release, CheckpointType.GLOBAL
 
@@ -2687,6 +2794,11 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
     _set_arg('moe_aux_loss_coeff', force=True)
     _set_arg('moe_router_quantile_balancing_estimation_scope', force=True)
     _set_arg('moe_router_qb_num_bins', force=True)
+    # Checkpoints predating logit-space QB used score-space global-batch bias.
+    if not hasattr(checkpoint_args, "moe_router_qb_bias_space"):
+        checkpoint_args.moe_router_qb_bias_space = "score"
+    _set_arg("moe_router_qb_bias_space", force=True)
+    _set_arg("moe_router_qb_logit_initial_bound", force=True)
     _set_arg('moe_token_dispatcher_type', force=False)
     _set_arg('moe_router_pre_softmax', force=True)
     _set_arg('moe_grouped_gemm', force=True)
@@ -3093,8 +3205,10 @@ def load_checkpoint(
     gpt_compat_load_optim = gpt_compat_load_optim and not release and restore_training_state
 
     def validate_glu_layout(checkpoint_state, is_release):
+        model_config = cfg.model.transformer if cfg.model is not None else args
         validate_glu_checkpoint_backend(
-            args, ckpt_format=ckpt_format, skip_load_to_model_and_opt=skip_load_to_model_and_opt
+            model_config, ckpt_format=ckpt_format,
+            skip_load_to_model_and_opt=skip_load_to_model_and_opt
         )
         # Whether the checkpoint holds optimizer state follows its saved checkpoint section (the
         # saved arguments only without one), as the optimizer load template below does.
@@ -3110,7 +3224,10 @@ def load_checkpoint(
             and load_optim
             and holds_optimizer
         )
-        validate_glu_optimizer_layout(checkpoint_state, args, loading_optimizer=loading_optimizer)
+        validate_glu_optimizer_layout(
+            checkpoint_state, model_config, loading_optimizer=loading_optimizer,
+            checkpoint_config=checkpoint_config,
+        )
 
     if state_dict is not None:
         # Check common metadata before DCP can write into model/optimizer storage.
@@ -3134,12 +3251,18 @@ def load_checkpoint(
             cfg.model.transformer.pipeline_model_parallel_size,
         )
 
-        ckpt_world_size = getattr(ckpt_args, 'world_size', 0)
+        saved_parallel_state = state_dict.get('parallel_state') or {}
+        ckpt_world_size = saved_parallel_state.get(
+            'world_size', getattr(ckpt_args, 'world_size', 0)
+        )
         run_world_size = safe_get_world_size()
-        ckpt_dp = getattr(ckpt_args, 'data_parallel_size', 0)
+        ckpt_dp = saved_parallel_state.get(
+            'data_parallel_size', getattr(ckpt_args, 'data_parallel_size', 0)
+        )
         run_dp = (
             cfg.get_data_parallel_size()
-            if isinstance(cfg, PretrainConfigContainer) else args.data_parallel_size
+            if isinstance(cfg, PretrainConfigContainer)
+            else mpu.get_data_parallel_world_size(with_gtp_remat=False)
         )
         mismatch_msg = '(TP, PP) mismatch after resume ({} vs {} from checkpoint)'.format(
             run_tp_pp, ckpt_tp_pp
@@ -3369,12 +3492,13 @@ def load_checkpoint(
             'model': model_sd,
             'args': None,
             'iteration': 1,
-            'rng_state': get_rng_state(
-                load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
-            ),
             'checkpoint_version': None,
             'num_floating_point_operations_so_far': 0,
         }
+        if load_rng:
+            sharded_state_dict['rng_state'] = get_rng_state(
+                load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
+            )
         if restore_training_state:
             sharded_state_dict['optimizer'] = optimizer.state_dict(is_loading=True)
             sharded_state_dict['opt_param_scheduler'] = opt_param_scheduler.state_dict()
@@ -3500,7 +3624,9 @@ def load_checkpoint(
     if not checkpoint_config_read:
         checkpoint_config = _read_checkpoint_run_config(state_dict, checkpoint_name, ckpt_type)
     validate_glu_layout(state_dict, release)
-    state_dict = prepare_glu_checkpoint_for_load(state_dict, args)
+    state_dict = prepare_glu_checkpoint_for_load(
+        state_dict, cfg.model.transformer if cfg.model is not None else args
+    )
 
     # Set checkpoint version.
     set_checkpoint_version(state_dict.get('checkpoint_version', 0))
@@ -3551,8 +3677,8 @@ def load_checkpoint(
         num_floating_point_operations_so_far = state_dict.get('num_floating_point_operations_so_far', 0)
 
     # Check arguments.
-    if 'args' in state_dict and not finetune:
-        checkpoint_args = state_dict['args']
+    if ('args' in state_dict or checkpoint_config) and not finetune:
+        checkpoint_args = state_dict.get('args')
         # A GPT block is split into separate attention and MLP positions in
         # HybridModel, so num_layers intentionally differs even for an
         # architecture-preserving load. Keep every other resume-time argument
