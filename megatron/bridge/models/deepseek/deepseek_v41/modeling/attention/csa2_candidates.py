@@ -9,7 +9,6 @@ Selection is discrete; indexer supervision keeps the original projection graph.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -28,7 +27,6 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling.attention.thd_layout 
     CSA2THDCompressionLayout,
     CSA2THDLayout,
 )
-from megatron.core.env_flags import env_flag
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     fused_sparse_attention,
 )
@@ -49,48 +47,14 @@ except ImportError:
     HAVE_TRITON = False
 
 
-def _score_chunk_max_bytes() -> int:
-    """Parse MCORE_CSA2_CANDIDATE_CHUNK_MIB, a positive number of MiB (default 152)."""
-    value = os.environ.get("MCORE_CSA2_CANDIDATE_CHUNK_MIB")
-    if value is None:
-        return 152 * 1024 * 1024
-    try:
-        mib = int(value)
-    except ValueError:
-        mib = 0
-    if mib < 1:
-        raise ValueError(
-            f"Environment variable MCORE_CSA2_CANDIDATE_CHUNK_MIB={value!r} is not a positive "
-            "integer"
-        )
-    return mib * 1024 * 1024
-
-
-# Score tiles are transient, including on the candidate-source layer. The
-# unavoidable output is [queries, topk_blocks], never [queries, global keys].
-# MCORE_CSA2_CANDIDATE_CHUNK_MIB sets the per-chunk score budget (default 152 MiB; it was
-# 32 MiB). Rows are scored, ranked and blocked independently, so selections do not depend
-# on it. A dense-scorer launch has only rows * heads / 128 MMA tiles: at 64K keys, 32 MiB
-# chunks hold 128 rows, which occupy 64 (H64) or 32 (H32) SMs.
-_SCORE_CHUNK_MAX_BYTES = _score_chunk_max_bytes()
+# cuDNN's dense candidate scorer produces four-byte scores with a four-column alignment.
 _QUERY_CHUNK_SIZE = 2048
-# cuDNN's MXFP8 selection scorers (dense chunks here, compact Top-K in csa2_indexer) take H32
-# indexer heads natively, four query tokens per 128-row MMA tile. MCORE_CSA2_MXFP8_NATIVE_H32=0
-# restores the zero-padding to H64 (two tokens, each with 32 zero heads, per tile). The
-# quantized real heads, their tile products and the head-reduction order are the same on both
-# paths, and their scores and selections compare equal bit for bit.
-_MXFP8_NATIVE_H32 = env_flag("MCORE_CSA2_MXFP8_NATIVE_H32", True)
 
 
-def mxfp8_selection_heads(num_heads: int) -> int:
-    """Return the head count cuDNN MXFP8 selection scores: H32 natively or padded to H64."""
-    return 64 if num_heads == 32 and not _MXFP8_NATIVE_H32 else num_heads
-
-
-def score_workspace_rows(max_keys: int) -> int:
+def score_workspace_rows(max_keys: int, workspace_bytes: int) -> int:
     """Rows of cuDNN's four-float-aligned scores that fit the budget, at least one."""
     row_bytes = ((max(max_keys, 1) + 3) // 4 * 4) * 4
-    return max(1, _SCORE_CHUNK_MAX_BYTES // row_bytes)
+    return max(1, workspace_bytes // row_bytes)
 
 
 @dataclass(frozen=True)
@@ -385,7 +349,9 @@ def fused_candidate_blocks(
     fused_sparse_attention._ensure_dsa_namespace()
     cu_q, cu_k, max_q, score_max_k = inputs.packed_metadata
     causal_offsets = inputs.packed_causal_offsets
-    chunk_size = min(_QUERY_CHUNK_SIZE, score_workspace_rows(score_max_k))
+    chunk_size = min(
+        _QUERY_CHUNK_SIZE, score_workspace_rows(score_max_k, inputs.score_workspace_bytes)
+    )
     kernel_k = k
     precision_kwargs = dict(precision=precision)
     if precision == "mxfp8":
@@ -393,11 +359,10 @@ def fused_candidate_blocks(
         # these buffers would synchronize once for K and once per Q chunk.
         num_sequences = cu_q.numel() - 1
         chunk_rows = min(chunk_size, q.shape[0])
-        kernel_heads = mxfp8_selection_heads(num_heads)
-        q_scale_capacity = indexer_mxfp8_thd_scale_capacity(chunk_rows, num_sequences, kernel_heads)
+        q_scale_capacity = indexer_mxfp8_thd_scale_capacity(chunk_rows, num_sequences, num_heads)
         k_scale_capacity = indexer_mxfp8_thd_scale_capacity(k.shape[0], num_sequences, 1)
         q_scale = torch.empty(
-            indexer_mxfp8_thd_scale_shape(q_scale_capacity, kernel_heads, q.shape[-1]),
+            indexer_mxfp8_thd_scale_shape(q_scale_capacity, num_heads, q.shape[-1]),
             dtype=torch.float8_e8m0fnu,
             device=q.device,
         )
@@ -412,9 +377,6 @@ def fused_candidate_blocks(
         )
         precision_kwargs.update(k_scale=k_scale, cu_seqlens_k_scale_padded=k_scale_prefix)
         q_buffers = None
-        if kernel_heads != num_heads:
-            padded_q = q.new_zeros((chunk_rows, kernel_heads, q.shape[-1]))
-            padded_w = weights.new_zeros((chunk_rows, kernel_heads))
 
     for start in range(0, q.shape[0], chunk_size):
         end = min(start + chunk_size, q.shape[0])
@@ -423,12 +385,6 @@ def fused_candidate_blocks(
         kernel_q = q[start:end]
         kernel_w = scaled_weights[start:end]
         if precision == "mxfp8":
-            # MCORE_CSA2_MXFP8_NATIVE_H32=0 scores H32 as H64. Pad only this chunk;
-            # keep real H32 scaling and avoid doubling the projected Q storage.
-            if kernel_heads != num_heads:
-                padded_q[: end - start, :num_heads].copy_(kernel_q)
-                padded_w[: end - start, :num_heads].copy_(kernel_w)
-                kernel_q, kernel_w = padded_q[: end - start], padded_w[: end - start]
             # Only a shorter final chunk needs a different TE destination.
             # Scale storage also covers its changing packed-sequence boundaries.
             if q_buffers is None or not q_buffers.matches(kernel_q):

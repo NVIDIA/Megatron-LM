@@ -1116,7 +1116,6 @@ def test_packed_selection_matches_scoring_precision(monkeypatch, ratio, heads, c
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from megatron.bridge.models.deepseek.deepseek_v41.modeling.attention import csa2_candidates
     from megatron.bridge.models.deepseek.deepseek_v41.modeling.attention.csa2_candidates import (
         candidate_blocks_from_scores,
         fused_candidate_blocks,
@@ -1230,7 +1229,7 @@ def test_packed_selection_matches_scoring_precision(monkeypatch, ratio, heads, c
 
     # Force ordinary selection across tiles on this small pack and inspect the real score buffers.
     budget = 64 * 1024
-    monkeypatch.setattr(csa2_candidates, "_SCORE_CHUNK_MAX_BYTES", budget)
+    inputs = replace(inputs, score_workspace_bytes=budget)
     scorer = fused_sparse_attention._DSA.indexer_forward_wrapper
     tile_rows = []
 
@@ -1516,67 +1515,38 @@ def test_cp_compressor_rejects_empty_shard_and_short_halo(ratio):
         compressor(x[:0], thd_layout=empty, boundary_hidden=x[:4])
 
 
-def test_padding_row_list_capacity_and_degenerate_inputs(monkeypatch):
-    """The static padding-row list behind MCORE_CSA2_SPARSE_PAD_ZERO, on the host.
-
-    Unused entries rewrite the first valid row unchanged, an all-padding input rewrites row 0,
-    empty inputs are untouched, and more padding rows than MCORE_CSA2_PAD_ROW_CAPACITY trip
-    the (device-side under CUDA) assert.
-    """
+def test_padding_row_bound_and_dense_fallback():
+    """Sparse and dense masking handle NaN, signed zero, empty packs and large masks."""
     from megatron.core.transformer.experimental_attention_variant.csa_utils import thd_utils
 
-    def bits(tensor):
-        return tensor.view(torch.int32).tolist()
-
-    monkeypatch.setattr(thd_utils, "PAD_ROW_CAPACITY", 4)
     invalid = torch.tensor([True, False, False, True, True, False])
-    rows, keep = thd_utils.padding_rows(invalid)
-    assert rows.tolist() == [0, 3, 4, 1] and keep.tolist() == [False, False, False, True]
+    rows, keep = thd_utils.padding_rows(invalid, max_padding_rows=4)
     values = torch.tensor([[float("nan")], [1.0], [-2.0], [float("inf")], [-0.0], [5.0]])
     original = values.clone()
     saved = thd_utils.save_rows(values, rows)
-    assert thd_utils.zero_rows_(values, rows, keep) is values
-    assert bits(values) == bits(original.masked_fill(invalid[:, None], 0))
+    thd_utils.zero_rows_(values, rows, keep)
+    assert torch.equal(
+        values.view(torch.int32), original.masked_fill(invalid[:, None], 0).view(torch.int32)
+    )
     thd_utils.restore_rows_(values, rows, saved)
-    assert bits(values) == bits(original)
-
-    rows, keep = thd_utils.padding_rows(torch.ones(2, dtype=torch.bool))
-    assert rows.tolist() == [0, 1, 0, 0] and not keep.any()
-    rows, keep = thd_utils.padding_rows(torch.zeros(3, dtype=torch.bool))
-    assert rows.tolist() == [0] * 4 and keep.all()
-
+    assert torch.equal(values.view(torch.int32), original.view(torch.int32))
     empty = torch.empty(0, 3)
-    rows, keep = thd_utils.padding_rows(torch.zeros(0, dtype=torch.bool))
-    assert thd_utils.zero_rows_(empty, rows, keep) is empty
-    assert thd_utils.save_rows(empty, rows) is None
-    assert thd_utils.restore_rows_(empty, rows, None) is empty
+    assert thd_utils.zero_padding_rows_(invalid[:0], empty)[0] is empty
 
-    with pytest.raises(RuntimeError, match="MCORE_CSA2_PAD_ROW_CAPACITY"):
-        thd_utils.padding_rows(torch.ones(5, dtype=torch.bool))
-
-
-@pytest.mark.parametrize(
-    "value,expected", [(None, 512), ("64", 64), (" 8 ", 8), ("0", None), ("-3", None), ("x", None)]
-)
-def test_pad_row_capacity_parsing(monkeypatch, value, expected):
-    """MCORE_CSA2_PAD_ROW_CAPACITY takes a positive integer and names itself in errors."""
-    from megatron.core.transformer.experimental_attention_variant.csa_utils import thd_utils
-
-    if value is None:
-        monkeypatch.delenv("MCORE_CSA2_PAD_ROW_CAPACITY", raising=False)
-    else:
-        monkeypatch.setenv("MCORE_CSA2_PAD_ROW_CAPACITY", value)
-    if expected is None:
-        with pytest.raises(ValueError, match="MCORE_CSA2_PAD_ROW_CAPACITY"):
-            thd_utils._pad_row_capacity()
-    else:
-        assert thd_utils._pad_row_capacity() == expected
+    invalid = torch.arange(1024) % 3 != 0
+    assert thd_utils.padding_rows(invalid) is None
+    assert thd_utils.padding_rows(invalid, max_padding_rows=700) is None
+    x = torch.randn(1024, 2, requires_grad=True)
+    (y,) = thd_utils.zero_padding_rows_(invalid, x)
+    torch.testing.assert_close(y, x.masked_fill(invalid[:, None], 0))
+    y.sum().backward()
+    torch.testing.assert_close(x.grad, (~invalid)[:, None].expand_as(x).float())
 
 
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("cp", [1, 2])
 def test_compact_topk_metadata_gives_padding_rows_empty_key_spans(cp, ratio):
-    """Padding segments (MCORE_CSA2_TOPK_PAD_SEGMENTS) keep every real row's Q segment start,
+    """Padding segments keep every real row's Q segment start,
     K span and causal offset, and give padding rows empty K spans, without new bounds."""
     from types import SimpleNamespace
 
@@ -1629,36 +1599,3 @@ def test_compact_topk_metadata_gives_padding_rows_empty_key_spans(cp, ratio):
     assert torch.equal(new_k[new + 1][real], cu_k[old + 1][real])
     assert torch.equal(new_offsets[new][real], offsets[old][real])
     assert torch.equal(new_k[new + 1][~real], new_k[new][~real])
-
-
-@pytest.mark.parametrize(
-    "value,expected", [(None, 152), ("32", 32), (" 128 ", 128), ("0", None), ("1.5", None)]
-)
-def test_candidate_chunk_budget_parsing(monkeypatch, value, expected):
-    """MCORE_CSA2_CANDIDATE_CHUNK_MIB takes a positive number of MiB and names itself in errors."""
-    from megatron.bridge.models.deepseek.deepseek_v41.modeling.attention import csa2_candidates
-
-    if value is None:
-        monkeypatch.delenv("MCORE_CSA2_CANDIDATE_CHUNK_MIB", raising=False)
-    else:
-        monkeypatch.setenv("MCORE_CSA2_CANDIDATE_CHUNK_MIB", value)
-    if expected is None:
-        with pytest.raises(ValueError, match="MCORE_CSA2_CANDIDATE_CHUNK_MIB"):
-            csa2_candidates._score_chunk_max_bytes()
-    else:
-        assert csa2_candidates._score_chunk_max_bytes() == expected << 20
-
-
-@pytest.mark.parametrize("native", [False, True])
-def test_mxfp8_selection_heads(monkeypatch, native):
-    """MCORE_CSA2_MXFP8_NATIVE_H32 (on by default) only decides whether MXFP8 selection scores
-    H32 natively or zero-padded to H64; H64 is always scored as is."""
-    import os
-
-    from megatron.bridge.models.deepseek.deepseek_v41.modeling.attention import csa2_candidates
-
-    if os.environ.get("MCORE_CSA2_MXFP8_NATIVE_H32") is None:
-        assert csa2_candidates._MXFP8_NATIVE_H32 is True
-    monkeypatch.setattr(csa2_candidates, "_MXFP8_NATIVE_H32", native)
-    assert csa2_candidates.mxfp8_selection_heads(32) == (32 if native else 64)
-    assert csa2_candidates.mxfp8_selection_heads(64) == 64

@@ -18,7 +18,6 @@ from torch import Tensor
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.attention.csa2_candidates import (
     CSA2CandidateBlocks,
     fused_candidate_blocks,
-    mxfp8_selection_heads,
     score_workspace_rows,
     select_compact_positions,
 )
@@ -36,7 +35,6 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling.attention.thd_layout 
     CSA2THDCompressionLayout,
     CSA2THDLayout,
 )
-from megatron.core.env_flags import env_flag
 from megatron.core.ops.attention.csa.output_rope import (
     OutputRopeParams,
     undo_output_rope_for_backward,
@@ -48,7 +46,6 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils.csa_inde
     sparse_kl_loss,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.thd_utils import (
-    SPARSE_PAD_ZERO,
     padding_rows,
     restore_rows_,
     save_rows,
@@ -67,12 +64,6 @@ except ImportError:
 
 
 _QUERY_CHUNK_SIZE = 128
-# MCORE_CSA2_TOPK_PAD_SEGMENTS=0 restores compact Top-K's previous THD segments, which score
-# padding rows against their sequence's keys. Zeroed padding rows then tie on every causal
-# candidate, the deterministic tie-break's worst case, and that one block stalls the whole
-# stage-2 launch. The default gives padding rows segments with empty key spans (see
-# CSA2IndexerInputs.compact_topk_metadata).
-_COMPACT_TOPK_PAD_SEGMENTS = env_flag("MCORE_CSA2_TOPK_PAD_SEGMENTS", True)
 # cuDNN sparse score recompute and indexer backward walk Top-K slots in 128-slot blocks.
 _CUDNN_LOSS_BLOCK = 128
 _CUDNN_LOSS_MAX_SLOTS = 2048
@@ -104,6 +95,7 @@ class CSA2IndexerInputs:
     candidates: CSA2CandidateBlocks | None = None
     thd_layout: CSA2THDLayout | None = None
     compressed_layout: CSA2THDCompressionLayout | None = None
+    score_workspace_bytes: int = 152 << 20
 
     @cached_property
     def packed_metadata(self) -> tuple[Tensor, Tensor, int, int]:
@@ -197,6 +189,7 @@ def prepare_csa2_indexer_inputs(
     compressed_layout: CSA2THDCompressionLayout | None = None,
     *,
     k_flat: Tensor | None = None,
+    score_workspace_bytes: int = 152 << 20,
 ) -> CSA2IndexerInputs:
     """Pack projections once, using the Full owner's prepared K when supplied.
 
@@ -252,6 +245,7 @@ def prepare_csa2_indexer_inputs(
         candidates=candidates,
         thd_layout=thd_layout,
         compressed_layout=compressed_layout,
+        score_workspace_bytes=score_workspace_bytes,
     )
 
 
@@ -283,8 +277,7 @@ def fused_compact_topk(inputs: CSA2IndexerInputs, topk: int, precision: str) -> 
     global keys. Dispatch-local scratch and host-known bounds keep capture
     independent of live prefix values without a second workspace/cache API.
     Large workspaces use the tiled scorer, as does BF16 without compact support.
-    THD padding rows get empty key spans (MCORE_CSA2_TOPK_PAD_SEGMENTS). MXFP8
-    scores H32 natively unless MCORE_CSA2_MXFP8_NATIVE_H32=0 pads it to H64.
+    THD padding rows get empty key spans. MXFP8 scores H32 and H64 natively.
     """
     if precision not in ("bf16", "mxfp8"):
         raise ValueError("CSA2 compact selection precision must be bf16 or mxfp8")
@@ -301,17 +294,14 @@ def fused_compact_topk(inputs: CSA2IndexerInputs, topk: int, precision: str) -> 
     cu_q, cu_k, max_q, max_k = inputs.packed_metadata
     # Odd ratio-2 spans can have one more causal candidate than complete K groups.
     max_k = max(max_k, (max_q + inputs.ratio - 1) // inputs.ratio)
-    if not has_compact or q.shape[0] > score_workspace_rows(max_k):
+    if not has_compact or q.shape[0] > score_workspace_rows(max_k, inputs.score_workspace_bytes):
         indices, _ = fused_candidate_blocks(
             inputs, topk_blocks=0, block_size=1, precision=precision, token_topk=topk
         )
         return indices
     heads = q.shape[-2]
     weights = (weights.float() * (q.shape[-1] ** -0.5 * heads**-0.5)).to(weights.dtype)
-    if precision == "mxfp8" and mxfp8_selection_heads(heads) != heads:
-        q = torch.nn.functional.pad(q, (0, 0, 0, 32))
-        weights = torch.nn.functional.pad(weights, (0, 32))
-    if _COMPACT_TOPK_PAD_SEGMENTS and inputs.thd_layout is not None:
+    if inputs.thd_layout is not None:
         cu_q, cu_k, _, _, offsets = inputs.compact_topk_metadata
         # max_seqlen_q only sizes cuDNN's stage-1 grid of m-block tiles per segment.
         # Every segment lies within the local rows, so under CP they bound it more
@@ -1214,6 +1204,7 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
         options,
         query_shape,
         out_rope=None,
+        max_padding_rows=None,
     ):
         """Evaluate sparse attention and its detached teacher objective."""
         width, mode, block_size, scale, coefficient = options
@@ -1270,9 +1261,10 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
                 topk_length.masked_fill_(q_padding_mask, 1)
         ctx.pad_rows = None
         if q_padding_mask is not None:
-            if SPARSE_PAD_ZERO and out.is_contiguous():
+            if out.is_contiguous():
+                ctx.pad_rows = padding_rows(q_padding_mask, max_padding_rows)
+            if ctx.pad_rows is not None:
                 # Touch only the padding rows; backward reuses their indices.
-                ctx.pad_rows = padding_rows(q_padding_mask)
                 zero_rows_(out, *ctx.pad_rows)
             else:
                 out.masked_fill_(q_padding_mask[:, None, None], 0)
@@ -1298,12 +1290,14 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
             kv = torch.cat((local, global_kv))
             restore = ()
             if q_padding_mask is not None:
-                if SPARSE_PAD_ZERO:
-                    rows, keep = ctx.pad_rows or padding_rows(q_padding_mask)
+                if ctx.pad_rows is not None:
+                    rows, keep = ctx.pad_rows
                     if q.is_contiguous():
                         # mla_up_proj recompute refills q, zeroed in place by csa2, with raw
                         # padding rows, which backward scores against lse 0 (exp can overflow).
                         zero_rows_(q, rows, keep)
+                    else:
+                        q = q.masked_fill(q_padding_mask[:, None, None], 0)
                     # Zero grad_out/lse padding rows in place for the kernel and restore them
                     # after it: the incoming gradient may be shared with another autograd
                     # consumer, and lse is this Function's saved tensor.
@@ -1312,6 +1306,8 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
                     zero_rows_(grad_out, rows, keep)
                     zero_rows_(lse, rows, keep)
                 else:
+                    # Recompute may have refilled q with the unmasked projection.
+                    q = q.masked_fill(q_padding_mask[:, None, None], 0)
                     grad_out = grad_out.masked_fill(q_padding_mask[:, None, None], 0)
                     lse = lse.masked_fill(q_padding_mask[:, None], 0)
             out, grad_out = undo_output_rope_for_backward(ctx.out_rope, out, grad_out)
@@ -1326,7 +1322,7 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
             if grad_loss is None
             else tuple(g * grad_loss for g in (diq, dik, dw))
         )
-        return (dq, dlocal, dglobal, dsink, *gradients, *([None] * 12))[: ctx.num_forward_inputs]
+        return (dq, dlocal, dglobal, dsink, *gradients, *([None] * 13))[: ctx.num_forward_inputs]
 
 
 def fused_csa2_indexer_sparse_attn(
@@ -1430,6 +1426,7 @@ def fused_csa2_indexer_sparse_attn(
         (width, mode, block_size, softmax_scale, loss_coeff),
         (seq_len, batch) if inputs.thd_layout is None else None,
         out_rope,
+        getattr(inputs.thd_layout, "max_padding_rows", None),
     )
     if inputs.thd_layout is None:
         output = output.reshape(seq_len, batch, -1)

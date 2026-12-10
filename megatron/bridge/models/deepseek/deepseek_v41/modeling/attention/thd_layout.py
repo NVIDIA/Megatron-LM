@@ -14,9 +14,6 @@ import torch
 from torch import Tensor
 
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.transformer.experimental_attention_variant.csa_utils.thd_utils import (
-    metadata_checks_enabled,
-)
 
 
 def batch_of_row(cu_seqlens_q: Tensor, total_q: int | None = None) -> Tensor:
@@ -107,13 +104,13 @@ def get_thd_compressed_group_indices(
     return gather_idx, local_pos, batch_ids, valid_comp
 
 
-def _check_values(condition_fn, message: str, device: torch.device) -> None:
+def _check_values(condition_fn, message: str, device: torch.device, test_mode: bool) -> None:
     """Validate metadata on ``device`` without transferring CUDA scalars to the host.
 
     ``condition_fn`` builds the condition tensor. It is not called when the check is
     disabled, so a disabled device check launches no kernel.
     """
-    if not metadata_checks_enabled(device):
+    if device.type == "cuda" and not test_mode:
         return
     condition = condition_fn()
     if condition.is_cuda:
@@ -189,6 +186,8 @@ class CSA2THDLayout:
     valid_tokens: torch.Tensor
     cp_rank: int = 0
     cp_size: int = 1
+    test_mode: bool = False
+    max_padding_rows: int | None = None
 
     @property
     def global_start(self) -> int:
@@ -247,13 +246,20 @@ class CSA2THDLayout:
         packed_seq_params: PackedSeqParams,
         total_tokens: int,
         cp_group: torch.distributed.ProcessGroup | None = None,
+        *,
+        test_mode: bool = False,
     ) -> None:
         """Reject reusing a forward state with a different packed layout.
 
         Snapshotted prefixes also detect in-place mutation of the caller's
         original metadata. CUDA value comparisons remain on the device.
         """
-        other = build_csa2_thd_layout(packed_seq_params, total_tokens, cp_group=cp_group)
+        other = build_csa2_thd_layout(
+            packed_seq_params,
+            total_tokens,
+            cp_group=cp_group,
+            test_mode=self.test_mode or test_mode,
+        )
         self.validate_layout(other)
 
     def validate_layout(self, other: "CSA2THDLayout") -> None:
@@ -275,6 +281,7 @@ class CSA2THDLayout:
                 lambda: (getattr(self, name) == getattr(other, name)).all(),
                 "CSA2 state cannot be reused with a different THD layout",
                 self.cu_seqlens.device,
+                self.test_mode or other.test_mode,
             )
 
 
@@ -283,6 +290,8 @@ def build_csa2_thd_layout(
     total_tokens: int,
     *,
     cp_group: torch.distributed.ProcessGroup | None = None,
+    test_mode: bool = False,
+    max_padding_rows: int | None = None,
 ) -> CSA2THDLayout:
     """Resolve local token validity and positions from global packed prefixes.
 
@@ -292,10 +301,15 @@ def build_csa2_thd_layout(
         total_tokens: Local physical token capacity, including padding. With CP,
             ranks own equal contiguous intervals of the global packed buffer.
         cp_group: Static CP group when it is not specified by the packed metadata.
+        test_mode: Also run value checks when the prefixes are on CUDA.
+        max_padding_rows: Optional host-proven padding bound from the data producer, valid
+            across graph replays. Omit it for unrestricted packed inputs.
 
     Returns:
         An independent metadata snapshot with token validity and positions.
     """
+    if max_padding_rows is not None and (type(max_padding_rows) is not int or max_padding_rows < 0):
+        raise ValueError("max_padding_rows must be a nonnegative packing bound")
     if packed_seq_params.qkv_format != "thd":
         raise ValueError("CSA2 THD layout requires qkv_format='thd'")
     if type(total_tokens) is not int or total_tokens < 0:
@@ -329,33 +343,41 @@ def build_csa2_thd_layout(
                 "CSA2 THD query/KV metadata must have matching shape, dtype and device"
             )
         _check_values(
-            lambda: prefix[0] == 0, "CSA2 THD cumulative lengths must start at zero", prefix.device
+            lambda: prefix[0] == 0,
+            "CSA2 THD cumulative lengths must start at zero",
+            prefix.device,
+            test_mode,
         )
         _check_values(
             lambda: (prefix.diff() >= 0).all(),
             "CSA2 THD cumulative lengths must be monotonic",
             prefix.device,
+            test_mode,
         )
         _check_values(
             lambda: prefix[-1] <= global_total,
             "CSA2 THD metadata exceeds physical token capacity",
             prefix.device,
+            test_mode,
         )
     device = cu_q.device
     _check_values(
         lambda: (cu_q == cu_kv).all(),
         "CSA2 THD self-attention requires equal query/KV lengths",
         device,
+        test_mode,
     )
     _check_values(
         lambda: (physical_q == physical_kv).all(),
         "CSA2 THD self-attention requires equal query/KV physical lengths",
         device,
+        test_mode,
     )
     _check_values(
         lambda: (cu_q.diff() <= physical_q.diff()).all(),
         "CSA2 THD valid sequence length exceeds its physical segment",
         device,
+        test_mode,
     )
     max_seqlen = packed_seq_params.max_seqlen_q
     max_seqlen_kv = packed_seq_params.max_seqlen_kv
@@ -366,6 +388,7 @@ def build_csa2_thd_layout(
             lambda: (physical_q.diff() <= limit).all(),
             "CSA2 THD physical sequence length exceeds max_seqlen_q/kv",
             device,
+            test_mode,
         )
     if max_seqlen != max_seqlen_kv:
         raise ValueError("CSA2 THD self-attention requires equal max_seqlen_q/kv")
@@ -389,6 +412,8 @@ def build_csa2_thd_layout(
         valid_tokens=valid_tokens,
         cp_rank=cp_rank,
         cp_size=cp_size,
+        test_mode=test_mode,
+        max_padding_rows=max_padding_rows,
     )
 
 

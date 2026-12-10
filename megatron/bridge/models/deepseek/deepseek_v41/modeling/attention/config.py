@@ -16,6 +16,11 @@ from megatron.core.transformer.experimental_attention_variant.dsa_kernels import
 
 def validate_csa2_config(config) -> None:
     """Reject inconsistent owners, compression ratios and hierarchical candidate pools."""
+    if (
+        type(config.csa2_candidate_workspace_mib) is not int
+        or config.csa2_candidate_workspace_mib < 1
+    ):
+        raise ValueError("csa2_candidate_workspace_mib must be a positive integer")
     if not config.multi_latent_attention or not config.qk_layernorm:
         raise ValueError("CSA2 requires MLA and learned query/KV RMS normalization")
     if config.normalization != "RMSNorm" or config.layernorm_zero_centered_gamma:
@@ -126,6 +131,9 @@ class CSA2TransformerConfig(MLATransformerConfig):
     """CSA2 index selection precision, independent of the model's linear FP8 recipe.
     MXFP8 requires SM100 and cuDNN. Indexer supervision uses the original projections.
     """
+
+    csa2_candidate_workspace_mib: int = 152
+    """Maximum transient candidate-score tile size in MiB."""
 
     dsv4_version: Literal["v4.1"] = "v4.1"
     """Attention architecture. V4.1 uses CSA2 with explicit cross-layer sharing."""

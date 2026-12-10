@@ -81,7 +81,6 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils.packed_s
     get_flash_mla_topk_alignment,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.thd_utils import (
-    SPARSE_PAD_ZERO,
     zero_padding_rows_,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import (
@@ -101,19 +100,6 @@ from megatron.core.utils import get_pg_size
 def _zero_padding_rows(invalid: torch.Tensor, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """Zero THD padding rows out of place (``invalid`` broadcasts over each tensor)."""
     return tuple(t.masked_fill(invalid, 0) for t in tensors)
-
-
-def _zero_padding_rows_inplace(
-    valid_rows: torch.Tensor, *tensors: torch.Tensor
-) -> tuple[torch.Tensor, ...]:
-    """Zero THD padding rows (``valid_rows`` flags dim 0).
-
-    With MCORE_CSA2_SPARSE_PAD_ZERO (the default) and contiguous tensors, only those rows
-    are written, in place; otherwise each tensor is masked out of place.
-    """
-    if SPARSE_PAD_ZERO and all(t.is_contiguous() for t in tensors):
-        return zero_padding_rows_(~valid_rows, *tensors)
-    return tuple(t.masked_fill(~valid_rows.view(-1, *[1] * (t.ndim - 1)), 0) for t in tensors)
 
 
 @dataclass
@@ -426,7 +412,9 @@ class CSA2Compressor(MegatronModule):
             if x.ndim != 3 or x.shape[1] != 1:
                 raise ValueError("CSA2 THD compressor expects [total_tokens, 1, hidden].")
             if thd_layout is None:
-                thd_layout = build_csa2_thd_layout(packed_seq_params, x.shape[0])
+                thd_layout = build_csa2_thd_layout(
+                    packed_seq_params, x.shape[0], test_mode=self.config.test_mode
+                )
             elif packed_seq_params is not None:
                 thd_layout.validate_compatible(packed_seq_params, x.shape[0])
             if x.shape[0] != thd_layout.total_tokens or x.device != thd_layout.valid_tokens.device:
@@ -938,6 +926,7 @@ class CSA2Indexer(MegatronModule):
                     self.compress_ratio,
                     thd_layout=thd_layout,
                     compressed_layout=compressed_layout,
+                    score_workspace_bytes=self.config.csa2_candidate_workspace_mib << 20,
                 ),
                 topk_blocks=self.config.csa2_candidate_topk_blocks,
                 block_size=self.config.csa2_candidate_block_size,
@@ -1026,7 +1015,13 @@ class CSA2Indexer(MegatronModule):
         # same tensors under no_grad; supervised consumers retain the K owner edge.
         inputs = (
             prepare_csa2_indexer_inputs(
-                q, k, weights, self.compress_ratio, **score_kwargs, k_flat=indexer_k_flat
+                q,
+                k,
+                weights,
+                self.compress_ratio,
+                **score_kwargs,
+                k_flat=indexer_k_flat,
+                score_workspace_bytes=self.config.csa2_candidate_workspace_mib << 20,
             )
             if fused_topk or return_loss_inputs
             else None
@@ -1529,6 +1524,9 @@ class CompressedSparseAttention2(MegatronModule):
             kv_reconstruction_parts=parts,
             q_padding_mask=padding,
             out_rope=out_rope,
+            max_padding_rows=(
+                getattr(state.thd_layout, "max_padding_rows", None) if is_thd else None
+            ),
         )
         return output if is_thd else output.reshape(query.shape[0], query.shape[1], -1)
 
@@ -1746,10 +1744,15 @@ class CompressedSparseAttention2(MegatronModule):
                 raise ValueError("CSA2 THD expects query [T, heads, dim] and key [T, 1, dim].")
             if thd_layout is None:
                 thd_layout = build_csa2_thd_layout(
-                    packed_seq_params, query.shape[0], cp_group=cp_group
+                    packed_seq_params,
+                    query.shape[0],
+                    cp_group=cp_group,
+                    test_mode=self.config.test_mode,
                 )
             else:
-                thd_layout.validate_compatible(packed_seq_params, query.shape[0], cp_group)
+                thd_layout.validate_compatible(
+                    packed_seq_params, query.shape[0], cp_group, test_mode=self.config.test_mode
+                )
             if out_rope is not None:
                 # Use query-document positions, including contiguous CP slices
                 # and zero positions for logical padding/unassigned capacity.
@@ -1770,7 +1773,9 @@ class CompressedSparseAttention2(MegatronModule):
             invalid = ~thd_layout.valid_tokens[:, None, None]
             # Query and key are the large ones. x and qr also feed the indexer and the
             # compressor; keep them out of place.
-            query, key = _zero_padding_rows_inplace(thd_layout.valid_tokens, query, key)
+            query, key = zero_padding_rows_(
+                invalid, query, key, max_padding_rows=thd_layout.max_padding_rows
+            )
             x, qr = _zero_padding_rows(invalid, x, qr)
         elif thd_layout is not None:
             raise ValueError("CSA2 THD layout requires packed sequence metadata.")
@@ -1831,7 +1836,9 @@ class CompressedSparseAttention2(MegatronModule):
                 query, local, indices, x, qr, csa2_state, use_indexer_loss, out_rope
             )
         if is_thd and (out_rope is None or not self.use_fused_kernels or seq_len == 0):
-            (output,) = _zero_padding_rows_inplace(thd_layout.valid_tokens, output)
+            (output,) = zero_padding_rows_(
+                ~thd_layout.valid_tokens, output, max_padding_rows=thd_layout.max_padding_rows
+            )
         if indexer_loss is not None:
             # The tracker averages microbatches, so report a token mean in either
             # reduction mode. Backward still receives the raw sum in per-token mode.

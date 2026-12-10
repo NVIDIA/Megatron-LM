@@ -2,71 +2,41 @@
 
 """Padding and optional metadata checks shared by packed CSA attention kernels."""
 
-import os
-
 import torch
 from torch import Tensor
 
-from megatron.core.env_flags import env_flag
-
-# THD padding rows must reach the attention kernels and the following projection as zeros.
-# With MCORE_CSA2_SPARSE_PAD_ZERO on (the default), CSA2 writes zeros into only those rows,
-# in place, instead of building a masked copy of each whole tensor; =0 restores masked_fill.
-# Both write the same +0 values, so results are bit-identical.
-SPARSE_PAD_ZERO = env_flag("MCORE_CSA2_SPARSE_PAD_ZERO", True)
+# Limit the number of full-width rows saved for the sparse backward. A host-known
+# upper bound selects this path before capture, independently of device mask values.
+_MAX_SPARSE_ROWS = 512
 
 
-def _pad_row_capacity() -> int:
-    """Parse MCORE_CSA2_PAD_ROW_CAPACITY, a positive integer (default 512)."""
-    value = os.environ.get("MCORE_CSA2_PAD_ROW_CAPACITY")
-    if value is None:
-        return 512
-    try:
-        capacity = int(value)
-    except ValueError:
-        capacity = 0
-    if capacity < 1:
-        raise ValueError(
-            f"Environment variable MCORE_CSA2_PAD_ROW_CAPACITY={value!r} is not a positive integer"
-        )
-    return capacity
+def padding_rows(
+    invalid: Tensor, max_padding_rows: int | None = None
+) -> tuple[Tensor, Tensor] | None:
+    """Build a fixed-shape row list, or use masked_fill when its bound is too large.
 
-
-# Static number of padding rows one zeroing call handles (the row list has a fixed shape, so
-# it can be captured in CUDA graphs). More padding rows in one call trip a device assert.
-PAD_ROW_CAPACITY = _pad_row_capacity()
-
-
-def padding_rows(invalid: Tensor) -> tuple[Tensor, Tensor]:
-    """List the rows flagged in ``invalid`` (one flag per row) for :func:`zero_rows_`.
-
-    The list has a static shape and is built without host syncs, so it can run inside CUDA
-    graphs. Returns ``rows`` of length ``PAD_ROW_CAPACITY`` and a per-entry ``keep`` flag.
-    Unused entries name the first valid row with ``keep`` set, so writing that row back
-    leaves it unchanged; when every row is padding, they name row 0 with ``keep`` unset.
+    max_padding_rows, when provided, must be a packing invariant across all replays.
+    For an arbitrary device mask only its length supplies such a bound.
     """
     invalid = invalid.reshape(-1)
     count = invalid.numel()
-    capacity = PAD_ROW_CAPACITY
+    if max_padding_rows is not None and (type(max_padding_rows) is not int or max_padding_rows < 0):
+        raise ValueError("max_padding_rows must be a nonnegative packing bound")
+    capacity = count if max_padding_rows is None else min(max_padding_rows, count)
+    if capacity > _MAX_SPARSE_ROWS:
+        return None
+    if capacity == count:
+        return torch.arange(count, device=invalid.device), ~invalid
     position = invalid.cumsum(0) - 1
-    if count:
-        torch._assert_async(
-            position[-1] < capacity,
-            "CSA2 THD padding rows exceed MCORE_CSA2_PAD_ROW_CAPACITY; raise it or set "
-            "MCORE_CSA2_SPARSE_PAD_ZERO=0",
-        )
+    torch._assert_async(
+        position[-1] < capacity, "packed input exceeds its guaranteed padding bound"
+    )
     slot = torch.where(invalid & (position < capacity), position, capacity)
     rows = torch.full((capacity + 1,), -1, dtype=torch.long, device=invalid.device)
     rows = rows.scatter(0, slot, torch.arange(count, device=invalid.device))[:capacity]
     used = rows >= 0
-    if count:
-        # index_select, not invalid[anchor]: indexing with a 0-dim tensor syncs with the host.
-        anchor = (~invalid).int().argmax().view(1)
-        anchor_valid = ~invalid.index_select(0, anchor)
-    else:
-        anchor = torch.zeros(1, dtype=torch.long, device=invalid.device)
-        anchor_valid = torch.zeros(1, dtype=torch.bool, device=invalid.device)
-    keep = ~used & anchor_valid
+    anchor = (~invalid).int().argmax().view(1)
+    keep = ~used & ~invalid.index_select(0, anchor)
     return torch.where(used, rows, anchor), keep
 
 
@@ -103,13 +73,20 @@ def restore_rows_(tensor: Tensor, rows: Tensor, saved: Tensor | None) -> Tensor:
     return tensor
 
 
-def zero_padding_rows_(invalid: Tensor, *tensors: Tensor) -> tuple[Tensor, ...]:
+def zero_padding_rows_(
+    invalid: Tensor, *tensors: Tensor, max_padding_rows: int | None = None
+) -> tuple[Tensor, ...]:
     """In-place counterpart of ``masked_fill(invalid, 0)`` over dim 0 for contiguous tensors.
 
     Zeroes the padding rows of each tensor and, through a gradient hook, the same rows of
     each tensor's gradient, as masked_fill's backward does.
     """
-    rows, keep = padding_rows(invalid)
+    plan = (
+        padding_rows(invalid, max_padding_rows) if all(t.is_contiguous() for t in tensors) else None
+    )
+    if plan is None:
+        return tuple(t.masked_fill(invalid.reshape(-1, *[1] * (t.ndim - 1)), 0) for t in tensors)
+    rows, keep = plan
 
     def zero_grad_rows(grad):
         """Zero the padding rows of an incoming gradient."""
@@ -120,17 +97,3 @@ def zero_padding_rows_(invalid: Tensor, *tensors: Tensor) -> tuple[Tensor, ...]:
         if tensor.requires_grad:
             tensor.register_hook(zero_grad_rows)
     return tensors
-
-
-# Device-side validation of packed THD metadata: every check is a compare/reduce plus a
-# torch._assert_async launch, about 17 per layout build, captured CUDA graphs included. The
-# checks never change a tensor, and a failing one aborts the CUDA context without a Python
-# stack, so they are a debugging aid and off by default; MCORE_CSA2_DEVICE_CHECKS=1 turns
-# them on (recommended for new data pipelines). Metadata held on the CPU is always validated.
-DEVICE_CHECKS = env_flag("MCORE_CSA2_DEVICE_CHECKS", False)
-
-
-def metadata_checks_enabled(device: torch.device) -> bool:
-    """Whether THD metadata on ``device`` is validated: always on the host, on CUDA only
-    with ``MCORE_CSA2_DEVICE_CHECKS=1``."""
-    return DEVICE_CHECKS or device.type != "cuda"
