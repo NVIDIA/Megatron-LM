@@ -25,6 +25,7 @@ def _mok_transformer_config(**overrides):
         "num_moe_experts": 8,
         "moe_ffn_hidden_size": 256,
         "moe_shared_expert_intermediate_size": 256,
+        "moe_token_dispatcher_type": "alltoall",
         "expert_model_parallel_size": 4,
         "gated_linear_unit": True,
         "activation_func": F.silu,

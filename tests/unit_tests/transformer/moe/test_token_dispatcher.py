@@ -729,6 +729,7 @@ def test_hybridep_pad_uneven_dispatch_inputs_metadata(monkeypatch):
         num_attention_heads=4,
         num_moe_experts=4,
         moe_router_topk=2,
+        moe_token_dispatcher_type="alltoall",
         moe_hybridep_pad_uneven_dispatch_inputs=True,
     )
     manager.moe_expert_rank_capacity_factor = None

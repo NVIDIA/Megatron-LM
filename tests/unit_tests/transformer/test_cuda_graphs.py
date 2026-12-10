@@ -499,6 +499,7 @@ class TestCudaGraphConfigAndArguments:
             fine_grained_activation_offloading=True,
             offload_modules=['expert_fc1', 'moe_act'],
             num_moe_experts=4,
+            moe_token_dispatcher_type="alltoall",
         )
 
         assert cfg.cuda_graph_impl == 'local'
@@ -546,6 +547,7 @@ class TestCudaGraphConfigAndArguments:
                 fine_grained_activation_offloading=True,
                 offload_modules=['mlp_norm'],
                 num_moe_experts=4,
+                moe_token_dispatcher_type="alltoall",
             )
 
     def test_full_iteration_impl_requires_empty_scope(self):

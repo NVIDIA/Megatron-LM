@@ -297,6 +297,7 @@ def test_grouped_local_graph_replay(expert_group, registered):
         num_moe_experts=2,
         moe_expert_capacity_factor=1.0,
         moe_pad_expert_input_to_capacity=True,
+        moe_token_dispatcher_type="alltoall",
         cuda_graph_impl="local",
         cuda_graph_modules=["moe"],
         cuda_graph_warmup_steps=2,

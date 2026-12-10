@@ -732,6 +732,7 @@ class TestFusedSharedExpertTrainingPaths:
             hidden_size=128,
             num_attention_heads=4,
             num_moe_experts=4,
+            moe_token_dispatcher_type="alltoall",
             moe_router_topk=2,
             moe_shared_expert_intermediate_size=256,
             activation_func=F.silu,

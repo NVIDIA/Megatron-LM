@@ -429,6 +429,7 @@ class TestDynamicCPRouterDistributed:
             moe_router_load_balancing_type="aux_loss",
             moe_router_topk=2,
             moe_aux_loss_coeff=1.0,
+            moe_token_dispatcher_type="alltoall",
             calculate_per_token_loss=True,
             bf16=True,
             params_dtype=torch.bfloat16,
@@ -582,6 +583,7 @@ class TestPerTokenAuxLossCudaGraph:
             moe_router_load_balancing_type=load_balancing_type,
             moe_router_topk=2,
             moe_aux_loss_coeff=1e-2,
+            moe_token_dispatcher_type="alltoall",
             calculate_per_token_loss=True,
             bf16=True,
             params_dtype=torch.bfloat16,
@@ -678,6 +680,7 @@ class TestTop2Router:
             moe_router_load_balancing_type="aux_loss",
             moe_router_topk=2,
             moe_aux_loss_coeff=0,
+            moe_token_dispatcher_type="alltoall",
             bf16=True,
             params_dtype=torch.bfloat16,
             add_bias_linear=False,
@@ -985,6 +988,7 @@ class TestTop2Router:
             moe_aux_loss_coeff=0.001,
             moe_router_aux_loss_fusion=fused,
             moe_router_dtype="fp32",
+            moe_token_dispatcher_type="alltoall",
             params_dtype=torch.float32,
             add_bias_linear=False,
         )
@@ -1444,6 +1448,8 @@ class TestAuxLossFreeTop2Router:
             num_moe_experts=num_moe_experts,
             use_cpu_initialization=True,
             expert_model_parallel_size=8,
+            # Under the flex default, fused routing returns dense indices instead of a bool map.
+            moe_token_dispatcher_type="alltoall",
             moe_router_load_balancing_type="none",  # No aux loss
             moe_router_score_function="sigmoid",  # Using sigmoid scoring
             moe_router_enable_expert_bias=True,  # Enable expert bias
@@ -2181,6 +2187,7 @@ def _hash_routing_config(**overrides):
         moe_router_load_balancing_type="aux_loss",
         moe_aux_loss_coeff=0.0,
         moe_router_dtype="fp32",
+        moe_token_dispatcher_type="alltoall",
         add_bias_linear=False,
         use_cpu_initialization=True,
         moe_num_hash_layers=2,
@@ -2553,7 +2560,13 @@ class TestHashRouting:
 
 def test_moe_router_aux_loss_fusion_defaults_to_router_fusion():
     """Unset resolves to moe_router_fusion; an explicit value is left alone."""
-    kwargs = dict(num_layers=1, hidden_size=8, num_attention_heads=1, num_moe_experts=4)
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=8,
+        num_attention_heads=1,
+        num_moe_experts=4,
+        moe_token_dispatcher_type="alltoall",
+    )
 
     for routing in (False, True):
         config = TransformerConfig(moe_router_fusion=routing, **kwargs)

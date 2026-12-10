@@ -33,6 +33,7 @@ def _make_config(transformer_cls=TransformerConfig, **overrides):
         moe_layer_freq=[0, 1] * 20,
         moe_router_topk=2,
         moe_shared_expert_intermediate_size=4,
+        moe_token_dispatcher_type="alltoall",
         mtp_num_layers=None,
         multi_latent_attention=False,
         num_attention_heads=2,

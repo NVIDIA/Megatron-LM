@@ -1185,9 +1185,11 @@ class TransformerConfig(ModelParallelConfig):
     specified capacity, similar to GShard, Switch-Transformer, and DeepSpeed-MoE. Note that this is
     currently unsupported so should remain False."""
 
-    moe_token_dispatcher_type: Literal['allgather', 'alltoall', 'flex'] = "alltoall"
-    """The type of token dispatcher to use. The default is 'alltoall'.
-    Options are 'allgather','alltoall' and 'flex'."""
+    moe_token_dispatcher_type: Optional[Literal['allgather', 'alltoall', 'flex']] = None
+    """The type of token dispatcher to use. Options are 'allgather', 'alltoall' and 'flex'.
+    When unset, MoE models use 'flex', whose backend defaults to 'ncclep', and dense models, which
+    dispatch no tokens, keep 'alltoall'. Set it explicitly where 'ncclep' does not apply, for
+    example 'alltoall' for an expert TP x EP of 1."""
 
     moe_enable_deepep: bool = False
     """[Experimental] Enable DeepEP for efficient token dispatching and combine in MoE models."""
@@ -2556,6 +2558,11 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.expert_model_parallel_size > 1 and self.num_moe_experts is None:
             raise ValueError("num_moe_experts must be non None to use expert-parallel.")
+
+        if self.moe_token_dispatcher_type is None:
+            # MoE models default to flex, whose backend defaults to 'ncclep' below. Dense models
+            # dispatch no tokens and keep the historical 'alltoall'.
+            self.moe_token_dispatcher_type = "flex" if self.num_moe_experts else "alltoall"
 
         if self.inference_moe_nvfp4_recipe is not None and (
             self.transformer_impl != "inference_optimized" or self.num_moe_experts is None

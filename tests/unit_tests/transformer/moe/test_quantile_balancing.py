@@ -53,6 +53,7 @@ def _config(**overrides):
         moe_router_load_balancing_type="quantile_balancing",
         moe_router_quantile_balancing_estimation_scope="global_batch",
         moe_aux_loss_coeff=0.0,
+        moe_token_dispatcher_type="alltoall",
     )
     kwargs.update(overrides)
     return TransformerConfig(**kwargs)
@@ -197,6 +198,7 @@ def test_qb_main_defaults_to_micro_batch_scope():
         moe_router_score_function="sigmoid",
         moe_router_load_balancing_type="quantile_balancing",
         moe_aux_loss_coeff=0.0,
+        moe_token_dispatcher_type="alltoall",
     )
     assert config.moe_router_quantile_balancing_estimation_scope == "micro_batch"
 

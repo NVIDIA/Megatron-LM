@@ -142,6 +142,7 @@ class TextGenerationControllerTestBase:
             sequence_parallel=sequence_parallel,
             expert_model_parallel_size=expert_model_parallel_size,
             num_moe_experts=num_moe_experts,
+            moe_token_dispatcher_type="alltoall",
             add_bias_linear=num_moe_experts is None and not inference_optimized,
             **(
                 dict(transformer_impl="inference_optimized", normalization="RMSNorm")

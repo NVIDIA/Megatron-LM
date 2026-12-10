@@ -37,6 +37,7 @@ def initialize_mamba(seed, glu=True, **config_kwargs):
         hidden_size=256,  # for Mamba: expand=2, headdim=64 -> nheads=8 (divisible by ngroups=8)
         num_attention_heads=8,  # must be divisible by tp_size (testing up to tp_size=8)
         num_moe_experts=num_moe_experts,
+        moe_token_dispatcher_type='alltoall',
         use_cpu_initialization=True,
         gated_linear_unit=glu,
         add_bias_linear=False,

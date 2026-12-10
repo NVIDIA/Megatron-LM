@@ -100,6 +100,7 @@ async def test_live_coordinator_batch_invariance_and_output_contracts():
         moe_router_topk=2,
         moe_grouped_gemm=True,
         moe_router_dtype="fp32",
+        moe_token_dispatcher_type="alltoall",
         transformer_impl="inference_optimized",
         inference_grouped_gemm_backend="vllm",
         inference_moe_token_dispatcher_type="nvls",

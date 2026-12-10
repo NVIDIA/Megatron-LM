@@ -203,6 +203,7 @@ def _generated_moe_gpt_model_state(value):
         use_cpu_initialization=True,
         add_bias_linear=True,
         num_moe_experts=2,
+        moe_token_dispatcher_type="alltoall",
         moe_router_topk=1,
         moe_router_pre_softmax=True,
     )

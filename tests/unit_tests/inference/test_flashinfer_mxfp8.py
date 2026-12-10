@@ -182,6 +182,7 @@ def _make_bounded_mxfp8_config(**overrides):
         moe_ffn_hidden_size=128,
         moe_grouped_gemm=True,
         moe_router_dtype="fp32",
+        moe_token_dispatcher_type="alltoall",
         transformer_impl="inference_optimized",
         normalization="RMSNorm",
         add_bias_linear=False,

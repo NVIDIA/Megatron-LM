@@ -229,6 +229,7 @@ class TestModelOptMLAMoE(TestModelOptGPTModel):
             moe_layer_freq=[0, 1],
             moe_ffn_hidden_size=128,
             moe_shared_expert_intermediate_size=128,
+            moe_token_dispatcher_type="alltoall",
             qk_layernorm=True,
             use_cpu_initialization=True,
         )
@@ -270,6 +271,7 @@ class TestModelOptLlama4MoE(TestModelOptGPTModel):
             moe_layer_freq=[0, 1],
             moe_ffn_hidden_size=128,
             moe_shared_expert_intermediate_size=128,
+            moe_token_dispatcher_type="alltoall",
             qk_layernorm=True,
             qk_l2_norm=True,
             use_cpu_initialization=True,

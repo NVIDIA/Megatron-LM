@@ -350,6 +350,7 @@ def _base_config_kwargs(parallel, moe, glu):
     if moe:
         config_kwargs.update(
             num_moe_experts=8,
+            moe_token_dispatcher_type='alltoall',
             moe_grouped_gemm=True,  # the hybrid moe spec is built with grouped GEMM experts
             add_bias_linear=False,
             moe_router_topk=2,
@@ -546,6 +547,7 @@ def _opt_provider_config(num_layers, moe=False, **config_kwargs):
     if moe:
         config_kwargs.update(
             num_moe_experts=8,
+            moe_token_dispatcher_type='alltoall',
             moe_grouped_gemm=True,
             moe_router_topk=2,
             sequence_parallel=(

@@ -2119,7 +2119,8 @@ class _NCCLEPManager(_DispatchManager):
             raise RuntimeError(
                 f"'ncclep' dispatch got {hidden_states.shape[0]} tokens on this rank, above the "
                 f"{self._max_tokens_per_rank} its NCCL EP buffers were sized for at bootstrap; "
-                f"{remedy}."
+                f"{remedy}. flex with 'ncclep' is the default MoE dispatcher; set "
+                "moe_token_dispatcher_type='alltoall' if the per-rank token count must grow."
             )
         # Fresh buffer per dispatch; held until the matching combine consumes it.
         self._buffer = new_nccl_ep_buffer(

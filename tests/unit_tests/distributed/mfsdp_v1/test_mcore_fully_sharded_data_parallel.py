@@ -347,7 +347,11 @@ class TestFullyShardedDataParallel:
 
         # MoE model: expt_device_mesh should be built when num_moe_experts is set
         moe_config = TransformerConfig(
-            num_attention_heads=1, num_layers=1, context_parallel_size=1, num_moe_experts=4
+            num_attention_heads=1,
+            num_layers=1,
+            context_parallel_size=1,
+            num_moe_experts=4,
+            moe_token_dispatcher_type="alltoall",
         )
         moe_model = TestModel(input_dim=input_dim, output_dim=output_dim).cuda()
         fsdp_moe = FullyShardedDataParallel(
@@ -1775,6 +1779,7 @@ class TestMegatronFsdpMetaDeviceInitRouterBuffers:
                 bf16=True,
                 params_dtype=torch.bfloat16,
                 num_moe_experts=num_experts,
+                moe_token_dispatcher_type="alltoall",
                 moe_router_topk=2,
                 moe_router_score_function="sigmoid",
                 moe_router_enable_expert_bias=True,

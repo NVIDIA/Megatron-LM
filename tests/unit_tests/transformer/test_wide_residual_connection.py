@@ -200,6 +200,7 @@ def test_transformer_config_accepts_shortcut_moe_with_wide_residual_replay():
     config = _wide_config(
         num_layers=2,
         num_moe_experts=1,
+        moe_token_dispatcher_type="alltoall",
         moe_shortcut_connection=True,
         recompute_granularity="selective",
         recompute_modules=["residual_stream"],

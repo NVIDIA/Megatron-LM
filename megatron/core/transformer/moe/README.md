@@ -149,11 +149,17 @@ We have provided some pre-defined config to train the popular MoE models in the 
 
 ### Default backends and SequentialMLP deprecation
 
-The default training token dispatcher is `alltoall`, and `moe_grouped_gemm=True` selects grouped
-experts on the Transformer Engine backend. Existing
-`--moe-grouped-gemm` launch arguments remain valid. To explicitly use the previous choices,
-pass `--moe-token-dispatcher-type allgather` and `--no-moe-grouped-gemm` (also spelled
-`--disable-moe-grouped-gemm`). Python callers can set `moe_grouped_gemm=False`.
+When `--moe-token-dispatcher-type` is not set, MoE models use the `flex` token dispatcher with
+its default NCCL-EP backend (`ncclep`), and `moe_grouped_gemm=True` selects grouped experts on
+the Transformer Engine backend. There is no automatic fallback. NCCL-EP needs expert TP x EP > 1
+and a Transformer Engine build with NCCL EP, and it sizes its buffers from the first
+microbatch's tokens per rank, so later microbatches, including evaluation and inference steps,
+must not carry more. Pass `--moe-token-dispatcher-type alltoall` for configurations it does not
+serve, for example expert TP x EP of 1, `--deterministic-mode`, batch-invariant MoE, or a fake
+process group. Existing `--moe-grouped-gemm` launch arguments remain valid. To explicitly use
+the previous choices, pass `--moe-token-dispatcher-type alltoall` (or `allgather`) and
+`--no-moe-grouped-gemm` (also spelled `--disable-moe-grouped-gemm`). Python callers can set
+`moe_grouped_gemm=False`.
 
 `SequentialMLP` is deprecated. Constructing it emits a `FutureWarning` once on the primary rank.
 It remains available for local-backend, checkpoint, and per-expert post-training workflows.
@@ -163,8 +169,9 @@ the Transformer Engine backend to use `TEGroupedMLP`. Grouped experts require `a
 
 With `--use-checkpoint-args`, an explicitly saved `moe_grouped_gemm` setting is still restored;
 changing the default does not convert a SequentialMLP checkpoint's weight or optimizer layout.
-The dispatcher remains a runtime choice: pass `--moe-token-dispatcher-type allgather` explicitly
-to retain it when resuming. Inference-specific dispatchers and optional GroupedTensor, fused MLP,
+The dispatcher remains a runtime choice: with `--use-checkpoint-args` an unset
+`--moe-token-dispatcher-type` takes the checkpoint's value; otherwise pass it explicitly to keep
+`alltoall` or `allgather` when resuming. Inference-specific dispatchers and optional GroupedTensor, fused MLP,
 and single-grouped-weight settings retain their existing defaults.
 
 `--moe-token-dispatcher-type flex` without `--moe-flex-dispatcher-backend` uses the NCCL-EP
@@ -372,8 +379,8 @@ After routing, tokens are **dispatched** to the GPU hosting the assigned expert.
 
 | Dispatcher | Description | Best For | Config |
 |------------|-------------|----------|--------|
-| **alltoall** | NCCL-based All-to-All communication for token exchange | Standard EP > 1 setups | `--moe-token-dispatcher-type alltoall` |
-| **FlexDispatcher with NCCL-EP backend** (flex default) | NCCL Expert Parallelism through Transformer Engine's `transformer_engine.pytorch.ep`; dispatch permutes tokens into an expert-major receive buffer and exchanges them in one step; supports MNNVL | Dropless EP training with TP x EP > 1 | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend ncclep` |
+| **alltoall** | NCCL-based All-to-All communication for token exchange | Baseline, and configs NCCL-EP does not serve, such as expert TP x EP of 1 | `--moe-token-dispatcher-type alltoall` |
+| **FlexDispatcher with NCCL-EP backend** (default) | NCCL Expert Parallelism through Transformer Engine's `transformer_engine.pytorch.ep`; dispatch permutes tokens into an expert-major receive buffer and exchanges them in one step; supports MNNVL | Dropless EP training with TP x EP > 1 | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend ncclep` |
 | **FlexDispatcher with [DeepEP](https://github.com/deepseek-ai/DeepEP) backend** (deprecated) | Removes redundant tokens during cross-node communication, fuses intra/inter-node communication into single kernel. Deprecated in favor of NCCL-EP | Existing DeepEP v1 setups | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepep` |
 | **FlexDispatcher with [DeepEP v2](https://github.com/deepseek-ai/DeepEP) backend** | Uses the NCCL Gin-based `ElasticBuffer` dispatch/combine API | Expert parallelism with a DeepEP v2 container | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepepv2` |
 | **FlexDispatcher with [HybridEP](https://github.com/deepseek-ai/DeepEP/tree/hybrid-ep) backend** | NVIDIA's optimized dispatcher using TMA and IBGDA, fewer SMs, native MNNVL support | GB200 NVL72, Multi-Node NVLink | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend hybridep` |

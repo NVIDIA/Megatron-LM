@@ -92,6 +92,7 @@ class TestGPTModel:
             num_moe_experts=4,
             moe_num_hash_layers=1,
             hash_moe_vocab_size=100,
+            moe_token_dispatcher_type="alltoall",
             use_cpu_initialization=True,
         )
 
@@ -432,6 +433,7 @@ def test_gpt_with_te_activation_func(num_experts, gated_linear_unit):
         gated_linear_unit=gated_linear_unit,
         num_moe_experts=num_experts,
         moe_grouped_gemm=(num_experts is not None),
+        moe_token_dispatcher_type="alltoall",
     )
     gpt_model = GPTModel(
         config=transformer_config,

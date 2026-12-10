@@ -28,6 +28,7 @@ def _config(**overrides):
         moe_router_quantile_balancing_estimation_scope="global_batch",
         moe_router_qb_bias_space="logit",
         moe_aux_loss_coeff=0.0,
+        moe_token_dispatcher_type="alltoall",
     )
     options.update(overrides)
     return TransformerConfig(**options)
