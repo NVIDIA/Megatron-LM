@@ -6,7 +6,7 @@ import operator
 import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch  # type: ignore
 import torch.nn.functional as F  # type: ignore
@@ -43,6 +43,7 @@ from megatron.core.utils import deprecate_args
 from megatron.core.utils import divide as core_divide
 from megatron.core.utils import get_pg_rank, get_pg_size, internal_api
 
+from .attention_context.dsa_flashinfer_metadata import FlashInferDSAMetadata
 from .attention_context.dsa_metadata import DSAMetadata
 from .attention_context.mamba_metadata import (
     MAX_INTERMEDIATE_OFFSETS_PER_REQUEST,
@@ -478,7 +479,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self.dsa_indexer_head_dim = (
             getattr(model_config, "dsa_indexer_head_dim", 0) if self.cache_dsa_indexer_keys else 0
         )
-        self.dsa_metadata: Optional[DSAMetadata] = None
+        self.dsa_metadata: Optional[Union[DSAMetadata, FlashInferDSAMetadata]] = None
+        if self.cache_dsa_indexer_keys:
+            self.dsa_backend = inference_config.dsa_backend
+            if self.dsa_backend not in ("triton", "flashinfer"):
+                raise ValueError(f"Unknown DSA inference backend {self.dsa_backend!r}.")
         if self.cache_mla_latent:
             assert (
                 inference_config.block_size_tokens == 64
@@ -498,6 +503,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.num_attention_heads_per_partition = core_divide(num_attention_heads, tp_size)
         else:
             self.num_attention_heads_per_partition = 1
+        if self.cache_dsa_indexer_keys and self.dsa_backend == "flashinfer":
+            # FlashInfer's step plan depends on the query heads (above counts KV heads) and top-k.
+            self.dsa_query_heads = core_divide(model_config.num_attention_heads, tp_size)
+            self.dsa_index_topk = model_config.dsa_indexer_topk
 
         self.batch_invariant_mode = model_config.batch_invariant_mode
         self.num_speculative_tokens = inference_config.num_speculative_tokens
@@ -1980,9 +1989,28 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             NVLSAllGatherVDispatcher.set_real_token_count_tensor(self.gpu_view.real_token_count)
 
         if self.cache_dsa_indexer_keys:
-            self.dsa_metadata = DSAMetadata(
-                max_requests=self.max_requests, max_tokens=self.max_tokens
-            )
+            if self.dsa_backend == "flashinfer":
+                from megatron.core.transformer.experimental_attention_variant import (
+                    dsa_gqa_flashinfer,
+                )
+
+                dsa_gqa_flashinfer.require_flashinfer_dsa()
+                self.dsa_metadata = FlashInferDSAMetadata(
+                    max_requests=self.max_requests,
+                    max_tokens=self.max_tokens,
+                    max_kv_blocks=self.max_kv_block_count,
+                    block_size_tokens=self.block_size_tokens,
+                    max_sequence_length=self.max_sequence_length,
+                    query_heads=self.dsa_query_heads,
+                    index_topk=self.dsa_index_topk,
+                    union_key_limits=dsa_gqa_flashinfer.union_key_limits(
+                        torch.cuda.current_device(), self.dsa_query_heads, self.dsa_index_topk
+                    ),
+                )
+            else:
+                self.dsa_metadata = DSAMetadata(
+                    max_requests=self.max_requests, max_tokens=self.max_tokens
+                )
 
         # Cache of (input_ids_view, pos_ids_view) keyed by num_tokens. Instead of slicing and
         # unsqueezing on every new inference step (constructing new TensorImpls at 30-60 us),
@@ -2031,6 +2059,18 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         with ctx_manager:
             self._allocate_memory_buffer()
             self._allocate_mamba_states()
+
+        if isinstance(self.dsa_metadata, FlashInferDSAMetadata):
+            from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
+
+            # Compile the union core's kernels now rather than at the first prefill step (or
+            # the first eager step past 256 union-core groups).
+            dsa_gqa_flashinfer.warm_up_union_core(
+                self.dsa_metadata,
+                self.memory_buffer[0, 0],
+                self.memory_buffer[1, 0],
+                index_topk=self.dsa_index_topk,
+            )
 
         # Allocate Mamba prefix cache if configured
         self.mamba_slot_allocator: Optional[MambaSlotAllocator] = None
@@ -2137,7 +2177,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             return
 
         # The early-return paths above preserve addresses and their captured graphs.
-        if self.dsa_metadata is not None:
+        if isinstance(self.dsa_metadata, DSAMetadata):
             self.dsa_metadata.topk_workspace = None
 
         if self.kv_cache_management_mode == KVCacheManagementMode.OFFLOAD:
@@ -2973,6 +3013,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         Called AFTER the EP sync so graph_dimensions reflects the agreed-upon graph.
         """
+        # The dummy request takes row 0 and the step ends with a context reset, so no request
+        # may be resident (evict_overflow_paused_requests never leaves paused requests without
+        # an active one).
+        assert (
+            self.paused_request_count == 0
+        ), f"EP dummy step with {self.paused_request_count} paused requests resident"
         N_decode = graph_dimensions.decode_req_count
         N_prefill = graph_dimensions.prefill_req_count
         N = N_decode + N_prefill
@@ -3031,10 +3077,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             if self.mamba_metadata.dummy_state_idx is not None:
                 assert N == 1, "The reserved recurrent-state dummy slot supports one request"
             else:
+                # No request is resident (asserted above), so a slot can be held outside the
+                # request rows only by a chunked prefill request between chunks or, with KV
+                # transfer, by a handoff (which reserves the dummy slot instead).
                 dummy_slots = self.mamba_metadata.batch_allocate_slots(N)
-                assert (
-                    dummy_slots is not None
-                ), f"No free recurrent-state slots for {N} expert-parallel dummy request(s)"
+                assert dummy_slots is not None, (
+                    f"No free recurrent-state slots for {N} expert-parallel dummy request(s); "
+                    f"{self.mamba_metadata.mamba_state_free_slot_count} free, "
+                    f"chunked prefill request {self.chunked_prefill_request_id}"
+                )
                 self.mamba_metadata.request_to_mamba_state_idx[0:N] = dummy_slots
                 # Queue them for zeroing like every other allocation site so the deferred Mamba
                 # ops (state zeroing + ReplaySSM cursor reset) treat them uniformly.
@@ -3104,6 +3155,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             ep_group=self.expert_model_parallel_group,
             match_ep_token_counts=self._nccl_ep_dispatcher or self._training_ep_dispatcher,
             ep_zmq_communicator=self._ep_zmq_communicator,
+            num_speculative_tokens=self.num_speculative_tokens,
         )
         if self._sync_ep_decode_only:
             self._ep_decode_only = (
@@ -3299,10 +3351,22 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         )
 
         if self.cache_dsa_indexer_keys:
+            # The triton backend's plan also splits off the leading decode requests.
+            extra = {}
+            if isinstance(self.dsa_metadata, DSAMetadata):
+                extra["num_decode_requests"] = attn_dimensions.decode_req_count
+            else:
+                # Only prefill requests can take the FlashInfer plan's prefill tiles, so size them
+                # by the graph's padded prefill count (the step's own when eager), not every request.
+                extra["padded_prefill_requests"] = (
+                    self.padded_batch_dimensions.prefill_req_count
+                    if self.using_cuda_graph_this_step()
+                    else attn_dimensions.prefill_req_count
+                )
             self.dsa_metadata.update(
                 self._cpu_mha_query_lengths[:real_bs].tolist(),
                 self._cpu_mha_kv_seq_lengths[:real_bs].tolist(),
-                num_decode_requests=attn_dimensions.decode_req_count,
+                **extra,
                 padded_tokens=self.padded_active_token_count,
                 padded_requests=padded_bs,
                 decode_only=self.is_decode_only(),
@@ -4735,10 +4799,6 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # paused-block retention budget. Requests to its right must either resume
         # or be evicted.
         retained_paused_request_count = self._get_paused_request_count_within_block_budget()
-        overflow_paused_request_count = self.paused_request_count - retained_paused_request_count
-        if overflow_paused_request_count == 0:
-            return None
-
         max_allowed_active = min(
             self.max_requests, self.max_tokens // (self.num_speculative_tokens + 1)
         )
@@ -4746,32 +4806,62 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # Budget the same block counts as resume, including MTP draft lookahead.
         needs_new_block = self._next_decode_block_counts(slice(0, self.paused_request_count))
-        overflow_needs_new_block = needs_new_block[
-            retained_paused_request_count : self.paused_request_count
-        ]
-        releasable_block_counts = self._get_releasable_block_counts(
-            retained_paused_request_count, self.paused_request_count
-        )
-        new_block_counts_by_survivor_count = overflow_needs_new_block.cumsum(dim=0)
-        new_block_counts_by_survivor_count = torch.cat(
-            (new_block_counts_by_survivor_count.new_zeros(1), new_block_counts_by_survivor_count)
-        )
         block_count_avail = self.kv_block_allocator.get_allocatable_count()
+
+        def plan_eviction(retained: int) -> Optional[int]:
+            """Smallest right-most suffix to evict so that every paused request right of the
+            `retained` prefix that is not evicted can resume, or None if there is none."""
+            overflow = self.paused_request_count - retained
+            releasable_block_counts = self._get_releasable_block_counts(
+                retained, self.paused_request_count
+            )
+            new_block_counts_by_survivor_count = needs_new_block[
+                retained : self.paused_request_count
+            ].cumsum(dim=0)
+            new_block_counts_by_survivor_count = torch.cat(
+                (
+                    new_block_counts_by_survivor_count.new_zeros(1),
+                    new_block_counts_by_survivor_count,
+                )
+            )
+            for candidate_evict_count in range(overflow + 1):
+                survivor_count = overflow - candidate_evict_count
+                if survivor_count > allowed_to_resume:
+                    continue
+                survivor_new_block_count = int(
+                    new_block_counts_by_survivor_count[survivor_count].item()
+                )
+                candidate_avail = block_count_avail + releasable_block_counts[candidate_evict_count]
+                if survivor_new_block_count <= candidate_avail:
+                    return candidate_evict_count
+            return None
 
         # Preserve current ordering: evict the smallest right-most suffix whose
         # physical releases let every remaining overflow request resume.
-        evict_request_count = None
-        for candidate_evict_count in range(overflow_paused_request_count + 1):
-            survivor_count = overflow_paused_request_count - candidate_evict_count
-            if survivor_count > allowed_to_resume:
-                continue
-            survivor_new_block_count = int(
-                new_block_counts_by_survivor_count[survivor_count].item()
-            )
-            candidate_avail = block_count_avail + releasable_block_counts[candidate_evict_count]
-            if survivor_new_block_count <= candidate_avail:
-                evict_request_count = candidate_evict_count
-                break
+        evict_request_count = plan_eviction(retained_paused_request_count)
+
+        # Retention assumes that running requests will free blocks for the paused ones. A
+        # chunked prefill request still mid-prompt does not count: update_requests hides it
+        # after this call, and its next chunk is admitted only if a block is free. No new
+        # request is admitted while any is paused. So with no other active request, a paused
+        # request that cannot resume now never will, and the rank stalls (an expert-parallel
+        # rank would then run its dummy forwards with the paused requests resident). Retain
+        # fewer until some paused request can resume or none is left paused, evicting the
+        # fewest right-most requests that allows it.
+        chunked_prefill_request_idx = self.get_index_of_chunked_prefill_request(safe=True)
+        decode_request_count = active_request_count - int(
+            chunked_prefill_request_idx >= self.paused_request_count
+        )
+        if decode_request_count == 0:
+            while retained_paused_request_count > 0:
+                overflow = self.paused_request_count - retained_paused_request_count
+                if evict_request_count is not None and overflow - evict_request_count > 0:
+                    break
+                retained_paused_request_count -= 1
+                evict_request_count = plan_eviction(retained_paused_request_count)
+
+        if self.paused_request_count == retained_paused_request_count:
+            return None
 
         assert evict_request_count is not None
         if evict_request_count == 0:

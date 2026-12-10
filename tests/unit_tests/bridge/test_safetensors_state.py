@@ -11,7 +11,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from megatron.bridge.models.hf_pretrained.state import (
+from megatron.bridge.hf_pretrained.state import (
     EXTRA_KEYS_SHARD_FILENAME,
     SafeTensorsStateSource,
     _extra_keys_shards,

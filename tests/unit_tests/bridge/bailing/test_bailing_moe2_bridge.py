@@ -15,43 +15,52 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c9451327102e19cffb8f7702425160e37e78c9d5/tests/unit_tests/models/bailing/test_bailing_moe2_bridge.py
 # Source license: Apache-2.0.
 
-"""Unit tests for the Ling 2.0 (Bailing MoE V2) bridge and its local Hugging Face classes."""
+"""Unit tests for the Ling 2.0 (Bailing MoE V2) bridge.
 
+Transformers has no Ling 2.0 model and the released checkpoints load their config class as remote
+code, so these tests set the equivalent config fields on a plain ``PretrainedConfig``. The export
+tests use a stand-in for the releases' configuration module.
+"""
+
+import importlib.util
 import json
-from contextlib import contextmanager
+import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
-from safetensors.torch import save_file
-from transformers import AutoConfig, AutoModelForCausalLM
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PretrainedConfig, PreTrainedTokenizerFast
 
+from megatron.bridge.conversion.model_bridge import get_model_bridge
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
-from megatron.bridge.models.bailing.modeling_bailing_moe_v2.configuration_bailing_moe_v2 import (
-    BailingMoeV2Config,
-)
-from megatron.bridge.models.bailing.modeling_bailing_moe_v2.modeling_bailing_moe_v2 import (
-    BailingMoeV2Attention,
-    BailingMoeV2ForCausalLM,
-    BailingMoeV2Gate,
-    BailingMoeV2RotaryEmbedding,
-    BailingMoeV2SdpaAttention,
-    apply_rotary_pos_emb,
-)
-from megatron.bridge.models.conversion.model_bridge import get_model_bridge
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
-from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
-from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+from megatron.bridge.models.bailing.bailing_moe_v2.bailing_moe2_bridge import BailingMoeV2Bridge
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 
 _ABSENT = object()
 
-# config.json of inclusionAI/Ling-mini-base-2.0 @ 1b53ca4c, without auto_map. The release
-# declares model_type "bailing_moe"; the local config class registers "bailing_moe_v2".
+_AUTO_MAP = {
+    "AutoConfig": "configuration_bailing_moe_v2.BailingMoeV2Config",
+    "AutoModel": "modeling_bailing_moe_v2.BailingMoeV2Model",
+    "AutoModelForCausalLM": "modeling_bailing_moe_v2.BailingMoeV2ForCausalLM",
+}
+
+# Defaults of the releases' remote config class for fields that conversion reads and that a
+# config.json may leave out (Ling-flash-2.0 and Ling-1T list no num_nextn_predict_layers).
+_REMOTE_CONFIG_DEFAULTS = {
+    "num_nextn_predict_layers": 0,
+    "num_shared_experts": 1,
+    "use_qk_norm": True,
+}
+
+# config.json of inclusionAI/Ling-mini-base-2.0 @ 1b53ca4c.
 _LING_MINI_BASE = {
     "architectures": ["BailingMoeV2ForCausalLM"],
+    "auto_map": _AUTO_MAP,
     "attention_dropout": 0.0,
     "num_hidden_layers": 20,
     "hidden_size": 2048,
@@ -61,7 +70,7 @@ _LING_MINI_BASE = {
     "first_k_dense_replace": 1,
     "hidden_act": "silu",
     "max_position_embeddings": 32768,
-    "model_type": "bailing_moe_v2",
+    "model_type": "bailing_moe",
     "moe_intermediate_size": 512,
     "norm_topk_prob": True,
     "num_experts_per_tok": 8,
@@ -146,17 +155,17 @@ def _release_config_dict(name: str) -> dict:
     return {key: value for key, value in values.items() if value is not _ABSENT}
 
 
-def _release_config(name: str) -> BailingMoeV2Config:
-    values = _release_config_dict(name)
-    architectures = values.pop("architectures")
+def _release_config(name: str) -> PretrainedConfig:
+    """The release's config fields, as its remote config class sets them."""
+    values = {**_REMOTE_CONFIG_DEFAULTS, **_release_config_dict(name)}
     values.pop("model_type")
-    config = BailingMoeV2Config(**values)
-    config.architectures = architectures
-    return config
+    return PretrainedConfig(**values)
 
 
-def _toy_config(**overrides) -> BailingMoeV2Config:
-    values = dict(
+def _toy_config_dict(**overrides) -> dict:
+    """config.json of a four-layer toy without MTP layers, otherwise Ling-mini-base-2.0's."""
+    values = _release_config_dict("Ling-mini-base-2.0")
+    values.update(
         vocab_size=128,
         hidden_size=64,
         intermediate_size=128,
@@ -174,54 +183,99 @@ def _toy_config(**overrides) -> BailingMoeV2Config:
         max_position_embeddings=4096,
         pad_token_id=0,
         eos_token_id=1,
-        torch_dtype="bfloat16",
+        num_nextn_predict_layers=0,
     )
     values.update(overrides)
-    config = BailingMoeV2Config(**values)
-    config.architectures = ["BailingMoeV2ForCausalLM"]
-    return config
+    return values
 
 
-def _write_run_config(model_config: BridgeGPTModelConfig, path) -> None:
-    """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
-    from megatron.training.config import (
-        CheckpointConfig,
-        InferenceConfigContainer,
-        InferenceSetupConfig,
-    )
-
-    run_config = InferenceConfigContainer(
-        model=model_config,
-        inference=InferenceSetupConfig(),
-        checkpoint=CheckpointConfig(save=str(path), save_optim=False, save_rng=False),
-    )
-    run_config.to_yaml(checkpoint_module.get_checkpoint_run_config_filename(str(path)))
+def _toy_config(**overrides) -> PretrainedConfig:
+    """The toy's config fields, as its remote config class sets them."""
+    values = _toy_config_dict(**overrides)
+    values.pop("model_type")
+    return PretrainedConfig(**values)
 
 
-@contextmanager
-def _as_distributed_checkpoint():
-    """The loaders expect a torch_dist checkpoint; these tests only exercise its config path."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
-
-    with patch.object(
-        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
-    ):
-        yield
+# A stand-in for the configuration module that the releases ship as remote code.
+_REMOTE_CONFIG_MODULE = '''from transformers import PretrainedConfig
 
 
-def _exported_config(model_config: BridgeGPTModelConfig, reference: dict, path) -> dict:
-    """The config that the conversion CLI exports for ``model_config`` against ``reference``."""
-    hf_dir, checkpoint_dir = path / "hf", path / "checkpoint"
-    hf_dir.mkdir()
-    checkpoint_dir.mkdir()
-    (hf_dir / "config.json").write_text(json.dumps(reference))
-    _write_run_config(model_config, checkpoint_dir)
-    with _as_distributed_checkpoint():
-        bridge = AutoBridge.from_auto_config(checkpoint_dir, hf_dir)
-    exported = bridge.hf_pretrained.to_dict()
-    exported.pop("_name_or_path")
-    return exported
+class BailingMoeV2Config(PretrainedConfig):
+    model_type = "bailing_moe"
+'''
+
+
+class _RemoteConfig(PretrainedConfig):
+    """A stand-in for the releases' remote config class."""
+
+    model_type = "bailing_moe"
+
+
+def _remote_toy_config() -> _RemoteConfig:
+    """The toy's config, as the stand-in remote config class loads it."""
+    values = _toy_config_dict()
+    values.pop("model_type")
+    return _RemoteConfig(**values)
+
+
+def _write_remote_code_checkpoint(directory: Path) -> None:
+    """Write the toy's config.json, its remote code modules and a tokenizer, but no weights."""
+    directory.mkdir()
+    (directory / "config.json").write_text(json.dumps(_toy_config_dict()))
+    (directory / "configuration_bailing_moe_v2.py").write_text(_REMOTE_CONFIG_MODULE)
+    (directory / "modeling_bailing_moe_v2.py").write_text("# The released model classes.\n")
+    vocab = {f"token{i}": i for i in range(8)}
+    PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="token0")), unk_token="token0"
+    ).save_pretrained(directory)
+
+
+def _checkpoint_tensor_shapes(config: PretrainedConfig) -> dict[str, tuple[int, ...]]:
+    """The released checkpoints' tensor names and shapes for ``config``, MTP layers included.
+
+    MTP layer i is stored as decoder layer num_hidden_layers + i, and every MTP layer is an MoE
+    layer. The router's ``expert_bias`` is the only FP32 tensor of the released checkpoints.
+    """
+    hidden, head_dim = config.hidden_size, config.head_dim
+    attention_heads, query_groups = config.num_attention_heads, config.num_key_value_heads
+    shared_width = config.moe_intermediate_size * config.num_shared_experts
+    shapes = {
+        "model.word_embeddings.weight": (config.vocab_size, hidden),
+        "model.norm.weight": (hidden,),
+        "lm_head.weight": (config.vocab_size, hidden),
+    }
+    num_mtp_layers = getattr(config, "num_nextn_predict_layers", 0) or 0
+    for index in range(config.num_hidden_layers + num_mtp_layers):
+        layer = f"model.layers.{index}"
+        shapes[f"{layer}.input_layernorm.weight"] = (hidden,)
+        shapes[f"{layer}.post_attention_layernorm.weight"] = (hidden,)
+        shapes[f"{layer}.attention.query_key_value.weight"] = (
+            (attention_heads + 2 * query_groups) * head_dim,
+            hidden,
+        )
+        shapes[f"{layer}.attention.dense.weight"] = (hidden, attention_heads * head_dim)
+        shapes[f"{layer}.attention.query_layernorm.weight"] = (head_dim,)
+        shapes[f"{layer}.attention.key_layernorm.weight"] = (head_dim,)
+        if index < config.first_k_dense_replace:
+            mlps = {f"{layer}.mlp": config.intermediate_size}
+        else:
+            shapes[f"{layer}.mlp.gate.weight"] = (config.num_experts, hidden)
+            shapes[f"{layer}.mlp.gate.expert_bias"] = (config.num_experts,)
+            mlps = {
+                f"{layer}.mlp.experts.{expert}": config.moe_intermediate_size
+                for expert in range(config.num_experts)
+            }
+            mlps[f"{layer}.mlp.shared_experts"] = shared_width
+        for mlp, width in mlps.items():
+            shapes[f"{mlp}.gate_proj.weight"] = (width, hidden)
+            shapes[f"{mlp}.up_proj.weight"] = (width, hidden)
+            shapes[f"{mlp}.down_proj.weight"] = (hidden, width)
+        if index >= config.num_hidden_layers:
+            shapes[f"{layer}.enorm.weight"] = (hidden,)
+            shapes[f"{layer}.hnorm.weight"] = (hidden,)
+            shapes[f"{layer}.eh_proj.weight"] = (hidden, 2 * hidden)
+            shapes[f"{layer}.final_layernorm.weight"] = (hidden,)
+    return shapes
 
 
 class TestBailingMoeV2Registration:
@@ -236,255 +290,6 @@ class TestBailingMoeV2Registration:
         from megatron.bridge.models import BailingMoeV2Bridge as RegisteredBailingMoeV2Bridge
 
         assert RegisteredBailingMoeV2Bridge is BailingMoeV2Bridge
-
-
-class TestBailingMoeV2ExportedConfig:
-    """The config the conversion CLI exports through AutoBridge.from_auto_config."""
-
-    @pytest.mark.parametrize("name", ["Ling-mini-base-2.0", "Ling-mini-2.0", "Ling-flash-2.0"])
-    def test_release_config_exports_unchanged(self, tmp_path, name):
-        model_config = BailingMoeV2Bridge().hf_config_to_model_config(_release_config(name))
-
-        exported = _exported_config(model_config, _release_config_dict(name), tmp_path)
-
-        expected = BailingMoeV2Config.from_pretrained(tmp_path / "hf").to_dict()
-        expected.pop("_name_or_path")
-        assert exported == expected
-
-    def test_model_without_mtp_exports_no_mtp_layers(self, tmp_path):
-        model_config = BailingMoeV2Bridge().hf_config_to_model_config(
-            _release_config("Ling-mini-base-2.0")
-        )
-        model_config.mtp_num_layers = None
-
-        exported = _exported_config(
-            model_config, _release_config_dict("Ling-mini-base-2.0"), tmp_path
-        )
-
-        assert exported["num_nextn_predict_layers"] == 0
-        reimported = BailingMoeV2Bridge().hf_config_to_model_config(
-            BailingMoeV2Config.from_dict(exported)
-        )
-        assert reimported.mtp_num_layers == 0
-
-    def test_dense_layer_count_follows_model(self, tmp_path):
-        model_config = BailingMoeV2Bridge().hf_config_to_model_config(
-            _release_config("Ling-mini-2.0")
-        )
-        model_config.moe_layer_freq = [0, 0] + [1] * 18
-
-        exported = _exported_config(model_config, _release_config_dict("Ling-mini-2.0"), tmp_path)
-
-        assert exported["first_k_dense_replace"] == 2
-
-
-class TestBailingMoeV2LocalClasses:
-    """The local config and model classes resolve through the Transformers Auto classes."""
-
-    def test_auto_classes_resolve_local_classes(self, tmp_path):
-        _release_config("Ling-mini-2.0").save_pretrained(tmp_path)
-
-        config = AutoConfig.from_pretrained(tmp_path)
-
-        assert type(config) is BailingMoeV2Config
-        assert AutoModelForCausalLM._model_mapping[BailingMoeV2Config] is BailingMoeV2ForCausalLM
-
-    def test_attention_rope_dim_reads_partial_rotary_factor(self) -> None:
-        """Transformers 5.20+ keeps partial_rotary_factor only in rope_parameters, not as an attribute."""
-        config = BailingMoeV2Config(
-            hidden_size=64,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            head_dim=16,
-            partial_rotary_factor=0.5,
-        )
-
-        assert BailingMoeV2Attention(config, layer_idx=0).rope_dim == 8
-
-    def test_default_rope_rotates_partial_head_dim_like_remote_code(self):
-        """Ling 2.0 rotates the first half of each head with Transformers 4's default RoPE."""
-        config = _release_config("Ling-mini-2.0")
-        rotary_embedding = BailingMoeV2RotaryEmbedding(config)
-        position_ids = torch.arange(16)[None]
-
-        cos, sin = rotary_embedding(torch.zeros(1, 16, 8), position_ids)
-
-        # Transformers 4.52 _compute_default_rope_parameters with partial_rotary_factor=0.5.
-        dim = 64
-        expected = 1.0 / (600000 ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
-        assert torch.equal(rotary_embedding.inv_freq, expected)
-        assert cos.shape[-1] == sin.shape[-1] == dim
-
-    def test_from_pretrained_restores_rotary_frequencies(self, tmp_path):
-        """Transformers 5 restores the non-persistent inv_freq buffer only through _init_weights."""
-        config = _toy_config(partial_rotary_factor=0.5, torch_dtype="float32")
-        config._attn_implementation = "eager"
-        torch.manual_seed(0)
-        model = BailingMoeV2ForCausalLM(config).eval()
-        config.save_pretrained(tmp_path)
-        state_dict = {name: tensor.contiguous() for name, tensor in model.state_dict().items()}
-        save_file(state_dict, tmp_path / "model.safetensors")
-
-        loaded = BailingMoeV2ForCausalLM.from_pretrained(
-            tmp_path, dtype=torch.float32, attn_implementation="eager"
-        ).eval()
-
-        # head_dim 8 with partial_rotary_factor 0.5 rotates 4 channels.
-        expected = 1.0 / (
-            config.rope_theta ** (torch.arange(0, 4, 2, dtype=torch.int64).float() / 4)
-        )
-        assert torch.equal(model.model.rotary_emb.inv_freq, expected)
-        assert torch.equal(loaded.model.rotary_emb.inv_freq, expected)
-        input_ids = torch.arange(12)[None]
-        with torch.no_grad():
-            actual = loaded(input_ids=input_ids, use_cache=False).logits
-            reference = model(input_ids=input_ids, use_cache=False).logits
-        assert torch.equal(actual, reference)
-
-    def test_generation_with_mtp_layer_matches_model_without_it(self):
-        """Cached generation runs only the decoder layers, so the MTP layer changes no token."""
-        config = _toy_config(num_nextn_predict_layers=1, torch_dtype="float32")
-        config._attn_implementation = "eager"
-        torch.manual_seed(0)
-        model = BailingMoeV2ForCausalLM(config).eval()
-        reference_config = _toy_config(torch_dtype="float32")
-        reference_config._attn_implementation = "eager"
-        reference = BailingMoeV2ForCausalLM(reference_config).eval()
-        missing, unexpected = reference.load_state_dict(model.state_dict(), strict=False)
-        assert not missing
-        assert unexpected and all(name.startswith("model.layers.4.") for name in unexpected)
-        input_ids = torch.arange(2, 14).reshape(2, 6)
-        generate_kwargs = dict(
-            attention_mask=torch.ones_like(input_ids),
-            max_new_tokens=3,
-            do_sample=False,
-            output_scores=True,
-            return_dict_in_generate=True,
-        )
-
-        with torch.no_grad():
-            generated = model.generate(input_ids, **generate_kwargs)
-            expected = reference.generate(input_ids, **generate_kwargs)
-
-        assert torch.equal(generated.sequences, expected.sequences)
-        assert len(generated.scores) == len(expected.scores) == 3
-        for scores, expected_scores in zip(generated.scores, expected.scores):
-            assert torch.equal(scores, expected_scores)
-
-    def test_mtp_layer_keeps_out_of_the_cache(self):
-        """Without cached tokens the MTP layer runs, but it adds no cache entry of its own."""
-        config = _toy_config(num_nextn_predict_layers=1, torch_dtype="float32")
-        config._attn_implementation = "eager"
-        torch.manual_seed(0)
-        model = BailingMoeV2ForCausalLM(config).eval()
-        input_ids = torch.arange(2, 14).reshape(2, 6)
-
-        with torch.no_grad():
-            cached = model(input_ids=input_ids, use_cache=True)
-            uncached = model(input_ids=input_ids, use_cache=False)
-
-        assert len(cached.past_key_values) == config.num_hidden_layers
-        assert torch.equal(cached.logits, uncached.logits)
-        assert torch.equal(cached.mtp_logits[0], uncached.mtp_logits[0])
-
-    def test_mtp_loss_shifts_labels_within_each_sequence(self):
-        """The MTP layer at position t predicts token t + 2 of the same sequence."""
-        config = _toy_config(
-            num_nextn_predict_layers=1, mtp_loss_scaling_factor=0.3, torch_dtype="float32"
-        )
-        config._attn_implementation = "eager"
-        torch.manual_seed(0)
-        model = BailingMoeV2ForCausalLM(config).eval()
-        input_ids = torch.arange(2, 14).reshape(2, 6)
-
-        with torch.no_grad():
-            output = model(input_ids=input_ids, labels=input_ids, use_cache=False)
-
-        vocab_size = config.vocab_size
-        expected_loss = torch.nn.functional.cross_entropy(
-            output.logits[:, :-1].reshape(-1, vocab_size), input_ids[:, 1:].reshape(-1)
-        )
-        expected_mtp_loss = torch.nn.functional.cross_entropy(
-            output.mtp_logits[0][:, :-2].reshape(-1, vocab_size), input_ids[:, 2:].reshape(-1)
-        )
-        torch.testing.assert_close(output.mtp_loss[0], expected_mtp_loss)
-        torch.testing.assert_close(output.loss, expected_loss + 0.3 * expected_mtp_loss)
-
-    def test_sdpa_returns_attention_weights_through_eager_attention(self):
-        """SDPA cannot return attention weights, so it runs eager attention when asked for them."""
-        config = _toy_config(torch_dtype="float32")
-        config._attn_implementation = "eager"
-        torch.manual_seed(0)
-        eager = BailingMoeV2ForCausalLM(config).eval()
-        sdpa_config = _toy_config(torch_dtype="float32")
-        sdpa_config._attn_implementation = "sdpa"
-        sdpa = BailingMoeV2ForCausalLM(sdpa_config).eval()
-        sdpa.load_state_dict(eager.state_dict())
-        input_ids = torch.arange(2, 14).reshape(2, 6)
-
-        with torch.no_grad():
-            expected = eager(input_ids=input_ids, output_attentions=True, use_cache=False)
-            actual = sdpa(input_ids=input_ids, output_attentions=True, use_cache=False)
-
-        assert type(sdpa.model.layers[0].attention) is BailingMoeV2SdpaAttention
-        assert len(actual.attentions) == config.num_hidden_layers
-        for attention, expected_attention in zip(actual.attentions, expected.attentions):
-            assert torch.equal(attention, expected_attention)
-        assert torch.equal(actual.logits, expected.logits)
-
-    def test_rope_matches_megatron_core_partial_rope(self, monkeypatch):
-        """Both sides rotate the first rotary_percent of each head and pass the rest through."""
-        monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
-        config = _release_config("Ling-mini-2.0")
-        seq_len, heads, head_dim = 12, 4, config.head_dim
-        generator = torch.Generator().manual_seed(0)
-        query = torch.randn(1, heads, seq_len, head_dim, generator=generator)
-        key = torch.randn(1, heads, seq_len, head_dim, generator=generator)
-        cos, sin = BailingMoeV2RotaryEmbedding(config)(query, torch.arange(seq_len)[None])
-
-        hf_query, hf_key = apply_rotary_pos_emb(query, key, cos, sin)
-        rotary = RotaryEmbedding(
-            kv_channels=head_dim,
-            rotary_percent=0.5,
-            rotary_base=config.rope_theta,
-            use_cpu_initialization=True,
-        )
-        emb = rotary.get_emb(seq_len)
-        # Megatron Core attention tensors are [seq, batch, heads, head_dim].
-        mcore_query = _apply_rotary_pos_emb_bshd(query.permute(2, 0, 1, 3), emb)
-        mcore_key = _apply_rotary_pos_emb_bshd(key.permute(2, 0, 1, 3), emb)
-
-        assert torch.equal(hf_query, mcore_query.permute(1, 2, 0, 3))
-        assert torch.equal(hf_key, mcore_key.permute(1, 2, 0, 3))
-        assert torch.equal(hf_query[..., head_dim // 2 :], query[..., head_dim // 2 :])
-        assert not torch.equal(hf_query[..., 1:, : head_dim // 2], query[..., 1:, : head_dim // 2])
-
-    def test_gate_routes_like_megatron_core(self):
-        """Sigmoid scores, expert bias, top-2 group scores, normalization and scaling all agree."""
-        config = _release_config("Ling-mini-2.0")
-        config.hidden_size = 64
-        gate = BailingMoeV2Gate(config)
-        generator = torch.Generator().manual_seed(0)
-        with torch.no_grad():
-            gate.weight.copy_(torch.randn(gate.weight.shape, generator=generator))
-            gate.expert_bias.copy_(torch.randn(config.num_experts, generator=generator) * 0.1)
-        hidden_states = torch.randn(1, 256, config.hidden_size, generator=generator)
-
-        hf_indices, hf_weights, logits = gate(hidden_states)
-        probs, indices = topk_routing_with_score_function(
-            logits,
-            topk=config.num_experts_per_tok,
-            use_pre_softmax=True,
-            num_groups=config.n_group,
-            group_topk=config.topk_group,
-            scaling_factor=config.routed_scaling_factor,
-            score_function="sigmoid",
-            expert_bias=gate.expert_bias,
-            dense_output=True,
-        )
-
-        assert torch.equal(indices, hf_indices)
-        assert torch.equal(probs, hf_weights)
 
 
 class TestBailingMoeV2ModelConfig:
@@ -596,25 +401,7 @@ class TestBailingMoeV2ModelConfig:
         """Megatron Core scores expert groups by their top num_experts_per_tok // topk_group."""
         config = _release_config("Ling-mini-2.0")
         config.topk_group = 2
-        config.hidden_size = 64
-        gate = BailingMoeV2Gate(config)
-        generator = torch.Generator().manual_seed(0)
-        with torch.no_grad():
-            gate.weight.copy_(torch.randn(gate.weight.shape, generator=generator))
-        hf_indices, _, logits = gate(torch.randn(1, 256, config.hidden_size, generator=generator))
-        _, indices = topk_routing_with_score_function(
-            logits,
-            topk=config.num_experts_per_tok,
-            num_groups=config.n_group,
-            group_topk=config.topk_group,
-            scaling_factor=config.routed_scaling_factor,
-            score_function="sigmoid",
-            expert_bias=gate.expert_bias,
-            dense_output=True,
-        )
 
-        # Top-4 group scores pick other experts than the model's top-2 scores do.
-        assert not torch.equal(indices, hf_indices)
         with pytest.raises(ValueError, match="scores groups by their top 2"):
             BailingMoeV2Bridge().hf_config_to_model_config(config)
 
@@ -664,6 +451,10 @@ class TestBailingMoeV2HFExportConfig:
 
         exported = BailingMoeV2Bridge.megatron_to_hf_config(model_config)
 
+        # Like the releases, the export loads its config and model classes as remote code.
+        assert exported["model_type"] == "bailing_moe"
+        assert exported["auto_map"] == _AUTO_MAP
+
         for key in (
             "num_hidden_layers",
             "hidden_size",
@@ -691,6 +482,72 @@ class TestBailingMoeV2HFExportConfig:
             assert exported[key] == _LING_MINI_BASE[key], key
         assert exported["architectures"] == ["BailingMoeV2ForCausalLM"]
 
+    @pytest.mark.parametrize(
+        "name", ["Ling-mini-base-2.0", "Ling-mini-2.0", "Ling-flash-base-2.0", "Ling-flash-2.0"]
+    )
+    def test_exported_config_reimports_to_the_same_model(self, name):
+        bridge = BailingMoeV2Bridge()
+        model_config = bridge.hf_config_to_model_config(_release_config(name))
+
+        exported = BailingMoeV2Bridge.megatron_to_hf_config(model_config)
+        exported.pop("model_type")
+        reimported = bridge.hf_config_to_model_config(
+            PretrainedConfig(**{**_REMOTE_CONFIG_DEFAULTS, **exported})
+        )
+
+        assert reimported == model_config
+
+
+class TestBailingMoeV2HFExport:
+    """An export includes the releases' remote code, or fails before writing anything."""
+
+    @pytest.mark.parametrize("with_source", [False, True])
+    def test_export_without_trusting_remote_code_raises(self, tmp_path, with_source):
+        bridge = AutoBridge.from_hf_config(_remote_toy_config())
+        source = None
+        if with_source:
+            source = tmp_path / "source"
+            _write_remote_code_checkpoint(source)
+        output = tmp_path / "export"
+
+        with (
+            patch.object(bridge, "save_hf_weights"),
+            pytest.raises(ValueError, match="trust_remote_code=True"),
+        ):
+            bridge.save_hf_pretrained([], output, source_path=source)
+
+        assert not output.exists()
+
+    def test_export_with_the_source_remote_code_reloads(self, tmp_path, monkeypatch):
+        # The artifacts are saved from rank 0 only; here every rank saves and reloads its own copy.
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+        # Ranks share Transformers' cache of remote-code modules, which is keyed by directory name.
+        source = tmp_path / f"ling-source-{os.getpid()}"
+        _write_remote_code_checkpoint(source)
+        config = _remote_toy_config()
+        bridge = AutoBridge.from_hf_config(config)
+        # AutoBridge.from_auto_config sets this for a reference checkpoint with remote code.
+        bridge.trust_remote_code = True
+        output = tmp_path / f"ling-export-{os.getpid()}"
+
+        with patch.object(bridge, "save_hf_weights"):
+            bridge.save_hf_pretrained([], output, source_path=source)
+
+        exported = json.loads((output / "config.json").read_text())
+        assert exported["model_type"] == "bailing_moe"
+        assert exported["auto_map"] == _AUTO_MAP
+        for name in ("configuration_bailing_moe_v2.py", "modeling_bailing_moe_v2.py"):
+            assert (output / name).read_text() == (source / name).read_text()
+        # Reload the config through the class that its auto_map names.
+        module_name, class_name = exported["auto_map"]["AutoConfig"].split(".")
+        spec = importlib.util.spec_from_file_location(module_name, output / f"{module_name}.py")
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, module_name, module)
+        spec.loader.exec_module(module)
+        reloaded = getattr(module, class_name).from_pretrained(output)
+        ling = BailingMoeV2Bridge()
+        assert ling.hf_config_to_model_config(reloaded) == ling.hf_config_to_model_config(config)
+
 
 class TestBailingMoeV2Mappings:
     """Weight mappings cover every checkpoint tensor, MTP layers included."""
@@ -700,14 +557,32 @@ class TestBailingMoeV2Mappings:
         bridge = BailingMoeV2Bridge()
         bridge.hf_config = config
         registry = bridge.mapping_registry()
-        state_dict = BailingMoeV2ForCausalLM(config).state_dict()
+        names = _checkpoint_tensor_shapes(config)
 
-        unmapped = [name for name in state_dict if registry.hf_to_megatron_lookup(name) is None]
+        unmapped = [name for name in names if registry.hf_to_megatron_lookup(name) is None]
 
         assert unmapped == []
         # The MTP layer is checkpoint layer num_hidden_layers.
-        assert "model.layers.4.eh_proj.weight" in state_dict
-        assert "model.layers.4.mlp.gate.expert_bias" in state_dict
+        assert "model.layers.4.eh_proj.weight" in names
+        assert "model.layers.4.mlp.gate.expert_bias" in names
+
+    @pytest.mark.parametrize(
+        "name", ["Ling-mini-base-2.0", "Ling-mini-2.0", "Ling-flash-base-2.0", "Ling-flash-2.0"]
+    )
+    def test_every_released_checkpoint_tensor_has_a_mapping(self, name):
+        """The tensor names of the full released checkpoints, MTP layer included."""
+        config = _release_config(name)
+        bridge = BailingMoeV2Bridge()
+        bridge.hf_config = config
+        registry = bridge.mapping_registry()
+
+        unmapped = [
+            tensor
+            for tensor in _checkpoint_tensor_shapes(config)
+            if registry.hf_to_megatron_lookup(tensor) is None
+        ]
+
+        assert unmapped == []
 
     def test_mtp_mappings_resolve_live_mcore_parameter_names(self) -> None:
         bridge = BailingMoeV2Bridge()

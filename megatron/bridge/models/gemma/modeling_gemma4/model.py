@@ -606,6 +606,35 @@ class Gemma4DenseTransformerLayer(TransformerLayer):
     * PLE: per-layer embedding residual block after attention + MLP.
     """
 
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+    ) -> float:
+        """Add the PLE gate/output projections owned by this decoder layer.
+
+        The model-level PLE input projection is outside this layer. Normalization,
+        activation and pointwise residual scaling follow Core's exclusions.
+        """
+        flops = super().estimate_flops(
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+            include_backward=include_backward,
+            forward_grad_enabled=forward_grad_enabled,
+        )
+        if self.per_layer_input_gate is not None:
+            flops += (
+                (3 if include_backward else 1)
+                * 4
+                * total_real_tokens_in_batch
+                * self.config.hidden_size
+                * self.config.per_layer_embed_dim
+            )
+        return flops
+
     def __init__(
         self,
         config: TransformerConfig,
