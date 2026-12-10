@@ -129,6 +129,16 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
                 "recompute.",
             )
             return False
+        if config.moe_megakernel_backend == "te":
+            # Fixed-shape TE preprocessing still returns the norm output to the eager
+            # expert backend. It cannot discard that graph-static output for recompute.
+            log_single_rank(
+                logger,
+                logging.WARNING,
+                "Disabling pre_mlp_layernorm recompute for TE MoE partial CUDA graphs: "
+                "the eager expert backend consumes the graph's norm output.",
+            )
+            return False
         if CudaGraphModule.moe_preprocess in config.cuda_graph_modules and (
             config.moe_token_dispatcher_type == "alltoall" or config.moe_latent_size
         ):
@@ -407,9 +417,8 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         """Return the MoE megakernel backend that this layer's TE CUDA graph runs, else None.
 
         The graph contains the megakernel when its scope covers the whole MoE (``moe``, or every
-        module when ``cuda_graph_modules`` is empty). Otherwise the whole MoE layer runs eagerly:
-        TransformerConfig rejects the ``moe_router`` and ``moe_preprocess`` scopes for MOK, whose
-        graphs would end between the router and the megakernel.
+        module when ``cuda_graph_modules`` is empty). TE router/preprocess graphs leave
+        the expert backend eager. MOK does not support these partial MoE scopes.
         """
         if not self.is_moe_layer or (
             self.config.cuda_graph_modules
@@ -493,6 +502,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             if (
                 self.config.moe_shared_expert_intermediate_size is not None
                 and not self.config.moe_shared_expert_overlap
+                and self.config.moe_megakernel_backend != "te"
             ):
                 submodules += [self.mlp.shared_experts]
         return submodules
