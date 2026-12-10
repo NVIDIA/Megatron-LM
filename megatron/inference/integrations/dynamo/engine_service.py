@@ -15,7 +15,11 @@ from megatron.core.utils import get_pg_size
 from megatron.inference.integrations.dynamo.args import add_engine_service_args
 from megatron.inference.integrations.dynamo.dynamic_engine import DynamoDynamicInferenceEngine
 from megatron.inference.integrations.dynamo.telemetry import EngineEventReporter
-from megatron.inference.utils import add_inference_args, get_dynamic_inference_engine
+from megatron.inference.utils import (
+    add_inference_args,
+    exit_distributed_server,
+    get_dynamic_inference_engine,
+)
 from megatron.post_training.arguments import add_modelopt_args
 from megatron.training import get_args
 from megatron.training.argument_utils import inference_cfg_container_from_args
@@ -92,11 +96,8 @@ def main() -> None:
     set_run_config(inference_cfg_container_from_args(args))
     # initialize_megatron() finalizes the config and then builds the runtime services.
     initialize_megatron()
-    try:
+    with exit_distributed_server():
         asyncio.run(_serve())
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
