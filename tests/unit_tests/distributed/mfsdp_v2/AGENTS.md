@@ -16,11 +16,9 @@ antipatterns that agents fall into a lot when writing tests.
 
 - Drive the public API (`fully_shard`, the optimizer, the training loop) and
   assert on what a user can observe. Examples:
-  - Per-step losses compared against a non-sharded or otherwise-equivalent
-    baseline:
+  - Per-step losses:
     `test_gradient_accumulation.py::test_grad_comm_dtype_losses_match_baseline`.
-  - Gradients and updated weights, gathered to full tensors and compared against
-    a dense baseline after each step:
+  - Gradients and updated weights, gathered to full tensors:
     `test_gradient_accumulation.py::test_multiple_backward_calls_match_baseline`.
   - Peak memory (`torch.cuda.max_memory_allocated`):
     `test_memory.py::test_fully_shard_reduces_peak_training_memory`.
