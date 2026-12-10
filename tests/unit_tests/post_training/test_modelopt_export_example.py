@@ -12,6 +12,7 @@ from safetensors import safe_open
 from tokenizers import Tokenizer, models
 from transformers import LlamaConfig, PreTrainedTokenizerFast
 
+from examples.post_training.modelopt import convert_speculative
 from examples.post_training.modelopt import export as export_example
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
@@ -179,3 +180,24 @@ class TestModelOptExportExample:
             assert shapes["model.layers.0.self_attn.q_proj.weight"] == (64, 64)
             assert shapes["model.layers.0.self_attn.k_proj.weight"] == (32, 64)
             assert shapes["model.layers.0.mlp.gate_proj.weight"] == (96, 64)
+
+
+@pytest.mark.parametrize("source", ["model", "tokenizer_only", "override"])
+def test_draft_max_position_embeddings_source(tmp_path, source):
+    if source == "tokenizer_only":
+        tokenizer = Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>"))
+        PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="<unk>").save_pretrained(
+            tmp_path
+        )
+    else:
+        LlamaConfig(max_position_embeddings=1234).save_pretrained(tmp_path)
+    arch_config = {"max_position_embeddings": 77} if source == "override" else {}
+
+    if source == "tokenizer_only":
+        # No model config: keep ModelOpt's default rather than fail the conversion.
+        with pytest.warns(UserWarning, match="falls back to the max sequence length"):
+            convert_speculative.set_draft_max_position_embeddings(arch_config, str(tmp_path), False)
+        assert arch_config == {}
+    else:
+        convert_speculative.set_draft_max_position_embeddings(arch_config, str(tmp_path), False)
+        assert arch_config == {"max_position_embeddings": 77 if source == "override" else 1234}
