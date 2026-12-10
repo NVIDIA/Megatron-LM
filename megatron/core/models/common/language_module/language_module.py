@@ -136,6 +136,12 @@ class LanguageModule(MegatronModule):
     def _setup_mtp_cuda_graphs(self):
         """Wrap `compute_mtp_single_step` with a CudaGraphManager.
 
+        One manager serves the draft steps and the commit pass (`compute_logits=False`): every
+        graphed call passes a `cache_key` that names its graph, and the commit pass's
+        ("mtp_commit", padded_count) keys are distinct from the draft steps' ("mtp", ...) and
+        ("mtp_kv", ...) keys. Replay also checks non-tensor arguments, `compute_logits`
+        included, against the captured call.
+
         Must be called by subclasses after `self.mtp` is created.
         """
         if self.config.cuda_graph_impl == "local":
@@ -467,6 +473,7 @@ class LanguageModule(MegatronModule):
         eager: bool = False,
         cache_key=None,
         mtp_inference_context=None,
+        compute_logits: bool = True,
     ) -> tuple:
         """Compute a single MTP depth for speculative decoding.
 
@@ -484,9 +491,16 @@ class LanguageModule(MegatronModule):
                 function signature. Explictly including them removes the need for a monkey-patch,
                 and makes it straightforward to call the same method with and without eager mode.
                 These arguments are consumed by `CudaGraphManager`, if it exists.
+            mtp_inference_context: Inference context whose metadata routes the MTP layer's
+                draft-attention KV writes and reads, when the MTP KV cache is enabled.
+            compute_logits (bool): Run the output layer. The speculative-decoding commit pass
+                passes False: it needs only the MTP layer's KV writes, so the output layer and its
+                logits are skipped, and the hidden states are not returned either.
 
         Returns:
-            tuple: (new_hidden_states, logits [N, 1, vocab_size]).
+            tuple: (new_hidden_states, logits [N, 1, vocab_size]), or (None, None) when
+            `compute_logits` is False. A CUDA graph keeps the tensors its function returns
+            alive, one set per graph, so the commit pass returns none.
         """
         # CudaGraphManager consumes these args, if it exists
         del eager, cache_key
@@ -498,6 +512,8 @@ class LanguageModule(MegatronModule):
             embedding=self.embedding,
             inference_context=mtp_inference_context,
         )
+        if not compute_logits:
+            return None, None
 
         output_weight = None
         if self.share_embeddings_and_output_weights:

@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from tests.unit_tests.test_utilities import (
     snapshot_process_state,
     te_reads_legacy_grouped_env,
 )
+from tests.unit_tests.testmon_selector import _SelectionOutput
 
 
 def pytest_configure(config):
@@ -36,6 +38,11 @@ def pytest_configure(config):
     """
     os.environ.setdefault("NCCL_MAX_NCHANNELS", "1")
     os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+    # run_ci_test.sh's unit-tests-large scope collects with UNIT_TEST_LARGE_PLAN set, and reads
+    # each case's ranks from the Testmon selector's output there.
+    plan = os.environ.get("UNIT_TEST_LARGE_PLAN")
+    if plan:
+        config.pluginmanager.register(_SelectionOutput(Path(plan)))
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -89,6 +96,14 @@ def pytest_runtest_logreport(report):
             file=sys.stderr,
             flush=True,
         )
+
+
+def pytest_runtest_setup(item):
+    """Run ``large`` tests only when the -m expression names the marker."""
+    if item.get_closest_marker("large") and not re.search(
+        r"\blarge\b", item.config.getoption("markexpr") or ""
+    ):
+        pytest.skip("large test: opt in with -m large")
 
 
 @pytest.fixture(autouse=True)
@@ -208,6 +223,39 @@ def cleanup():
         except Exception:
             return
         torch.distributed.destroy_process_group()
+
+
+# The tests, by path under tests/unit_tests, whose NCCL groups are destroyed when they end: the
+# root files and the packages that create the most groups in their CI buckets. Elsewhere the
+# groups stay until the test process exits.
+DESTROY_NCCL_GROUPS_PATHS = frozenset(
+    {
+        "distributed",
+        "fusions",
+        "inference",
+        "optimizer",
+        "tensor_parallel",
+        "training",
+        "transformer",
+    }
+)
+
+
+def _destroys_nccl_groups(request):
+    parts = request.path.relative_to(Path(__file__).parent).parts
+    in_scope = len(parts) == 1 or parts[0] in DESTROY_NCCL_GROUPS_PATHS
+    return in_scope and not getattr(request.cls, "keep_nccl_process_groups", False)
+
+
+@pytest.fixture(autouse=True)
+def destroy_released_process_groups(request):
+    """For a test in DESTROY_NCCL_GROUPS_PATHS, destroy the NCCL groups it released
+    (Utils.destroy_nccl_process_groups) once it has ended, when nothing it built can still use
+    them."""
+    Utils.destroy_nccl_process_groups = _destroys_nccl_groups(request)
+    yield
+    Utils.destroy_released_process_groups()
+    Utils.destroy_nccl_process_groups = False
 
 
 @pytest.fixture(scope="function", autouse=True)
