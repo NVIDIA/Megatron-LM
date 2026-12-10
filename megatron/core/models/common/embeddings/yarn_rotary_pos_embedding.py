@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Hashable
 from functools import lru_cache
 from typing import Optional
 
@@ -99,7 +98,6 @@ class YarnRotaryEmbedding(RotaryEmbedding):
                 cp_group=cp_group,
             )
 
-        self._track_yarn_inv_freqs()
         if type(self) is YarnRotaryEmbedding:
             self._register_cache_spec(
                 RotaryCacheSpec.from_params(
@@ -116,27 +114,9 @@ class YarnRotaryEmbedding(RotaryEmbedding):
                         "mscale_all_dim": None if mscale_all_dim is None else float(mscale_all_dim),
                         "correction_range_round_to_int": bool(correction_range_round_to_int),
                     },
-                )
+                ),
+                tracked_attrs=("inv_freq_extra", "inv_freq_inter"),
             )
-
-    def _track_yarn_inv_freqs(self) -> None:
-        self._tracked_inv_freq_extra = self.inv_freq_extra
-        self._tracked_inv_freq_extra_version = self.inv_freq_extra._version
-        self._tracked_inv_freq_inter = self.inv_freq_inter
-        self._tracked_inv_freq_inter_version = self.inv_freq_inter._version
-
-    def _get_cache_owner(self) -> Hashable:
-        if (
-            type(self) is YarnRotaryEmbedding
-            and self._is_tracked_unmodified(
-                self.inv_freq_extra, "_tracked_inv_freq_extra", "_tracked_inv_freq_extra_version"
-            )
-            and self._is_tracked_unmodified(
-                self.inv_freq_inter, "_tracked_inv_freq_inter", "_tracked_inv_freq_inter_version"
-            )
-        ):
-            return self._cache_spec
-        return type(self)._cache.instance_owner_key(self)
 
     def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
         device = self.inv_freq_extra.device
@@ -158,27 +138,9 @@ class YarnRotaryEmbedding(RotaryEmbedding):
             not self.rotary_interleaved
         ), "Yarn RoPE does not support interleaved rotary embeddings"
 
-        if self.inv_freq_extra.device.type == 'cpu':
-            # move `inv_freq_extra` to GPU once at the first micro-batch forward pass
-            extra_unmodified = self._is_tracked_unmodified(
-                self.inv_freq_extra, "_tracked_inv_freq_extra", "_tracked_inv_freq_extra_version"
-            )
-            with torch.inference_mode(False):
-                self.inv_freq_extra = self.inv_freq_extra.to(device=torch.cuda.current_device())
-            if extra_unmodified:
-                self._tracked_inv_freq_extra = self.inv_freq_extra
-                self._tracked_inv_freq_extra_version = self.inv_freq_extra._version
-
-        if self.inv_freq_inter.device.type == 'cpu':
-            # move `inv_freq_inter` to GPU once at the first micro-batch forward pass
-            inter_unmodified = self._is_tracked_unmodified(
-                self.inv_freq_inter, "_tracked_inv_freq_inter", "_tracked_inv_freq_inter_version"
-            )
-            with torch.inference_mode(False):
-                self.inv_freq_inter = self.inv_freq_inter.to(device=torch.cuda.current_device())
-            if inter_unmodified:
-                self._tracked_inv_freq_inter = self.inv_freq_inter
-                self._tracked_inv_freq_inter_version = self.inv_freq_inter._version
+        # move `inv_freq_extra` and `inv_freq_inter` to GPU once at the first forward pass
+        self._move_tracked_tensor_to_cuda("inv_freq_extra")
+        self._move_tracked_tensor_to_cuda("inv_freq_inter")
 
         low, high = _yarn_find_correction_range(
             self.beta_fast,

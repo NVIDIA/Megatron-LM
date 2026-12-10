@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, List, Optional, TypeVar
 
 if TYPE_CHECKING:
@@ -39,6 +39,7 @@ __all__ = [
     'RotaryEmbedding',
     'MultimodalRotaryEmbedding',
     'RotaryCacheKey',
+    'RotaryCacheOwner',
     'RotaryCacheSpec',
     'RotaryEmbeddingCache',
     'clear_all_rotary_caches',
@@ -89,6 +90,61 @@ def clear_all_rotary_caches() -> None:
         cache.clear()
 
 
+def _tensor_version(tensor: Tensor) -> int | None:
+    return None if tensor.is_inference() else tensor._version
+
+
+class RotaryCacheOwner:
+    """Tracks a shared ``RotaryCacheSpec`` and arbitrary spec-backing tensor attributes.
+
+    Stored on the owning module instance so it adds no strong references inside
+    ``RotaryEmbeddingCache``. If any tracked tensor attribute is replaced or mutated
+    in-place, ``resolve()`` falls back to an isolated per-instance weakref key.
+    """
+
+    def __init__(
+        self,
+        cache: RotaryEmbeddingCache,
+        spec: RotaryCacheSpec,
+        owner_ref: ReferenceType[object],
+        tracked: dict[str, tuple[Tensor, int | None]],
+    ) -> None:
+        self._cache = cache
+        self.spec = spec
+        self._owner_ref = owner_ref
+        self._tracked = tracked
+
+    def is_attr_unmodified(self, instance: object, attr: str) -> bool:
+        """Return True iff ``attr`` on ``instance`` still holds its tracked unmodified tensor."""
+        entry = self._tracked.get(attr)
+        if entry is None:
+            return False
+        tracked_tensor, tracked_version = entry
+        current = getattr(instance, attr, None)
+        return (
+            isinstance(current, Tensor)
+            and tracked_version is not None
+            and not current.is_inference()
+            and current is tracked_tensor
+            and current._version == tracked_version
+        )
+
+    def is_valid(self, instance: object) -> bool:
+        """Return True iff every tracked tensor attribute on ``instance`` is unmodified."""
+        return all(self.is_attr_unmodified(instance, attr) for attr in self._tracked)
+
+    def refresh_attr(self, attr: str, tensor: Tensor) -> None:
+        """Update the tracked snapshot for ``attr`` after an intentional internal migration."""
+        if attr in self._tracked:
+            self._tracked[attr] = (tensor, _tensor_version(tensor))
+
+    def resolve(self, instance: object) -> Hashable:
+        """Return the shared spec when valid, or fall back to a per-instance weakref key."""
+        if self.is_valid(instance):
+            return self.spec
+        return self._cache.instance_owner_key(instance)
+
+
 class RotaryEmbeddingCache:
     """Shared, CUDA-graph-safe LRU cache for RoPE embeddings, cos/sin tables, and custom payloads.
 
@@ -105,12 +161,22 @@ class RotaryEmbeddingCache:
         self._spec_owners: dict[Hashable, set[ReferenceType[object]]] = {}
         _REGISTERED_CACHES.add(self)
 
-    def register_owner(self, instance: object, spec: RotaryCacheSpec) -> ReferenceType[object]:
+    def register_owner(
+        self, instance: object, spec: RotaryCacheSpec, tracked_attrs: Sequence[str] = ()
+    ) -> RotaryCacheOwner:
         """Track a live instance sharing ``spec`` and evict entries when the last owner dies.
 
         Multiple instances (e.g., RotaryEmbedding in different model layers) with the same spec
-        should share the exact same cache and capacity.
+        should share the exact same cache and capacity. Any tensor attribute names listed in
+        ``tracked_attrs`` are guarded by identity and ``_version`` so mutating them falls back
+        to a per-instance cache key.
         """
+        tracked: dict[str, tuple[Tensor, int | None]] = {}
+        for attr in tracked_attrs:
+            tensor = getattr(instance, attr)
+            if not isinstance(tensor, Tensor):
+                raise TypeError(f"Tracked cache attribute '{attr}' must be a Tensor.")
+            tracked[attr] = (tensor, _tensor_version(tensor))
 
         def _on_owner_gc(expired_ref: ReferenceType[object]) -> None:
             owners = self._spec_owners.get(spec)
@@ -123,7 +189,7 @@ class RotaryEmbeddingCache:
 
         owner_ref = ref(instance, _on_owner_gc)
         self._spec_owners.setdefault(spec, set()).add(owner_ref)
-        return owner_ref
+        return RotaryCacheOwner(self, spec, owner_ref, tracked)
 
     def instance_owner_key(self, instance: object) -> ReferenceType[object]:
         """Return a per-instance weakref key for unshared or mutated embedding modules."""
@@ -263,7 +329,6 @@ class RotaryEmbedding(nn.Module):
             cp_group = parallel_state.get_context_parallel_group(check_initialized=False)
         self.cp_group = cp_group
 
-        self._track_inv_freq()
         if type(self) is RotaryEmbedding:
             self._register_cache_spec(
                 RotaryCacheSpec.from_params(
@@ -280,31 +345,23 @@ class RotaryEmbedding(nn.Module):
                         "rope_scaling": bool(rope_scaling),
                         "rope_scaling_factor": float(rope_scaling_factor) if rope_scaling else None,
                     },
-                )
+                ),
+                tracked_attrs=("inv_freq",),
             )
 
-    def _track_inv_freq(self) -> None:
-        self._tracked_inv_freq = self.inv_freq
-        self._tracked_inv_freq_version = self.inv_freq._version
-
-    def _is_tracked_unmodified(self, tensor: Tensor, ref_attr: str, version_attr: str) -> bool:
-        return (
-            not tensor.is_inference()
-            and getattr(self, ref_attr, None) is tensor
-            and tensor._version == getattr(self, version_attr, -1)
+    def _register_cache_spec(
+        self, spec: RotaryCacheSpec, tracked_attrs: Sequence[str] = ()
+    ) -> None:
+        self._cache_owner = type(self)._cache.register_owner(
+            self, spec, tracked_attrs=tracked_attrs
         )
 
-    def _register_cache_spec(self, spec: RotaryCacheSpec) -> None:
-        self._cache_spec = spec
-        self._cache_owner_ref = type(self)._cache.register_owner(self, spec)
-
     def _get_cache_owner(self) -> Hashable:
-        # Only share across unmodified instances of the exact class; subclasses or
-        # instances with mutated inv_freq fall back to per-instance weakref keys.
-        if type(self) is RotaryEmbedding and self._is_tracked_unmodified(
-            self.inv_freq, "_tracked_inv_freq", "_tracked_inv_freq_version"
-        ):
-            return self._cache_spec
+        # Only share across unmodified registered instances; subclasses or instances
+        # with mutated tracked tensors fall back to per-instance weakref keys.
+        owner = getattr(self, "_cache_owner", None)
+        if owner is not None:
+            return owner.resolve(self)
         return type(self)._cache.instance_owner_key(self)
 
     def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
@@ -421,23 +478,24 @@ class RotaryEmbedding(nn.Module):
 
         return freqs
 
-    def _move_inv_freq_to_cuda(self) -> None:
-        if self.inv_freq.device.type != 'cpu':
+    def _move_tracked_tensor_to_cuda(self, attr: str) -> None:
+        tensor = getattr(self, attr)
+        if tensor.device.type != 'cpu':
             return
-        was_unmodified = self._is_tracked_unmodified(
-            self.inv_freq, "_tracked_inv_freq", "_tracked_inv_freq_version"
-        )
+        owner = getattr(self, "_cache_owner", None)
+        was_unmodified = owner is not None and owner.is_attr_unmodified(self, attr)
         with torch.inference_mode(False):
-            self.inv_freq = self.inv_freq.to(device=torch.cuda.current_device())
+            moved = tensor.to(device=torch.cuda.current_device())
+        setattr(self, attr, moved)
         if was_unmodified:
-            self._track_inv_freq()
+            owner.refresh_attr(attr, moved)
 
     def get_cos_sin(self, max_seq_len: int, offset: int = 0) -> tuple[Tensor, Tensor]:
         """Cosine and sine values for RoPE are precomputed for all positions up to the maximum
         sequence length"""
         # Match get_emb(): CPU initialization defers this persistent tensor's
         # device transfer until its first inference forward.
-        self._move_inv_freq_to_cuda()
+        self._move_tracked_tensor_to_cuda("inv_freq")
         freqs = self.get_freqs_non_repeated(max_seq_len, offset)
         cos = torch.cos(freqs)
         sin = torch.sin(freqs)
@@ -454,7 +512,7 @@ class RotaryEmbedding(nn.Module):
             Tensor: Embeddings after applying RoPE.
         """
         # move `inv_freq` to GPU once at the first micro-batch forward pass
-        self._move_inv_freq_to_cuda()
+        self._move_tracked_tensor_to_cuda("inv_freq")
 
         freqs = self.get_freqs_non_repeated(max_seq_len, offset)
         # first part even vector components, second part odd vector components,
