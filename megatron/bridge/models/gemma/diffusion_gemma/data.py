@@ -147,7 +147,8 @@ class DiffusionGemmaJSONLDataset(Dataset):
     blocks are appended to the encoder context, and the current and later blocks never enter it.
 
     Like MLM's GPT datasets, a split shorter than the ``num_samples`` training asks of it repeats
-    its blocks up to that many samples, so MLM's samplers always get a full global microbatch.
+    its blocks up to that many samples, in a new shuffle on each pass over them, so MLM's samplers
+    always get a full global microbatch.
     """
 
     def __init__(
@@ -165,6 +166,7 @@ class DiffusionGemmaJSONLDataset(Dataset):
         # MLM's loader reads the split to pick the evaluation micro batch size.
         self.split = split
         self.num_samples = num_samples
+        self._pass_orders: dict[int, list[int]] = {}
         self.rows: list[dict[str, Any]] = []
         self.targets: list[torch.Tensor] = []
         self.blocks: list[tuple[int, int]] = []
@@ -200,11 +202,31 @@ class DiffusionGemmaJSONLDataset(Dataset):
         """Return the number of target blocks (not JSONL rows), or ``num_samples`` if larger."""
         return max(len(self.blocks), self.num_samples or 0)
 
+    def _block(self, index: int) -> tuple[int, int]:
+        """The (row, offset) block of sample ``index``.
+
+        A repeated split is a sequence of passes over its blocks, each in its own seeded order. The
+        index modulo the block count would instead give every data-parallel rank the same block
+        whenever a rank's sampler bucket holds a multiple of the block count.
+        """
+        count = len(self.blocks)
+        if len(self) == count:
+            return self.blocks[index]
+        pass_index, position = divmod(index, count)
+        order = self._pass_orders.get(pass_index)
+        if order is None:
+            if len(self._pass_orders) >= 64:
+                self._pass_orders.clear()
+            generator = torch.Generator().manual_seed(self.config.seed * 1_000_003 + pass_index)
+            order = torch.randperm(count, generator=generator).tolist()
+            self._pass_orders[pass_index] = order
+        return self.blocks[order[position]]
+
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         """Process one CPU example that sees only its earlier target blocks."""
         from PIL import Image
 
-        row_index, offset = self.blocks[int(index) % len(self.blocks)]
+        row_index, offset = self._block(int(index))
         messages = deepcopy(self.rows[row_index]["messages"])
         for message in messages:
             content = message.get("content")

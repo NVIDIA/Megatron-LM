@@ -82,6 +82,10 @@ def diffusion_gemma_26b_sft_config(hf_model_path: str = HF_MODEL_ID) -> Pretrain
     cfg.scheduler.start_weight_decay = 0.0
     cfg.scheduler.end_weight_decay = 0.0
     cfg.ddp.data_parallel_sharding_strategy = "no_shard"
+    # As in Megatron Bridge's recipe: a text-only microbatch leaves the trainable vision tower
+    # without gradients, and overlapped reduction waits for every parameter of a bucket.
+    cfg.ddp.overlap_grad_reduce = False
+    cfg.optimizer.overlap_param_gather = False
     cfg.checkpoint.save_interval = 100
 
     # DiffusionGemma brings its own datasets (see diffusion_gemma_data_config).

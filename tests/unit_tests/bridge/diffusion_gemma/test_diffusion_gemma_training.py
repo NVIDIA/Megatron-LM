@@ -79,6 +79,8 @@ def test_recipe_is_the_bridge_sft_setup_on_native_configs(hf_checkpoint_dir):
     assert transformer.recompute_granularity == "full" and transformer.recompute_num_layers == 1
     assert transformer.moe_use_grouped_tensor is True
     assert cfg.model.diffusion_self_conditioning_prob == 0.5
+    # As Megatron Bridge's recipe: text-only microbatches leave the vision tower without gradients.
+    assert not cfg.ddp.overlap_grad_reduce and not cfg.optimizer.overlap_param_gather
     assert cfg.model.diffusion_encoder_loss_weight == 1.0
     assert (cfg.train.global_batch_size, cfg.train.micro_batch_size) == (8, 1)
     assert cfg.data.dataset is None and cfg.data.dataloader.dataloader_type == "cyclic"

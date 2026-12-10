@@ -333,6 +333,45 @@ def test_short_split_repeats_up_to_the_requested_samples_for_the_cyclic_sampler(
     assert (len(train), len(valid)) == (16, 1)  # full validation (None) reads the split as is
 
 
+@pytest.mark.parametrize("data_sharding", [True, False])
+def test_repeated_split_gives_data_parallel_ranks_different_examples(
+    monkeypatch, tmp_path, data_sharding
+):
+    import transformers
+
+    from megatron.training.datasets.data_samplers import MegatronPretrainingRandomSampler
+
+    path = tmp_path / "train.jsonl"
+    _write_rows(path, [_row(str(10 + row)) for row in range(8)])  # eight one-block rows
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", lambda path: _Processor())
+    config = DiffusionGemmaDataConfig(
+        train_path=str(path), hf_processor_path="processor", canvas_length=8
+    )
+    train, _, _ = config.build((64, None, None))
+    ranks = 8
+    indices = [
+        [
+            index
+            for (index,) in MegatronPretrainingRandomSampler(
+                train,
+                total_samples=len(train),
+                consumed_samples=0,
+                micro_batch_size=1,
+                data_parallel_rank=rank,
+                data_parallel_size=ranks,
+                data_sharding=data_sharding,
+            )
+        ]
+        for rank in range(ranks)
+    ]
+    rows = [[int(train[index]["canvas_ids"][0]) - 10 for index in rank] for rank in indices]
+    # Each global microbatch takes one sample from every rank.
+    distinct = [len({rank[step] for rank in rows}) for step in range(len(rows[0]))]
+    assert sum(distinct) / len(distinct) > 4  # eight random draws of eight rows give about 5.3
+    counts = torch.bincount(torch.tensor(rows).flatten(), minlength=8)
+    assert counts.tolist() == [8] * 8  # every row repeats equally often
+
+
 def test_splits_are_marked_so_evaluation_uses_its_micro_batch_size(monkeypatch, tmp_path):
     from megatron.core.datasets.utils import Split
     from megatron.training.datasets import data_samplers
