@@ -3,7 +3,7 @@
 """Triton row accumulation for the Engram symmetric (GIN/LSA) lookup.
 
 Ported from NVIDIA/Megatron-LM#7224 by Hongxiao Bai (hxbai), commits 610449cd5 and 906ccd59e.
-The kernel is verbatim.
+The row guard also skips padding in fixed-capacity CUDA Graph buffers.
 
 :func:`accumulate_rows` adds ``gradients[i]`` to ``target[rows[i]]``. It launches one program
 per position of the stably sorted rows. The first position of every run of equal rows sums the
@@ -49,7 +49,7 @@ def _engram_accumulate_rows_kernel(
     row = tl.load(rows + source * ROW_STRIDE)
     previous = tl.load(order + first - 1, first > 0, other=0)
     previous_row = tl.load(rows + previous * ROW_STRIDE)
-    if (first == 0) | (row != previous_row):
+    if (row >= 0) & ((first == 0) | (row != previous_row)):
         cols = tl.arange(0, BLOCK_D)
         values = tl.full((BLOCK_D,), 0, tl.float32)
         more = True
