@@ -754,6 +754,22 @@ class TestWideResidualStaticConstruction:
         config = _wide_config(cuda_graph_impl="local", inference_cuda_graph_scope="block")
         assert config.inference_cuda_graph_scope.name == "block"
 
+    @pytest.mark.parametrize(
+        "deprecated_modules, migrated",
+        [
+            ("full_iteration", {"cuda_graph_impl": "full_iteration"}),
+            ("full_iteration_inference", {"inference_cuda_graph_scope": "block"}),
+        ],
+    )
+    def test_wide_residual_checks_migrated_deprecated_cuda_graph_modules(
+        self, deprecated_modules, migrated
+    ):
+        """The guard sees the CUDA graph setup after deprecated cuda_graph_modules migrate."""
+        config = _wide_config(cuda_graph_impl="local", cuda_graph_modules=deprecated_modules)
+        for attr, value in migrated.items():
+            actual = getattr(config, attr)
+            assert getattr(actual, "name", actual) == value
+
 
 class TestWideResidualLayerIntegration:
     @staticmethod
