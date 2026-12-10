@@ -432,6 +432,40 @@ class TestClipQK:
         torch.testing.assert_close(weight.main_param, expected_weight.float())
         assert attention.core_attention.current_max_attn_logits is None
 
+    def test_clip_qk_keeps_unclipped_groups_exact(self):
+        """Groups at or below the threshold keep their weights bit for bit."""
+        transformer_config = TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            qk_clip=True,
+            # In bfloat16, 61 * (1 / 61) rounds to 0.99609375.
+            qk_clip_threshold=61.0,
+            qk_clip_alpha=0.5,
+        )
+        attention = SelfAttention(
+            transformer_config,
+            get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+            layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
+        )
+        attention.cuda()
+
+        weight = attention.linear_qkv.weight
+        original_groups = weight.detach().clone().view(4, -1, weight.shape[-1])
+        attention.core_attention.current_max_attn_logits = torch.tensor(
+            [122.0, 61.0, 30.5, -8.0], device='cuda', dtype=torch.bfloat16
+        )
+
+        attention.clip_qk()
+
+        groups = weight.detach().view(4, -1, weight.shape[-1])
+        assert torch.equal(groups[1:], original_groups[1:])
+        assert not torch.equal(groups[0], original_groups[0])
+
 
 @pytest.mark.parametrize("output_gate", [False, True])
 class TestSelfAttention:

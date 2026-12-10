@@ -1768,11 +1768,13 @@ class MLASelfAttention(MultiLatentAttention):
                 self.num_attention_heads_per_partition,
             ), f"current_max_attn_logits shape is not ({self.num_attention_heads_per_partition},) \
                 but {self.core_attention.current_max_attn_logits.shape}"
-            self.qk_clip_balancing_eta = (
-                self.config.qk_clip_threshold
-                / self.core_attention.current_max_attn_logits.clamp_min(
-                    self.config.qk_clip_threshold
-                )
+            # Scale only the heads above the threshold. The others keep exactly one: the
+            # quotient is negative for a negative maximum and can round below one elsewhere.
+            max_attn_logits = self.core_attention.current_max_attn_logits
+            self.qk_clip_balancing_eta = torch.where(
+                max_attn_logits <= self.config.qk_clip_threshold,
+                1.0,
+                torch.clamp(self.config.qk_clip_threshold / max_attn_logits, max=1.0),
             ).view(self.num_attention_heads_per_partition, 1, 1)
             assert torch.all(self.qk_clip_balancing_eta <= 1.0)
 

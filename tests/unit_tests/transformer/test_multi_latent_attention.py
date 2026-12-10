@@ -1351,6 +1351,39 @@ class TestMLAClipQK:
         torch.testing.assert_close(kv_weight.main_param, expected_kv_weight.float())
         assert attention.core_attention.current_max_attn_logits is None
 
+    def test_clip_qk_keeps_unclipped_heads_exact(self):
+        """Heads at or below the threshold keep their weights bit for bit."""
+        if not is_te_min_version("1.10.0"):
+            pytest.skip("MLA requires TransformerEngine >= 1.10.0")
+
+        # In bfloat16, 61 * (1 / 61) rounds to 0.99609375.
+        self.transformer_config.qk_clip_threshold = 61.0
+        attention = MLASelfAttention(
+            self.transformer_config,
+            get_mla_self_attn_submodules(),
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+        attention.cuda()
+
+        q_weight = attention.linear_q_up_proj.weight
+        kv_weight = attention.linear_kv_up_proj.weight
+        original_q_heads = q_weight.detach().clone().view(4, -1, q_weight.shape[-1])
+        original_kv_heads = kv_weight.detach().clone().view(4, -1, kv_weight.shape[-1])
+        attention.core_attention.current_max_attn_logits = torch.tensor(
+            [122.0, 61.0, 30.5, -8.0], device='cuda', dtype=torch.bfloat16
+        )
+
+        attention.clip_qk()
+
+        q_heads = q_weight.detach().view(4, -1, q_weight.shape[-1])
+        kv_heads = kv_weight.detach().view(4, -1, kv_weight.shape[-1])
+        assert torch.equal(q_heads[1:], original_q_heads[1:])
+        assert torch.equal(kv_heads[1:], original_kv_heads[1:])
+        assert not torch.equal(q_heads[0], original_q_heads[0])
+        assert not torch.equal(kv_heads[0], original_kv_heads[0])
+
     def test_clip_qk_with_absorption_raises_error(self):
         """Test that clip_qk raises ValueError when in absorption mode."""
         if not is_te_min_version("1.10.0"):
