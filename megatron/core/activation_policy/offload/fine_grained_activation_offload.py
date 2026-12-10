@@ -1321,13 +1321,27 @@ class ChunkOffloadHandler:
         """Return True if the group has tensors currently offloaded to CPU."""
         return any(isinstance(state, tuple) for state in group._tensors.values())
 
+    def _bulk_reload_attn_pair(self):
+        """Reload the next group, and when attn_proj is paired with core_attn, reload both
+        together so core_attn H2D overlaps preceding layers instead of stalling inside the
+        attention CUDA graph."""
+        top_name = self._groups_to_reload[-1]._name
+        self.bulk_reload_group()
+        if (
+            is_graph_capturing()
+            and top_name == "attn_proj"
+            and len(self._groups_to_reload) > 0
+            and self._groups_to_reload[-1]._name == "core_attn"
+        ):
+            self.bulk_reload_group()
+
     def pre_reload_last_layer(self):
         """Pre-reload the last layer of this chunk to hide reload latency."""
         debug_rank("pre_reload_last_layer")
         debug_rank(f"len(self._groups_to_reload) {len(self._groups_to_reload)}")
         if len(self._groups_to_reload) > 0:
             # Reload the last group (last layer) early
-            self.bulk_reload_group()
+            self._bulk_reload_attn_pair()
 
     def should_bulk_offload(self, group):
         """Determine if the current group should be offloaded."""
@@ -1412,8 +1426,8 @@ class ChunkOffloadHandler:
         """Reload the next group of tensors from CPU to GPU."""
         debug_rank("--bulk_reload")
         if len(self._groups_to_reload) > 0:
-            # Reload the next layer group
-            self.bulk_reload_group()
+            # Reload the next layer group (or attn_proj + core_attn pair together)
+            self._bulk_reload_attn_pair()
         else:
             # Pre-load the last layer of the next backward chunk to hide latency
             next_backward_chunk = PipelineOffloadManager.get_instance().front_backward_chunk()
@@ -1439,11 +1453,21 @@ class ChunkOffloadHandler:
             PipelineOffloadManager.get_instance().pop_backward_chunk(name)
         cur_backward_chunk = PipelineOffloadManager.get_instance().cur_backward_chunk()
         assert cur_backward_chunk is self, f"Chunk mismatch {cur_backward_chunk} {self}"
-        # Wait for reload to complete before using tensors
-        if not is_graph_capturing() and len(self._reloading_group) > 0:
+        # Wait for reload to complete before using tensors.
+        # Under CUDA graph capture, a reload launched earlier in the same graph
+        # (e.g. attn_proj triggering core_attn reload inside one attention graph)
+        # has forked h2d_stream into the active capture and must be joined before
+        # the consumer backward reads the reloaded buffers.
+        if len(self._reloading_group) > 0:
             for reloading_group in self._reloading_group:
                 if reloading_group._name == name:
-                    reloading_group.wait_reload_event(torch.cuda.current_stream())
+                    if not is_graph_capturing():
+                        reloading_group.wait_reload_event(torch.cuda.current_stream())
+                    else:
+                        with torch.cuda.stream(self.h2d_stream):
+                            h2d_capturing = torch.cuda.is_current_stream_capturing()
+                        if h2d_capturing:
+                            torch.cuda.current_stream().wait_stream(self.h2d_stream)
                     self._reloading_group.remove(reloading_group)
                     break
 
@@ -1496,6 +1520,14 @@ class ChunkOffloadHandler:
                 "its backward pass."
             )
             self._groups_to_reload.pop()
+        # If attn_proj and core_attn were preloaded as a pair, defer the next layer reload
+        # until core_attn finishes its backward so h2d_stream is not forked mid-graph.
+        if (
+            current_group is not None
+            and current_group._name == "attn_proj"
+            and any(g._name == "core_attn" for g in self._reloading_group)
+        ):
+            return
         self.bulk_reload()
 
 

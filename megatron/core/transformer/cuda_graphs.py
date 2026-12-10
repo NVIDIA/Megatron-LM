@@ -3511,6 +3511,16 @@ class TECudaGraphHelper:
             # a subsequence of this capture order, preserving the existing input
             # buffer lifetimes without wrapping around the captured graph list.
             self.num_microbatches = get_num_microbatches()
+            if self.config.fine_grained_activation_offloading:
+                from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+                    PipelineOffloadManager,
+                )
+
+                cached = len(PipelineOffloadManager.get_instance()._cached_chunks_forward)
+                if cached > 0 and cached % self.num_model_chunks == 0:
+                    offload_mbs = cached // self.num_model_chunks
+                    if 0 < offload_mbs < self.num_microbatches:
+                        self.num_microbatches = offload_mbs
 
         _, _, num_warmup_microbatches, _ = get_pp_rank_microbatches(
             self.num_microbatches,
