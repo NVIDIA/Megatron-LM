@@ -1153,8 +1153,7 @@ class AutoBridge(Generic[MegatronModelT]):
 
         With ``preserve_parameter_dtype=True``, converted tensors retain their dtypes
         without source-format requantization, and the saved config describes floating
-        weights. Fold weight quantizers before calling this method for fake-quantized
-        evaluation; packed deployment uses ``save_hf_pretrained_modelopt()``.
+        weights. Mixed floating-point and integer tensors keep their individual dtypes.
 
         If the original model was loaded with trust_remote_code=True, any custom
         modeling files (e.g., modeling_*.py, configuration_*.py) will be preserved
