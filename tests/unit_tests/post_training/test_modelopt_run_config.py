@@ -112,6 +112,30 @@ def test_whole_run_yaml_roundtrip(tmp_path, hybrid, training, kd):
     restore.assert_called_once_with("/replacement", restored.checkpoint)
 
 
+def test_modelopt_inference_uses_supplied_model_config():
+    args = make_modelopt_test_args(export_default_te_spec=True)
+    model = mc.modelopt_model_config_from_args(make_modelopt_test_args())
+    model.vocab_size = 257
+    model.should_pad_vocab = True
+    model.make_vocab_size_divisible_by = 128
+
+    cfg = mc.modelopt_inference_config_from_args(args, model_cfg=model)
+
+    assert cfg.model is model
+    assert cfg.model.transformations.default_te_spec
+    assert cfg.model.vocab_size == 257
+    assert cfg.tokenizer.padded_vocab_size == 384
+
+
+def test_modelopt_inference_rejects_supplied_parallelism_mismatch():
+    args = make_modelopt_test_args()
+    model = mc.modelopt_model_config_from_args(args)
+    model.transformer.context_parallel_size = 2
+
+    with pytest.raises(ValueError, match="context_parallel_size"):
+        mc.modelopt_inference_config_from_args(args, model_cfg=model)
+
+
 def test_tokenizer_finalizes_same_model_used_for_build():
     cfg = mc.modelopt_inference_config_from_args(make_modelopt_test_args())
     model = cfg.model

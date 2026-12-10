@@ -23,6 +23,7 @@ from megatron.training.models.gpt import GPTModelConfig
 from megatron.training.models.hybrid import HybridModelConfig
 from megatron.training.models.transforms import ModelTransformConfig
 from megatron.training.utils import is_hybrid_model
+from megatron.training.vocab_utils import model_vocab_size
 
 logger = logging.getLogger(__name__)
 
@@ -244,20 +245,51 @@ def apply_modelopt_model_config(
     return model_config
 
 
-def modelopt_inference_config_from_args(args: Namespace, *, disable_moe_grouped_gemm: bool = False):
+def modelopt_inference_config_from_args(
+    args: Namespace,
+    *,
+    model_cfg: GPTModelConfig | HybridModelConfig | None = None,
+    disable_moe_grouped_gemm: bool = False,
+):
     """Translate CLI once; build later from the populated inference run container.
 
-    Tokenizer vocabulary is finalized after runtime services initialize. Legacy
-    services can still use get_args(); model construction uses this container.
+    A supplied model config retains its architecture and is updated in place with
+    the requested ModelOpt settings. Its parallel sizes must match the launch,
+    and an explicit model vocabulary size takes precedence over the tokenizer-derived size.
     """
     from megatron.training.argument_utils import inference_cfg_container_from_args
 
     if args.init_model_with_meta_device:
         args.use_cpu_initialization = True
-    model = modelopt_model_config_from_args(
-        args, disable_moe_grouped_gemm=disable_moe_grouped_gemm, vocab_size_from_tokenizer=True
-    )
-    return inference_cfg_container_from_args(args, model_cfg=model)
+    if model_cfg is None:
+        model_cfg = modelopt_model_config_from_args(
+            args, disable_moe_grouped_gemm=disable_moe_grouped_gemm, vocab_size_from_tokenizer=True
+        )
+        return inference_cfg_container_from_args(args, model_cfg=model_cfg)
+
+    transformer = model_cfg.transformer
+    for field in (
+        "tensor_model_parallel_size",
+        "pipeline_model_parallel_size",
+        "context_parallel_size",
+        "expert_model_parallel_size",
+        "expert_tensor_parallel_size",
+    ):
+        if getattr(transformer, field) != getattr(args, field):
+            raise ValueError(f"Model config and CLI disagree on {field}")
+    if args.init_model_with_meta_device:
+        transformer.init_model_with_meta_device = True
+        transformer.use_cpu_initialization = True
+    apply_modelopt_model_config(model_cfg, args, disable_moe_grouped_gemm=disable_moe_grouped_gemm)
+    cfg = inference_cfg_container_from_args(args, model_cfg=model_cfg)
+    if model_cfg.vocab_size is not None:
+        cfg.tokenizer.padded_vocab_size = model_vocab_size(
+            model_cfg.vocab_size,
+            should_pad_vocab=model_cfg.should_pad_vocab,
+            make_vocab_size_divisible_by=model_cfg.make_vocab_size_divisible_by,
+            tensor_model_parallel_size=transformer.tensor_model_parallel_size,
+        )
+    return cfg
 
 
 def build_inference_models(cfg, *, device: str = "cuda", mixed_precision: bool = True) -> list:
