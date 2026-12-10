@@ -927,13 +927,22 @@ class DSGQACoreAttention(MegatronModule):
                     "Packed THD DSA-GQA expects batch size 1, got "
                     f"query={query.shape}, hidden_states={hidden_states.shape}."
                 )
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "Packed DSA-GQA does not support CUDA graph capture because document "
+                    "segmentation reads cu_seqlens on the host."
+                )
             cu_seqlens_q, cu_seqlens_kv = get_packed_qk_cu_seqlens(packed_seq_params)
             cu_list = cu_seqlens_q.tolist()
             if cu_seqlens_kv is not cu_seqlens_q and cu_seqlens_kv.tolist() != cu_list:
                 raise NotImplementedError(
                     "Packed DSA-GQA requires matching query and key/value cu_seqlens."
                 )
-            unpadded_cu_q = packed_seq_params.cu_seqlens_q
+            unpadded_cu_q = (
+                packed_seq_params.logical_cu_seqlens_q
+                if packed_seq_params.logical_cu_seqlens_q is not None
+                else packed_seq_params.cu_seqlens_q
+            )
             if unpadded_cu_q is not None and unpadded_cu_q is not cu_seqlens_q:
                 unpadded_list = unpadded_cu_q.tolist()
                 if len(unpadded_list) != len(cu_list):

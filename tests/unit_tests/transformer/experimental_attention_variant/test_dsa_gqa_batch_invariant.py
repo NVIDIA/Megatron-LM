@@ -221,6 +221,9 @@ def _bi_cp_config(**overrides):
 
 
 def test_dsa_gqa_cp_config_validation():
+    from megatron.core.transformer.enums import CudaGraphModule
+    from megatron.core.utils import is_te_min_version
+
     _bi_cp_config(context_parallel_size=2, cp_comm_type="all_gather")
     _bi_cp_config(context_parallel_size=4, cp_comm_type="allgather", batch_invariant_mode=False)
     with pytest.raises(AssertionError, match="all_?gather"):
@@ -234,6 +237,27 @@ def test_dsa_gqa_cp_config_validation():
             dsa_kernel_backend="reference",
             batch_invariant_mode=False,
         )
+    with pytest.raises(AssertionError, match="CUDA graph capture"):
+        _bi_cp_config(
+            sequence_packing_scheduler="dp_balanced",
+            max_seqlen_per_dp_cp_rank=1024,
+            pad_packed_seq_alignment="max",
+            cuda_graph_thd_max_packed_sequences=4,
+            cuda_graph_impl="local",
+            cuda_graph_modules=[CudaGraphModule.attn],
+            batch_invariant_mode=False,
+        )
+    if is_te_min_version("2.18.0"):
+        with pytest.raises(AssertionError, match="CUDA graph capture"):
+            _bi_cp_config(
+                sequence_packing_scheduler="dp_balanced",
+                max_seqlen_per_dp_cp_rank=1024,
+                pad_packed_seq_alignment="max",
+                cuda_graph_thd_max_packed_sequences=4,
+                cuda_graph_impl="transformer_engine",
+                cuda_graph_modules=[CudaGraphModule.attn],
+                batch_invariant_mode=False,
+            )
 
 
 def _build_core_attention(config, cp_comm_type="all_gather"):
@@ -892,6 +916,41 @@ def test_dsa_gqa_packed_padding_excluded_from_indexer_loss(sparse_loss):
         torch.testing.assert_close(pad0_loss, ref_loss, rtol=1e-4, atol=1e-5)
         torch.testing.assert_close(pad0_dwq, ref_dwq, rtol=1e-3, atol=1e-3)
         torch.testing.assert_close(pad0_dwk, ref_dwk, rtol=1e-3, atol=1e-3)
+
+        # Also exercise the CP=1 batch builder, where cu_seqlens_q holds padded offsets for TE
+        # compatibility and logical_cu_seqlens_q carries the unpadded lengths.
+        from megatron.core.context_parallel import get_batches_on_this_cp_rank
+
+        cu_real_b = torch.tensor(
+            [[0, *torch.tensor(real_lengths).cumsum(0).tolist()]], dtype=torch.int32, device=device
+        )
+        cu_pad_b = torch.tensor(
+            [[0, *torch.tensor(padded_lengths).cumsum(0).tolist()]],
+            dtype=torch.int32,
+            device=device,
+        )
+        cp1_batch = get_batches_on_this_cp_rank(
+            {
+                "cu_seqlens": cu_real_b,
+                "cu_seqlens_padded": cu_pad_b,
+                "max_seqlen": torch.tensor([max(padded_lengths)], dtype=torch.int32, device=device),
+            },
+            boundary_layout="contiguous",
+            dynamic_cp=False,
+            cp_group=parallel_state.get_context_parallel_group(),
+        )
+        builder_params = cp1_batch.get_packed_seq_params("contiguous")
+        assert torch.equal(builder_params.cu_seqlens_q, cu_pad_b[0])
+        assert torch.equal(builder_params.cu_seqlens_q_padded, cu_pad_b[0])
+        assert torch.equal(builder_params.logical_cu_seqlens_q, cu_real_b[0])
+        with set_batch_invariant_mode(True):
+            b_out, b_loss, b_dwq, b_dwk = _run_step(
+                core1, q_pad1, k_pad1, v_pad1, h_pad1, g_pad, builder_params
+            )
+        assert torch.equal(_extract_real(b_out), ref_out)
+        torch.testing.assert_close(b_loss, ref_loss, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(b_dwq, ref_dwq, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(b_dwk, ref_dwk, rtol=1e-3, atol=1e-3)
     finally:
         Utils.destroy_model_parallel()
 
@@ -1036,5 +1095,89 @@ def test_dsa_gqa_runtime_cp1_under_static_cp2(sparse_loss):
         torch.testing.assert_close(dv, ref_dv, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(dwq, ref_dwq, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(dwk, ref_dwk, rtol=2e-2, atol=2e-2)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_dsa_gqa_bi_skips_rescore_without_sparse_loss_and_chunks_torch_fallback(monkeypatch):
+    """BI routing skips selected-key rescoring when sparse loss is off, and chunks torch fallback."""
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        set_batch_invariant_mode,
+    )
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.experimental_attention_variant import dsa_min_memory
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        DSAIndexerLossLoggingHelper,
+    )
+    from tests.unit_tests.test_utilities import Utils
+
+    # 1. Chunked torch fallback in _simplified_selected_index_scores matches unchunked einsum.
+    device = torch.device("cuda")
+    torch.manual_seed(71)
+    sq, batch, topk, dim = 130, 2, 192, INDEX_DIM
+    q_index = torch.randn(sq, batch, 1, dim, device=device, dtype=torch.bfloat16)
+    key = torch.randn(sq + 64, batch, 1, dim, device=device, dtype=torch.bfloat16)
+    topk_indices = torch.randint(0, sq + 64, (batch, sq, topk), device=device, dtype=torch.int64)
+    q_start = 17
+    score_scale = dim**-0.5
+
+    with dsa_min_memory._triton_dispatch_enabled(False):
+        chunked = dsa_min_memory._simplified_selected_index_scores(
+            q_index, key, topk_indices, score_scale, q_start
+        )
+    selected_key = dsa_min_memory._gather_simplified_selected_key(key, topk_indices)
+    expected = (
+        torch.einsum(
+            "bqd,bqkd->bqk", q_index[:, :, 0, :].permute(1, 0, 2).float(), selected_key.float()
+        )
+        * score_scale
+    )
+    expected = expected.masked_fill(
+        dsa_min_memory._selected_causal_invalid_mask(topk_indices, q_start), float("-inf")
+    )
+    torch.testing.assert_close(chunked, expected, rtol=1e-5, atol=1e-6)
+
+    # 2. With dense indexer loss (sparse loss off) and in no_grad forward-only mode, BI routing
+    # must not rescore selected keys at all.
+    calls = [0]
+    original = dsa_min_memory._simplified_selected_index_scores
+
+    def _counting_rescore(*args, **kwargs):
+        calls[0] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dsa_min_memory, "_simplified_selected_index_scores", _counting_rescore)
+
+    Utils.initialize_model_parallel(context_parallel_size=1)
+    try:
+        seq_len, hidden = 128, 256
+        q = torch.randn(seq_len, 1, HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        k = torch.randn(seq_len, 1, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        v = torch.randn(seq_len, 1, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+        h = torch.randn(seq_len, 1, hidden, device=device, dtype=torch.bfloat16)
+        g = torch.randn(seq_len, 1, HEADS * HEAD_DIM, device=device, dtype=torch.bfloat16)
+
+        core = _build_core_attention(
+            _bi_cp_config(
+                context_parallel_size=1,
+                dsa_kernel_backend="min-memory-torch",
+                dsa_indexer_use_sparse_loss=False,
+            )
+        )
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+        with set_batch_invariant_mode(True):
+            with torch.no_grad():
+                _ = core(q, k, v, None, hidden_states=h, attn_mask_type=AttnMaskType.causal)
+            assert calls[0] == 0
+
+            q_req = q.detach().clone().requires_grad_(True)
+            k_req = k.detach().clone().requires_grad_(True)
+            v_req = v.detach().clone().requires_grad_(True)
+            out = core(
+                q_req, k_req, v_req, None, hidden_states=h, attn_mask_type=AttnMaskType.causal
+            )
+            out.backward(g)
+            assert calls[0] == 0
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
     finally:
         Utils.destroy_model_parallel()

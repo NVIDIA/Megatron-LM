@@ -5315,6 +5315,20 @@ class TransformerConfig(ModelParallelConfig):
                     "Context parallelism for DSA over GQA requires a min-memory "
                     f"dsa_kernel_backend; got {self.dsa_kernel_backend!r}."
                 )
+                # Packed DSA-GQA slices each document on the host via cu_seqlens.tolist(),
+                # which cannot run during CUDA graph capture.
+                assert not (
+                    self.sequence_packing_scheduler is not None
+                    and self.cuda_graph_impl != "none"
+                    and (
+                        self.cuda_graph_impl == "full_iteration"
+                        or not self.cuda_graph_modules
+                        or CudaGraphModule.attn in self.cuda_graph_modules
+                    )
+                ), (
+                    "Packed DSA over GQA does not support attention CUDA graph capture "
+                    "because document segmentation reads cu_seqlens on the host."
+                )
             assert not self.apply_rope_fusion, "RoPE fusion is not supported for DSAttention"
             if min_memory_dsa_backend:
                 if dense_dsa_warmup:

@@ -880,15 +880,24 @@ def _simplified_selected_index_scores(
     )
     if scores is not None:
         return scores
-    selected_key = _gather_simplified_selected_key(key, topk_indices)
-    scores = (
-        torch.einsum(
-            "bqd,bqkd->bqk", q_index[:, :, 0, :].permute(1, 0, 2).float(), selected_key.float()
-        )
-        * score_scale
-    )
-    invalid = _selected_causal_invalid_mask(topk_indices, q_start)
-    return scores.masked_fill(invalid, float("-inf"))
+    q = q_index[:, :, 0, :].permute(1, 0, 2).float()
+    batch_size, query_len, topk_width = topk_indices.shape
+    out = q_index.new_empty(topk_indices.shape, dtype=torch.float32)
+    q_chunk_size = max(1, 1024 // max(batch_size, 1))
+    support_chunk_size = min(_SIMPLIFIED_LEARNED_K_SUPPORT_CHUNK_SIZE, max(topk_width, 1))
+    for q_off in range(0, query_len, q_chunk_size):
+        q_lim = min(q_off + q_chunk_size, query_len)
+        q_chunk = q[:, q_off:q_lim, :]
+        for s_off in range(0, topk_width, support_chunk_size):
+            s_lim = min(s_off + support_chunk_size, topk_width)
+            idx_chunk = topk_indices[:, q_off:q_lim, s_off:s_lim]
+            selected_key = _gather_simplified_selected_key(key, idx_chunk)
+            chunk_scores = (
+                torch.einsum("bqd,bqkd->bqk", q_chunk, selected_key.float()) * score_scale
+            )
+            invalid = _selected_causal_invalid_mask(idx_chunk, q_start + q_off)
+            out[:, q_off:q_lim, s_off:s_lim] = chunk_scores.masked_fill(invalid, float("-inf"))
+    return out
 
 
 def _simplified_selected_index_scores_backward(
@@ -1071,7 +1080,8 @@ def _simplified_topk_index_tile(
     linear_k_weight: Optional[torch.Tensor] = None,
     full_k_index: Optional[torch.Tensor] = None,
     global_q_start: Optional[int] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    need_scores: bool = True,
+) -> Tuple[Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
     gq_start = q_start if global_q_start is None else global_q_start
     gq_end = gq_start + (q_end - q_start)
     q_index = _project_simplified_q_index_tile(
@@ -1097,6 +1107,8 @@ def _simplified_topk_index_tile(
         positions = torch.arange(gq_start, gq_end, device=q_index.device)
         canonical = route_training_tile(q_index, full_k_index, positions, index_topk)
         indices = training_support(canonical, positions, topk)
+        if not need_scores:
+            return None, indices, q_index
         # Selection reads unscaled scores, as generation does; the loss takes scaled ones.
         scores = _simplified_selected_index_scores(
             q_index, full_k_index, indices, score_scale, gq_start
@@ -1175,6 +1187,8 @@ def _simplified_sparse_forward_impl(
     valid_limit = key.size(0) if valid_query_len is None else valid_query_len
     for q_start, q_end, global_q_start in _iter_query_tiles(sq, query_chunk_size, cp_group):
         global_q_end = global_q_start + (q_end - q_start)
+        valid_in_tile = _valid_rows_in_tile(global_q_start, q_end - q_start, valid_limit)
+        need_scores = loss_coeff > 0 and (selected_scores_cache is not None or valid_in_tile > 0)
         routing_scores, topk_indices, q_index = _simplified_topk_index_tile(
             hidden_states,
             key,
@@ -1193,6 +1207,7 @@ def _simplified_sparse_forward_impl(
             linear_k_weight=linear_k_weight,
             full_k_index=full_k_index,
             global_q_start=global_q_start,
+            need_scores=need_scores,
         )
         if routing_topk_cache is not None:
             routing_topk_cache.append(topk_indices)
@@ -1213,12 +1228,11 @@ def _simplified_sparse_forward_impl(
             output[q_start:q_end] = _sparse_attention_tile(
                 query_tile, key, value, topk_indices, attention_softmax_scale, global_q_start
             )
-        if loss_coeff > 0:
+        if need_scores:
             # FP32 for the KL below.
             selected_scores = routing_scores.float()
             if selected_scores_cache is not None:
                 selected_scores_cache.append(selected_scores)
-            valid_in_tile = _valid_rows_in_tile(global_q_start, q_end - q_start, valid_limit)
             if valid_in_tile > 0:
                 indexer_loss = indexer_loss + _indexer_loss_tile(
                     selected_scores[:, :valid_in_tile],
@@ -1460,6 +1474,7 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
                             linear_k_weight=linear_k_weight,
                             full_k_index=full_k_index,
                             global_q_start=global_q_start,
+                            need_scores=False,
                         )
 
                 triton_attention_done = False
