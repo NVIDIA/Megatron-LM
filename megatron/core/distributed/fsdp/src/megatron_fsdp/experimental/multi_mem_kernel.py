@@ -73,29 +73,13 @@ if HAVE_TRITON:
         tl.store(ptr + 1, high, mask=mask)
 
     @triton.jit
-    def _multimem_reduce_kernel(
-        mc_base,
-        out_ptr,
-        nvec,
-        BLOCK: tl.constexpr,
-        IS_BF16: tl.constexpr,
-        WORD_STORES: tl.constexpr,
-    ):
-        """Write the peer sum of 16-byte vector ``v`` at ``mc_base`` to vector ``v`` of ``out``.
+    def _store_vector(out_ptr, vec, a, b, c, d, mask, WORD_STORES: tl.constexpr):
+        """Store one 16-byte vector, given as four 32-bit words, to vector ``vec`` of ``out``.
 
-        With ``WORD_STORES``, ``out_ptr`` is the output viewed as int32 and each vector is
+        With ``WORD_STORES``, ``out_ptr`` is the output viewed as int32 and the vector is
         stored as four 32-bit words; otherwise ``out_ptr`` is the bf16 output, only 2-byte
-        aligned, and each vector is stored as eight bf16.
+        aligned, and the vector is stored as eight bf16.
         """
-        vec = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-        mask = vec < nvec
-        # The asm cannot be masked, so tail lanes reload the last valid vector.
-        safe = tl.where(mask, vec, nvec - 1)
-        addr = mc_base.to(tl.uint64) + safe.to(tl.uint64) * 16
-        if IS_BF16:
-            a, b, c, d = _ld_reduce_bf16x8(addr)
-        else:
-            a, b, c, d = _ld_reduce_f32x4(addr)
         if WORD_STORES:
             out = out_ptr + vec * 4
             tl.store(out + 0, a.to(tl.int32, bitcast=True), mask=mask)
@@ -108,6 +92,30 @@ if HAVE_TRITON:
             _store_bf16_pair(out + 2, b, mask)
             _store_bf16_pair(out + 4, c, mask)
             _store_bf16_pair(out + 6, d, mask)
+
+    @triton.jit
+    def _multimem_reduce_kernel(
+        mc_base,
+        out_ptr,
+        nvec,
+        BLOCK: tl.constexpr,
+        IS_BF16: tl.constexpr,
+        WORD_STORES: tl.constexpr,
+    ):
+        """Write the peer sum of 16-byte vector ``v`` at ``mc_base`` to vector ``v`` of ``out``.
+
+        ``WORD_STORES`` selects how ``_store_vector`` writes ``out``.
+        """
+        vec = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = vec < nvec
+        # The asm cannot be masked, so tail lanes reload the last valid vector.
+        safe = tl.where(mask, vec, nvec - 1)
+        addr = mc_base.to(tl.uint64) + safe.to(tl.uint64) * 16
+        if IS_BF16:
+            a, b, c, d = _ld_reduce_bf16x8(addr)
+        else:
+            a, b, c, d = _ld_reduce_f32x4(addr)
+        _store_vector(out_ptr, vec, a, b, c, d, mask, WORD_STORES)
 
 else:
     _multimem_reduce_kernel = None
