@@ -486,9 +486,11 @@ def _qk_l2norm_repeat_backward_kernel(
     dq_b_stride,
     dq_s_stride,
     dq_h_stride,
+    dq_c_stride,
     dk_b_stride,
     dk_s_stride,
     dk_h_stride,
+    dk_c_stride,
     silu_b_stride,
     silu_c_stride,
     silu_s_stride,
@@ -526,14 +528,14 @@ def _qk_l2norm_repeat_backward_kernel(
             + batch_id * dq_b_stride
             + s_offs[:, None] * dq_s_stride
             + v_head * dq_h_stride
-            + chan_off[None, :]
+            + chan_off[None, :] * dq_c_stride
         )
         dk_ptrs = (
             dk_ptr
             + batch_id * dk_b_stride
             + s_offs[:, None] * dk_s_stride
             + v_head * dk_h_stride
-            + chan_off[None, :]
+            + chan_off[None, :] * dk_c_stride
         )
         d_normed += tl.load(dq_ptrs, mask=s_mask[:, None] & is_query, other=0.0).to(tl.float32)
         d_normed += tl.load(dk_ptrs, mask=s_mask[:, None] & is_key, other=0.0).to(tl.float32)
@@ -571,6 +573,7 @@ def _v_layout_to_conv_kernel(
     dv_b_stride,
     dv_s_stride,
     dv_h_stride,
+    dv_c_stride,
     d_silu_b_stride,
     d_silu_c_stride,
     d_silu_s_stride,
@@ -601,7 +604,7 @@ def _v_layout_to_conv_kernel(
         + batch_id * dv_b_stride
         + s_offs[:, None] * dv_s_stride
         + head_id * dv_h_stride
-        + chan_off[None, :]
+        + chan_off[None, :] * dv_c_stride
     )
     dv_val = tl.load(dv_ptrs, mask=s_mask[:, None], other=0.0)
 
@@ -626,6 +629,7 @@ def _z_layout_to_qkvzba_kernel(
     dgate_b_stride,
     dgate_s_stride,
     dgate_h_stride,
+    dgate_c_stride,
     d_qkvzba_s_stride,
     d_qkvzba_b_stride,
     d_qkvzba_c_stride,
@@ -657,7 +661,7 @@ def _z_layout_to_qkvzba_kernel(
         + batch_id * dgate_b_stride
         + s_offs[:, None] * dgate_s_stride
         + head_id * dgate_h_stride
-        + chan_off[None, :]
+        + chan_off[None, :] * dgate_c_stride
     )
     dgate_val = tl.load(dgate_ptrs, mask=s_mask[:, None], other=0.0)
 
@@ -697,6 +701,9 @@ def _g_beta_backward_kernel(
     qkvzba_s_stride,
     qkvzba_b_stride,
     qkvzba_c_stride,
+    grad_s_stride,
+    grad_b_stride,
+    grad_c_stride,
     d_g_b_stride,
     d_g_s_stride,
     d_g_h_stride,
@@ -789,15 +796,15 @@ def _g_beta_backward_kernel(
     # ----- Store per-element grads back to d_qkvzba -----
     d_alpha_ptrs = (
         d_qkvzba_ptr
-        + s_offs[:, None] * qkvzba_s_stride
-        + pid_b * qkvzba_b_stride
-        + (alpha_channel_offset + h_offs[None, :]) * qkvzba_c_stride
+        + s_offs[:, None] * grad_s_stride
+        + pid_b * grad_b_stride
+        + (alpha_channel_offset + h_offs[None, :]) * grad_c_stride
     )
     d_beta_ptrs = (
         d_qkvzba_ptr
-        + s_offs[:, None] * qkvzba_s_stride
-        + pid_b * qkvzba_b_stride
-        + (beta_channel_offset + h_offs[None, :]) * qkvzba_c_stride
+        + s_offs[:, None] * grad_s_stride
+        + pid_b * grad_b_stride
+        + (beta_channel_offset + h_offs[None, :]) * grad_c_stride
     )
     tl.store(d_alpha_ptrs, d_alpha.to(d_qkvzba_ptr.dtype.element_ty), mask=mask)
     tl.store(d_beta_ptrs, d_beta_raw.to(d_qkvzba_ptr.dtype.element_ty), mask=mask)
@@ -869,9 +876,11 @@ def _triton_qk_l2norm_repeat_backward(
             dq.stride(0),
             dq.stride(1),
             dq.stride(2),
+            dq.stride(3),
             dk.stride(0),
             dk.stride(1),
             dk.stride(2),
+            dk.stride(3),
             silu_bf16.stride(0),
             silu_bf16.stride(1),
             silu_bf16.stride(2),
@@ -913,6 +922,7 @@ def _triton_v_layout_to_conv(
             dv.stride(0),
             dv.stride(1),
             dv.stride(2),
+            dv.stride(3),
             d_silu_conv.stride(0),
             d_silu_conv.stride(1),
             d_silu_conv.stride(2),
@@ -951,6 +961,7 @@ def _triton_z_layout_to_qkvzba(
             dgate.stride(0),
             dgate.stride(1),
             dgate.stride(2),
+            dgate.stride(3),
             d_qkvzba.stride(0),
             d_qkvzba.stride(1),
             d_qkvzba.stride(2),
@@ -1022,6 +1033,7 @@ def _triton_g_beta_backward(
             qkvzba.stride(0),
             qkvzba.stride(1),
             qkvzba.stride(2),
+            *d_qkvzba_out.stride(),
             d_g.stride(0),
             d_g.stride(1),
             d_g.stride(2),
@@ -1056,12 +1068,12 @@ def _resolve_packed_seq_idx(
         return None
 
     if seq_idx is None:
-        seq_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
-        seq_idx = torch.repeat_interleave(
-            torch.arange(seq_lengths.numel(), device=cu_seqlens.device, dtype=torch.int32),
-            seq_lengths,
-            output_size=total_tokens,
-        )
+        # Include the physical tail as a separate run, with -1 marking padding.
+        # Its repeat count is zero when the pack fills the entire buffer.
+        ends = torch.cat((cu_seqlens[1:], cu_seqlens.new_full((1,), total_tokens)))
+        seq_ids = torch.arange(cu_seqlens.numel(), device=cu_seqlens.device, dtype=torch.int32)
+        seq_ids[-1] = -1
+        seq_idx = torch.repeat_interleave(seq_ids, ends - cu_seqlens, output_size=total_tokens)
         seq_idx = seq_idx.unsqueeze(0)
     elif seq_idx.dim() == 1:
         seq_idx = seq_idx.unsqueeze(0)
@@ -1493,14 +1505,8 @@ def _triton_pre_gated_delta_rule_backward(
     default_stream = torch.cuda.current_stream(device)
     _wait_for_streams(default_stream, qk_stream, v_stream)
 
-    # Pre-allocate d_x_conv as a strided view INTO d_qkvzba's conv slice.
-    # d_qkvzba memory layout is (s, b, total_channels) contiguous, so
-    # element [s, b, c] sits at offset s*b_stride + b*c_stride + c.
-    # Re-interpreting that storage as (b, conv_dim, s) lets
-    # causal_conv1d_bwd_function write d_x directly into the right cells.
-    seq_stride = qkvzba.stride(0)
-    batch_stride = qkvzba.stride(1)
-    d_x_conv_view = d_qkvzba.as_strided((batch, conv_dim, seq_len), (batch_stride, 1, seq_stride))
+    # Write the conv gradient directly into the destination's channel slice.
+    d_x_conv_view = d_qkvzba[:, :, :conv_dim].permute(1, 2, 0)
 
     # Hand-tuned C++ conv backward. Internally folds the silu' factor and
     # computes both d_x and d_w in fp32; writes d_x directly into the
