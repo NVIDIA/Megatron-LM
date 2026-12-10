@@ -561,6 +561,107 @@ assert cache.read_bytes() == before
         with self.assertRaisesRegex(ValueError, "bytecode does not match source"):
             SOURCE.check_bytecode_cache(self.cache)
 
+    def test_names_tuple_split_from_constants_is_rejected(self):
+        """Keep shared objects between code metadata and executable constants."""
+        self.source.write_text(
+            "def f():\n"
+            "    values = ('f', '__code__', 'co_names')\n"
+            "    return values is f.__code__.co_names\n"
+        )
+        py_compile.compile(str(self.source), doraise=True)
+        data = self.cache.read_bytes()
+        code = marshal.loads(data[16:])
+        nested = next(value for value in code.co_consts if isinstance(value, type(code)))
+        names = next(value for value in nested.co_consts if isinstance(value, tuple))
+        self.assertIs(names, nested.co_names)
+        changed_nested = nested.replace(co_names=tuple(list(nested.co_names)))
+        changed = code.replace(
+            co_consts=tuple(
+                changed_nested if value is nested else value for value in code.co_consts
+            )
+        )
+        original_result, changed_result = {}, {}
+        exec(code, original_result)  # pylint: disable=exec-used
+        exec(changed, changed_result)  # pylint: disable=exec-used
+        self.assertTrue(original_result["f"]())
+        self.assertFalse(changed_result["f"]())
+        SOURCE.check_bytecode_cache(self.cache)
+        self.cache.write_bytes(data[:16] + marshal.dumps(changed))
+        with self.assertRaisesRegex(ValueError, "bytecode does not match source"):
+            SOURCE.check_bytecode_cache(self.cache)
+
+    def test_table_split_from_constants_is_rejected(self):
+        """Reject observable line/exception table alias changes in real caches."""
+        for field in ("co_linetable", "co_exceptiontable"):
+            for level in (0, 1, 2):
+                with self.subTest(field=field, optimization=level):
+                    template = (
+                        "payload = b''\n"
+                        "def f():\n"
+                        "    try:\n"
+                        f"        return payload is f.__code__.{field}\n"
+                        "    except Exception:\n"
+                        "        return False\n"
+                        "result = f()\n"
+                    )
+                    preview = compile(template, str(self.source), "exec", optimize=level)
+                    nested = next(
+                        value for value in preview.co_consts if isinstance(value, type(preview))
+                    )
+                    value = getattr(nested, field)
+                    self.assertTrue(value)
+                    self.source.write_text(template.replace("b''", repr(value)))
+                    cache = Path(py_compile.compile(str(self.source), optimize=level, doraise=True))
+                    data = cache.read_bytes()
+                    code = marshal.loads(data[16:])
+                    nested = next(
+                        value for value in code.co_consts if isinstance(value, type(code))
+                    )
+                    table = getattr(nested, field)
+                    self.assertTrue(any(value is table for value in code.co_consts))
+                    changed_nested = nested.replace(**{field: bytes(bytearray(table))})
+                    changed = code.replace(
+                        co_consts=tuple(
+                            changed_nested if value is nested else value for value in code.co_consts
+                        )
+                    )
+                    self.assertEqual(marshal.dumps(code, 2), marshal.dumps(changed, 2))
+                    original_result, changed_result = {}, {}
+                    exec(code, original_result)  # pylint: disable=exec-used
+                    exec(changed, changed_result)  # pylint: disable=exec-used
+                    self.assertTrue(original_result["result"])
+                    self.assertFalse(changed_result["result"])
+                    SOURCE.check_bytecode_cache(cache)
+                    cache.write_bytes(data[:16] + marshal.dumps(changed))
+                    with self.assertRaisesRegex(ValueError, "bytecode does not match source"):
+                        SOURCE.check_bytecode_cache(cache)
+
+    def test_code_metadata_aliases_are_bijective(self):
+        """Preserve names and table sharing with constants and sibling code objects."""
+        code = compile("marker = 'selected'", "selected.py", "exec")
+        for field, value in (
+            ("co_names", ("selected",)),
+            ("co_linetable", bytes(bytearray(b"selected"))),
+            ("co_exceptiontable", bytes(bytearray(b"selected"))),
+        ):
+            with self.subTest(field=field):
+                copied = tuple(list(value)) if isinstance(value, tuple) else bytes(bytearray(value))
+                self.assertIsNot(value, copied)
+                shared = code.replace(**{field: value}, co_consts=(value,))
+                split = shared.replace(**{field: copied})
+                self.assertIs(getattr(shared, field), shared.co_consts[0])
+                self.assertIsNot(getattr(split, field), split.co_consts[0])
+                self.assertTrue(
+                    SOURCE.same_constant_graph(shared, marshal.loads(marshal.dumps(shared)))
+                )
+                self.assertFalse(SOURCE.same_constant_graph(shared, split))
+                self.assertFalse(SOURCE.same_constant_graph(split, shared))
+                sibling = code.replace(**{field: value})
+                changed_sibling = sibling.replace(**{field: copied})
+                self.assertFalse(
+                    SOURCE.same_constant_graph((shared, sibling), (shared, changed_sibling))
+                )
+
     def test_non_string_aliases_are_bijective(self):
         """Reject merged and split numeric, bytes and container constants."""
         for factory in (

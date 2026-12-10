@@ -74,8 +74,11 @@ For each conversion run, create a fresh observed report in its artifact director
 The verifier checks real `AutoBridge` imports and editable distribution metadata.
 Generated Python caches must match freshly compiled tracked source, including
 nested code and source filenames. The comparison normalizes string interning across
-interpreters while preserving non-string constant sharing, including nested and
-unordered constants. Unordered matching uses shared member pools and iterative
+interpreters while preserving non-string sharing across constants and code fields,
+including name tuples, line tables and exception tables. The comparison spans nested
+code objects and unordered constants. Derived local-name tuples and the legacy line
+table view are covered by serialized values rather than synthetic reference edges.
+Unordered matching uses shared member pools and iterative
 rollback, without retaining a copied pool for each choice. It rejects caches that
 exceed one million matching steps. An unusually ambiguous valid cache can hit this
 fail-closed work limit. Malformed, trailing or altered bytecode still fails verification.

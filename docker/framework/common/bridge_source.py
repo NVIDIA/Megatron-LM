@@ -34,6 +34,9 @@ def git(root: Path, *args: str) -> str:
 
 
 MAX_CONSTANT_MATCH_STEPS = 1_000_000
+# Retained reference fields and the cached public bytecode bytes. Local-name tuples
+# and co_lnotab are derived views, not independent serialized reference edges.
+CODE_REFERENCE_FIELDS = ("co_consts", "co_names", "co_code", "co_linetable", "co_exceptiontable")
 
 
 def same_constant_graph(expected: CodeType, observed: CodeType) -> bool:
@@ -75,7 +78,7 @@ def same_constant_graph(expected: CodeType, observed: CodeType) -> bool:
                 continue
             values[identity] = value
             if isinstance(value, CodeType):
-                pending.append(value.co_consts)
+                pending.extend(getattr(value, field) for field in CODE_REFERENCE_FIELDS)
             elif isinstance(value, (tuple, frozenset)):
                 pending.extend(value)
         profile = Counter((value_key(value), counts[key]) for key, value in values.items())
@@ -173,7 +176,8 @@ def same_constant_graph(expected: CodeType, observed: CodeType) -> bool:
         forward[first_id], reverse[second_id] = second_id, first_id
         trail.append((None, first_id, second_id))
         if isinstance(first, CodeType):
-            pending = ((first.co_consts, second.co_consts), pending)
+            for field in reversed(CODE_REFERENCE_FIELDS):
+                pending = ((getattr(first, field), getattr(second, field)), pending)
         elif isinstance(first, tuple):
             for pair in reversed(list(zip(first, second))):
                 pending = (pair, pending)
