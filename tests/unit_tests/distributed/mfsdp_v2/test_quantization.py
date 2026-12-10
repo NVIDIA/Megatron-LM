@@ -272,7 +272,7 @@ def test_mxfp8_mlp_training_matches_reference(
                     mode=(
                         GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                         if index == num_microbatches - 1
-                        else GradientFinalizationMode.SKIP_OUTER
+                        else GradientFinalizationMode.REDUCE_INNER_ONLY
                     )
                 ):
                     with te.autocast(recipe=recipe):
@@ -507,3 +507,42 @@ def test_mxfp8_backward_unshard_gathers_rowwise_for_recompute_inside_fsdp_module
     assert recomputed == [True]
     assert not _is_rowwise_allocated(model)
     assert not _is_columnwise_allocated(model)
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+@pytest.mark.parametrize("placements", _MXFP8_PLACEMENTS)
+def test_mxfp8_fused_wgrad_matches_reference(distributed_setup, placements):
+    """Fused MXFP8 weight gradients accumulate across backwards like the unsharded reference."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    recipe = MXFP8BlockScaling()
+    x = torch.randn(32, 128, device=device, dtype=torch.bfloat16)
+    # One MXFP8 block per rank keeps gradient shards even for full_tensor().
+    out_features = 32 * distributed_setup.world_size
+    kwargs = {"bias": False, "params_dtype": torch.bfloat16, "device": device}
+    with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
+        torch.manual_seed(1234)
+        model = te.Linear(128, out_features, fuse_wgrad_accumulation=True, **kwargs)
+        torch.manual_seed(1234)
+        reference = te.Linear(128, out_features, **kwargs)
+    with fully_shard_context(FsdpContext(device=device)) as context:
+        fully_shard(model, mesh=mesh, placements=placements, grad_scale=0.5)
+    # Finalize after both contributions so no_shard keeps the first partial gradient.
+    for mode in (
+        GradientFinalizationMode.REDUCE_INNER_ONLY,
+        GradientFinalizationMode.REDUCE_OUTER_AND_WAIT,
+    ):
+        with context.finalize_gradients(mode=mode):
+            with te.autocast(recipe=recipe):
+                output = model(x)
+            output.float().square().mean().backward()
+
+    for _ in range(2):
+        with te.autocast(recipe=recipe):
+            expected = reference(x)
+        (0.5 * expected.float().square().mean()).backward()
+    dist.all_reduce(reference.weight.grad, op=dist.ReduceOp.AVG)
+    torch.testing.assert_close(
+        model.weight.grad.full_tensor(), reference.weight.grad, rtol=1.6e-2, atol=1e-5
+    )

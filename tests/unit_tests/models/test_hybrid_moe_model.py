@@ -13,6 +13,7 @@ import torch
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
@@ -84,6 +85,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "csa_compress_rotary_base": 40000.0,
     "csa_dense_mode": False,
     "csa_window_size": 128,
+    "cuda_graph_capture_eval": False,
     "cuda_graph_impl": "none",
     "cuda_graph_pair_hybrid_layers": False,
     "cuda_graph_retain_backward_graph": False,
@@ -129,6 +131,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "enable_cuda_graph": False,
     "enable_mhc_connections": False,
     "ep_overlap_early_attn_memory_release": False,
+    "ep_overlap_unpaired_layer_post_process": False,
     "experimental_attention_variant": None,
     "experimental_attention_variant_loss_scale_func": None,
     "expert_model_parallel_size": 4,
@@ -221,6 +224,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "mhc_keep_mappings_in_fp32": False,
     "mhc_learned_output_contract": True,
     "mhc_norm_eps_inside_sqrt": False,
+    "mhc_recompute_attn_cuda_graph_split": False,
     "mhc_recompute_layer_num": None,
     "mhc_sinkhorn_iterations": 20,
     "microbatch_group_size_per_vp_stage": 1,
@@ -264,6 +268,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_permute_fusion": False,
     "moe_permute_fusion_into_hybridep": False,
     "moe_router_aux_loss_fusion": False,
+    "moe_router_fused_aux_scores": False,
     "moe_router_bias_update_rate": 0.001,
     "moe_router_dtype": "fp64",
     "moe_router_enable_expert_bias": True,
@@ -275,6 +280,8 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_router_padding_for_fp8": False,
     "moe_router_padding_for_quantization": False,
     "moe_router_pre_softmax": False,
+    "moe_router_qb_bias_space": "score",
+    "moe_router_qb_logit_initial_bound": 16.0,
     "moe_router_qb_num_bins": 1000,
     "moe_router_quantile_balancing_ema": 0.0,
     "moe_router_quantile_balancing_estimation_scope": "micro_batch",
@@ -659,6 +666,7 @@ class TestHybridMoEModel:
             position_embedding_type=args.position_embedding_type,
             rotary_base=args.rotary_base,
             rotary_percent=args.rotary_percent,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method):

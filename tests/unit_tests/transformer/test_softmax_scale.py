@@ -55,6 +55,8 @@ from tests.unit_tests.test_utilities import (
     nan_filled_uninitialized_memory,
 )
 
+pytestmark = pytest.mark.single_rank
+
 _ATTN_MODULE = 'megatron.core.transformer.attention'
 _TE_MODULE = "megatron.core.extensions.transformer_engine"
 

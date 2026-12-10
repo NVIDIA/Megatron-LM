@@ -36,6 +36,8 @@ from typing import Callable, Dict, Iterable, List, NamedTuple, Optional
 import torch
 from packaging.version import Version
 
+from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
+from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.tensor_parallel.gtp_cuda_graphs import (
     allocate_graph_wgrad_rings,
     clear_graph_wgrad_rings,
@@ -44,6 +46,7 @@ from megatron.core.tensor_parallel.gtp_cuda_graphs import (
     register_capture_params_to_ensure_ready,
     register_capture_wgrad_finalize,
     register_capture_wgrad_ring_slot,
+    set_cuda_graph_mempool,
 )
 from megatron.core.tensor_parallel.gtp_eager_wgrad import (
     EagerWgradRingSlot,
@@ -90,7 +93,6 @@ try:
         in_fp8_activation_recompute_phase,
         reduce_scatter_along_first_dim,
     )
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
     from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
     from transformer_engine.pytorch.tensor import MXFP8TensorStorage, NVFP4TensorStorage
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
@@ -113,16 +115,25 @@ except (ImportError, ModuleNotFoundError):
     _NVFP4AllGatherAsyncHandle = MagicMock()
     gather_along_first_dim = reduce_scatter_along_first_dim = MagicMock()
     in_fp8_activation_recompute_phase = MagicMock()
-    get_dummy_wgrad = MagicMock()
     QuantizedTensor = MagicMock()
     MXFP8TensorStorage = NVFP4TensorStorage = MagicMock()
     MXFP8Quantizer = MagicMock()
     nvtx_range_pop = nvtx_range_push = round_up_to_nearest_multiple = MagicMock()
     HAVE_TE = False
 
-# TE's name says fp8, but the flag it returns is set for BF16 activation recompute too (the
-# FP8-gated helper is `is_fp8_activation_recompute_enabled`). Alias it so call sites read right.
-in_activation_recompute_phase = in_fp8_activation_recompute_phase
+
+def in_activation_recompute_phase() -> bool:
+    """Recognize activation replay through either the MCore or TE checkpoint path.
+
+    MCore's marker covers native checkpointing and CheckpointWithoutOutput(fp8=None),
+    which do not enter TE's recompute context. It also preserves outer replay across
+    nested checkpoint contexts.
+
+    TE's in_fp8_activation_recompute_phase is set for BF16 replay too, despite its name;
+    is_fp8_activation_recompute_enabled is the FP8-gated helper. Keep the TE flag for
+    checkpoints invoked directly through TE.
+    """
+    return is_activation_recomputing() or in_fp8_activation_recompute_phase()
 
 
 class GTPChain(str, Enum):
@@ -414,7 +425,7 @@ class GTPWeightState(Enum):
     DATA_READY_SYNC = "DATA_READY_SYNC"  # Sync all-gather complete, result in cache
 
 
-# Global GTP buffer cache (persists across clear(); never set to None after creation).
+# Global GTP buffer cache (persists across clear(), released at model-parallel teardown).
 _GTP_CACHE = None
 _GTP_PARAMS = []
 
@@ -2513,30 +2524,22 @@ class GTPShardedParam(torch.nn.Parameter):
     def _handle_megatron_grad_accum(param):
         """Handle megatron DDP and gradient-accumulation fusion.
 
-        Returns a cached dummy wgrad; sync callers use it as the graph-safe grad, async drains
-        discard it. The real gradient is already in main_grad; DDP only needs
+        The real gradient is already in main_grad; DDP only needs
         the readiness notification.
         """
         if hasattr(param, "grad_added_to_main_grad"):
             param.grad_added_to_main_grad = True
-        # Preserve the zero_out_wgrad convention for the placeholder returned to autograd.
-        if getattr(param, "zero_out_wgrad", False):
-            dummy_grad = get_dummy_wgrad(list(param.main_grad.shape), param.dtype, zero=True)
-        else:
-            dummy_grad = get_dummy_wgrad(list(param.main_grad.shape), param.dtype)
         hook = getattr(param, "_grad_accum_hook", None)
         if hook is not None:
             if _chain_is_graphed(param.chain_id):
                 register_capture_wgrad_finalize(param)
             # The real reduced gradient is already in main_grad. Discard any
-            # autograd placeholder before notifying DDP, including a dummy left
-            # by a previous MTP use or an ordinary warmup allocation. Capturing
-            # an add from that dummy could retain its address after it is freed.
+            # stale autograd gradient before notifying DDP.
             param.grad = None
             hook()
 
         param._set_rs_state(GTPWeightState.NONE)
-        return dummy_grad
+        return None
 
     def _wait_reduce_scatter(self, finalize_grad=False) -> bool:
         """Wait on this weight's in-flight wgrad reduce-scatter, optionally accumulating it.
@@ -2876,8 +2879,8 @@ class GTPShardedParam(torch.nn.Parameter):
         waits for the fence or for this weight's next RS.
 
         Returns:
-            Single tensor or list for sync (last weight) — backward returns this.
-            None or tuple of Nones for async — backward returns this.
+            None for a single weight. For routed experts, a list or tuple of
+            Nones matching the input count. The real grads are in main_grad.
         """
         batched = isinstance(wgrad, (list, tuple))
         wgrads = list(wgrad) if batched else [wgrad]
@@ -3539,6 +3542,29 @@ def reset_gtp_state():
         ):
             if hasattr(param, attr):
                 delattr(param, attr)
+
+
+def _destroy_gtp_state():
+    """Drop the ending lifetime's parameters, tickets and streams after graphs are released.
+
+    Discard unfinished gradient accumulation without issuing new collectives: its groups
+    are about to be destroyed (or were already aborted during failure recovery). Model
+    construction's reset_gtp_state() intentionally preserves tickets, so it cannot perform
+    this full cleanup while building another pipeline chunk.
+    """
+    global _GTP_CACHE
+    reset_gtp_state()
+    _GTP_PARAMS.clear()
+    _inflight_comm_params.clear()
+    _GTP_CACHE = None
+    _AG_STREAMS.clear()
+    _RS_STREAMS.clear()
+    _wgrad_buf_pool.clear()
+    set_cuda_graph_modules(None)
+    set_cuda_graph_mempool(None, None)
+
+
+register_model_parallel_teardown(TeardownStage.RESET_STATE, _destroy_gtp_state)
 
 
 # ------------------------------------------------------------------------

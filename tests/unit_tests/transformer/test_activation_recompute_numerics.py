@@ -343,31 +343,55 @@ class TestActivationRecomputeNumerics:
             pytest.fail("At least one distributed rank failed this recompute parity case.")
         pytest.fail(f"Rank {rank} failed this recompute parity case:\n{local_error}")
 
-    def run_parity_case(self, precision: str, case: str, monkeypatch) -> None:
-        model_kind, recompute_args, expected_sites = _RECOMPUTE_CASES[case]
+    def run_on_all_ranks(self, phase, *args):
+        """Run one phase of a case, then fail on every rank if it failed on any rank.
+
+        Each phase ends with the same world-group all-reduce on every rank, so a failure on some
+        ranks only (for example NCCL running out of device memory while creating a group) fails
+        the case everywhere. Without this, the failed ranks would wait in the final all-reduce
+        while the others run the model's collectives on the new groups, and the job would hang.
+        """
         local_passed = True
         local_error = ""
+        result = None
         try:
-            baseline_args = self.create_test_args(precision, model_kind, recompute_args={})
-            Utils.initialize_model_parallel(tensor_model_parallel_size=_TP)
-            batch = self.get_batch()
-            calls, primitives = self.spy_on_checkpoint(monkeypatch)
+            result = phase(*args)
+        except Exception:
+            local_passed = False
+            local_error = traceback.format_exc()
+        self.assert_all_ranks_passed(local_passed, local_error)
+        return result
 
+    def run_parity_case(self, precision: str, case: str, monkeypatch) -> None:
+        model_kind, recompute_args, expected_sites = _RECOMPUTE_CASES[case]
+
+        def init_parallel(case_recompute_args):
+            # create_test_args tears down the previous groups (_cleanup), so create them again.
+            args = self.create_test_args(precision, model_kind, case_recompute_args)
+            Utils.initialize_model_parallel(tensor_model_parallel_size=_TP)
+            return args
+
+        baseline_args = self.run_on_all_ranks(init_parallel, {})
+        batch = self.get_batch()
+        calls, primitives = self.spy_on_checkpoint(monkeypatch)
+
+        def run_baseline():
             baseline_model = self.build_model(baseline_args)
             baseline_loss, baseline_grads = self.forward_backward(baseline_model, batch)
             assert (
                 not calls and not primitives
             ), f"baseline unexpectedly checkpointed: {calls} {primitives}"
-            baseline_state = baseline_model.state_dict()
-            del baseline_model
+            return baseline_loss, baseline_grads, baseline_model.state_dict()
 
-            # Same process groups; only the recompute configuration changes.
-            recompute_args_ns = self.create_test_args(precision, model_kind, recompute_args)
-            Utils.initialize_model_parallel(tensor_model_parallel_size=_TP)
+        baseline_loss, baseline_grads, baseline_state = self.run_on_all_ranks(run_baseline)
+
+        # Same parallel layout; only the recompute configuration changes.
+        recompute_args_ns = self.run_on_all_ranks(init_parallel, recompute_args)
+
+        def run_recompute_and_compare():
             recompute_model = self.build_model(recompute_args_ns)
             recompute_model.load_state_dict(baseline_state)
             recompute_loss, recompute_grads = self.forward_backward(recompute_model, batch)
-
             fired_sites = {call["site"] for call in calls}
             assert (
                 fired_sites == expected_sites
@@ -398,11 +422,8 @@ class TestActivationRecomputeNumerics:
                     rtol=0,
                     msg=lambda default, name=name: f"gradient mismatch for {name}: {default}",
                 )
-        except Exception:
-            local_passed = False
-            local_error = traceback.format_exc()
 
-        self.assert_all_ranks_passed(local_passed, local_error)
+        self.run_on_all_ranks(run_recompute_and_compare)
 
     @pytest.mark.parametrize("case", list(_RECOMPUTE_CASES))
     @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])

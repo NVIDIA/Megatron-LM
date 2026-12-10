@@ -20,6 +20,8 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import (
 )
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
+pytestmark = pytest.mark.single_rank
+
 _requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
