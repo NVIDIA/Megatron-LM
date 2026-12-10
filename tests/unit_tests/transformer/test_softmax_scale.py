@@ -49,7 +49,11 @@ from megatron.core.transformer.multi_latent_attention import (
 )
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core.utils import is_te_min_version
-from tests.unit_tests.test_utilities import Utils, nan_filled_uninitialized_memory
+from tests.unit_tests.test_utilities import (
+    Utils,
+    clear_nvte_env_vars,
+    nan_filled_uninitialized_memory,
+)
 
 _ATTN_MODULE = 'megatron.core.transformer.attention'
 _TE_MODULE = "megatron.core.extensions.transformer_engine"
@@ -607,6 +611,9 @@ class TestYarnRopeFusionSoftmaxScale(_GpuTestFixtureBase):
 
     @pytest.fixture(scope='function', autouse=True)
     def setup_and_teardown(self, model_parallel):
+        # conftest's set_env disables flash and fused attention for each test, which
+        # Utils.initialize_model_parallel used to undo.
+        clear_nvte_env_vars()
         model_parallel_cuda_manual_seed(123)
         yield
 
