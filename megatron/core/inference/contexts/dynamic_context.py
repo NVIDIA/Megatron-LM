@@ -3011,6 +3011,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         Called AFTER the EP sync so graph_dimensions reflects the agreed-upon graph.
         """
+        # The dummy request takes row 0 and the step ends with a context reset, so no request
+        # may be resident (evict_overflow_paused_requests never leaves paused requests without
+        # an active one).
+        assert (
+            self.paused_request_count == 0
+        ), f"EP dummy step with {self.paused_request_count} paused requests resident"
         N_decode = graph_dimensions.decode_req_count
         N_prefill = graph_dimensions.prefill_req_count
         N = N_decode + N_prefill
@@ -3069,10 +3075,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             if self.mamba_metadata.dummy_state_idx is not None:
                 assert N == 1, "The reserved recurrent-state dummy slot supports one request"
             else:
+                # No request is resident (asserted above), so a slot can be held outside the
+                # request rows only by a chunked prefill request between chunks or, with KV
+                # transfer, by a handoff (which reserves the dummy slot instead).
                 dummy_slots = self.mamba_metadata.batch_allocate_slots(N)
-                assert (
-                    dummy_slots is not None
-                ), f"No free recurrent-state slots for {N} expert-parallel dummy request(s)"
+                assert dummy_slots is not None, (
+                    f"No free recurrent-state slots for {N} expert-parallel dummy request(s); "
+                    f"{self.mamba_metadata.mamba_state_free_slot_count} free, "
+                    f"chunked prefill request {self.chunked_prefill_request_id}"
+                )
                 self.mamba_metadata.request_to_mamba_state_idx[0:N] = dummy_slots
                 # Queue them for zeroing like every other allocation site so the deferred Mamba
                 # ops (state zeroing + ReplaySSM cursor reset) treat them uniformly.
@@ -3142,6 +3153,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             ep_group=self.expert_model_parallel_group,
             match_ep_token_counts=self._nccl_ep_dispatcher or self._training_ep_dispatcher,
             ep_zmq_communicator=self._ep_zmq_communicator,
+            num_speculative_tokens=self.num_speculative_tokens,
         )
         if self._sync_ep_decode_only:
             self._ep_decode_only = (
@@ -4785,10 +4797,6 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # paused-block retention budget. Requests to its right must either resume
         # or be evicted.
         retained_paused_request_count = self._get_paused_request_count_within_block_budget()
-        overflow_paused_request_count = self.paused_request_count - retained_paused_request_count
-        if overflow_paused_request_count == 0:
-            return None
-
         max_allowed_active = min(
             self.max_requests, self.max_tokens // (self.num_speculative_tokens + 1)
         )
@@ -4796,32 +4804,62 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # Budget the same block counts as resume, including MTP draft lookahead.
         needs_new_block = self._next_decode_block_counts(slice(0, self.paused_request_count))
-        overflow_needs_new_block = needs_new_block[
-            retained_paused_request_count : self.paused_request_count
-        ]
-        releasable_block_counts = self._get_releasable_block_counts(
-            retained_paused_request_count, self.paused_request_count
-        )
-        new_block_counts_by_survivor_count = overflow_needs_new_block.cumsum(dim=0)
-        new_block_counts_by_survivor_count = torch.cat(
-            (new_block_counts_by_survivor_count.new_zeros(1), new_block_counts_by_survivor_count)
-        )
         block_count_avail = self.kv_block_allocator.get_allocatable_count()
+
+        def plan_eviction(retained: int) -> Optional[int]:
+            """Smallest right-most suffix to evict so that every paused request right of the
+            `retained` prefix that is not evicted can resume, or None if there is none."""
+            overflow = self.paused_request_count - retained
+            releasable_block_counts = self._get_releasable_block_counts(
+                retained, self.paused_request_count
+            )
+            new_block_counts_by_survivor_count = needs_new_block[
+                retained : self.paused_request_count
+            ].cumsum(dim=0)
+            new_block_counts_by_survivor_count = torch.cat(
+                (
+                    new_block_counts_by_survivor_count.new_zeros(1),
+                    new_block_counts_by_survivor_count,
+                )
+            )
+            for candidate_evict_count in range(overflow + 1):
+                survivor_count = overflow - candidate_evict_count
+                if survivor_count > allowed_to_resume:
+                    continue
+                survivor_new_block_count = int(
+                    new_block_counts_by_survivor_count[survivor_count].item()
+                )
+                candidate_avail = block_count_avail + releasable_block_counts[candidate_evict_count]
+                if survivor_new_block_count <= candidate_avail:
+                    return candidate_evict_count
+            return None
 
         # Preserve current ordering: evict the smallest right-most suffix whose
         # physical releases let every remaining overflow request resume.
-        evict_request_count = None
-        for candidate_evict_count in range(overflow_paused_request_count + 1):
-            survivor_count = overflow_paused_request_count - candidate_evict_count
-            if survivor_count > allowed_to_resume:
-                continue
-            survivor_new_block_count = int(
-                new_block_counts_by_survivor_count[survivor_count].item()
-            )
-            candidate_avail = block_count_avail + releasable_block_counts[candidate_evict_count]
-            if survivor_new_block_count <= candidate_avail:
-                evict_request_count = candidate_evict_count
-                break
+        evict_request_count = plan_eviction(retained_paused_request_count)
+
+        # Retention assumes that running requests will free blocks for the paused ones. A
+        # chunked prefill request still mid-prompt does not count: update_requests hides it
+        # after this call, and its next chunk is admitted only if a block is free. No new
+        # request is admitted while any is paused. So with no other active request, a paused
+        # request that cannot resume now never will, and the rank stalls (an expert-parallel
+        # rank would then run its dummy forwards with the paused requests resident). Retain
+        # fewer until some paused request can resume or none is left paused, evicting the
+        # fewest right-most requests that allows it.
+        chunked_prefill_request_idx = self.get_index_of_chunked_prefill_request(safe=True)
+        decode_request_count = active_request_count - int(
+            chunked_prefill_request_idx >= self.paused_request_count
+        )
+        if decode_request_count == 0:
+            while retained_paused_request_count > 0:
+                overflow = self.paused_request_count - retained_paused_request_count
+                if evict_request_count is not None and overflow - evict_request_count > 0:
+                    break
+                retained_paused_request_count -= 1
+                evict_request_count = plan_eviction(retained_paused_request_count)
+
+        if self.paused_request_count == retained_paused_request_count:
+            return None
 
         assert evict_request_count is not None
         if evict_request_count == 0:
