@@ -9,7 +9,8 @@
 
 These rules add to the general ones in
 [`skills/mcore-testing/SKILL.md`](../../../../skills/mcore-testing/SKILL.md)
-("Adding a Unit Test"); read that first.
+("Adding a Unit Test"); read that first. They guard against a few common
+antipatterns that agents fall into a lot when writing tests.
 
 ## Test observable behavior, not implementation
 
