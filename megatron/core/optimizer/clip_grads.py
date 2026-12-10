@@ -130,7 +130,10 @@ def get_grad_norm_fp32(
             # Use apex's multi-tensor applier for efficiency reasons.
             # Multi-tensor applier takes a function and a list of list
             # and performs the operation on that list all in one kernel.
-            for grads in _group_by_dtype(grads_for_norm):
+            # Empty gradients add nothing to the norm, and Transformer Engine's applier returns
+            # None for a list that has no elements left, so drop them before grouping by dtype.
+            nonempty_grads = [grad for grad in grads_for_norm if grad.numel() > 0]
+            for grads in _group_by_dtype(nonempty_grads):
                 grad_norm, _ = multi_tensor_applier(
                     l2_norm_impl, dummy_overflow_buf, [grads], False  # no per-parameter norm
                 )

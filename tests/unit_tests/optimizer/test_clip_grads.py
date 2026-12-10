@@ -109,6 +109,40 @@ class TestMixedDtypeGradients:
         actual = torch.as_tensor(norm, dtype=torch.float64, device="cuda").reshape(())
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=0)
 
+    @pytest.mark.parametrize(
+        "empty_dtype", [torch.float32, torch.bfloat16], ids=["empty_fp32", "empty_bf16"]
+    )
+    def test_grad_norm_skips_a_dtype_with_only_empty_grads(self, empty_dtype):
+        """A dtype whose gradients are all empty adds nothing to the norm.
+
+        The fused applier drops empty tensors and returns None once none are left, so such a
+        dtype group must not reach it.
+        """
+        other_dtype = torch.bfloat16 if empty_dtype == torch.float32 else torch.float32
+        gen = torch.Generator(device="cuda").manual_seed(1234)
+        nonempty = torch.randn(4096, device="cuda", generator=gen).to(other_dtype)
+        grads = [torch.empty(0, device="cuda", dtype=empty_dtype), nonempty]
+
+        norm = get_grad_norm_fp32(
+            grads, grad_stats_parallel_group=parallel_state.get_model_parallel_group()
+        )
+
+        expected = torch.sqrt((nonempty.double() ** 2).sum())
+        actual = torch.as_tensor(norm, dtype=torch.float64, device="cuda").reshape(())
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=0)
+
+    def test_grad_norm_of_only_empty_grads_is_zero(self):
+        grads = [
+            torch.empty(0, device="cuda", dtype=torch.float32),
+            torch.empty(0, device="cuda", dtype=torch.bfloat16),
+        ]
+
+        norm = get_grad_norm_fp32(
+            grads, grad_stats_parallel_group=parallel_state.get_model_parallel_group()
+        )
+
+        assert float(norm) == 0.0
+
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
     def test_grad_norm_of_one_dtype_is_one_fused_norm(self, dtype):
         """A list of one dtype gives the same bits as a single fused l2-norm call."""
