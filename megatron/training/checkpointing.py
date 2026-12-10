@@ -1522,8 +1522,6 @@ def save_checkpoint(
         if experiment_finalize_fn is not None:
             experiment_finalize_fn()
 
-    ft_integration.on_checkpointing_end(is_async_finalization=False)
-
 
 def save_tokenizer_assets(
     tokenizer: MegatronTokenizer,

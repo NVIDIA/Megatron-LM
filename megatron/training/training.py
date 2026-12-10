@@ -1839,6 +1839,9 @@ def pretrain(
         callback_manager.callback_context.scheduler = opt_param_scheduler
         callback_manager.trigger("on_data_init_start")
 
+        # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
+        dataloader_state_groups = _dataloader_state_groups(model)
+
         # Data stuff. Dataset index / dataloader construction (GPTDataset/BlendedDataset
         # index building or loading from the cache) can be a multi-second chunk of
         # startup on its own -- the 'data_loading' span group exists exactly for this.
@@ -1868,6 +1871,7 @@ def pretrain(
                         iterators = build_train_valid_test_data_iterators(
                             vp_stage_train_valid_test_dataset_provider,
                             build_train_dataloader=build_train,
+                            **dataloader_state_groups,
                         )
                         train_data_iterator.append(iterators[0])
                         valid_data_iterator.append(iterators[1])
@@ -1875,7 +1879,9 @@ def pretrain(
                 else:
                     train_data_iterator, valid_data_iterator, test_data_iterator = (
                         build_train_valid_test_data_iterators(
-                            train_valid_test_dataset_provider, build_train_dataloader=build_train
+                            train_valid_test_dataset_provider,
+                            build_train_dataloader=build_train,
+                            **dataloader_state_groups,
                         )
                     )
                 if not build_train:
@@ -1928,124 +1934,6 @@ def pretrain(
             train_state.do_valid,
             train_state.do_test,
             cfg_container.data.dataloader.dataloader_type or 'single',
-    # Retain bootstrap groups for model setup without changing the schedule's
-    # caller-provided pg_collection/p2p_communicator pair.
-    model_pg_collection = pg_collection
-    if isinstance(initialized_pg_collection, ProcessGroupCollection):
-        if model_pg_collection is None:
-            model_pg_collection = initialized_pg_collection
-        elif cfg_container.dist.create_separate_param_all_gather_groups:
-            model_pg_collection.dp_cp_ag = initialized_pg_collection.dp_cp_ag
-            model_pg_collection.expt_dp_ag = initialized_pg_collection.expt_dp_ag
-
-    # Model, optimizer, and learning rate.
-    timers('model-and-optimizer-setup', log_level=0).start(barrier=True)
-    with _otel_managed_span('model_init', 'megatron.startup.model_init', is_goodput_span=True):
-        model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
-            model_type,
-            model_provider_func=model_provider,
-            checkpointing_context=checkpointing_context,
-            cfg_container=cfg_container,
-            pg_collection=(
-                model_pg_collection
-                if model_pg_collection is not None
-                else ProcessGroupCollection.use_mpu_process_groups()
-            ),
-        )
-    timers('model-and-optimizer-setup').stop()
-    print_datetime('after model, optimizer, and learning rate ' 'scheduler are built')
-    model_cfg = get_model_config(model[0])
-
-    callback_manager.callback_context.model = model
-    callback_manager.callback_context.optimizer = optimizer
-    callback_manager.callback_context.scheduler = opt_param_scheduler
-    callback_manager.trigger("on_data_init_start")
-
-    # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
-    dataloader_state_groups = _dataloader_state_groups(model)
-
-    # Data stuff. Dataset index / dataloader construction (GPTDataset/BlendedDataset
-    # index building or loading from the cache) can be a multi-second chunk of
-    # startup on its own -- the 'data_loading' span group exists exactly for this.
-    # This shares scope with the existing perfetto-native trace_region; the two
-    # tracing systems are independent.
-    app_metrics['app_build_dataiters_start_time'] = one_logger_utils.get_timestamp_in_ms()
-    timers('train/valid/test-data-iterators-setup', log_level=0).start(barrier=True)
-    if next_train_iterator is None or train_valid_test_dataset_provider is not None:
-        with _otel_managed_span(
-            'data_loading', 'megatron.startup.dataloader', is_goodput_span=True
-        ):
-            # A caller-provided next_train_iterator owns the training data;
-            # the provider's validation/test data (and the default run_eval over it) still works.
-            build_train = next_train_iterator is None
-            if cfg_container.model.transformer.virtual_pipeline_model_parallel_size is not None:
-                train_data_iterator = []
-                valid_data_iterator = []
-                test_data_iterator = []
-                for vp_stage in range(len(model)):
-                    dataset_provider_parameters = inspect.signature(train_valid_test_dataset_provider).parameters
-                    assert "vp_stage" in dataset_provider_parameters, \
-                        "vp_stage must be a kwarg in train_valid_test_dataset_provider when using virtual pipeline parallelism"
-                    vp_stage_train_valid_test_dataset_provider = \
-                        functools.partial(train_valid_test_dataset_provider, vp_stage=vp_stage)
-                    if getattr(train_valid_test_dataset_provider, 'is_distributed', False):
-                        vp_stage_train_valid_test_dataset_provider.is_distributed = True
-                    iterators = build_train_valid_test_data_iterators(
-                        vp_stage_train_valid_test_dataset_provider,
-                        build_train_dataloader=build_train,
-                        **dataloader_state_groups,
-                    )
-                    train_data_iterator.append(iterators[0])
-                    valid_data_iterator.append(iterators[1])
-                    test_data_iterator.append(iterators[2])
-            else:
-                train_data_iterator, valid_data_iterator, test_data_iterator = (
-                    build_train_valid_test_data_iterators(
-                        train_valid_test_dataset_provider,
-                        build_train_dataloader=build_train,
-                        **dataloader_state_groups,
-                    )
-                )
-            if not build_train:
-                train_data_iterator = None
-    else:
-        # Caller-managed training data with no datasets at all (e.g. RL rollouts).
-        # The flags follow the hooks: train when there are iterations, validate only when
-        # the caller supplied run_eval (no data exists for the default one), never test.
-        backfill_consumed_samples_from_iteration()
-        train_data_iterator = valid_data_iterator = test_data_iterator = None
-        broadcast_data_flags(
-            do_train=(cfg_container.train.train_iters or 0) > 0,
-            do_valid=run_eval is not None
-            and (
-                cfg_container.validation.full_validation or cfg_container.validation.eval_iters > 0
-            ),
-            do_test=False,
-        )
-    timers('train/valid/test-data-iterators-setup').stop()
-    print_datetime('after dataloaders are built')
-    app_metrics['app_build_dataiters_finish_time'] = one_logger_utils.get_timestamp_in_ms()
-
-    # The dataloader path's hooks:
-    # keep the iterator the loop started with and validate with evaluate_and_print_results.
-    if next_train_iterator is None:
-
-        def next_train_iterator(iteration, current_iterator):
-            return current_iterator
-
-    if run_eval is None:
-        run_eval = functools.partial(
-            evaluate_and_print_results,
-            forward_step_func=forward_step_func,
-            data_iterator=valid_data_iterator,
-            model=model,
-            process_non_loss_data_func=process_non_loss_data_func,
-            config=model_cfg,
-            non_loss_data_func=non_loss_data_func,
-            pg_collection=pg_collection,
-            p2p_communicator=p2p_communicator,
-            callback_manager=callback_manager,
-            is_test=False,
         )
 
         # Print setup timing.
@@ -2172,9 +2060,11 @@ def pretrain(
             )
 
         ft_integration.on_checkpointing_start()
-        maybe_finalize_async_save(blocking=True, terminate=True)
+        _finalize_async_saves_at_exit(terminate=True)
         ft_integration.on_checkpointing_end(is_async_finalization=True)
         finish_experiment_logging()
+        # The manager is shut down; drop it so a later run in this process builds a fresh one.
+        set_checkpoint_manager(None)
 
         one_logger and one_logger.log_metrics(
             {'app_finish_time': one_logger_utils.get_timestamp_in_ms()}
