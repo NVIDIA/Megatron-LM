@@ -45,3 +45,9 @@ hidden_states = hidden_states + self.engram(hidden_states, input_ids)
 The loss on the updated states backpropagates through the fusion, input states and all
 trainable table rows. The distributed lookup routes row gradients back to the rank that
 owns each row. Pass the host's raw IDs to every pipeline stage containing an Engram layer.
+
+The DeepSeek V4.1 variant uses the same tokenizer map and a gated projection.
+Call `self.engram(hidden_states, input_ids, add_to_hidden_states=True)` to add
+the residual in FP32 with a single final cast.
+
+To import pretrained DeepSeek V4.1 weights, follow the [Engram checkpoint guide](deepseek-v41-engram-weights.md).
