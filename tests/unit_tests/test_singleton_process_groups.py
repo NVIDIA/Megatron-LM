@@ -22,6 +22,10 @@ class _NCCLOptions:
         self.config = SimpleNamespace(max_ctas=32)
 
 
+class _NCCL2Backend:
+    """Stand-in for the concrete CUDA backend of the default process group."""
+
+
 @pytest.fixture
 def group_calls(monkeypatch):
     """Capture group creation without allocating a native communicator."""
@@ -43,6 +47,9 @@ def group_calls(monkeypatch):
     monkeypatch.setattr(
         torch.distributed, "ProcessGroupNCCL", SimpleNamespace(Options=_NCCLOptions), raising=False
     )
+    monkeypatch.setattr(torch.distributed, "ProcessGroupNCCL2", _NCCL2Backend, raising=False)
+    world = SimpleNamespace(_get_backend=Mock(return_value=_NCCL2Backend()))
+    monkeypatch.setattr(torch.distributed, "group", SimpleNamespace(WORLD=world))
     monkeypatch.setattr(ps, "is_torch_min_version", lambda version: True)
     monkeypatch.setattr(ps, "_global_process_group_list", None)
     return calls
@@ -78,7 +85,7 @@ def test_singleton_default_options(group_calls, backend, ranks_factory):
     assert kwargs["ranks"] is ranks
     assert group is returned_group
     assert ps._global_process_group_list == [None, group]
-    assert torch.distributed.get_backend.call_count == int(backend is None)
+    torch.distributed.get_backend.assert_called_once_with()
 
 
 @pytest.mark.parametrize("lazy_init", [False, True])
@@ -123,10 +130,33 @@ def test_other_default_backends_are_unchanged(group_calls, backend):
     torch.distributed.get_backend.assert_called_once_with()
 
 
-@pytest.mark.parametrize("support", ["no_nccl", "no_options", "no_lazy_init"])
+def test_legacy_nccl_preserves_device_bound_split_and_timeout(group_calls):
+    """Leave backend options unset so PyTorch can split from a device-bound legacy group."""
+    world = torch.distributed.group.WORLD
+    world.bound_device_id = torch.device("cuda", 0)
+    world._get_backend.return_value = object()
+    timeout = timedelta(minutes=30)
+    ps.create_group([0], backend="nccl", timeout=timeout)
+    kwargs, _ = group_calls[0]
+    assert kwargs["pg_options"] is None
+    assert kwargs["timeout"] == timeout
+    world._get_backend.assert_called_once_with(torch.device("cuda"))
+
+
+def test_explicit_nccl_does_not_infer_subgroup_backend_from_gloo_world(group_calls):
+    """A Gloo world cannot confirm how the nccl registration creates subgroups."""
+    torch.distributed.get_backend.return_value = "gloo"
+    ps.create_group([0], backend="nccl")
+    assert group_calls[0][0]["pg_options"] is None
+    torch.distributed.group.WORLD._get_backend.assert_not_called()
+
+
+@pytest.mark.parametrize("support", ["no_nccl2", "no_nccl", "no_options", "no_lazy_init"])
 def test_unsupported_torch_keeps_default_options(group_calls, monkeypatch, support):
     """Missing optional APIs must not become a new runtime requirement."""
-    if support == "no_nccl":
+    if support == "no_nccl2":
+        monkeypatch.delattr(torch.distributed, "ProcessGroupNCCL2")
+    elif support == "no_nccl":
         monkeypatch.delattr(torch.distributed, "ProcessGroupNCCL")
     elif support == "no_options":
         monkeypatch.setattr(torch.distributed, "ProcessGroupNCCL", SimpleNamespace())
@@ -190,7 +220,11 @@ def test_native_singleton_first_use_and_distinct_groups(monkeypatch):
     rank = torch.distributed.get_rank()
     world_size = torch.distributed.get_world_size()
     world = torch.distributed.group.WORLD
-    default_lazy = world._get_backend(torch.device("cuda")).options.lazy_init
+    device = torch.device("cuda")
+    world_backend = world._get_backend(device)
+    if not isinstance(world_backend, getattr(torch.distributed, "ProcessGroupNCCL2", ())):
+        pytest.skip("This test requires an active NCCL2 backend")
+    default_lazy = world_backend.options.lazy_init
     monkeypatch.setattr(ps, "_global_process_group_list", None)
     member_groups = []
     multi_group = None
@@ -203,14 +237,20 @@ def test_native_singleton_first_use_and_distinct_groups(monkeypatch):
                 if member == rank:
                     member_groups.append(group)
                     assert torch.distributed.get_process_group_ranks(group) == [rank]
-                    assert group._get_backend(torch.device("cuda")).options.lazy_init is True
+                    assert group._get_backend(device).comm_ptr == 0
         assert len(member_groups) == 2
         assert member_groups[0] is not member_groups[1]
         assert ps._global_process_group_list == [None, *member_groups]
         for group in member_groups:
+            backend = group._get_backend(device)
+            # The second communicator must still be absent after the first all-reduce.
+            assert backend.comm_ptr == 0
+            assert not backend.supports_splitting
             value = torch.tensor([rank + 1.0], device="cuda")
             torch.distributed.all_reduce(value, group=group)
             assert value.item() == rank + 1.0
+            assert backend.comm_ptr != 0
+            assert backend.supports_splitting
 
         if world_size > 1:
             multi_group = ps.create_group(list(range(world_size)), backend="nccl")
