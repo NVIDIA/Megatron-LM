@@ -29,10 +29,14 @@ from megatron.core.utils import get_pg_rank, get_pg_size, nvtx_range_pop, nvtx_r
 
 from .config import EngramConfig
 from .cp_layout import (
+    CONTIGUOUS_CP_LAYOUT,
     gather_sequence_thd,
+    resolve_layer_cp_layout,
     restore_zigzag,
     scatter_sequence_thd,
+    select_contiguous,
     select_zigzag,
+    stack_mixes_cp_layouts,
     thd_partition_index,
 )
 from .distributed_embedding import EPShardedMultiTableEmbedding
@@ -41,12 +45,13 @@ from .hashing import build_ngram_hashes, slice_hashes_for_sequence_parallel
 logger = logging.getLogger(__name__)
 
 
-class _SequenceParallelConvHalo(torch.autograd.Function):
-    """Differentiable fetch of the previous TP rank's trailing convolution context.
+class _PreviousRankConvHalo(torch.autograd.Function):
+    """Differentiable fetch of the previous rank's trailing convolution context.
 
-    Under sequence parallelism each TP rank owns one contiguous sequence slice, so the causal
-    short convolution needs the last ``history_length`` positions of the previous rank's slice.
-    The first rank keeps zeros, matching the true sequence start. Backward returns the received
+    Serves a group whose ranks own consecutive slices of the sequence: the TP group under
+    sequence parallelism, and the CP group in the contiguous layout. The causal short
+    convolution needs the last ``history_length`` positions of the previous rank's slice. The
+    first rank keeps zeros, matching the true sequence start. Backward returns the received
     context's gradient to the sending rank's trailing positions.
     """
 
@@ -76,7 +81,7 @@ class _SequenceParallelConvHalo(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, local_slice: Tensor, history_length: int, group) -> Tensor:
-        """Fetch the previous TP rank's trailing ``history_length`` rows."""
+        """Fetch the previous rank's trailing ``history_length`` rows."""
         ctx.group = group
         ctx.history_length = history_length
         ctx.local_shape = local_slice.shape
@@ -85,14 +90,14 @@ class _SequenceParallelConvHalo(torch.autograd.Function):
         ctx.rank, ctx.size = rank, size
         send_tensor = local_slice[-history_length:] if rank < size - 1 else None
         recv_tensor = local_slice.new_zeros((history_length, *local_slice.shape[1:]))
-        _SequenceParallelConvHalo._exchange(
+        _PreviousRankConvHalo._exchange(
             send_tensor, recv_tensor if rank > 0 else None, rank + 1, rank - 1, group
         )
         return recv_tensor
 
     @staticmethod
     def backward(ctx, grad_history: Tensor):
-        """Send the history gradient back to the previous TP rank."""
+        """Send the history gradient back to the previous rank."""
         rank, size = ctx.rank, ctx.size
         send_tensor = grad_history if rank > 0 else None
         recv_tensor = (
@@ -100,7 +105,7 @@ class _SequenceParallelConvHalo(torch.autograd.Function):
             if rank < size - 1
             else None
         )
-        _SequenceParallelConvHalo._exchange(send_tensor, recv_tensor, rank - 1, rank + 1, ctx.group)
+        _PreviousRankConvHalo._exchange(send_tensor, recv_tensor, rank - 1, rank + 1, ctx.group)
         grad_local = grad_history.new_zeros(ctx.local_shape)
         if recv_tensor is not None:
             grad_local[-ctx.history_length :] = recv_tensor
@@ -127,17 +132,22 @@ class EngramGroupRMSNorm(torch.nn.Module):
         return (normed.flatten(-2) * gamma).type_as(hidden)
 
 
-def _gather_tokens_across_cp(input_ids: Tensor, cp_group, cu_seqlens: Tensor | None) -> Tensor:
+def _gather_tokens_across_cp(
+    input_ids: Tensor, cp_group, cu_seqlens: Tensor | None, contiguous: bool = False
+) -> Tensor:
     """Restore the globally ordered token row from this rank's context-parallel shard.
 
     Token IDs are not differentiable, so this is a plain all-gather plus the inverse of the
     partitioning the batch went through: a plain zigzag for an unpacked row, and the
-    per-document zigzag for a packed one.
+    per-document zigzag for a packed one. In the contiguous layout the rank-major gather is
+    the row already, packed or not.
     """
     cp_size = get_pg_size(cp_group)
     parts = [torch.empty_like(input_ids) for _ in range(cp_size)]
     torch.distributed.all_gather(parts, input_ids.contiguous(), group=cp_group)
     gathered = torch.cat(parts, dim=1)
+    if contiguous:
+        return gathered
     if cu_seqlens is None:
         return restore_zigzag(gathered, cp_size, sequence_dim=1)
     total_length = int(cu_seqlens[-1].item())
@@ -301,6 +311,9 @@ class Engram(MegatronModule):
         self.pg_collection = pg_collection
         self.tp_group = pg_collection.tp
         self.cp_group = getattr(pg_collection, "cp", None)
+        # The layout this layer's hidden states and token IDs are in under context parallelism.
+        self.cp_layout = resolve_layer_cp_layout(config)
+        self._stack_mixes_cp_layouts = stack_mixes_cp_layouts(config)
         self.num_streams = config.mhc_num_residual_streams if config.enable_mhc_connections else 1
         self.hidden_size = config.hidden_size
         device = (
@@ -434,13 +447,14 @@ class Engram(MegatronModule):
                 f"(kernel_size - 1 = {self.engram_config.kernel_size - 1} times dilation "
                 f"{self.engram_config.max_ngram_order}); got {normed.shape[0]}."
             )
-        return _SequenceParallelConvHalo.apply(normed, self.conv_history_length, self.tp_group)
+        return _PreviousRankConvHalo.apply(normed, self.conv_history_length, self.tp_group)
 
     def _short_convolution(self, value: Tensor, cu_seqlens: Tensor | None = None) -> Tensor:
         if get_pg_size(self.cp_group) <= 1:
             return self._short_convolution_local(value)
         # The context-parallel paths need the CP-local sequence whole: the zigzag chunk
-        # boundaries sit inside the sequence-parallel split. Every TP rank convolves all of it
+        # boundaries sit inside the sequence-parallel split, and a contiguous slice takes its
+        # context from the whole previous CP rank. Every TP rank convolves all of it
         # but keeps, and so backpropagates, only its own slice. The gather's backward then
         # reduce-scatters the input gradient, and the TP sum of the sequence-parallel
         # parameters adds each slice's parameter gradient exactly once.
@@ -450,7 +464,11 @@ class Engram(MegatronModule):
             value = gather_from_sequence_parallel_region(
                 value, tensor_parallel_output_grad=True, group=self.tp_group
             )
-        if cu_seqlens is not None:
+        if self.cp_layout == CONTIGUOUS_CP_LAYOUT:
+            # One slice per rank, packed or not, and the convolution does not stop at a
+            # document boundary: the previous CP rank's tail is the whole left context.
+            convolved = self._short_convolution_contiguous(value)
+        elif cu_seqlens is not None:
             # Packed rows zigzag per document, so the chunk map changes with the batch and
             # the halo's fixed neighbour pattern no longer describes it. Restore the row,
             # convolve it from the sequence start (zero left context), and scatter it back.
@@ -490,6 +508,20 @@ class Engram(MegatronModule):
         """Convolve one contiguous slice, taking its left context from the SP halo or zeros."""
         normed = self.conv_norm(value.flatten(start_dim=-2)).view_as(value)
         return self._convolve_with_history(normed, self._convolution_history(normed))
+
+    def _short_convolution_contiguous(self, value: Tensor) -> Tensor:
+        """Convolve this rank's contiguous CP slice with the previous CP rank's tail as context."""
+        history_length = self.conv_history_length
+        normed = self.conv_norm(value.flatten(start_dim=-2)).view_as(value)
+        if history_length == 0:
+            return self._convolve_with_history(normed, normed[:0])
+        if normed.shape[0] < history_length:
+            raise RuntimeError(
+                "Engram context-parallel convolution requires each contiguous slice to own at "
+                f"least {history_length} positions; got {normed.shape[0]}."
+            )
+        history = _PreviousRankConvHalo.apply(normed, history_length, self.cp_group)
+        return self._convolve_with_history(normed, history)
 
     def _short_convolution_cp_halo(self, value: Tensor) -> Tensor:
         """Give each of this rank's two zigzag chunks its own one-hop left context (CP halo).
@@ -555,18 +587,21 @@ class Engram(MegatronModule):
                 f"Engram expected hidden width {expected_hidden}, got {hidden_states.shape[-1]}."
             )
 
+        cp_size = get_pg_size(self.cp_group)
+        contiguous_cp = cp_size > 1 and self.cp_layout == CONTIGUOUS_CP_LAYOUT
         row_cu_seqlens = _row_cu_seqlens(packed_seq_params)
+        if cp_size > 1 and row_cu_seqlens is not None:
+            self._check_packed_cp_partition(packed_seq_params)
         message = "engram.hash"
         nvtx_range_push(message)
         try:
-            cp_size = get_pg_size(self.cp_group)
             # Hash windows and the causal convolution both read positions that CP may have
             # placed on another rank, so the memory is computed on the restored global
             # sequence and re-selected afterwards. input_ids is a small int64 tensor, so the
             # gather costs far less than threading a second token channel through the model.
             if cp_size > 1:
                 global_input_ids = _gather_tokens_across_cp(
-                    input_ids, self.cp_group, row_cu_seqlens
+                    input_ids, self.cp_group, row_cu_seqlens, contiguous=contiguous_cp
                 )
             else:
                 global_input_ids = input_ids
@@ -580,17 +615,7 @@ class Engram(MegatronModule):
                 boundary_token_id=self.engram_config.hash_boundary_token_id,
                 cu_seqlens=row_cu_seqlens,
             )
-            if cp_size > 1:
-                if row_cu_seqlens is not None:
-                    index = thd_partition_index(row_cu_seqlens, cp_size, get_pg_rank(self.cp_group))
-                    hash_ids = hash_ids.index_select(1, index)
-                else:
-                    hash_ids = select_zigzag(
-                        hash_ids, cp_size, get_pg_rank(self.cp_group), sequence_dim=1
-                    )
-            hash_ids = slice_hashes_for_sequence_parallel(
-                hash_ids, hidden_states.shape[0], self.tp_group
-            )
+            hash_ids = self._select_local_positions(hash_ids, row_cu_seqlens, hidden_states.shape[0])
         finally:
             nvtx_range_pop(message)
 
@@ -632,3 +657,43 @@ class Engram(MegatronModule):
         finally:
             nvtx_range_pop(message)
         return output.reshape(hidden_states.shape)
+
+    def _check_packed_cp_partition(self, packed_seq_params: PackedSeqParams) -> None:
+        """Reject a packed context-parallel row whose partition this layer does not follow.
+
+        The partition of the row is cross-checked when the parameters record it
+        (``cp_partition_mode``); it is the layer's own layout otherwise.
+        """
+        partition = getattr(packed_seq_params, "cp_partition_mode", None)
+        if partition is not None and partition != self.cp_layout:
+            raise ValueError(
+                f"Engram layer {self.layer_number} runs in the {self.cp_layout} context-parallel "
+                f"layout, but its packed row is partitioned in the {partition} layout."
+            )
+        if self.cp_layout != CONTIGUOUS_CP_LAYOUT and self._stack_mixes_cp_layouts:
+            raise NotImplementedError(
+                f"Engram layer {self.layer_number} runs in the zigzag context-parallel layout of "
+                "a stack whose linear_cp_layout and attention_cp_layout differ. A packed row "
+                "reaches a zigzag layer of such a stack in the padded per-sequence zigzag, which "
+                "Engram does not follow; place the memory on a layer that runs in the contiguous "
+                "layout, or use one layout for the stack."
+            )
+
+    def _select_local_positions(
+        self, tensor: Tensor, cu_seqlens: Tensor | None, local_sequence_length: int
+    ) -> Tensor:
+        """Select this rank's positions of a ``[B, S_global, ...]`` tensor.
+
+        The context-parallel step inverts :func:`_gather_tokens_across_cp`; the
+        sequence-parallel slice follows it.
+        """
+        cp_size = get_pg_size(self.cp_group)
+        if cp_size > 1:
+            cp_rank = get_pg_rank(self.cp_group)
+            if self.cp_layout == CONTIGUOUS_CP_LAYOUT:
+                tensor = select_contiguous(tensor, cp_size, cp_rank, sequence_dim=1)
+            elif cu_seqlens is not None:
+                tensor = tensor.index_select(1, thd_partition_index(cu_seqlens, cp_size, cp_rank))
+            else:
+                tensor = select_zigzag(tensor, cp_size, cp_rank, sequence_dim=1)
+        return slice_hashes_for_sequence_parallel(tensor, local_sequence_length, self.tp_group)

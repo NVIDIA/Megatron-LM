@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 
+from .cp_layout import CONTIGUOUS_CP_LAYOUT, ZIGZAG_CP_LAYOUT, stack_cp_layouts
 from .variants import DEEPSEEK_VARIANT_NAME, EngramVariant, resolve_variant
 
 TOKENIZER_MAP_FORMAT = "megatron-engram-token-map"
@@ -326,6 +327,7 @@ class EngramConfig:
         transformer_config: Any,
         sequence_length: int | None = None,
         packed_sequences: bool = False,
+        layer_cp_layouts: set[str] | None = None,
     ) -> None:
         """Check the process topology and available sequence slices for Engram."""
         if (
@@ -343,33 +345,18 @@ class EngramConfig:
             )
         if getattr(transformer_config, "dynamic_context_parallel", False):
             raise ValueError(_DYNAMIC_CONTEXT_PARALLEL_UNSUPPORTED)
-        if transformer_config.context_parallel_size > 1:
-            # Engram restores the global token row from the zigzag CP partition and selects its
-            # hashes back with the same partition, so every layer boundary it can sit on must
-            # stay zigzag: attention layers run in attention_cp_layout, the other layer types in
-            # linear_cp_layout, and packed rows are split by cp_partition_mode. An unset
-            # linear_cp_layout is treated as zigzag, which is what TransformerConfig resolves
-            # it to.
-            linear_cp_layout = getattr(transformer_config, "linear_cp_layout", None)
-            layouts = {
-                "attention_cp_layout": getattr(transformer_config, "attention_cp_layout", "zigzag"),
-                "linear_cp_layout": linear_cp_layout or "zigzag",
-                "cp_partition_mode": getattr(transformer_config, "cp_partition_mode", "zigzag"),
-            }
-            non_zigzag = [
-                f"{name}={layout!r}" for name, layout in layouts.items() if layout != "zigzag"
-            ]
-            if non_zigzag:
-                raise ValueError(
-                    "Engram with context parallelism requires the zigzag CP layout for "
-                    "attention_cp_layout, linear_cp_layout and cp_partition_mode; got "
-                    f"{', '.join(non_zigzag)}."
-                )
-            if not packed_sequences and sequence_length is not None:
+        if transformer_config.context_parallel_size > 1 and sequence_length is not None:
+            # Engram restores the global token row from its layer's CP partition and selects
+            # its hashes back with the same partition, in the layout the layer runs in
+            # (cp_layout.resolve_layer_cp_layout), zigzag or contiguous. Only the convolution
+            # history limits the sequence length, and the limit depends on the layout: that of
+            # the memory layers when supplied by the caller, or any layer of the stack otherwise.
+            context_parallel_size = transformer_config.context_parallel_size
+            layouts = layer_cp_layouts or stack_cp_layouts(transformer_config)
+            if ZIGZAG_CP_LAYOUT in layouts and not packed_sequences:
                 # An unpacked row gives each rank two zigzag chunks, and each chunk fetches its
                 # convolution history from its predecessor in one hop. Packed rows are restored
                 # whole before the convolution and have no such limit.
-                context_parallel_size = transformer_config.context_parallel_size
                 chunk_length = sequence_length // (2 * context_parallel_size)
                 if chunk_length < self.conv_history_length:
                     raise ValueError(
@@ -377,6 +364,17 @@ class EngramConfig:
                         f"least {self.conv_history_length} positions, but a row of "
                         f"{sequence_length} tokens over {context_parallel_size} context-parallel "
                         f"ranks gives {chunk_length}."
+                    )
+            if CONTIGUOUS_CP_LAYOUT in layouts:
+                # A contiguous slice, packed or not, fetches its convolution history from the
+                # previous rank in one hop.
+                slice_length = sequence_length // context_parallel_size
+                if slice_length < self.conv_history_length:
+                    raise ValueError(
+                        "Engram with context parallelism requires each contiguous slice to own "
+                        f"at least {self.conv_history_length} positions, but a row of "
+                        f"{sequence_length} tokens over {context_parallel_size} context-parallel "
+                        f"ranks gives {slice_length}."
                     )
         # Virtual pipeline parallelism needs no check: the tokens a layer hashes depend on the
         # microbatch, never on the model chunk.
