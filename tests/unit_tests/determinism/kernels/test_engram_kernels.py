@@ -15,6 +15,7 @@ group and the remaining ranks sit the case out after the collective group creati
 """
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -24,6 +25,7 @@ from megatron.core.models.engram.distributed_embedding import (
     EPShardedMultiTableEmbedding,
     get_contiguous_row_range,
 )
+from megatron.core.models.engram.symmetric_lookup import select_engram_lookup
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
     assert_module_replays_bit_exact,
@@ -68,6 +70,44 @@ def test_deterministic_table_backward_replays_bit_exact():
         contention=True,
         what="Engram deterministic table lookup",
     )
+
+
+def test_local_graph_backward_replays_changed_rows():
+    """Replay repeated and distinct rows on the single-rank deterministic table path."""
+    embedding = EPShardedMultiTableEmbedding(
+        config=make_module_config(deterministic_mode=True, dtype=torch.float32),
+        table_sizes=(19,),
+        embedding_dim=7,
+        init_method=lambda tensor: torch.nn.init.normal_(tensor),
+    ).cuda()
+    lookup = select_engram_lookup(
+        SimpleNamespace(communication_backend="nccl", cuda_graph_lookup=True), None
+    )(embedding)
+    weight = embedding.tables[0].weight
+    ids = torch.zeros((37, 1), dtype=torch.long, device=weight.device)
+    upstream = torch.ones((37, 1, 7), device=weight.device)
+
+    def step():
+        output = lookup(ids)
+        (grad,) = torch.autograd.grad(output, weight, upstream)
+        return output, grad
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output, grad = step()
+    for modulus in (1, 19, 3):
+        ids[:, 0] = torch.arange(ids.shape[0], device=ids.device) % modulus
+        upstream.mul_(2)
+        graph.replay()
+        expected = torch.zeros_like(weight)
+        expected.index_add_(0, ids[:, 0], upstream[:, 0])
+        assert bytes_equal(output[:, 0], weight.detach()[ids[:, 0]])
+        assert bytes_equal(grad, expected)
 
 
 def _lookup_and_backward(embedding, hash_ids, grad_output):
