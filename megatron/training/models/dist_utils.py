@@ -272,7 +272,20 @@ def _wrap_with_mp_wrapper(
     fp16 = transformer_config.fp16
     bf16 = transformer_config.bf16
     if (fp16 or bf16) and mixed_precision_wrapper is not None:
+        # PEFT can load router biases before wrapping. Preserve their values, not
+        # just their dtype: casting back to FP32 cannot undo FP16/BF16 rounding.
+        expert_biases = []
+        for model_module in model_list:
+            for submodule in model_module.modules():
+                if hasattr(submodule, "_maintain_float32_expert_bias"):
+                    expert_bias = getattr(submodule, "expert_bias", None)
+                    if expert_bias is not None:
+                        expert_biases.append((submodule, expert_bias.detach().clone()))
+
         model_list = [mixed_precision_wrapper(transformer_config, model_module) for model_module in model_list]
+
+        for submodule, expert_bias in expert_biases:
+            submodule.expert_bias.data = expert_bias
 
         # Maintain expert bias in float32 wrapped in Float16Module
         for model_module in model_list:
