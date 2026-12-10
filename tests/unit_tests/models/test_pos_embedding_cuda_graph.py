@@ -669,24 +669,28 @@ class _StandaloneRotaryModule(torch.nn.Module):
         self.dim = dim
         self.base = base
         self.compute_calls = 0
-        self._spec = RotaryCacheSpec.from_params(type(self), {"dim": dim, "base": float(base)})
-        self._owner_ref = self._cache.register_owner(self, self._spec)
+        device = torch.device("cuda", torch.cuda.current_device())
+        with torch.inference_mode(False):
+            self.inv_freq = 1.0 / (
+                base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
+            )
+            self.freq_scale = torch.ones(dim // 2, dtype=torch.float32, device=device)
+        spec = RotaryCacheSpec.from_params(type(self), {"dim": dim, "base": float(base)})
+        self._cache_owner = self._cache.register_owner(
+            self, spec, tracked_attrs=("inv_freq", "freq_scale")
+        )
 
     def _compute_emb(self, seq_len: int) -> tuple[torch.Tensor, float]:
         self.compute_calls += 1
-        device = torch.device("cuda", torch.cuda.current_device())
-        inv_freq = 1.0 / (
-            self.base
-            ** (torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim)
-        )
-        seq = torch.arange(seq_len, dtype=torch.float32, device=device)
-        freqs = torch.outer(seq, inv_freq)
+        seq = torch.arange(seq_len, dtype=torch.float32, device=self.inv_freq.device)
+        freqs = torch.outer(seq, self.inv_freq * self.freq_scale)
         return torch.cat((freqs, freqs), dim=-1)[:, None, None, :], 1.0
 
     def forward(self, seq_len: int) -> torch.Tensor:
-        device = torch.device("cuda", torch.cuda.current_device())
         key = RotaryCacheKey.from_params(
-            self._spec, "emb", {"seq_len": seq_len, "device": device, "dtype": torch.float32}
+            self._cache_owner.resolve(self),
+            "emb",
+            {"seq_len": seq_len, "device": self.inv_freq.device, "dtype": torch.float32},
         )
         emb, _ = self._cache.get(
             key,
@@ -699,8 +703,11 @@ class _StandaloneRotaryModule(torch.nn.Module):
     def get_cached_cos_sin(
         self, seq_len: int, dtype: torch.dtype = torch.bfloat16
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        device = torch.device("cuda", torch.cuda.current_device())
-        key = RotaryCacheKey.from_params(self._spec, "cos_sin", {"device": device, "dtype": dtype})
+        key = RotaryCacheKey.from_params(
+            self._cache_owner.resolve(self),
+            "cos_sin",
+            {"device": self.inv_freq.device, "dtype": dtype},
+        )
 
         def _compute() -> tuple[torch.Tensor, torch.Tensor]:
             emb, _ = self._compute_emb(seq_len)
@@ -735,6 +742,15 @@ def test_standalone_module_composing_rotary_embedding_cache():
         for layer in layers[1:]:
             assert layer(32) is emb_0
         assert sum(layer.compute_calls for layer in layers) == 2
+        assert [k.kind for k in _StandaloneRotaryModule._cache.entries] == ["cos_sin", "emb"]
+
+        # Mutating any tracked custom spec tensor isolates that instance from shared entries.
+        mutated = _StandaloneRotaryModule(32, base=10000.0)
+        mutated.freq_scale.mul_(2.0)
+        mutated_emb = mutated(32)
+        assert not torch.equal(mutated_emb, emb_0)
+        del mutated, mutated_emb
+        gc.collect()
         assert [k.kind for k in _StandaloneRotaryModule._cache.entries] == ["cos_sin", "emb"]
 
         # 2. clear_all_rotary_caches() clears standalone + built-in caches, keeping graph constants.

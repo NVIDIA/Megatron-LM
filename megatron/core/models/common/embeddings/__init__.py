@@ -4,6 +4,7 @@ from .rope_utils import apply_rotary_pos_emb
 from .rotary_pos_embedding import (
     MultimodalRotaryEmbedding,
     RotaryCacheKey,
+    RotaryCacheOwner,
     RotaryCacheSpec,
     RotaryEmbedding,
     RotaryEmbeddingCache,
