@@ -41,7 +41,6 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import ModelType
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_layer import TransformerLayer
-from megatron.core.utils import ensure_params_ready
 
 
 def _maybe_pad_vision_sequence_for_cuda_graph(
@@ -114,54 +113,6 @@ def _vision_forward_packed_attention_setup(
 
     packed_seq_params = build_packed_seq_params(grid_thw)
     return packed_seq_params, None
-
-
-def _ordered_forward_parameters(module: nn.Module) -> list[torch.nn.Parameter]:
-    """Return parameters in the submodule execution order of ``Qwen3VLVisionModel.forward()``.
-
-    Megatron DDP with ``overlap_param_gather=True`` and ``align_param_gather=False`` waits for
-    and cascades bucket all-gathers inside submodule forward pre-hooks. Returning parameters in
-    the exact forward order—including ``deepstack_merger_list`` calls interleaved inside
-    ``decoder.layers``—ensures empty-grid ranks dispatch bucket gathers in the same order as
-    non-empty DP peers.
-    """
-    ordered: list[torch.nn.Parameter] = []
-    seen: set[int] = set()
-
-    def _extend(submod: Optional[object]) -> None:
-        if not isinstance(submod, nn.Module):
-            return
-        for param in submod.parameters():
-            pid = id(param)
-            if pid not in seen:
-                seen.add(pid)
-                ordered.append(param)
-
-    _extend(getattr(module, "patch_embed", None))
-    _extend(getattr(module, "pos_embed", None))
-    _extend(getattr(module, "rotary_pos_emb", None))
-
-    decoder = getattr(module, "decoder", None)
-    if isinstance(decoder, nn.Module):
-        layers = getattr(decoder, "layers", None)
-        deepstack_indexes = getattr(decoder, "deepstack_visual_indexes", ())
-        deepstack_mergers = getattr(decoder, "deepstack_merger_list", None)
-        deepstack_map = {layer_idx: idx for idx, layer_idx in enumerate(deepstack_indexes)}
-        if layers is not None:
-            for layer_idx, layer in enumerate(layers):
-                _extend(layer)
-                if (
-                    layer_idx in deepstack_map
-                    and deepstack_mergers is not None
-                    and deepstack_map[layer_idx] < len(deepstack_mergers)
-                ):
-                    _extend(deepstack_mergers[deepstack_map[layer_idx]])
-        _extend(getattr(decoder, "final_layernorm", None))
-        _extend(decoder)
-
-    _extend(getattr(module, "merger", None))
-    _extend(module)
-    return ordered
 
 
 class Qwen3VLVisionTransformerLayer(Qwen3VLRotaryTransformerLayer):
@@ -390,8 +341,20 @@ class Qwen3VLVisionModel(VisionModule):
         assert self.input_tensor is None
         assert inference_params is None
 
-        if grid_thw.shape[0] == 0:
-            return self._empty_output(hidden_states)
+        is_empty = grid_thw.shape[0] == 0
+        if is_empty:
+            # Run a minimal 1-merged-token dummy image through the real forward path so DDP
+            # overlap_param_gather / overlap_grad_reduce hooks and CUDA graphs stay in sync
+            # with non-empty DP peers without duplicating submodule execution order.
+            merge = self.spatial_merge_size
+            ref_weight = self.pos_embed.weight
+            device = ref_weight.device
+            dtype = hidden_states.dtype if hidden_states is not None else ref_weight.dtype
+            patch_dim = (
+                self.config.in_channels * self.config.temporal_patch_size * self.patch_size**2
+            )
+            grid_thw = grid_thw.new_tensor([[1, merge, merge]], device=device)
+            hidden_states = torch.zeros((merge * merge, patch_dim), device=device, dtype=dtype)
 
         hidden_states = self.patch_embed(hidden_states)
 
@@ -456,50 +419,12 @@ class Qwen3VLVisionModel(VisionModule):
         split_sizes = (grid_thw.prod(-1) // self.spatial_merge_size**2).tolist()
         hidden_states = torch.split(hidden_states, split_sizes)
         hidden_states = torch.cat(hidden_states, dim=0)
-        return hidden_states, deepstack_feature_lists
-
-    def _empty_output(
-        self, hidden_states: Optional[torch.Tensor] = None
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        """Return zero-token outputs when a rank receives no images in a microbatch.
-
-        Shapes and dtype match the merged outputs of zero images. Megatron DDP overlapped
-        parameter all-gathers are completed in forward execution order via
-        ``ensure_params_ready`` so non-empty DP peers never stall waiting on later buckets,
-        and trainable parameters are anchored into the autograd graph with zero weight so
-        DDP backward reaches the same parameters (with zero gradients) as on non-empty ranks.
-        """
-        ordered_params = _ordered_forward_parameters(self)
-        ensure_params_ready(ordered_params)
-
-        weight = self.pos_embed.weight
-        device = hidden_states.device if hidden_states is not None else weight.device
-        out_dtype = (
-            torch.get_autocast_dtype(device.type)
-            if torch.is_autocast_enabled(device.type)
-            else weight.dtype
-        )
-        if torch.is_grad_enabled():
-            trainable = [
-                p.reshape(-1)[0].to(dtype=out_dtype)
-                for p in ordered_params
-                if p.requires_grad and p.numel() > 0
+        if is_empty:
+            hidden_states = hidden_states[:0] + (hidden_states * 0).sum()
+            deepstack_feature_lists = [
+                feat[:0] + (feat * 0).sum() for feat in deepstack_feature_lists
             ]
-        else:
-            trainable = []
-        anchor = (
-            (torch.stack(trainable) * 0).sum()
-            if trainable
-            else weight.new_zeros((), dtype=out_dtype)
-        )
-
-        def _empty() -> torch.Tensor:
-            return (
-                torch.zeros((0, self.config.out_hidden_size), device=device, dtype=out_dtype)
-                + anchor
-            )
-
-        return _empty(), [_empty() for _ in self.config.deepstack_visual_indexes]
+        return hidden_states, deepstack_feature_lists
 
     def build_packed_seq_params(self, grid_thw: Optional[torch.Tensor]) -> PackedSeqParams:
         # NOTE: each frame is a sequence (rather than each grid)

@@ -5,101 +5,159 @@
 import os
 from collections.abc import Callable, Generator
 from types import SimpleNamespace
+from typing import Any, Optional
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from megatron.bridge.models.qwen.qwen3.modeling.utils import Qwen3VLVisionPatchEmbed
 from megatron.bridge.models.qwen.qwen3.modeling.vision_model import Qwen3VLVisionModel
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
 
 
-class _StubVisionModel(nn.Module):
-    """Lightweight stand-in exercising Qwen3VLVisionModel.forward and _empty_output."""
+class _MiniRotaryEmbedding(nn.Module):
+    """Device-agnostic stand-in for Qwen3VLVisionRotaryEmbedding (avoids hardcoded CUDA device)."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.dim = dim
+        self.register_buffer("_device_anchor", torch.empty(0), persistent=False)
+
+    def forward(self, seqlen: int) -> torch.Tensor:
+        return torch.zeros((seqlen, self.dim // 2), device=self._device_anchor.device)
+
+
+class _MiniDecoder(nn.Module):
+    """Minimal stand-in matching Qwen3VLVisionTransformerBlock's interleaved deepstack path."""
 
     def __init__(
         self,
-        out_hidden_size: int = 32,
-        deepstack_indexes: tuple[int, ...] = (2, 5),
-        mixed_dtype: bool = False,
+        hidden_size: int,
+        out_hidden_size: int,
+        spatial_merge_size: int,
+        num_layers: int,
+        deepstack_indexes: tuple[int, ...],
+    ) -> None:
+        super().__init__()
+        self.spatial_merge_unit = spatial_merge_size**2
+        self.deepstack_visual_indexes = list(deepstack_indexes)
+        self.layers = nn.ModuleList(
+            [nn.Linear(hidden_size, hidden_size, bias=False) for _ in range(num_layers)]
+        )
+        self.deepstack_merger_list = nn.ModuleList(
+            [
+                nn.Linear(hidden_size * self.spatial_merge_unit, out_hidden_size, bias=False)
+                for _ in deepstack_indexes
+            ]
+        )
+        self.final_layernorm = nn.LayerNorm(hidden_size)
+
+    def forward(
+        self, hidden_states: torch.Tensor, **kwargs: Any
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        # hidden_states arrives as [seq_len, 1, hidden_size]
+        h = hidden_states.squeeze(1)
+        deepstack_outputs: list[torch.Tensor] = []
+        for layer_idx, layer in enumerate(self.layers):
+            h = layer(h)
+            if layer_idx in self.deepstack_visual_indexes:
+                ds_idx = self.deepstack_visual_indexes.index(layer_idx)
+                merged = h.reshape(-1, h.shape[-1] * self.spatial_merge_unit)
+                deepstack_outputs.append(self.deepstack_merger_list[ds_idx](merged))
+        h = self.final_layernorm(h)
+        return h.unsqueeze(1), deepstack_outputs
+
+
+class _MiniPatchMerger(nn.Module):
+    """Minimal stand-in for Qwen3VLVisionPatchMerger."""
+
+    def __init__(self, hidden_size: int, out_hidden_size: int, spatial_merge_size: int) -> None:
+        super().__init__()
+        self.spatial_merge_unit = spatial_merge_size**2
+        self.proj = nn.Linear(hidden_size * self.spatial_merge_unit, out_hidden_size, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        h = hidden_states.squeeze(1)
+        return self.proj(h.reshape(-1, h.shape[-1] * self.spatial_merge_unit))
+
+
+class _MiniQwen3VLVisionModel(nn.Module):
+    """Lightweight vision model running the real Qwen3VLVisionModel.forward() end-to-end."""
+
+    def __init__(
+        self,
+        hidden_size: int = 16,
+        out_hidden_size: int = 24,
+        num_layers: int = 3,
+        deepstack_indexes: tuple[int, ...] = (0, 2),
+        spatial_merge_size: int = 2,
+        patch_size: int = 2,
+        temporal_patch_size: int = 2,
+        in_channels: int = 3,
+        dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__()
         self.config = SimpleNamespace(
-            out_hidden_size=out_hidden_size, deepstack_visual_indexes=list(deepstack_indexes)
+            hidden_size=hidden_size,
+            out_hidden_size=out_hidden_size,
+            deepstack_visual_indexes=list(deepstack_indexes),
+            spatial_merge_size=spatial_merge_size,
+            patch_size=patch_size,
+            temporal_patch_size=temporal_patch_size,
+            in_channels=in_channels,
+            num_position_embeddings=16,
+            cuda_graph_impl="none",
         )
-        self.input_tensor = None
-        dtype = torch.bfloat16 if mixed_dtype else torch.float32
-        self.pos_embed = nn.Embedding(8, 16).to(dtype=dtype)
-        self.norm_weight = nn.Parameter(torch.ones(16, dtype=torch.float32))
-        self.proj = nn.Linear(16, out_hidden_size, bias=False).to(dtype=dtype)
+        self.spatial_merge_size = spatial_merge_size
+        self.patch_size = patch_size
+        self.spatial_merge_unit = spatial_merge_size**2
+        self.num_grid_per_side = int(self.config.num_position_embeddings**0.5)
+        self.input_tensor: Optional[torch.Tensor] = None
 
-    def patch_embed(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        raise AssertionError("patch_embed must not be called for empty grid_thw")
+        self.patch_embed = Qwen3VLVisionPatchEmbed(self.config)
+        self.pos_embed = nn.Embedding(self.config.num_position_embeddings, hidden_size)
+        self.rotary_pos_emb = _MiniRotaryEmbedding(hidden_size // 4)
+        self.decoder = _MiniDecoder(
+            hidden_size=hidden_size,
+            out_hidden_size=out_hidden_size,
+            spatial_merge_size=spatial_merge_size,
+            num_layers=num_layers,
+            deepstack_indexes=deepstack_indexes,
+        )
+        self.merger = _MiniPatchMerger(hidden_size, out_hidden_size, spatial_merge_size)
+        if dtype != torch.float32:
+            self.to(dtype=dtype)
 
-    _empty_output = Qwen3VLVisionModel._empty_output
+    @property
+    def patch_dim(self) -> int:
+        return self.config.in_channels * self.config.temporal_patch_size * self.patch_size**2
+
+    rot_pos_emb = Qwen3VLVisionModel.rot_pos_emb
+    fast_pos_embed_interpolate = Qwen3VLVisionModel.fast_pos_embed_interpolate
+    _get_max_vision_seq_length = Qwen3VLVisionModel._get_max_vision_seq_length
+    _uses_vision_cuda_graph = Qwen3VLVisionModel._uses_vision_cuda_graph
+    build_packed_seq_params = Qwen3VLVisionModel.build_packed_seq_params
     forward = Qwen3VLVisionModel.forward
 
 
-class _StructuredVisionModel(nn.Module):
-    """Multi-submodule stand-in mirroring Qwen3VLVisionModel's interleaved forward order."""
-
-    def __init__(
-        self, hidden_size: int = 64, num_layers: int = 3, deepstack_indexes: tuple[int, ...] = (0,)
-    ) -> None:
-        super().__init__()
-        self.config = SimpleNamespace(
-            out_hidden_size=hidden_size, deepstack_visual_indexes=list(deepstack_indexes)
-        )
-        self.input_tensor = None
-        self.patch_embed = nn.Linear(hidden_size, hidden_size, bias=False)
-        self.pos_embed = nn.Embedding(16, hidden_size)
-        self.decoder = nn.Module()
-        self.decoder.deepstack_visual_indexes = list(deepstack_indexes)
-        self.decoder.layers = nn.ModuleList(
-            [nn.Linear(hidden_size, hidden_size, bias=False) for _ in range(num_layers)]
-        )
-        self.decoder.deepstack_merger_list = nn.ModuleList(
-            [nn.Linear(hidden_size, hidden_size, bias=False) for _ in deepstack_indexes]
-        )
-        self.decoder.final_layernorm = nn.LayerNorm(hidden_size)
-        self.merger = nn.Linear(hidden_size, hidden_size, bias=False)
-
-    _empty_output = Qwen3VLVisionModel._empty_output
-
-    def forward(
-        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        if grid_thw.shape[0] == 0:
-            return self._empty_output(hidden_states)
-        h = self.patch_embed(hidden_states)
-        idx = torch.arange(h.shape[0], device=h.device)
-        h = h + self.pos_embed(idx)
-        deepstack_outputs = []
-        for layer_idx, layer in enumerate(self.decoder.layers):
-            h = layer(h)
-            if layer_idx in self.decoder.deepstack_visual_indexes:
-                ds_idx = self.decoder.deepstack_visual_indexes.index(layer_idx)
-                deepstack_outputs.append(self.decoder.deepstack_merger_list[ds_idx](h))
-        h = self.decoder.final_layernorm(h)
-        return self.merger(h), deepstack_outputs
-
-
 def test_empty_grid_shapes_dtype_and_zero_grad() -> None:
-    """Empty grid_thw returns zero-row outputs, keeps dtype under mixed precision, and attaches grads."""
-    model = _StubVisionModel(out_hidden_size=24, deepstack_indexes=(1, 3, 5), mixed_dtype=True)
+    """Empty grid_thw returns zero-row outputs, keeps dtype, and produces exact zero grads."""
+    model = _MiniQwen3VLVisionModel(
+        hidden_size=16, out_hidden_size=24, deepstack_indexes=(0, 2), dtype=torch.bfloat16
+    )
     empty_grid = torch.empty((0, 3), dtype=torch.long)
-    empty_pixels = torch.empty((0, 16), dtype=torch.bfloat16)
+    empty_pixels = torch.empty((0, model.patch_dim), dtype=torch.bfloat16)
 
     out, deepstack = model(empty_pixels, empty_grid)
 
     assert out.shape == (0, 24)
     assert out.dtype == torch.bfloat16
     assert out.requires_grad is True
-    assert len(deepstack) == 3
+    assert len(deepstack) == 2
     for feat in deepstack:
         assert feat.shape == (0, 24)
         assert feat.dtype == torch.bfloat16
@@ -114,47 +172,47 @@ def test_empty_grid_shapes_dtype_and_zero_grad() -> None:
         assert torch.isfinite(p.grad).all()
 
 
-def test_empty_grid_frozen_parameters_no_error() -> None:
-    """When all vision parameters are frozen, empty grid_thw succeeds without requiring grad."""
-    model = _StubVisionModel(out_hidden_size=16, deepstack_indexes=(0,))
+def test_empty_grid_none_pixels_and_frozen_parameters() -> None:
+    """Empty grid_thw handles hidden_states=None and all-frozen parameters cleanly."""
+    model = _MiniQwen3VLVisionModel(hidden_size=16, out_hidden_size=20, deepstack_indexes=(0,))
     for p in model.parameters():
         p.requires_grad_(False)
 
     empty_grid = torch.empty((0, 3), dtype=torch.long)
     out, deepstack = model(None, empty_grid)
 
-    assert out.shape == (0, 16)
+    assert out.shape == (0, 20)
     assert out.requires_grad is False
     assert len(deepstack) == 1
-    assert deepstack[0].shape == (0, 16)
+    assert deepstack[0].shape == (0, 20)
     assert deepstack[0].requires_grad is False
 
 
-def test_empty_grid_no_grad_skips_anchor_graph() -> None:
-    """Under torch.no_grad(), empty grid_thw produces detached zero-row outputs with no autograd graph."""
-    model = _StubVisionModel(out_hidden_size=16, deepstack_indexes=(0, 2))
+def test_empty_grid_no_grad_returns_detached_empty_outputs() -> None:
+    """Under torch.no_grad(), empty grid_thw returns detached zero-row outputs."""
+    model = _MiniQwen3VLVisionModel(hidden_size=16, out_hidden_size=20, deepstack_indexes=(0, 2))
     empty_grid = torch.empty((0, 3), dtype=torch.long)
-    empty_pixels = torch.empty((0, 16), dtype=torch.float32)
+    empty_pixels = torch.empty((0, model.patch_dim), dtype=torch.float32)
 
     with torch.no_grad():
         out, deepstack = model(empty_pixels, empty_grid)
 
-    assert out.shape == (0, 16)
+    assert out.shape == (0, 20)
     assert out.requires_grad is False
     assert out.grad_fn is None
     assert len(deepstack) == 2
     for feat in deepstack:
-        assert feat.shape == (0, 16)
+        assert feat.shape == (0, 20)
         assert feat.requires_grad is False
         assert feat.grad_fn is None
 
 
-def test_empty_grid_invokes_param_ready_callbacks_in_forward_order() -> None:
-    """Empty-grid forward fires parameter-ready callbacks once per bucket in exact forward order."""
-    model = _StructuredVisionModel(hidden_size=16, num_layers=3, deepstack_indexes=(0, 2))
+def test_empty_grid_runs_identical_submodule_forward_hooks_as_non_empty() -> None:
+    """Empty-grid forward executes the exact same submodule forward pre-hooks as non-empty."""
+    model = _MiniQwen3VLVisionModel(hidden_size=16, out_hidden_size=20, deepstack_indexes=(0, 2))
     fired_order: list[str] = []
 
-    named_groups = [
+    named_submodules = [
         ("patch_embed", model.patch_embed),
         ("pos_embed", model.pos_embed),
         ("layer_0", model.decoder.layers[0]),
@@ -165,32 +223,113 @@ def test_empty_grid_invokes_param_ready_callbacks_in_forward_order() -> None:
         ("final_layernorm", model.decoder.final_layernorm),
         ("merger", model.merger),
     ]
-    for label, submod in named_groups:
+    handles = []
+    for label, submod in named_submodules:
 
-        def _make_cb(name: str) -> Callable[[], None]:
-            def _cb() -> None:
+        def _make_hook(name: str) -> Callable[..., None]:
+            def _hook(_mod: nn.Module, _inp: tuple[Any, ...]) -> None:
                 fired_order.append(name)
 
-            return _cb
+            return _hook
 
-        cb = _make_cb(label)
-        for p in submod.parameters():
-            setattr(p, PARAM_READY_CALLBACK_ATTR, cb)
+        handles.append(submod.register_forward_pre_hook(_make_hook(label)))
+
+    try:
+        real_grid = torch.tensor([[1, 2, 2]], dtype=torch.long)
+        real_pixels = torch.ones((4, model.patch_dim), dtype=torch.float32)
+        model(real_pixels, real_grid)
+        non_empty_order = list(fired_order)
+
+        empty_grid = torch.empty((0, 3), dtype=torch.long)
+        empty_pixels = torch.empty((0, model.patch_dim), dtype=torch.float32)
+
+        fired_order.clear()
+        model(empty_pixels, empty_grid)
+        assert fired_order == non_empty_order
+
+        fired_order.clear()
+        with torch.no_grad():
+            model(empty_pixels, empty_grid)
+        assert fired_order == non_empty_order
+    finally:
+        for h in handles:
+            h.remove()
+
+
+def test_empty_grid_cuda_graph_padding_path() -> None:
+    """Empty grid_thw traverses the CUDA-graph padding & unpadding branch cleanly."""
+    model = _MiniQwen3VLVisionModel(hidden_size=16, out_hidden_size=20, deepstack_indexes=(0, 2))
+    model.config.cuda_graph_impl = "transformer_engine"
+    model.config.max_vision_cuda_graph_seq_length = 16
+    model.train()
+
+    seen_seq_lens: list[int] = []
+    orig_decoder_fwd = model.decoder.forward
+
+    def _spy_decoder(
+        hidden_states: torch.Tensor, **kwargs: Any
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        seen_seq_lens.append(hidden_states.shape[0])
+        return orig_decoder_fwd(hidden_states, **kwargs)
+
+    model.decoder.forward = _spy_decoder  # type: ignore[method-assign]
 
     empty_grid = torch.empty((0, 3), dtype=torch.long)
-    empty_pixels = torch.empty((0, 16), dtype=torch.float32)
+    empty_pixels = torch.empty((0, model.patch_dim), dtype=torch.float32)
+    out, deepstack = model(empty_pixels, empty_grid)
 
-    expected = [label for label, _ in named_groups]
+    # Decoder ran at full padded CUDA-graph sequence length (16), then sliced back to 0 rows
+    assert seen_seq_lens == [16]
+    assert out.shape == (0, 20)
+    assert len(deepstack) == 2
+    assert all(feat.shape == (0, 20) for feat in deepstack)
+    (out.sum() + sum(f.sum() for f in deepstack)).backward()
+    for p in model.parameters():
+        assert p.grad is not None
+        assert torch.all(p.grad == 0)
 
-    # Grad-enabled path
-    model(empty_pixels, empty_grid)
-    assert fired_order == expected
 
-    # no_grad path must still complete parameter gathers if pre-hooks/callbacks are active
-    fired_order.clear()
-    with torch.no_grad():
-        model(empty_pixels, empty_grid)
-    assert fired_order == expected
+def test_empty_grid_zero_width_pixels_does_not_crash() -> None:
+    """Empty 2D pixel tensor with trailing dim 0 still synthesizes valid patch_dim dummy input."""
+    model = _MiniQwen3VLVisionModel(hidden_size=16, out_hidden_size=20, deepstack_indexes=(0,))
+    empty_grid = torch.empty((0, 3), dtype=torch.long)
+    zero_width_pixels = torch.empty((0, 0), dtype=torch.float32)
+
+    out, deepstack = model(zero_width_pixels, empty_grid)
+
+    assert out.shape == (0, 20)
+    assert len(deepstack) == 1
+    assert deepstack[0].shape == (0, 20)
+    (out.sum() + deepstack[0].sum()).backward()
+    for p in model.parameters():
+        assert p.grad is not None
+        assert torch.all(p.grad == 0)
+
+
+def test_empty_grid_primary_only_backward_matches_non_empty_grad_set() -> None:
+    """When downstream only consumes primary output (e.g., MIMO), active grad params match."""
+    real_grid = torch.tensor([[1, 2, 2]], dtype=torch.long)
+    empty_grid = torch.empty((0, 3), dtype=torch.long)
+
+    m_non_empty = _MiniQwen3VLVisionModel(
+        hidden_size=16, out_hidden_size=20, deepstack_indexes=(0, 2)
+    )
+    out_real, _ = m_non_empty(torch.ones((4, m_non_empty.patch_dim)), real_grid)
+    out_real.sum().backward()
+    non_empty_grad_names = {n for n, p in m_non_empty.named_parameters() if p.grad is not None}
+
+    m_empty = _MiniQwen3VLVisionModel(hidden_size=16, out_hidden_size=20, deepstack_indexes=(0, 2))
+    out_empty, _ = m_empty(torch.empty((0, m_empty.patch_dim)), empty_grid)
+    out_empty.sum().backward()
+    empty_grad_names = {n for n, p in m_empty.named_parameters() if p.grad is not None}
+
+    assert empty_grad_names == non_empty_grad_names
+    for n, p in m_empty.named_parameters():
+        if n in empty_grad_names:
+            assert p.grad is not None
+            assert torch.all(p.grad == 0)
+        else:
+            assert p.grad is None
 
 
 @pytest.fixture(scope="module")
@@ -222,33 +361,17 @@ def test_empty_grid_ddp_mixed_rank_backward_no_deadlock(
     """Rank 0 processes an image while Rank 1 gets empty grid_thw; DDP backward stays in sync."""
     rank, world_size, device = _dist_env
 
-    class _TwoBranchVision(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.config = SimpleNamespace(out_hidden_size=16, deepstack_visual_indexes=[0])
-            self.input_tensor = None
-            self.pos_embed = nn.Embedding(4, 16)
-            self.proj = nn.Linear(16, 16, bias=False)
-
-        _empty_output = Qwen3VLVisionModel._empty_output
-
-        def forward(
-            self, hidden_states: torch.Tensor, grid_thw: torch.Tensor
-        ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-            if grid_thw.shape[0] == 0:
-                return self._empty_output(hidden_states)
-            h = self.proj(hidden_states + self.pos_embed.weight[: hidden_states.shape[0]])
-            return h, [h]
-
     torch.manual_seed(42)
-    base = _TwoBranchVision().to(device)
+    base = _MiniQwen3VLVisionModel(hidden_size=16, out_hidden_size=16, deepstack_indexes=(0,)).to(
+        device
+    )
     ddp = nn.parallel.DistributedDataParallel(base, device_ids=[rank])
 
     if rank == 0:
-        x = torch.ones((2, 16), device=device)
+        x = torch.ones((4, base.patch_dim), device=device)
         grid = torch.tensor([[1, 2, 2]], dtype=torch.long, device=device)
     else:
-        x = torch.empty((0, 16), device=device)
+        x = torch.empty((0, base.patch_dim), device=device)
         grid = torch.empty((0, 3), dtype=torch.long, device=device)
 
     out, ds = ddp(x, grid)
@@ -274,9 +397,9 @@ def test_empty_grid_megatron_ddp_overlap_param_gather_multi_bucket(
 
     Rank 0 processes a non-empty image while Rank 1 receives empty ``grid_thw`` across two
     training steps (covering both ``is_first_batch=True`` and steady-state overlapped
-    ``overlap_grad_reduce=True``) with two microbatches per step. Both ranks must dispatch and
-    complete every bucket's parameter all-gather (including interleaved ``deepstack_merger_list``
-    and ``final_layernorm`` buckets) and synchronize gradients cleanly.
+    ``overlap_grad_reduce=True``) with two microbatches per step. Both ranks execute the real
+    ``Qwen3VLVisionModel.forward()`` path so every bucket's parameter all-gather and gradient
+    reduce-scatter stays in sync.
     """
     rank, world_size, device = _dist_env
     singleton = None
@@ -306,9 +429,9 @@ def test_empty_grid_megatron_ddp_overlap_param_gather_multi_bucket(
         )
 
         torch.manual_seed(123)
-        base = _StructuredVisionModel(hidden_size=64, num_layers=3, deepstack_indexes=(0,)).to(
-            device
-        )
+        base = _MiniQwen3VLVisionModel(
+            hidden_size=64, out_hidden_size=64, num_layers=3, deepstack_indexes=(0,)
+        ).to(device)
         ddp_model = DistributedDataParallel(
             config=transformer_config,
             ddp_config=ddp_config,
@@ -321,11 +444,13 @@ def test_empty_grid_megatron_ddp_overlap_param_gather_multi_bucket(
         )
 
         if rank == 0:
-            x = torch.ones((4, 64), device=device)
+            x = torch.ones((4, base.patch_dim), device=device)
             grid = torch.tensor([[1, 2, 2]], dtype=torch.long, device=device)
         else:
-            x = torch.empty((0, 64), device=device)
-            grid = torch.empty((0, 3), dtype=torch.long, device=device)
+            # Deliberately pass CPU empty tensors (including zero-width pixels) to verify
+            # Megatron DDP path aligns dummy inputs & cu_seqlens to the model's CUDA device.
+            x = torch.empty((0, 0), dtype=torch.float32)
+            grid = torch.empty((0, 3), dtype=torch.long)
 
         for _step in range(2):
             # Simulate post-optimizer-step state: each rank only holds its updated local shard
@@ -347,6 +472,7 @@ def test_empty_grid_megatron_ddp_overlap_param_gather_multi_bucket(
             # Microbatch 0 under no_sync(): must dispatch and complete all bucket all-gathers
             with ddp_model.no_sync():
                 out0, ds0 = ddp_model(x, grid)
+                assert out0.device == device
                 for bg in ddp_model.bucket_groups:
                     assert bg.param_gather_dispatched is True
                     assert bg.param_gather_handle is None
