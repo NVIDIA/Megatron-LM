@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from megatron.bridge.models.qwen.qwen3.modeling.model import Qwen3VLModel
 from megatron.bridge.models.qwen.qwen3.modeling.utils import Qwen3VLVisionPatchEmbed
 from megatron.bridge.models.qwen.qwen3.modeling.vision_model import Qwen3VLVisionModel
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
@@ -382,7 +383,8 @@ def test_empty_grid_ddp_mixed_rank_backward_no_deadlock(
         assert p.grad is not None
         gathered = [torch.empty_like(p.grad) for _ in range(world_size)]
         dist.all_gather(gathered, p.grad)
-        assert torch.allclose(gathered[0], gathered[1])
+        for other in gathered[1:]:
+            assert torch.allclose(gathered[0], other)
         assert torch.count_nonzero(p.grad) > 0
 
 
@@ -490,10 +492,382 @@ def test_empty_grid_megatron_ddp_overlap_param_gather_multi_bucket(
             ddp_model.finish_grad_sync()
             for buf in ddp_model.buffers:
                 for bucket in buf.buckets:
-                    assert torch.isfinite(bucket.grad_data).all()
                     shard_len = bucket.grad_data.numel() // world_size
                     local_grad_shard = bucket.grad_data[rank * shard_len : (rank + 1) * shard_len]
-                    assert torch.count_nonzero(local_grad_shard) > 0
+                    all_finite = torch.tensor(
+                        int(torch.isfinite(bucket.grad_data).all().item()), device=device
+                    )
+                    dist.all_reduce(all_finite, op=dist.ReduceOp.MIN)
+                    assert all_finite.item() == 1
+                    # Aggregate non-zero gradient count across DP ranks: at larger world sizes
+                    # (e.g., 8 GPUs), a single rank's shard can fall entirely inside unused
+                    # pos_embed rows whose true gradient is legitimately zero.
+                    total_nonzero = torch.count_nonzero(local_grad_shard).to(dtype=torch.long)
+                    dist.all_reduce(total_nonzero, op=dist.ReduceOp.SUM)
+                    assert total_nonzero.item() > 0
+            dist.barrier()
+    finally:
+        if singleton is not None and dist.is_initialized():
+            dist.destroy_process_group(singleton)
+
+
+class _MiniLanguageModel(nn.Module):
+    """Minimal language-model stand-in for testing Qwen3VLModel.forward()."""
+
+    def __init__(self, vocab_size: int = 32, hidden_size: int = 20) -> None:
+        super().__init__()
+        self.embed_weight = nn.Embedding(vocab_size, hidden_size)
+        self.proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.rotary_pos_emb = SimpleNamespace(is_thd_format=False)
+        self.last_kwargs: dict[str, Any] | None = None
+
+    def embedding(
+        self, input_ids: torch.Tensor, position_ids: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        del position_ids
+        # Return [s, b, h] matching Megatron language_model.embedding()
+        return self.embed_weight(input_ids).transpose(0, 1).contiguous()
+
+    def forward(
+        self,
+        decoder_input: torch.Tensor,
+        visual_pos_masks: Optional[torch.Tensor] = None,
+        deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        self.last_kwargs = {
+            "visual_pos_masks": visual_pos_masks,
+            "deepstack_visual_embeds": deepstack_visual_embeds,
+            **kwargs,
+        }
+        h = self.proj(decoder_input)
+        if deepstack_visual_embeds is not None and visual_pos_masks is not None:
+            h_bh = h.transpose(0, 1).contiguous()
+            for feat in deepstack_visual_embeds:
+                h_bh[visual_pos_masks] = h_bh[visual_pos_masks] + feat
+            h = h_bh.transpose(0, 1).contiguous()
+        return h
+
+
+class _MiniQwen3VLModel(nn.Module):
+    """Lightweight multimodal model running the real Qwen3VLModel.forward()."""
+
+    def __init__(
+        self,
+        hidden_size: int = 16,
+        out_hidden_size: int = 20,
+        num_layers: int = 3,
+        deepstack_indexes: tuple[int, ...] = (0,),
+        pg_collection: Optional[Any] = None,
+        vision_dp_when_cp: bool = False,
+    ) -> None:
+        super().__init__()
+        self.pre_process = True
+        self.post_process = True
+        self.use_dist_train = False
+        self.image_token_id = 15
+        self.video_token_id = 16
+        self.vision_start_token_id = 14
+        self.square_merge_size = 4
+        self.config = SimpleNamespace(
+            hidden_size=out_hidden_size,
+            spatial_merge_size=2,
+            sequence_parallel=False,
+            vision_dp_when_cp=vision_dp_when_cp,
+            params_dtype=torch.float32,
+        )
+        self.pg_collection = pg_collection or SimpleNamespace(
+            cp=SimpleNamespace(rank=lambda: 0, size=lambda: 1),
+            tp=SimpleNamespace(rank=lambda: 0, size=lambda: 1),
+            pp=SimpleNamespace(rank=lambda: 0, size=lambda: 1),
+        )
+        self.vision_model = _MiniQwen3VLVisionModel(
+            hidden_size=hidden_size,
+            out_hidden_size=out_hidden_size,
+            num_layers=num_layers,
+            deepstack_indexes=deepstack_indexes,
+        )
+        self.vision_transformer_config = self.vision_model.config
+        self.language_model = _MiniLanguageModel(vocab_size=32, hidden_size=out_hidden_size)
+
+    forward = Qwen3VLModel.forward
+
+
+def _stub_model_nvtx(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "megatron.bridge.models.qwen.qwen3.modeling.model.torch.cuda.nvtx.range_push",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "megatron.bridge.models.qwen.qwen3.modeling.model.torch.cuda.nvtx.range_pop",
+        lambda *_args, **_kwargs: None,
+    )
+
+
+def test_qwen3vl_model_text_only_runs_vision_dummy_and_skips_injection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text-only Qwen3VLModel.forward() runs vision_model for sync without touching vision_mask."""
+    _stub_model_nvtx(monkeypatch)
+    model = _MiniQwen3VLModel(hidden_size=16, out_hidden_size=20, deepstack_indexes=(0, 2))
+    seen_grids: list[tuple[int, ...]] = []
+    orig_vision_fwd = model.vision_model.forward
+
+    def _spy_vision(
+        hidden_states: Optional[torch.Tensor], grid_thw: torch.Tensor
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        seen_grids.append(tuple(grid_thw.shape))
+        return orig_vision_fwd(hidden_states=hidden_states, grid_thw=grid_thw)
+
+    model.vision_model.forward = _spy_vision  # type: ignore[method-assign]
+
+    input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    position_ids = torch.arange(4).view(1, 1, 4).expand(3, -1, -1).clone()
+    out = model(input_ids=input_ids, position_ids=position_ids)
+
+    assert seen_grids == [(0, 3)]
+    assert model.language_model.last_kwargs is not None
+    assert model.language_model.last_kwargs["visual_pos_masks"] is None
+    assert model.language_model.last_kwargs["deepstack_visual_embeds"] is None
+
+    out.sum().backward()
+    for p in model.vision_model.parameters():
+        assert p.grad is not None
+        assert torch.all(p.grad == 0)
+        assert torch.isfinite(p.grad).all()
+    assert any(
+        p.grad is not None and torch.count_nonzero(p.grad) > 0
+        for p in model.language_model.parameters()
+    )
+
+
+def test_qwen3vl_model_text_only_runs_frozen_vision_and_handles_missing_vision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frozen vision_model still runs empty forward (needed for FSDP weight all-gather/CG sync);
+    vision_model=None safely skips."""
+    _stub_model_nvtx(monkeypatch)
+    model = _MiniQwen3VLModel(hidden_size=16, out_hidden_size=20, deepstack_indexes=(0,))
+    for p in model.vision_model.parameters():
+        p.requires_grad_(False)
+
+    seen_grids: list[tuple[int, ...]] = []
+    orig_vision_fwd = model.vision_model.forward
+
+    def _spy_vision(
+        hidden_states: Optional[torch.Tensor], grid_thw: torch.Tensor
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        seen_grids.append(tuple(grid_thw.shape))
+        return orig_vision_fwd(hidden_states=hidden_states, grid_thw=grid_thw)
+
+    model.vision_model.forward = _spy_vision  # type: ignore[method-assign]
+
+    input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    position_ids = torch.arange(4).view(1, 1, 4).expand(3, -1, -1).clone()
+
+    out_frozen = model(input_ids=input_ids, position_ids=position_ids)
+    assert seen_grids == [(0, 3)]
+    out_frozen.sum().backward()
+    assert all(p.grad is None for p in model.vision_model.parameters())
+    assert any(
+        p.grad is not None and torch.count_nonzero(p.grad) > 0
+        for p in model.language_model.parameters()
+    )
+
+    # When vision_model is absent (e.g. add_encoder=False), text-only forward skips it and matches.
+    model.vision_model = None  # type: ignore[assignment]
+    out_no_vision = model(input_ids=input_ids, position_ids=position_ids)
+    assert torch.equal(out_frozen.detach(), out_no_vision.detach())
+
+
+def test_qwen3vl_model_empty_cp_shard_runs_vision_dummy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty CP shard under vision_dp_when_cp=True invokes vision_model with empty grid_thw."""
+    _stub_model_nvtx(monkeypatch)
+
+    def _fake_all_gather(
+        local_tensor: torch.Tensor, seqlen_on_cp_ranks: list[torch.Tensor], cp_group: Any
+    ) -> torch.Tensor:
+        del cp_group
+        assert local_tensor.shape[0] == 0
+        assert local_tensor.requires_grad
+        total_len = sum(int(s.sum().item()) for s in seqlen_on_cp_ranks)
+        return (
+            torch.zeros(
+                (total_len, local_tensor.shape[-1]),
+                device=local_tensor.device,
+                dtype=local_tensor.dtype,
+            )
+            + local_tensor.sum()
+        )
+
+    monkeypatch.setattr(
+        "megatron.bridge.models.qwen.qwen3.modeling.model.AllGatherVisionEmbeddings",
+        SimpleNamespace(apply=_fake_all_gather),
+    )
+
+    pg_collection = SimpleNamespace(
+        cp=SimpleNamespace(rank=lambda: 1, size=lambda: 2),
+        tp=SimpleNamespace(rank=lambda: 0, size=lambda: 1),
+        pp=SimpleNamespace(rank=lambda: 0, size=lambda: 1),
+    )
+    model = _MiniQwen3VLModel(
+        hidden_size=16,
+        out_hidden_size=20,
+        deepstack_indexes=(0, 2),
+        pg_collection=pg_collection,
+        vision_dp_when_cp=True,
+    )
+    seen_grids: list[tuple[int, ...]] = []
+    orig_vision_fwd = model.vision_model.forward
+
+    def _spy_vision(
+        hidden_states: Optional[torch.Tensor], grid_thw: torch.Tensor
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        seen_grids.append(tuple(grid_thw.shape))
+        return orig_vision_fwd(hidden_states=hidden_states, grid_thw=grid_thw)
+
+    model.vision_model.forward = _spy_vision  # type: ignore[method-assign]
+
+    # Single 1x2x2 image -> CP rank 0 owns it, CP rank 1 receives 0 images.
+    input_ids = torch.tensor([[1, 15, 2, 3]], dtype=torch.long)
+    position_ids = torch.arange(4).view(1, 1, 4).expand(3, -1, -1).clone()
+    pixel_values = torch.ones((4, model.vision_model.patch_dim))
+    image_grid_thw = torch.tensor([[1, 2, 2]], dtype=torch.long)
+
+    out = model(
+        input_ids=input_ids,
+        position_ids=position_ids,
+        pixel_values=pixel_values,
+        image_grid_thw=image_grid_thw,
+    )
+    assert seen_grids == [(0, 3)]
+    out.sum().backward()
+    for p in model.vision_model.parameters():
+        assert p.grad is not None
+        assert torch.all(p.grad == 0)
+        assert torch.isfinite(p.grad).all()
+
+
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) < 2 or not torch.cuda.is_available(),
+    reason="Requires >=2 GPUs under torchrun to verify Qwen3VLModel Megatron DDP mixed text/image sync",
+)
+def test_qwen3vl_model_megatron_ddp_mixed_text_only_and_image_no_deadlock(
+    _dist_env: tuple[int, int, torch.device],
+) -> None:
+    """Rank 0 runs Qwen3VLModel with an image while other ranks run text-only (pixel_values=None)."""
+    rank, world_size, device = _dist_env
+    singleton = None
+    try:
+        for r in range(world_size):
+            pg = dist.new_group(ranks=[r])
+            if r == rank:
+                singleton = pg
+
+        pg_collection = ProcessGroupCollection(
+            dp=dist.group.WORLD,
+            dp_cp=dist.group.WORLD,
+            tp=singleton,
+            pp=singleton,
+            cp=singleton,
+            ep=singleton,
+            expt_dp=singleton,
+        )
+        transformer_config = TransformerConfig(num_layers=3, hidden_size=64, num_attention_heads=4)
+        ddp_config = DistributedDataParallelConfig(
+            grad_reduce_in_fp32=True,
+            overlap_grad_reduce=True,
+            overlap_param_gather=True,
+            align_param_gather=False,
+            use_distributed_optimizer=True,
+            bucket_size=4096,
+        )
+
+        torch.manual_seed(321)
+        base = _MiniQwen3VLModel(
+            hidden_size=64,
+            out_hidden_size=64,
+            num_layers=3,
+            deepstack_indexes=(0,),
+            pg_collection=pg_collection,
+        ).to(device)
+        ddp_model = DistributedDataParallel(
+            config=transformer_config,
+            ddp_config=ddp_config,
+            module=base,
+            pg_collection=pg_collection,
+        )
+        assert len(ddp_model.bucket_groups) >= 3
+
+        position_ids = torch.arange(4, device=device).view(1, 1, 4).expand(3, -1, -1).clone()
+        if rank == 0:
+            # Token 15 is base.image_token_id (1 placeholder token for 1x2x2 image -> 1 merged token)
+            input_ids = torch.tensor([[1, 15, 2, 3]], dtype=torch.long, device=device)
+            pixel_values: Optional[torch.Tensor] = torch.ones(
+                (4, base.vision_model.patch_dim), device=device
+            )
+            image_grid_thw: Optional[torch.Tensor] = torch.tensor(
+                [[1, 2, 2]], dtype=torch.long, device=device
+            )
+        else:
+            # Pure text-only microbatch: no image placeholder tokens, pixel_values=None
+            input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long, device=device)
+            pixel_values = None
+            image_grid_thw = None
+
+        for _step in range(2):
+            ddp_model.zero_grad_buffer()
+            ddp_model.reset_param_sync_dispatch_state()
+            expected_bucket_params = []
+            with torch.no_grad():
+                for buf in ddp_model.buffers:
+                    for bucket in buf.buckets:
+                        expected_bucket_params.append(bucket.param_data.clone())
+                        shard_len = bucket.param_data.numel() // world_size
+                        for other_r in range(world_size):
+                            if other_r != rank:
+                                bucket.param_data[
+                                    other_r * shard_len : (other_r + 1) * shard_len
+                                ].fill_(-999.0)
+
+            with ddp_model.no_sync():
+                out0 = ddp_model(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                )
+                for bg in ddp_model.bucket_groups:
+                    assert bg.param_gather_dispatched is True
+                    assert bg.param_gather_handle is None
+                bucket_idx = 0
+                for buf in ddp_model.buffers:
+                    for bucket in buf.buckets:
+                        assert torch.allclose(bucket.param_data, expected_bucket_params[bucket_idx])
+                        bucket_idx += 1
+                out0.sum().backward()
+
+            out1 = ddp_model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+            )
+            out1.sum().backward()
+
+            ddp_model.finish_grad_sync()
+            for buf in ddp_model.buffers:
+                for bucket in buf.buckets:
+                    shard_len = bucket.grad_data.numel() // world_size
+                    local_grad_shard = bucket.grad_data[rank * shard_len : (rank + 1) * shard_len]
+                    all_finite = torch.tensor(
+                        int(torch.isfinite(bucket.grad_data).all().item()), device=device
+                    )
+                    dist.all_reduce(all_finite, op=dist.ReduceOp.MIN)
+                    assert all_finite.item() == 1
+                    total_nonzero = torch.count_nonzero(local_grad_shard).to(dtype=torch.long)
+                    dist.all_reduce(total_nonzero, op=dist.ReduceOp.SUM)
+                    assert total_nonzero.item() > 0
             dist.barrier()
     finally:
         if singleton is not None and dist.is_initialized():
