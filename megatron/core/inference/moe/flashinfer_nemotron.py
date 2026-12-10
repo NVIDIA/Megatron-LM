@@ -79,6 +79,7 @@ def _raw_scales(weight: MXFP8Tensor) -> torch.Tensor:
 class FlashInferNemotronExperts:
     """Own packed weights and a plan per gathered bucket and execution stream.
 
+    Refit retains the canonical weights alongside the packed execution buffers.
     Prepare each bucket during warmup. Retain this owner until its CUDA graphs
     are destroyed. Calls on a given stream must be serialized, including graph
     replay. Plans are deliberately layer-owned: no private FlashInfer fields or

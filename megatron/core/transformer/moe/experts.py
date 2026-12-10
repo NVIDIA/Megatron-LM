@@ -1626,9 +1626,6 @@ class InferenceGroupedMLP(TEGroupedMLP):
         the canonical tensors write through to it, releasing their storage.
         """
 
-        use_flashinfer = (
-            self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
-        )
         if getattr(self, "_use_flashinfer_nemotron", False):
             from megatron.core.inference.moe.flashinfer_nemotron import FlashInferNemotronExperts
 
@@ -1649,6 +1646,10 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     weight.scale = stacked.scale[i]
             self._uses_mxfp8_weights = True
             return
+
+        use_flashinfer = (
+            self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+        )
         use_flashinfer_cutlass = use_flashinfer and self._activation_clamp_scale is not None
         backend = resolve_mxfp8_backend(self.inference_grouped_gemm_backend)
         if use_flashinfer_cutlass:
