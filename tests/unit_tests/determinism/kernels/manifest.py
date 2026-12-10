@@ -1248,11 +1248,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="inference_flashinfer_sampling",
         sources=("megatron/core/inference/sampling/flashinfer_sampling.py",),
+        tests=(K + "test_flashinfer_sampling.py",),
         kind="dispatch",
         training_path=False,
-        exempt_reason="FlashInfer top-k / top-p sampling kernels driven by an explicit torch.Generator "
-        "with deterministic=True; a seed-restore replay test needs flashinfer in the unit-test "
-        "container and is tracked as a follow-up.",
+        notes="FlashInfer sampling kernels driven by an explicit torch.Generator with "
+        "deterministic=True. Replayed under side-stream contention: chain_speculative_sampling "
+        "with p != q (rejection and residual rows) and q == p (bonus rows), and probs_kernel "
+        "(top_k_mask_logits, temperature softmax, deterministic top_p_renorm_probs) on a mixed "
+        "top-k / top-p batch at a 131072-token vocabulary. Skipped without flashinfer.",
     ),
     KernelEntry(
         name="inference_tp_layers",
