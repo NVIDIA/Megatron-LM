@@ -1,8 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The Muse Spark Open proxy recipe builds, serializes and finalizes natively, offline."""
+"""The Muse Spark Open recipes build, serialize and finalize as native MLM configs, offline."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -15,8 +16,13 @@ from megatron.core.transformer.enums import AttnBackend
 from megatron.training.config import PretrainConfigContainer, container
 
 HF_ID = "meta-models/Muse-Spark-Open-816B-A42B"
-RECIPE = "muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config"
-WORLD_SIZE = 16
+PROXY = "muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config"
+# Recipe -> (GPUs, decoder blocks per pipeline stage).
+RECIPES = {
+    "muse_spark_open_pretrain_192gpu_gb200_bf16_config": (192, (9, 11, 11, 11, 11, 9)),
+    "muse_spark_open_pretrain_256gpu_gb200_bf16_config": (256, (7, 8, 8, 8, 8, 8, 8, 7)),
+    PROXY: (16, (6,)),
+}
 VLM_FORWARD_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
 NUM_BLOCKS = 62
 # Muse Spark Open's decoder alternates three sliding-window blocks with one full-attention block,
@@ -89,15 +95,23 @@ def hf_config_reads(monkeypatch):
     return reads
 
 
-@pytest.fixture
-def launch_size(monkeypatch):
-    """Finalize against the 16 GPUs the recipe is written for, not this test's ranks."""
-    monkeypatch.setattr(container, "safe_get_world_size", lambda: WORLD_SIZE)
+@pytest.fixture(params=list(RECIPES))
+def recipe(request, monkeypatch):
+    """A recipe, finalized against the GPUs it is written for, not this test's ranks."""
+    gpus, blocks = RECIPES[request.param]
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: gpus)
+    build = getattr(muse_spark_open, request.param)
+    return SimpleNamespace(name=request.param, build=build, gpus=gpus, blocks=blocks)
 
 
-def test_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, monkeypatch):
+def _stage_blocks(pattern):
+    """Muse Spark Open blocks (attention + MoE layer pairs) per pipeline stage."""
+    return tuple(len(stage) // 2 for stage in pattern.split("|"))
+
+
+def test_recipe_validates_serializes_and_finalizes(recipe, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    cfg = muse_spark_open.muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config()
+    cfg = recipe.build()
     # The conversion bridge's config for the Hugging Face architecture, as in Bridge.
     assert type(cfg.model) is MuseSparkModelConfig
     assert cfg.forward_step == VLM_FORWARD_STEP
@@ -105,22 +119,21 @@ def test_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, monkey
     cfg.validate()
     assert cfg.to_dict() == before
     # Every call builds fresh config sections.
-    fresh = muse_spark_open.muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config()
-    assert fresh.to_dict() == before
+    assert recipe.build().to_dict() == before
 
     restored = PretrainConfigContainer.from_dict(cfg.to_dict())
     assert restored.to_dict() == before
     restored.finalize()
     assert restored.data.dataset_type is MockGPTDataset
-    assert restored.get_data_parallel_size() == 16
+    assert restored.get_data_parallel_size() == recipe.gpus // len(recipe.blocks)
     model = restored.model.transformer
     assert model.max_seq_length_per_sample == restored.data.dataset.sequence_length == 4096
     assert restored.model.seq_length == 4096
     assert not (tmp_path / "megatron_experiments").exists()
 
 
-def test_recipe_reads_hub_config_and_tokenizer(hf_config_reads):
-    cfg = muse_spark_open.muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config()
+def test_recipe_reads_hub_config_and_tokenizer(recipe, hf_config_reads):
+    cfg = recipe.build()
     # Like Bridge, the recipe reads the repository's default revision, without remote code.
     assert hf_config_reads == [(HF_ID, False, None)]
     assert cfg.tokenizer.tokenizer_type == "HuggingFaceTokenizer"
@@ -129,17 +142,30 @@ def test_recipe_reads_hub_config_and_tokenizer(hf_config_reads):
     assert cfg.model.vocab_size is None
 
 
-def test_proxy_keeps_the_first_six_blocks_schedule():
+def test_recipe_splits_its_decoder_blocks_over_the_stages(recipe):
     full = MuseSparkBridge().hf_config_to_model_config(_muse_spark_open_hf_config())
-    cfg = muse_spark_open.muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config()
-    proxy = cfg.model.transformer
-    assert cfg.model.hybrid_layer_pattern == full.hybrid_layer_pattern[:12] == "*E" * 6
-    assert proxy.num_layers == 12
+    cfg = recipe.build()
+    cfg.finalize()
+    model = cfg.model.transformer
+    assert _stage_blocks(cfg.model.hybrid_layer_pattern) == recipe.blocks
+    assert model.pipeline_model_parallel_size == len(recipe.blocks)
+    layers = 2 * sum(recipe.blocks)
+    assert model.num_layers == layers
+    # The full model's attention schedule, or its first six blocks for the proxy.
+    assert model.window_attn_skip_freq == full.transformer.window_attn_skip_freq[:layers]
+    assert model.no_rope_freq == full.transformer.no_rope_freq[:layers]
+    if recipe.name != PROXY:
+        assert layers == full.transformer.num_layers
+
+
+def test_proxy_keeps_the_first_six_blocks_at_full_width():
+    full = MuseSparkBridge().hf_config_to_model_config(_muse_spark_open_hf_config())
+    proxy = muse_spark_open.muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config().model
+    assert proxy.hybrid_layer_pattern == full.hybrid_layer_pattern[:12] == "*E" * 6
     # Sliding-window attention with RoPE in blocks 0, 2, 3 and 4; full attention without RoPE in
     # blocks 1 and 5.
-    assert proxy.window_attn_skip_freq == full.transformer.window_attn_skip_freq[:12]
-    assert proxy.no_rope_freq == full.transformer.no_rope_freq[:12]
-    # Every per-layer size is the full model's.
+    assert proxy.transformer.window_attn_skip_freq == [1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0]
+    assert proxy.transformer.no_rope_freq == [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0]
     for field in (
         "hidden_size",
         "ffn_hidden_size",
@@ -153,11 +179,11 @@ def test_proxy_keeps_the_first_six_blocks_schedule():
         "moe_latent_size",
         "moe_ffn_hidden_size",
     ):
-        assert getattr(proxy, field) == getattr(full.transformer, field), field
+        assert getattr(proxy.transformer, field) == getattr(full.transformer, field), field
 
 
-def test_text_data_trains_the_language_model_only():
-    cfg = muse_spark_open.muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config()
+def test_text_data_trains_the_language_model_only(recipe):
+    cfg = recipe.build()
     assert not cfg.model.freeze_language_model
     assert cfg.model.freeze_vision_model
     assert cfg.model.freeze_audio_model
@@ -170,9 +196,8 @@ def test_text_data_trains_the_language_model_only():
 # Where Bridge's runtime overrides a stored field, this has the value that takes effect: its
 # scheduler's weight decay, no attention mask (its step drops the one its dataset builds), and a
 # vocabulary that the tokenizer sizes at startup.
-EXPECTED = {
+SHARED = {
     "train.train_iters": 100,
-    "train.global_batch_size": 256,
     "train.micro_batch_size": 1,
     "train.manual_gc": True,
     "train.manual_gc_interval": 10,
@@ -188,8 +213,6 @@ EXPECTED = {
     "data.dataloader.num_workers": 8,
     "rng.seed": 1234,
     "optimizer.optimizer": "adam",
-    "optimizer.lr": 3e-4,
-    "optimizer.min_lr": 3e-5,
     "optimizer.weight_decay": 0.033,
     "optimizer.adam_beta1": 0.9,
     "optimizer.adam_beta2": 0.95,
@@ -222,40 +245,30 @@ EXPECTED = {
     "model.share_embeddings_and_output_weights": False,
     "model.position_embedding_type": "rope",
     "model.rotary_base": 500000.0,
-    "model.hybrid_layer_pattern": "*E*E*E*E*E*E",
     "model.freeze_language_model": False,
     "model.freeze_vision_model": True,
     "model.freeze_audio_model": True,
     "model.freeze_vision_projection": True,
-    "model.transformer.num_layers": 12,
     "model.transformer.hidden_size": 8192,
     "model.transformer.num_moe_experts": 256,
     "model.transformer.moe_router_topk": 8,
     "model.transformer.window_size": (2047, 0),
-    "model.transformer.window_attn_skip_freq": [1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0],
-    "model.transformer.no_rope_freq": [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0],
     "model.transformer.bf16": True,
     "model.transformer.params_dtype": torch.bfloat16,
     "model.transformer.tensor_model_parallel_size": 1,
-    "model.transformer.pipeline_model_parallel_size": 1,
     "model.transformer.virtual_pipeline_model_parallel_size": None,
     "model.transformer.context_parallel_size": 1,
     "model.transformer.cp_comm_type": "a2a",
-    "model.transformer.expert_model_parallel_size": 16,
     "model.transformer.expert_tensor_parallel_size": 1,
     "model.transformer.sequence_parallel": False,
     "model.transformer.transformer_impl": "transformer_engine",
     "model.transformer.attention_backend": AttnBackend.auto,
-    "model.transformer.deterministic_mode": True,
-    "model.transformer.cross_entropy_loss_fusion": False,
     "model.transformer.cross_entropy_fusion_impl": "native",
-    "model.transformer.moe_router_aux_loss_fusion": False,
     "model.transformer.bias_activation_fusion": True,
     "model.transformer.gradient_accumulation_fusion": True,
     "model.transformer.apply_rope_fusion": True,
     "model.transformer.moe_router_fusion": True,
     "model.transformer.deallocate_pipeline_outputs": True,
-    "model.transformer.recompute_granularity": None,
     "model.transformer.moe_grouped_gemm": True,
     "model.transformer.moe_token_dispatcher_type": "flex",
     "model.transformer.moe_flex_dispatcher_backend": "hybridep",
@@ -267,6 +280,47 @@ EXPECTED = {
     "model.transformer.cuda_graph_impl": "none",
     "model.transformer.fp8": None,
 }
+FULL_MODEL = {
+    "train.global_batch_size": 1024,
+    "optimizer.lr": 3e-5,
+    "optimizer.min_lr": 3e-6,
+    "model.transformer.num_layers": 124,
+    "model.transformer.pipeline_dtype": torch.bfloat16,
+    "model.transformer.expert_model_parallel_size": 32,
+    "model.transformer.deterministic_mode": False,
+    "model.transformer.cross_entropy_loss_fusion": True,
+    "model.transformer.moe_router_aux_loss_fusion": True,
+    "model.transformer.recompute_granularity": "full",
+    "model.transformer.recompute_method": "uniform",
+    "model.transformer.recompute_num_layers": 1,
+}
+EXPECTED = {
+    "muse_spark_open_pretrain_192gpu_gb200_bf16_config": {
+        **FULL_MODEL,
+        "model.transformer.pipeline_model_parallel_size": 6,
+        "model.hybrid_layer_pattern": "|".join("*E" * n for n in (9, 11, 11, 11, 11, 9)),
+    },
+    "muse_spark_open_pretrain_256gpu_gb200_bf16_config": {
+        **FULL_MODEL,
+        "model.transformer.pipeline_model_parallel_size": 8,
+        "model.hybrid_layer_pattern": "|".join("*E" * n for n in (7, 8, 8, 8, 8, 8, 8, 7)),
+    },
+    PROXY: {
+        "train.global_batch_size": 256,
+        "optimizer.lr": 3e-4,
+        "optimizer.min_lr": 3e-5,
+        "model.hybrid_layer_pattern": "*E" * 6,
+        "model.transformer.num_layers": 12,
+        "model.transformer.window_attn_skip_freq": [1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0],
+        "model.transformer.no_rope_freq": [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+        "model.transformer.pipeline_model_parallel_size": 1,
+        "model.transformer.expert_model_parallel_size": 16,
+        "model.transformer.deterministic_mode": True,
+        "model.transformer.cross_entropy_loss_fusion": False,
+        "model.transformer.moe_router_aux_loss_fusion": False,
+        "model.transformer.recompute_granularity": None,
+    },
+}
 
 
 def _value(cfg, dotted):
@@ -276,36 +330,39 @@ def _value(cfg, dotted):
     return value
 
 
-def test_finalized_recipe_matches_bridge(launch_size):
-    cfg = muse_spark_open.muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config()
+def test_finalized_recipe_matches_bridge(recipe):
+    cfg = recipe.build()
     cfg.finalize()
-    actual = {key: _value(cfg, key) for key in EXPECTED}
-    assert actual == EXPECTED
+    expected = {**SHARED, **EXPECTED[recipe.name]}
+    actual = {key: _value(cfg, key) for key in expected}
+    assert actual == expected
     assert not cfg.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8
 
 
-def test_shorter_run_keeps_the_decay_horizon(launch_size):
-    cfg = muse_spark_open.muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config()
+def test_shorter_run_keeps_the_decay_horizon(recipe):
+    cfg = recipe.build()
     cfg.train.train_iters = 50
     cfg.finalize()
     assert cfg.scheduler.lr_decay_iters == 100
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_runner_dry_run_validates_recipe(rank, launch_size, monkeypatch, capsys):
+def test_runner_dry_run_validates_recipe(recipe, rank, monkeypatch, capsys):
     from examples.bridge.recipes import run_recipe
 
     # Every rank validates the recipe and only rank 0 prints it; pin the rank the runner sees.
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: rank)
-    run_recipe.main(["--recipe", f"{muse_spark_open.__name__}:{RECIPE}", "--dry-run"])
+    run_recipe.main(["--recipe", f"{muse_spark_open.__name__}:{recipe.name}", "--dry-run"])
     printed = "Recipe config (not finalized)" in capsys.readouterr().out
     assert printed == (rank == 0)
 
 
-def test_runner_trains_with_the_vlm_step():
+def test_runner_trains_with_the_vlm_step_on_data_from_every_rank(recipe):
     from examples.bridge.recipes import run_recipe
     from megatron.training.forward_steps import vlm_step
 
-    cfg = muse_spark_open.muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config()
+    cfg = recipe.build()
     # As in Bridge: the model takes full sequences and partitions them for CP itself.
     assert run_recipe._resolve_forward_step(cfg.forward_step) is vlm_step.forward_step
+    # The step reads its own batch on every tensor-parallel rank and pipeline stage.
+    assert cfg.data.dataloader.build_on_every_rank
