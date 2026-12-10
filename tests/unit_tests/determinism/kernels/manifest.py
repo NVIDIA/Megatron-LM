@@ -850,6 +850,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_optimizer_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
+            "tests/unit_tests/distributed/test_parameter_domains.py",
             "tests/unit_tests/distributed/mfsdp_v2/test_mcore_muon.py",
             "tests/unit_tests/test_layer_wise_expert_distopt.py",
         ),
@@ -862,7 +863,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies. "
         "test_layer_wise_expert_distopt steps an expert-parallel Adam table through the "
         "distributed optimizer it gets beside the layer-wise one and checks that the table's "
-        "expert-DP replicas hold identical values afterwards.",
+        "expert-DP replicas hold identical values afterwards. "
+        "test_parameter_domains trains a table of an extra parameter domain through its own "
+        "distributed optimizer bit for bit against the same table held as a dense parameter, and "
+        "checks the params norm over domains against the dense reference.",
     ),
     KernelEntry(
         name="param_norm_constraints",
@@ -892,6 +896,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/distributed/test_gradient_scaling.py",
             "tests/unit_tests/rl/test_rl_utils.py",
             "tests/unit_tests/test_layer_wise_optimizer.py",
+            "tests/unit_tests/distributed/test_parameter_domains.py",
         ),
         kind="external-lib",
         notes="NCCL reduce-scatter / all-gather; covered by the FSDP/DP cells of the model-level suite. "
@@ -901,7 +906,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replay, including changing factors and low-precision gradient buffers. The LayerWise "
         "all-reduce grad collective (all-reduced LayerWise buckets next to reduce-scattered "
         "DistOpt buckets, uneven whole-param gathers with overlap) is replayed bit-exactly over "
-        "three training steps.",
+        "three training steps. "
+        "test_parameter_domains reduces the buffers of an extra parameter domain over its "
+        "replica group exactly, by all-reduce and reduce-scatter, overlapped or not, including "
+        "single-rank replica groups, whose collectives are skipped.",
     ),
     KernelEntry(
         name="nccl_allocator",
