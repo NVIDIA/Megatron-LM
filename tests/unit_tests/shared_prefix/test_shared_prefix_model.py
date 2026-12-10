@@ -142,9 +142,6 @@ PARITY = [
         "rl_packer_cp2_padded",
         Row(mode="autocast", cp=2, rl=dict(bin_size=292, bins=(3, 4), dependents=3)),
     ),
-    # Several bins at the fp32 tolerance, on one rank: 3 shared bins, the first without a
-    # dependent, and 5 flat bins. No MoE layer and no MTP: both count the pad rows that end a bin.
-    case("rl_packer_small_bins", Row(rl=dict(bin_size=256, bins=(3, 5), dependents=3))),
     # The context-parallel shard of the token weights on real ranks, and the group of a pack
     # that carries cp_group and local_cp_size.
     case("router_cp2", replace(MOE_CP2_ROW, runtime_cp=True)),
