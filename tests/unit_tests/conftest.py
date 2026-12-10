@@ -199,6 +199,21 @@ def cleanup():
         torch.distributed.destroy_process_group()
 
 
+@pytest.fixture
+def initialized_distributed():
+    """Initialize the default process group for wrapper tests run in isolation."""
+    if not torch.distributed.is_initialized() and int(os.environ.get("WORLD_SIZE", "1")) < 2:
+        pytest.skip("Run with torchrun and at least two GPUs")
+    Utils.initialize_distributed()
+
+
+@pytest.fixture
+def single_threaded_autograd():
+    """Run Python backward and hooks on the thread traced by coverage.py."""
+    with torch.autograd.set_multithreading_enabled(False):
+        yield
+
+
 @pytest.fixture(scope="function", autouse=True)
 def destroy_retired_process_groups():
     """Destroy the model-parallel process groups a test retired once it finishes."""
