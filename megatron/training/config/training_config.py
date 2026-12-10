@@ -840,6 +840,13 @@ class CheckpointConfig:
 
     save_rng_state_per_dp_rank: bool = False
     """Save distinct RNG states for data-parallel ranks whose runtime RNG streams can diverge."""
+    custom_manager_class: str | None = None
+    """Fully qualified class name for a custom CheckpointManager implementation.
+    When set, checkpoint operations will instantiate and delegate to this class instead of the default
+    checkpoint manager. The custom class must implement the `CheckpointManager` protocol
+    defined in `megatron.training.checkpoint_manager`.
+    Example: ``'mypackage.checkpoint.MyCheckpointManager'``
+    """
 
     @property
     def use_dist_ckpt(self) -> bool:
@@ -863,6 +870,14 @@ class CheckpointConfig:
         assert self.async_strategy in ["nvrx"], \
             f"async_strategy {self.async_strategy} is not supported. Available strategies: nvrx."
 
+        if self.custom_manager_class is not None:
+            from megatron.training.config.instantiate_utils import target_allowlist
+
+            assert target_allowlist.is_allowed(self.custom_manager_class), (
+                f"checkpoint.custom_manager_class {self.custom_manager_class!r} is not permitted by "
+                "the _target_ allowlist. Register its package with "
+                "megatron.training.config.target_allowlist.add_prefix('<package>.') first."
+            )
         assert self.async_write_results_mp_mode in ["fork", "spawn", "forkserver"], (
             f"async_write_results_mp_mode {self.async_write_results_mp_mode!r} is not supported. "
             "Available modes: fork, spawn, forkserver."

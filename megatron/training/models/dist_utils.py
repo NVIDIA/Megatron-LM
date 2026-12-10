@@ -36,6 +36,7 @@ except ImportError:
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
+    GradientFinalizationMode,
     RuntimePolicy,
     fully_shard_context,
 )
@@ -116,6 +117,9 @@ def unimodal_build_distributed_models(
         else:
             logger.warning("Final pre wrap hook returned None, skipping pre wrap hooks.")
 
+    # Model construction can replace the caller's config, e.g. when HybridModel
+    # clones a root reused as a layer entry before inferring its MTP depth.
+    transformer_config = get_model_config(model_list[0])
     return prepare_existing_model_chunks_for_distributed_training(
         model_list,
         transformer_config,
@@ -377,7 +381,12 @@ def _ddp_wrap(
         construction_context = (
             fully_shard_context(
                 FsdpContext(
+                    gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                     runtime_policy=RuntimePolicy(
+                        prefetch_order=FullyShardedDataParallelV2.prefetch_order_for(
+                            get_model_config(model[0])
+                        ),
+                        autograd_completes_execution=False,
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
                     )

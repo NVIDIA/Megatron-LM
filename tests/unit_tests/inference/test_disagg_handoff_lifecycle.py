@@ -128,6 +128,7 @@ class _KvAllocator:
     def register_kv_block_hashes(self, block_ids, block_hashes, parent_hashes=None):
         self.registry.kv_hash_to_block_id.update(zip(block_hashes, block_ids))
         self.registered_parent_hashes.extend(parent_hashes or [])
+        return list(block_ids)
 
     def update_timestamps(self, block_ids):
         return None
@@ -2075,6 +2076,173 @@ def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, dsa, err
         engine.setup_kv_transfer(role)
     assert engine._kv_transfer_agent is None
     assert engine._kv_transfer_role is None
+
+
+def _mtp_import_harness(handoff_loop):
+    engine = _HandoffHarness(handoff_loop)
+    context = engine.context
+    context.enable_prefix_caching = True
+    context.batch_invariant_mode = False
+    context.prefix_cache_lru_clock = 0
+    context.enable_mtp_kv_cache = True
+    context.kv_block_allocator = KVBlockAllocator(
+        context,
+        pool_size=32,
+        paused_limit=0,
+        pc_state=PrefixCacheBlockState(32, PrefixCachingEvictionPolicy.LRU),
+        prefix_cache_registry=context.prefix_cache_registry,
+    )
+    return engine
+
+
+def _import_and_finalize(engine, handoff_loop, request_id, prompt, src_blocks):
+    engine.add_request_with_kv_handoff(
+        request_id,
+        prompt,
+        SamplingParams(num_tokens_to_generate=2),
+        {"request_id": request_id, "resume_tokens": [99]},
+        src_blocks,
+    )
+    _drain_loop(handoff_loop)
+    pending = engine._pending_kv_imports.pop()
+    assert pending.local_error is None
+    # Finalizing hands the blocks to the admitted request; keep the import's view of them.
+    imported = SimpleNamespace(
+        cached_prefix_block_count=pending.cached_prefix_block_count,
+        shared_block_count=getattr(pending, "shared_block_count", None),
+        local_blocks=list(pending.local_blocks),
+        hashes=list(pending.hashes),
+    )
+    with mock.patch(
+        "megatron.core.inference.disaggregation.inference_state_handoff.admit_prefilled_decode"
+    ):
+        engine._finalize_kv_handoff_import(pending)
+    return imported
+
+
+def test_mtp_handoff_reuses_cached_blocks_only_with_matching_draft_slot(handoff_loop):
+    """With the MTP KV cache a block's final draft slot pairs its last token with the token after
+    the block. The decode reuses a cached block for an import only while that token matches, as
+    local prefix matching does; a declined block's imported copy and its suffix stay private."""
+    engine = _mtp_import_harness(handoff_loop)
+    allocator = engine.context.kv_block_allocator
+    next_token = allocator.pc_state.block_mtp_next_token
+    registry = engine.context.prefix_cache_registry.kv_hash_to_block_id
+    # Block size 4: two full blocks and a partial one.
+    first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    assert first.cached_prefix_block_count == 0
+    blocks = first.local_blocks
+    # Imported blocks record their draft slot's token, as a local prefill does.
+    assert next_token[blocks[0]] == 5 and next_token[blocks[1]] == 9
+    # Nothing was declined (no limit): every hashed block is registered.
+    assert first.shared_block_count is None
+    assert [registry[h] for h in first.hashes] == blocks[:2]
+
+    # Same two full blocks, then another token: block 1's draft slot does not match.
+    calls = len(engine._kv_transfer_agent.calls)
+    second = _import_and_finalize(engine, handoff_loop, 8, [*range(1, 9), 42], [200, 201, 202])
+    assert second.cached_prefix_block_count == 1 and second.local_blocks[0] == blocks[0]
+    assert second.shared_block_count == 1
+    ((_, src, dst),) = engine._kv_transfer_agent.calls[calls:]
+    assert src == [201, 202] and dst == second.local_blocks[1:]
+    # Only the shared prefix is registered to this import's blocks.
+    assert [registry.get(h) for h in second.hashes] == [blocks[0], blocks[1]]
+    assert second.local_blocks[1] not in registry.values()
+    # The private copy does not replace the producer's block, and later chunks stay private.
+    assert registry[second.hashes[1]] == blocks[1]
+    assert next_token[second.local_blocks[1]] == -1
+    assert engine.get_request(8).mtp_private_suffix_start == 1
+    assert not engine._pending_handoff_hash_owners
+
+    # A prompt that continues like the producer's reuses both blocks.
+    calls = len(engine._kv_transfer_agent.calls)
+    third = _import_and_finalize(engine, handoff_loop, 9, list(range(1, 11)), [300, 301, 302])
+    assert third.cached_prefix_block_count == 2 and third.local_blocks[:2] == blocks[:2]
+    ((_, src, _),) = engine._kv_transfer_agent.calls[calls:]
+    assert src == [302]
+    assert engine.get_request(9).mtp_private_suffix_start is None
+
+    # A prompt ending on block 1's boundary has no token after it: block 1 is declined.
+    fourth = _import_and_finalize(engine, handoff_loop, 10, list(range(1, 9)), [400, 401])
+    assert fourth.cached_prefix_block_count == 1 and fourth.shared_block_count == 1
+    assert engine.get_request(10).mtp_private_suffix_start == 1
+
+
+def test_mtp_handoff_keeps_blocks_after_a_declined_block_private(handoff_loop):
+    """Blocks after a declined one are imported but not published: their hash chain runs through
+    a block this request does not share, and a later import of the same prompt must not take them
+    without the declined block either."""
+    engine = _mtp_import_harness(handoff_loop)
+    registry = engine.context.prefix_cache_registry.kv_hash_to_block_id
+    next_token = engine.context.kv_block_allocator.pc_state.block_mtp_next_token
+    first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    # Block 1's draft slot differs (42 vs 9); blocks 2 and 3 are full and new.
+    tokens = [*range(1, 9), 42, 43, 44, 45, 46, 47, 48, 49, 50]
+    calls = len(engine._kv_transfer_agent.calls)
+    second = _import_and_finalize(engine, handoff_loop, 8, tokens, [200, 201, 202, 203, 204])
+    assert second.cached_prefix_block_count == 1 and second.shared_block_count == 1
+    ((_, src, dst),) = engine._kv_transfer_agent.calls[calls:]
+    assert src == [201, 202, 203, 204] and dst == second.local_blocks[1:]
+    assert registry[second.hashes[1]] == first.local_blocks[1]
+    for index in (2, 3):
+        assert second.hashes[index] not in registry
+        assert next_token[second.local_blocks[index]] == -1
+    assert engine.get_request(8).mtp_private_suffix_start == 1
+    assert not engine._pending_handoff_hash_owners
+
+    # The same prompt again: the producer's block 1 is still declined, and nothing after it was
+    # published, so every block from 1 on is imported again.
+    calls = len(engine._kv_transfer_agent.calls)
+    third = _import_and_finalize(engine, handoff_loop, 9, tokens, [300, 301, 302, 303, 304])
+    assert third.cached_prefix_block_count == 1
+    ((_, src, _),) = engine._kv_transfer_agent.calls[calls:]
+    assert src == [301, 302, 303, 304]
+
+
+def test_imported_mtp_blocks_are_reusable_by_local_prefix_matching(handoff_loop):
+    """Imported blocks record the token their draft slot pairs with, so the local prefix match
+    (`_mtp_trim_prefix_match`) keeps them for a request that continues the same way and declines
+    them for one that does not, exactly as for blocks a local prefill registered."""
+    engine = _mtp_import_harness(handoff_loop)
+    allocator = engine.context.kv_block_allocator
+    first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    local = SimpleNamespace(
+        enable_mtp_kv_cache=True,
+        block_size_tokens=4,
+        kv_block_allocator=allocator,
+        mtp_metadata=SimpleNamespace(chunk_boundary_req_id=-1),
+    )
+
+    def local_match(prompt):
+        request = SimpleNamespace(
+            request_id=20,
+            prompt_tokens=torch.tensor(prompt),
+            mtp_private_suffix_start=None,
+            num_matched_prefix_blocks=0,
+        )
+        kept, declined, _ = DynamicInferenceContext._mtp_trim_prefix_match(
+            local, request, first.local_blocks[:2], 0
+        )
+        return kept, declined
+
+    assert local_match(list(range(1, 12))) == (first.local_blocks[:2], 0)
+    assert local_match([*range(1, 9), 42, 43]) == (first.local_blocks[:1], 1)
+
+
+def test_handoff_without_mtp_kv_cache_reuses_every_cached_block(handoff_loop):
+    """Without the MTP KV cache blocks carry no draft slot: every cached block is reused."""
+    engine = _mtp_import_harness(handoff_loop)
+    engine.context.enable_mtp_kv_cache = False
+    first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    assert first.shared_block_count is None
+    registry = engine.context.prefix_cache_registry.kv_hash_to_block_id
+    assert [registry[h] for h in first.hashes] == first.local_blocks[:2]
+    second = _import_and_finalize(engine, handoff_loop, 8, [*range(1, 9), 42], [200, 201, 202])
+    assert second.cached_prefix_block_count == 2 and second.shared_block_count is None
+    assert second.local_blocks[:2] == first.local_blocks[:2]
+    assert engine.get_request(8).mtp_private_suffix_start is None
+    third = _import_and_finalize(engine, handoff_loop, 9, list(range(1, 9)), [300, 301])
+    assert third.cached_prefix_block_count == 2
 
 
 def test_push_handoff_uses_final_pinned_blocks_ssm_slot():
