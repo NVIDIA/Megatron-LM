@@ -37,7 +37,7 @@ pytestmark = pytest.mark.unit
 
 
 class _Processor:
-    def __init__(self):
+    def __init__(self) -> None:
         self.tokenizer = SimpleNamespace(eos_token_id=99, pad_token_id=0, encode=self.encode)
         self.calls = []
 
@@ -238,7 +238,7 @@ def test_mock_data_marks_synthetic_image_tokens_and_validates_pooling():
 
 def test_real_dataset_rejects_malformed_rows_and_missing_eos(tmp_path):
     class _NoEos(_Processor):
-        def __init__(self):
+        def __init__(self) -> None:
             super().__init__()
             self.tokenizer.eos_token_id = None
 

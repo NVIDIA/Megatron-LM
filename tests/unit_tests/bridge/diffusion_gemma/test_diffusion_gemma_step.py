@@ -38,7 +38,7 @@ class _Timer:
 class _Model:
     training = True
 
-    def __init__(self, vocab_size=7):
+    def __init__(self, vocab_size=7) -> None:
         self.vocab_size = vocab_size
         self.calls = []
 
@@ -227,7 +227,7 @@ def _seeded_generators(monkeypatch, dp_rank):
     created = []
 
     class _Generator:
-        def __init__(self, *, device):
+        def __init__(self, *, device) -> None:
             self.device = device
             self.seed = None
             created.append(self)

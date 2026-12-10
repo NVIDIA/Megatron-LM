@@ -90,7 +90,7 @@ class MockDiffusionGemmaDataset(Dataset):
 
     def __init__(
         self, config: "DiffusionGemmaDataConfig", size: int, offset: int, split: Split = Split.train
-    ):
+    ) -> None:
         self.config = config
         self.size = size
         self.offset = offset
