@@ -658,7 +658,8 @@ def test_scripts_delegate_to_the_shared_provider_body(monkeypatch):
 
 
 def test_shared_rank_predicate_reads_the_registered_model_config(monkeypatch):
-    """Dataset placement uses the model config, without requiring legacy arguments."""
+    """Dataset placement uses the model config and the data loader section, without requiring
+    legacy arguments."""
     rule_calls = []
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
     monkeypatch.setattr(
@@ -671,7 +672,8 @@ def test_shared_rank_predicate_reads_the_registered_model_config(monkeypatch):
                     pipeline_model_parallel_layout="layout",
                     mtp_num_layers=2,
                 )
-            )
+            ),
+            data=SimpleNamespace(dataloader=SimpleNamespace(build_on_every_rank=True)),
         ),
     )
     monkeypatch.setattr(
@@ -687,9 +689,44 @@ def test_shared_rank_predicate_reads_the_registered_model_config(monkeypatch):
                 "sequence_packing_scheduler": "dp_balanced",
                 "pipeline_model_parallel_layout": "layout",
                 "mtp_num_layers": 2,
+                "build_on_every_rank": True,
             },
         )
     ]
+
+
+@pytest.mark.parametrize("is_packed_sequence", [False, True])
+@pytest.mark.parametrize("edge_stage", [True, False])
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_every_rank_builds_when_the_data_section_asks(
+    monkeypatch, tp_rank, edge_stage, is_packed_sequence
+):
+    """build_on_every_rank builds on every tensor-parallel rank and pipeline stage. Without it the
+    rule is unchanged: tensor-parallel rank 0 of the first and last stages builds, and of every
+    stage for a packed dataset. The real groups are checked on 8 GPUs in
+    tests/unit_tests/data/test_build_on_every_rank.py."""
+    monkeypatch.setattr(providers.mpu, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    monkeypatch.setattr(providers.mpu, "get_pipeline_model_parallel_group", lambda: None)
+    monkeypatch.setattr(
+        "megatron.training.utils.is_first_or_last_pipeline_stage", lambda vp_stage: edge_stage
+    )
+    monkeypatch.setattr(providers, "mtp_on_this_rank", lambda **kwargs: False)
+
+    def rule(**kwargs):
+        return providers.is_dataset_built_on_rank_explicit(
+            None,
+            is_packed_sequence,
+            sequence_packing_scheduler=None,
+            pipeline_model_parallel_layout=None,
+            mtp_num_layers=None,
+            **kwargs,
+        )
+
+    assert rule(build_on_every_rank=True) is True
+    expected = tp_rank == 0 and (edge_stage or is_packed_sequence)
+    assert rule(build_on_every_rank=False) is expected
+    # Off by default.
+    assert rule() is expected
 
 
 def test_rank_rule_gates_on_tensor_parallel_rank():
