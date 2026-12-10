@@ -32,6 +32,9 @@ except ImportError:
 # Each ld_reduce reads one 16-byte vector at the same multicast address on every peer.
 _VECTOR_BYTES = 16
 _BLOCK = 1024
+# All ranks' concurrent ld_reduce ranges together should span at most this many bytes:
+# wider spans lose up to half the bandwidth (measured on 32 GB300s).
+_SPAN_BYTES = 64 << 20
 
 if HAVE_TRITON:
 
@@ -145,13 +148,18 @@ def reduce_aligned(handle, src: torch.Tensor, out: torch.Tensor, start: int) -> 
     # Store 32-bit words when out[lo] allows it; a bf16 out offset by an odd number of
     # elements from src's alignment stores element by element instead.
     word_stores = middle.data_ptr() % 4 == 0
-    _multimem_reduce_kernel[(triton.cdiv(nvec, _BLOCK),)](
-        address + lo * elem,
-        middle.view(torch.int32) if word_stores else middle,
-        nvec,
-        BLOCK=_BLOCK,
-        IS_BF16=src.dtype == torch.bfloat16,
-        WORD_STORES=word_stores,
-        num_warps=8,
-    )
+    # Launch in chunks so that all ranks' ranges in flight stay within _SPAN_BYTES.
+    chunk_vecs = max(1, _SPAN_BYTES // (handle.world_size * _VECTOR_BYTES))
+    for first in range(0, nvec, chunk_vecs):
+        count = min(chunk_vecs, nvec - first)
+        part = middle.narrow(0, first * per_vec, count * per_vec)
+        _multimem_reduce_kernel[(triton.cdiv(count, _BLOCK),)](
+            address + (lo + first * per_vec) * elem,
+            part.view(torch.int32) if word_stores else part,
+            count,
+            BLOCK=_BLOCK,
+            IS_BF16=src.dtype == torch.bfloat16,
+            WORD_STORES=word_stores,
+            num_warps=8,
+        )
     return lo, hi
