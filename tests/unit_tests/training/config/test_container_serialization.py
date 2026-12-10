@@ -68,6 +68,20 @@ def test_offline_distillation_survives_a_training_run_round_trip(run_config, sav
     assert restored.train.freeze_all_layers is saving
 
 
+def test_forward_step_survives_container_round_trip(run_config, tmp_path):
+    step = "megatron.training.forward_steps.llm_step:forward_step"
+    run_config.forward_step = step
+    saved = run_config.to_dict()
+    assert saved["forward_step"] == step
+    assert PretrainConfigContainer.from_dict(saved).forward_step == step
+    path = tmp_path / "run_config.yaml"
+    run_config.to_yaml(str(path))
+    assert PretrainConfigContainer.from_yaml(str(path)).forward_step == step
+    # Configs saved before the field existed load without a step.
+    del saved["forward_step"]
+    assert PretrainConfigContainer.from_dict(saved).forward_step is None
+
+
 def test_no_override_is_the_plain_serialization():
     cfg = _container()
     assert cfg.to_dict() == cfg.to_dict(**{})
