@@ -999,6 +999,18 @@ def _padding_mask(pattern, batch_size, seq_length):
     return torch.rand(batch_size, seq_length, device="cuda") < 0.6
 
 
+def _shared_prefix_pack(pad_rows=0):
+    """A shared-prefix pack of 8,192 rows, and the tokens that each row stands for: 48 segments
+    of 128 rows read the first 1,536 rows of a segment of 2,048 rows, so each of those rows
+    stands for 49 tokens. The last ``pad_rows`` rows are pad rows and stand for none."""
+    from tests.unit_tests.shared_prefix.shared_prefix_test_utils import build_pack
+
+    lengths, slots = [2048] + [128] * 47 + [128 - pad_rows], [2048] + [128] * 48
+    weights = torch.ones(8192, dtype=torch.int64, device="cuda")
+    weights[:1536], weights[8192 - pad_rows :] = 49, 0
+    return build_pack(lengths, slots, [-1] + [0] * 48, [0] + [1536] * 48, 1, on="cuda"), weights
+
+
 class _CompactingMegakernel(torch.nn.Module):
     """Megakernel backend stand-in that runs MOK's route compaction without MOK or Blackwell.
 
@@ -1146,6 +1158,8 @@ class TestMoEModules:
             pytest.param(
                 "seq_aux_loss", "softmax", False, False, True, marks=pytest.mark.single_rank
             ),
+            # A shared-prefix pack: its weights enter the z-loss, the aux loss and the bias counts.
+            ("aux_loss+shared_prefix", "sigmoid", True, False, False),
         ],
         ids=[
             "aux_loss",
@@ -1154,11 +1168,13 @@ class TestMoEModules:
             "hash+sigmoid",
             "hash+softmax",
             "seq_aux_loss+per_token_loss",
+            "aux_loss+sigmoid+bias+shared_prefix",
         ],
     )
     def test_topk_router_replays(
         self, balancing, score, expert_bias, hash_routing, per_token_loss, monkeypatch
     ):
+        balancing, _, shared_prefix = balancing.partition("+")
         self._init()
         seeded()
         config = _moe_config(
@@ -1172,6 +1188,7 @@ class TestMoEModules:
             moe_num_hash_layers=int(hash_routing),
             hash_moe_vocab_size=128 if hash_routing else None,
             calculate_per_token_loss=per_token_loss,
+            moe_z_loss_coeff=1e-3 if shared_prefix else None,
         )
         router = TopKRouter(
             config, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
@@ -1189,6 +1206,11 @@ class TestMoEModules:
         if expert_bias:
             padding_mask = torch.arange(8192, device="cuda").reshape(2048, 4) % 3 == 0
             inputs = {"input": hidden, "padding_mask": padding_mask}
+        if shared_prefix:
+            # No padding mask: the weights of the pack alone give the count below.
+            packed, weights = _shared_prefix_pack()
+            hidden = hidden.detach().view(8192, 1, 1024).requires_grad_()
+            inputs = {"input": hidden, "packed_seq_params": packed}
         grad_output = None
         if hash_routing:
             assert router.is_hash_layer
@@ -1202,9 +1224,14 @@ class TestMoEModules:
             inputs,
             replays=3,
             grad_output=grad_output,
-            contention=hash_routing,
+            contention=hash_routing or bool(shared_prefix),
             what=f"TopKRouter[{balancing}, hash={hash_routing}]",
         )
+        if shared_prefix:
+            # A replay compares the router with itself, so only this count fails when the weights
+            # are dropped: each of the 3 forwards counts a token once for each of its 8 experts.
+            assert int(router.local_tokens_per_expert.sum()) == 3 * 8 * int(weights.sum())
+            moe_utils.get_moe_metrics_tracker().clear()
 
     @pytest.mark.single_rank
     def test_inference_topk1_router_preserves_route_axis(self):
@@ -1312,12 +1339,14 @@ class TestMoEModules:
         reason="TE dense fused router output is not available",
     )
     @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
-    @pytest.mark.parametrize("expert_bias", [False, True], ids=["no_bias", "bias"])
+    @pytest.mark.parametrize("expert_bias", ["no_bias", "bias", "bias+shared_prefix"])
     @pytest.mark.single_rank
     def test_topk_router_dense_indices_replays(self, backend, expert_bias):
         """With TE dense fused output, flex deepep/ncclep routers return dense int64
         [tokens, topk] indices next to compact [tokens, topk] probs gathered at the indices, and
         count expert loads from the indices."""
+        expert_bias, _, shared_prefix = expert_bias.partition("+")
+        expert_bias = expert_bias == "bias"
         self._init()
         seeded()
         config = _moe_config(
@@ -1338,12 +1367,20 @@ class TestMoEModules:
         ).cuda()
         router.set_layer_number(0)
         hidden = torch.randn(2048, 4, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        probs, routing_map = router(hidden)
+        inputs = {"input": hidden}
+        if shared_prefix:
+            packed, weights = _shared_prefix_pack()
+            hidden = hidden.detach().view(8192, 1, 1024).requires_grad_()
+            inputs = {"input": hidden, "packed_seq_params": packed}
+        probs, routing_map = router(**inputs)
         assert routing_map.dtype == torch.int64 and routing_map.shape == (8192, 8)
         assert probs.shape == (8192, 8)
         assert_module_replays_bit_exact(
-            router, (hidden,), replays=3, what=f"TopKRouter[flex-{backend}-dense]"
+            router, inputs, replays=3, what=f"TopKRouter[flex-{backend}-dense]"
         )
+        if shared_prefix:
+            # The forward above and 3 replays each count a token once for each of its 8 experts.
+            assert int(router.local_tokens_per_expert.sum()) == 4 * 8 * int(weights.sum())
 
     @pytest.mark.skipif(
         not (
@@ -1393,12 +1430,17 @@ class TestMoEModules:
 
     @pytest.mark.parametrize("accumulate", [True, False])
     @pytest.mark.parametrize("bias_space", ["score", "logit"])
-    @pytest.mark.parametrize("output_mode", ["bool", "moonep", "moonep-fused", "moonep-fallback"])
+    @pytest.mark.parametrize(
+        "output_mode",
+        ["bool", "moonep", "moonep-fused", "moonep-fallback"]
+        + ["bool+shared_prefix", "moonep-fused+shared_prefix"],
+    )
     @pytest.mark.single_rank
     def test_global_batch_quantile_router_replays(
         self, accumulate, bias_space, output_mode, monkeypatch
     ):
         """Include the router's nonpersistent histogram in the replay comparison."""
+        output_mode, _, shared_prefix = output_mode.partition("+")
         fused = output_mode in ("moonep-fused", "moonep-fallback")
         compact = output_mode != "bool"
         if output_mode == "moonep-fused" and not (
@@ -1442,6 +1484,12 @@ class TestMoEModules:
             router.expert_bias.copy_(torch.linspace(-0.1, 0.1, 64, device="cuda"))
         logits = torch.randn(8192, 64, device="cuda", requires_grad=True)
         full_grad = torch.randn_like(logits)
+        packed, tokens, reference_span = None, 8192, torch.zeros((), device="cuda")
+        if shared_prefix:
+            # The last row is a pad row: it stands for no token and has the widest logit range.
+            packed, weights = _shared_prefix_pack(pad_rows=1)
+            tokens = int(weights.sum())
+            logits.detach()[-1].mul_(100)
         reference_histogram = torch.zeros_like(router.qb_histogram)
         reference_probs, reference_map = moe_utils.topk_routing_with_score_function(
             logits,
@@ -1454,7 +1502,20 @@ class TestMoEModules:
             qb_bias_space=bias_space,
         )
         reference_grad = torch.autograd.grad(reference_probs, logits, full_grad)[0]
-        probs, routing_map = router.routing(logits)
+        if shared_prefix and accumulate:
+            # The reference histogram and logit range: every token of the pack as a row of its own.
+            reference_histogram.zero_()
+            moe_utils.topk_routing_with_score_function(
+                logits.detach().repeat_interleave(weights, dim=0),
+                topk=8,
+                score_function="sigmoid",
+                expert_bias=router.expert_bias,
+                qb_histogram=reference_histogram,
+                qb_bin_bounds=router.qb_bin_bounds,
+                qb_bias_space=bias_space,
+                qb_logit_span=reference_span if bias_space == "logit" else None,
+            )
+        probs, routing_map = router.routing(logits, packed_seq_params=packed)
         if compact:
             assert probs.shape == routing_map.shape == (8192, 8)
             assert routing_map.dtype == torch.int64
@@ -1470,7 +1531,7 @@ class TestMoEModules:
             router.qb_histogram.zero_()
             if router.qb_logit_span is not None:
                 router.qb_logit_span.zero_()
-            probs, routing_map = router.routing(logits)
+            probs, routing_map = router.routing(logits, packed_seq_params=packed)
             span = router.qb_logit_span.clone() if router.qb_logit_span is not None else None
             return probs, routing_map, router.qb_histogram.clone(), span
 
@@ -1482,8 +1543,10 @@ class TestMoEModules:
             contention=True,
             what=f"global-batch TopKRouter[accumulate={accumulate}]",
         )
-        assert torch.all(outputs["out[2]"].sum(dim=-1) == (8192 if accumulate else 0))
+        assert torch.all(outputs["out[2]"].sum(dim=-1) == (tokens if accumulate else 0))
         torch.testing.assert_close(outputs["out[2]"], reference_histogram, rtol=0, atol=0)
+        if shared_prefix and bias_space == "logit":
+            torch.testing.assert_close(outputs["out[3]"], reference_span, rtol=0, atol=0)
         torch.testing.assert_close(grads["in[0]"], reference_grad)
         assert grads["in[0]"].abs().sum() > 0
 

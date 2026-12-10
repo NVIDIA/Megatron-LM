@@ -2703,6 +2703,9 @@ def prepare_data_for_update(
                     cfg.rl.rl_sequence_packing_max_sequences_per_bin,
                     cfg.rl.rl_sequence_packing_algo,
                     seq_lengths=seq_lengths,
+                    shared_prefix_halo=(cfg.model.transformer.mtp_num_layers or 0) + 1
+                    if cfg.rl.rl_sequence_packing_share_prefixes
+                    else 0,
                 )
 
                 compute_trajs = packing_context.packed_trajs

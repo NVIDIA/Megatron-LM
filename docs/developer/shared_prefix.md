@@ -78,6 +78,10 @@ The producer is the code that builds the pack.
   `read_counts` of the plan. The MTP loss of the model weights its rows itself.
 - A `loss_mask` has the same value on a token of the head or of the halo in every sequence
   that shares it. For a head row the pack holds only the value of the independent segment.
+- With `global_aux_loss`, give every rank of a step a shared-prefix pack, or give every rank
+  a padding mask. This loss reduces over the data-parallel ranks. A flat pack without a
+  padding mask takes its rows times the ranks as the token count. A shared-prefix pack
+  takes the tokens of the ranks.
 
 ## The plan
 
@@ -133,6 +137,7 @@ for every THD pack.
 | Mamba | The stock convolution and scan kernels run, and every segment starts from an empty state. `causal_conv1d_shared_prefix` then recomputes the first `d_conv - 1` outputs of a dependent segment behind the last inputs of its head. `_shared_prefix_scan` adds the state at the end of the head to every row of the dependent segment, decayed over the tokens up to that row. Both corrections take their rows from `forks` and read no value back from the device. A pack without a dependent segment has no fork and takes the fused kernel. |
 | Gated delta product | It applies the same convolution correction. `_shared_prefix_states` scans the heads as a pack of their own: the rows are `head_rows` and the boundaries are `head_cu_seqlens`. The end state of a head is the initial state of its dependent segments, placed with `dependent_segments` and `dependent_forks`. The scan of the heads is a second call of the `flash-linear-attention` kernel in every layer. That kernel reads values back from the device in every call, as it does for a flat pack. |
 | MTP | Inputs and labels roll inside each segment at context-parallel size 1 and inside each slot above it, as in any pack. Above size 1, without a `loss_mask` that is 0 on the pad rows, the last rows of a segment take the pad rows of its slot as targets. The loss weights a row by `read_counts` at every depth and in both token counts, so a head row counts once per segment that reads it, as in the flat pack. A pad row weighs 0. The acceptance counts are weighted in the same way. `check_shared_prefix_mtp` checks the halo in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`. |
+| MoE router | Routing is per row and does not change. Every statistic that sums over tokens weights a row by `read_counts`, the number of segments that read it. These are the load-balancing losses, the z-loss, the token counts of the expert bias, the margin histogram of quantile balancing with the `global_batch` estimator, and their logged values. A pad row weighs 0. In logit space (`moe_router_qb_bias_space`) the pooled logit range of a shared-prefix pack skips pad rows too. A flat pack counts its pad rows unless the caller passes a padding mask, which quantile balancing does not take on a flat pack. With `moe_router_fusion` the fused kernel routes a shared-prefix pack and the histogram is added outside it. |
 
 In the backward of attention, a head row gets one key gradient and one value gradient from
 every segment that reads it. Attention sums them in fp32 and casts the sum once to the dtype of
@@ -153,10 +158,10 @@ does not fit; an attention mask, an attention bias or a mask type; a cross-atten
 that gets the pack; a core-attention variant with extra inputs; an attention class with a
 forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`; the
 head counts and the softmax type at the context-parallel size of the batch; chunkwise
-context parallelism and a convolution state in the gated delta product mixer; a CUDA graph
-capture or warm-up pass; an inference context; a `decoder_input` with MTP; and a consumer
-that the table lists with "Every shared-prefix batch" or in the row "Consumers that do not
-handle the fields".
+context parallelism and a convolution state in the gated delta product mixer;
+`tokens_per_sample` on a pack that reaches an MoE router; a CUDA graph capture or warm-up
+pass; an inference context; a `decoder_input` with MTP; and a consumer in the row
+"Consumers that do not handle the fields".
 
 | Where | Refused |
 | --- | --- |
@@ -166,10 +171,46 @@ handle the fields".
 | Mamba | The cuDNN backend, and any other scan module whose `supports_shared_prefix` is False. The mixer states it in `shared_prefix_unsupported`, so `check_shared_prefix_support` raises for it. For a scan module of a class that does not declare `supports_shared_prefix`, that check raises `AttributeError`. An inference context. A CUDA graph capture or warm-up pass. Before the layout conversion of the mixer: a tensor whose row count differs from the rows of the layout, and above context-parallel size 1 a slot that is not a multiple of twice the size. |
 | Gated delta product | The cuDNN backend, which is the default: a shared-prefix pack needs `gdp_backend="fla"`. The mixer states it in `shared_prefix_unsupported`, so `check_shared_prefix_support` raises for it. Chunkwise context parallelism, in the forward of the mixer. This mode requires `linear_cp_layout="contiguous"`, so a model in this mode is also refused by that entry of the row "Context parallelism". A forward that carries a convolution state. An inference context. A CUDA graph capture or warm-up pass. Before the layout conversion of the mixer: a tensor whose row count differs from the rows of the layout, and above context-parallel size 1 a slot that is not a multiple of twice the size. |
 | Whole model | A halo below the MTP depth plus one. Hidden dropout in the model config or in a layer of the stack. MTP hidden-state mixing (`mtp_hsm`). `batch_invariant_mode`. A CUDA graph capture or warm-up pass that holds a shared-prefix pack. An inference context. |
-| MoE router | Every shared-prefix batch. |
+| MoE router | Sinkhorn routing. Quantile balancing with the `micro_batch` estimator. `moe_expert_capacity_factor`. `moe_expert_rank_capacity_factor`. `moe_input_jitter_eps`. `moe_router_force_load_balancing`. `moe_router_force_biased`. `mlp_chunks_for_training` above 1. The router states these settings in `shared_prefix_unsupported`. Its forward reads `moe_expert_capacity_factor` again on every pack, because `set_decode_expert_padding` writes it between forwards. Only its forward sees the rest: `tokens_per_sample` on the pack; the contiguous context-parallel layout above context-parallel size 1; a CUDA graph capture or warm-up pass; a tensor whose row count differs from the rows of the layout. |
+| megatron/rl | At launch: `--rl-training-cuda-graphs`, `--cuda-graph-impl full_iteration`, local CUDA graphs of the MoE router, `global_aux_loss`, and every setting that `check_shared_prefix_support` refuses on the model. |
 | Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. |
 | Dropout that a module holds | Attention dropout that a layer spec passes to the core attention module while the config has none. Hidden dropout that a layer spec passes to a transformer layer of the model or of the MTP block. |
 | MTP on precomputed embeddings | A `decoder_input` that `HybridModel` gets while its MTP runs, or that `MultiTokenPredictionBlock` gets. An MTP layer fills a zero row of these embeddings with the mean of the rows a rank stores, and a head row is stored once. |
+
+## The megatron/rl packer
+
+`--rl-sequence-packing-share-prefixes` makes the sequence packer of `megatron/rl` a producer.
+It needs `--rl-use-sequence-packing`.
+
+- A prompt is the tokens before the first generated token.
+- `find_shared_prefixes` groups the sequences by the tokens of their prompts.
+- In each bin, the first sequence with a prompt is stored whole. The other sequences with
+  that prompt keep their halo and their own tokens.
+- The halo is the MTP depth of the model plus one.
+- A bin gets the fields only when it holds a dependent segment.
+- A CUDA graph captured on a bin without the fields would replay the flat computation on a
+  later bin. `RLConfig.validate_run` therefore stops the run at launch with
+  `--rl-training-cuda-graphs` or `--cuda-graph-impl full_iteration`.
+- The first bin with the fields comes after the first rollouts. `check_share_prefixes_model`
+  therefore runs at launch. It calls `check_shared_prefix_support` on every model chunk. It
+  also refuses local CUDA graphs of the MoE router and `global_aux_loss`. It raises one
+  `ValueError` that names the option and gives every reason.
+- `megatron/rl` passes no loss mask to the model, with and without the option, so the MTP
+  loss counts prompt tokens and generated tokens alike. In a bin with the fields a prompt row
+  counts once per sequence that reads it. Every term whose row and target are real tokens
+  then equals the term of the bin that stores every sequence whole.
+- A bin ends in a segment of pad tokens. The router and the MTP loss count its rows, in a
+  bin with the fields and in a bin without them.
+- Under context parallelism the packer pads every sequence to a slot. In a bin with the
+  fields the pad rows of the slots weigh 0 in the router statistics and in the MTP loss; a
+  stored row whose MTP target is a pad token still counts. In a bin without the fields the
+  router and the MTP loss count the pad rows of the slots, as they do without the option:
+  `megatron/rl` passes no padding mask.
+- `global_aux_loss` reduces over the data-parallel ranks. A bin without the fields takes its
+  rows times the ranks as the token count of the step. A bin with the fields takes the
+  tokens of the ranks. `check_share_prefixes_model` therefore refuses this loss at launch.
+- With the option, `actual_toks/s`, `packing_eff` and `avg_seq_len` of the training log count
+  stored tokens. A dependent segment counts without its head.
 
 ## Limits
 
@@ -185,14 +226,17 @@ handle the fields".
   called outside them runs only its own checks. These do not include the halo and
   batch-invariant mode.
 - On a shared-prefix pack, the forward of `GPTModel`, `HybridModel`, a stack, an attention
-  layer, a Mamba mixer, a gated delta product mixer, an MTP block or an MTP layer that gets
-  no `decoder_input` runs
+  layer, a Mamba mixer, a gated delta product mixer, an MoE router, an MTP block or an MTP
+  layer that gets no `decoder_input` runs
   `check_shared_prefix_support` on that module, until the check passes. After that the
   forward skips the check, also when a setting changes later. The forward does not check the
   hidden dropout of a layer that is put into a stack after the stack passed. A direct call
   of `check_shared_prefix_support` reads the settings every time. After such a change, call
   it again on the model that receives the packs. If that call raises, the forward of that
   model runs the check again.
+- While `InferenceMode` is active, the forward of `InferenceTopKRouter` does not read the
+  pack. It routes each row and sums no statistic over tokens. It runs neither the set-up
+  check nor the checks of the row "MoE router".
 - `check_shared_prefix_support` does not look at CUDA graphs. Whether a graph runs in the
   training forward is a setting of the producer.
 - `check_shared_prefix_support` judges `linear_cp_layout="contiguous"` at the
@@ -217,6 +261,12 @@ handle the fields".
   `mamba-ssm`.
 - A shared-prefix pack and its flat pack sum in a different order. Their results agree to
   rounding, not bit for bit.
-- No test runs a model with pipeline parallelism above 1, dynamic context parallelism
-  (`local_cp_size`) or fine-grained activation offloading. No test runs a shared-prefix pack
-  through a schedule plan (`GPTModel.build_schedule_plan`) or a pack that is all padding.
+- An MoE router behind a Mamba layer gets inputs that agree with the flat pack to rounding
+  only. No test has a router behind a Mamba layer.
+- In a run with bf16 parameters at context-parallel size 2, the expert counts of an MoE router
+  behind an attention layer differed from those of the flat pack. No test has a router behind
+  an attention layer above context-parallel size 1.
+- No test runs a model with pipeline parallelism above 1, a `local_cp_size` that differs from
+  the context-parallel size of the model, fine-grained activation offloading or the HybridEP
+  dispatcher. No test runs a shared-prefix pack through a schedule plan
+  (`GPTModel.build_schedule_plan`) or a pack that is all padding.
