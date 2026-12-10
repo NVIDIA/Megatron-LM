@@ -1012,6 +1012,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="bincount / scatter_add_ / index_add_ on integer counts: exact regardless of order.",
     ),
     KernelEntry(
+        name="mfsdp_multimem_reduce_scatter",
+        sources=(
+            "megatron/core/distributed/fsdp/src/megatron_fsdp/experimental/multi_mem_kernel.py",
+        ),
+        kind="triton",
+        exempt_reason="Multi-rank NVLS multimem.ld_reduce over torch symmetric memory; the in-switch "
+        "reduction order is hardware defined and needs an NVLink peer group.",
+        notes="test_dbuffer.py checks the symmetric-memory reduce-scatter against independent sums on "
+        "NVLink ranks, in fp32 and bf16.",
+    ),
+    KernelEntry(
         name="inference_nvls_symmetric_memory_collectives",
         sources=(
             "megatron/core/inference/communication/torch_symm_triton/barrier.py",
