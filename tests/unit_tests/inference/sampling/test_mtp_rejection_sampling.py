@@ -39,9 +39,9 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
 try:
     import flashinfer
 
-    HAVE_FLASHINFER_CHAIN = hasattr(flashinfer.sampling, "chain_speculative_sampling")
+    HAVE_FLASHINFER = True
 except ImportError:
-    HAVE_FLASHINFER_CHAIN = False
+    HAVE_FLASHINFER = False
 
 DEVICE = "cuda"
 
@@ -66,7 +66,7 @@ def _random_dist(num: int, vocab: int, scale: float, gen: torch.Generator) -> to
 
 def _chain_impls():
     impls = [("torch", lambda d, x, t, g: chain_speculative_sampling_torch(d, x, t, generator=g))]
-    if HAVE_FLASHINFER_CHAIN:
+    if HAVE_FLASHINFER:
 
         def _fi(d, x, t, g):
             out, _, emitted = flashinfer.sampling.chain_speculative_sampling(
@@ -189,7 +189,7 @@ class TestChainSpeculativeSampling:
         emitted = out.gather(1, num_acc.unsqueeze(1)).squeeze(1)
         assert torch.equal(emitted, target_arg.gather(1, expected_acc.unsqueeze(1)).squeeze(1))
 
-    @pytest.mark.skipif(not HAVE_FLASHINFER_CHAIN, reason="flashinfer chain kernel unavailable")
+    @pytest.mark.skipif(not HAVE_FLASHINFER, reason="flashinfer unavailable")
     @pytest.mark.parametrize("num_drafts", [1, 3])
     def test_torch_and_flashinfer_agree(self, num_drafts):
         (_, torch_impl), (_, fi_impl) = CHAIN_IMPLS[0], CHAIN_IMPLS[1]
@@ -286,7 +286,7 @@ def _make_sampling(backend, seed):
 
 
 VOCAB = 16
-BACKENDS = ["torch"] + (["flashinfer"] if HAVE_FLASHINFER_CHAIN else [])
+BACKENDS = ["torch"] + (["flashinfer"] if HAVE_FLASHINFER else [])
 
 
 def _reference_probs(logits, temperature, top_k, top_p, backend="flashinfer"):
@@ -425,6 +425,29 @@ class TestControllerRejectionSampling:
         assert torch.equal(a.accepted_tokens, b.accepted_tokens)
         assert torch.equal(a.sampled, b.sampled)
         assert a.accepted_counts.max() > 0
+
+    @pytest.mark.skipif(not HAVE_FLASHINFER, reason="flashinfer unavailable")
+    def test_flashinfer_probs_are_reproducible(self):
+        """q / p are bitwise reproducible at a real vocabulary (multi-CTA renorms), as every TP
+        rank must store the same q and draw the same draft from it."""
+        from megatron.core.inference.sampling.flashinfer_sampling import FlashInferSampling
+
+        vocab, n = 131072, 64
+        gen = torch.Generator(device=DEVICE).manual_seed(31)
+        logits = (torch.randn(n, vocab, device=DEVICE, generator=gen) * 4).to(torch.bfloat16)
+        # Mixed batch: top-k only, top-p only, both, unfiltered, greedy.
+        params = [(0.8, 50, 0.0), (1.2, 0, 0.9), (0.7, 1000, 0.95), (1.0, 0, 0.0), (1.0, 1, 0.0)]
+        rows = [params[i % len(params)] for i in range(n)]
+        ctx = _Ctx(*map(list, zip(*rows)))
+        sampling = FlashInferSampling(vocab, torch.Generator(device=DEVICE).manual_seed(32))
+        first = sampling.probs_kernel(logits, ctx)
+        for _ in range(3):
+            assert torch.equal(sampling.probs_kernel(logits, ctx), first)
+        # Top-p rows are left out: an fp32 rounding difference can flip the boundary token.
+        for i in (0, 3):
+            temperature, top_k, top_p = params[i]
+            ref = _reference_probs(logits[i : i + 1], temperature, top_k, top_p)
+            torch.testing.assert_close(first[i : i + 1], ref, atol=1e-5, rtol=1e-4)
 
     @pytest.mark.parametrize("backend", BACKENDS)
     def test_mixed_batch_with_prefill(self, backend):
