@@ -22,8 +22,8 @@ b690617f90af2419fcaf372dd31dda4a5712ce90, adapted to native MLM config ownership
 separate Bridge package is required. It is a from-scratch mock training preset for 64 GB200
 GPUs in one NVLink domain: TP4 with sequence parallelism, EP64 through HybridEP, FP32
 gradients, master weights and Adam moments, Transformer Engine CUDA graphs of the attention
-and the router, and selective recompute of the expert activations. Expert routing keeps the
-released model's fixed expert biases.
+and the router, and selective recompute of the expert activations. As in Bridge, expert
+biases are frozen (`moe_router_bias_update_rate=0`), so a run from scratch keeps them at zero.
 
 Constructing the recipe reads only the Hugging Face config of reflection/Beam-1.0-501B-A23B
 at the revision Bridge pins (or its cached copy); no weights are downloaded. Training loads
