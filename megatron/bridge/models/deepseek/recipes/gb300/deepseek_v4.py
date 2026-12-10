@@ -79,6 +79,7 @@ def deepseek_v4_pro_pretrain_32gpu_gb300_bf16_config() -> PretrainConfigContaine
     cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False)
     cfg.comm_overlap.delay_wgrad_compute = False
     cfg.comm_overlap.overlap_moe_expert_parallel_comm = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -119,6 +120,7 @@ def deepseek_v4_pro_pretrain_32gpu_gb300_fp8mx_config() -> PretrainConfigContain
     cfg.mixed_precision = bf16_with_mxfp8_mixed()
     cfg.mixed_precision.fp8_param_gather = False
     cfg.mixed_precision.reuse_grad_buf_for_mxfp8_param_ag = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 

@@ -96,6 +96,7 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config() -> PretrainConfigContai
     cfg.comm_overlap.overlap_grad_reduce = True
     cfg.comm_overlap.delay_wgrad_compute = False
     cfg.comm_overlap.overlap_moe_expert_parallel_comm = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -144,6 +145,7 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config() -> PretrainConfigConta
     cfg.mixed_precision = bf16_with_mxfp8_mixed()
     cfg.mixed_precision.fp8_param_gather = False
     cfg.mixed_precision.reuse_grad_buf_for_mxfp8_param_ag = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -178,6 +180,7 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config() -> PretrainCon
     cfg.ddp.average_in_collective = False
     cfg.mixed_precision.fp8_param_gather = True
     cfg.mixed_precision.reuse_grad_buf_for_mxfp8_param_ag = True
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -204,6 +207,7 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_muon_config() -> PretrainConfigC
     # Bridge fixes the decay horizon when it builds the recipe, so overriding train_iters keeps it.
     cfg.scheduler.lr_decay_iters = 1_000_000
     cfg.ddp.data_parallel_sharding_strategy = "no_shard"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -275,6 +279,7 @@ def deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config() -> PretrainConfigC
     cfg.comm_overlap.overlap_grad_reduce = True
     cfg.comm_overlap.delay_wgrad_compute = False
     cfg.comm_overlap.overlap_moe_expert_parallel_comm = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 

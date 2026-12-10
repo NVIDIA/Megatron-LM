@@ -139,6 +139,8 @@ def test_recipe_validates_serializes_and_finalizes(
     cfg = recipe()
     # The conversion bridge's config for the Hugging Face architecture, as in Bridge.
     assert type(cfg.model) is DeepSeekV4ModelConfig
+    # The recipe also names the step it trains with.
+    assert cfg.forward_step == "megatron.training.forward_steps.llm_step:forward_step"
     before = _comparable(deepcopy(cfg.to_dict()))
     cfg.validate()
     assert _comparable(cfg.to_dict()) == before

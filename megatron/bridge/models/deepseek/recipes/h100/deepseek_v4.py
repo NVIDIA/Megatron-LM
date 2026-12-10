@@ -18,8 +18,7 @@ Launch with MLM's examples/bridge/recipes/run_recipe.py. On each of the 4 nodes,
     python -m torch.distributed.run --nnodes=4 --nproc-per-node=8 --node-rank=<rank> \\
         --master-addr=<first node> --master-port=<port> \\
         examples/bridge/recipes/run_recipe.py \\
-        --recipe $MODULE:deepseek_v4_flash_pretrain_32gpu_h100_bf16_config \\
-        --forward-step megatron.training.forward_steps.llm_step:forward_step
+        --recipe $MODULE:deepseek_v4_flash_pretrain_32gpu_h100_bf16_config
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 
@@ -85,6 +84,7 @@ def deepseek_v4_flash_pretrain_32gpu_h100_bf16_config() -> PretrainConfigContain
     cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False)
     cfg.comm_overlap.delay_wgrad_compute = False
     cfg.comm_overlap.overlap_moe_expert_parallel_comm = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -125,6 +125,7 @@ def deepseek_v4_flash_pretrain_32gpu_h100_fp8mx_config() -> PretrainConfigContai
     cfg.mixed_precision = bf16_with_mxfp8_mixed()
     cfg.mixed_precision.fp8_param_gather = False
     cfg.mixed_precision.reuse_grad_buf_for_mxfp8_param_ag = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -150,6 +151,7 @@ def deepseek_v4_flash_pretrain_32gpu_h100_bf16_muon_config() -> PretrainConfigCo
     # Bridge fixes the decay horizon when it builds the recipe, so overriding train_iters keeps it.
     cfg.scheduler.lr_decay_iters = 1_000_000
     cfg.ddp.data_parallel_sharding_strategy = "no_shard"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
