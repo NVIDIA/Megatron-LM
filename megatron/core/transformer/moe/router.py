@@ -192,7 +192,8 @@ class _GlobalAuxLossInBackward(torch.autograd.Function):
     synchronous path. The backward waits for the all-reduces of this and any earlier micro-batch
     whose counts are not yet added and adds them in forward order, so the average this loss
     reads, its value and its gradient do not depend on the order in which backward visits the
-    micro-batches.
+    micro-batches. A forward whose backward never runs logs no global aux loss, unlike the
+    synchronous path, but a later micro-batch's backward still adds its counts.
     """
 
     @staticmethod
@@ -874,7 +875,10 @@ class TopKRouter(Router):
             )
         ):
             # Launch the all-reduce now; finish_deferred_global_aux_loss, called on the MoE layer
-            # output, has the layer's backward wait for it and compute the loss.
+            # output, has the layer's backward wait for it and compute the loss. When the router
+            # is recomputed (full recompute, or "moe" in recompute_modules), the first forward
+            # runs without grad and computes no aux loss, so the recomputed forward launches the
+            # all-reduce and the counts are added in recompute order, as on the synchronous path.
             if self._pending_global_aux_loss is not None:
                 raise RuntimeError("the previous deferred global aux loss was not finished")
             if local_tokens_per_expert is None:
@@ -991,6 +995,8 @@ class TopKRouter(Router):
     ) -> torch.Tensor:
         """Attach the deferred global aux loss launched as entry ``index`` of ``entries`` once its
         all-reduce has completed, with the running average after its counts were added."""
+        # finalize_model_grads resets the tracker at the end of the step, so every deferred
+        # backward must run before it.
         if entries is not self._deferred_global_counts:
             raise RuntimeError(
                 "the global aux loss tracker was reset before a deferred global aux loss finished"
