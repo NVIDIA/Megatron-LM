@@ -24,7 +24,7 @@ from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
-from megatron.training.utils.common_utils import _get_param_data
+from megatron.training.utils.common_utils import PipelineTokenPrefetchIterator, _get_param_data
 from tests.unit_tests.determinism.kernels.harness import (
     assert_replays_bit_exact,
     bytes_equal,
@@ -79,6 +79,41 @@ class TestGradNormAndClip:
         assert_replays_bit_exact(
             fn, tuple(grads), replays=8, backward=False, contention=True, what="get_grad_norm_fp32"
         )
+
+    def test_pipeline_graph_batches_preserve_embedding_grad_norm(self):
+        """Changing prefetched tokens must change the table gradient used by norm clipping."""
+        weights = torch.arange(4, device="cuda", dtype=torch.float32, requires_grad=True)
+        duplicate = torch.zeros((1, 4), device="cuda", dtype=torch.long)
+        distinct = torch.arange(4, device="cuda").reshape(1, 4)
+        static_ids = torch.zeros_like(duplicate)
+
+        def grad_for_static_batch():
+            loss = weights.index_select(0, static_ids.flatten()).sum()
+            return torch.autograd.grad(loss, weights)[0]
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            grad_for_static_batch()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gradient = grad_for_static_batch()
+
+        # An intermediate pipeline stage receives only the broadcast rows, with no dataset.
+        tokens = [duplicate, distinct, duplicate]
+        iterator = PipelineTokenPrefetchIterator(None, [], tokens)
+        expected_rows = ([4, 0, 0, 0], [1, 1, 1, 1], [4, 0, 0, 0])
+        for batch, counts in zip(
+            iterator.cuda_graph_batches(len(tokens)), expected_rows, strict=True
+        ):
+            static_ids.copy_(batch["tokens"])
+            graph.replay()
+            expected = weights.new_tensor(counts)
+            assert torch.equal(gradient, expected)
+            # Each rank contributes the same per-row gradient to the default norm group.
+            expected_norm = (sum(x**2 for x in counts) * torch.distributed.get_world_size()) ** 0.5
+            assert float(get_grad_norm_fp32(gradient)) == pytest.approx(expected_norm)
 
     def test_clip_grad_by_total_norm_replays(self):
         seeded()
