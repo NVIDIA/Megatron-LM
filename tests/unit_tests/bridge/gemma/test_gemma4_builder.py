@@ -38,8 +38,8 @@ from megatron.bridge.models.gemma.gemma4_config import (
     Gemma4ModelConfig,
     Gemma4TransformerConfig,
 )
+from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.bridge.models.gemma.modeling_gemma4.model import Gemma4OutputLayer
-from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.core.activations import fast_gelu
 from megatron.training.models.gpt import GPTModelBuilder
 
@@ -101,7 +101,7 @@ def _moe_hf_config() -> Gemma4TextConfig:
 
 def _write_and_load_run_config(model_config, path):
     """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does, then load it back."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
     from megatron.training.config import (
         CheckpointConfig,
         InferenceConfigContainer,

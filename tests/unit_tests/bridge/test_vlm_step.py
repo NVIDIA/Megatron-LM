@@ -97,7 +97,7 @@ def test_hf_encoder_and_megatron_decoder_backward(step_runtime):
     indirect=["step_runtime"],
 )
 def test_qwen35_megatron_encoder_and_hybrid_decoder_backward(step_runtime, packed):
-    from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge
+    from megatron.bridge.models.qwen.qwen35.qwen35_vl_bridge import Qwen35VLBridge
     from tests.unit_tests.bridge.qwen_vl.test_qwen35_vl_bridge import _qwen35_vl_config
 
     reference = _qwen35_vl_config(

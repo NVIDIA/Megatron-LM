@@ -2,12 +2,14 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, Literal, override
+from typing import Any, Callable, ClassVar, Literal, Sequence, override
 
 import torch
 
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
+from megatron.core.distributed.fsdp import mcore_adapter_v1
 from megatron.core.enums import ModelType
+from megatron.core.models.hybrid import HybridLayerEntry
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as default_hybrid_stack_spec,
@@ -18,12 +20,15 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
     with_norm_backend,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY, ModuleLayout
+from megatron.core.models.mimo.model.base import MimoModel
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.post_training.modelopt.hybrid.model_specs import get_hybrid_stack_modelopt_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.utils import unwrap_model
 from megatron.training.models.base import ModelBuilder, ModelConfig, compose_hooks
 from megatron.training.models.dist_utils import unimodal_build_distributed_models
 from megatron.training.models.transforms import ModelTransformConfig
@@ -43,7 +48,8 @@ class HybridModelConfig(ModelConfig):
     on the embedded ``transformer`` config are accessible directly on this object
     via ``__getattr__``/``__setattr__`` proxying.
 
-    Supports hybrid architectures via ``hybrid_layer_pattern``
+    Supports hybrid architectures via either ``hybrid_layer_pattern`` or a
+    first-class ``hybrid_layer_config_list``.
 
     Note:
         ``vocab_size`` must be set before passing this config to ``HybridModelBuilder``.
@@ -61,6 +67,12 @@ class HybridModelConfig(ModelConfig):
     hybrid_mlp_ratio: float = 0.0
     hybrid_override_pattern: str | None = None
     hybrid_layer_pattern: str | None = None
+    hybrid_layer_config_list: Sequence[HybridLayerEntry] | None = None
+    """Python-defined layers and split markers, mutually exclusive with a pattern.
+
+    Forwarded unchanged to Core and recorded in run-config metadata. Model construction
+    still uses the supplied Python definition when resuming from a checkpoint.
+    """
     seq_length: int = 8192
     """Learned position-table capacity and model metadata, passed as max_sequence_length;
     the launcher fills it from --max-position-embeddings. It does not limit RoPE inputs.
@@ -133,6 +145,64 @@ class HybridModelConfig(ModelConfig):
 
         if hasattr(self.transformer, "finalize") and callable(self.transformer.finalize):
             self.transformer.finalize()
+
+
+def hybrid_configured(model_config) -> bool:
+    """Whether the run config identifies its language backbone as Hybrid."""
+    from megatron.training.utils import is_hybrid_model
+
+    return (
+        isinstance(model_config, HybridModelConfig)
+        or is_hybrid_model(model_config)
+        or getattr(model_config, "hybrid_layer_config_list", None) is not None
+    )
+
+
+def _unwrap_for_model_inspection(chunk):
+    """Reach the model inside the FSDP v1 wrapper that checkpoint I/O retains."""
+    chunk = unwrap_model(chunk)
+    if mcore_adapter_v1.HAVE_MEGATRON_FSDP and isinstance(chunk, mcore_adapter_v1.MegatronFSDP):
+        return unwrap_model(chunk.module)
+    return chunk
+
+
+def get_hybrid_decoder(chunk) -> HybridModel | None:
+    """Return the built Hybrid decoder, including one wrapped independently by MiMo."""
+    chunk = _unwrap_for_model_inspection(chunk)
+    if isinstance(chunk, HybridModel):
+        return chunk
+    decoder = _unwrap_for_model_inspection(getattr(chunk, "language_model", None))
+    return decoder if isinstance(decoder, HybridModel) else None
+
+
+def is_hybrid_encoder_stage(chunk, model_config) -> bool:
+    """Identify an explicitly encoder-only stage of a Hybrid language backbone."""
+    chunk = _unwrap_for_model_inspection(chunk)
+    if not hasattr(chunk, "language_model") or chunk.language_model is not None:
+        return False
+    if isinstance(chunk, MimoModel):
+        language_type = chunk.mimo_config.language_model_spec.module
+        return (
+            not chunk.role.has_language_module
+            and isinstance(language_type, type)
+            and issubclass(language_type, HybridModel)
+        )
+    return getattr(chunk, "add_decoder", None) is False and hybrid_configured(model_config)
+
+
+def hybrid_metrics_group(chunk) -> tuple[torch.distributed.ProcessGroup | None, bool]:
+    """Return the reduction group and whether this rank contributes decoder FLOPs."""
+    chunk = _unwrap_for_model_inspection(chunk)
+    pp_group = getattr(getattr(chunk, "pg_collection", None), "pp", None)
+    if isinstance(chunk, MimoModel) and chunk.role.mode is ModuleLayout.NON_COLOCATED:
+        # The encoder and language pipelines have disjoint groups. Sum one complete
+        # language pipeline so every rank sees the same total without counting replicas.
+        grid = chunk.mimo_config.module_to_grid_map[MIMO_LANGUAGE_MODULE_KEY]
+        contributes = chunk.role.has_language_module and (
+            torch.distributed.get_global_rank(pp_group, 0) == grid.rank_offset
+        )
+        return torch.distributed.group.WORLD, contributes
+    return pp_group, True
 
 
 def _check_modelopt_spec_supported(use_wide_residual: bool) -> None:
@@ -215,9 +285,20 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
         Returns:
             The constructed model
 
-        Note:
-            Virtual pipeline model parallelism is not supported for Hybrid models.
+        A config-list architecture may use ``PipelineSplit`` markers with a
+        matching preconfigured virtual-pipeline topology.
         """
+        hybrid_layer_config_list = self._model_config.hybrid_layer_config_list
+        if hybrid_layer_config_list is not None and (
+            self._model_config.hybrid_override_pattern is not None
+            or self._model_config.hybrid_attention_ratio != 0.0
+            or self._model_config.hybrid_mlp_ratio != 0.0
+        ):
+            raise ValueError(
+                "hybrid_layer_config_list is mutually exclusive with hybrid_override_pattern, "
+                "hybrid_attention_ratio, and hybrid_mlp_ratio"
+            )
+
         hybrid_stack_spec = resolve_hybrid_stack_spec(self._model_config)
 
         assert (
@@ -238,12 +319,13 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
         post_process = (
             post_process if post_process is not None else is_pp_last_stage(pg_collection.pp)
         )
-        return HybridModel(
+        model = HybridModel(
             config=self._model_config.transformer,
             hybrid_stack_spec=hybrid_stack_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=self._model_config.seq_length,
             hybrid_layer_pattern=self._model_config.hybrid_layer_pattern,
+            hybrid_layer_config_list=hybrid_layer_config_list,
             fp16_lm_cross_entropy=self._model_config.fp16_lm_cross_entropy,
             logit_dtype=self._model_config.logit_dtype,
             parallel_output=self._model_config.parallel_output,
@@ -257,6 +339,10 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             pg_collection=pg_collection,
             vp_stage=vp_stage,
         )
+        if hybrid_layer_config_list is not None:
+            # Core validates the list, detaches any shared root config, and infers MTP depth.
+            self._model_config.transformer = model.config
+        return model
 
     def build_distributed_models(
         self,

@@ -261,28 +261,6 @@ def test_native_api_selects_kd_step_and_validation_only_provider(
         assert partial(args[1], vp_stage=2)([8, 0, 0]) == (None, None, None)
 
 
-def test_recipe_runner_selects_offline_step(run_config, monkeypatch):
-    from examples.bridge.recipes import run_recipe
-
-    cfg = run_config
-    cfg.offline_distillation = OfflineDistillationConfig(
-        student_load=LogitsLoadConfig(directory="cache")
-    )
-    loaded = []
-
-    def load(path):
-        loaded.append(path)
-        return (lambda: cfg) if path == "test:recipe" else offline_kd_step.forward_step
-
-    monkeypatch.setattr(run_recipe, "_load_callable", load)
-    pretrain = MagicMock()
-    monkeypatch.setattr(api, "pretrain", pretrain)
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    run_recipe.main(["--recipe", "test:recipe"])
-    assert loaded == ["test:recipe", "megatron.training.forward_steps.offline_kd_step:forward_step"]
-    pretrain.assert_called_once_with(cfg, offline_kd_step.forward_step)
-
-
 def test_native_api_keeps_online_kd_rejection(run_config):
     run_config.distillation = object()
     run_config.data.dataset = _dataset_config()
@@ -307,10 +285,7 @@ def test_native_api_rejects_offline_vlm_before_launch(run_config, monkeypatch):
 
 
 @pytest.mark.parametrize("base", [GPTModelConfig, HybridModelConfig])
-def test_text_bridge_subclasses_are_accepted_by_native_offline_kd_and_recipe_runner(
-    run_config, monkeypatch, base
-):
-    from examples.bridge.recipes import run_recipe
+def test_text_bridge_subclasses_are_accepted_by_native_offline_kd(run_config, monkeypatch, base):
     from megatron.training.distillation.native_config import validate_native_config
     from megatron.training.models import is_text_model_config
 
@@ -337,19 +312,6 @@ def test_text_bridge_subclasses_are_accepted_by_native_offline_kd_and_recipe_run
     monkeypatch.setattr(offline_kd_step, "build_loss_func", lambda config: object())
     api.pretrain(cfg, llm_step.forward_step)
     assert loop.call_args.args[3].func is offline_kd_step.forward_step
-
-    loaded = []
-
-    def load(path):
-        loaded.append(path)
-        return (lambda: cfg) if path == "test:recipe" else offline_kd_step.forward_step
-
-    monkeypatch.setattr(run_recipe, "_load_callable", load)
-    pretrain = MagicMock()
-    monkeypatch.setattr(api, "pretrain", pretrain)
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    run_recipe.main(["--recipe", "test:recipe"])
-    assert loaded == ["test:recipe", "megatron.training.forward_steps.offline_kd_step:forward_step"]
 
     vlm_model = VLMBridgeConfig(transformer=cfg.model.transformer, vocab_size=128)
     assert not is_text_model_config(vlm_model)

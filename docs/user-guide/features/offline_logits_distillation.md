@@ -104,9 +104,10 @@ legacy on-disk format are unchanged, so existing v1 and v2 teacher caches remain
 
 ### Native Python recipe launch
 
-The recipe runner and `megatron.training.api.pretrain` select the offline KD forward
-step for text GPT/Hybrid models automatically. No legacy argument namespace or custom
-forward step is required. Save this shared base as `offline_kd_recipes.py` at the
+A recipe declares the text forward step, `llm_step`, in `cfg.forward_step`, as any text
+recipe does; `megatron.training.api.pretrain` replaces it with the offline KD forward step
+for text GPT/Hybrid models. No legacy argument namespace or custom forward step is
+required. Save this shared base as `offline_kd_recipes.py` at the
 repository root; the [V3 recipes](offline_logits_distillation_v3.md#native-python-recipes)
 add a teacher and student that dump and replay a cache with mock data and randomly
 initialized weights (a pipeline smoke run, not a useful distilled model):
@@ -137,6 +138,7 @@ def _base(progress):
         seq_length=128,
         vocab_size=128,
     )
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     cfg.tokenizer = TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=128)
     cfg.data.dataset.sequence_length = 128
     cfg.train.train_iters = 8
