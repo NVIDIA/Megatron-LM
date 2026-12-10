@@ -23,7 +23,7 @@ GENERATED_LOG_PROBS = [-0.25, -0.5]
 class _Tokenizer:
     """The subset of the Megatron tokenizer interface that the endpoint uses."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._tokenizer = NullTokenizer(100)
         self.eod = self._tokenizer.eod
 
