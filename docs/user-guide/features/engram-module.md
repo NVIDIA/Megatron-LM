@@ -34,6 +34,12 @@ memory = EngramConfig(
 self.engram = Engram(host_config, memory, layer_number=2, pg_collection=groups)
 ```
 
+To capture Engram inside your own CUDA graph, set `cuda_graph_lookup=True` on `EngramConfig`.
+Warm up forward and backward on every row-group rank using that rank's capture shape.
+Keep the input and table storage addresses fixed and copy new tokens into the input before
+replay. Optimizers can update tables in place. If table storage moves, reinitialize the
+transport and recapture the graph.
+
 In the host's forward pass, pass integer IDs shaped `[batch, sequence]` and hidden states
 shaped `[sequence, batch, streams * hidden_size]`. For the default DeepSeek fusion, add
 the returned update once, before attention or the multi-stream read gate.
