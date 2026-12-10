@@ -562,38 +562,22 @@ def _write_integrity_manifest(checkpoint_dir: str, manifest: Dict[str, str]) -> 
 
 def save_integrity_manifest(checkpoint_dir: str) -> None:
     """Hash every file in `checkpoint_dir` and write an integrity manifest.
+
     The manifest lists each filename (relative to `checkpoint_dir`)
     together with its SHA-256 digest. The manifest file itself is excluded
-    from the listing. Single-process: see `save_integrity_manifest_distributed`
-    for the collective version that splits hashing across ranks.
+    from the listing.
+
+    Collective when `torch.distributed` is initialized with more than one rank:
+    it must then be called on all ranks. Rank 0 lists the files, every rank hashes
+    a round-robin slice of them, and rank 0 writes the merged manifest. Otherwise
+    it runs in a single process. All ranks raise if any file could not be hashed.
+
     Args:
         checkpoint_dir: directory that contains the checkpoint files.
     """
-    hashes, errors = _hash_files(checkpoint_dir, _list_checkpoint_files(checkpoint_dir))
-    if errors:
-        raise CheckpointingException(_format_hash_errors(checkpoint_dir, errors))
-    _write_integrity_manifest(checkpoint_dir, hashes)
-
-
-def _format_hash_errors(checkpoint_dir: str, errors: Dict[str, str]) -> str:
-    return f'Failed to hash {len(errors)} file(s) in {checkpoint_dir}:\n' + '\n'.join(
-        f'  {name}: {err}' for name, err in sorted(errors.items())
-    )
-
-
-def save_integrity_manifest_distributed(checkpoint_dir: str) -> None:
-    """Collective version of `save_integrity_manifest`: must be called on all ranks.
-
-    Rank 0 lists the files, every rank hashes a round-robin slice of them, and
-    rank 0 writes the merged manifest. Falls back to the single-process path when
-    there is only one rank. All ranks raise if any file could not be hashed.
-    """
-    if not (torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1):
-        save_integrity_manifest(checkpoint_dir)
-        return
-
-    rank = torch.distributed.get_rank()
-    world_size = torch.distributed.get_world_size()
+    distributed = torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1
+    rank = torch.distributed.get_rank() if distributed else 0
+    world_size = torch.distributed.get_world_size() if distributed else 1
 
     names_payload: List = [None]
     if rank == 0:
@@ -601,7 +585,8 @@ def save_integrity_manifest_distributed(checkpoint_dir: str) -> None:
             names_payload = [_list_checkpoint_files(checkpoint_dir)]
         except Exception as exc:  # always reach the broadcast, or other ranks hang
             names_payload = [f'{exc!r}']
-    torch.distributed.broadcast_object_list(names_payload, src=0)
+    if distributed:
+        torch.distributed.broadcast_object_list(names_payload, src=0)
     if isinstance(names_payload[0], str):
         raise CheckpointingException(
             f'Failed to list {checkpoint_dir} for integrity manifest: {names_payload[0]}'
@@ -609,7 +594,10 @@ def save_integrity_manifest_distributed(checkpoint_dir: str) -> None:
 
     local = _hash_files(checkpoint_dir, names_payload[0][rank::world_size])
     gathered = [None] * world_size
-    torch.distributed.all_gather_object(gathered, local)
+    if distributed:
+        torch.distributed.all_gather_object(gathered, local)
+    else:
+        gathered = [local]
 
     manifest: Dict[str, str] = {}
     errors: Dict[str, str] = {}
@@ -620,6 +608,12 @@ def save_integrity_manifest_distributed(checkpoint_dir: str) -> None:
         raise CheckpointingException(_format_hash_errors(checkpoint_dir, errors))
     if rank == 0:
         _write_integrity_manifest(checkpoint_dir, manifest)
+
+
+def _format_hash_errors(checkpoint_dir: str, errors: Dict[str, str]) -> str:
+    return f'Failed to hash {len(errors)} file(s) in {checkpoint_dir}:\n' + '\n'.join(
+        f'  {name}: {err}' for name, err in sorted(errors.items())
+    )
 
 
 def _load_integrity_manifest(checkpoint_dir: str) -> Dict[str, str]:

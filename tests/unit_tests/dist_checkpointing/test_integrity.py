@@ -122,7 +122,7 @@ class TestIntegrity:
                     Path(ckpt_dir / name).write_bytes(name.encode())
             torch.distributed.barrier()
 
-            validation.save_integrity_manifest_distributed(ckpt_dir)
+            save_integrity_manifest(ckpt_dir)
             torch.distributed.barrier()
 
             with open(Path(ckpt_dir / "integrity.json")) as f:
