@@ -206,10 +206,11 @@ class GPTFIMDataset(GPTDataset):
 
         assert sample.shape[0] == sample_len
 
-        # Pad a short (e.g. last partial) sample to full length, as GPTDataset does.
+        # Pad a short (e.g. last partial) sample to full length, as GPTDataset does. Use the
+        # dataset pad id (not the FIM pad token) so __getitem__ masks the padding out of the loss.
         target_len = self.config.sequence_length + self.config.add_extra_token_to_sequence
         if sample_len < target_len:
-            sample = np.concatenate([sample, np.full(target_len - sample_len, self.pad_tok_id)])
+            sample = np.concatenate([sample, np.full(target_len - sample_len, self._pad_token_id)])
 
         return (
             np.array(sample, dtype=np.int64),
