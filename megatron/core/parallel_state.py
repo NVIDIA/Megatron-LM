@@ -323,6 +323,55 @@ def _can_use_local_sync(use_local_synchronization: bool) -> bool:
         return False
 
 
+def _local_sync_advances_group_count() -> bool:
+    """Return True if PyTorch salts local-sync hashed group names with ``_world.group_count``.
+
+    PyTorch >= 2.14 hashes ``(ranks, _world.group_count)`` in ``_hash_ranks_to_str`` and
+    increments ``_world.group_count`` only on member ranks that reach ``_process_group_name``.
+    Advancing the counter on non-member skips keeps subsequent cross-rank group names aligned.
+    """
+    c10d = getattr(torch.distributed, "distributed_c10d", None)
+    world = getattr(c10d, "_world", None)
+    if world is None or not hasattr(world, "group_count"):
+        return False
+    hash_fn = getattr(c10d, "_hash_ranks_to_str", None)
+    code = getattr(hash_fn, "__code__", None)
+    return code is not None and "group_count" in getattr(code, "co_names", ())
+
+
+def _perform_nocolor_split_if_needed(count: int, backend=None) -> None:
+    """Execute matching no-color splits on eager split-capable default PGs for skipped groups."""
+    if count <= 0 or not torch.distributed.is_initialized():
+        return
+    if backend is not None and str(backend).lower() in ("gloo", "mpi", "ucc"):
+        return
+    c10d = getattr(torch.distributed, "distributed_c10d", None)
+    get_split_source = getattr(c10d, "_get_split_source", None)
+    use_torchcomms = getattr(c10d, "_use_torchcomms_enabled", None)
+    default_pg = getattr(getattr(c10d, "_world", None), "default_pg", None)
+    if default_pg is None or get_split_source is None:
+        return
+    if use_torchcomms is not None and use_torchcomms():
+        return
+    bound_device = getattr(default_pg, "bound_device_id", None)
+    if bound_device is None:
+        return
+    split_from = get_split_source(default_pg)
+    if split_from is None or not hasattr(split_from, "perform_nocolor_split"):
+        return
+    for _ in range(count):
+        split_from.perform_nocolor_split(bound_device)
+
+
+def _advance_local_group_count(count: int = 1, backend=None) -> None:
+    """Keep ``_world.group_count`` and eager split state aligned on non-member local-sync skips."""
+    if count <= 0:
+        return
+    if _local_sync_advances_group_count():
+        torch.distributed.distributed_c10d._world.group_count += count
+    _perform_nocolor_split_if_needed(count, backend=backend)
+
+
 def create_group(
     ranks=None,
     timeout=None,
@@ -335,6 +384,7 @@ def create_group(
     local_sync = _can_use_local_sync(use_local_synchronization)
     if local_sync and ranks is not None and torch.distributed.is_initialized():
         if torch.distributed.get_rank() not in ranks:
+            _advance_local_group_count(1, backend=backend)
             return torch.distributed.GroupMember.NON_GROUP_MEMBER
     kwargs = {
         "ranks": ranks,
@@ -541,6 +591,9 @@ def create_hierarchical_groups(
     hierarchical_groups_gloo = []
     local_sync = _can_use_local_sync(use_local_synchronization)
     if local_sync and rank not in ranks:
+        _advance_local_group_count(len(hierarchical_group_sizes), backend=None)
+        if create_gloo_process_groups:
+            _advance_local_group_count(len(hierarchical_group_sizes), backend="gloo")
         return hierarchical_groups, hierarchical_groups_gloo
     if not isinstance(pg_options, list):
         pg_options = [pg_options] * len(hierarchical_group_sizes)
@@ -614,8 +667,6 @@ def create_dynamic_dp_cp_groups(
     """
     dynamic_dp_cp_groups = {}
     local_sync = _can_use_local_sync(use_local_synchronization)
-    if local_sync and rank not in ranks:
-        return dynamic_dp_cp_groups
     valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(len(ranks))
     if min_cp_size not in valid_group_sizes:
         raise ValueError(
@@ -625,6 +676,9 @@ def create_dynamic_dp_cp_groups(
     group_sizes = [
         group_size for group_size in valid_group_sizes if min_cp_size <= group_size < len(ranks)
     ]
+    if local_sync and rank not in ranks:
+        _advance_local_group_count(len(group_sizes))
+        return dynamic_dp_cp_groups
     for group_size in group_sizes:
         for i in _chunk_starts(ranks, rank, group_size, local_sync):
             group = create_group(
@@ -2023,6 +2077,8 @@ def initialize_model_parallel(
                 use_local_synchronization=local_sync,
                 group_desc="INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP",
             )
+        else:
+            _advance_local_group_count(1)
     else:
         model_parallel_group_id = 0
         intra_dist_opt_ranks = []

@@ -36,10 +36,27 @@ def _mock_dist(world_size: int, rank: int):
     calls, created, destroyed = [], [], []
     world_pg = _FakePG(range(world_size))
     pg_map: dict = {world_pg: ("nccl", None)}
+    world_state = SimpleNamespace(pg_map=pg_map, group_count=1)
 
     def _new_group(ranks=None, use_local_synchronization=False, backend=None, **_kw):
         rlist = list(range(world_size)) if ranks is None else list(ranks)
-        calls.append({"ranks": tuple(rlist), "local": use_local_synchronization})
+        if use_local_synchronization and rank not in rlist:
+            calls.append({"ranks": tuple(rlist), "local": True, "group_name": None})
+            return NON_MEMBER
+        gc = world_state.group_count
+        gname = (
+            f"{'_'.join(map(str, sorted(rlist)))}_{gc}" if use_local_synchronization else str(gc)
+        )
+        world_state.group_count += 1
+        calls.append(
+            {
+                "ranks": tuple(rlist),
+                "local": use_local_synchronization,
+                "group_count": gc,
+                "group_name": gname,
+                "desc": _kw.get("group_desc"),
+            }
+        )
         if rank not in rlist:
             return NON_MEMBER
         pg = _FakePG(rlist)
@@ -59,11 +76,17 @@ def _mock_dist(world_size: int, rank: int):
             get_process_group_ranks=lambda pg: list(pg.ranks),
             group=SimpleNamespace(WORLD=world_pg),
         ),
-        patch.object(dist.distributed_c10d, "_world", SimpleNamespace(pg_map=pg_map)),
+        patch.object(dist.distributed_c10d, "_world", world_state),
     ):
         ps.destroy_model_parallel()
         try:
-            yield SimpleNamespace(calls=calls, created=created, destroyed=destroyed, world=world_pg)
+            yield SimpleNamespace(
+                calls=calls,
+                created=created,
+                destroyed=destroyed,
+                world=world_pg,
+                world_state=world_state,
+            )
         finally:
             ps.destroy_model_parallel()
 
@@ -215,3 +238,97 @@ def test_destroy_and_all_gather_global_fallback(monkeypatch):
     for explicit_false in (True, False):
         (c0, ag0), (c1, ag1) = _ag(0, explicit_false), _ag(1, explicit_false)
         assert c0 == c1 and len(c0) > 2 and 0 in ag0 and 1 not in ag0 and 1 in ag1 and 0 not in ag1
+
+
+@pytest.mark.parametrize(
+    "world_size,tp,pp,cp,ep,vpp",
+    [(8, 2, 2, 2, 1, None), (8, 2, 2, 1, 2, 2), (8, 2, 4, 1, 1, None), (8, 2, 1, 2, 2, None)],
+)
+def test_group_count_alignment_across_all_ranks_pp_and_partial_grid(
+    monkeypatch, world_size, tp, pp, cp, ep, vpp
+):
+    monkeypatch.setenv("WORLD_SIZE", str(world_size))
+    final_counts = []
+    seen_names: dict[tuple, set[str]] = {}
+    for r in range(world_size):
+        with _mock_dist(world_size, r) as ctx:
+            ps.initialize_model_parallel(
+                tensor_model_parallel_size=tp,
+                pipeline_model_parallel_size=pp,
+                virtual_pipeline_model_parallel_size=vpp,
+                context_parallel_size=cp,
+                expert_model_parallel_size=ep,
+                create_gloo_process_groups=True,
+                create_separate_param_all_gather_groups=True,
+                use_local_synchronization=True,
+            )
+            sub = HyperCommGrid([2, 2], ["tp", "dp"], rank_offset=4, use_local_synchronization=True)
+            sub.create_pg(["tp"])
+            full = HyperCommGrid([2, 4], ["tp", "dp"], use_local_synchronization=True)
+            full.create_pg(["dp"])
+            final_counts.append(ctx.world_state.group_count)
+            for c in ctx.calls:
+                if c["group_name"] is not None:
+                    key = (c["desc"], tuple(sorted(c["ranks"])))
+                    seen_names.setdefault(key, set()).add(c["group_name"])
+    assert len(set(final_counts)) == 1, f"group_count diverged across ranks: {final_counts}"
+    mismatched = {k: v for k, v in seen_names.items() if len(v) > 1}
+    assert not mismatched, f"mismatched group names across member ranks: {mismatched}"
+
+
+def test_non_member_helpers_align_group_count_and_pre_214_noop():
+    counts_hier, counts_dyn = [], []
+    for r in (0, 5):
+        with _mock_dist(8, r) as ctx:
+            ps.create_hierarchical_groups(
+                r,
+                [0, 1, 2, 3],
+                [2, 2],
+                create_gloo_process_groups=True,
+                use_local_synchronization=True,
+            )
+            counts_hier.append(ctx.world_state.group_count)
+            ps.create_dynamic_dp_cp_groups(
+                r, [0, 1, 2, 3], pg_options=None, min_cp_size=1, use_local_synchronization=True
+            )
+            counts_dyn.append(ctx.world_state.group_count)
+    assert counts_hier[0] == counts_hier[1] and counts_dyn[0] == counts_dyn[1]
+
+    with (
+        _mock_dist(8, 5) as ctx,
+        patch.object(
+            dist.distributed_c10d, "_hash_ranks_to_str", lambda ranks: "_".join(map(str, ranks))
+        ),
+    ):
+        assert ps._local_sync_advances_group_count() is False
+        assert ps.create_group([0, 1, 2, 3], use_local_synchronization=True) == NON_MEMBER
+        assert ctx.world_state.group_count == 1
+
+
+def test_non_member_skip_performs_nocolor_split_for_eager_device_pg(monkeypatch):
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    nocolor_devices = []
+    split_src = SimpleNamespace(perform_nocolor_split=lambda dev: nocolor_devices.append(dev))
+    with (
+        _mock_dist(8, 5) as ctx,
+        patch.object(dist.distributed_c10d, "_get_split_source", lambda _pg: split_src),
+        patch.object(dist.distributed_c10d, "_use_torchcomms_enabled", lambda: False),
+    ):
+        ctx.world_state.default_pg = ctx.world
+        # Without bound_device_id, no-color split must not be invoked.
+        assert ps.create_group([0, 1, 2, 3], use_local_synchronization=True) == NON_MEMBER
+        assert nocolor_devices == []
+
+        # With bound_device_id, NCCL/default skips invoke perform_nocolor_split; gloo skips do not.
+        ctx.world.bound_device_id = "cuda:5"
+        assert ps.create_group([0, 1, 2, 3], use_local_synchronization=True) == NON_MEMBER
+        assert (
+            ps.create_group([0, 1, 2, 3], backend="gloo", use_local_synchronization=True)
+            == NON_MEMBER
+        )
+        ps.create_hierarchical_groups(
+            5, [0, 1, 2, 3], [2, 2], create_gloo_process_groups=True, use_local_synchronization=True
+        )
+        sub = HyperCommGrid([2, 2], ["tp", "dp"], rank_offset=0, use_local_synchronization=True)
+        assert sub.create_pg(["tp"]) == NON_MEMBER
+        assert nocolor_devices == ["cuda:5"] * 4
