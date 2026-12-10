@@ -318,17 +318,8 @@ def test_hybrid_model_with_custom_process_groups(tmp_path, tp_size, cp_size, pp_
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize(
-    "mask_values,training,expected_rows",
-    [
-        ([0, 1, 0, 0.5], True, 2),
-        ([0] * 4, True, 4),
-        ([1] * 4, True, 4),
-        (None, True, 4),
-        ([0, 1, 0, 1], False, 4),
-    ],
-)
-def test_supervised_projection(mask_values, training, expected_rows):
+@pytest.fixture
+def projection_model():
     Utils.initialize_model_parallel(1, 1)
     try:
         model_parallel_cuda_manual_seed(123)
@@ -339,45 +330,95 @@ def test_supervised_projection(mask_values, training, expected_rows):
             hidden_dropout=0.0,
             use_cpu_initialization=True,
         )
-        model = (
-            HybridModel(
-                config=config,
-                hybrid_stack_spec=hybrid_stack_spec,
-                hybrid_layer_pattern="-",
-                vocab_size=64,
-                max_sequence_length=4,
-                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
-            )
-            .cuda()
-            .train(training)
-        )
-        hidden = torch.randn(4, 1, config.hidden_size, device="cuda", requires_grad=True)
-        labels = torch.arange(4, device="cuda").unsqueeze(0)
-        mask = None if mask_values is None else hidden.new_tensor([mask_values])
-        rows = []
-        results = []
-        with model.output_layer.register_forward_pre_hook(
-            lambda _, args: rows.append(args[0].size(0))
-        ):
-            for enabled in (False, True):
-                config.project_only_supervised_tokens = enabled
-                losses = model(
-                    input_ids=None,
-                    position_ids=None,
-                    attention_mask=None,
-                    decoder_input=hidden,
-                    labels=labels,
-                    loss_mask=mask,
-                )
-                assert losses.shape == labels.shape
-                weighted = losses if mask is None else losses * mask
-                grads = torch.autograd.grad(weighted.sum(), (hidden, model.output_layer.weight))
-                results.append((weighted, *grads))
-        assert rows == [4, expected_rows]
-        for baseline, optimized in zip(*results):
-            torch.testing.assert_close(baseline, optimized, rtol=1e-5, atol=1e-6)
+        yield HybridModel(
+            config=config,
+            hybrid_stack_spec=hybrid_stack_spec,
+            hybrid_layer_pattern="-",
+            vocab_size=64,
+            max_sequence_length=4,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    "mask_values,training,expected_rows",
+    [
+        ([0, 1, 0, 0.5], True, 2),
+        ([0] * 4, True, 4),
+        ([1] * 4, True, 4),
+        (None, True, 4),
+        ([0, 1, 0, 1], False, 4),
+    ],
+)
+def test_supervised_projection(projection_model, mask_values, training, expected_rows):
+    model = projection_model.train(training)
+    hidden = torch.randn(4, 1, model.config.hidden_size, device="cuda", requires_grad=True)
+    labels = torch.arange(4, device="cuda").unsqueeze(0)
+    mask = None if mask_values is None else hidden.new_tensor([mask_values])
+    rows = []
+    results = []
+    with model.output_layer.register_forward_pre_hook(lambda _, args: rows.append(args[0].size(0))):
+        for enabled in (False, True):
+            model.config.project_only_supervised_tokens = enabled
+            losses = model(
+                input_ids=None,
+                position_ids=None,
+                attention_mask=None,
+                decoder_input=hidden,
+                labels=labels,
+                loss_mask=mask,
+            )
+            assert losses.shape == labels.shape
+            weighted = losses if mask is None else losses * mask
+            grads = torch.autograd.grad(weighted.sum(), (hidden, model.output_layer.weight))
+            results.append((weighted, *grads))
+    assert rows == [4, expected_rows]
+    for baseline, optimized in zip(*results):
+        torch.testing.assert_close(baseline, optimized, rtol=1e-5, atol=1e-6)
+
+
+def test_supervised_projection_with_student_logits_capture(projection_model, monkeypatch):
+    from megatron.training.distillation import cached_logits_loss
+    from megatron.training.distillation.cached_logits_loss import (
+        LossFuncCallable,
+        StudentLogitsCapture,
+        topk_kl_div,
+    )
+
+    model = projection_model.train()
+    hidden = torch.randn(4, 1, model.config.hidden_size, device="cuda", requires_grad=True)
+    labels = torch.arange(4, device="cuda").unsqueeze(0)
+    mask = hidden.new_tensor([[0, 1, 0, 1]])
+    teacher_scores = torch.randn(4, 1, model.vocab_size, device="cuda").log_softmax(-1)
+    teacher_values, teacher_indices = teacher_scores.topk(4)
+    monkeypatch.setattr(cached_logits_loss, "_ACTIVE_STUDENT_LOGITS_CAPTURE", None)
+    capture = StudentLogitsCapture()
+    capture.attach_hooks(model)
+    try:
+        results = []
+        for enabled in (False, True):
+            model.config.project_only_supervised_tokens = enabled
+            lm_losses = model(None, None, None, decoder_input=hidden, labels=labels, loss_mask=mask)
+            logits = capture.pop()
+            assert logits.shape == teacher_scores.shape
+            kd_losses = topk_kl_div(
+                logits, teacher_values, teacher_indices, 1, 0, model.tp_group, add_ghost_token=True
+            )
+            kd_loss = LossFuncCallable._mask_loss(kd_losses, mask)
+            joint_loss = (lm_losses * mask).sum() + kd_loss
+            grads = torch.autograd.grad(joint_loss, (hidden, model.output_layer.weight))
+            results.append((kd_loss, joint_loss, *grads))
+        for baseline, optimized in zip(*results):
+            torch.testing.assert_close(baseline, optimized)
+    finally:
+        capture.remove_hooks()
+
+    rows = []
+    with model.output_layer.register_forward_pre_hook(lambda _, args: rows.append(args[0].size(0))):
+        model(None, None, None, decoder_input=hidden, labels=labels, loss_mask=mask)
+    assert rows == [2]
 
 
 class TestHybridModel:

@@ -347,7 +347,7 @@ class TransformerConfig(ModelParallelConfig):
     project_only_supervised_tokens: bool = False
     """In eager, single-row TP1 HybridModel training, project only nonzero loss-mask
     positions through the language-model head. Skipped positions return zero loss.
-    Fully masked batches use the full projection to preserve backward hooks."""
+    Fully masked batches and output layers with forward hooks use the full projection."""
 
     calculate_per_token_loss: bool = False
     """Whether cross entropy loss is calculated over the actual number of non-padded tokens in the

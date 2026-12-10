@@ -1163,6 +1163,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             and hidden_states.size(1) == 1
             and labels.shape == loss_mask.shape == (1, hidden_states.size(0))
             and not is_observing_tensor("output_logits")
+            # Output-layer hooks (e.g. offline distillation) can consume every logits row.
+            and not self.output_layer._forward_hooks
         ):
             indices = loss_mask[0].nonzero(as_tuple=True)[0]
             # Keep the normal backward hooks when the entire row is masked.
