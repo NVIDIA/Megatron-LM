@@ -47,7 +47,6 @@ def _run(
     config=None,
     distillation=None,
     rerun=None,
-    schedule=None,
     **kwargs,
 ):
     args = SimpleNamespace(
@@ -84,14 +83,14 @@ def _run(
             training_mod, "get_tensor_shapes_adjust_fn_for_distillation", distillation, create=True
         ),
     ):
+        kwargs.setdefault("forward_step_func", lambda *a, **k: None)
+        kwargs.setdefault("forward_backward_func", lambda **kw: captured.update(kw) or [])
         result = training_mod.train_step(
-            forward_step_func=lambda *a, **k: None,
             data_iterator=iter([]),
             model=model,
             optimizer=optimizer,
             opt_param_scheduler=None,
             config=config or SimpleNamespace(),
-            forward_backward_func=schedule or (lambda **kw: captured.update(kw) or []),
             iteration=0,
             **kwargs,
         )
@@ -124,7 +123,7 @@ def test_train_step_only_logs_mtp_metrics_from_final_attempt(monkeypatch, run_co
         MTPLossLoggingHelper.scale_per_token_losses(torch.tensor(1.0 / main_tokens))
         return []
 
-    _run(rerun=rerun, schedule=schedule)
+    _run(rerun=rerun, forward_backward_func=schedule)
     logged = {}
     MTPLossLoggingHelper.track_mtp_metrics(1.0, 1, None, total_loss_dict=logged)
     assert logged['mtp_1 loss'].item() == 2.0
@@ -144,6 +143,33 @@ def test_train_step_returns_scheduled_microbatch_count():
         captured = _run(config=SimpleNamespace(sequence_packing_scheduler='default_dynamic_cp'))
     assert captured['num_microbatches'] == captured['returned_num_microbatches'] == 3
     assert captured['data_iterator'] is packed_iterator
+
+
+@pytest.mark.parametrize("scheduler", [None, "dp_balanced"])
+def test_train_step_records_packed_stats_once_on_replay(scheduler):
+    batch_stats = torch.tensor([7, 25], dtype=torch.float64)  # Document lengths 3 and 4.
+
+    def forward_step(data_iterator, model):
+        if scheduler is None:
+            training_mod.accumulate_seqlen_stats(batch_stats)
+
+    def run_schedule(forward_step_func, data_iterator, model, **kwargs):
+        forward_step_func(data_iterator, model[0])
+
+    schedule = mock.Mock(side_effect=run_schedule)
+    with (
+        mock.patch.object(_Rerun, "should_run_forward_backward", side_effect=[True, True, False]),
+        mock.patch.object(training_mod, "wrap_data_iterator", side_effect=[(iter([]), 1, 7, 25)]),
+        mock.patch.object(training_mod.mpu, "model_parallel_is_initialized", return_value=False),
+    ):
+        _run(
+            model=[mock.Mock(vp_stage=0)],
+            config=SimpleNamespace(sequence_packing_scheduler=scheduler),
+            forward_step_func=forward_step,
+            forward_backward_func=schedule,
+        )
+        assert training_mod.consume_seqlen_stats_in_iteration() == (7, 25)
+    assert schedule.call_count == 2
 
 
 @pytest.mark.parametrize("encoder_decoder", [False, True])
