@@ -643,17 +643,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             setattr(self.A_log, "tensor_model_parallel", True)
             setattr(self.A_log, "partition_dim", 0)
             # Persistent FP32 inference caches (see MambaInferenceParamCache).
-            device = torch.cuda.current_device()
-            self._inference_cache = MambaInferenceParamCache(
-                A_neg_exp=torch.empty_like(A_log, dtype=torch.float32),
-                conv_weight=torch.empty(conv_dim, d_conv, dtype=torch.float32, device=device),
-                conv_bias=torch.empty(conv_dim, dtype=torch.float32, device=device),
-                dt_bias=(
-                    torch.empty(self.nheads_local_tp, dtype=torch.float32, device=device)
-                    if config.batch_invariant_mode
-                    else None
-                ),
-            )
+            self._inference_cache = self._new_inference_cache(A_log.device)
         # D "skip" parameter
         self.D = nn.Parameter(
             torch.ones(
@@ -1370,8 +1360,24 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         return y
 
     @torch.no_grad()
+    def _new_inference_cache(self, device: torch.device) -> MambaInferenceParamCache:
+        conv_dim, d_conv = self.conv1d_weight.shape[0], self.d_conv
+        return MambaInferenceParamCache(
+            A_neg_exp=torch.empty(self.nheads_local_tp, dtype=torch.float32, device=device),
+            conv_weight=torch.empty(conv_dim, d_conv, dtype=torch.float32, device=device),
+            conv_bias=torch.empty(conv_dim, dtype=torch.float32, device=device),
+            dt_bias=(
+                torch.empty(self.nheads_local_tp, dtype=torch.float32, device=device)
+                if self.config.batch_invariant_mode
+                else None
+            ),
+        )
+
     def refresh_cache(self) -> None:
         """Refresh the inference caches in place from the current parameters."""
+        if self._inference_cache.A_neg_exp.device != self.A_log.device:
+            # Built on the meta device with parameters bound to real memory afterwards.
+            self._inference_cache = self._new_inference_cache(self.A_log.device)
         cache = self._inference_cache
         cache.A_neg_exp.copy_(-torch.exp(self.A_log.float()))
         cache.conv_weight.copy_(rearrange(self.conv1d_weight, "d 1 w -> d w").float())
