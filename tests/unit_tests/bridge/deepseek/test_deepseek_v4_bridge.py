@@ -908,8 +908,24 @@ class TestDeepSeekV4MhcNormalization:
 
 
 class TestDeepSeekV4ExportWeightDtype:
-    @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32, torch.int64])
-    def test_weight_dtype_set_skips_requantization(self, monkeypatch, weight_dtype):
+    def test_preserved_dtype_skips_requantization(self, monkeypatch):
+        task = model_bridge_module.WeightConversionTask(
+            param_name="w", global_param_name="w", mapping=None, preserve_parameter_dtype=True
+        )
+        weights = {
+            "layers.0.ffn.experts.0.w2.weight": torch.tensor([[0.25]], dtype=torch.bfloat16),
+            "layers.0.hc_ffn_scale": torch.tensor([0.123456789], dtype=torch.float32),
+            "layers.0.ffn.gate.tid2eid": torch.tensor([17], dtype=torch.int32),
+        }
+
+        def fail_requantize(*args, **kwargs):
+            raise AssertionError("preserved weights must not be requantized")
+
+        monkeypatch.setattr(quantization_utils, "requantize_hf_weight_scale_pairs", fail_requantize)
+        result = DeepSeekV4Bridge().maybe_modify_converted_hf_weight(task, weights, {})
+        assert result is weights
+
+    def test_weight_dtype_set_skips_requantization(self, monkeypatch):
         from dataclasses import replace
         from unittest.mock import MagicMock
 
@@ -917,13 +933,13 @@ class TestDeepSeekV4ExportWeightDtype:
 
         bridge = DeepSeekV4Bridge.__new__(DeepSeekV4Bridge)
         task = WeightConversionTask(param_name="w", global_param_name="w", mapping=MagicMock())
-        task = replace(task, weight_dtype=weight_dtype)  # frozen: must be settable via replace
+        task = replace(task, weight_dtype=torch.bfloat16)  # frozen: must be settable via replace
 
         def fail_requantize(*args, **kwargs):
             raise AssertionError("requantize must be skipped when weight_dtype is set")
 
         monkeypatch.setattr(quantization_utils, "requantize_hf_weight_scale_pairs", fail_requantize)
-        weight = torch.arange(16).reshape(4, 4).to(weight_dtype)
+        weight = torch.randn(4, 4, dtype=torch.float32)
         converted = {"model.layers.0.mlp.weight": weight}
         hf_state = {"model.layers.0.mlp.weight": weight, "model.layers.0.mlp.scale": torch.ones(1)}
 

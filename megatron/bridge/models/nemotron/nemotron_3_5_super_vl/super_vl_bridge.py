@@ -300,6 +300,8 @@ from .configuration_radio import RADIOConfig as _RADIOConfig
         weight_dtype: torch.dtype | None = None,
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
+        *,
+        preserve_parameter_dtype: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple | None]:
         """Preserve task boundaries and recover source-only media weights."""
         video_exported = False
@@ -312,6 +314,7 @@ from .configuration_radio import RADIOConfig as _RADIOConfig
             weight_dtype=weight_dtype,
             with_megatron_names=with_megatron_names,
             current_pp_stage_only=current_pp_stage_only,
+            preserve_parameter_dtype=preserve_parameter_dtype,
         ):
             if weight is not None:
                 video_exported |= weight.param_name == self._HF_VIDEO_EMBEDDER_KEY

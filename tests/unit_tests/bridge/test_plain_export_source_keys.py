@@ -19,6 +19,7 @@
 
 import json
 import sys
+from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
@@ -27,6 +28,7 @@ import torch
 from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
+from megatron.bridge.conversion import quantization_utils
 from megatron.bridge.conversion.auto_bridge import AutoBridge
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
@@ -114,25 +116,36 @@ def test_plain_export_rejects_empty_suffixes(tmp_path):
 
 
 class TestPreservedExportDtype:
-    @pytest.mark.parametrize("preserve", [False, True])
-    def test_pretrained_save_forwards_preserved_dtype(self, tmp_path, preserve):
+    @pytest.mark.parametrize("missing", ["ninja", "nvidia-modelopt"])
+    def test_plain_export_propagates_broken_modelopt_installation(self, tmp_path, missing):
         bridge = object.__new__(AutoBridge)
-        with (
-            patch.object(AutoBridge, "_save_hf_artifacts", return_value=None),
-            patch.object(AutoBridge, "save_hf_weights") as save_weights,
-            patch.object(AutoBridge, "_save_floating_hf_config"),
-        ):
-            bridge.save_hf_pretrained([], tmp_path, preserve_parameter_dtype=preserve)
-        save_weights.assert_called_once_with(
-            [],
-            tmp_path,
-            True,
-            True,
-            distributed_save=False,
-            save_every_n_ranks=1,
-            weight_dtype=None,
-            **({"preserve_parameter_dtype": True} if preserve else {}),
+        bridge.hf_pretrained = PretrainedConfig()
+        error = (
+            PackageNotFoundError(missing)
+            if missing == "nvidia-modelopt"
+            else ModuleNotFoundError("Missing nested dependency", name=missing)
         )
+        original_import = __import__
+
+        def broken_modelopt(name, *args, **kwargs):
+            if name.startswith("modelopt."):
+                raise error
+            return original_import(name, *args, **kwargs)
+
+        with (
+            patch("builtins.__import__", side_effect=broken_modelopt),
+            patch.object(
+                AutoBridge,
+                "_model_bridge",
+                new_callable=PropertyMock,
+                return_value=DeepSeekV4Bridge(),
+            ),
+            pytest.raises(type(error)) as captured,
+        ):
+            bridge.save_hf_weights(
+                [torch.nn.Linear(2, 2)], tmp_path / "output", preserve_parameter_dtype=True
+            )
+        assert captured.value is error and not (tmp_path / "output").exists()
 
     @pytest.mark.parametrize("method", ["save_hf_pretrained", "save_hf_weights"])
     def test_preserved_dtype_rejects_global_cast_before_writing(self, tmp_path, method):
@@ -147,9 +160,11 @@ class TestPreservedExportDtype:
     def test_preserved_dtype_refuses_unsupported_export_before_building_tasks(self, tmp_path):
         bridge = object.__new__(AutoBridge)
         bridge.hf_pretrained = PretrainedConfig()
-        native = Mock()
-        native.validate_hf_export.side_effect = NotImplementedError("Unsupported model export")
-        native.build_conversion_tasks.side_effect = AssertionError("Collective task construction")
+        native = DeepSeekV4Bridge()
+        native.validate_hf_export = Mock(
+            side_effect=NotImplementedError("Unsupported model export")
+        )
+        model = torch.nn.Linear(2, 2)
         with (
             patch.object(
                 AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=native
@@ -158,13 +173,14 @@ class TestPreservedExportDtype:
                 "megatron.bridge.conversion.model_bridge.unwrap_model",
                 side_effect=lambda models: models,
             ),
-            pytest.raises(NotImplementedError, match="Unsupported model export"),
+            pytest.raises(RuntimeError, match="Unsupported model export"),
         ):
-            bridge.save_hf_weights([Mock()], tmp_path / "output", preserve_parameter_dtype=True)
+            bridge.save_hf_weights([model], tmp_path / "output", preserve_parameter_dtype=True)
         assert not (tmp_path / "output").exists()
 
-    @pytest.mark.parametrize("phase", ["artifacts", "postprocess", "config"])
-    def test_preserved_export_reports_artifact_failures(self, tmp_path, monkeypatch, phase):
+    @pytest.mark.parametrize("preserve", [False, True])
+    @pytest.mark.parametrize("phase", ["artifacts", "postprocess"])
+    def test_export_reports_artifact_failures(self, tmp_path, monkeypatch, phase, preserve):
         monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
 
         class Hooks:
@@ -181,21 +197,15 @@ class TestPreservedExportDtype:
                 return_value=Hooks(),
             ),
             patch.object(AutoBridge, "save_hf_weights"),
-            patch.object(
-                AutoBridge,
-                "_save_floating_hf_config",
-                side_effect=OSError("Artifact write failed") if phase == "config" else None,
-            ),
             pytest.raises(RuntimeError, match="Artifact write failed"),
         ):
-            bridge.save_hf_pretrained([], tmp_path, preserve_parameter_dtype=True)
+            bridge.save_hf_pretrained([], tmp_path, preserve_parameter_dtype=preserve)
 
     @pytest.mark.parametrize("family", ["v4-mixed", "v3-fp8"])
     @pytest.mark.parametrize("omit_hc", [False, True], ids=["exact-values", "strict-missing"])
-    def test_preserved_dtype_saves_folded_iq_values_and_mixed_dtypes(
+    def test_preserved_dtype_saves_folded_values_and_mixed_dtypes(
         self, tmp_path, monkeypatch, family, omit_hc
     ):
-        mtq = pytest.importorskip("modelopt.torch.quantization")
         from tokenizers import Tokenizer
         from tokenizers.models import WordLevel
         from transformers import AutoConfig, AutoTokenizer, PreTrainedTokenizerFast
@@ -216,22 +226,13 @@ class TestPreservedExportDtype:
             params_dtype=torch.bfloat16,
         )
         model.pg_collection = SimpleNamespace(pp=SimpleNamespace(size=lambda: 1, rank=lambda: 0))
-        mtq.quantize(
-            model.linear,
-            {
-                "quant_cfg": [
-                    {"quantizer_name": "*", "enable": False},
-                    {
-                        "quantizer_name": "*weight_quantizer",
-                        "cfg": {"num_bits": "iq2_xxs", "backend": "ggml"},
-                        "enable": True,
-                    },
-                ],
-                "algorithm": "max",
-            },
-            forward_loop=lambda linear: linear(torch.ones(1, 256, dtype=torch.bfloat16)),
-        )
-        mtq.fold_weight(model.linear)
+        # Already-folded values: export must not run the reference's FP8/FP4 codecs again.
+        with torch.no_grad():
+            model.linear.weight.copy_(
+                torch.tensor([0.0, 0.25, -0.5, 1.0], dtype=torch.bfloat16)
+                .repeat(128)
+                .reshape(2, 256)
+            )
         v3 = family == "v3-fp8"
         names = {
             "linear.weight": "layers.0.ffn.experts.0.w2.weight",
@@ -293,7 +294,9 @@ class TestPreservedExportDtype:
             def mapping_registry(self):
                 return MegatronMappingRegistry()
 
-            def build_conversion_tasks(self, hf_pretrained, models, weight_dtype=None):
+            def build_conversion_tasks(
+                self, hf_pretrained, models, weight_dtype=None, *, preserve_parameter_dtype=False
+            ):
                 self.hf_pretrained = hf_pretrained
                 self.hf_config = hf_pretrained.config
                 group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
@@ -314,15 +317,25 @@ class TestPreservedExportDtype:
                             megatron_module=model,
                             param_weight=tensor,
                             weight_dtype=weight_dtype,
+                            preserve_parameter_dtype=preserve_parameter_dtype,
                         )
                     )
                 return tasks
+
+        original_import = __import__
+
+        def without_modelopt(name, *args, **kwargs):
+            if name == "modelopt" or name.startswith("modelopt."):
+                raise ModuleNotFoundError("No module named 'modelopt'", name="modelopt")
+            return original_import(name, *args, **kwargs)
 
         bridge = PlainBridge()
         bridge.hf_config = auto.hf_pretrained.config
         bridge._cached_param_objects_adapter = []
         monkeypatch.setattr(conversion, "unwrap_model", lambda models: models)
         with (
+            # Exercise plain Bridge export in a hermetic environment without ModelOpt.
+            patch("builtins.__import__", side_effect=without_modelopt),
             patch.object(
                 AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=bridge
             ),
@@ -370,3 +383,22 @@ class TestPreservedExportDtype:
         )
         assert not (output / "quantizer_state.pth").exists()
         assert not (output / "quant_recipe.yaml").exists()
+
+
+def test_preserved_dtype_skips_kimi_expert_requantization(monkeypatch):
+    # This codec-only case needs no optional KDA execution kernel.
+    from megatron.bridge.models.kimi.kimi_k3.kimi_k3_bridge import KimiK3Bridge
+
+    name = "language_model.model.layers.0.mlp.experts.0.down_proj.weight"
+    weight = torch.full((2, 32), 0.25, dtype=torch.bfloat16)
+    source = {f"{name}_packed": torch.zeros((2, 16), dtype=torch.uint8)}
+    task = WeightConversionTask(
+        param_name="w", global_param_name="w", mapping=None, preserve_parameter_dtype=True
+    )
+
+    def fail_requantize(*args, **kwargs):
+        raise AssertionError("preserved weights must not be requantized")
+
+    monkeypatch.setattr(quantization_utils, "quantize_mxfp4_e2m1_like_scale", fail_requantize)
+    result = KimiK3Bridge().maybe_modify_converted_hf_weight(task, {name: weight}, source)
+    assert result[name] is weight and set(result) == {name}

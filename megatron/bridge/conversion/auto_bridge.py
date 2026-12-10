@@ -25,7 +25,6 @@ import logging
 import os
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import replace
 from functools import cached_property, partial
 from pathlib import Path
 from typing import (
@@ -67,6 +66,7 @@ from megatron.bridge.conversion.model_bridge import (
     suppress_hf_passthrough,
 )
 from megatron.bridge.conversion.model_builder import build_distributed_models
+from megatron.bridge.conversion.modelopt_utils import _raise_distributed_errors, _world_group
 from megatron.bridge.conversion.utils import get_causal_lm_class_name_via_auto_map
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM, _ConfigOnlyPretrainedShim
 from megatron.bridge.hf_pretrained.masked_lm import PreTrainedMaskedLM
@@ -1197,20 +1197,15 @@ class AutoBridge(Generic[MegatronModelT]):
         """
         if preserve_parameter_dtype and weight_dtype is not None:
             raise ValueError("preserve_parameter_dtype and weight_dtype are mutually exclusive")
-        if preserve_parameter_dtype:
-            from megatron.bridge.conversion.modelopt_utils import (
-                _raise_distributed_errors,
-                _world_group,
+        error = None
+        model_bridge = None
+        try:
+            model_bridge = self._save_hf_artifacts(
+                path, source_path, model=model, preserve_parameter_dtype=preserve_parameter_dtype
             )
-
-            error = None
-            try:
-                model_bridge = self._save_hf_artifacts(path, source_path, copy_config=True)
-            except Exception as exception:
-                error = f"{type(exception).__name__}: {exception}"
-            _raise_distributed_errors(error, _world_group(), "Floating HF artifact export failed")
-        else:
-            model_bridge = self._save_hf_artifacts(path, source_path)
+        except Exception as exception:
+            error = f"{type(exception).__name__}: {exception}"
+        _raise_distributed_errors(error, _world_group(), "HF artifact export failed")
 
         self.save_hf_weights(
             model,
@@ -1220,7 +1215,7 @@ class AutoBridge(Generic[MegatronModelT]):
             distributed_save=distributed_save,
             save_every_n_ranks=save_every_n_ranks,
             weight_dtype=weight_dtype,
-            **({"preserve_parameter_dtype": True} if preserve_parameter_dtype else {}),
+            preserve_parameter_dtype=preserve_parameter_dtype,
         )
         error = None
         try:
@@ -1231,14 +1226,9 @@ class AutoBridge(Generic[MegatronModelT]):
                     )
                     if weight_postprocessor is not None:
                         weight_postprocessor(model_bridge, Path(path))
-                if preserve_parameter_dtype:
-                    self._save_floating_hf_config(path, model)
         except Exception as exception:
-            if not preserve_parameter_dtype:
-                raise
             error = f"{type(exception).__name__}: {exception}"
-        if preserve_parameter_dtype:
-            _raise_distributed_errors(error, _world_group(), "Floating HF config export failed")
+        _raise_distributed_errors(error, _world_group(), "HF export post-processing failed")
 
     def save_hf_pretrained_modelopt(
         self,
@@ -1282,8 +1272,6 @@ class AutoBridge(Generic[MegatronModelT]):
         # quantizer sidecars.
         from megatron.bridge.conversion.modelopt_utils import (
             _checkpoint_export_plan,
-            _raise_distributed_errors,
-            _world_group,
             check_exportable_quantizers,
             check_fused_sibling_scales,
             save_safetensors_shards,
@@ -1361,7 +1349,8 @@ class AutoBridge(Generic[MegatronModelT]):
         path: str | Path,
         source_path: Optional[Union[str, Path]],
         *,
-        copy_config: bool = False,
+        model: list[MegatronModelT] | None = None,
+        preserve_parameter_dtype: bool = False,
     ) -> Any:
         """Check the bridge supports HF export and save the config and tokenizer artifacts on rank 0.
 
@@ -1389,6 +1378,16 @@ class AutoBridge(Generic[MegatronModelT]):
         is_config_only = isinstance(self.hf_pretrained, PretrainedConfig)
 
         def _save_artifacts():
+            config = copy.deepcopy(
+                self.hf_pretrained if is_config_only else self.hf_pretrained.config
+            )
+            if preserve_parameter_dtype:
+                if model_bridge is None:
+                    raise NotImplementedError("Dtype-preserving export requires a model bridge")
+                native = self._get_model_instance(model)
+                model_bridge.prepare_plain_hf_export_config(
+                    config, getattr(getattr(native, "config", None), "params_dtype", None)
+                )
             if is_config_only:
                 artifact_source_path = self.hf_model_id or source_path
                 if artifact_source_path is not None:
@@ -1421,9 +1420,7 @@ class AutoBridge(Generic[MegatronModelT]):
                         artifact_source = artifact_cls.from_pretrained(
                             artifact_source_path, **artifact_kwargs
                         )
-                    artifact_source.config = (
-                        copy.deepcopy(self.hf_pretrained) if copy_config else self.hf_pretrained
-                    )
+                    artifact_source.config = config
                     additional_files = (
                         getattr(model_bridge_instance, "ADDITIONAL_FILE_PATTERNS", None) or None
                     )
@@ -1435,7 +1432,7 @@ class AutoBridge(Generic[MegatronModelT]):
 
                     # A bridge built directly from a config has no reference artifacts to preserve.
                     Path(path).mkdir(parents=True, exist_ok=True)
-                    config_dict = self.hf_pretrained.to_dict()
+                    config_dict = config.to_dict()
                     if not self.trust_remote_code:
                         config_dict.pop("auto_map", None)
                     with open(Path(path) / "config.json", "w") as _f:
@@ -1446,11 +1443,8 @@ class AutoBridge(Generic[MegatronModelT]):
                 additional_files = (
                     getattr(self._model_bridge, "ADDITIONAL_FILE_PATTERNS", None) or None
                 )
-                artifact_source = (
-                    copy.copy(self.hf_pretrained) if copy_config else self.hf_pretrained
-                )
-                if copy_config:
-                    artifact_source.config = copy.deepcopy(self.hf_pretrained.config)
+                artifact_source = copy.copy(self.hf_pretrained)
+                artifact_source.config = config
                 artifact_source.save_artifacts(
                     path, original_source_path=source_path, additional_files=additional_files
                 )
@@ -1466,35 +1460,12 @@ class AutoBridge(Generic[MegatronModelT]):
             _save_artifacts()
         return model_bridge
 
-    def _dtype_preserving_export_tasks(
-        self, model: list[MegatronModelT]
-    ) -> list[WeightConversionTask]:
-        """Disable source-codec restoration on every task without casting its outputs."""
-        bridge = self._model_bridge
-        unwrapped_model = model_bridge.unwrap_model(model)
-        bridge.hf_pretrained = self.hf_pretrained
-        bridge.hf_config = getattr(self.hf_pretrained, "config", self.hf_pretrained)
-        validator = getattr(bridge, "validate_hf_export", None)
-        if validator is not None:
-            validator(unwrapped_model)
-        tasks = bridge.build_conversion_tasks(self.hf_pretrained, unwrapped_model)
-        return [replace(task, preserve_parameter_dtype=True) for task in tasks]
-
     def _preserved_source_scale_keys(self) -> set[str] | None:
-        """Qualify encoding companions from source headers before conversion collectives."""
+        """Qualify encoding companions before conversion collectives."""
         result: list[Any] = [None, None]
         if not dist.is_initialized() or dist.get_rank() == 0:
             try:
-                source = getattr(getattr(self.hf_pretrained, "state", None), "source", None)
-                if isinstance(source, SafeTensorsStateSource):
-                    config = getattr(self.hf_pretrained, "config", self.hf_pretrained)
-                    config = config.to_dict()
-                    scopes = (config, config.get("text_config") or config)
-                    packed = any(
-                        str(scope.get("expert_dtype", "")).lower().startswith(("fp4", "mxfp4"))
-                        for scope in scopes
-                    )
-                    result[0] = source.encoded_scale_keys(packed_weights=packed)
+                result[0] = self._model_bridge.hf_source_encoding_scale_keys(self.hf_pretrained)
             except Exception as exception:
                 result[1] = f"{type(exception).__name__}: {exception}"
         if dist.is_initialized():
@@ -1502,42 +1473,6 @@ class AutoBridge(Generic[MegatronModelT]):
         if result[1] is not None:
             raise ValueError(f"Cannot preserve HF parameter dtypes: {result[1]}")
         return result[0]
-
-    def _save_floating_hf_config(self, path: str | Path, model: list[MegatronModelT]) -> None:
-        """Normalize only the saved config; retain the original reference for strict export."""
-        config_path = Path(path) / "config.json"
-        config = json.loads(config_path.read_text())
-        native = self._get_model_instance(model)
-        native_dtype = getattr(getattr(native, "config", None), "params_dtype", None)
-        floating = {
-            "torch.bfloat16": "bfloat16",
-            "bf16": "bfloat16",
-            "bfloat16": "bfloat16",
-            "torch.float16": "float16",
-            "fp16": "float16",
-            "float16": "float16",
-            "torch.float32": "float32",
-            "fp32": "float32",
-            "float32": "float32",
-            "torch.float64": "float64",
-            "float64": "float64",
-        }
-        for scope in (config, config.get("text_config") or config):
-            scope.pop("quantization_config", None)
-            default = floating.get(str(scope.get("dtype") or scope.get("torch_dtype")))
-            default = default or floating.get(str(native_dtype))
-            if default is None:
-                raise ValueError("A dtype-preserving HF export needs a floating default dtype")
-            for name in ("dtype", "torch_dtype", "expert_dtype"):
-                if name in scope and str(scope[name]) not in floating:
-                    scope[name] = (
-                        {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}.get(
-                            default, default
-                        )
-                        if name == "expert_dtype"
-                        else default
-                    )
-        config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
 
     def save_hf_weights(
         self,
@@ -1603,27 +1538,30 @@ class AutoBridge(Generic[MegatronModelT]):
         ignored_source_keys = (
             self._preserved_source_scale_keys() if preserve_parameter_dtype else None
         )
-        conversion_tasks = (
-            self._dtype_preserving_export_tasks(model) if preserve_parameter_dtype else None
-        )
         generator = bridge.stream_weights_megatron_to_hf(
             model,
             self.hf_pretrained,
             cpu=True,
             show_progress=show_progress,
             weight_dtype=weight_dtype,
-            **({"conversion_tasks": conversion_tasks} if preserve_parameter_dtype else {}),
+            preserve_parameter_dtype=preserve_parameter_dtype,
         )
         model_instance = self._get_model_instance(model)
         quant_tensors = None
         quantizer_recipe = None
         # Import lazily so Bridge conversion modules can load before ModelOpt
         # registers its Megatron-Bridge plugin hooks.
-        from modelopt.torch.quantization.utils import is_quantized
+        try:
+            from modelopt.torch.quantization.utils import is_quantized
+        except ModuleNotFoundError as error:
+            if error.name != "modelopt":
+                raise
+            quantized = False
+        else:
+            quantized = any(is_quantized(chunk) for chunk in model)
 
         # Building the recipe is collective, so decide on every rank from all chunks: a pipeline
         # stage can hold no quantizers (e.g. only the embedding).
-        quantized = any(is_quantized(chunk) for chunk in model)
         if is_distributed:
             per_rank = [None] * dist.get_world_size()
             dist.all_gather_object(per_rank, quantized)
@@ -1717,11 +1655,7 @@ class AutoBridge(Generic[MegatronModelT]):
                     save_every_n_ranks=save_every_n_ranks,
                     ignored_source_key_prefixes=ignored_source_key_prefixes,
                     ignored_source_key_suffixes=ignored_source_key_suffixes or None,
-                    **(
-                        {"ignored_source_keys": ignored_source_keys}
-                        if preserve_parameter_dtype
-                        else {}
-                    ),
+                    ignored_source_keys=ignored_source_keys,
                     export_if_missing_from_source=export_if_missing_from_source,
                 )
             else:

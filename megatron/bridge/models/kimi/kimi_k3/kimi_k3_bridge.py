@@ -436,7 +436,7 @@ class KimiK3Bridge(MegatronModelBridge):
                 result[name] = torch.cat((weight, weight.new_zeros(padding_size)))
                 continue
 
-            if task.weight_dtype is not None or task.preserve_parameter_dtype:
+            if task.skip_requantize:
                 result[name] = weight
                 continue
 
@@ -459,6 +459,7 @@ class KimiK3Bridge(MegatronModelBridge):
         megatron_model,
         weight_dtype=None,
         *,
+        preserve_parameter_dtype: bool = False,
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
     ) -> list[WeightConversionTask]:
@@ -501,6 +502,7 @@ class KimiK3Bridge(MegatronModelBridge):
                 hf_pretrained,
                 megatron_model,
                 weight_dtype=weight_dtype,
+                preserve_parameter_dtype=preserve_parameter_dtype,
                 **({"exclude_module_types": exclude_module_types} if exclude_module_types else {}),
                 **(
                     {"exclude_param_patterns": exclude_param_patterns}
@@ -522,6 +524,8 @@ class KimiK3Bridge(MegatronModelBridge):
         weight_dtype: torch.dtype | None = None,
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
+        *,
+        preserve_parameter_dtype: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
         """Export the language model and preserve unchanged multimodal weights."""
         yield from super().stream_weights_megatron_to_hf(
@@ -533,6 +537,7 @@ class KimiK3Bridge(MegatronModelBridge):
             weight_dtype=weight_dtype,
             with_megatron_names=with_megatron_names,
             current_pp_stage_only=current_pp_stage_only,
+            preserve_parameter_dtype=preserve_parameter_dtype,
         )
         if not self._should_emit_hf_passthrough(
             megatron_model, current_pp_stage_only=current_pp_stage_only

@@ -20,6 +20,7 @@
 import json
 from dataclasses import fields
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -570,6 +571,24 @@ def test_plain_export_skips_expert_scales():
         assert name.endswith(suffixes), name
     for name in (expert, "model.llm.layers.0.mlp.gate.bias", "model.llm.attn_res.output_query"):
         assert not name.endswith(suffixes), name
+
+
+def test_preserved_dtype_skips_grouped_expert_requantization():
+    name = "model.llm.layers.0.mlp.experts.w2_weight"
+    weight = torch.full((2, 16), 0.25, dtype=torch.bfloat16)
+    task = WeightConversionTask(
+        param_name="decoder.layers.0.mlp.experts.local_experts.0.linear_fc2.weight",
+        global_param_name="w",
+        mapping=SimpleNamespace(ep_size=1),
+        preserve_parameter_dtype=True,
+    )
+    # Missing scale payloads would fail if the source codec were consulted.
+    source = dict.fromkeys(companion_keys(name, "nvfp4"))
+    result = Inkling2Bridge()._accumulate_grouped_export(
+        task, {name: weight}, SimpleNamespace(num_moe_experts=1), {}, source
+    )
+    assert set(result) == {name} and result[name].dtype == weight.dtype
+    torch.testing.assert_close(result[name], weight.unsqueeze(0), rtol=0, atol=0)
 
 
 def test_plain_export_keeps_the_float32_tensors_in_float32(monkeypatch):

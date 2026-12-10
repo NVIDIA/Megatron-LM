@@ -504,6 +504,7 @@ class Inkling2Bridge(MegatronModelBridge):
         megatron_model: list[torch.nn.Module],
         weight_dtype: torch.dtype | None = None,
         *,
+        preserve_parameter_dtype: bool = False,
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
     ) -> list[WeightConversionTask]:
@@ -526,6 +527,7 @@ class Inkling2Bridge(MegatronModelBridge):
             hf_pretrained,
             megatron_model,
             weight_dtype,
+            preserve_parameter_dtype=preserve_parameter_dtype,
             exclude_module_types=exclude_module_types,
             exclude_param_patterns=exclude_param_patterns,
         )
@@ -588,7 +590,7 @@ class Inkling2Bridge(MegatronModelBridge):
             hf_state_dict,
             grouped_sources,
         )
-        if merged is None or task.weight_dtype is not None or task.preserve_parameter_dtype:
+        if merged is None or task.skip_requantize:
             return merged
         keys = set(hf_state_dict.keys())
         result: dict[str, torch.Tensor] = {}
