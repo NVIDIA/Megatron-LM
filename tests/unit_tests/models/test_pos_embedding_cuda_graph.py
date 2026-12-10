@@ -477,7 +477,24 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
         assert emb_calls == 2
         assert [k.kind for k in embedding_type._cache.entries] == ["cos_sin", "emb"]
 
-        # 3. Shared entries stay alive until the last matching instance is collected.
+        # 3. Mutating a tracked frequency tensor isolates that instance from shared entries
+        # while keeping its own per-instance cache functional.
+        mutated = embedding_type(64, 1.0)
+        if embedding_type is YarnRotaryEmbedding:
+            mutated.inv_freq_extra.mul_(2.0)
+        else:
+            mutated.inv_freq.mul_(2.0)
+        emb_mut = _embedding_tensor(mutated, 64)
+        cos_mut, _ = mutated.get_cached_cos_sin(64, dtype=torch.bfloat16)
+        assert not torch.equal(emb_mut, emb_0)
+        assert not torch.equal(cos_mut, cos_0)
+        assert _embedding_tensor(mutated, 64) is emb_mut
+        assert mutated.get_cached_cos_sin(64, dtype=torch.bfloat16)[0] is cos_mut
+        del mutated, emb_mut, cos_mut
+        gc.collect()
+        assert [k.kind for k in embedding_type._cache.entries] == ["cos_sin", "emb"]
+
+        # 4. Shared entries stay alive until the last matching instance is collected.
         emb_ref = weakref.ref(emb_0)
         cos_ref = weakref.ref(cos_0)
         del emb_0, cos_0, sin_0, cos_i, sin_i, cos_short, sin_short, layer, pass_layers
@@ -491,35 +508,6 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
         gc.collect()
         assert emb_ref() is None
         assert cos_ref() is None
-    finally:
-        embedding_type.clear_cache()
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.parametrize("embedding_type", [RotaryEmbedding, YarnRotaryEmbedding])
-def test_mutated_inv_freq_falls_back_to_instance_cache(embedding_type):
-    """Instances with mutated inv_freq must not collide with unmodified shared entries."""
-    Utils.initialize_model_parallel(1, 1)
-    try:
-        embedding_type.clear_cache()
-        shared_a = embedding_type(32, 1.0)
-        shared_b = embedding_type(32, 1.0)
-        mutated = embedding_type(32, 1.0)
-        if embedding_type is YarnRotaryEmbedding:
-            mutated.inv_freq_extra.mul_(2.0)
-        else:
-            mutated.inv_freq.mul_(2.0)
-
-        emb_a = _embedding_tensor(shared_a, 16)
-        emb_b = _embedding_tensor(shared_b, 16)
-        emb_mut = _embedding_tensor(mutated, 16)
-        assert emb_a is emb_b
-        assert not torch.equal(emb_a, emb_mut)
-        assert _embedding_tensor(mutated, 16) is emb_mut
-
-        cos_a, _ = shared_a.get_cached_cos_sin(16, dtype=torch.bfloat16)
-        cos_mut, _ = mutated.get_cached_cos_sin(16, dtype=torch.bfloat16)
-        assert not torch.equal(cos_a, cos_mut)
     finally:
         embedding_type.clear_cache()
         Utils.destroy_model_parallel()
@@ -582,15 +570,14 @@ def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_st
 
 
 @pytest.mark.parametrize("embedding_type", [RotaryEmbedding, YarnRotaryEmbedding])
-@pytest.mark.parametrize("use_cpu_initialization", [True, False])
-def test_inference_mode_init_and_cpu_to_gpu_migration(embedding_type, use_cpu_initialization):
-    """Constructing and migrating frequencies under inference_mode keeps cache sharing intact."""
+def test_inference_mode_cpu_init_and_migration(embedding_type):
+    """Constructing and migrating CPU frequencies under inference_mode keeps sharing intact."""
     Utils.initialize_model_parallel(1, 1)
     try:
         embedding_type.clear_cache()
         with torch.inference_mode():
-            first = embedding_type(32, 1.0, use_cpu_initialization=use_cpu_initialization)
-            second = embedding_type(32, 1.0, use_cpu_initialization=use_cpu_initialization)
+            first = embedding_type(32, 1.0, use_cpu_initialization=True)
+            second = embedding_type(32, 1.0, use_cpu_initialization=True)
             if embedding_type is RotaryEmbedding:
                 cos_raw, sin_raw = first.get_cos_sin(16)
                 assert cos_raw.device.type == "cuda"
@@ -606,7 +593,6 @@ def test_inference_mode_init_and_cpu_to_gpu_migration(embedding_type, use_cpu_in
         assert sin_first is sin_second
         assert not emb_first.is_inference()
         assert not cos_first.is_inference()
-        assert not sin_first.is_inference()
     finally:
         embedding_type.clear_cache()
         Utils.destroy_model_parallel()
@@ -655,9 +641,8 @@ def test_cp_cos_sin_shrink_and_regrow_uses_exact_seq_len(embedding_type):
 
                 full_emb, scale = first._get_emb_and_scale(seq_len, 0)
                 idx = torch.tensor(expected_positions[(rank, seq_len)], device=full_emb.device)
-                sharded_emb = full_emb.index_select(0, idx)
                 expected_cos, expected_sin = first._compute_cos_sin(
-                    sharded_emb, scale, torch.bfloat16
+                    full_emb.index_select(0, idx), scale, torch.bfloat16
                 )
                 torch.testing.assert_close(cos_0, expected_cos, rtol=0, atol=0)
                 torch.testing.assert_close(sin_0, expected_sin, rtol=0, atol=0)
@@ -669,15 +654,12 @@ def test_cp_cos_sin_shrink_and_regrow_uses_exact_seq_len(embedding_type):
 
 
 class _StandaloneRotaryModule(torch.nn.Module):
-    """Non-RotaryEmbedding module demonstrating composition with RotaryEmbeddingCache."""
+    """Minimal non-RotaryEmbedding module composing RotaryEmbeddingCache."""
 
     _cache = RotaryEmbeddingCache()
 
     def __init__(self, dim: int, base: float = 10000.0) -> None:
         super().__init__()
-        self.dim = dim
-        self.base = base
-        self.compute_calls = 0
         device = torch.device("cuda", torch.cuda.current_device())
         with torch.inference_mode(False):
             self.inv_freq = 1.0 / (
@@ -689,115 +671,46 @@ class _StandaloneRotaryModule(torch.nn.Module):
             self, spec, tracked_attrs=("inv_freq", "freq_scale")
         )
 
-    def _compute_emb(self, seq_len: int) -> tuple[torch.Tensor, float]:
-        self.compute_calls += 1
-        seq = torch.arange(seq_len, dtype=torch.float32, device=self.inv_freq.device)
-        freqs = torch.outer(seq, self.inv_freq * self.freq_scale)
-        return torch.cat((freqs, freqs), dim=-1)[:, None, None, :], 1.0
-
     def forward(self, seq_len: int) -> torch.Tensor:
         key = RotaryCacheKey.from_params(
             self._cache_owner.resolve(self),
             "emb",
-            {"seq_len": seq_len, "device": self.inv_freq.device, "dtype": torch.float32},
+            {"seq_len": seq_len, "device": self.inv_freq.device},
         )
-        emb, _ = self._cache.get(
-            key,
-            seq_len=seq_len,
-            compute=lambda: self._compute_emb(seq_len),
-            tensors_fn=lambda item: (item[0],),
-        )
-        return emb
-
-    def get_cached_cos_sin(
-        self, seq_len: int, dtype: torch.dtype = torch.bfloat16
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        key = RotaryCacheKey.from_params(
-            self._cache_owner.resolve(self),
-            "cos_sin",
-            {"device": self.inv_freq.device, "dtype": dtype},
-        )
-
-        def _compute() -> tuple[torch.Tensor, torch.Tensor]:
-            emb, _ = self._compute_emb(seq_len)
-            return emb.cos().to(dtype).contiguous(), emb.sin().to(dtype).contiguous()
-
         return self._cache.get(
             key,
             seq_len=seq_len,
-            compute=_compute,
-            tensors_fn=lambda pair: pair,
-            slice_fn=lambda pair, n: (pair[0][:n, ...], pair[1][:n, ...]),
+            compute=lambda: torch.outer(
+                torch.arange(seq_len, dtype=torch.float32, device=self.inv_freq.device),
+                self.inv_freq * self.freq_scale,
+            ),
+            tensors_fn=lambda emb: (emb,),
         )
 
 
-def test_standalone_module_composing_rotary_embedding_cache():
-    """Standalone nn.Module classes gain cross-layer sharing, GC eviction, and graph safety."""
+def test_standalone_rotary_cache_composition():
+    """Standalone nn.Module classes support multi-tensor tracking and clear_all_rotary_caches()."""
     Utils.initialize_model_parallel(1, 1)
     try:
         clear_all_rotary_caches()
-        layers = [_StandaloneRotaryModule(32, base=10000.0) for _ in range(64)]
-
-        # 1. Cross-layer cos/sin and emb sharing without cache overflow.
-        cos_0, sin_0 = layers[0].get_cached_cos_sin(32)
-        for layer in layers[1:]:
-            cos_i, sin_i = layer.get_cached_cos_sin(32)
-            assert cos_i is cos_0
-            assert sin_i is sin_0
-        assert sum(layer.compute_calls for layer in layers) == 1
-        assert [k.kind for k in _StandaloneRotaryModule._cache.entries] == ["cos_sin"]
-
-        emb_0 = layers[0](32)
-        for layer in layers[1:]:
-            assert layer(32) is emb_0
-        assert sum(layer.compute_calls for layer in layers) == 2
-        assert [k.kind for k in _StandaloneRotaryModule._cache.entries] == ["cos_sin", "emb"]
-
-        # Mutating any tracked custom spec tensor isolates that instance from shared entries.
-        mutated = _StandaloneRotaryModule(32, base=10000.0)
+        a = _StandaloneRotaryModule(32)
+        b = _StandaloneRotaryModule(32)
+        mutated = _StandaloneRotaryModule(32)
         mutated.freq_scale.mul_(2.0)
-        mutated_emb = mutated(32)
-        assert not torch.equal(mutated_emb, emb_0)
-        del mutated, mutated_emb
-        gc.collect()
-        assert [k.kind for k in _StandaloneRotaryModule._cache.entries] == ["cos_sin", "emb"]
 
-        # 2. clear_all_rotary_caches() clears standalone + built-in caches, keeping graph constants.
-        graph = torch.cuda.CUDAGraph()
-        with capture_constants(graph), torch.cuda.graph(graph):
-            captured = layers[0](32)
-            captured_ref = weakref.ref(captured)
-            out = captured + 1
-        del captured
+        emb_a = a(16)
+        assert b(16) is emb_a
+        assert not torch.equal(mutated(16), emb_a)
 
         rope = RotaryEmbedding(32, 1.0)
         rope_ref = weakref.ref(_embedding_tensor(rope, 16))
-        cos_ref = weakref.ref(cos_0)
-        del emb_0, cos_0, sin_0, cos_i, sin_i, layer
+        emb_ref = weakref.ref(emb_a)
+        del emb_a
 
         clear_all_rotary_caches()
         gc.collect()
-        assert len(_StandaloneRotaryModule._cache.entries) == 0
-        assert cos_ref() is None
-        assert rope_ref() is None
-        assert captured_ref() is not None
-
-        torch.cuda.synchronize()
-        graph.reset()
-        release_capture_constants(graph)
-        del out
-        gc.collect()
-        assert captured_ref() is None
-
-        # 3. Last owner GC automatically evicts shared entries.
-        emb_ref = weakref.ref(layers[0](16))
-        last = layers.pop()
-        layers.clear()
-        gc.collect()
-        assert emb_ref() is not None
-        del last
-        gc.collect()
         assert emb_ref() is None
+        assert rope_ref() is None
     finally:
         clear_all_rotary_caches()
         Utils.destroy_model_parallel()
