@@ -1391,6 +1391,22 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_dsv4_packed_cp.py; see the separate packed deterministic dispatch entry.",
     ),
     KernelEntry(
+        name="engram_embedding",
+        sources=("megatron/core/models/engram/distributed_embedding.py",),
+        tests=(
+            K + "test_engram_kernels.py",
+            "tests/unit_tests/models/engram/test_engram_numerics.py",
+            "tests/unit_tests/models/engram/test_ownership_and_optimizer.py",
+            "tests/unit_tests/models/engram/test_distributed_lookup.py",
+        ),
+        kind="torch-op",
+        notes="EP row owners sum gradients for repeated token IDs. The kernel tests replay both "
+        "a local lookup and a two-rank lookup bit-exactly under GPU stream contention. "
+        "The numerical test compares outputs and gradients with an independent reference."
+        " The ownership checks verify exact repeated-row sums."
+        " The multi-rank checks compare owner gradients and an Adam step with a full table.",
+    ),
+    KernelEntry(
         name="dsa_dispatch",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
         tests=(K + "test_fused_triton_kernels.py", R + 'test_indexer_replay.py'),
