@@ -785,3 +785,160 @@ def test_evict_lru_preserves_invariant_under_random_chains():
         assert retained == set(block_ids) - expected_evicted
         assert len(retained) == n - k_evict
         _assert_prefix_invariant(a)
+
+
+def _full_heap_leaf_peel(state, num_blocks_needed):
+    """The previous `find_lru_evictable`: one heap over every cached leaf, built on
+    each call. Kept here as the reference the bounded peel must match exactly."""
+    import heapq as _heapq
+
+    cached_mask = (state.block_ref_counts == 0) & (state.block_hashes != -1)
+    cached_block_ids = torch.nonzero(cached_mask, as_tuple=True)[0]
+    num_cached = cached_block_ids.numel()
+    if num_cached < num_blocks_needed:
+        return None
+    if num_blocks_needed <= 0:
+        return cached_block_ids[:0]
+    ts = state.block_timestamps[cached_block_ids].tolist()
+    bid = cached_block_ids.tolist()
+    parent_global = state.block_parent_id[cached_block_ids].tolist()
+    child_count = state.block_child_count[cached_block_ids].tolist()
+    global_to_local = {bid[i]: i for i in range(num_cached)}
+    parent_local = [global_to_local.get(p, -1) for p in parent_global]
+    heap = [(ts[i], bid[i], i) for i in range(num_cached) if child_count[i] == 0]
+    _heapq.heapify(heap)
+    evicted_local = []
+    while heap and len(evicted_local) < num_blocks_needed:
+        _, _, i = _heapq.heappop(heap)
+        evicted_local.append(i)
+        p = parent_local[i]
+        if p >= 0:
+            child_count[p] -= 1
+            if child_count[p] == 0:
+                _heapq.heappush(heap, (ts[p], bid[p], p))
+    assert len(evicted_local) == num_blocks_needed
+    return cached_block_ids[torch.tensor(evicted_local, dtype=torch.int64)]
+
+
+def test_find_lru_evictable_matches_full_heap_peel_exactly():
+    """The bounded peel returns the same victims, in the same order, as one heap
+    over every cached leaf: random forests with heavy timestamp ties (a request's
+    blocks share one clock value), pinned interior blocks, several roots and
+    unregistered blocks, for every eviction count."""
+    gen = torch.Generator().manual_seed(1)
+    for _ in range(200):
+        n = int(torch.randint(2, 40, (1,), generator=gen))
+        pool_size = n + int(torch.randint(1, 8, (1,), generator=gen))
+        a = _lru_allocator(pool_size=pool_size)
+        state = a.pc_state
+        hashes = [1000 + k for k in range(n)]
+        parents = [
+            (
+                0
+                if k == 0 or int(torch.randint(0, 3, (1,), generator=gen)) == 0
+                else hashes[int(torch.randint(0, k, (1,), generator=gen))]
+            )
+            for k in range(n)
+        ]
+        # Few distinct clock values -> many (timestamp) ties, broken by block id.
+        timestamps = torch.randint(0, 4, (n,), generator=gen).tolist()
+        block_ids = torch.randperm(pool_size, generator=gen)[:n].tolist()
+        _seed_cached_chain(a, block_ids, hashes, parents, timestamps)
+        # Pin some blocks (in use by a running request) together with their ancestors,
+        # as a request holding a block holds its whole prefix: they are no longer
+        # candidates, and a pinned parent makes its cached children peel roots.
+        parent_index = {k: hashes.index(p) for k, p in enumerate(parents) if p != 0}
+        for k in range(n):
+            if torch.rand(1, generator=gen) < 0.15:
+                while True:
+                    state.block_ref_counts[block_ids[k]] = 1
+                    if k not in parent_index:
+                        break
+                    k = parent_index[k]
+        num_cached = int(state.get_evictable_block_count())
+        for k in range(0, num_cached + 2):
+            expected = _full_heap_leaf_peel(state, k)
+            actual = state.find_lru_evictable(k)
+            if expected is None:
+                assert actual is None
+            else:
+                assert actual.tolist() == expected.tolist(), (k, block_ids, parents, timestamps)
+
+
+def test_lru_workload_matches_full_heap_peel_hits_and_ref_counts():
+    """A multi-turn prefix-cache workload on a full pool behaves identically with
+    the bounded peel and with the previous full-heap peel: the same prefix hits
+    and misses, admissions, ref counts, registered hashes, parent chains and free
+    pool after every operation."""
+
+    def make():
+        return _lru_allocator(pool_size=48, paused_limit=1)
+
+    new, ref = make(), make()
+    ref.pc_state.find_lru_evictable = lambda k: _full_heap_leaf_peel(ref.pc_state, k)
+    gen = torch.Generator().manual_seed(7)
+    sessions = [[] for _ in range(6)]  # per-session chain of block hashes
+    next_hash = [1]
+    active = []  # (session index, block ids in new, block ids in ref)
+    stats = {"hits": 0, "misses": 0, "rejected": 0, "evictions": 0}
+
+    def admit(a, chain):
+        kv_map = a.registry.kv_hash_to_block_id
+        matched = []
+        for h in chain:
+            if h not in kv_map:
+                break
+            matched.append(kv_map[h])
+        a.retain_memory_blocks(matched)
+        needed = len(chain) - len(matched)
+        if not a.is_memory_available(needed):
+            a.release_memory_blocks(torch.tensor(matched, dtype=torch.int32))
+            return len(matched), None
+        new_blocks = a.allocate_memory_blocks(needed)
+        new_blocks = [] if new_blocks is None else new_blocks.tolist()
+        new_hashes = chain[len(matched) :]
+        parents = [chain[i - 1] if i > 0 else 0 for i in range(len(matched), len(chain))]
+        a.register_kv_block_hashes(new_blocks, new_hashes, parents)
+        return len(matched), matched + new_blocks
+
+    def assert_same():
+        for name in ("block_ref_counts", "block_hashes", "block_timestamps", "block_child_count"):
+            assert torch.equal(getattr(new.pc_state, name), getattr(ref.pc_state, name)), name
+        assert new.registry.kv_hash_to_block_id == ref.registry.kv_hash_to_block_id
+        assert new.pool_avail == ref.pool_avail
+        assert torch.equal(new.block_bag[: new.pool_avail], ref.block_bag[: ref.pool_avail])
+
+    for step in range(600):
+        new.context.prefix_cache_lru_clock = ref.context.prefix_cache_lru_clock = step + 1
+        if active and (len(active) >= 3 or int(torch.randint(0, 2, (1,), generator=gen))):
+            s, blocks_new, blocks_ref = active.pop(
+                int(torch.randint(0, len(active), (1,), generator=gen))
+            )
+            new.release_memory_blocks(torch.tensor(blocks_new, dtype=torch.int32))
+            ref.release_memory_blocks(torch.tensor(blocks_ref, dtype=torch.int32))
+        else:
+            s = int(torch.randint(0, len(sessions), (1,), generator=gen))
+            if int(torch.randint(0, 8, (1,), generator=gen)) == 0:
+                sessions[s] = []  # a new conversation in this slot
+            # Every session shares a 2-block system prefix, then grows by 1-5 blocks per turn.
+            chain = [0x5EED1, 0x5EED2] + sessions[s]
+            for _ in range(int(torch.randint(1, 6, (1,), generator=gen))):
+                chain.append(next_hash[0] * 7919 + s)
+                next_hash[0] += 1
+            free_before = new.pool_avail
+            hit_new, blocks_new = admit(new, chain)
+            hit_ref, blocks_ref = admit(ref, chain)
+            assert hit_new == hit_ref
+            assert (blocks_new is None) == (blocks_ref is None)
+            stats["hits"] += hit_new
+            stats["misses"] += len(chain) - hit_new
+            if blocks_new is None:
+                stats["rejected"] += 1
+            else:
+                stats["evictions"] += int(len(chain) - hit_new > free_before)
+                sessions[s] = chain[2:]
+                active.append((s, blocks_new, blocks_ref))
+        assert_same()
+        _assert_prefix_invariant(new)
+    # The workload must actually exercise prefix hits and eviction on a full pool.
+    assert stats["hits"] > 100 and stats["evictions"] > 50, stats
