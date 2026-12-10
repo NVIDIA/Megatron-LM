@@ -545,6 +545,11 @@ On SM10x GPUs, BF16 and MXFP8 experts support the activation `(L * tanh(relu(x) 
 `activation_func_tanh_clamp_scale=L`, `gated_linear_unit=False`,
 and `add_bias_linear=False`.
 
+For clamped MXFP8 experts, `--inference-flashinfer-backend trtllm` (default) selects the
+routed kernel. Use `cutlass` to select CUTLASS, or `auto` to allow model-specific
+selection with TRT-LLM as the fallback. Each worker prepares one expert layout for all
+steps. In disaggregated serving, set the option independently on each pool.
+
 The routed MXFP8 kernel requires FlashInfer 0.7.7 for `gemm1_clamp_limit` support. This path does not support
 `inference_flashinfer_mxfp8_token_capacity` or `batch_invariant_mode`.
 

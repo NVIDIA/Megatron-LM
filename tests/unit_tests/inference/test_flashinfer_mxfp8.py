@@ -336,6 +336,10 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
         ),
         ({"inference_flashinfer_mxfp8_token_capacity": 1024}, "unclamped routed backend"),
         ({"batch_invariant_mode": True}, "does not support batch_invariant_mode"),
+        (
+            {"inference_flashinfer_backend": "cutlass", "activation_func_tanh_clamp_scale": None},
+            "requires inference-optimized FlashInfer MXFP8",
+        ),
         ({"add_bias_linear": True}, "requires add_bias_linear=False"),
         ({"activation_func_tanh_clamp_scale": float("nan")}, "finite clamp scale"),
         ({"activation_func_tanh_clamp_scale": float("inf")}, "finite clamp scale"),
@@ -363,6 +367,7 @@ def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion(mxfp8):
     module._activation_clamp_scale = 16.0
     module._flashinfer_clamp_limit = None
     module._uses_mxfp8_weights = mxfp8
+    module.config = SimpleNamespace(inference_flashinfer_backend="trtllm")
     module.num_local_experts = 2
     module.bfloat16()
     InferenceGroupedMLP._build_flashinfer_clamp_limit(module, torch.device("cpu"))

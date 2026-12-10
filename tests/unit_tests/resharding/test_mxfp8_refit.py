@@ -308,6 +308,8 @@ class TestMXFP8ReshardTransform:
         grouped_mlp = Namespace()
         grouped_mlp.num_local_experts = num_local_experts
         grouped_mlp.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.FLASHINFER
+        grouped_mlp.config = Namespace()
+        grouped_mlp.config.inference_flashinfer_backend = "trtllm"
         grouped_mlp._activation_clamp_scale = clamp_scale
         grouped_mlp._concatenated_weights_built = False
         buffers = {}

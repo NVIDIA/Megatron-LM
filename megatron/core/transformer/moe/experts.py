@@ -108,7 +108,9 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
     attach_routed_mxfp8_writeback,
     flashinfer_cutlass_mxfp8_moe,
     flashinfer_routed_mxfp8_moe,
+    prepare_cutlass_mxfp8_weights,
     prepare_routed_mxfp8_weights,
+    require_flashinfer_cutlass_mxfp8,
     require_flashinfer_routed_mxfp8,
 )
 from megatron.core.inference.moe.flashinfer_nvfp4 import (
@@ -1497,8 +1499,11 @@ class InferenceGroupedMLP(TEGroupedMLP):
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
             and self._activation_clamp_scale is not None
         ):
+            routed = (
+                self._uses_mxfp8_weights and self.config.inference_flashinfer_backend != "cutlass"
+            )
             self._flashinfer_clamp_limit = torch.full(
-                (self.num_local_experts if self._uses_mxfp8_weights else 1,),
+                (self.num_local_experts if routed else 1,),
                 self._activation_clamp_scale,
                 dtype=torch.float32,
                 device=device,
@@ -1618,21 +1623,35 @@ class InferenceGroupedMLP(TEGroupedMLP):
     def _build_concatenated_mxfp8_weights(self):
         """Build contiguous expert stacks after checkpoint loading.
 
-        Torch and vLLM rebind each per-expert MXFP8Tensor to its stacked view.
-        FlashInfer routed derives a shuffled Major-K stack and makes
+        Torch, vLLM and FlashInfer CUTLASS rebind each per-expert MXFP8Tensor to
+        its stacked view. FlashInfer routed derives a shuffled Major-K stack and makes
         the canonical tensors write through to it, releasing their storage.
         """
 
         use_flashinfer = (
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
         )
+        use_flashinfer_cutlass = (
+            use_flashinfer and self.config.inference_flashinfer_backend == "cutlass"
+        )
         backend = resolve_mxfp8_backend(self.inference_grouped_gemm_backend)
-        if use_flashinfer:
+        if use_flashinfer_cutlass:
+            require_flashinfer_cutlass_mxfp8()
+        elif use_flashinfer:
             require_flashinfer_routed_mxfp8()
         for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
             linear = getattr(self, linear_name)
             stacked_weight = self._stack_mxfp8_linear_weight(linear_name, backend)
-            if use_flashinfer:
+            if use_flashinfer_cutlass:
+                concatenated_weight = prepare_cutlass_mxfp8_weights(stacked_weight)
+                logger.info(
+                    "Prepared FlashInfer CUTLASS MXFP8 %s weights: experts=%d shape=(%d, %d)",
+                    linear_name,
+                    self.num_local_experts,
+                    concatenated_weight.logical_rows,
+                    concatenated_weight.logical_cols,
+                )
+            elif use_flashinfer:
                 concatenated_weight = prepare_routed_mxfp8_weights(stacked_weight)
                 logger.info(
                     "Prepared FlashInfer routed MXFP8 %s weights: experts=%d "
@@ -1652,8 +1671,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
             setattr(self, buf_name, concatenated_weight)
 
             # Preserve the wrappers referenced by refit plans; only redirect their
-            # storage; FlashInfer's writeback views were installed above.
-            if not use_flashinfer:
+            # storage. CUTLASS's packed-int32 scales view these same canonical bytes.
+            if not use_flashinfer or use_flashinfer_cutlass:
                 for i in range(self.num_local_experts):
                     w = getattr(linear, f'weight{i}')
                     if isinstance(w, MXFP8Tensor):
