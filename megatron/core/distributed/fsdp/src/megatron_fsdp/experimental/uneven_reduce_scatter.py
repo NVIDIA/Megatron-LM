@@ -23,12 +23,7 @@ from .symm_mem_utils import has_full_lsa_coverage, view_offset
 
 
 def _pull_from_peers(handle, src: torch.Tensor, out: torch.Tensor, start: int) -> None:
-    """Sum ``src[start:start + out.numel()]`` over every peer into ``out`` by copying.
-
-    Copy engines read each peer's partial over NVLink into a ``world_size x numel``
-    temporary, then the rows are summed locally, in fp32 for 16-bit dtypes, and rounded once.
-    Needs only each peer's buffer mapping; the result repeats bit for bit.
-    """
+    """Sum ``src[start:start + out.numel()]`` over every peer into ``out`` by copying."""
     numel = out.numel()
     if not numel:
         return
@@ -38,8 +33,7 @@ def _pull_from_peers(handle, src: torch.Tensor, out: torch.Tensor, start: int) -
     parts = src.new_empty((handle.world_size, numel))
     for peer in range(handle.world_size):
         parts[peer].copy_(handle.get_buffer(peer, (numel,), src.dtype, offset))
-    acc_dtype = torch.float32 if out.dtype in (torch.float16, torch.bfloat16) else out.dtype
-    out.copy_(parts.sum(dim=0, dtype=acc_dtype))
+    out.copy_(parts.sum(dim=0))
 
 
 def _multimem_from_peers(handle, src: torch.Tensor, out: torch.Tensor, start: int) -> None:
