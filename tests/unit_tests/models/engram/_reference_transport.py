@@ -45,6 +45,7 @@ class ReferenceEngramTransport:
         self.size = get_pg_size(group)
         # Constructor options of the device transport (unique_id, workspace_bytes, ...).
         self.options = options
+        self.has_gin = False
         self.prepared = self.initialized = False
         self.closed = None
         self.barriers = 0
@@ -85,6 +86,7 @@ class ReferenceEngramTransport:
         assert not remote_only, "the reference transport has no LSA/GIN split"
         _check_device_splits(plan)
         self.exchanges += 1
+        self.last_exchange_row_bytes = source.shape[1] * source.element_size()
         result = source.new_empty((sum(plan.recv_splits), *source.shape[1:]))
         dist.all_to_all_single(
             result,
@@ -98,13 +100,18 @@ class ReferenceEngramTransport:
         output.copy_(result)
         return output
 
-    def lookup(self, key, tables, requests, plan, metadata):
+    def lookup(self, key, tables, requests, plan, metadata, *, owner_requests=None):
         """Send the requests to their owners and return the rows as uint8, in request order."""
         del key
         self.lookups.append(
-            SimpleNamespace(requests=requests.clone(), plan=plan, metadata=metadata.clone())
+            SimpleNamespace(
+                requests=requests.clone(),
+                plan=plan,
+                metadata=metadata.clone(),
+                owner_requests=owner_requests,
+            )
         )
-        received = self.exchange(requests, plan)
+        received = self.exchange(requests, plan, output=owner_requests)
         rows = tables[0].new_empty((received.shape[0], tables[0].shape[1]))
         for table, weight in enumerate(tables):
             mask = received[:, 0] == table

@@ -7,7 +7,7 @@ import warnings
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import torch
 
@@ -784,6 +784,18 @@ class PipelineTokenPrefetchIterator:
             raise RuntimeError("Engram pipeline token prefetch queue is exhausted.")
         return self._pipeline_tokens.popleft()
 
+    def cuda_graph_batches(self, num_microbatches: int) -> Iterator[dict]:
+        """Expose each stage's prefetched tokens to the full-iteration static input loader."""
+        for _ in range(num_microbatches):
+            # Only dataset-owning stages have another batch to read. Intermediate stages
+            # and TP peers still need the token row received by the pre-schedule broadcast.
+            batch = (
+                next(self) if self._prefetched_batches or self._data_iterator is not None else {}
+            )
+            if self._token_spec is None:
+                batch = {**batch, "tokens": self.pop_pipeline_tokens()}
+            yield batch
+
 
 def prepare_tokens_for_pipeline(
     data_iterator,
@@ -792,7 +804,9 @@ def prepare_tokens_for_pipeline(
     sequence_length: int,
     pp_group,
     tp_group,
-) -> PipelineTokenPrefetchIterator:
+    *,
+    full_iteration: bool = False,
+) -> Iterator | list[Iterator]:
     """Distribute every Engram microbatch's tokens before pipeline scheduling starts.
 
     A blocking PP collective inside ``forward_step`` deadlocks a non-interleaved pipeline:
@@ -801,7 +815,8 @@ def prepare_tokens_for_pipeline(
     first PP stage, the TP source prefetches all microbatches and broadcasts one stacked token
     tensor to its TP peers; each TP coordinate then broadcasts to the matching PP group. Data
     availability is broadcast first so an exhausted iterator fails on every rank instead of
-    hanging the peers inside the token broadcast.
+    hanging the peers inside the token broadcast. Full-iteration graphs read ordinary batch
+    dictionaries, so include each stage's distributed token row in its static graph inputs.
     """
     # Under VPP the scheduler hands each model chunk its own iterator and indexes the list
     # itself before calling forward_step, so every chunk ends up with its own wrapper and no
@@ -823,7 +838,12 @@ def prepare_tokens_for_pipeline(
             )
             for index, chunk_iterator in enumerate(chunk_iterators)
         ]
-        return wrappers if is_virtual else wrappers[0]
+        iterators = (
+            [wrapper.cuda_graph_batches(num_microbatches) for wrapper in wrappers]
+            if full_iteration
+            else wrappers
+        )
+        return iterators if is_virtual else iterators[0]
 
     padded_shape = (micro_batch_size, sequence_length)
     pp_rank = get_pg_rank(pp_group)

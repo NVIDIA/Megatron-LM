@@ -19,15 +19,16 @@ One lookup runs on every rank of the row group, on the current stream, in the sa
     unique, inverse = unique(table * max(table_sizes) + hash_ids)    # host sync 1
     owner, local row = closed form over the module's table_row_base / table_row_remainder
     requests[U, 2] = (table, local row) grouped by owner; send[N, T] = counts per (owner, table)
-    row for peer p = send[p] ++ [changed, error] ++ (offset, stride) of each local table
+    row to peer p = send[p] ++ [change and backward-route flags, error] ++ table offsets/strides
     rows = transport.exchange(one row per peer)                       # every lookup, every rank
     copy send and the received counts and flags to the host once     # host sync 2
     an error flag on any rank raises on every rank; a change flag re-registers on every rank
     metadata[T, N, 2] = received (offset, stride); rebuilt on the device every lookup
     payload = transport.lookup(requests)   # barrier, LSA reads, GIN request/row exchange, barrier
 
-Backward sums the gradients of duplicate positions in FP32, sends (table, row, gradient)
-packets to the owners through one exchange and adds them, row-sparse, into ``main_grad``. The
+Backward sums duplicate gradients in FP32. Each GIN owner reuses the row IDs received during
+training forward and receives gradients alone. An LSA-only group sends (table, row, gradient)
+together. Both paths exchange once and accumulate the touched rows into ``main_grad``. The
 table receives a zero-copy placeholder gradient with ``grad_added_to_main_grad`` set, so the
 DDP hook releases it unread. Without ``main_grad``, or under ``create_graph``, the owner builds
 a dense table gradient instead and clears the flag, so the hook adds it.
@@ -237,7 +238,7 @@ def _module_call(embedding: EPShardedMultiTableEmbedding) -> Callable[[Tensor], 
 
 
 def select_engram_lookup(
-    engram_config, row_group
+    engram_config, row_group, *, full_iteration=False
 ) -> Callable[[EPShardedMultiTableEmbedding], Callable[[Tensor], Tensor]]:
     """Choose the table lookup once, before the Engram tables are allocated.
 
@@ -247,11 +248,24 @@ def select_engram_lookup(
     fails before any parameter exists. A single-rank row group owns every row and needs no
     communication, so it keeps the module's local lookup with either backend.
     """
+    graph = full_iteration or getattr(engram_config, "cuda_graph_lookup", False)
+    if graph and get_pg_size(row_group) == 1:
+        from .graph_lookup import local_graph_lookup
+
+        return local_graph_lookup
     if _communication_backend(engram_config) == "nccl":
+        if graph:
+            from .nccl_graph_lookup import NcclGraphEngramLookup
+
+            return NcclGraphEngramLookup
         return _module_call
     require_symmetric_transport()
     if get_pg_size(row_group) == 1:
         return _module_call
+    if graph:
+        from .graph_lookup import GraphEngramLookup
+
+        return GraphEngramLookup
     return SymmetricEngramLookup
 
 
@@ -311,22 +325,31 @@ class LookupCounts(NamedTuple):
     # Row ranks that reported a storage change or a failure to describe their tables.
     changed_ranks: tuple
     error_ranks: tuple
+    # Every rank requested a cached backward route in the count exchange.
+    retain_owner_requests: bool
 
 
 def exchange_lookup_counts(
-    transport, send_counts: Tensor, *, changed: bool, error: bool, layout: tuple
+    transport,
+    send_counts: Tensor,
+    *,
+    changed: bool,
+    error: bool,
+    layout: tuple,
+    retain_owner_requests: bool = False,
 ) -> LookupCounts:
     """Exchange one count row with every peer of the row group and copy it to the host once.
 
     The row this rank sends to peer ``p`` holds the requests it sends ``p`` per table
-    (``send_counts[p]``), its change and error flags, and the (offset, stride) of each of its
-    tables; ``3 T + 2`` int64 words. The flags make window registration a collective decision
-    without a host collective, and the offsets become the lookup kernel's metadata.
+    (``send_counts[p]``), its change, route-retention and error flags, and the
+    (offset, stride) of each of its tables; ``3 T + 2`` int64 words. The flags make
+    window registration a collective decision without a host collective, and the offsets
+    become the lookup kernel's metadata.
     """
     size, num_tables = send_counts.shape
     row = send_counts.new_empty((size, 3 * num_tables + 2))
     row[:, :num_tables].copy_(send_counts)
-    row[:, num_tables].fill_(int(changed))
+    row[:, num_tables].fill_(int(changed) | (int(retain_owner_requests) << 1))
     row[:, num_tables + 1].fill_(int(error))
     row[:, num_tables + 2 :].copy_(
         _layout_tensor(tuple(layout), send_counts.device).expand(size, 2 * num_tables)
@@ -345,12 +368,18 @@ def exchange_lookup_counts(
     metadata = (
         received[:, num_tables + 2 :].reshape(size, num_tables, 2).transpose(0, 1).contiguous()
     )
+    flags = host[:, 2 * num_tables]
+    retain = False
+    if getattr(transport, "has_gin", False):
+        retain = bool((flags & 2).all())
+        flags = flags & 1
     return LookupCounts(
         plan,
         tuple(host_recv.sum(dim=0).tolist()),
         metadata,
-        tuple(host[:, 2 * num_tables].nonzero().flatten().tolist()),
+        tuple(flags.nonzero().flatten().tolist()),
         tuple(host[:, 2 * num_tables + 1].nonzero().flatten().tolist()),
+        retain,
     )
 
 
@@ -363,7 +392,9 @@ class EngramRowGroupError(RuntimeError):
     """
 
 
-def prepare_table_windows(transport, key, tables: Sequence[Tensor], send_counts: Tensor):
+def prepare_table_windows(
+    transport, key, tables: Sequence[Tensor], send_counts: Tensor, *, retain_owner_requests=False
+):
     """Run the count exchange of one lookup and keep every rank's table windows current.
 
     Describes this rank's table storage, exchanges the count rows, raises on every rank when
@@ -375,7 +406,12 @@ def prepare_table_windows(transport, key, tables: Sequence[Tensor], send_counts:
     """
     changed, error, layout = transport.describe_tables(key, tables)
     counts = exchange_lookup_counts(
-        transport, send_counts, changed=changed, error=error is not None, layout=layout
+        transport,
+        send_counts,
+        changed=changed,
+        error=error is not None,
+        layout=layout,
+        retain_owner_requests=retain_owner_requests,
     )
     if counts.error_ranks:
         if error is not None:
@@ -438,7 +474,7 @@ class EngramLookupTicket:
 
     transport: object
     # [U, 2] int64 (table, owner-local row) grouped by owner, as sent to the owners.
-    requests: Tensor
+    requests: Optional[Tensor]
     plan: EngramExchangePlan
     # Requests this rank serves per table.
     table_counts: tuple
@@ -446,6 +482,8 @@ class EngramLookupTicket:
     shape: tuple
     # The row writer the lookup bound at construction (see select_row_accumulation).
     accumulate_rows: Optional[Callable[[Tensor, Tensor, Tensor, Tensor], bool]] = None
+    # Complete owner-local route from the forward request exchange in a GIN group.
+    owner_requests: Optional[Tensor] = None
 
 
 def _accumulate_embedding_rows(target, rows, gradients, accumulate_rows=None):
@@ -509,15 +547,22 @@ def deliver_row_gradients(
 ) -> list:
     """Send unique-row gradients to their owners and apply them; one exchange per backward.
 
-    A packet row holds the 16-byte (table, row) request followed by its FP32 gradient. Owners
+    When forward already delivered the owner route, only gradients travel. Within one LSA
+    domain, forward directly reads the tables, so backward packets include (table, row). Owners
     sort the received rows by table (stably, so the requester order is kept) and add them into
     ``main_grad`` with the sorted-segment Triton writer, returning a placeholder; otherwise
     they return a dense gradient in the table dtype. Tables that need no gradient get ``None``.
     """
-    packet = torch.cat((ticket.requests.view(torch.uint8), unique_grad.view(torch.uint8)), dim=1)
-    received = ticket.transport.exchange(packet, ticket.plan)
-    requests = received[:, :16].contiguous().view(torch.int64)
-    gradients = received[:, 16:].contiguous().view(unique_grad.dtype)
+    requests = ticket.owner_requests
+    if requests is None:
+        packet = torch.cat(
+            (ticket.requests.view(torch.uint8), unique_grad.view(torch.uint8)), dim=1
+        )
+        received = ticket.transport.exchange(packet, ticket.plan)
+        requests = received[:, :16].contiguous().view(torch.int64)
+        gradients = received[:, 16:].contiguous().view(unique_grad.dtype)
+    else:
+        gradients = ticket.transport.exchange(unique_grad, ticket.plan)
     rows = requests[:, 1]
     if len(weights) > 1:
         table_order = torch.argsort(requests[:, 0], stable=True)
@@ -582,7 +627,7 @@ class _SymmetricEngramLookup(torch.autograd.Function):
             grad = grad_output.reshape(-1, width)
             dtype = torch.float64 if grad.dtype == torch.float64 else torch.float32
             unique_grad = torch.zeros(
-                (ticket.requests.shape[0], width), device=grad.device, dtype=dtype
+                (sum(ticket.plan.send_splits), width), device=grad.device, dtype=dtype
             )
             _accumulate_embedding_rows(unique_grad, mapping, grad, ticket.accumulate_rows)
             gradients = deliver_row_gradients(ticket, unique_grad, ctx.weights, needs_grad)
@@ -656,14 +701,36 @@ class SymmetricEngramLookup:
         message = "engram.lookup.count-exchange"
         nvtx_range_push(message)
         try:
-            counts = prepare_table_windows(transport, embedding, weights, send_counts)
+            counts = prepare_table_windows(
+                transport,
+                embedding,
+                weights,
+                send_counts,
+                retain_owner_requests=(
+                    transport.has_gin
+                    and torch.is_grad_enabled()
+                    and any(w.requires_grad for w in weights)
+                ),
+            )
         finally:
             nvtx_range_pop(message)
 
         message = "engram.lookup.rows"
         nvtx_range_push(message)
         try:
-            payload = transport.lookup(embedding, weights, requests, counts.plan, counts.metadata)
+            owner_requests = (
+                requests.new_empty((sum(counts.plan.recv_splits), 2))
+                if counts.retain_owner_requests
+                else None
+            )
+            payload = transport.lookup(
+                embedding,
+                weights,
+                requests,
+                counts.plan,
+                counts.metadata,
+                owner_requests=owner_requests,
+            )
         finally:
             nvtx_range_pop(message)
 
@@ -671,11 +738,12 @@ class SymmetricEngramLookup:
         inverse_order[order] = torch.arange(order.numel(), device=order.device)
         ticket = EngramLookupTicket(
             transport,
-            requests,
+            requests if owner_requests is None else None,
             counts.plan,
             counts.table_counts,
             tuple(hash_ids.shape),
             self.accumulate_rows,
+            owner_requests,
         )
         return _SymmetricEngramLookup.apply(
             ticket, payload.view(weights[0].dtype), inverse_order[inverse], *weights

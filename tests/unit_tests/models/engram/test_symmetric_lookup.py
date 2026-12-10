@@ -142,8 +142,9 @@ def _expected_grads(full, ids, grad, embedding):
     return result
 
 
-def _empty_ranks_case(rank):
+def _empty_ranks_case(rank, retain_owner_requests):
     embedding, full, transport, lookup = _build(dist.group.WORLD)
+    transport.has_gin = retain_owner_requests
     assert embedding.tables[1].local_num_embeddings == (1 if rank < 2 else 0)
     for step in range(3):
         # Rank 0 requests nothing in the middle step; ranks 2 and 3 never own table 1 rows.
@@ -152,7 +153,11 @@ def _empty_ranks_case(rank):
         assert output.shape == (*ids.shape, DIM)
         assert torch.equal(output, _expected_rows(full, ids))
         grad = _upstream_grad(ids)
+        assert (transport.lookups[-1].owner_requests is not None) == retain_owner_requests
         output.backward(grad)
+        assert transport.last_exchange_row_bytes == DIM * grad.element_size() + (
+            0 if retain_owner_requests else 16
+        )
         for module, expected in zip(embedding.tables, _expected_grads(full, ids, grad, embedding)):
             assert torch.equal(module.weight.grad, expected)
             module.weight.grad = None
@@ -160,9 +165,16 @@ def _empty_ranks_case(rank):
     # gradient exchange, on every rank, including the empty requester.
     assert transport.exchanges == 3 * 4
 
+    # Even when only some ranks record autograd, every rank makes the same decision
+    # about sending local requests. No backward is scheduled for this mixed-mode pass.
+    with torch.set_grad_enabled(rank != 0):
+        assert torch.equal(lookup(ids), _expected_rows(full, ids))
+    assert transport.lookups[-1].owner_requests is None
 
-def test_cpu_empty_requester_and_empty_owners(tmp_path):
-    _spawn(tmp_path, _empty_ranks_case)
+
+@pytest.mark.parametrize("retain_owner_requests", [False, True])
+def test_cpu_empty_requester_and_empty_owners(tmp_path, retain_owner_requests):
+    _spawn(tmp_path, _empty_ranks_case, retain_owner_requests)
 
 
 def _duplicates_case(rank):
@@ -1423,3 +1435,127 @@ def test_unregisterable_storage_fails_at_startup_on_every_rank(monkeypatch, stor
         assert symmetric_lookup._TRANSPORTS == {} and not symmetric_lookup._INITIALIZED
     finally:
         symmetric_lookup.close_engram_transports()
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+def test_cuda_graph_replays_changed_routes_and_gradients(monkeypatch):
+    """Capture duplicates on one owner, then replay skewed and mixed routes and update weights."""
+    _symmetric_or_skip()
+    group, rank, size = dist.group.WORLD, dist.get_rank(), dist.get_world_size()
+    sizes, width = (31, max(1, size - 1), 59), 7
+    embedding = _cuda_embedding(group, torch.float32, dim=width, table_sizes=sizes)
+    weights = [table.weight for table in embedding.tables]
+    _attach_main_grad(weights)
+    graph_config = SimpleNamespace(communication_backend="symmetric", cuda_graph_lookup=True)
+    lookup = symmetric_lookup.select_engram_lookup(graph_config, group)(embedding)
+    transport, ok = None, False
+    try:
+        transport = _start_transport(monkeypatch, [embedding], group)
+        # Ranks may have different token counts. Each rank retains a fixed local shape.
+        ids = torch.zeros((17 + rank, 2, len(sizes)), device="cuda", dtype=torch.long)
+        upstream = torch.empty((*ids.shape, width), device="cuda").fill_(1.0)
+        initial = [weight.detach().clone() for weight in weights]
+
+        def train():
+            for weight in weights:
+                weight.main_grad.zero_()
+            result = lookup(ids)
+            result.backward(upstream)
+            with torch.no_grad():
+                for weight in weights:
+                    weight.grad = None  # mirrors DDP's release of the placeholder
+                    weight.add_(weight.main_grad, alpha=-0.125)
+            return result
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            train()
+            train()
+        torch.cuda.current_stream().wait_stream(stream)
+        # Binding changes on a single rank must fail the next eager warmup on every rank,
+        # before a remote reader can use the old window.
+        original = weights[0].data
+        if rank == 0:
+            weights[0].data = original.clone()
+        with pytest.raises(RuntimeError, match=r"table storage changed on row ranks \[0\]"):
+            lookup(ids)
+        weights[0].data = original
+        # Restore reference weights before capture. Updates in the graph must be visible to
+        # all row requesters on subsequent replays.
+        with torch.no_grad():
+            for weight, value in zip(weights, initial):
+                weight.copy_(value)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            actual = train()
+        full = []
+        for table_index, n in enumerate(sizes):
+            rows = torch.arange(n, device="cuda")[:, None]
+            cols = torch.arange(width, device="cuda")
+            full.append(((rows * 7 + cols + 1000 * table_index) % 251 - 125).float() / 8)
+        positions = torch.arange(ids[..., 0].numel(), device="cuda").reshape(ids.shape[:-1])
+        for step in range(4):
+            for table_index, n in enumerate(sizes):
+                if step == 0:
+                    ids[..., table_index].zero_()
+                elif step == 1:
+                    ids[..., table_index].fill_(n - 1)
+                else:
+                    ids[..., table_index].copy_((positions * (table_index + 1) + rank + step) % n)
+            upstream.copy_(
+                (torch.arange(upstream.numel(), device="cuda").reshape_as(upstream) % 7 - step) / 8
+            )
+            graph.replay()
+            expected = torch.stack([values[ids[..., i]] for i, values in enumerate(full)], dim=-2)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            for i, (table, values) in enumerate(zip(embedding.tables, full)):
+                grad = torch.zeros_like(values)
+                grad.index_add_(0, ids[..., i].reshape(-1), upstream[..., i, :].reshape(-1, width))
+                dist.all_reduce(grad, group=group)
+                owned = slice(table.row_start, table.row_end)
+                torch.testing.assert_close(table.weight.main_grad, grad[owned], rtol=0, atol=0)
+                values.add_(grad, alpha=-0.125)
+                torch.testing.assert_close(table.weight, values[owned], rtol=0, atol=0)
+        if transport.has_gin:
+            # The replies fit the registered workspace. Counts, requests and gradients use
+            # ordinary graph buffers and exercise staged GIN in the same graph.
+            paths = {signature[-2:] for signature in transport.exchange_kernels}
+            assert (True, True) in paths and (False, False) in paths
+        del graph
+        ok = True
+    finally:
+        _close(transport, ok)
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 31])
+def test_graph_route_matches_deduplicated_requests(tokens):
+    """Check every packed request, inverse entry and peer count against balanced shards."""
+    from megatron.core.models.engram.graph_lookup import fixed_route
+
+    sizes = (17, 2, 11)
+    embedding = SimpleNamespace(
+        ep_size=4,
+        table_sizes=sizes,
+        tables=sizes,
+        table_row_base=torch.tensor([n // 4 for n in sizes]),
+        table_row_remainder=torch.tensor([n % 4 for n in sizes]),
+    )
+    ids = torch.stack([(torch.arange(tokens) * (i + 1)) % n for i, n in enumerate(sizes)], dim=1)
+    requests, owners, mapping, order, counts = fixed_route(embedding, ids)
+    expected = []
+    for row_ids in ids.tolist():
+        for i, row in enumerate(row_ids):
+            for peer in range(4):
+                start, end = get_contiguous_row_range(sizes[i], peer, 4)
+                if start <= row < end:
+                    expected.append((peer, i, row - start))
+                    break
+    n = int(counts.sum())
+    assert n == len(set(expected))
+    sent = list(zip(owners[:n].tolist(), *requests[:n].T.tolist()))
+    assert sent == sorted(set(expected))
+    assert [sent[i] for i in mapping.tolist()] == expected
+    assert torch.equal(order, torch.argsort(mapping, stable=True))
+    assert counts.tolist() == [sum(row[0] == i for row in sent) for i in range(4)]

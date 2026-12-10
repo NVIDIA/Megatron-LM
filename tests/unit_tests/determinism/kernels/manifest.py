@@ -1423,8 +1423,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         " The sharded layouts are also compared through DDP and the distributed optimizer.",
     ),
     KernelEntry(
+        name="engram_nccl_graph_lookup",
+        sources=("megatron/core/models/engram/nccl_graph_lookup.py",),
+        tests=("tests/unit_tests/models/engram/test_nccl_graph_lookup.py",),
+        kind="torch-op",
+        notes="Fixed-size NCCL exchanges and sorted FP32 duplicate-row accumulation replay "
+        "changing requests and compare owner gradients and optimizer updates to unsharded tables.",
+    ),
+    KernelEntry(
         name="engram_symmetric_lookup",
         sources=(
+            "megatron/core/models/engram/graph_lookup.py",
             "megatron/core/models/engram/symmetric_lookup.py",
             "megatron/core/ops/engram.py",
             "megatron/core/ops/engram_row_accumulation.py",
@@ -1438,7 +1447,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes=(
             "Sorted-segment FP32 Triton row accumulation without atomics; integer bincount "
             "counts; the CuTe/NCCL exchange and lookup only copy bytes; replayed bit-exactly "
-            "under contention."
+            "under contention. Alternating slots retain peer credits across exchanges; the "
+            "GIN backward reuses the forward owner row order. Fixed-capacity CUDA Graph replay "
+            "checks changing owner routes, repeated-row gradients and in-place weight updates."
         ),
     ),
     KernelEntry(
