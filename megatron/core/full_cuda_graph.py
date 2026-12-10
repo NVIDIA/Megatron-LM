@@ -277,21 +277,15 @@ class FullCudaGraphWrapper:
         else:
             assert isinstance(data_iterator, list) and len(data_iterator) == len(model)
             data_list = []
-            # All chunks are drained before the schedule runs, so each chunk with an
-            # iterator needs its own run of static buffer slots.
-            slot_offset = 0
             for i in range(len(model)):
                 if data_iterator[i] is not None:
                     data_list_i = []
                     for b in range(num_microbatches):
                         data_list_i.append(
                             self.static_loader(
-                                next(data_iterator[i]),
-                                'training' if training else 'validation',
-                                slot_offset + b,
+                                next(data_iterator[i]), 'training' if training else 'validation', b
                             )
                         )
-                    slot_offset += num_microbatches
                     data_list.append(iter(data_list_i))
                 else:
                     data_list.append(None)

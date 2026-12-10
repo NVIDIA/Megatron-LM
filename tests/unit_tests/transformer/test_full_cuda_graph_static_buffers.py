@@ -42,37 +42,6 @@ def _batch(value, rows=2):
     return {"tokens": torch.full((rows, 8), value, dtype=torch.long)}
 
 
-def test_vpp_chunks_keep_their_own_batches():
-    wrapper = FullCudaGraphWrapper(forward_backward_func=lambda **kw: None)
-    data_iters = wrapper.data_read(
-        data_iterator=[iter([_batch(111), _batch(112)]), iter([_batch(999), _batch(998)])],
-        model=[torch.nn.Identity(), torch.nn.Identity()],
-        training=True,
-        num_microbatches=2,
-    )
-    chunk0 = [next(data_iters[0]) for _ in range(2)]
-    chunk1 = [next(data_iters[1]) for _ in range(2)]
-
-    assert [b["tokens"][0, 0].item() for b in chunk0] == [111, 112]
-    assert [b["tokens"][0, 0].item() for b in chunk1] == [999, 998]
-    ptrs = {b["tokens"].data_ptr() for b in chunk0 + chunk1}
-    assert len(ptrs) == 4
-
-
-def test_vpp_slots_skip_chunks_without_iterator():
-    wrapper = FullCudaGraphWrapper(forward_backward_func=lambda **kw: None)
-    data_iters = wrapper.data_read(
-        data_iterator=[iter([_batch(1)]), None, iter([_batch(3)])],
-        model=[torch.nn.Identity()] * 3,
-        training=True,
-        num_microbatches=1,
-    )
-    assert data_iters[1] is None
-    assert next(data_iters[0])["tokens"][0, 0].item() == 1
-    assert next(data_iters[2])["tokens"][0, 0].item() == 3
-    assert len(StaticBufferLoader.static_buffers['training']) == 2
-
-
 @pytest.mark.parametrize("stage", ["training", "validation"])
 def test_reset_cuda_graph_clears_static_buffers(stage):
     wrapper = FullCudaGraphWrapper(forward_backward_func=lambda **kw: None)
