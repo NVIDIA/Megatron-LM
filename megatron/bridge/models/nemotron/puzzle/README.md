@@ -29,7 +29,7 @@ or its deprecated alternatives: they are mutually exclusive with this config lis
 - Slurm with Pyxis/Enroot for [`run.sbatch`](run.sbatch), and a prepared Megatron
   **dev** container with the repository's training, Mamba, Transformer Engine,
   and HybridEP dependencies. Use an image built from
-  [`docker/Dockerfile.ci.dev`](../../../docker/Dockerfile.ci.dev) (`--target main`)
+  [`docker/Dockerfile.ci.dev`](../../../../../docker/Dockerfile.ci.dev) (`--target main`)
   for this checkout. The launcher uses `uv run --no-sync`; prepare dependencies
   before submitting, not once per training rank.
 - A shared checkout, GPT-2-tokenized Megatron indexed dataset (`.bin`/`.idx`),
@@ -59,12 +59,12 @@ export MERGE_FILE=/shared/data/merges.txt
 export OUTPUT_DIR=/shared/runs/puzzle
 
 sbatch --account=YOUR_ACCOUNT --partition=YOUR_GB200_PARTITION \
-    examples/hybrid/puzzle/run.sbatch
+    megatron/bridge/models/nemotron/puzzle/run.sbatch
 ```
 
 The job launches one [`launch.sh`](launch.sh) process per node and four Python
 workers per launcher. For a different scheduler/container integration, run
-`bash examples/hybrid/puzzle/launch.sh` once on each of the four nodes inside the
+`bash megatron/bridge/models/nemotron/puzzle/launch.sh` once on each of the four nodes inside the
 prepared container, setting `MASTER_ADDR`, `MASTER_PORT`, `NNODES=4`,
 `GPUS_PER_NODE=4`, and a distinct `NODE_RANK=0..3` as well as the paths above.
 
@@ -83,7 +83,7 @@ to step 40, keep the same paths and submit:
 
 ```bash
 sbatch --account=YOUR_ACCOUNT --partition=YOUR_GB200_PARTITION \
-    examples/hybrid/puzzle/run.sbatch --train-iters 40
+    megatron/bridge/models/nemotron/puzzle/run.sbatch --train-iters 40
 ```
 
 Additional arguments are forwarded to Megatron after the launch defaults.

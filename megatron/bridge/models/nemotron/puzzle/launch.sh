@@ -4,7 +4,7 @@
 # Run once per node, inside the prepared Megatron dev container.
 set -euo pipefail
 
-PUZZLE_REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
+PUZZLE_REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../../.." && pwd)
 cd "$PUZZLE_REPO_ROOT"
 export PYTHONPATH="$PUZZLE_REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -139,4 +139,4 @@ exec uv run --no-sync python -m torch.distributed.run \
     --node-rank "$NODE_RANK" \
     --master-addr "$MASTER_ADDR" \
     --master-port "$MASTER_PORT" \
-    examples/hybrid/puzzle/puzzle.py "${TRAINING_ARGS[@]}" "$@"
+    megatron/bridge/models/nemotron/puzzle/puzzle.py "${TRAINING_ARGS[@]}" "$@"

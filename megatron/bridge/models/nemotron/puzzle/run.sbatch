@@ -27,4 +27,4 @@ srun --ntasks="$NNODES" --ntasks-per-node=1 --kill-on-bad-exit=1 \
     --container-image="$CONTAINER_IMAGE" \
     --container-mounts="$CONTAINER_MOUNTS" \
     --container-workdir="$PWD" \
-    bash examples/hybrid/puzzle/launch.sh "$@"
+    bash megatron/bridge/models/nemotron/puzzle/launch.sh "$@"
