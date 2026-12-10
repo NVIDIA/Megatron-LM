@@ -53,6 +53,17 @@ Operationally, this path is tightly integrated into MCore training and inference
 - users select the mode through config flags only; there is no separate helper API to
   wire into a custom training loop or a separate need to handle static input buffers
 
+Training graphs are never replayed for `model.eval()` calls, because they would repeat
+training-only operations such as dropout and MoE router token-count accumulation. With
+`--cuda-graph-capture-eval`, training graph setup also captures one forward-only graph per
+training input signature for `model.eval()` with `torch.no_grad()`. Megatron training enables it
+automatically when validation runs during training (`--eval-interval` with `--eval-iters` > 0 or
+`--full-validation`) or when `--rl-training-cuda-graphs` is set. Without it, eval-mode calls run
+eagerly after graph setup. Validation graphs reuse the training graph pool's inactive activation
+storage and leave training replay order intact. Run validation between completed training steps,
+after all training backwards have finished. Validation requires a compatible input signature
+recorded during training. Incompatible inputs or enabled autograd raise an error.
+
 ### Usage
 
 ```bash

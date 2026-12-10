@@ -20,7 +20,7 @@ import os
 import sys
 from collections import defaultdict
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -151,6 +151,7 @@ from megatron.training.checkpointing import (
     checkpoint_exists,
     get_loaded_iteration,
     load_checkpoint,
+    maybe_load_dataloader_state,
     save_checkpoint,
     save_grads,
 )
@@ -262,6 +263,10 @@ stimer = StragglerDetector()
 _seqlen_stats_in_iteration: Optional[torch.Tensor] = None
 _seqlen_stats_active: bool = False
 _seqlen_stats_are_global: bool = False
+
+# Suspend packed-sequence stat recording during non-primary virtual chunks,
+# in-place replays, and evaluation.
+_seqlen_stats_recording_enabled: bool = True
 
 # Only report memory for first 3 checkpoint saves.
 num_checkpoints_memory_reported = 0
@@ -724,6 +729,10 @@ def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
             metric reports useful work only, not work on CP-alignment or
             end-of-sequence padding tokens.
 
+    ``train_step`` records each logical micro-batch once, on the primary virtual
+    pipeline chunk during the first forward/backward attempt. ``evaluate``
+    suspends recording so validation batches do not enter the training totals.
+
     Every rank in the same data-parallel group sees the same ``cu_seqlens`` (it is
     broadcast across TP/CP/PP). The per-micro-batch reduction stays on device --
     no ``.item()`` -- so this is a fused kernel launch with no host sync. The
@@ -731,24 +740,30 @@ def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
     the all-reduce; BSHD callers that never invoke this function leave the
     flag at ``False`` and pay zero collective cost.
     """
-    global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
+    if not _seqlen_stats_recording_enabled:
+        return
     if cu_seqlens is None or cu_seqlens.numel() < 2:
+        return
+    lengths = cu_seqlens.diff().to(dtype=torch.float64)
+    accumulate_seqlen_stats(torch.stack((lengths.sum(), lengths.square().sum())))
+
+
+def accumulate_seqlen_stats(stats):
+    """Add a microbatch's real token count and sum of squared document lengths."""
+    global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
+    if not _seqlen_stats_recording_enabled:
         return
     # Pin the accumulator to the current CUDA device when available so the
     # eventual all-reduce can use NCCL even if a caller passed a CPU tensor
     # (e.g. unit tests). Production always supplies a CUDA tensor.
     if _seqlen_stats_in_iteration is None:
         device = (
-            torch.device(f'cuda:{torch.cuda.current_device()}')
+            torch.device(f"cuda:{torch.cuda.current_device()}")
             if torch.cuda.is_available()
-            else cu_seqlens.device
+            else stats.device
         )
         _seqlen_stats_in_iteration = torch.zeros(2, dtype=torch.float64, device=device)
-    seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(
-        device=_seqlen_stats_in_iteration.device, dtype=torch.float64
-    )
-    _seqlen_stats_in_iteration[0] += seqlens.sum()
-    _seqlen_stats_in_iteration[1] += (seqlens * seqlens).sum()
+    _seqlen_stats_in_iteration += stats.to(_seqlen_stats_in_iteration)
     _seqlen_stats_active = True
     _seqlen_stats_are_global = False
 
@@ -785,12 +800,21 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
         fuse onto one device tensor and consume issues a single 2-element
         all-reduce.
 
-    Sync cost: exactly ONE all-reduce of a 2-element ``float64`` tensor and ONE
-    host sync (``tolist()``). Skipped entirely when the flag is ``False``.
+    Sync cost: at most ONE all-reduce of a 2-element ``float64`` tensor and ONE
+    host sync (``tolist()``). Skipped when the flag is ``False`` (BSHD), when
+    stats were already computed globally via ``set_seqlen_stats_in_iteration``,
+    or when the reduction group holds a single rank.
 
-    All ranks within one DP group accumulated identical values (``cu_seqlens`` is
-    replicated across TP/CP/PP); the world all-reduce therefore overcounts by a
-    factor of ``TP * CP * PP``, which we divide out.
+    Reduction scope: the SUM runs over the PURE data-parallel group, context
+    parallelism EXCLUDED (``get_data_parallel_group(with_context_parallel=False)``).
+    Every rank inside one DP group accumulated identical values (``cu_seqlens``
+    is replicated across TP/CP/PP), so a pure-DP sum visits each distinct
+    micro-batch exactly once and is the global-batch total directly -- no
+    divisor. CP must stay excluded: CP ranks split one sequence and share the
+    same ``cu_seqlens``, so folding them in would double-count. GTP-remat peers
+    stay INCLUDED (the getter's default) because they hold distinct
+    micro-batches, matching how ``_dp_world_size`` sizes the BSHD batch this sum
+    replaces.
     """
     global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
     if not _seqlen_stats_active:
@@ -798,18 +822,19 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
         # closed-form defaults.
         return None, None
     t = _seqlen_stats_in_iteration
-    if _seqlen_stats_are_global:
-        dedup = 1
-    elif torch.distributed.is_initialized() and mpu.model_parallel_is_initialized():
-        torch.distributed.all_reduce(t)
-        tp_size = max(mpu.get_tensor_model_parallel_world_size(), 1)
-        cp_size = max(mpu.get_context_parallel_world_size(), 1)
-        pp_size = max(mpu.get_pipeline_model_parallel_world_size(), 1)
-        dedup = tp_size * cp_size * pp_size
-    else:
-        # No model-parallel state -> treat as a single rank, no reduction.
-        # This is the standalone unit-test path; production always initializes mpu.
-        dedup = 1
+    # Without distributed / model-parallel state there is a single rank and
+    # nothing to reduce. That is the standalone unit-test path; production
+    # always initializes mpu.
+    if (
+        not _seqlen_stats_are_global
+        and torch.distributed.is_initialized()
+        and mpu.model_parallel_is_initialized()
+    ):
+        dp_group = mpu.get_data_parallel_group(with_context_parallel=False)
+        # The group size is a global topology property, so every rank takes the
+        # same branch -- the skip can never leave a peer waiting in a collective.
+        if dp_group.size() > 1:
+            torch.distributed.all_reduce(t, group=dp_group)
     # Single host sync drains both stats at once.
     total_real_tokens, seqlen_squared_sum = t.tolist()
     # Reset for the next iteration. Keep the tensor allocated so subsequent
@@ -817,7 +842,72 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
     t.zero_()
     _seqlen_stats_active = False
     _seqlen_stats_are_global = False
-    return total_real_tokens / dedup, seqlen_squared_sum / dedup
+    return total_real_tokens, seqlen_squared_sum
+
+
+def _get_vp_stage_or_none(model):
+    """Return a model chunk's ``vp_stage``, or ``None`` when it has none.
+
+    ``get_attr_wrapped_model`` walks the ``.module`` chain and RAISES when no
+    object in it defines the attribute. ``vp_stage`` is not universal -- e.g.
+    ``MimoModel`` defines none and is only rescued by ``Float16Module``, which
+    exists solely for fp16/bf16 runs -- so an unguarded read would turn an
+    fp32 model without ``vp_stage`` into a hard training failure over a
+    reporting metric. Absent ``vp_stage`` means "not interleaved".
+    """
+    try:
+        return get_attr_wrapped_model(model, "vp_stage")
+    except RuntimeError:
+        return None
+
+
+@contextmanager
+def _suspend_seqlen_stats_recording():
+    """Disable THD FLOPs stat recording within a scope (e.g. ``evaluate``)."""
+    global _seqlen_stats_recording_enabled
+    previous = _seqlen_stats_recording_enabled
+    _seqlen_stats_recording_enabled = False
+    try:
+        yield
+    finally:
+        _seqlen_stats_recording_enabled = previous
+
+
+def _gate_seqlen_stats_by_vp_stage(forward_step_func):
+    """Wrap a user ``forward_step`` so only the primary virtual chunk records stats.
+
+    The interleaved pipeline schedule invokes ``forward_step_func`` once per
+    (micro-batch, virtual model chunk) pair, always with a SINGLE model chunk as
+    the second positional argument, and every chunk sees identical
+    ``cu_seqlens`` for a given micro-batch. Since ``num_floating_point_operations``
+    already accounts for all layers, an ungated ``update_seqlen_stats_from_cu_seqlens``
+    or ``accumulate_seqlen_stats`` inside ``forward_step`` would inflate the
+    reported THD FLOPs by exactly the virtual-pipeline size. Gating here rather
+    than at every ``forward_step`` call site keeps entry points free of this
+    concern.
+
+    The override is scoped to the wrapped call and restored in a ``finally``,
+    so it cannot leak: a raising forward step (the rerun state machine retries
+    on failures) cannot strand the gate closed, an outer suspension (such as
+    ``evaluate``) is never overridden, and any update issued outside a wrapped
+    forward step still records unconditionally.
+    """
+    if getattr(forward_step_func, "_gates_seqlen_stats", False):
+        return forward_step_func
+
+    @functools.wraps(forward_step_func)
+    def wrapper(data_iterator, model, *args, **kwargs):
+        global _seqlen_stats_recording_enabled
+        previous = _seqlen_stats_recording_enabled
+        # ``vp_stage`` is None without interleaving and the chunk index with it.
+        _seqlen_stats_recording_enabled = previous and _get_vp_stage_or_none(model) in (None, 0)
+        try:
+            return forward_step_func(data_iterator, model, *args, **kwargs)
+        finally:
+            _seqlen_stats_recording_enabled = previous
+
+    wrapper._gates_seqlen_stats = True
+    return wrapper
 
 
 def _dsv4_attention_flops(transformer_cfg, layer_counts, total_tokens, seqlen_squared_sum):
@@ -1765,6 +1855,9 @@ def pretrain(
     callback_manager.callback_context.scheduler = opt_param_scheduler
     callback_manager.trigger("on_data_init_start")
 
+    # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
+    dataloader_state_groups = _dataloader_state_groups(model)
+
     # Data stuff. Dataset index / dataloader construction (GPTDataset/BlendedDataset
     # index building or loading from the cache) can be a multi-second chunk of
     # startup on its own -- the 'data_loading' span group exists exactly for this.
@@ -1794,6 +1887,7 @@ def pretrain(
                     iterators = build_train_valid_test_data_iterators(
                         vp_stage_train_valid_test_dataset_provider,
                         build_train_dataloader=build_train,
+                        **dataloader_state_groups,
                     )
                     train_data_iterator.append(iterators[0])
                     valid_data_iterator.append(iterators[1])
@@ -1801,7 +1895,9 @@ def pretrain(
             else:
                 train_data_iterator, valid_data_iterator, test_data_iterator = (
                     build_train_valid_test_data_iterators(
-                        train_valid_test_dataset_provider, build_train_dataloader=build_train
+                        train_valid_test_dataset_provider,
+                        build_train_dataloader=build_train,
+                        **dataloader_state_groups,
                     )
                 )
             if not build_train:
@@ -2134,6 +2230,8 @@ def wrap_model_chunks_with_ddp(
             FsdpContext(
                 gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                 runtime_policy=RuntimePolicy(
+                    prefetch_order=FullyShardedDataParallelV2.prefetch_order_for(config),
+                    autograd_completes_execution=False,
                     use_symmetric_memory=ddp_config.nccl_ub,
                     overlap_outer_communication=ddp_config.overlap_outer_communication,
                 )
@@ -3120,6 +3218,10 @@ def train_step(
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
 
+    # Interleaved pipelining replays each micro-batch on every virtual chunk;
+    # gate the packed-sequence FLOPs stats so only the primary chunk records.
+    forward_step_func = _gate_seqlen_stats_by_vp_stage(forward_step_func)
+
     # OTel: set up per-step sub-span support.
     _otel_step_tracer = None
     if _otel_sg_enabled('forward_backward') or _otel_sg_enabled('optimizer'):
@@ -3129,7 +3231,7 @@ def train_step(
 
     rerun_state_machine = get_rerun_state_machine()
     packed_data_iterator = None
-    has_wrapped_data_iterator = False
+    first_attempt = True
     scheduled_num_microbatches = get_num_microbatches()
     rerun_data_iterator = data_iterator
     checkpoint = cfg.checkpoint
@@ -3198,7 +3300,7 @@ def train_step(
                     optim_instance._copy_main_params_to_param_buffer()
 
         if getattr(config, "sequence_packing_scheduler", None) is not None:
-            if not has_wrapped_data_iterator:
+            if first_attempt:
                 (
                     packed_data_iterator,
                     scheduled_num_microbatches,
@@ -3214,7 +3316,6 @@ def train_step(
                     total_real_tokens_in_batch,
                     seqlen_squared_sum_in_batch,
                 )
-                has_wrapped_data_iterator = True
                 rerun_data_iterator = packed_data_iterator
             forward_backward_data_iterator = packed_data_iterator
         else:
@@ -3251,7 +3352,14 @@ def train_step(
             if isinstance(model[0], FullyShardedDataParallelV2)
             else nullcontext()
         )
-        with grad_context, tensor_metric_context, _fb_cm, gradient_finalization_context:
+        seqlen_stats_context = nullcontext() if first_attempt else _suspend_seqlen_stats_recording()
+        with (
+            grad_context,
+            tensor_metric_context,
+            _fb_cm,
+            gradient_finalization_context,
+            seqlen_stats_context,
+        ):
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
                 data_iterator=forward_backward_data_iterator,
@@ -3265,6 +3373,7 @@ def train_step(
                 p2p_communicator=p2p_communicator,
                 pg_collection=pg_collection,
             )
+        first_attempt = False
         if save_activations_in_this_iteration:
             save_activations(iteration + 1)
             disable_activation_logging()
@@ -3744,7 +3853,7 @@ def training_log(
             )
             pg_collection = pg_collection.get_language_model_collection()
         if pg_collection is None:
-            # Compatibility path for legacy training entrypoints such as tasks/finetune_utils.py.
+            # Compatibility path for legacy training entrypoints that do not pass process groups.
             # The core logger still receives explicit groups and does not read MPU globals.
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(
                 required_pgs=['pp', 'dp', 'dp_cp', 'gtp_remat']
@@ -5519,7 +5628,9 @@ def evaluate(
     if eval_iters is None:
         eval_iters = cfg.validation.eval_iters
 
-    with torch.no_grad():
+    # Suspend packed-sequence FLOPs recording during evaluation so validation
+    # micro-batches cannot leak into the next training iteration.
+    with torch.no_grad(), _suspend_seqlen_stats_recording():
         iteration = 0
         if verbose:
             print_rank_0(f'Evaluating on {eval_iters * eval_batch_size} samples')
@@ -5970,10 +6081,33 @@ def broadcast_data_flags(*, do_train, do_valid, do_test):
     train_state.do_test = train_state.do_test or flags[2].item()
 
 
+def _dataloader_state_groups(model):
+    """Groups that index dataloader state, from the local model's process-group collection.
+
+    Mirrors the groups `save_checkpoint` is given: pp, and the data-distribution group (dp x
+    gtp_remat) the loader shards on. Empty for stock runs, which fall back to the MPU groups.
+    """
+    pg_collection = getattr(unwrap_model(model)[0], "pg_collection", None)
+    if pg_collection is None:
+        return {}
+    return {
+        "pp_group": getattr(pg_collection, "pp", None),
+        "dp_group": getattr(pg_collection, "dp_gtp_remat", None),
+    }
+
+
 def build_train_valid_test_data_iterators(
-    build_train_valid_test_datasets_provider, *, build_train_dataloader=True
+    build_train_valid_test_datasets_provider,
+    *,
+    build_train_dataloader=True,
+    pp_group=None,
+    dp_group=None,
 ):
-    """Build pretraining data iterators."""
+    """Build pretraining data iterators.
+
+    `pp_group` and `dp_group` (dp x gtp_remat) locate the dataloader state to restore; pass the
+    ones used on save. Unset falls back to the MPU groups.
+    """
 
     cfg = get_run_config()
 
@@ -6005,6 +6139,29 @@ def build_train_valid_test_data_iterators(
         train_data_iterator = _get_iterator(dl_type, train_dataloader)
     else:
         train_data_iterator = None
+
+    # Resume external-dataloader state saved by save_checkpoint. The model checkpoint has been
+    # loaded by now, so train_state.iteration is the iteration whose state we need. An initial
+    # finetune or pretrained-checkpoint load at iteration 0, or a fresh run with no --load at all,
+    # starts the data stream fresh; an ordinary --load that resolves to iteration 0 still looks
+    # for state, so strict mode catches it.
+    train_state = get_train_state()
+    starts_fresh = train_state.iteration == 0 and (
+        not cfg.checkpoint.load
+        or train_state.effective_finetune
+        or cfg.checkpoint.pretrained_checkpoint is not None
+    )
+    if train_data_iterator is not None and not starts_fresh:
+        dataloader_cfg = cfg.data.dataloader
+        dataloader_state_path = dataloader_cfg.dataloader_load or dataloader_cfg.dataloader_save
+        maybe_load_dataloader_state(
+            train_data_iterator,
+            train_state.iteration,
+            dataloader_state_path,
+            pp_group=pp_group,
+            dp_group=dp_group,
+            strict=dataloader_cfg.strict_dataloader_state_load,
+        )
 
     if valid_dataloaders is not None:
         # when using full validation, we need to override eval iters with the

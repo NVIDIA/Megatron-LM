@@ -12,10 +12,10 @@ from unittest.mock import PropertyMock, patch
 import pytest
 import torch
 
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.conversion.param_mapping import HCAlphaMapping, MegatronParamMapping
-from megatron.bridge.models.glm5next import glm53flash_bridge
-from megatron.bridge.models.glm5next.glm53flash_bridge import (
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.conversion.param_mapping import HCAlphaMapping, MegatronParamMapping
+from megatron.bridge.models.glm.glm53flash import glm53flash_bridge
+from megatron.bridge.models.glm.glm53flash.glm53flash_bridge import (
     GLM53FlashBridge,
     _ColumnParallelConcatMapping,
     _EhProjSplitMapping,

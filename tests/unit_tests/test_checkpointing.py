@@ -38,6 +38,7 @@ from megatron.training.checkpointing import (
     get_checkpoint_version,
     load_args_from_checkpoint,
     load_checkpoint,
+    maybe_load_dataloader_state,
     maybe_save_dataloader_state,
     read_metadata,
     save_checkpoint,
@@ -1248,6 +1249,45 @@ def test_load_checkpoint(
             assert new_opt_param_scheduler.state_dict() == {"opt_param_scheduler": "dummy2"}
 
 
+@pytest.mark.parametrize("ckpt_format", ["torch", "torch_dcp"])
+def test_disabled_rng_is_not_collected_on_save_or_load(
+    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config, ckpt_format
+):
+    """With RNG saving and loading off, neither side collects RNG state (which needs CUDA), and a
+    checkpoint saved without it still loads, including through the torch_dcp template."""
+    if ckpt_format == "torch_dcp" and not is_torch_min_version("2.4.0"):
+        pytest.skip("torch_dcp requires torch >= 2.4.0")
+    args = create_ckpt_load_args
+    args.ckpt_format = ckpt_format
+    args.use_distributed_optimizer = ckpt_format != "torch_dcp"
+    args.use_dist_ckpt = ckpt_format != "torch"
+    args.fp16 = False
+    args.bf16 = False
+    args.no_save_rng = True
+    args.no_load_rng = True
+    args.save_tokenizer_assets = False
+    config = TransformerConfig(num_layers=1, kv_channels=1)
+
+    with TempNamedDir(tmp_path_dist_ckpt / "test_disabled_rng", sync=True) as ckpt_dir:
+        args.save = str(ckpt_dir)
+        args.load = str(ckpt_dir)
+        set_args(args)
+        sync_checkpoint_config(args)
+        optimizer = MockState({"optimizer": "optimizer_state"})
+        opt_param_scheduler = MockState({"opt_param_scheduler": "scheduler_state"})
+
+        with mock.patch("megatron.training.checkpointing.get_rng_state") as rng_state:
+            save_checkpoint(3, [MockModel(config)], optimizer, opt_param_scheduler, 0)
+            iteration, _ = load_checkpoint(
+                [MockModel(config)],
+                MockState({"optimizer": "dummy1"}),
+                MockState({"opt_param_scheduler": "dummy2"}),
+                strict=True,
+            )
+        rng_state.assert_not_called()
+        assert iteration == 3
+
+
 def test_adapter_only_save_and_resume(
     init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config
 ):
@@ -2373,3 +2413,117 @@ def test_the_fsdp_dtensor_reader_follows_the_train_state_tracker(
     with pytest.raises(StopAtTheReader):
         load_checkpoint([object()], None, None, restore_training_state=True)
     assert readers == [wanted]
+
+
+_LOAD_GROUPS = {"tp": SimpleNamespace(rank=0, size=1), "pp": SimpleNamespace(rank=0, size=1)}
+
+
+def _dp_group(rank):
+    return SimpleNamespace(rank=rank, size=4)
+
+
+def _save_loader_state(path, iteration, dp_rank, iterable):
+    with (
+        mock.patch(
+            "megatron.training.checkpointing.get_pg_rank", side_effect=lambda group: group.rank
+        ),
+        mock.patch(
+            "megatron.training.checkpointing.get_pg_size", side_effect=lambda group: group.size
+        ),
+        mock.patch(
+            "megatron.training.checkpointing.mpu.get_context_parallel_group", return_value=None
+        ),
+        mock.patch("megatron.training.checkpointing.torch.distributed.barrier"),
+    ):
+        maybe_save_dataloader_state(
+            SimpleNamespace(iterable=iterable),
+            iteration,
+            str(path),
+            tp_group=_LOAD_GROUPS["tp"],
+            pp_group=_LOAD_GROUPS["pp"],
+            dp_group=_dp_group(dp_rank),
+        )
+
+
+def _load_loader_state(path, iteration, dp_rank, iterable, **kwargs):
+    with (
+        mock.patch(
+            "megatron.training.checkpointing.get_pg_rank", side_effect=lambda group: group.rank
+        ),
+        mock.patch(
+            "megatron.training.checkpointing.get_pg_size", side_effect=lambda group: group.size
+        ),
+    ):
+        maybe_load_dataloader_state(
+            SimpleNamespace(iterable=iterable),
+            iteration,
+            None if path is None else str(path),
+            pp_group=_LOAD_GROUPS["pp"],
+            dp_group=_dp_group(dp_rank),
+            **kwargs,
+        )
+
+
+class _StatefulLoader:
+    def __init__(self, state=None, rank_independent=False):
+        self.state = state
+        self.restored = None
+        if rank_independent:
+            self.is_save_state_rank_independent = True
+
+    def save_state(self):
+        return self.state
+
+    def restore_state(self, state):
+        self.restored = state
+
+
+def test_maybe_load_dataloader_state_round_trips_per_rank_state(tmp_path):
+    for dp_rank in range(4):
+        _save_loader_state(tmp_path, 7, dp_rank, _StatefulLoader({"cursor": 10 + dp_rank}))
+
+    for dp_rank in range(4):
+        loader = _StatefulLoader()
+        _load_loader_state(tmp_path, 7, dp_rank, loader)
+        assert loader.restored == {"cursor": 10 + dp_rank}
+
+
+def test_maybe_load_dataloader_state_rank_independent_reads_single_file(tmp_path):
+    _save_loader_state(tmp_path, 3, 0, _StatefulLoader({"cursor": 99}, rank_independent=True))
+    assert [p.name for p in tmp_path.rglob("*.pt")] == ["train_dataloader_dprank000.pt"]
+
+    for dp_rank in range(4):
+        loader = _StatefulLoader(rank_independent=True)
+        _load_loader_state(tmp_path, 3, dp_rank, loader)
+        assert loader.restored == {"cursor": 99}
+
+
+def test_maybe_load_dataloader_state_missing_state(tmp_path):
+    loader = _StatefulLoader()
+    _load_loader_state(tmp_path, 5, 0, loader)
+    assert loader.restored is None
+
+    with pytest.raises(FileNotFoundError):
+        _load_loader_state(tmp_path, 5, 0, loader, strict=True)
+
+
+def test_maybe_load_dataloader_state_unreadable_state(tmp_path):
+    _save_loader_state(tmp_path, 5, 0, _StatefulLoader({"cursor": 1}))
+    loader = _StatefulLoader()
+    loader.restore_state = mock.Mock(side_effect=ValueError("bad state"))
+
+    _load_loader_state(tmp_path, 5, 0, loader)  # tolerated by default
+    with pytest.raises(RuntimeError, match="Failed to restore"):
+        _load_loader_state(tmp_path, 5, 0, loader, strict=True)
+
+
+def test_maybe_load_dataloader_state_disabled_cases(tmp_path):
+    loader = _StatefulLoader()
+    _load_loader_state(None, 5, 0, loader)  # no path
+    _load_loader_state("", 5, 0, loader)
+    maybe_load_dataloader_state(None, 5, str(tmp_path))  # no iterator
+    _load_loader_state(tmp_path, 5, 0, SimpleNamespace())  # loader cannot restore
+    assert loader.restored is None
+
+    with pytest.raises(RuntimeError, match="restore_state"):
+        _load_loader_state(tmp_path, 5, 0, SimpleNamespace(), strict=True)

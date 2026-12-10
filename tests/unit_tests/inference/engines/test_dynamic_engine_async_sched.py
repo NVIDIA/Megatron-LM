@@ -1689,7 +1689,8 @@ def _instrument_cuda_graph_replays(model, context, runtime):
                 elif getattr(context, "_nvls_dispatcher", False):
                     expected = None  # NVLS repoints the scalar at each MTP forward's row count.
                 elif runtime["mtp-graphed-commit-rows"]:
-                    # The fixed-shape MTP commit pass leaves the scalar at its own rows.
+                    # The fixed-shape MTP commit pass points the scalar at its own rows, both
+                    # for its own graph replay and for the draft depths that follow it.
                     expected = runtime["mtp-graphed-commit-rows"]
                     runtime["cuda-graph-mtp-commit-rows-replays"] += 1
                 if expected is not None:
@@ -1874,12 +1875,13 @@ def _instrument_scenario_runtime(env, scenario, runtime, teacher_tokens=None):
         if original_commit_graphed is not None:
 
             def traced_commit_graphed(*args, **kwargs):
-                result = original_commit_graphed(*args, **kwargs)
+                # Record the rows before the call: the commit pass points the real token count
+                # at them and then replays the ("mtp_commit", padded_count) graph.
                 runtime["mtp-graphed-commits"] += 1
                 runtime["mtp-graphed-commit-rows"] = (
                     kwargs["active_request_count"] * controller.num_speculative_tokens
                 )
-                return result
+                return original_commit_graphed(*args, **kwargs)
 
             controller._mtp_commit_pass_graphed = traced_commit_graphed
 
@@ -2941,8 +2943,12 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             assert runtime["weight-refit-mutations"] == runtime["suspend-resume"]
             assert runtime["weight-refit-values-changed"] == runtime["suspend-resume"]
             assert env.engine._weight_epoch == runtime["suspend-resume"]
-            expected_salts = {f"w{epoch}" for epoch in range(1, runtime["suspend-resume"] + 1)}
-            assert {request.block_hash_salt for request in env.requests} == expected_salts
+            expected_salts = {
+                ((0, f"weight_epoch_{epoch}"),) for epoch in range(1, runtime["suspend-resume"] + 1)
+            }
+            assert {
+                tuple(sorted(request.block_hash_salt.items())) for request in env.requests
+            } == expected_salts
         if "dp-offset" in signals:
             assert context.config.offset_sampling_seed_by_dp_rank
         if "last-logits" in signals:
