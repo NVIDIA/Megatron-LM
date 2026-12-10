@@ -579,8 +579,8 @@ def flashinfer_routed_mxfp8_moe(
         selected_hidden_states, fc1_weight.padded_cols
     )
     if activation_clamp_limit is not None:
-        # Preserve the FP32 routing probabilities used by the previous CUTLASS
-        # path. Packed routing rounds them to BF16. Padding must contribute zero.
+        # Pass expert IDs and probabilities separately to keep routing probabilities in FP32.
+        # Packing them together rounds probabilities to BF16. Give padded routes zero weight.
         invalid = selected_routing_map < 0
         outside_expert = (local_expert_offset + fc1_weight.data.shape[0]) % num_experts
         packed_routing = (
