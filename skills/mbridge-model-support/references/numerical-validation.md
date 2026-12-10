@@ -1,6 +1,7 @@
 # Localizing reference differences
 
-Use these checks when logits disagree or expert selection amplifies small
+Use these supporting checks during [Phase 1](phase-1-model-implementation.md)
+when logits disagree or expert selection amplifies small
 arithmetic differences. Keep ordinary reference results separate from every
 experiment below; a diagnostic replacement does not validate what it replaces.
 
