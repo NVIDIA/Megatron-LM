@@ -12,12 +12,14 @@ import logging
 import pytest
 import torch
 import torch.distributed as dist
+import transformer_engine.pytorch as te
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Partial, Replicate, Shard
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
+    GradientFinalizationMode,
     Placements,
     PrefetchOrder,
     RuntimePolicy,
@@ -85,6 +87,7 @@ def test_shared_layer_releases_storage(distributed_setup):
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     layer = nn.Linear(4, 4, bias=False, device=device)
     nn.init.ones_(layer.weight)
+    full_weight = layer.weight
     model = nn.Sequential(layer, layer)
     with fully_shard_context(
         FsdpContext(
@@ -93,11 +96,13 @@ def test_shared_layer_releases_storage(distributed_setup):
     ):
         fully_shard(layer, mesh, _default_placements())
 
+    sharded_weight = layer.weight
     completions = []
 
     def check_data_and_grad(module, _grad_input, _grad_output):
         # Each invocation releases its weight storage when its backward finishes.
-        assert module.weight.untyped_storage().nbytes() == 0
+        assert module.weight is sharded_weight
+        assert full_weight.untyped_storage().nbytes() == 0
         if not completions:
             # The shared weight's gradient still awaits the other use's contribution.
             assert module.weight.grad is None
@@ -450,3 +455,32 @@ def test_fully_shard_reduces_peak_training_memory(distributed_setup, placements_
         f"Expected FSDP to reduce peak training memory on rank {rank}: "
         f"baseline={_mb(baseline_peak)}, sharded={_mb(sharded_peak)}"
     )
+
+
+@pytest.mark.parametrize(
+    "mode", [GradientFinalizationMode.REDUCE_OUTER_AND_WAIT, GradientFinalizationMode.REDUCE_OUTER]
+)
+def test_fused_wgrad_releases_buffers(distributed_setup, mode):
+    """Release the reduce-scatter input after backward in either finalization mode."""
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires a separate reduce-scatter input.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    layer = te.Linear(16, 16, device=device, fuse_wgrad_accumulation=True)
+    with fully_shard_context(FsdpContext(device=device)) as context:
+        fully_shard(layer, mesh=mesh, placements=_default_placements())
+    (group,) = layer.parameter_groups
+    x = torch.randn(4, 16, device=device)
+
+    def train():
+        layer.zero_grad(set_to_none=True)
+        with context.finalize_gradients(mode=mode):
+            layer(x).sum().backward()
+        if mode == GradientFinalizationMode.REDUCE_OUTER:
+            context.finish_grad_sync()
+        assert group.partial_grad is None
+
+    train()
+    allocated = torch.cuda.memory_allocated(device)
+    train()
+    assert torch.cuda.memory_allocated(device) == allocated

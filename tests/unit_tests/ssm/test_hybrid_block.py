@@ -178,6 +178,10 @@ def test_all_layer_configs_route_to_matching_specs(monkeypatch, layer_pattern, e
     expected_layer_numbers = list(range(6, 6 + len(layer_pattern)))
     assert [kwargs["layer_number"] for _, kwargs in build_calls] == expected_layer_numbers
     assert [layer.layer_number for layer in block.layers] == expected_layer_numbers
+    # Every layer gets its name, so quant_recipe matchers see its submodules.
+    assert [kwargs.get("name") for _, kwargs in build_calls] == [
+        f"decoder.layers.{i}" for i in range(len(layer_pattern))
+    ]
 
 
 def test_cp_layouts_are_selected_by_layer_config_type(monkeypatch):
@@ -885,7 +889,7 @@ class TestHybridBlock:
 
     def get_pg_collection(self, required_pgs=None):
         if required_pgs is None:
-            required_pgs = ['tp', 'pp', 'cp']
+            required_pgs = ['tp', 'pp', 'cp', 'embd']
         return ProcessGroupCollection.use_mpu_process_groups(required_pgs=required_pgs)
 
     def test_hybrid_mtp_rejects_expert_parallel_overlap_before_build(self, monkeypatch):
@@ -909,7 +913,7 @@ class TestHybridBlock:
                 max_sequence_length=8,
                 hybrid_layer_pattern=f"{Symbols.MAMBA}/{Symbols.MAMBA}",
                 pg_collection=ProcessGroupCollection.use_mpu_process_groups(
-                    required_pgs=["tp", "pp", "cp", "dp_cp"]
+                    required_pgs=["tp", "pp", "cp", "dp_cp", "embd"]
                 ),
             )
 

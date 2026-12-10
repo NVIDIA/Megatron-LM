@@ -28,6 +28,7 @@ TRACKED_ENVIRONMENT_PACKAGES = frozenset(
 )
 TRACKED_ENVIRONMENT_PACKAGE_PREFIXES = ("transformer-engine-",)
 COMPATIBILITY_FILES: set[str] = {"tests/test_utils/python_scripts/download_unit_tests_dataset.py"}
+SHARD_COMPATIBILITY_FILES: set[str] = {"tests/unit_tests/shard_selection.py"}
 COMPATIBILITY_GLOBS: tuple[str, ...] = ()
 DATABASE_TABLES = {
     "metadata",
@@ -113,13 +114,38 @@ def _bucket_conftests(root: Path, bucket: str) -> set[Path]:
 
 
 def cache_identity(
-    root: Path, bucket: str, recipe_platform: str, image_id: str = "unknown"
+    root: Path, bucket: str, recipe_platform: str, image_id: str = "unknown", shard: str = ""
 ) -> dict:
-    """Separate cache lookup from compatibility checks and diagnostic image identity."""
+    """Separate cache lookup from compatibility checks and diagnostic image identity.
+
+    A bucket shard ("<k>/<N>", from a recipe bucket with ``shards: N``) records and selects only
+    its own tests, so each shard has its own cache key and compatibility contract, which also
+    covers shard_selection.py: a change to the shard assignment invalidates the shard's
+    baseline. The key hashes the bucket and shard joined by a newline, which no bucket
+    contains, so it never matches an unsharded bucket's key; unsharded buckets keep their
+    existing keys and contracts.
+
+    Args:
+        root: Repository root of the checkout under test.
+        bucket: Recipe bucket (``test_case``), a path under tests/unit_tests/.
+        recipe_platform: Recipe platform, a key of PLATFORMS (e.g. ``dgx_h100``).
+        image_id: Container image id, recorded for diagnostics only.
+        shard: Bucket shard ``"<k>/<N>"``, or an empty string for an unsharded bucket.
+
+    Returns:
+        ``{"compatibility": contract, "image_id": image_id, "cache_prefix": prefix}``, where
+        the contract must match a restored baseline's manifest and the prefix keys its cache.
+
+    Raises:
+        ValueError: If the platform, bucket or shard is invalid.
+    """
     if recipe_platform not in PLATFORMS:
         raise ValueError(f"unsupported Testmon platform: {recipe_platform}")
     if not bucket.startswith("tests/unit_tests/") or "\n" in bucket:
         raise ValueError("invalid unit-test bucket")
+    match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", shard)
+    if shard and (match is None or int(match[1]) > int(match[2])):
+        raise ValueError(f"invalid unit-test bucket shard: {shard}")
     paths = {root / path for path in COMPATIBILITY_FILES}
     if bucket == "tests/unit_tests/inference/**/*.py":
         # This bucket depends on the runner's profiles and the selector's
@@ -132,6 +158,8 @@ def cache_identity(
         path for pattern in COMPATIBILITY_GLOBS for path in root.glob(pattern) if path.is_file()
     )
     paths.update(_bucket_conftests(root, bucket))
+    if shard:
+        paths.update(root / path for path in SHARD_COMPATIBILITY_FILES)
     inputs = {str(path.relative_to(root)): _digest(path) for path in sorted(paths)}
     contract = {
         "schema": SCHEMA,
@@ -142,7 +170,10 @@ def cache_identity(
         "tag": "latest",
         "inputs": inputs,
     }
-    bucket_hash = hashlib.sha256(bucket.encode()).hexdigest()[:16]
+    if shard:
+        contract["shard"] = shard
+    cache_name = f"{bucket}\n{shard}" if shard else bucket
+    bucket_hash = hashlib.sha256(cache_name.encode()).hexdigest()[:16]
     return {
         "compatibility": contract,
         "image_id": image_id,
@@ -279,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
     identity_parser = subparsers.add_parser("identity")
     identity_parser.add_argument("--root", type=Path, default=Path("."))
     identity_parser.add_argument("--bucket", required=True)
+    identity_parser.add_argument("--shard", default="", help="Bucket shard <k>/<N>, if any")
     identity_parser.add_argument("--platform", required=True)
     identity_parser.add_argument("--image-id", default="unknown")
     identity_parser.add_argument("--output", type=Path, required=True)
@@ -296,7 +328,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "platforms":
             print(json.dumps(PLATFORMS))
         elif args.command == "identity":
-            identity = cache_identity(args.root, args.bucket, args.platform, args.image_id)
+            identity = cache_identity(
+                args.root, args.bucket, args.platform, args.image_id, shard=args.shard
+            )
             _write_json(args.output, identity)
             print(f"cache_prefix={identity['cache_prefix']}")
         elif args.command == "finalize":

@@ -77,6 +77,7 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
 from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.utils import (
     set_model_config_attribute,
     toggle_cuda_graphs,
@@ -842,6 +843,20 @@ def colocated_inference(
     train_state = get_train_state()
     nvtx_range = get_nvtx_range()
 
+    if optimizer is not None:
+        # An optimizer step leaves the overlapped parameter all-gathers to the next training
+        # forward. Finish them before the offload below, which takes away what some of them
+        # need. Once: neither the refit nor the inference mode repeats it.
+        with torch.no_grad(), nvtx_range("rl/synchronize-inference-parameters", time=True):
+            optimizer.prepare_model_params_for_param_sync()
+            for model_chunk in model:
+                # Non-overlapped gathers already completed in optimizer.step().
+                if (
+                    isinstance(model_chunk, DistributedDataParallel)
+                    and model_chunk.ddp_config.overlap_param_gather
+                ):
+                    model_chunk.start_param_sync(force_sync=True)
+
     if cfg.rl.rl_offload_optimizer_during_inference:
         with nvtx_range("rl/offload-optimizer-before-inference", time=True):
             if not cfg.rl.rl_training_cuda_graphs:
@@ -873,15 +888,11 @@ def colocated_inference(
     else:
         inference_model = model
 
-    inference_pg_collection = get_attr_wrapped_model(inference_model[0], "pg_collection")
-    pg_size = get_pg_size(inference_pg_collection.ep)
-    assert (n_prompts % pg_size == 0), f"{n_prompts=} must be divisible by {pg_size=}"
-
     with nvtx_range("rl/rollout-collection", time=True):
         loop = get_asyncio_loop()
         with megatron_rl_inference_mode(
             inference_model,
-            optimizer,
+            None,  # synchronized and offloaded above
             args.cuda_graph_impl,
             False, # offload optimizer during rollout collection is handled above
             training_model=model if has_separate_inference_model else None,
@@ -2335,8 +2346,8 @@ def prepare_trajectories(
         seq_length:  Maximum sequence length to pad to.
 
     Returns:
-        Trajectories, their generation masks, and per-row inference logprobs
-        (unpadded tensor per real row, None per PAD row).
+        Trajectories, their generation masks, per-row inference logprobs
+        (unpadded tensor per real row, None per PAD row), and pre-padding lengths (zero for PAD rows).
     """
     # Track counts for each environment ID
     env_id_counts = Counter()
@@ -2345,7 +2356,7 @@ def prepare_trajectories(
 
     if tokenizer.library == "huggingface":
         tokenizer : HuggingFaceTokenizer
-        if not tokenizer.pad:
+        if tokenizer.pad is None:
             for pad_token in DEFAULT_PAD_TOKENS:
                 if pad_token in tokenizer._tokenizer.tokenizer.get_vocab():
                     log_single_rank(
@@ -2374,6 +2385,7 @@ def prepare_trajectories(
     trajs = []
     generation_masks = []
     inference_logprobs = []
+    seq_lengths = []
     single_turn_rows = []  # for the single-turn-only "one eod" sanity check below
     for row in rows:
         if row is None:
@@ -2382,6 +2394,7 @@ def prepare_trajectories(
             trajs.append([tokenizer.pad] * seq_length)
             generation_masks.append([False] * seq_length)
             inference_logprobs.append(None)
+            seq_lengths.append(0)
             single_turn_rows.append(False)
             continue
 
@@ -2418,6 +2431,7 @@ def prepare_trajectories(
 
         length = len(trajectory)
         assert length <= seq_length, "Rollout too long, how did this happen?"
+        seq_lengths.append(length)
         # Single-turn completions under seq_length must end in one of the model's end tokens or
         # exactly at their stamped generation cap (enforced upstream in compute_group_stats);
         # multi-turn turns may stop on a tool-call boundary.
@@ -2460,15 +2474,11 @@ def prepare_trajectories(
     # A multi-turn row legitimately contains one eod per turn (each turn can end on eod),
     # so the "single eod" sanity check only applies to single-turn rows.
     single_turn = torch.tensor(single_turn_rows, dtype=torch.bool)
+    generated_eod = (trajs[single_turn] == tokenizer.eod) & generation_masks[single_turn]
     assert (
-        (trajs[single_turn] * generation_masks[single_turn].int() == tokenizer.eod).sum(axis=1)
-        <= 1
+        generated_eod.sum(axis=1) <= 1
     ).all(), "Only one eod per trajectory in single-turn generated tokens."
-    # TODO(rkirby):
-    # We should avoid the tokenizer pad token being the same as the eod token for proper loss masking,
-    # But now the deepseek tokenizer has the pad token set to eod, we need to handle this.
-    # assert (tokenizer.pad != tokenizer.eod), "Pad and eod should be different"
-    return trajs, generation_masks, inference_logprobs
+    return trajs, generation_masks, inference_logprobs, seq_lengths
 
 
 def logprobs_forward_step(data_iterator, model, is_correction, packing_context=None):
@@ -2552,7 +2562,7 @@ def compute_logprobs_batch(
 
 def prepare_data_for_update(
     model: list[LanguageModule],
-    ref_state_dict: Dict[str, Any],
+    ref_state_dict: Dict[str, Any] | None,
     rollouts: GroupedRollouts,
     tokenizer: MegatronTokenizer,
     sequence_packing: bool,
@@ -2561,9 +2571,12 @@ def prepare_data_for_update(
 ) -> tuple[RerunDataIterator, RolloutStats, dict]:
     """Extract data for the update from raw rollouts.
 
+    Under rl_skip_trainer_logprobs the batches carry no log-probs and the statistics that compare
+    them with the inference log-probs stay None.
+
     Args:
         model: Current policy as the zero-eth element.
-        ref_state_dict: Reference policy state dict.
+        ref_state_dict: Reference policy state dict; None under rl_skip_trainer_logprobs.
         rollouts: Rollouts to extract the data from.
         tokenizer: Tokenizer to pad/tokenize data.
         sequence_packing: Use sequence packing if True.
@@ -2583,6 +2596,12 @@ def prepare_data_for_update(
             model[0].module.module if hasattr(model[0].module, "module") else model[0].module
         )
         toggle_cuda_graphs(lang_module, "none")
+        for module in lang_module.modules():
+            if isinstance(module, MoELayer):
+                module.moe_layer_recompute = (
+                    module.config.recompute_granularity == "selective"
+                    and "moe" in module.config.recompute_modules
+                )
 
     model = model[0]
     dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
@@ -2658,8 +2677,11 @@ def prepare_data_for_update(
             # Sequence packing and reporting needs it global but non-packing wants it local.
 
         with nvtx_range("rl/prepare-trajectories", time=True):
-            trajs, generation_masks, inference_logprobs = prepare_trajectories(
-                rows, tokenizer, cfg.model.transformer.max_seq_length_per_sample, cfg.rl.rl_skip_bos_token,
+            trajs, generation_masks, inference_logprobs, seq_lengths = prepare_trajectories(
+                rows,
+                tokenizer,
+                cfg.model.transformer.max_seq_length_per_sample,
+                cfg.rl.rl_skip_bos_token,
             )
         if not has_inference_logprobs:
             inference_logprobs = None
@@ -2679,8 +2701,9 @@ def prepare_data_for_update(
                     global_advantages,
                     cfg.model.transformer.max_seq_length_per_sample,
                     cfg.rl.rl_sequence_packing_max_sequences_per_bin,
-                    cfg.rl.rl_sequence_packing_algo
-                    )
+                    cfg.rl.rl_sequence_packing_algo,
+                    seq_lengths=seq_lengths,
+                )
 
                 compute_trajs = packing_context.packed_trajs
                 compute_position_ids = packing_context.packed_position_ids
@@ -2701,7 +2724,7 @@ def prepare_data_for_update(
                     args.reset_position_ids,
                     reset_attention_mask=False,
                     eod_mask_loss=False,
-                    pad_mask_loss=True,
+                    pad_mask_loss=False,
                     create_attention_mask=False,
                 )
                 original_loss_mask[~generation_masks] = 0.0
@@ -2713,6 +2736,43 @@ def prepare_data_for_update(
                 )
                 logprobs_batch_size = cfg.train.micro_batch_size
 
+        def create_loader(*logprob_columns):
+            """Reconfigure the microbatch calculator and build the loader over the batch."""
+            with nvtx_range("rl/create-dataloader", time=True):
+                if sequence_packing:
+                    # @vitalyk: This function also reconfigures the data loader to count the
+                    # global_batch_size in the bins frame of reference.
+                    # I think it will be a better design if we split the data loader creating and logic
+                    # that reconfigures the microbatch calculator.
+
+                    update_microbatch_calculator(
+                        samples_ratio_per_step=samples_ratio_per_step,
+                        num_bins_this_rank = len(packing_context.packed_trajs),
+                        bin_seq_indices = packing_context.packing_info.bin_seq_indices,
+                        global_batch_size=cfg.train.global_batch_size,
+                        micro_batch_size=cfg.train.micro_batch_size,
+                        decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
+                   )
+                    return get_microbatch_dataloader(len(packing_context.packed_trajs), cfg.train.micro_batch_size)
+                # Because of multiturn, our batch sizes for non-sequence packed trajectories are not fixed anymore.
+                # As in sequence packing above, we need to reconfigure it too.
+                runtime_state.packing_context = None
+
+                reconfigure_num_microbatches_calculator(
+                    rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+                    global_batch_size=math.ceil(samples_ratio_per_step*total_rows),
+                    micro_batch_size=cfg.train.micro_batch_size,
+                    decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
+                    data_parallel_size=mpu.get_data_parallel_world_size(),
+                )
+                data = TensorDataset(
+                    compute_trajs, advantages, original_loss_mask, original_position_ids, *logprob_columns
+                )
+                return DataLoader(data, batch_size=cfg.train.micro_batch_size)
+
+        if cfg.rl.rl_skip_trainer_logprobs:
+            # No passes: the batch carries no log-probs.
+            return RerunDataIterator(itertools.cycle(create_loader())), group_stats, example_groups
 
         with torch.no_grad(), nvtx_range("rl/compute-logprobs", time=True):
             # Before we can update the model, we need to get the logprobs for the \pi_{old} model.
@@ -2727,6 +2787,8 @@ def prepare_data_for_update(
 
             if is_batch_invariant_mode_enabled():
                 dtype = torch.float32
+            elif getattr(args, "logit_dtype", None) is not None:
+                dtype = args.logit_dtype
             else:
                 dtype = (
                     torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
@@ -2809,21 +2871,7 @@ def prepare_data_for_update(
 
                     # Store packed inference logprobs in packing context
                     packing_context.packed_inference_logprobs = packed_inference_logprobs.cuda()
-            with nvtx_range("rl/create-dataloader", time=True):
-                # @vitalyk: This function also reconfigures the data loader to count the
-                # global_batch_size in the bins frame of reference.
-                # I think it will be a better design if we split the data loader creating and logic
-                # that reconfigures the microbatch calculator.
-
-                update_microbatch_calculator(
-                    samples_ratio_per_step=samples_ratio_per_step,
-                    num_bins_this_rank = len(packing_context.packed_trajs),
-                    bin_seq_indices = packing_context.packing_info.bin_seq_indices,
-                    global_batch_size=cfg.train.global_batch_size,
-                    micro_batch_size=cfg.train.micro_batch_size,
-                    decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
-               )
-                loader = get_microbatch_dataloader(len(packing_context.packed_trajs), cfg.train.micro_batch_size)
+            loader = create_loader()
         else:
             with nvtx_range("rl/align-inference-logprobs", time=True):
                 if inference_logprobs is not None:
@@ -2838,33 +2886,9 @@ def prepare_data_for_update(
                     # Nullify logprobs if not used in IS correction,
                     if not cfg.rl.rl_inference_logprobs_is_correction:
                         inference_logprobs = None
-            with nvtx_range("rl/create-dataloader", time=True):
-                # Because of multiturn, our batch sizes for non-sequence packed trajectories are not fixed anymore.
-                # As in sequence packing above, we need to reconfigure it too.
-                runtime_state.packing_context = None
-
-                reconfigure_num_microbatches_calculator(
-                    rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
-                    global_batch_size=math.ceil(samples_ratio_per_step*total_rows),
-                    micro_batch_size=cfg.train.micro_batch_size,
-                    decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
-                    data_parallel_size=mpu.get_data_parallel_world_size(),
-                )
-
-                dataset_tensors = [
-                    compute_trajs,
-                    advantages,
-                    old_logprobs,
-                    original_loss_mask,
-                    original_position_ids,
-                    ref_logprobs,
-                ]
-                if is_correction and inference_logprobs is not None:
-                    dataset_tensors.append(inference_logprobs)
-                else:
-                    dataset_tensors.append(torch.zeros_like(old_logprobs))
-                data = TensorDataset(*dataset_tensors)
-                loader = DataLoader(data, batch_size=cfg.train.micro_batch_size)
+            if not is_correction or inference_logprobs is None:
+                inference_logprobs = torch.zeros_like(old_logprobs)
+            loader = create_loader(old_logprobs, ref_logprobs, inference_logprobs)
 
     return RerunDataIterator(itertools.cycle(loader)), group_stats, example_groups
 
@@ -2874,7 +2898,7 @@ def get_grpo_data_iterator(
     inference_model: LanguageModule | None,
     optimizer: MegatronOptimizer,
     iteration: int,
-    ref_state_dict: Dict[str, torch.Tensor],
+    ref_state_dict: Dict[str, torch.Tensor] | None,
     grpo_iterations: int,
     grpo_prompts_per_step: int,
     grpo_group_size: int,
@@ -2894,7 +2918,7 @@ def get_grpo_data_iterator(
         model: The language model
         optimizer: The Megatron optimizer
         iteration: Current training iteration
-        ref_state_dict: Reference model state dict for GRPO
+        ref_state_dict: Reference model state dict for GRPO; None under rl_skip_trainer_logprobs.
         grpo_iterations: How many steps we reuse the sampled data for.
         grpo_prompts_per_step: How many prompts we sample per data collection.
         grpo_group_size: How many samples we do per prompt.
@@ -3138,6 +3162,16 @@ def evaluate_rollouts(
         # Swap the training weights onto the inference model first.
         inf_core = unwrap_model(inference_model[0])
         _maybe_prefetch_separate_inference_model_weights(inf_core, to_cpu=False)
+        if optimizer is not None:
+            # The refit reads the training weights: finish their overlapped gathers first.
+            with torch.no_grad():
+                optimizer.prepare_model_params_for_param_sync()
+                for model_chunk in model:
+                    if (
+                        isinstance(model_chunk, DistributedDataParallel)
+                        and model_chunk.ddp_config.overlap_param_gather
+                    ):
+                        model_chunk.start_param_sync(force_sync=True)
         refit_inference_model(model, inference_model, get_args())
         eval_model, training_model = inference_model, model
     evaluate_and_print_results_rl(
@@ -3246,7 +3280,7 @@ def calculate_grpo_loss(
 @contextmanager
 def megatron_rl_inference_mode(
     model: list[LanguageModule],
-    optimizer: MegatronOptimizer,
+    optimizer: Optional[MegatronOptimizer],
     cuda_graph_impl: str,
     offload_optimizer_during_inference: bool,
     training_model: Optional[list[LanguageModule]] = None,
@@ -3255,7 +3289,8 @@ def megatron_rl_inference_mode(
 
     Args:
         model: model to prepare for inference (may be separate inference model).
-        optimizer: optimizer used to train the model.
+        optimizer: optimizer used to train the model; None when the caller has synchronized
+            its parameters and offloaded it.
         cuda_graph_impl: which cuda graph implementation to use.
         offload_optimizer_during_inference: move optimizer to cpu during inference or not.
         training_model: training model (if separate from inference model). Used to offload
@@ -3347,7 +3382,7 @@ def megatron_rl_inference_mode(
         logger.debug(f"[{dist.get_rank()}] Entered inference mode")
         yield inference_interface
 
-        with nvtx_range("rl/suspend-engine", time=True):
+        with nvtx_range("rl/suspend-engine", time=dist.get_rank() == 0):
             loop.run_until_complete(inference_interface.suspend())
 
         if cuda_graph_impl != "none" and not cfg.rl.rl_training_cuda_graphs:
@@ -3406,6 +3441,7 @@ def megatron_rl_inference_mode(
 
 
 def rl_inference_interface_shutdown():
+    """Tear down rollout generation and the local inference interface."""
     global _INFERENCE_INTERFACE
     global _ROLLOUT_GENERATOR
     global _ROLLOUT_PIPELINE
@@ -3422,12 +3458,6 @@ def rl_inference_interface_shutdown():
         _INFERENCE_INTERFACE = None
     else:
         logger.warning("No inference interface to shutdown. This should not happen.")
-
-    # TODO(rkirby): This is a hack to hard exit. There is a bug that is preventing us from using sys.exit(0).
-    # It seem the Flask server has non-daemon threads that are preventing the program from exiting.
-    # We need to find a way to gracefully complete all in progress requests and shutdown the Flask server.
-    import os
-    os._exit(0)
 
 
 def _pad_nonnull_with_zeros(data: list[Optional[torch.Tensor]], max_len: int) -> torch.Tensor:

@@ -103,6 +103,7 @@ def run_model_submodules_with_capture(model, input_tensors, microbatches):
     return capture
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("mtp_offset", [0, 1])
 def test_mtp_pre_dispatch_applies_hybrid_empty_decoder_final_norm(monkeypatch, mtp_offset):
     """MTP slot boundaries preserve final-norm values and gradients."""

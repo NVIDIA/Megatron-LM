@@ -8,6 +8,10 @@ import pytest
 import torch
 
 from megatron.core.context_parallel.layout import ContextParallelLayoutManager
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
+from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import (
+    register_fsdp_ep_overlap_schedule_hooks,
+)
 from megatron.core.models.common.model_chunk_schedule_plan import (
     LayerScheduleGroup,
     TransformerLayerSchedulePlan,
@@ -350,33 +354,48 @@ def test_grouped_overlap_matches_eager_outputs_and_gradients(pattern, num_layers
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("include_nested_units", [False, True])
-def test_fsdp_release_hooks_target_each_physical_layer(monkeypatch, include_nested_units):
-    """The bracket has no parameters. Release the physical units, including v2 expert units."""
+def test_fsdp_callbacks_release_and_complete_each_physical_layer(monkeypatch):
+    """The bracket has no parameters, so FSDP callbacks act on the physical layers.
 
-    class Unit(torch.nn.Module):
-        pass
+    Forward releases each layer and its nested expert unit. Backward completes each
+    unit once, last layer first, after the group's last backward operation.
+    """
+    events = []
 
-    monkeypatch.setattr("megatron.core.models.common.model_chunk_schedule_plan.FsdpModule", Unit)
-    layers = (Unit(), Unit())
-    layers[1].experts = Unit()
+    class Unit(torch.nn.Module, FsdpModule):
+        def __init__(self, label):
+            torch.nn.Module.__init__(self)
+            self.label = label
+
+        def reshard(self):
+            events.append(("reshard", self.label))
+
+        def post_accumulate_grad(self):
+            events.append(("complete", self.label))
+
+    layers = (Unit("layer0"), Unit("layer1"))
+    layers[1].experts = Unit("experts")
     plan = TransformerLayerSchedulePlan.__new__(TransformerLayerSchedulePlan)
     plan.layer = LayerScheduleGroup(layers, [], {}, True, 1)
     plan.pre_dispatch_computation = Mock()
     plan.moe_combine = Mock()
-    releases = []
-    plan.set_fsdp_reshard_hooks(
-        lambda layer: releases.append(("forward", layer)),
-        lambda layer: releases.append(("backward", layer)),
-        include_nested_units=include_nested_units,
-    )
     monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+
+    # Every unit belongs to the group, so no chunk-level completion remains.
+    assert register_fsdp_ep_overlap_schedule_hooks(torch.nn.Sequential(*layers), [plan]) is None
+
     plan.moe_combine.set_post_forward_hook.call_args.args[0]()
+    assert events == [("reshard", "layer0"), ("reshard", "experts"), ("reshard", "layer1")]
+
+    events.clear()
     plan.pre_dispatch_computation.set_post_backward_hook.call_args.args[0]()
-    forward_units = (*layers, layers[1].experts) if include_nested_units else layers
-    assert releases == [("forward", unit) for unit in forward_units] + [
-        ("backward", layers[1]),
-        ("backward", layers[0]),
+    assert events == [
+        ("reshard", "layer1"),
+        ("complete", "layer1"),
+        ("reshard", "experts"),
+        ("complete", "experts"),
+        ("reshard", "layer0"),
+        ("complete", "layer0"),
     ]
 
 
