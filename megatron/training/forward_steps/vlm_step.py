@@ -26,8 +26,9 @@ Bridge-compatible ``visual_inputs.normalized_for_model()`` object). Packing,
 when enabled, happens in the collator, not in this step.
 
 As in Bridge, every TP/PP/CP rank executing this step needs a matching iterator;
-visual metadata is needed even on middle pipeline stages. MLM's TP-rank-zero
-GPT dataset provider does not satisfy this VLM loader contract.
+visual metadata is needed even on middle pipeline stages. MLM's GPT dataset
+provider builds on tensor-parallel rank 0 of the first and last pipeline stages
+unless cfg.data.dataloader.build_on_every_rank is set.
 """
 
 from collections.abc import Callable, Iterator, Mapping
@@ -84,7 +85,10 @@ def get_batch(
     Labels and supervision masks are needed on output and MTP chunks.
     """
     if data_iterator is None:
-        raise ValueError("vlm_step requires a matching data iterator on every model-parallel rank")
+        raise ValueError(
+            "vlm_step requires a matching data iterator on every model-parallel rank; for GPT "
+            "datasets, set cfg.data.dataloader.build_on_every_rank = True"
+        )
     sample = next(data_iterator)
     tokens = sample.get("tokens")
     if tokens is None:
