@@ -8,6 +8,7 @@ import importlib
 import importlib.metadata as metadata
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import marshal
@@ -17,6 +18,7 @@ import subprocess
 import sys
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
+from types import CodeType
 from urllib.parse import unquote, urlsplit
 
 LOGGER = logging.getLogger(__name__)
@@ -40,8 +42,17 @@ def check_bytecode_cache(cache: Path) -> None:
         expected = compile(
             source.read_bytes(), str(source), "exec", dont_inherit=True, optimize=level
         )
-        if data[:4] == importlib.util.MAGIC_NUMBER and data[16:] == marshal.dumps(expected):
-            return
+        if data[:4] == importlib.util.MAGIC_NUMBER:
+            stream = io.BytesIO(data[16:])
+            observed = marshal.load(stream)
+            # Marshal v2 preserves all code fields without interpreter-local
+            # string interning and reference-sharing flags from newer formats.
+            if (
+                isinstance(observed, CodeType)
+                and not stream.read(1)
+                and marshal.dumps(observed, 2) == marshal.dumps(expected, 2)
+            ):
+                return
     except (OSError, EOFError, ValueError, TypeError) as error:
         raise ValueError(f"Invalid conversion bytecode cache: {cache}") from error
     raise ValueError(f"Conversion bytecode does not match source: {cache}")

@@ -62,6 +62,10 @@ For each conversion run, create a fresh observed report in its artifact director
 ```
 
 The verifier checks real `AutoBridge` imports and editable distribution metadata.
+Generated Python caches must match freshly compiled tracked source, including
+nested code and source filenames. The comparison normalizes marshal interning
+and reference-sharing state across interpreters. Malformed, trailing or altered
+bytecode still fails verification.
 Fixture tests verify the guard's behavior, not a real image or conversion run:
 
 ```bash
