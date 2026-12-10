@@ -65,60 +65,40 @@ def test_flashinfer_mxfp8_active_row_policy(token_capacity, use_bounded_rows, ex
     )
 
 
-@pytest.mark.parametrize("local_expert_offset", [0, 2])
-def test_clamped_routed_mxfp8_preserves_probabilities_and_masks_padding(
-    monkeypatch, local_expert_offset
-):
+@pytest.mark.parametrize(("offset", "padding_expert"), [(0, 2), (2, 0)])
+def test_clamped_routing_preserves_fp32_and_masks_padding(monkeypatch, offset, padding_expert):
     adapter = flashinfer_mxfp8_module
-    weight = adapter.FlashInferRoutedMXFP8Weight(
-        data=torch.empty(2, 128, 128),
-        scale=torch.empty(2, 128, 4),
-        logical_rows=128,
-        logical_cols=128,
-        padded_rows=128,
-        padded_cols=128,
+    hidden = torch.ones(1, 128, dtype=torch.bfloat16)
+    weight = SimpleNamespace(
+        data=torch.empty(2, 128, 128), logical_cols=128, logical_rows=128, padded_cols=128
     )
-    hidden = torch.zeros(3, 128, dtype=torch.bfloat16)
-    routing = torch.tensor([[0, 2], [1, 3], [-1, -1]])
-    probabilities = torch.tensor([[0.123456, 0.876544], [0.234567, 0.765433], [1.0, 1.0]])
-    limit = torch.full((2,), 0.5)
-    result = torch.ones_like(hidden)
     out = torch.zeros_like(hidden)
-    monkeypatch.setattr(adapter, "require_flashinfer_routed_mxfp8", lambda: None)
-    monkeypatch.setattr(
-        adapter, "WeightLayout", SimpleNamespace(MajorK=SimpleNamespace(value=0)), raising=False
-    )
-    monkeypatch.setattr(
-        adapter, "Fp8QuantizationType", SimpleNamespace(MxFp8=object()), raising=False
-    )
-    monkeypatch.setattr(adapter, "quantize_routed_mxfp8_input", lambda x, cols: (x, weight.scale))
+    limit = torch.full((2,), 0.5)
 
-    def launch(**kwargs):
-        ids, probs = kwargs["topk_ids"]
-        torch.testing.assert_close(ids[:2], routing[:2].to(torch.int32), rtol=0, atol=0)
-        torch.testing.assert_close(probs[:2], probabilities[:2], rtol=0, atol=0)
-        assert torch.all(ids[2] == (local_expert_offset + 2) % 4)
-        assert torch.count_nonzero(probs[2]) == 0
-        assert kwargs["gemm1_clamp_limit"] is limit
-        assert kwargs["local_expert_offset"] == local_expert_offset
-        assert kwargs["local_num_experts"] == 2
-        return result
+    def launch(x, scale, routing, fc1, fc2, **kwargs):
+        ids, probs = routing
+        torch.testing.assert_close(ids, torch.tensor([[1, padding_expert]], dtype=torch.int32))
+        torch.testing.assert_close(probs, torch.tensor([[0.123456, 0.0]]), rtol=0, atol=0)
+        assert kwargs["activation_clamp_limit"] is limit
+        assert kwargs["local_expert_offset"] == offset
+        return hidden
 
-    monkeypatch.setattr(adapter, "trtllm_fp8_block_scale_routed_moe", launch, raising=False)
+    monkeypatch.setattr(adapter, "quantize_routed_mxfp8_input", lambda x, cols: (x, None))
+    monkeypatch.setattr(adapter, "flashinfer_routed_mxfp8_moe_prequantized", launch)
     actual = adapter.flashinfer_routed_mxfp8_moe(
         hidden,
-        routing,
-        probabilities,
+        torch.tensor([[1, -1]]),
+        torch.tensor([[0.123456, 1.0]]),
         weight,
         weight,
         num_experts=4,
-        local_expert_offset=local_expert_offset,
+        local_expert_offset=offset,
         activation_type=12,
         activation_clamp_limit=limit,
         out=out,
     )
     assert actual is out
-    torch.testing.assert_close(actual, result, rtol=0, atol=0)
+    torch.testing.assert_close(out, hidden)
 
 
 def test_prepare_cutlass_mxfp8_weights_reuses_existing_swizzled_scale_bytes(monkeypatch):
