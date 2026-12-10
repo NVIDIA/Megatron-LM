@@ -926,23 +926,6 @@ _STATE_DIMS = {
 }
 
 
-def _reset_moe_layer_cache():
-    """Drop the process-global MoE layer cache in `megatron.core.inference.utils`.
-
-    The production cache follows the current model, but each test still clears its strong
-    layer references so teardown can release the prior model promptly. Historically a stale
-    cache made `set_decode_expert_padding` flip `drop_and_pad` on the previous model's
-    dispatchers while writing `moe_expert_capacity_factor` onto the current model config.
-    Live dispatchers then reached `preprocess` with `drop_and_pad=False` under a non-None
-    capacity factor, lowering the sync point to "before_permutation_1" and tripping the
-    dispatcher's "cuda_sync_point must be after cuda_dtoh_point" assertion.
-    """
-    from megatron.core.inference import utils as inference_utils
-
-    inference_utils.moe_layer_cache = None
-    inference_utils._moe_metadata_sync_initialized = False
-
-
 @pytest.mark.internal
 class TestMTPCudaGraphExpertParallel:
     """Tests for MTP CUDA-graphed inference with expert parallelism.
@@ -984,7 +967,6 @@ class TestMTPCudaGraphExpertParallel:
 
     def _build_model(self, inference_moe_token_dispatcher_type='nccl', model_type='gpt'):
         """Build a GPT or Hybrid model with MTP + MoE + local CUDA graphs."""
-        _reset_moe_layer_cache()
         model_parallel_cuda_manual_seed(123, inference_rng_tracker=True, force_reset_rng=True)
         mtp_num_layers = 2
         config = TransformerConfig(
@@ -1325,7 +1307,6 @@ class TestMtpKvCacheIdleExpertParallelRank:
 
     def _build_model(self, model_type='gpt'):
         """MoE + MTP model whose head is a single REPEATED attention layer."""
-        _reset_moe_layer_cache()
         model_parallel_cuda_manual_seed(123, inference_rng_tracker=True, force_reset_rng=True)
         mtp_num_layers = 1
         config = TransformerConfig(
