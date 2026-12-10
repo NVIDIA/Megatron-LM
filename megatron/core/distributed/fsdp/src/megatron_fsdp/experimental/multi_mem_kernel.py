@@ -37,11 +37,7 @@ if HAVE_TRITON:
 
     @triton.jit
     def _ld_reduce_bf16x8(addr):
-        """Sum 8 bf16 at ``addr`` over every peer.
-
-        NVSwitch accumulates above bf16 precision, but its result is not the exact sum
-        rounded once: it can be one bf16 ulp off (measured on 4 and 8 GB300s).
-        """
+        """Sum 8 bf16 at ``addr`` over every peer."""
         return tl.inline_asm_elementwise(
             asm="multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.bf16x2 "
             "{$0, $1, $2, $3}, [$4];",
@@ -102,10 +98,7 @@ if HAVE_TRITON:
         IS_BF16: tl.constexpr,
         WORD_STORES: tl.constexpr,
     ):
-        """Write the peer sum of 16-byte vector ``v`` at ``mc_base`` to vector ``v`` of ``out``.
-
-        ``WORD_STORES`` selects how ``_store_vector`` writes ``out``.
-        """
+        """Write the peer sum of 16-byte vector ``v`` at ``mc_base`` to vector ``v`` of ``out``."""
         vec = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = vec < nvec
         # The asm cannot be masked, so tail lanes reload the last valid vector.
@@ -136,8 +129,6 @@ def reduce_aligned(handle, src: torch.Tensor, out: torch.Tensor, start: int) -> 
 
     Covers the 16-byte-aligned middle of the range and returns it as ``(lo, hi)``, element
     indices into ``out``; the caller sums the unaligned head ``[0, lo)`` and tail ``[hi, n)``.
-    NVSwitch picks the summation order, so results repeat bit for bit but may differ from a
-    rank-order sum by rounding. Callers barrier before (partials written) and after.
     """
     elem = src.element_size()
     per_vec = _VECTOR_BYTES // elem
