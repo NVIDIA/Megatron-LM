@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import warnings
+from dataclasses import replace
 from typing import Optional
 
 from torch import Tensor
@@ -151,6 +152,16 @@ class HyperConnectionTransformerLayer(
         # The residual and norm hooks read it from the layer while this call runs.
         context = kwargs.pop("residual_stream_recompute_context", None)
         legacy_manager = kwargs.pop("mhc_recompute_manager", None)
+        aux_inputs = kwargs.get("aux_inputs")
+        if aux_inputs is not None and (
+            aux_inputs.residual_stream_recompute_context is not None
+            or aux_inputs.mhc_recompute_manager is not None
+        ):
+            context = context or aux_inputs.residual_stream_recompute_context
+            legacy_manager = legacy_manager or aux_inputs.mhc_recompute_manager
+            kwargs["aux_inputs"] = replace(
+                aux_inputs, residual_stream_recompute_context=None, mhc_recompute_manager=None
+            )
         if legacy_manager is not None:
             # Deprecated entry point: snapshot the manager's mutable block-end flag.
             if context is not None:

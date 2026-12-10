@@ -862,6 +862,11 @@ class _TransformerLayer(
                 context (Tensor): Updated context tensor if cross-attention is used,
                 otherwise None.
         """
+        if aux_inputs is not None:
+            context = aux_inputs.context
+            context_mask = aux_inputs.context_mask
+            inference_context = aux_inputs.inference_context
+            residual_stream_recompute_context = aux_inputs.residual_stream_recompute_context
         inference_context = deprecate_inference_params(inference_context, inference_params)
         if residual_stream_recompute_context is None:
             input_layernorm_output, residual, attn_state = self._run_input_layernorm(hidden_states)
@@ -1278,6 +1283,9 @@ class _TransformerLayer(
                     )
                 if kwargs.get("aux_inputs") is not None:
                     mlp_kwargs["aux_inputs"] = kwargs["aux_inputs"]
+                    residual_stream_recompute_context = kwargs[
+                        "aux_inputs"
+                    ].residual_stream_recompute_context
                 if kwargs.get("input_ids", None) is not None:
                     mlp_kwargs["input_ids"] = kwargs["input_ids"]
                 output = self._forward_mlp(
@@ -1292,21 +1300,17 @@ class _TransformerLayer(
 
     def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Forward shared inputs to the attention and MLP cores."""
-        kwargs = dict(
-            attention_mask=aux_inputs.attention_mask,
-            inference_context=aux_inputs.inference_context,
-            padding_mask=aux_inputs.padding_mask,
-            packed_seq_params=aux_inputs.packed_seq_params,
-            context=aux_inputs.context,
-            context_mask=aux_inputs.context_mask,
-            input_ids=aux_inputs.input_ids,
-            residual_stream_recompute_context=aux_inputs.residual_stream_recompute_context,
-        )
-        if aux_inputs.mhc_recompute_manager is not None:
-            kwargs["mhc_recompute_manager"] = aux_inputs.mhc_recompute_manager
         if self.config.cuda_graph_impl in ("local", "transformer_engine"):
             # Graph capture takes named tensors. Replay uses the same flat forward.
-            kwargs.update(
+            kwargs = dict(
+                attention_mask=aux_inputs.attention_mask,
+                inference_context=aux_inputs.inference_context,
+                padding_mask=aux_inputs.padding_mask,
+                packed_seq_params=aux_inputs.packed_seq_params,
+                context=aux_inputs.context,
+                context_mask=aux_inputs.context_mask,
+                input_ids=aux_inputs.input_ids,
+                residual_stream_recompute_context=aux_inputs.residual_stream_recompute_context,
                 rotary_pos_emb=aux_inputs.rotary_pos_emb,
                 rotary_pos_cos=aux_inputs.rotary_pos_cos,
                 rotary_pos_sin=aux_inputs.rotary_pos_sin,
@@ -1314,9 +1318,11 @@ class _TransformerLayer(
                 attention_bias=aux_inputs.attention_bias,
                 sequence_len_offset=aux_inputs.sequence_len_offset,
             )
+            if aux_inputs.mhc_recompute_manager is not None:
+                kwargs["mhc_recompute_manager"] = aux_inputs.mhc_recompute_manager
+            output = self(hidden_states, **kwargs)
         else:
-            kwargs["aux_inputs"] = aux_inputs
-        output = self(hidden_states, **kwargs)
+            output = self(hidden_states, aux_inputs=aux_inputs)
         # Local graphs may return only the hidden state, wrapped in a tuple.
         return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
 
@@ -1544,6 +1550,13 @@ class _TransformerLayer(
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
         """
+        if aux_inputs is not None:
+            inference_context = aux_inputs.inference_context
+            padding_mask = aux_inputs.padding_mask
+            packed_seq_params = aux_inputs.packed_seq_params
+            input_ids = aux_inputs.input_ids
+            residual_stream_recompute_context = aux_inputs.residual_stream_recompute_context
+
         if residual_stream_recompute_context is None:
             pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
                 hidden_states
@@ -2262,16 +2275,13 @@ class MoETransformerLayer(TransformerLayer):
         router, expert_compute, and postprocess calls.
         """
 
-        if aux_inputs is not None and not self.use_partial_cudagraphs:
-            return super()._forward_mlp(
-                hidden_states,
-                inference_context=inference_context,
-                padding_mask=padding_mask,
-                packed_seq_params=packed_seq_params,
-                input_ids=input_ids,
-                residual_stream_recompute_context=residual_stream_recompute_context,
-                aux_inputs=aux_inputs,
-            )
+        if aux_inputs is not None:
+            if not self.use_partial_cudagraphs:
+                return super()._forward_mlp(hidden_states, aux_inputs=aux_inputs)
+            inference_context = aux_inputs.inference_context
+            padding_mask = aux_inputs.padding_mask
+            packed_seq_params = aux_inputs.packed_seq_params
+            input_ids = aux_inputs.input_ids
 
         if inference_context is not None:
             assert not self.use_partial_cudagraphs, (

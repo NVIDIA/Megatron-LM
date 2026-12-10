@@ -311,20 +311,17 @@ class MambaLayer(
 
     def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run the complete residual layer through its normal module call."""
-        # Only eager forwards take the dataclass. Captured graph inputs stay flat.
-        eager_inputs = (
-            {}
-            if self.config.cuda_graph_impl in ("local", "transformer_engine")
-            else {"aux_inputs": aux_inputs}
-        )
-        output = self(
-            hidden_states,
-            inference_context=aux_inputs.inference_context,
-            packed_seq_params=aux_inputs.packed_seq_params,
-            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
-            residual_stream_recompute_context=aux_inputs.residual_stream_recompute_context,
-            **eager_inputs,
-        )
+        if self.config.cuda_graph_impl in ("local", "transformer_engine"):
+            # Graph capture and replay use named inputs.
+            output = self(
+                hidden_states,
+                inference_context=aux_inputs.inference_context,
+                packed_seq_params=aux_inputs.packed_seq_params,
+                packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+                residual_stream_recompute_context=aux_inputs.residual_stream_recompute_context,
+            )
+        else:
+            output = self(hidden_states, aux_inputs=aux_inputs)
         return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
 
     def forward(
@@ -357,12 +354,16 @@ class MambaLayer(
                 packed-sequence metadata for chunkwise CP.
             residual_stream_recompute_context (ResidualStreamRecomputeContext, optional):
                 Call-local ordered replay state for a configured residual connection.
+            aux_inputs (AuxInputs, optional): Shared inputs to pass to the mixer's layer interface.
 
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
         """
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+
+        if aux_inputs is not None:
+            residual_stream_recompute_context = aux_inputs.residual_stream_recompute_context
 
         # Whole-layer + mixer lens spans, mirroring transformer_layer.py so the hybrid
         # model's Mamba layers aren't a blind spot in the per-layer breakdown (they were

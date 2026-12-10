@@ -34,7 +34,7 @@ from megatron.core.models.hybrid.shortcut_block import (
 )
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.recompute import checkpointed_forward
+from megatron.core.recompute import CheckpointedForward
 from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
@@ -781,13 +781,12 @@ class HybridStack(MegatronModule):
 
         with outer_fp8_context:
             if self.config.recompute_granularity == 'full' and self.training:
-                hidden_states = checkpointed_forward(
+                checkpoint = CheckpointedForward(
                     self,
-                    hidden_states,
                     use_inner_quantization_context=(use_inner_fp8_context or use_fp4_context),
                     cp_layout_state=cp_layout_state,
-                    aux_inputs=aux_inputs,
                 )
+                hidden_states, _ = checkpoint.layer_interface(hidden_states, aux_inputs)
             else:
                 for layer_idx, (physical_layer_idx, layer_config, layer) in enumerate(
                     zip(

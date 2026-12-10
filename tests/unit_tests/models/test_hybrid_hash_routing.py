@@ -204,8 +204,8 @@ def test_hybrid_stack_passes_shared_ids_and_non_transformer_ignores_them():
 
     run_stack(stack, input_ids)
 
-    assert transformer_layer.calls[0]['input_ids'] is input_ids
-    assert learned_transformer_layer.calls[0]['input_ids'] is input_ids
+    assert transformer_layer.calls[0]['aux_inputs'].input_ids is input_ids
+    assert learned_transformer_layer.calls[0]['aux_inputs'].input_ids is input_ids
     assert non_transformer_layer.num_calls == 1
 
 
@@ -215,7 +215,7 @@ def test_hybrid_stack_preserves_absent_ids_as_none():
 
     run_stack(stack, input_ids=None)
 
-    assert transformer_layer.calls[0]['input_ids'] is None
+    assert transformer_layer.calls[0]['aux_inputs'].input_ids is None
 
 
 @pytest.mark.parametrize("recompute_method", [None, "uniform", "block"])
@@ -291,8 +291,8 @@ def test_hybrid_stack_full_recompute_preserves_ids_and_non_transformer_signature
 
     run_stack(stack, input_ids)
 
-    assert transformer_layer.calls[0]['input_ids'] is input_ids
-    assert learned_transformer_layer.calls[0]['input_ids'] is input_ids
+    assert transformer_layer.calls[0]['aux_inputs'].input_ids is input_ids
+    assert learned_transformer_layer.calls[0]['aux_inputs'].input_ids is input_ids
     assert non_transformer_layer.num_calls == 1
 
 
