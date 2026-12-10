@@ -18,11 +18,16 @@ from megatron.core.transformer.transformer_layer_mixins import (
 )
 
 
+def _skip_inner_te_cudagraph() -> bool:
+    """The mHC wrapper owns capture and replay for this layer."""
+    return False
+
+
 class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
     """Capture the wrapper's TE scopes and replay them on the current microbatch."""
 
-    def _validate_te_graph_inner_layer(self) -> None:
-        """Check supported scopes after the wrapper has installed its inner layer."""
+    def _configure_te_graph_inner_layer(self) -> None:
+        """Validate the scope and disable nested TE dispatch on the installed inner layer."""
         layer = self.inner_layer
         if self._is_attention_graph_split() and not (
             isinstance(layer.mlp, IdentityOp) and isinstance(layer.cross_attention, IdentityOp)
@@ -39,6 +44,9 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
                     "Hybrid mHC partial MoE graphs require a MoE-only inner layer. "
                     "Use separate attention and MoE layers in the Hybrid pattern."
                 )
+
+        if isinstance(layer, TECudaGraphMixin):
+            layer._should_call_te_cudagraph = _skip_inner_te_cudagraph
 
     def get_layer_static_inputs(self, seq_length: int, micro_batch_size: int) -> dict:
         """Build static inputs with the wrapper's n-stream residual width.

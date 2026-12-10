@@ -104,9 +104,20 @@ class RecordingNonTransformerLayer(torch.nn.Module):
         self.layer_number = layer_number
         self.num_calls = 0
 
-    def layer_interface(self, hidden_states, aux_inputs):
+    def forward(
+        self,
+        hidden_states,
+        attention_mask=None,
+        inference_context=None,
+        rotary_pos_emb=None,
+        *,
+        packed_seq_params=None,
+    ):
         self.num_calls += 1
-        return hidden_states, LayerAuxOutputs()
+        return hidden_states
+
+    def layer_interface(self, hidden_states, aux_inputs):
+        return self(hidden_states), LayerAuxOutputs()
 
 
 class RecordingDecoder:
@@ -228,9 +239,12 @@ def test_hybrid_stack_scopes_chunkwise_metadata_before_layer_calls(monkeypatch, 
             self.calls = []
 
         def layer_interface(self, hidden_states, aux_inputs):
-            # Record the call boundary, before any layer binding or graph dispatch.
-            self.calls.append(aux_inputs)
+            self.calls.append(aux_inputs.packed_sequence_cp_metadata)
             return hidden_states, LayerAuxOutputs()
+
+        def forward(self, hidden_states, *, packed_sequence_cp_metadata=None, **kwargs):
+            self.calls.append(packed_sequence_cp_metadata)
+            return hidden_states
 
     layers = [RecordingMetadataLayer(i + 1) for i in range(3)]
     config_overrides = (
@@ -267,9 +281,9 @@ def test_hybrid_stack_scopes_chunkwise_metadata_before_layer_calls(monkeypatch, 
         assert len(layer.calls) == (1 if recompute_method is None else 2)
         for call in layer.calls:
             if index == 1:
-                assert call.packed_sequence_cp_metadata is metadata
+                assert call is metadata
             else:
-                assert call.packed_sequence_cp_metadata is None
+                assert call is None
 
 
 def test_hybrid_stack_full_recompute_preserves_ids_and_non_transformer_signature(monkeypatch):
@@ -291,8 +305,8 @@ def test_hybrid_stack_full_recompute_preserves_ids_and_non_transformer_signature
 
     run_stack(stack, input_ids)
 
-    assert transformer_layer.calls[0]['aux_inputs'].input_ids is input_ids
-    assert learned_transformer_layer.calls[0]['aux_inputs'].input_ids is input_ids
+    assert transformer_layer.calls[0]['input_ids'] is input_ids
+    assert 'input_ids' not in learned_transformer_layer.calls[0]
     assert non_transformer_layer.num_calls == 1
 
 

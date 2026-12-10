@@ -5,7 +5,6 @@ from typing import Optional, Tuple
 
 from torch import Tensor
 
-from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection_cuda_graphs import (
@@ -49,9 +48,7 @@ class HyperConnectionHybridLayer(
         self.inner_layer = layer
         self.layer_number = layer.layer_number
         if config.cuda_graph_impl == "transformer_engine":
-            self._validate_te_graph_inner_layer()
-            if isinstance(layer, TECudaGraphMixin):
-                layer.owns_te_cuda_graph = False
+            self._configure_te_graph_inner_layer()
         self.hyper_connection = HyperConnectionModule(config=config, layer_number=self.layer_number)
         if config.params_dtype is not None:
             convert_module_to_dtype_except_fp32_marked(self.hyper_connection, config.params_dtype)
@@ -142,9 +139,19 @@ class HyperConnectionHybridLayer(
         return output, LayerAuxOutputs()
 
     def forward(
-        self, hidden_states: Tensor, aux_inputs: AuxInputs
+        self, hidden_states: Tensor, aux_inputs: AuxInputs | None = None, **checkpoint_inputs
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Run the wrapped hybrid layer through one layer-boundary mHC update."""
+        if aux_inputs is None:
+            # Full recomputation calls each layer with named inputs.
+            if not (
+                type(self.config) is layer_utils.MambaLayerConfig
+                and self.config.linear_cp_mode == "chunkwise"
+            ):
+                checkpoint_inputs.pop("packed_sequence_cp_metadata", None)
+            aux_inputs = AuxInputs(**checkpoint_inputs)
+        elif checkpoint_inputs:
+            raise TypeError("Pass either aux_inputs or named checkpoint inputs.")
         mhc_recompute_manager = aux_inputs.mhc_recompute_manager
         aggregated, h_res, h_post, residual = self.hyper_connection(
             hidden_states, mhc_recompute_manager=mhc_recompute_manager, return_residual=True

@@ -8,11 +8,10 @@ import pytest
 import torch
 from torch import nn
 from torch.utils._pytree import tree_flatten, tree_unflatten
-from torch.utils.checkpoint import checkpoint
 
-from megatron.core.recompute import CheckpointedForward, checkpointed_forward
+from megatron.core.recompute import checkpointed_forward
 from megatron.core.transformer.attention import SelfAttention
-from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerInterface
+from megatron.core.transformer.layer_interface import AuxInputs, LayerInterface
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
 
@@ -70,50 +69,6 @@ def test_graph_receives_flat_tensor_inputs(result_as_tuple):
     layer.cudagraph_manager = replay
     output, aux = layer.layer_interface(hidden, AuxInputs(rotary_pos_cos_sin=rope))
     assert output is hidden and aux.bias is None
-
-
-@pytest.mark.parametrize("method", ["block", "uniform"])
-def test_checkpoint_layer_interface_replays_aux_inputs(monkeypatch, method):
-    class Core(nn.Module):
-        config = SimpleNamespace()
-
-        def layer_interface(self, hidden_states, aux_inputs):
-            torch.testing.assert_close(aux_inputs.input_ids, ids)
-            return (
-                hidden_states * aux_inputs.rotary_pos_emb[1] + aux_inputs.attention_bias,
-                LayerAuxOutputs(),
-            )
-
-    def run_checkpoint(function, config, tp_group, *args, **kwargs):
-        return checkpoint(function, *args, use_reentrant=True)
-
-    monkeypatch.setattr("megatron.core.recompute.precision_aware_checkpoint", run_checkpoint)
-    block = SimpleNamespace(
-        config=SimpleNamespace(
-            fp8=False,
-            fp4=False,
-            recompute_method=method,
-            recompute_num_layers=2,
-            enable_mhc_connections=False,
-            distribute_saved_activations=False,
-        ),
-        layers=[Core(), Core()],
-        pg_collection=SimpleNamespace(tp=None),
-        num_layers_per_pipeline_rank=2,
-    )
-    hidden = torch.ones(2, requires_grad=True)
-    gain = torch.tensor(3.0, requires_grad=True)
-    bias = torch.tensor(2.0, requires_grad=True)
-    ids = torch.arange(2)
-    inputs = AuxInputs(rotary_pos_emb=(None, gain * 1), attention_bias=bias * 1, input_ids=ids)
-    runner = CheckpointedForward(block, use_inner_quantization_context=False)
-    result, aux = runner.layer_interface(hidden, inputs)
-    assert aux.bias is None
-    result.sum().backward()
-    torch.testing.assert_close(result, torch.full_like(hidden, 17))
-    torch.testing.assert_close(hidden.grad, torch.full_like(hidden, 9))
-    torch.testing.assert_close(gain.grad, torch.tensor(16.0))
-    torch.testing.assert_close(bias.grad, torch.tensor(8.0))
 
 
 @pytest.mark.parametrize("extract", [False, True])
