@@ -340,8 +340,9 @@ def test_communication_overlap_matches_bridge_setup(name, launch_size):
     keeps_param_gather_overlap = "deterministic" not in name or name in LIBRARY
     assert cfg.ddp.overlap_param_gather is keeps_param_gather_overlap
     assert cfg.optimizer.overlap_param_gather is keeps_param_gather_overlap
-    if cfg.model.transformer.virtual_pipeline_model_parallel_size:
-        assert cfg.ddp.align_param_gather is keeps_param_gather_overlap
+    # Bridge's derivation: interleaved pipelines align the parameter gather, overlapped or not.
+    virtual_pipeline = cfg.model.transformer.virtual_pipeline_model_parallel_size
+    assert cfg.ddp.align_param_gather is bool(virtual_pipeline)
 
 
 @pytest.mark.parametrize("name,base", DETERMINISTIC.items())
@@ -464,5 +465,7 @@ def test_runner_dry_run_with_text_step(name, monkeypatch, capsys):
 
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
     monkeypatch.setattr(container, "safe_get_world_size", lambda: 8)
-    run_recipe.main(["--recipe", f"{MODULE}:{name}", "--dry-run", "model.dsa_kernel_backend=none"])
+    run_recipe.main(
+        ["--recipe", f"{MODULE}:{name}", "--dry-run", "model.transformer.dsa_kernel_backend=none"]
+    )
     assert "Recipe config (not finalized)" in capsys.readouterr().out
