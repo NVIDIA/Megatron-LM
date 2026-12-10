@@ -53,6 +53,9 @@ def _fake_dsa_namespaces_report_a_legacy_frontend(monkeypatch):
     monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_frontend_version", frontend_version)
 
 
+pytestmark = pytest.mark.single_rank
+
+
 # Disabled in dev (flaky_in_dev) and LTS (flaky) CI: this real-kernel cuDNN/flash_mla
 # case fails with a CUDA error in CI (deterministic, not truly flaky). Re-enable once the
 # kernel/build root cause is resolved.

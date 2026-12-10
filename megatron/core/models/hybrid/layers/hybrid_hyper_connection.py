@@ -690,6 +690,14 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
             submodules += group_tail._get_submodules_under_cudagraphs()
         return submodules
 
+    def create_mcore_cudagraph_manager(self, config: TransformerConfig) -> None:
+        """Keep the existing local-graph ownership on the inner layer.
+
+        This wrapper owns TE training graphs only. In particular, inheriting the
+        graphable protocol must not create a second local manager around the
+        inner layer's existing manager.
+        """
+
     def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
         """Delegate to the wrapped layer; residual mixing remains outside the estimate."""
         return estimate_layer_flops(
@@ -954,6 +962,29 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
                 f"hidden-state shape. Got {tuple(layer_output.shape)} from wrapped branch "
                 f"vs {tuple(aggregated.shape)} input."
             )
+
+        hidden_states = self._apply_mhc_post(
+            h_res,
+            residual,
+            h_post,
+            layer_output_with_bias,
+            dropout_prob=dropout_prob,
+            bias_dropout_fusion=bias_dropout_fusion,
+            mhc_recompute_manager=mhc_recompute_manager,
+        )
+        return hidden_states
+
+    def _apply_mhc_post(
+        self,
+        h_res: Tensor,
+        residual: Tensor,
+        h_post: Tensor,
+        layer_output_with_bias: Tuple[Tensor, Optional[Tensor]],
+        dropout_prob: float,
+        bias_dropout_fusion: bool,
+        mhc_recompute_manager=None,
+    ) -> Tensor:
+        """Expand the branch output back to n streams with H_res, H_post and bias-dropout-add."""
         is_last_in_recompute_block = bool(
             mhc_recompute_manager is not None
             and getattr(mhc_recompute_manager, "is_last_layer_in_recompute_block", False)

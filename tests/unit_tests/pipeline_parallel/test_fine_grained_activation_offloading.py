@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Tuple
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from megatron.core._rank_utils import safe_get_rank
 from megatron.core.extensions.te_cuda_graphs import (
@@ -31,6 +32,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     OffloadTensorPool,
     PipelineOffloadManager,
 )
+from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CheckpointWithoutOutput,
@@ -1071,6 +1073,7 @@ def _build_gpt_model(
     mtp_num_layers: Optional[int] = None,
     use_transformer_engine_op_fuser: bool = False,
     recompute_modules: Optional[List[str]] = None,
+    config_overrides: Optional[dict] = None,
 ) -> GPTModel:
     """Build a GPTModel that uses TE-based transformer layer spec."""
     model_parallel_cuda_manual_seed(seed)
@@ -1084,7 +1087,7 @@ def _build_gpt_model(
         recompute_modules = list(recompute_modules)
     if enable_hyper_connections and mhc_recompute_layer_num is not None:
         recompute_modules.append("mhc")
-    transformer_config = ConfigClass(
+    config_kwargs = dict(
         num_layers=num_layers,
         hidden_size=hidden_size,
         num_attention_heads=num_attention_heads,
@@ -1130,20 +1133,22 @@ def _build_gpt_model(
         attn_res_impl=attn_res_impl,
         mtp_num_layers=mtp_num_layers,
     )
+    config_kwargs.update(config_overrides or {})
+    transformer_config = ConfigClass(**config_kwargs)
     transformer_layer_spec = get_gpt_layer_with_transformer_engine_spec(
-        num_experts=num_experts,
-        moe_grouped_gemm=num_experts is not None,
-        multi_latent_attention=is_mla,
-        qk_layernorm=qk_layernorm and not is_mla,
-        use_te_op_fuser=use_transformer_engine_op_fuser,
-        enable_hyper_connection=enable_hyper_connections,
-        enable_attention_residual=enable_attention_residuals,
+        num_experts=transformer_config.num_moe_experts,
+        moe_grouped_gemm=transformer_config.moe_grouped_gemm,
+        multi_latent_attention=transformer_config.multi_latent_attention,
+        qk_layernorm=transformer_config.qk_layernorm,
+        use_te_op_fuser=transformer_config.use_transformer_engine_op_fuser,
+        enable_hyper_connection=transformer_config.enable_hyper_connections,
+        enable_attention_residual=transformer_config.enable_attention_residuals,
     )
     mtp_block_spec = (
         get_gpt_mtp_block_spec(
             config=transformer_config, spec=transformer_layer_spec, use_transformer_engine=True
         )
-        if mtp_num_layers is not None
+        if transformer_config.mtp_num_layers is not None
         else None
     )
     gpt_model = GPTModel(
@@ -1242,9 +1247,18 @@ def _run_one_iter_and_capture(
     # Keep warmup-created grad buffers resident so the peak-memory check still
     # compares the steady-state allocator footprint, but remove accumulated
     # warmup values before capturing correctness grads.
-    for p in model.parameters():
-        if p.grad is not None:
-            p.grad.zero_()
+    for parameter in model.parameters():
+        if getattr(parameter, "grad_added_to_main_grad", False):
+            parameter.grad = None
+        if model.config.gradient_accumulation_fusion:
+            if not hasattr(parameter, "main_grad"):
+                parameter.main_grad = torch.zeros_like(parameter, dtype=torch.float32)
+                parameter.overwrite_main_grad = False
+                parameter.zero_out_wgrad = False
+            parameter.main_grad.zero_()
+            parameter.grad_added_to_main_grad = False
+        if parameter.grad is not None:
+            parameter.grad.zero_()
 
     torch.cuda.reset_peak_memory_stats()
     logits = model(input_ids=input_ids, position_ids=position_ids, attention_mask=attention_mask)
@@ -1255,8 +1269,13 @@ def _run_one_iter_and_capture(
 
     # capture all gradients for correctness
     grads: Dict[str, torch.Tensor] = {}
-    for name, p in model.named_parameters():
-        grads[name] = p.grad.detach().float().cpu() if p.grad is not None else None
+    for name, parameter in model.named_parameters():
+        grad = (
+            parameter.main_grad
+            if getattr(parameter, "grad_added_to_main_grad", False)
+            else parameter.grad
+        )
+        grads[name] = grad.detach().float().cpu() if grad is not None else None
 
     return logits.detach().float().cpu(), grads, peak_bytes
 
@@ -1516,17 +1535,18 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
 @pytest.mark.parametrize(
     "is_moe, is_mla, offload_modules, activation_offload_fraction, buffer_size_gib, "
-    "enable_attention_residuals, attn_res_impl, mtp_num_layers, recompute_modules",
+    "enable_attention_residuals, attn_res_impl, mtp_num_layers, recompute_modules, "
+    "config_overrides",
     [
         # Dense GPT modules
-        (False, True, ["attn_norm"], 1.0, 0.0, False, "eager", None, None),
-        (True, False, ["qkv_linear"], 1.0, 0.0, False, "eager", None, None),
-        (True, False, ["core_attn"], 1.0, 0.0, False, "eager", None, None),
+        (False, True, ["attn_norm"], 1.0, 0.0, False, "eager", None, None, None),
+        (True, False, ["qkv_linear"], 1.0, 0.0, False, "eager", None, None, None),
+        (True, False, ["core_attn"], 1.0, 0.0, False, "eager", None, None, None),
         # # attn_proj depends on core_attn (validated in TransformerConfig.__post_init__)
-        (True, True, ["core_attn", "attn_proj"], 1.0, 0.0, False, "eager", None, None),
-        (True, False, ["mlp_norm"], 1.0, 0.0, False, "eager", None, None),
-        (True, False, ["expert_fc1"], 1.0, 0.0, False, "eager", None, None),
-        (True, False, ["moe_act"], 1.0, 0.0, False, "eager", None, None),
+        (True, True, ["core_attn", "attn_proj"], 1.0, 0.0, False, "eager", None, None, None),
+        (True, False, ["mlp_norm"], 1.0, 0.0, False, "eager", None, None, None),
+        (True, False, ["expert_fc1"], 1.0, 0.0, False, "eager", None, None, None),
+        (True, False, ["moe_act"], 1.0, 0.0, False, "eager", None, None, None),
         # One eager partial-offload case across attention and MoE groups.
         (
             True,
@@ -1538,10 +1558,11 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             "eager",
             None,
             None,
+            None,
         ),
         # Non-power-of-two pinned storage with fixed and variable activation shapes.
-        (False, True, ["attn_norm"], 1.0, 1.5, False, "eager", None, None),
-        (True, False, ["moe_act"], 1.0, 1.5, False, "eager", None, None),
+        (False, True, ["attn_norm"], 1.0, 1.5, False, "eager", None, None, None),
+        (True, False, ["moe_act"], 1.0, 1.5, False, "eager", None, None, None),
         (
             True,
             False,
@@ -1550,6 +1571,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             1.5,
             False,
             "eager",
+            None,
             None,
             None,
         ),
@@ -1572,6 +1594,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             "eager",
             None,
             [],
+            None,
             id="attnres-all-non-fused-eager",
         ),
         pytest.param(
@@ -1592,6 +1615,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             "compile",
             None,
             [],
+            None,
             id="attnres-all-non-fused-compile",
         ),
         pytest.param(
@@ -1612,6 +1636,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             "fla",
             None,
             [],
+            None,
             id="attnres-all-non-fused-fla",
         ),
         # The whole fused grouped MLP boundary is mutually exclusive with expert_fc1/moe_act.
@@ -1625,6 +1650,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             "fla",
             None,
             [],
+            None,
             id="attnres-fused-group-mlp",
         ),
         # Two MTP depths exercise the longer-lived trunk source tuple with all non-fused groups.
@@ -1646,6 +1672,7 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             "eager",
             2,
             ["layernorm", "moe_act"],
+            None,
             id="attnres-mtp2-all-non-fused",
         ),
         pytest.param(
@@ -1666,7 +1693,60 @@ def test_partial_offload_warmup_preserves_attention_output(monkeypatch, attentio
             "fla",
             None,
             ["layernorm", "moe_act"],
+            None,
             id="attnres-all-non-fused-selective-recompute",
+        ),
+        (
+            True,
+            False,
+            ["fused_moe_op"],
+            1.0,
+            0.0,
+            False,
+            "eager",
+            None,
+            None,
+            {
+                "moe_megakernel_backend": "te",
+                "use_cpu_initialization": False,
+                "expert_model_parallel_size": 2,
+                "expert_tensor_parallel_size": 1,
+                "params_dtype": torch.bfloat16,
+                "gated_linear_unit": True,
+                "activation_func": F.silu,
+                "add_bias_linear": False,
+                "moe_router_dtype": "fp32",
+                "moe_single_grouped_weight": True,
+                "gradient_accumulation_fusion": True,
+                "recompute_modules": ["layernorm"],
+            },
+        ),
+        (
+            True,
+            False,
+            ["fused_moe_op"],
+            1.0,
+            0.0,
+            False,
+            "eager",
+            None,
+            None,
+            {
+                "moe_megakernel_backend": "te",
+                "use_cpu_initialization": False,
+                "expert_model_parallel_size": 2,
+                "expert_tensor_parallel_size": 1,
+                "params_dtype": torch.bfloat16,
+                "gated_linear_unit": True,
+                "activation_func": F.silu,
+                "add_bias_linear": False,
+                "moe_router_dtype": "fp32",
+                "moe_single_grouped_weight": True,
+                "gradient_accumulation_fusion": True,
+                "recompute_modules": ["layernorm"],
+                "fp8": "e4m3",
+                "fp8_recipe": "mxfp8",
+            },
         ),
     ],
 )
@@ -1680,12 +1760,13 @@ def test_gpt_fine_grained_activation_offloading_correctness_and_memory(
     attn_res_impl: str,
     mtp_num_layers: Optional[int],
     recompute_modules: Optional[List[str]],
+    config_overrides: Optional[dict],
     monkeypatch,
 ):
     """
     Initialize a GPTModel and verify:
     - forward output correctness under each offload_modules setting
-    - backward gradient correctness (subset)
+    - backward gradient correctness (all parameters)
     - peak GPU memory is reduced roughly as expected (based on recorded offload bytes)
     """
     if attn_res_impl == "fla":
@@ -1699,8 +1780,19 @@ def test_gpt_fine_grained_activation_offloading_correctness_and_memory(
     os.environ.pop("NVTE_FLASH_ATTN", None)
     os.environ.pop("NVTE_UNFUSED_ATTN", None)
     # os.environ["NVTE_FLASH_ATTN"] = "1"
+    config_overrides = config_overrides or {}
+    if config_overrides.get("fp8_recipe") == "mxfp8" and torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("MXFP8 requires Blackwell or newer")
+    expert_parallel_size = config_overrides.get("expert_model_parallel_size", 1)
+    is_te_moe = config_overrides.get("moe_megakernel_backend") == "te"
+    if Utils.world_size % expert_parallel_size:
+        pytest.skip(f"Requires a world size divisible by EP={expert_parallel_size}")
     _enable_te_cpu_offload_v1(monkeypatch)
-    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        expert_model_parallel_size=expert_parallel_size,
+    )
 
     seed = 123
     # Choose shapes large enough to make memory deltas stable but still fast.
@@ -1766,6 +1858,7 @@ def test_gpt_fine_grained_activation_offloading_correctness_and_memory(
             mtp_num_layers=mtp_num_layers,
             use_transformer_engine_op_fuser=use_transformer_engine_op_fuser,
             recompute_modules=recompute_modules,
+            config_overrides=config_overrides,
         ).cuda()
         base_model.train()
         base_params = _capture_params(base_model)
@@ -1803,6 +1896,7 @@ def test_gpt_fine_grained_activation_offloading_correctness_and_memory(
             offload_modules=offload_modules,
             min_offloaded_tensor_size=1024,  # force offloading for UT determinism
             is_mla=is_mla,
+            config_overrides=config_overrides,
             activation_offload_fraction=activation_offload_fraction,
             fine_grained_offloading_buffer_size_gib=buffer_size_gib,
             enable_attention_residuals=enable_attention_residuals,
@@ -1872,6 +1966,8 @@ def test_gpt_fine_grained_activation_offloading_correctness_and_memory(
         expected_offload_bytes = _expected_unique_offload_bytes(
             mgr, _offload_summary_groups(offload_modules)
         )
+        if is_te_moe:
+            assert expected_offload_bytes > 0
         expected_offload_mib = expected_offload_bytes / (1024**2)
         pool = mgr.cpu_tensor_pool
         assert pool.uses_fixed_buffer == bool(buffer_size_gib)
@@ -1901,7 +1997,9 @@ def test_gpt_fine_grained_activation_offloading_correctness_and_memory(
             if gb is None or go is None:
                 assert gb is None and go is None, f"Grad None mismatch for {name}"
                 continue
-            assert torch.allclose(go, gb, rtol=1e-3, atol=1e-3), f"Grad mismatch for {name}"
+            torch.testing.assert_close(
+                go, gb, rtol=1e-3, atol=1e-3, msg=lambda message: f"{name}: {message}"
+            )
 
         # 4) Memory checks (peak allocated over forward+backward)
         saved_mib = (base_peak - off_peak) / (1024**2)
@@ -3537,3 +3635,128 @@ def test_chunk_wise_cuda_graph_replays_yarn_and_mrope_rotary_tables(
     _reset_cuda_memory()
 
     _assert_chunk_graph_matches_eager(graph_logits, graph_grads, base_logits, base_grads)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading.")
+@pytest.mark.parametrize("fraction", [0.0, 0.5, 1.0])
+def test_offload_resident_groups_preserve_forward_chunks(monkeypatch, fraction):
+    """Keep chunk ownership through fixed-length native training when groups stay on GPU."""
+    Utils.initialize_model_parallel()
+    off_interface.reset_instance()
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        snapshots = []
+        copied_groups = []
+        original_bulk_offload = ChunkOffloadHandler.bulk_offload_group
+
+        def record_copied_group(handler, group):
+            original_bulk_offload(handler, group)
+            if any(isinstance(state, tuple) for state in group._tensors.values()):
+                copied_groups.append((handler.is_warmup, group._name))
+
+        monkeypatch.setattr(ChunkOffloadHandler, "bulk_offload_group", record_copied_group)
+        for enabled in (False, True):
+            config = TransformerConfig(
+                num_layers=4,
+                hidden_size=128,
+                num_attention_heads=4,
+                use_cpu_initialization=True,
+                attention_backend=AttnBackend.unfused,
+                qk_layernorm=True,
+                attention_dropout=0.0,
+                hidden_dropout=0.0,
+                bf16=True,
+                fine_grained_activation_offloading=enabled,
+                offload_modules=["core_attn", "attn_proj"] if enabled else [],
+                activation_offload_fraction=fraction,
+                min_offloaded_tensor_size=1024,
+            )
+            torch.manual_seed(31)
+            model_parallel_cuda_manual_seed(31)
+            model = (
+                GPTModel(
+                    config=config,
+                    transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(
+                        qk_layernorm=True
+                    ),
+                    vocab_size=256,
+                    max_sequence_length=128,
+                    pg_collection=groups,
+                )
+                .bfloat16()
+                .cuda()
+            )
+            optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
+
+            def forward_step(batches, model):
+                tokens, labels, positions = next(batches)
+                output = model(tokens, positions, None, labels=labels)
+
+                def loss_func(token_losses):
+                    loss = token_losses.float().mean()
+                    return loss, {"loss": loss.detach().clone()}
+
+                return output, loss_func
+
+            results = []
+            for _ in range(3):
+                optimizer.zero_grad(set_to_none=True)
+                positions = torch.arange(128, device="cuda").unsqueeze(0)
+                batches = []
+                for _ in range(2):
+                    tokens = torch.randint(0, 256, (1, 129), device="cuda")
+                    batches.append(
+                        (tokens[:, :-1].contiguous(), tokens[:, 1:].contiguous(), positions)
+                    )
+                losses = get_forward_backward_func()(
+                    forward_step_func=forward_step,
+                    data_iterator=iter(batches),
+                    model=model,
+                    num_microbatches=2,
+                    seq_length=128,
+                    micro_batch_size=1,
+                    forward_only=False,
+                    pg_collection=groups,
+                )
+                results.append(
+                    (
+                        [item["loss"].cpu() for item in losses],
+                        {
+                            name: p.grad.cpu().clone()
+                            for name, p in model.named_parameters()
+                            if p.grad is not None
+                        },
+                    )
+                )
+                optimizer.step()
+            snapshots.append(results)
+            del optimizer, model
+        torch.testing.assert_close(snapshots[1], snapshots[0], rtol=0, atol=0)
+        chunks = PipelineOffloadManager.get_instance()._cached_chunks_forward
+        assert len(chunks) == 2
+        for chunk in chunks:
+            core_attn_groups = [
+                group for group in chunk.offload_groups if group._name == "core_attn"
+            ]
+            assert len(core_attn_groups) == 4
+            assert all(group.total_offload_bytes > 0 for group in core_attn_groups)
+
+        assert copied_groups.count((True, "core_attn")) == 2 * math.ceil(4 * fraction)
+
+        for chunk in chunks:
+            eligible = [
+                group
+                for group in chunk.offload_groups
+                if not group.is_offload_margin and group.total_offload_bytes > 0
+            ]
+            assert sum(group.offload for group in eligible) == len(eligible) - int(
+                len(eligible) * (1 - fraction)
+            )
+
+        if fraction == 0.0:
+            assert copied_groups == []
+        assert copied_groups.count((False, "core_attn")) == {0.0: 0, 0.5: 8, 1.0: 12}[fraction]
+    finally:
+        torch.cuda.synchronize()
+        off_interface.reset_instance()
+        Utils.destroy_model_parallel()

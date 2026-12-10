@@ -90,8 +90,7 @@ def collect_linked_event_groups(
     # not by each leaf correlation, or those calls inflate the collective count.
     events = prof.events()
     linked_correlation_ids = _linked_correlation_ids(prof, events)
-    groups_by_operation: dict[int, EventGroup] = {}
-    groups_by_correlation: dict[int, EventGroup] = {}
+    operation_by_correlation: dict[int, int] = {}
     for event in events:
         correlation_id = linked_correlation_ids[id(event)]
         if event.device_type != DeviceType.CPU or not correlation_id:
@@ -104,11 +103,12 @@ def collect_linked_event_groups(
             node = node.cpu_parent
         if operation is None:
             continue
-        group = groups_by_operation.setdefault(operation.id, EventGroup())
-        # Correlated runtime calls can have no device event (for example an
-        # event record). Preserve those groups, but ignore uncorrelated async
-        # backend annotations that would otherwise count the operation twice.
-        groups_by_correlation[correlation_id] = group
+        operation_by_correlation[correlation_id] = operation.id
+
+    # Keep groups for correlated CPU operations even if they have no CUDA events.
+    group_by_operation: dict[int, EventGroup] = {}
+    for operation_id in operation_by_correlation.values():
+        group_by_operation.setdefault(operation_id, EventGroup())
 
     for event in events:
         if not _is_device_kernel(event):
@@ -117,12 +117,12 @@ def collect_linked_event_groups(
         assert (
             correlation_id is not None
         ), f"Could not recover the linked correlation id of device kernel {event.name!r}"
-        group = groups_by_correlation.get(correlation_id)
-        if group is None:
+        linked_operation_id = operation_by_correlation.get(correlation_id)
+        if linked_operation_id is None:
             continue
-        group.append(event)
+        group_by_operation[linked_operation_id].append(event)
 
-    return list(groups_by_operation.values())
+    return list(group_by_operation.values())
 
 
 def event_groups_overlap(first: EventGroup, second: EventGroup) -> bool:

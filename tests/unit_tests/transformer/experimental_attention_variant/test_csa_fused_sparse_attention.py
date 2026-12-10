@@ -17,6 +17,8 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils.csa_teac
     fused_csa_teacher_lse,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA adapter padding requires a GPU")
 @pytest.mark.parametrize("layout", ["sbhd", "thd"])
