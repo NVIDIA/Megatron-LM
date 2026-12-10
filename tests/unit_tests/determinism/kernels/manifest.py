@@ -851,6 +851,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_optimizer_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
             "tests/unit_tests/distributed/mfsdp_v2/test_mcore_muon.py",
+            "tests/unit_tests/test_layer_wise_expert_distopt.py",
         ),
         kind="external-lib",
         notes="multi_tensor l2norm / scale (TE, apex or local fallback) and fused Adam; "
@@ -858,7 +859,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "logging) launch the same multi_tensor kernels through multi_tensor_applier. The opt-in "
         "per-head split-QKV Muon update (batched Newton-Schulz per head width) is replayed in "
         "test_optimizer_kernels.py. "
-        "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
+        "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies. "
+        "test_layer_wise_expert_distopt steps an expert-parallel Adam table through the "
+        "distributed optimizer it gets beside the layer-wise one and checks that the table's "
+        "expert-DP replicas hold identical values afterwards.",
     ),
     KernelEntry(
         name="param_norm_constraints",
@@ -1396,11 +1400,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_engram_kernels.py",
             "tests/unit_tests/models/engram/test_engram_numerics.py",
+            "tests/unit_tests/models/engram/test_ownership_and_optimizer.py",
+            "tests/unit_tests/models/engram/test_distributed_lookup.py",
         ),
         kind="torch-op",
         notes="EP row owners sum gradients for repeated token IDs. The kernel tests replay both "
         "a local lookup and a two-rank lookup bit-exactly under GPU stream contention. "
-        "The numerical test compares outputs and gradients with an independent reference.",
+        "The numerical test compares outputs and gradients with an independent reference."
+        " The ownership checks verify exact repeated-row sums."
+        " The multi-rank checks compare owner gradients and an Adam step with a full table.",
     ),
     KernelEntry(
         name="dsa_dispatch",
