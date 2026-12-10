@@ -73,13 +73,13 @@ products:
       - environment: [dev]
         scope: [mr]
         platforms: [dgx_h100]
-  # Re-enabled to test the --disable-bias-linear fix in model_config.yaml. Before the fix the output was
-  # gibberish ('The capital of France is' -> '-13 ...') on every platform and H100 changed from night to
-  # night, so golden values could not fix it. If the output is still not sensible, set this back to mr-broken.
+  # Disabled on H100 only. The bias-flag fix made the output coherent, but H100 alternates between two
+  # numerically different outputs from run to run (index-4 logprob -0.46473 vs -0.46017, 0.001 limit),
+  # so no single golden passes every run. GB200 and GB300 are stable and stay in mr.
   - test_case: [gpt_dynamic_inference_tp2_pp2_ep2_gptoss_20b_swa]
     products:
       - environment: [dev]
-        scope: [mr]
+        scope: [mr-broken]
         platforms: [dgx_h100]
   - test_case: [gpt_dynamic_inference_tp4_pp1_ep4_16B_prefix_caching]
     products:
