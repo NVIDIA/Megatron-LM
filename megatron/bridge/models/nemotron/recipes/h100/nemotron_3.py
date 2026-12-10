@@ -41,8 +41,7 @@ Launch a recipe from the repository root with MLM's recipe runner:
 
     MODULE=megatron.bridge.models.nemotron.recipes.h100.nemotron_3
     python -m torch.distributed.run --nproc-per-node=8 examples/bridge/recipes/run_recipe.py \\
-        --recipe $MODULE:nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config \\
-        --forward-step megatron.training.forward_steps.llm_step:forward_step
+        --recipe $MODULE:nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config
 
 The recipes keep Bridge's Hugging Face tokenizers, which load at startup from each
 repository's main branch (MLM's TokenizerConfig has no revision field). Where a
@@ -120,6 +119,7 @@ def nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContain
     cfg.checkpoint.save_interval = 50
     cfg.checkpoint.load = None
     cfg.checkpoint.dist_ckpt_strictness = "log_all"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -180,6 +180,7 @@ def nemotron_3_nano_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.checkpoint.save_interval = 200
     cfg.checkpoint.ckpt_assume_constant_structure = True
     cfg.checkpoint.dist_ckpt_strictness = "log_all"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -210,6 +211,7 @@ def nemotron_3_5_lightning_pretrain_config() -> PretrainConfigContainer:
     )
     cfg.train.global_batch_size = 512
     cfg.tokenizer.tokenizer_model = _NEMOTRON_3_5_LIGHTNING_HF_MODEL_ID
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -275,6 +277,7 @@ def nemotron_3_super_pretrain_16gpu_h100_bf16_config() -> PretrainConfigContaine
     cfg.checkpoint.use_persistent_ckpt_worker = True
     cfg.checkpoint.ckpt_assume_constant_structure = True
     cfg.checkpoint.dist_ckpt_strictness = "log_all"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -317,4 +320,5 @@ def nemotron_3_super_pretrain_64gpu_h100_bf16_config() -> PretrainConfigContaine
     cfg.optimizer.main_grads_dtype = torch.bfloat16
     cfg.data.dataset.sequence_length = 4096
     cfg.dist.distributed_timeout_minutes = 15
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg

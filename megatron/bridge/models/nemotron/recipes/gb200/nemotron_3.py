@@ -41,8 +41,7 @@ Launch a recipe from the repository root with MLM's recipe runner:
 
     MODULE=megatron.bridge.models.nemotron.recipes.gb200.nemotron_3
     python -m torch.distributed.run --nproc-per-node=8 examples/bridge/recipes/run_recipe.py \\
-        --recipe $MODULE:nemotron_3_nano_pretrain_8gpu_gb200_bf16_config \\
-        --forward-step megatron.training.forward_steps.llm_step:forward_step
+        --recipe $MODULE:nemotron_3_nano_pretrain_8gpu_gb200_bf16_config
 
 The recipes keep Bridge's Hugging Face tokenizers, which load at startup from each
 repository's main branch (MLM's TokenizerConfig has no revision field). Where a
@@ -126,6 +125,7 @@ def nemotron_3_nano_pretrain_8gpu_gb200_bf16_config() -> PretrainConfigContainer
     cfg.checkpoint.save_interval = 200
     cfg.checkpoint.ckpt_assume_constant_structure = True
     cfg.checkpoint.dist_ckpt_strictness = "log_all"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -146,6 +146,7 @@ def nemotron_3_nano_pretrain_8gpu_gb200_bf16_deterministic_config() -> PretrainC
     transformer.cross_entropy_loss_fusion = False
     # Only the MoE aux-loss fusion is non-deterministic; fused TopK routing stays on.
     transformer.moe_router_aux_loss_fusion = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -170,6 +171,7 @@ def nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_config() -> PretrainConfi
     cfg.ddp.average_in_collective = False
     cfg.rng.te_rng_tracker = True
     cfg.checkpoint.save_interval = 50
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -190,6 +192,7 @@ def nemotron_3_5_lightning_pretrain_8gpu_gb200_bf16_8k_deterministic_config() ->
     transformer.cross_entropy_loss_fusion = False
     # Only the MoE aux-loss fusion is non-deterministic; fused TopK routing stays on.
     transformer.moe_router_aux_loss_fusion = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -256,6 +259,7 @@ def nemotron_3_super_pretrain_64gpu_gb200_bf16_config() -> PretrainConfigContain
     cfg.checkpoint.use_persistent_ckpt_worker = True
     cfg.checkpoint.ckpt_assume_constant_structure = True
     cfg.checkpoint.dist_ckpt_strictness = "log_all"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -340,6 +344,7 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_config() -> PretrainConfigC
     cfg.checkpoint.async_write_results_mp_mode = "spawn"
     cfg.checkpoint.ckpt_assume_constant_structure = True
     cfg.checkpoint.dist_ckpt_strictness = "log_all"
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -359,4 +364,5 @@ def nemotron_3_ultra_pretrain_256gpu_gb200_bf16_ep16_deterministic_config() -> (
     transformer.cross_entropy_loss_fusion = False
     # Only the MoE aux-loss fusion is non-deterministic; fused TopK routing stays on.
     transformer.moe_router_aux_loss_fusion = False
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg

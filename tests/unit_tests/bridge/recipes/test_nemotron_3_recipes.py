@@ -436,6 +436,11 @@ def test_deterministic_recipe_changes_only_determinism_settings(deterministic, b
     assert cfg.to_dict() == expected
 
 
+@pytest.mark.parametrize("name", [name for name, _ in RECIPES])
+def test_recipe_names_the_text_forward_step(name):
+    assert recipe_function(name)().forward_step == TEXT_FORWARD_STEP
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("name,world_size", RECIPE_PARAMS)
 def test_runner_dry_run_validates_recipe(name, world_size, rank, launch_size, monkeypatch, capsys):
@@ -444,15 +449,7 @@ def test_runner_dry_run_validates_recipe(name, world_size, rank, launch_size, mo
     launch_size(world_size)
     # Every rank validates the recipe and only rank 0 prints it; pin the rank the runner sees.
     monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: rank)
-    # The module docstring's launch line names the text forward step explicitly.
-    run_recipe.main(
-        [
-            "--recipe",
-            f"{recipe_function(name).__module__}:{name}",
-            "--forward-step",
-            TEXT_FORWARD_STEP,
-            "--dry-run",
-        ]
-    )
+    # The runner trains with the forward step that the recipe sets in cfg.forward_step.
+    run_recipe.main(["--recipe", f"{recipe_function(name).__module__}:{name}", "--dry-run"])
     printed = "Recipe config (not finalized)" in capsys.readouterr().out
     assert printed == (rank == 0)
