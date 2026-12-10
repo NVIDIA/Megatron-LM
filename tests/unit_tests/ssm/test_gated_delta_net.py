@@ -42,6 +42,15 @@ from tests.unit_tests.transformer.test_attention import _test_parallel_attention
 pytestmark = pytest.mark.launch_on_gb200
 
 
+def test_fused_pre_gdn_packed_seq_idx_trailing_padding():
+    from megatron.core.fusions.fused_pre_gated_delta_rule import _resolve_packed_seq_idx
+
+    boundaries = torch.tensor([0, 3, 5], dtype=torch.int32, device="cuda")
+    actual = _resolve_packed_seq_idx(boundaries, seq_idx=None, total_tokens=8)
+    expected = boundaries.new_tensor([[0, 0, 0, 1, 1, -1, -1, -1]])
+    torch.testing.assert_close(actual, expected)
+
+
 def _assert_relative_rms_close(
     actual: torch.Tensor, expected: torch.Tensor, tolerance: float, name: str
 ) -> None:
@@ -587,7 +596,8 @@ class TestFusedPreGatedDeltaRule:
             rtol=2e-3,
         )
 
-    def test_fused_and_unfused_pre_gated_delta_rule_backward_match(self):
+    @pytest.mark.parametrize("strided", [False, True], ids=["dense", "strided"])
+    def test_fused_and_unfused_pre_gated_delta_rule_backward_match(self, strided):
         reference_gdn = self._build_gdn(
             gdn_pre_gated_delta_rule_fusion=False, deterministic_mode=True, conv_kernel_dim=4
         )
@@ -599,12 +609,12 @@ class TestFusedPreGatedDeltaRule:
         batch = 2
         seq_len = 32
         qkvzba = torch.randn(
-            (seq_len, batch, reference_gdn.in_proj_dim),
+            (seq_len, batch, reference_gdn.in_proj_dim + (8 if strided else 0)),
             device=torch.cuda.current_device(),
             dtype=torch.bfloat16,
         )
-        qkvzba_unfused = qkvzba.detach().clone().requires_grad_(True)
-        qkvzba_fused = qkvzba.detach().clone().requires_grad_(True)
+        qkvzba_unfused = qkvzba.clone()[..., : reference_gdn.in_proj_dim].requires_grad_()
+        qkvzba_fused = qkvzba.clone()[..., : reference_gdn.in_proj_dim].requires_grad_()
 
         reference_gdn.zero_grad(set_to_none=True)
         fused_gdn.zero_grad(set_to_none=True)
@@ -613,16 +623,17 @@ class TestFusedPreGatedDeltaRule:
             qkvzba_unfused, batch, seq_len, reference_gdn.cp_size, reference_gdn.pg_collection.cp
         )
         fused_outputs = fused_gdn._fused_streamed_pre_gated_delta_rule(qkvzba_fused)
-        grad_outputs = [torch.randn_like(output.float()) for output in unfused_outputs]
-
-        unfused_loss = sum(
-            (output.float() * grad).sum() for output, grad in zip(unfused_outputs, grad_outputs)
-        )
-        fused_loss = sum(
-            (output.float() * grad).sum() for output, grad in zip(fused_outputs, grad_outputs)
-        )
-        unfused_loss.backward()
-        fused_loss.backward()
+        grad_outputs = [torch.randn_like(output) for output in fused_outputs]
+        if strided:
+            # Pass the views directly to backward so autograd preserves their strides.
+            for i in (0, 2):  # query, value
+                grad_outputs[i] = grad_outputs[i][..., :1].expand_as(fused_outputs[i])
+            for i in (1, 3):  # key, gate
+                grad_outputs[i] = torch.randn(
+                    *fused_outputs[i].shape, 2, dtype=fused_outputs[i].dtype, device=qkvzba.device
+                )[..., 0]
+        torch.autograd.backward(unfused_outputs, grad_outputs)
+        torch.autograd.backward(fused_outputs, grad_outputs)
 
         torch.testing.assert_close(qkvzba_fused.grad, qkvzba_unfused.grad, atol=3e-2, rtol=3e-2)
         torch.testing.assert_close(
