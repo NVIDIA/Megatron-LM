@@ -19,6 +19,9 @@ antipatterns that agents fall into a lot when writing tests.
   - Per-step losses compared against a non-sharded or otherwise-equivalent
     baseline:
     `test_gradient_accumulation.py::test_grad_comm_dtype_losses_match_baseline`.
+  - Gradients and updated weights, gathered to full tensors and compared against
+    a dense baseline after each step:
+    `test_gradient_accumulation.py::test_multiple_backward_calls_match_baseline`.
   - Peak memory (`torch.cuda.max_memory_allocated`):
     `test_memory.py::test_fully_shard_reduces_peak_training_memory`.
   - A profiler trace showing that communication overlaps compute (helpers in
