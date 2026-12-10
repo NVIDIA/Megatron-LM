@@ -190,9 +190,9 @@ def test_timers_use_owned_settings(monkeypatch, run_config):
 
 def test_finetune_reuses_registered_config(monkeypatch, run_config):
     import torch
+    from tasks import finetune_utils
 
     from megatron.training.state import TrainState
-    from tasks import finetune_utils
 
     parser = ArgumentParser()
     arguments.add_megatron_arguments(parser)
