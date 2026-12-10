@@ -14,7 +14,7 @@ import torch
 from transformers import PretrainedConfig
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion.param_mapping import GatedMLPMapping, QKVMapping
+from megatron.bridge.conversion.param_mapping import GatedMLPMapping, QKVMapping
 from megatron.bridge.models.minicpmo import MiniCPMOBridge, MiniCPMOModelConfig
 
 
@@ -145,7 +145,7 @@ def test_inherited_dense_mlp_mapping_keeps_gate_before_up_in_each_direction():
 def test_export_preserves_remote_tokenizer_schema_without_reverting_model_config(
     tmp_path, monkeypatch, init_tts
 ):
-    from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
+    from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 
     # The writer saves from rank 0 only; run it as one process under a distributed launch too.
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)

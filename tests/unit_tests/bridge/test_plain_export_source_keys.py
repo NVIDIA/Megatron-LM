@@ -17,6 +17,7 @@
 
 """Source checkpoint keys that a strict plain Hugging Face export leaves out."""
 
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
@@ -26,13 +27,14 @@ import torch
 from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
-from megatron.bridge.models.conversion.param_mapping import DirectMapping
-from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.param_mapping import DirectMapping
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.models.deepseek.deepseek_v3.deepseek_v3_bridge import DeepSeekV3Bridge
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge import DeepSeekV4Bridge
 
 
 def _ignored_source_key_suffixes(tmp_path, *, weight_dtype, model_bridge_cls=Mock):
@@ -118,6 +120,7 @@ class TestPreservedExportDtype:
         with (
             patch.object(AutoBridge, "_save_hf_artifacts", return_value=None),
             patch.object(AutoBridge, "save_hf_weights") as save_weights,
+            patch.object(AutoBridge, "_save_floating_hf_config"),
         ):
             bridge.save_hf_pretrained([], tmp_path, preserve_parameter_dtype=preserve)
         save_weights.assert_called_once_with(
@@ -141,59 +144,78 @@ class TestPreservedExportDtype:
             )
         assert not output.exists()
 
-    @pytest.mark.parametrize("metadata", ["remote", "conflicting", "missing"])
-    def test_preserved_dtype_records_remote_pipeline_owner(self, monkeypatch, metadata):
-        from megatron.bridge.models.conversion import model_bridge as conversion
-
-        tasks = [
-            WeightConversionTask(
-                "local", "local", Mock(), param_weight=torch.ones(1, dtype=torch.bfloat16)
-            ),
-            WeightConversionTask("remote", "remote", Mock()),
-        ]
-        native = Mock()
-        native.build_conversion_tasks.return_value = tasks
+    def test_preserved_dtype_refuses_unsupported_export_before_building_tasks(self, tmp_path):
         bridge = object.__new__(AutoBridge)
         bridge.hf_pretrained = PretrainedConfig()
-        group = object()
-        remote = {"remote": torch.float32} if metadata != "missing" else {}
-        if metadata == "conflicting":
-            remote["local"] = torch.float32
-
-        def gather(stages, local, *, group):
-            stages[:] = [local, remote]
-
-        monkeypatch.setattr(conversion, "unwrap_model", lambda models: models)
-        monkeypatch.setattr(conversion, "_get_pp_group", lambda models: group)
-        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-        monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
-        monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-        with patch.object(
-            AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=native
+        native = Mock()
+        native.validate_hf_export.side_effect = NotImplementedError("Unsupported model export")
+        native.build_conversion_tasks.side_effect = AssertionError("Collective task construction")
+        with (
+            patch.object(
+                AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=native
+            ),
+            patch(
+                "megatron.bridge.conversion.model_bridge.unwrap_model",
+                side_effect=lambda models: models,
+            ),
+            pytest.raises(NotImplementedError, match="Unsupported model export"),
         ):
-            if metadata != "remote":
-                with pytest.raises(ValueError, match="parameter dtype"):
-                    bridge._dtype_preserving_export_tasks([Mock()])
-            else:
-                planned = bridge._dtype_preserving_export_tasks([Mock()])
-                assert [task.weight_dtype for task in planned] == [torch.bfloat16, torch.float32]
-                assert all(task.weight_dtype is None for task in tasks)
+            bridge.save_hf_weights([Mock()], tmp_path / "output", preserve_parameter_dtype=True)
+        assert not (tmp_path / "output").exists()
 
-    @pytest.mark.parametrize("preserve", [False, True])
+    @pytest.mark.parametrize("phase", ["artifacts", "postprocess", "config"])
+    def test_preserved_export_reports_artifact_failures(self, tmp_path, monkeypatch, phase):
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+        class Hooks:
+            def postprocess_hf_export_weights(self, path):
+                if phase == "postprocess":
+                    raise OSError("Artifact write failed")
+
+        bridge = object.__new__(AutoBridge)
+        with (
+            patch.object(
+                AutoBridge,
+                "_save_hf_artifacts",
+                side_effect=OSError("Artifact write failed") if phase == "artifacts" else None,
+                return_value=Hooks(),
+            ),
+            patch.object(AutoBridge, "save_hf_weights"),
+            patch.object(
+                AutoBridge,
+                "_save_floating_hf_config",
+                side_effect=OSError("Artifact write failed") if phase == "config" else None,
+            ),
+            pytest.raises(RuntimeError, match="Artifact write failed"),
+        ):
+            bridge.save_hf_pretrained([], tmp_path, preserve_parameter_dtype=True)
+
+    @pytest.mark.parametrize("family", ["v4-mixed", "v3-fp8"])
+    @pytest.mark.parametrize("omit_hc", [False, True], ids=["exact-values", "strict-missing"])
     def test_preserved_dtype_saves_folded_iq_values_and_mixed_dtypes(
-        self, tmp_path, monkeypatch, preserve
+        self, tmp_path, monkeypatch, family, omit_hc
     ):
         mtq = pytest.importorskip("modelopt.torch.quantization")
-        from megatron.bridge.models.conversion import model_bridge as conversion
-        from megatron.bridge.models.deepseek import deepseek_v4_bridge
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from transformers import AutoConfig, AutoTokenizer, PreTrainedTokenizerFast
+
+        from megatron.bridge.conversion import model_bridge as conversion
+        from megatron.bridge.conversion import quantization_utils
 
         model = torch.nn.Module()
         model.linear = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
-        model.hc = torch.nn.Parameter(torch.tensor([0.123456789, 1.000000119], dtype=torch.float32))
-        model.register_buffer("routing", torch.tensor([2, 0], dtype=torch.int64))
+        model.dense = torch.nn.Linear(256, 2, bias=False, dtype=torch.bfloat16)
+        model.norm = torch.nn.Linear(2, 1, bias=False, dtype=torch.bfloat16)
+        model.hc = torch.nn.Parameter(torch.tensor([0.123456789, 1.000000119]))
+        model.register_buffer("routing", torch.tensor([2**40 + 1, 17], dtype=torch.int64))
         model.config = SimpleNamespace(
-            mtp_num_layers=0, num_moe_experts=0, share_embeddings_and_output_weights=False
+            mtp_num_layers=0,
+            num_moe_experts=0,
+            share_embeddings_and_output_weights=False,
+            params_dtype=torch.bfloat16,
         )
+        model.pg_collection = SimpleNamespace(pp=SimpleNamespace(size=lambda: 1, rank=lambda: 0))
         mtq.quantize(
             model.linear,
             {
@@ -210,41 +232,84 @@ class TestPreservedExportDtype:
             forward_loop=lambda linear: linear(torch.ones(1, 256, dtype=torch.bfloat16)),
         )
         mtq.fold_weight(model.linear)
+        v3 = family == "v3-fp8"
         names = {
-            "linear.weight": "layers.0.ffn.experts.0.w1.weight",
+            "linear.weight": "layers.0.ffn.experts.0.w2.weight",
+            "dense.weight": "layers.0.attn.wq_a.weight",
             "hc": "layers.0.hc_ffn_scale",
-            "routing": "layers.0.attn.routing_table",
+            "routing": "layers.0.ffn.gate.tid2eid",
         }
-        values = {"linear.weight": model.linear.weight, "hc": model.hc, "routing": model.routing}
-        expected = {names[name]: weight.detach().clone() for name, weight in values.items()}
-        scale_name = "layers.0.ffn.experts.0.w1.scale"
+        if v3:
+            names = {
+                "linear.weight": "model.layers.0.mlp.experts.0.down_proj.weight",
+                "dense.weight": "model.layers.0.self_attn.q_a_proj.weight",
+                "norm.weight": "model.layers.0.input_layernorm.weight",
+                "hc": "model.layers.0.post_attention_layernorm.weight",
+            }
+        native = {**dict(model.named_parameters()), **dict(model.named_buffers())}
+        values = {name: native[name] for name in names}
+        expected = {names[name]: value.detach().clone() for name, value in values.items()}
+        reference = {name: torch.full_like(value, 3) for name, value in expected.items()}
+        if v3:
+            rotary = "model.layers.0.self_attn.rotary_emb.inv_freq"
+            expected[rotary] = torch.tensor([0.111111119, 0.999999940], dtype=torch.float32)
+            reference[rotary] = expected[rotary].clone()
+            for name in (names["linear.weight"], names["dense.weight"]):
+                reference[name] = torch.full((2, 256), 0.5, dtype=torch.float8_e4m3fn)
+                reference[name + "_scale_inv"] = torch.ones((1, 2))
+        else:
+            reference[names["linear.weight"]] = torch.zeros((2, 128), dtype=torch.uint8)
+            reference["layers.0.ffn.experts.0.w2.scale"] = torch.ones((2, 8))
+            reference[names["dense.weight"]] = torch.full((2, 256), 0.5, dtype=torch.float8_e4m3fn)
+            reference["layers.0.attn.wq_a.scale"] = torch.ones((1, 2))
+            reference["mtp.0.e_proj.weight"] = torch.ones((2, 256), dtype=torch.bfloat16)
         source, output = tmp_path / "source", tmp_path / "output"
         source.mkdir()
-        output.mkdir()
-        save_file({**expected, scale_name: torch.ones(1)}, source / "model.safetensors")
+        config = AutoConfig.for_model(
+            "deepseek_v3" if v3 else "deepseek_v4",
+            dtype="bfloat16",
+            architectures=["DeepseekV3ForCausalLM" if v3 else "DeepseekV4ForCausalLM"],
+            num_hidden_layers=1,
+            num_nextn_predict_layers=0,
+            expert_dtype="bf16" if v3 else "fp4",
+        )
+        config.quantization_config = {"quant_method": "fp8"}
+        config.save_pretrained(source)
+        save_file(reference, source / "model.safetensors")
+        (source / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": dict.fromkeys(reference, "model.safetensors")})
+        )
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]")),
+            unk_token="[UNK]",
+        )
+        tokenizer.save_pretrained(source)
+        source_files = {p.name: p.read_bytes() for p in source.iterdir()}
+        auto = AutoBridge.from_hf_pretrained(source, local_files_only=True)
+        original_config = auto.hf_pretrained.config.to_dict()
+        original_state = auto.hf_pretrained.state
 
-        class SourceState(dict):
-            pass
-
-        state = SourceState(expected)
-        state.source = SafeTensorsStateSource(source)
-
-        class PlainBridge(DeepSeekV4Bridge):
-            PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES = (".scale",)
-
+        class PlainBridge(DeepSeekV3Bridge if v3 else DeepSeekV4Bridge):
             def mapping_registry(self):
                 return MegatronMappingRegistry()
 
             def build_conversion_tasks(self, hf_pretrained, models, weight_dtype=None):
+                self.hf_pretrained = hf_pretrained
+                self.hf_config = hf_pretrained.config
                 group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
                 tasks = []
                 for name, tensor in values.items():
+                    if omit_hc and name == "hc":
+                        continue
+                    global_name = (
+                        "decoder.layers.0.input_layernorm.weight" if name == "norm.weight" else name
+                    )
                     mapping = DirectMapping(name, names[name])
                     mapping.set_process_groups_from_pg_collection(SimpleNamespace(pp=group))
                     tasks.append(
                         WeightConversionTask(
                             param_name=name,
-                            global_param_name=name,
+                            global_param_name=global_name,
                             mapping=mapping,
                             megatron_module=model,
                             param_weight=tensor,
@@ -253,41 +318,55 @@ class TestPreservedExportDtype:
                     )
                 return tasks
 
-        requantized = []
-
-        def source_format(weights, source_weights, **kwargs):
-            # Stand in for the source-format GPU encoder, not the conversion or writer.
-            requantized.append(True)
-            result = dict(weights)
-            if names["linear.weight"] in result:
-                result[names["linear.weight"]] = result[names["linear.weight"]] * 2
-                result[scale_name] = torch.ones(1)
-            return result
-
-        monkeypatch.setattr(
-            deepseek_v4_bridge.quantization_utils, "requantize_hf_weight_scale_pairs", source_format
-        )
+        bridge = PlainBridge()
+        bridge.hf_config = auto.hf_pretrained.config
+        bridge._cached_param_objects_adapter = []
         monkeypatch.setattr(conversion, "unwrap_model", lambda models: models)
-        monkeypatch.setattr("modelopt.torch.quantization.utils.is_quantized", lambda module: False)
-        bridge = object.__new__(AutoBridge)
-        bridge.hf_pretrained = SimpleNamespace(config=PretrainedConfig(), state=state)
-        with patch.object(
-            AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=PlainBridge()
+        with (
+            patch.object(
+                AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=bridge
+            ),
+            patch.object(
+                quantization_utils,
+                "quantize_fp8_e4m3fn_like_scale",
+                wraps=quantization_utils.quantize_fp8_e4m3fn_like_scale,
+            ) as fp8,
+            patch.object(
+                quantization_utils,
+                "quantize_mxfp4_e2m1_like_scale",
+                wraps=quantization_utils.quantize_mxfp4_e2m1_like_scale,
+            ) as fp4,
         ):
-            bridge.save_hf_weights(
-                [model], output, show_progress=False, preserve_parameter_dtype=preserve
-            )
-        source = SafeTensorsStateSource(output)
-        actual = source.load_tensors(source.get_all_keys())
-        if preserve:
-            assert not requantized
-            assert set(actual) == set(expected)
-        else:
-            assert requantized
-            assert scale_name in actual
-            expected[names["linear.weight"]] *= 2
-        for name, reference in expected.items():
-            assert actual[name].dtype == reference.dtype
-            torch.testing.assert_close(actual[name], reference, rtol=0, atol=0)
+            if omit_hc:
+                with pytest.raises(RuntimeError, match="original checkpoint were not written"):
+                    auto.save_hf_pretrained(
+                        [model], output, preserve_parameter_dtype=True, show_progress=False
+                    )
+            else:
+                auto.save_hf_pretrained(
+                    [model], output, preserve_parameter_dtype=True, show_progress=False
+                )
+            fp8.assert_not_called()
+            fp4.assert_not_called()
+        assert auto.hf_pretrained.state is original_state
+        assert auto.hf_pretrained.config.to_dict() == original_config
+        assert {p.name: p.read_bytes() for p in source.iterdir()} == source_files
+        assert set(tmp_path.iterdir()) == {source, output}
+        if omit_hc:
+            return
+        saved = SafeTensorsStateSource(output)
+        actual = saved.load_tensors(saved.get_all_keys())
+        assert set(actual) == set(expected)
+        for name, value in expected.items():
+            assert actual[name].dtype == value.dtype
+            assert torch.equal(actual[name].view(torch.uint8), value.view(torch.uint8))
+        saved_config = AutoConfig.from_pretrained(output, local_files_only=True).to_dict()
+        assert "quantization_config" not in saved_config
+        assert saved_config.get("expert_dtype", "bf16") == "bf16"
+        assert saved_config["num_nextn_predict_layers"] == 0
+        assert (
+            AutoTokenizer.from_pretrained(output, local_files_only=True).get_vocab()
+            == tokenizer.get_vocab()
+        )
         assert not (output / "quantizer_state.pth").exists()
         assert not (output / "quant_recipe.yaml").exists()
