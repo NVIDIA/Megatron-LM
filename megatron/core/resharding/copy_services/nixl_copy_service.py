@@ -8,7 +8,11 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.distributed as dist
 
-from megatron.core.nixl_transfers import NixlTransfers, validate_ucx_tls_for_cuda
+from megatron.core.nixl_transfers import (
+    NixlTransfers,
+    validate_ucx_tls_for_cuda,
+    validate_ucx_version_for_progress_thread,
+)
 
 from .base import CopyService, RecvOp, SendOp, match_local_ops_by_task_id
 
@@ -79,6 +83,8 @@ class NixlCopyService(CopyService):
         # This backend is intentionally UCX-only: refit moves CPU/CUDA tensors
         # directly between ranks and does not use NIXL's storage-oriented plugins.
         self.agent = nixl_agent(self.agent_name, nixl_agent_config(backends=["UCX"]))
+        # nixl_agent_config enables NIXL's progress thread by default.
+        validate_ucx_version_for_progress_thread("NIXL refit")
 
         self.send_ops: List[SendOp] = []
         self.recv_ops: List[RecvOp] = []

@@ -15,13 +15,19 @@ tracks the handles posted on one agent and settles them in submission order:
 * a transfer still in flight ``timeout_s`` after submission raises ``TimeoutError``
   instead of waiting forever. Its handle is not released, because the transport may
   still be accessing the buffers.
+
+``validate_ucx_tls_for_cuda`` and ``validate_ucx_version_for_progress_thread`` check the
+process-wide UCX configuration and runtime that every NIXL agent in the process shares.
 """
 
+import ctypes
 import logging
 import os
+import re
+import sys
 import time
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +77,85 @@ def validate_ucx_tls_for_cuda(component: str) -> None:
         "transports. UCX_TLS is read once per process, so it applies to every NIXL user "
         "in this process."
     )
+
+
+# UCX releases before 1.22 call cuEventQuery on the never-initialized CUDA event of a
+# pending cuda_copy/cuda_ipc flush descriptor when they arm a worker (fixed upstream by
+# openucx/ucx commit 03e896d6c, #11499). NIXL's progress thread arms its worker while
+# other threads post and poll transfers, so under concurrent transfers those releases
+# can crash the process with a segmentation fault inside ucp_worker_arm.
+MIN_UCX_VERSION = (1, 22)
+
+_NIXL_API_MODULE = re.compile(r"^nixl(_cu\d+)?\._api$")
+
+
+def loaded_ucx_versions() -> List[Tuple[str, Tuple[int, int, int]]]:
+    """Return ``(path, (major, minor, release))`` for each libucp mapped into this process.
+
+    When the active NIXL package bundles its own UCX, only that copy is returned,
+    because it is the one NIXL's UCX backend uses.
+    """
+    try:
+        with open("/proc/self/maps", encoding="utf-8") as maps:
+            paths = sorted(
+                {
+                    fields[-1]
+                    for fields in (line.split() for line in maps)
+                    if len(fields) >= 6 and os.path.basename(fields[-1]).startswith("libucp")
+                }
+            )
+    except OSError:
+        return []
+    nixl_sites = {
+        os.path.dirname(os.path.dirname(os.path.realpath(module.__file__)))
+        for name, module in list(sys.modules.items())
+        if _NIXL_API_MODULE.match(name) and getattr(module, "__file__", None)
+    }
+    bundled = [path for path in paths if any(path.startswith(site + os.sep) for site in nixl_sites)]
+    versions = []
+    for path in bundled or paths:
+        try:
+            get_version = ctypes.CDLL(path).ucp_get_version
+        except (OSError, AttributeError):
+            continue
+        parts = [ctypes.c_uint() for _ in range(3)]
+        get_version(*(ctypes.byref(part) for part in parts))
+        versions.append((path, (parts[0].value, parts[1].value, parts[2].value)))
+    return versions
+
+
+def validate_ucx_version_for_progress_thread(
+    component: str, versions: Optional[Sequence[Tuple[str, Tuple[int, int, int]]]] = None
+) -> None:
+    """Raise if NIXL loaded a UCX whose worker arming crashes NIXL's progress thread.
+
+    Call right after creating a NIXL agent with its progress thread enabled (the
+    ``nixl_agent_config`` default); the UCX backend library is loaded by then.
+
+    Args:
+        component: Named in the error message, e.g. ``"NIXL refit"``.
+        versions: Loaded UCX versions; defaults to ``loaded_ucx_versions()``.
+
+    Raises:
+        RuntimeError: naming the loaded UCX, the upstream fix and the package to install.
+    """
+    if versions is None:
+        versions = loaded_ucx_versions()
+    if not versions:
+        logger.warning("%s: could not determine the UCX version loaded by NIXL", component)
+        return
+    required = ".".join(str(v) for v in MIN_UCX_VERSION)
+    for path, version in versions:
+        if tuple(version[:2]) < MIN_UCX_VERSION:
+            found = ".".join(str(v) for v in version)
+            raise RuntimeError(
+                f"{component}: NIXL loaded UCX {found} from {path}. UCX releases before "
+                f"{required} crash NIXL's progress thread with a segmentation fault while "
+                "transfers are in flight: arming the worker queries the uninitialized CUDA "
+                "event of a pending flush descriptor (fixed upstream by openucx/ucx commit "
+                "03e896d6c, #11499). To fix, install nixl-cu13>=1.4.1, which bundles UCX "
+                f">= {required}."
+            )
 
 
 def post_xfer(agent: Any, xfer: Any, context: str) -> None:

@@ -10,6 +10,8 @@ Covers:
 """
 
 import os
+import sys
+import types
 from unittest.mock import Mock
 
 import pytest
@@ -473,3 +475,26 @@ def test_nixl_refit_rejects_ucx_tls_without_cuda_transport(monkeypatch):
     with pytest.raises(RuntimeError, match=r"NIXL refit: UCX_TLS='tcp'.*add cuda_copy,cuda_ipc"):
         NixlCopyService(group=group)
     assert os.environ["UCX_TLS"] == "tcp"
+
+
+def test_nixl_refit_rejects_ucx_before_1_22(monkeypatch):
+    """Refit's agent runs NIXL's progress thread (the nixl_agent_config default), so it
+    refuses a UCX whose worker arming crashes that thread."""
+    from megatron.core import nixl_transfers
+
+    api = types.ModuleType("nixl._api")
+    api.nixl_agent = lambda name, config: object()
+    api.nixl_agent_config = lambda **kwargs: kwargs
+    package = types.ModuleType("nixl")
+    package._api = api
+    monkeypatch.setitem(sys.modules, "nixl", package)
+    monkeypatch.setitem(sys.modules, "nixl._api", api)
+    monkeypatch.delenv("UCX_TLS", raising=False)
+    monkeypatch.setattr(
+        nixl_transfers, "loaded_ucx_versions", lambda: [("/lib/libucp.so.0", (1, 21, 0))]
+    )
+    group = Mock()
+    group.rank.return_value, group.size.return_value = 0, 1
+
+    with pytest.raises(RuntimeError, match=r"^NIXL refit: NIXL loaded UCX 1\.21\.0.*#11499"):
+        NixlCopyService(group=group)

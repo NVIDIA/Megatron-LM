@@ -98,6 +98,54 @@ def test_nixl_accepts_matching_variant_with_vram_support(monkeypatch):
     nixl_mod._validate_nixl_cuda_support(FakeAgent(), _FakeCudaBuffer())
 
 
+@pytest.mark.parametrize("version", [(1, 21, 0), (1, 21, 1), (1, 18, 0)])
+def test_nixl_rejects_ucx_before_1_22(version):
+    from megatron.core import nixl_transfers
+
+    with pytest.raises(RuntimeError) as excinfo:
+        nixl_transfers.validate_ucx_version_for_progress_thread(
+            "NIXL test", [("/lib/libucp.so.0", version)]
+        )
+    message = str(excinfo.value)
+    assert message.startswith("NIXL test: NIXL loaded UCX ")
+    assert "/lib/libucp.so.0" in message
+    assert "openucx/ucx commit 03e896d6c, #11499" in message
+    assert "nixl-cu13>=1.4.1" in message
+
+
+@pytest.mark.parametrize(
+    "versions", [[("/lib/libucp.so.0", (1, 22, 0))], [("/lib/libucp.so.0", (2, 0, 0))], []]
+)
+def test_nixl_accepts_ucx_1_22_or_unknown(versions):
+    from megatron.core import nixl_transfers
+
+    nixl_transfers.validate_ucx_version_for_progress_thread("NIXL test", versions)
+
+
+def test_nixl_reads_loaded_ucx_versions():
+    from megatron.core import nixl_transfers
+
+    for path, version in nixl_transfers.loaded_ucx_versions():
+        assert "libucp" in path
+        assert len(version) == 3 and version[0] >= 1
+
+
+def test_nixl_agent_context_rejects_ucx_before_1_22(monkeypatch):
+    from megatron.core import nixl_transfers
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    monkeypatch.setattr(nixl_mod, "nixl_agent", lambda name, config: object())
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **kwargs: kwargs)
+    monkeypatch.setattr(
+        nixl_transfers, "loaded_ucx_versions", lambda: [("/lib/libucp.so.0", (1, 21, 0))]
+    )
+
+    with pytest.raises(
+        RuntimeError, match=r"^NIXL disaggregated inference: NIXL loaded UCX 1\.21\.0"
+    ):
+        nixl_mod._NixlAgentContext("decode")
+
+
 def test_nixl_start_failure_exposes_pollable_cleanup():
     from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
 

@@ -33,7 +33,12 @@ from megatron.core.inference.disaggregation.transfer_backends.base import (
     compute_buffer_geometry,
 )
 from megatron.core.inference.disaggregation.utils import transfer_peer_records
-from megatron.core.nixl_transfers import NixlTransfers, post_xfer, validate_ucx_tls_for_cuda
+from megatron.core.nixl_transfers import (
+    NixlTransfers,
+    post_xfer,
+    validate_ucx_tls_for_cuda,
+    validate_ucx_version_for_progress_thread,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +180,7 @@ class _NixlAgentContext:
         agent_config = nixl_agent_config(enable_prog_thread=True)
         self.agent_name = agent_name
         self.agent = nixl_agent(agent_name, agent_config)
+        validate_ucx_version_for_progress_thread("NIXL disaggregated inference")
         self.known_peers: Dict[str, Any] = {}
         self.ref_count = 0
 
