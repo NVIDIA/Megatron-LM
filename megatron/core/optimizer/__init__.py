@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Muon precision routing adapted from NVIDIA/Megatron-LM #7553 (BSD-3-Clause):
+# https://github.com/NVIDIA/Megatron-LM/commit/9dc9c555999dfa89d376d27e71a0f59f39a896a4
 import copy
 import logging
 import warnings
@@ -1084,6 +1086,8 @@ def _get_megatron_emerging_optimizer(
     if any(isinstance(chunk, FullyShardedDataParallelV2) for chunk in model_chunks):
         if not all(isinstance(chunk, FullyShardedDataParallelV2) for chunk in model_chunks):
             raise ValueError("MFSDP v2 requires every model chunk to be wrapped with MFSDP v2.")
+        if config.use_precision_aware_optimizer:
+            raise ValueError("Precision-aware Muon requires a separate distributed Adam optimizer.")
         return _get_megatron_fsdp_emerging_optimizer(
             config,
             model_chunks,
@@ -1287,6 +1291,8 @@ def _get_megatron_emerging_optimizer(
     # while non-emerging (Adam) groups are managed by a separate DistributedOptimizer
     # — that is, the LayerWise optimizer only owns Muon-managed matrix parameters,
     # and the rest go through DistOpt's standard byte-level shard machinery.
+    # Dense, expert and extra-domain Adam children retain the requested moment dtypes.
+    matrix_config = config.without_precision_aware_optimizer()
     results = []
     layer_wise_base_results = []  # (raw_optimizer, init_state_fn) feeding LayerWise.
     for (opt_name, is_expert_parallel, is_expert_bucket), groups in grouped_param_groups.items():
@@ -1308,7 +1314,7 @@ def _get_megatron_emerging_optimizer(
             elif error := ParamNormCheck.owner_error(config, model_chunks, groups, owner):
                 raise error
             optimizer, init_state_fn = _create_emerging_optimizer(
-                config,
+                matrix_config,
                 groups,
                 eopt_name,
                 model_chunks,
@@ -1438,7 +1444,7 @@ def _get_megatron_emerging_optimizer(
             base_optimizers, init_fns = zip(*layer_wise_base_results)
         layer_wise_optimizer = LayerWiseDistributedOptimizer(
             list(base_optimizers),
-            config,
+            matrix_config,
             pg_collection,
             init_state_fn_list=list(init_fns),
             model_chunks=model_chunks,
