@@ -30,6 +30,9 @@ try:
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
         get_containing_parameter_group,
     )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
+        split_checkpointable_tensor,
+    )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import (
         make_fsdp_dtensor,
     )
@@ -289,20 +292,15 @@ def handle_swiglu_in_state_dict(model, model_state_dict, optimizer_state_dict):
         """
         Split the SWiGLU linear_fc1 parameter into two parts: weight_w and weight_v.
         """
-        assert data.shape[swiglu_shard_axis] % 2 == 0, (
+        sharded_by_v2 = _is_mfsdp_v2_param(dist_param)
+        size = (data.global_shape if sharded_by_v2 else data.shape)[swiglu_shard_axis]
+        assert size % 2 == 0, (
             f"SWiGLU weights must have an even size along the shard axis {swiglu_shard_axis}, "
-            f"got {data.shape[swiglu_shard_axis]}"
+            f"got {size}"
         )
 
-        if _is_mfsdp_v2_param(dist_param):
-            return tuple(
-                split_dtensor(
-                    data,
-                    data.shape[swiglu_shard_axis] // 2,
-                    dim=swiglu_shard_axis,
-                    update_uneven_dtensor_chunk_meta=True,
-                )
-            )
+        if sharded_by_v2:
+            return split_checkpointable_tensor(data, (size // 2, size // 2), swiglu_shard_axis)
 
         fsdp_slice = dist_param.megatron_fsdp_slice
         megatron_fsdp_dist_index = dist_param.megatron_fsdp_dist_index
@@ -585,7 +583,7 @@ def split_fused_fsdp_param(data, dist_param, split_sizes, is_expert_param=False,
     (so they can be taken straight from the module config) and are scaled down to this
     rank's TP shard internally.
 
-    The returned DTensors alias the fused parameter's storage, so a save reads the fused
+    The returned tensors alias the fused parameter's storage, so a save reads the fused
     values and an in-place load writes back into the fused parameter.
 
     Same flat-slice arithmetic as :func:`handle_swiglu_in_state_dict`, generalized from an
@@ -594,9 +592,7 @@ def split_fused_fsdp_param(data, dist_param, split_sizes, is_expert_param=False,
     assert HAVE_MEGATRON_FSDP, "This function requires Megatron-FSDP to be installed."
 
     if _is_mfsdp_v2_param(dist_param):
-        return list(
-            split_dtensor(data, split_sizes, dim=split_dim, update_uneven_dtensor_chunk_meta=True)
-        )
+        return split_checkpointable_tensor(data, split_sizes, split_dim)
 
     fsdp_slice = dist_param.megatron_fsdp_slice
     dist_index = dist_param.megatron_fsdp_dist_index
@@ -933,7 +929,7 @@ def print_diff_in_state_dicts(state_dict_metadata, load_state_dict, limit=100):
         v_load = load_state_dict[k]
         # If tensors, compare shape; else, compare type/values
         meta_shape = v_meta.size if hasattr(v_meta, "size") else type(v_meta)
-        load_shape = v_load.shape if hasattr(v_load, "shape") else type(v_load)
+        load_shape = getattr(v_load, "global_shape", getattr(v_load, "shape", type(v_load)))
         if meta_shape != load_shape:
             logger.info(f"  {k}: meta shape={meta_shape}, load shape={load_shape}")
 

@@ -21,17 +21,17 @@ parameter and none of the next. :meth:`~.dbuffer.DBuffer.get_dtensor` presents e
 plain ``Shard(0)`` DTensor, which cannot express those offsets, so DCP's default planner would
 mis-place every packed shard and silently corrupt the checkpoint.
 
-DCP lets a local tensor override that placement through the ``__create_chunk_list__`` and
-``__create_write_items__`` hooks, which :class:`~torch.distributed.tensor.DTensor` forwards to its
-local tensor. This module derives each shard's true position from the
-:class:`~.layout.GlobalLayout` that already backs the buffer -- it records every logical tensor's
-global element offset, and the buffer records this rank's owned element range -- and attaches those
-hooks. The derivation is pure rank-local arithmetic, so it needs no collective.
+This module derives each shard's true position from the :class:`~.layout.GlobalLayout`.
+The layout records each tensor's offset in the packed buffer, and the buffer records the rank's
+owned range. The coordinate calculation is local. Training checkpoints pass the resulting
+coordinates to DCP through ``CheckpointableTensor``; the standalone checkpoint API can attach them
+through DTensor's DCP hooks.
 
 The same packing means a sharded parameter cannot be gathered with ``DTensor.full_tensor()``.
 :func:`uneven_dtensor_to_full_tensor` gathers it through the buffer that backs it instead.
 """
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -106,16 +106,7 @@ def chunk_metadata_by_fqn(model: nn.Module) -> dict[str, ChunkStorageMetadata]:
         Tied parameters appear once per FQN, all sharing the one chunk of the buffer entry that
         backs them.
     """
-    # Keyed by tensor, which hashes and compares by identity, as torch.optim keys its state.
-    metadata_by_parameter: dict[torch.Tensor, ChunkStorageMetadata] = {}
-    for module in model.modules():
-        if not isinstance(module, FsdpModule):
-            continue
-        for parameter_group in module.parameter_groups:
-            for index, fsdp_parameter in enumerate(parameter_group.fsdp_parameters):
-                metadata_by_parameter[fsdp_parameter.sharded] = _dbuffer_chunk_metadata(
-                    parameter_group.main_weight, index
-                )
+    metadata_by_parameter = chunk_metadata_by_parameter(model)
     # Tied parameters share one nn.Parameter under several FQNs, and the state dict carries an
     # entry for each of them, so iterate without deduplicating.
     return {
@@ -123,6 +114,64 @@ def chunk_metadata_by_fqn(model: nn.Module) -> dict[str, ChunkStorageMetadata]:
         for fqn, parameter in model.named_parameters(remove_duplicate=False)
         if parameter in metadata_by_parameter
     }
+
+
+def chunk_metadata_by_parameter(model: nn.Module) -> dict[nn.Parameter, ChunkStorageMetadata]:
+    """Return each resting parameter's owned chunk directly from its main-weight buffer."""
+    return {
+        parameter.sharded: _dbuffer_chunk_metadata(group.main_weight, index)
+        for module in model.modules()
+        if isinstance(module, FsdpModule)
+        for group in module.parameter_groups
+        for index, parameter in enumerate(group.fsdp_parameters)
+    }
+
+
+def _annotate_checkpointable_tensor(
+    local: torch.Tensor, global_shape: Sequence[int], global_offset: Sequence[int]
+) -> torch.Tensor:
+    local.global_shape = tuple(global_shape)
+    local.global_offsets = (tuple(global_offset),) if local.numel() else ()
+    local.local_offsets = ((0,) * local.ndim,) if local.numel() else ()
+    local.local_sizes = (tuple(local.shape),) if local.numel() else ()
+    return local
+
+
+def checkpointable_tensor(tensor: DTensor, chunk: ChunkStorageMetadata) -> torch.Tensor:
+    """Expose a DTensor's local storage with the shard coordinates from its owning buffer."""
+    local = tensor.to_local().detach()
+    if tuple(local.shape) != tuple(chunk.sizes):
+        raise ValueError(
+            f"Local shard shape {tuple(local.shape)} does not match buffer chunk {chunk.sizes}."
+        )
+    return _annotate_checkpointable_tensor(local, tensor.shape, chunk.offsets)
+
+
+def split_checkpointable_tensor(
+    local: torch.Tensor, split_sizes: Sequence[int], dim: int
+) -> list[torch.Tensor]:
+    """Split a v2 shard into storage-sharing views in each section's coordinates."""
+    shape = local.global_shape
+    if sum(split_sizes) != shape[dim]:
+        raise ValueError(f"Split sizes {split_sizes} do not cover dimension {dim} of {shape}.")
+
+    sections = []
+    section_start = 0
+    offsets = local.global_offsets[0] if local.global_offsets else (0,) * local.ndim
+    shard_start = offsets[dim]
+    shard_end = shard_start + local.size(dim)
+    for size in split_sizes:
+        start = max(shard_start, section_start)
+        stop = min(shard_end, section_start + size)
+        if start < stop:
+            view = local.narrow(dim, start - shard_start, stop - start)
+        else:
+            view = local.narrow(dim, 0, 0)
+        section_shape = (*shape[:dim], size, *shape[dim + 1 :])
+        section_offset = (*offsets[:dim], start - section_start, *offsets[dim + 1 :])
+        sections.append(_annotate_checkpointable_tensor(view, section_shape, section_offset))
+        section_start += size
+    return sections
 
 
 def attach_uneven_dtensor_metadata(
