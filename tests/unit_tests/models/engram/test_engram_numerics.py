@@ -78,7 +78,7 @@ def test_paper_gate_gradient_near_orthogonal_inputs():
     key, query = torch.randint(-8, 9, (2, 8), generator=torch.Generator().manual_seed(4)).float()
     query = query - key * (key @ query) / (key @ key) + key * 2**-18
     pair = torch.stack((key, query)).cuda().requires_grad_()
-    norm = EngramGroupRMSNorm(8, 8, 1e-5, device=pair.device)
+    norm = EngramGroupRMSNorm(8, 8, 1e-5, zero_centered=False, device=pair.device)
 
     def gate(normalized):
         key, query = normalized.unbind()
