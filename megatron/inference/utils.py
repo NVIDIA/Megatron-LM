@@ -76,10 +76,13 @@ def exit_distributed_server() -> Iterator[None]:
     except BaseException:
         if not torch.distributed.is_initialized():
             raise
-        traceback.print_exc()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(1)
+        try:
+            traceback.print_exc()
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            # Exit even if reporting fails (e.g. a closed output pipe raises BrokenPipeError).
+            os._exit(1)
     if torch.distributed.is_initialized():
         torch.distributed.destroy_process_group()
 
