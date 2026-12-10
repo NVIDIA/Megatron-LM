@@ -31,7 +31,7 @@ antipatterns that agents fall into a lot when writing tests.
   and real tensors. Use one only when there is no observable alternative, and
   keep it narrow.
 
-## Keep tests DAMP, not DRY
+## Do not make tests too DRY
 
 Follow https://testing.googleblog.com/2019/12/testing-on-toilet-tests-too-dry-make.html.
 A reader should understand a test without chasing helpers.
