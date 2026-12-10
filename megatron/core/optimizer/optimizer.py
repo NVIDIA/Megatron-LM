@@ -2330,6 +2330,16 @@ class ChainedOptimizer(MegatronOptimizer):
             grad_norm = self.get_grad_norm()
         should_skip_update = False
 
+        # The skip decision uses the main grad norm, which excludes registered separate
+        # grad-norm groups (e.g. MTP). With DSA clipping, grad_norm comes from the DSA split
+        # norms, which include those groups, so compute the main norm for the decision. This is
+        # a collective, so gate it on the shared config only, not on per-rank parameters.
+        skip_decision_grad_norm = grad_norm
+        if self.config.dsa_indexer_clip_grad is not None and math.isfinite(
+            self.config.grad_norm_skip_threshold
+        ):
+            skip_decision_grad_norm = self.get_grad_norm()
+
         should_clip = any(
             not (hasattr(optimizer, 'is_stub_optimizer') and optimizer.is_stub_optimizer)
             and optimizer.config.clip_grad > 0.0
@@ -2362,10 +2372,13 @@ class ChainedOptimizer(MegatronOptimizer):
             if (
                 main_params
                 and math.isfinite(grad_norm_skip_threshold)
-                and grad_norm > grad_norm_skip_threshold
+                and skip_decision_grad_norm > grad_norm_skip_threshold
             ):
                 log_single_rank(
-                    logger, logging.INFO, "skipping grad norm because it's too large %s", grad_norm
+                    logger,
+                    logging.INFO,
+                    "skipping grad norm because it's too large %s",
+                    skip_decision_grad_norm,
                 )
                 should_skip_update = True
 
