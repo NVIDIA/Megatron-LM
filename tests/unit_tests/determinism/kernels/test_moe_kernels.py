@@ -78,7 +78,7 @@ HAVE_TE = moe_utils.HAVE_TE
 HAVE_TE_PERMUTE = HAVE_TE and moe_utils.fused_permute is not None
 HAVE_TE_ROUTER = HAVE_TE and is_te_min_version("2.7.0")
 HAVE_TE_DETERMINISTIC_AUX_LOSS = moe_utils.te_supports_deterministic_moe_aux_loss()
-from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_DEEP_EP_V2
+from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP_V2
 
 NUM_TOKENS, HIDDEN, NUM_EXPERTS, TOPK = 16384, 2048, 64, 8
 
@@ -1311,11 +1311,11 @@ class TestMoEModules:
         not (HAVE_TE_ROUTER and moe_utils.fused_topk_with_score_function_supports_topk_indices),
         reason="TE dense fused router output is not available",
     )
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("expert_bias", [False, True], ids=["no_bias", "bias"])
     @pytest.mark.single_rank
     def test_topk_router_dense_indices_replays(self, backend, expert_bias):
-        """With TE dense fused output, flex deepep/ncclep routers return dense int64
+        """With TE dense fused output, flex ncclep routers return dense int64
         [tokens, topk] indices next to compact [tokens, topk] probs gathered at the indices, and
         count expert loads from the indices."""
         self._init()
@@ -1353,7 +1353,7 @@ class TestMoEModules:
         ),
         reason="TE fused_topk_with_aux_loss_scores is not available",
     )
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("router_dtype", ["fp32", None], ids=["fp32_logits", "bf16_logits"])
     def test_topk_router_fused_aux_scores_replays(self, backend, router_dtype):
         """moe_router_fused_aux_scores: one TE kernel for top-k, aux-loss scores and both
@@ -2285,13 +2285,6 @@ class TestMoEModules:
             pytest.param(
                 "flex",
                 2,
-                {"moe_flex_dispatcher_backend": "deepep"},
-                id="flex-deepep-ep2",
-                marks=pytest.mark.skipif(not HAVE_DEEP_EP, reason="DeepEP not installed"),
-            ),
-            pytest.param(
-                "flex",
-                2,
                 {"moe_flex_dispatcher_backend": "deepepv2"},
                 id="flex-deepepv2-ep2",
                 marks=pytest.mark.skipif(not HAVE_DEEP_EP_V2, reason="DeepEP v2 not installed"),
@@ -2328,7 +2321,7 @@ class TestMoEModules:
         with deterministic_algorithms(True):
             prev_fill = torch.utils.deterministic.fill_uninitialized_memory
             try:
-                if extra.get("moe_flex_dispatcher_backend") in ("deepep", "deepepv2"):
+                if extra.get("moe_flex_dispatcher_backend") == "deepepv2":
                     # PyTorch memory-fill kernels can race with DeepEP communication.
                     torch.utils.deterministic.fill_uninitialized_memory = False
                 assert_module_replays_bit_exact(

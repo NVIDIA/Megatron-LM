@@ -567,7 +567,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Micro/global-batch QB diagnostic bias and load observations replay byte-exactly. "
         "Fused aux_loss, seq_aux_loss and global_aux_loss replay their logged scalar, "
         "input and router-weight gradients with fused TopK routing, and compare to the unfused reference. "
-        "Flex deepep/ncclep dense routing replays dense indices with compact probs gathered at them. "
+        "Flex ncclep dense routing replays dense indices with compact probs gathered at them. "
         "moe_router_fused_aux_scores (TE fused_topk_with_aux_loss_scores: per-token warp math, "
         "integer-atomic token counts) replays compact probs, indices, expert-bias counts and gradients.",
     ),
@@ -583,7 +583,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_moe_kernels.py",
         ),
         kind="torch-op",
-        notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
+        notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP v2 when available; "
         "virtual-expert routing metadata and probability gradients replay under stream contention; "
         "the FlashInfer per-token NVFP4 value pass (moe_training_matches_inference) with recompute "
         "backward, and its MXFP8 training-stack quantization. The megakernel branch passes the "
