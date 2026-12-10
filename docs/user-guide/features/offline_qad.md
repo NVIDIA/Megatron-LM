@@ -48,15 +48,16 @@ Choose a quantization recipe supported by your model and hardware.
 ```bash
 TP=1 PP=1 CP=1 EP=1 ETP=1 DP=1 \
 HF_MODEL_CKPT="$TOKENIZER" MLM_MODEL_CKPT="$TEACHER_CKPT" MLM_MODEL_SAVE="$PTQ_CKPT" \
-MLM_EXTRA_ARGS="--native-model-config --export-default-te-spec --calib-dataset-path-or-name $CALIBRATION_DATA --calib-size 128 --calib-max-sequence-length 1024 --skip-generate" \
+MLM_EXTRA_ARGS="--export-default-te-spec --calib-dataset-path-or-name $CALIBRATION_DATA --calib-size 128 --calib-max-sequence-length 1024 --skip-generate" \
 bash examples/post_training/modelopt/quantize.sh "$MODEL_CONFIG" NVFP4_DEFAULT_CFG
 ```
 
-The example expects TP, PP, CP, EP, and expert TP of one in the imported checkpoint.
-`--native-model-config` uses the checkpoint's builder configuration, and
-`--export-default-te-spec` selects the Transformer Engine spec. Use parallel sizes
-and a layer spec compatible with your checkpoint. The student recipe reads the
-resulting model config and restores its saved ModelOpt state during setup.
+ModelOpt tools build the model from the configuration saved with an MLM checkpoint,
+so the architecture comes from the checkpoint; the launch sets the parallel sizes,
+sequence length, and initialization. Checkpoints without a saved configuration are
+built from the command line. `--export-default-te-spec` selects the Transformer Engine
+spec. The student recipe reads the resulting model config and restores its saved
+ModelOpt state during setup.
 
 ## Define the corpus recipes
 

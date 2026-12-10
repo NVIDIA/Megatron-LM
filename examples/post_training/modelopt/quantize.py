@@ -208,11 +208,6 @@ def add_text_generate_ptq_args(parser):
             "(sensitivity scores, costs, calibration state) across runs."
         ),
     )
-    group.add_argument(
-        "--native-model-config",
-        action="store_true",
-        help="Build from the native model configuration saved in the input checkpoint.",
-    )
     add_modelopt_args(parser)
     return parser
 
@@ -494,13 +489,7 @@ if __name__ == "__main__":
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use config; remaining settings still use legacy args.
     check_arguments(args)
-    model_config = None
-    if args.native_model_config:
-        from megatron.bridge.conversion.checkpoint import load_model_config
-
-        model_config, _ = load_model_config(args.load)
-        model_config.transformer.max_seq_length_per_sample = args.seq_length
-    cfg = modelopt_inference_config_from_args(args, model_cfg=model_config)
+    cfg = modelopt_inference_config_from_args(args)
     set_run_config(cfg)
     initialize_megatron(training=False)
 
