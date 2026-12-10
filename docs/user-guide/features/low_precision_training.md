@@ -224,6 +224,13 @@ Once a recipe is stable, the following options reduce memory further:
   - `--exp-avg-dtype {fp32, fp16, bf16, fp8}`
   - `--exp-avg-sq-dtype {fp32, fp16, bf16, fp8}`
 
+  With `--optimizer muon --use-distributed-optimizer`, keep the default scalar
+  optimizer (`adam`) to apply these moment dtypes to the Adam-managed parameters,
+  including embeddings and Engram tables. Muon's matrix updates keep their FP32
+  main parameters and their usual gradients. Capturing the optimizer step with
+  `--optimizer-cuda-graph` keeps a full Adam master in place of BF16 parameter
+  remainders. Capturing forward and backward alone does not require this change.
+
 ## Configuration Cookbook
 
 The following minimal recipes are starting points. All assume a BF16 model
