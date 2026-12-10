@@ -1559,7 +1559,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     # ---------------------------------------------------------------- Inkling 2 (megatron.bridge)
     KernelEntry(
         name="inkling2_compiled_ops",
-        sources=("megatron/bridge/models/inkling/inkling2/modeling/ops.py",),
+        sources=(
+            "megatron/bridge/models/inkling/inkling2/modeling/ops.py",
+            "megatron/bridge/models/inkling/inkling2/modeling/loop.py",
+        ),
         tests=(K + "test_inkling2_kernels.py",),
         kind="torch.compile",
         notes="With inkling2_compile_ops, the AttnRes mixture, FP32 residual add, static and dynamic "

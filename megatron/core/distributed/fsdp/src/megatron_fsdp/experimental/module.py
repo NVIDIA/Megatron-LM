@@ -32,7 +32,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
-from .execution_order import ExecutionEvent, ExecutionOrder
+from .execution_order import ExecutionEvent
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
     FsdpParameter,
@@ -306,79 +306,62 @@ class FsdpModule:
             # A REGISTRATION order has no recomputation events.
             return not is_recomputing
 
-        self.unshard(Phase.FORWARD, prefetch=should_prefetch())
+        self.unshard(Phase.FORWARD)
+        if should_prefetch():
+            self._prefetch_parameter_groups(
+                Phase.FORWARD, self._schedule_policy.forward_prefetch_size
+            )
 
-    def unshard(self, phase: Phase | None = None, prefetch: bool = False) -> None:
-        """Unshard this FsdpModule's parameter groups immediately.
+    def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
+        """Enqueue this module's all-gather and optionally make compute wait for it.
 
         Args:
-            phase: In what phase this module runs. None unshards for every phase.
-            prefetch: Whether to also prefetch successors in the module order of
-                ``phase``, which must then be FORWARD or BACKWARD.
+            phase: Select the weights for this phase. None gathers both phases.
+            wait: Make the compute stream wait for the gather. Prefetch uses False.
 
-        External schedulers invoking this directly (rather than through the
-        automatic ``pre_forward`` hook) must first synchronize the all-gather
-        stream on the root by calling
-        ``context.allgather_stream.wait_stream(context.current_stream())``
-        before this when ``self.is_root()``; the automatic forward path
-        performs that root sync in ``pre_forward()`` immediately before this.
+        External schedulers must order the root's all-gather stream after the current
+        stream before issuing the gather.
         """
         with self._nvtx_range("unshard"):
-            compute_stream = self.context.current_stream()
-            self._unshard_parameter_groups(phase)
-            # Compute waits only for this FsdpModule's all-gather (the prefetch below is
-            # issued afterwards, so it is free to run concurrently with this FsdpModule).
-            with torch.cuda.stream(compute_stream):
+            if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
+                raise ValueError(
+                    f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
+                )
+            # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
+            # planes in backward, so gather them together with columnwise ones. Other dtype
+            # weights serve both phases already.
+            gather_phase = phase
+            if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
+                gather_phase = None
+            with torch.cuda.stream(self.context.allgather_stream):
+                for group in self._parameter_groups:
+                    group.unshard_parameters(gather_phase)
+
+            if not wait:
+                return
+            with torch.cuda.stream(self.context.current_stream()):
                 for group in self._parameter_groups:
                     group.wait_for_unshard(phase)
 
-            if not prefetch:
-                return
-            match phase:
-                case Phase.FORWARD:
-                    prefetch_size = self._schedule_policy.forward_prefetch_size
-                case Phase.BACKWARD:
-                    prefetch_size = self._schedule_policy.backward_prefetch_size
-                case _:
-                    raise ValueError(
-                        f"Prefetching requires a FORWARD or BACKWARD phase, got {phase!r}."
-                    )
-            order = self.context.execution_order
-            event = ExecutionEvent(cast(nn.Module, self), phase)
-            if order.peek() != event:
-                raise RuntimeError(
-                    "FSDP module calls diverged from the expected execution order "
-                    f"at position {order.position}: expected {order.peek()}, got {event}."
-                )
-            self._prefetch_parameter_groups(order, prefetch_size)
-
-    def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
+    def _prefetch_parameter_groups(self, phase: Phase, prefetch_size: int | None) -> None:
         """Prefetch successors of the current event and advance once."""
+        order = self.context.execution_order
+        event = ExecutionEvent(cast(nn.Module, self), phase)
+        if order.peek() != event:
+            raise RuntimeError(
+                "FSDP module calls diverged from the expected execution order "
+                f"at position {order.position}: expected {order.peek()}, got {event}."
+            )
         prefetched_size = 0
         for next_event in order.successors():
             if prefetch_size is not None and prefetched_size >= prefetch_size:
                 break
             fsdp_module = cast(FsdpModule, next_event.module)
-            fsdp_module._unshard_parameter_groups(next_event.phase)
+            fsdp_module.unshard(next_event.phase, wait=False)
             if prefetch_size is None:
                 break
             prefetched_size += fsdp_module.num_parameter_elements
         order.advance()
-
-    def _unshard_parameter_groups(self, phase: Phase | None) -> None:
-        """Ask each group to gather missing weights on the all-gather stream."""
-        if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
-            raise ValueError(
-                f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
-            )
-        # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
-        # planes in backward, so gather them together with columnwise ones. Other dtype
-        # weights serve both phases already.
-        if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
-            phase = None
-        with torch.cuda.stream(self.context.allgather_stream):
-            for group in self._parameter_groups:
-                group.unshard_parameters(phase)
 
     def _preallocate_partial_gradients(self) -> None:
         """Prepare the destination for fused weight gradients before backward."""
@@ -474,7 +457,11 @@ class FsdpModule:
             context.pre_backward()
 
         prefetch = not context.is_recording_execution_order
-        self.unshard(Phase.BACKWARD, prefetch=prefetch)
+        self.unshard(Phase.BACKWARD)
+        if prefetch:
+            self._prefetch_parameter_groups(
+                Phase.BACKWARD, self._schedule_policy.backward_prefetch_size
+            )
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
@@ -484,7 +471,7 @@ class FsdpModule:
         # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
         context.current_stream().wait_event(self._partial_grad_preallocated)
         # Allocate the next module's while prefetching, ahead of this module's reduce-scatter, so
-        # that they are freed right after their own. unshard() advanced the order to that module.
+        # that they are freed right after their own. Weight prefetch advanced the execution order.
         if prefetch:
             next_event = context.execution_order.peek()
             if next_event is not None and next_event.phase is Phase.BACKWARD:
