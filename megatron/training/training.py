@@ -18,9 +18,10 @@ import logging
 import math
 import os
 import sys
+import warnings
 from collections import defaultdict
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -70,6 +71,7 @@ from megatron.core.models.gpt.experimental_attention_variant_module_specs import
     is_gated_delta_net_variant,
     is_linear_attention_variant,
 )
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.msc_utils import maybe_msc
 from megatron.core.num_microbatches_calculator import (
     destroy_num_microbatches_calculator,
@@ -151,6 +153,7 @@ from megatron.training.checkpointing import (
     checkpoint_exists,
     get_loaded_iteration,
     load_checkpoint,
+    maybe_load_dataloader_state,
     save_checkpoint,
     save_grads,
 )
@@ -171,6 +174,12 @@ from megatron.training.logging.packed_sequence_stats import (
     update_packed_sequence_stats,
 )
 from megatron.training.models import ModelConfig, T5ModelConfig
+from megatron.training.models.hybrid import (
+    get_hybrid_decoder,
+    hybrid_configured,
+    hybrid_metrics_group,
+    is_hybrid_encoder_stage,
+)
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
 # Local.
@@ -262,6 +271,10 @@ stimer = StragglerDetector()
 _seqlen_stats_in_iteration: Optional[torch.Tensor] = None
 _seqlen_stats_active: bool = False
 _seqlen_stats_are_global: bool = False
+
+# Suspend packed-sequence stat recording during non-primary virtual chunks,
+# in-place replays, and evaluation.
+_seqlen_stats_recording_enabled: bool = True
 
 # Only report memory for first 3 checkpoint saves.
 num_checkpoints_memory_reported = 0
@@ -724,6 +737,10 @@ def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
             metric reports useful work only, not work on CP-alignment or
             end-of-sequence padding tokens.
 
+    ``train_step`` records each logical micro-batch once, on the primary virtual
+    pipeline chunk during the first forward/backward attempt. ``evaluate``
+    suspends recording so validation batches do not enter the training totals.
+
     Every rank in the same data-parallel group sees the same ``cu_seqlens`` (it is
     broadcast across TP/CP/PP). The per-micro-batch reduction stays on device --
     no ``.item()`` -- so this is a fused kernel launch with no host sync. The
@@ -731,24 +748,30 @@ def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
     the all-reduce; BSHD callers that never invoke this function leave the
     flag at ``False`` and pay zero collective cost.
     """
-    global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
+    if not _seqlen_stats_recording_enabled:
+        return
     if cu_seqlens is None or cu_seqlens.numel() < 2:
+        return
+    lengths = cu_seqlens.diff().to(dtype=torch.float64)
+    accumulate_seqlen_stats(torch.stack((lengths.sum(), lengths.square().sum())))
+
+
+def accumulate_seqlen_stats(stats):
+    """Add a microbatch's real token count and sum of squared document lengths."""
+    global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
+    if not _seqlen_stats_recording_enabled:
         return
     # Pin the accumulator to the current CUDA device when available so the
     # eventual all-reduce can use NCCL even if a caller passed a CPU tensor
     # (e.g. unit tests). Production always supplies a CUDA tensor.
     if _seqlen_stats_in_iteration is None:
         device = (
-            torch.device(f'cuda:{torch.cuda.current_device()}')
+            torch.device(f"cuda:{torch.cuda.current_device()}")
             if torch.cuda.is_available()
-            else cu_seqlens.device
+            else stats.device
         )
         _seqlen_stats_in_iteration = torch.zeros(2, dtype=torch.float64, device=device)
-    seqlens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(
-        device=_seqlen_stats_in_iteration.device, dtype=torch.float64
-    )
-    _seqlen_stats_in_iteration[0] += seqlens.sum()
-    _seqlen_stats_in_iteration[1] += (seqlens * seqlens).sum()
+    _seqlen_stats_in_iteration += stats.to(_seqlen_stats_in_iteration)
     _seqlen_stats_active = True
     _seqlen_stats_are_global = False
 
@@ -785,12 +808,21 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
         fuse onto one device tensor and consume issues a single 2-element
         all-reduce.
 
-    Sync cost: exactly ONE all-reduce of a 2-element ``float64`` tensor and ONE
-    host sync (``tolist()``). Skipped entirely when the flag is ``False``.
+    Sync cost: at most ONE all-reduce of a 2-element ``float64`` tensor and ONE
+    host sync (``tolist()``). Skipped when the flag is ``False`` (BSHD), when
+    stats were already computed globally via ``set_seqlen_stats_in_iteration``,
+    or when the reduction group holds a single rank.
 
-    All ranks within one DP group accumulated identical values (``cu_seqlens`` is
-    replicated across TP/CP/PP); the world all-reduce therefore overcounts by a
-    factor of ``TP * CP * PP``, which we divide out.
+    Reduction scope: the SUM runs over the PURE data-parallel group, context
+    parallelism EXCLUDED (``get_data_parallel_group(with_context_parallel=False)``).
+    Every rank inside one DP group accumulated identical values (``cu_seqlens``
+    is replicated across TP/CP/PP), so a pure-DP sum visits each distinct
+    micro-batch exactly once and is the global-batch total directly -- no
+    divisor. CP must stay excluded: CP ranks split one sequence and share the
+    same ``cu_seqlens``, so folding them in would double-count. GTP-remat peers
+    stay INCLUDED (the getter's default) because they hold distinct
+    micro-batches, matching how ``_dp_world_size`` sizes the BSHD batch this sum
+    replaces.
     """
     global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
     if not _seqlen_stats_active:
@@ -798,18 +830,19 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
         # closed-form defaults.
         return None, None
     t = _seqlen_stats_in_iteration
-    if _seqlen_stats_are_global:
-        dedup = 1
-    elif torch.distributed.is_initialized() and mpu.model_parallel_is_initialized():
-        torch.distributed.all_reduce(t)
-        tp_size = max(mpu.get_tensor_model_parallel_world_size(), 1)
-        cp_size = max(mpu.get_context_parallel_world_size(), 1)
-        pp_size = max(mpu.get_pipeline_model_parallel_world_size(), 1)
-        dedup = tp_size * cp_size * pp_size
-    else:
-        # No model-parallel state -> treat as a single rank, no reduction.
-        # This is the standalone unit-test path; production always initializes mpu.
-        dedup = 1
+    # Without distributed / model-parallel state there is a single rank and
+    # nothing to reduce. That is the standalone unit-test path; production
+    # always initializes mpu.
+    if (
+        not _seqlen_stats_are_global
+        and torch.distributed.is_initialized()
+        and mpu.model_parallel_is_initialized()
+    ):
+        dp_group = mpu.get_data_parallel_group(with_context_parallel=False)
+        # The group size is a global topology property, so every rank takes the
+        # same branch -- the skip can never leave a peer waiting in a collective.
+        if dp_group.size() > 1:
+            torch.distributed.all_reduce(t, group=dp_group)
     # Single host sync drains both stats at once.
     total_real_tokens, seqlen_squared_sum = t.tolist()
     # Reset for the next iteration. Keep the tensor allocated so subsequent
@@ -817,26 +850,112 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
     t.zero_()
     _seqlen_stats_active = False
     _seqlen_stats_are_global = False
-    return total_real_tokens / dedup, seqlen_squared_sum / dedup
+    return total_real_tokens, seqlen_squared_sum
 
 
-def _dsv4_attention_flops(transformer_cfg, layer_counts, total_tokens, seqlen_squared_sum):
-    """Aggregate the layer-owned DSv4 estimates with the training multiplier."""
-    from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        dsv4_attention_flops,
-    )
+def _get_vp_stage_or_none(model):
+    """Return a model chunk's ``vp_stage``, or ``None`` when it has none.
 
-    forward = 0
-    for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items():
-        if layer_counts[symbol]:
-            forward += layer_counts[symbol] * dsv4_attention_flops(
-                transformer_cfg,
-                compress_ratio=ratio,
-                total_real_tokens_in_batch=total_tokens,
-                seqlen_squared_sum_in_batch=seqlen_squared_sum,
-            )
-    return 3 * forward
+    ``get_attr_wrapped_model`` walks the ``.module`` chain and RAISES when no
+    object in it defines the attribute. ``vp_stage`` is not universal -- e.g.
+    ``MimoModel`` defines none and is only rescued by ``Float16Module``, which
+    exists solely for fp16/bf16 runs -- so an unguarded read would turn an
+    fp32 model without ``vp_stage`` into a hard training failure over a
+    reporting metric. Absent ``vp_stage`` means "not interleaved".
+    """
+    try:
+        return get_attr_wrapped_model(model, "vp_stage")
+    except RuntimeError:
+        return None
+
+
+@contextmanager
+def _suspend_seqlen_stats_recording():
+    """Disable THD FLOPs stat recording within a scope (e.g. ``evaluate``)."""
+    global _seqlen_stats_recording_enabled
+    previous = _seqlen_stats_recording_enabled
+    _seqlen_stats_recording_enabled = False
+    try:
+        yield
+    finally:
+        _seqlen_stats_recording_enabled = previous
+
+
+def _gate_seqlen_stats_by_vp_stage(forward_step_func):
+    """Wrap a user ``forward_step`` so only the primary virtual chunk records stats.
+
+    The interleaved pipeline schedule invokes ``forward_step_func`` once per
+    (micro-batch, virtual model chunk) pair, always with a SINGLE model chunk as
+    the second positional argument, and every chunk sees identical
+    ``cu_seqlens`` for a given micro-batch. Since ``num_floating_point_operations``
+    already accounts for all layers, an ungated ``update_seqlen_stats_from_cu_seqlens``
+    or ``accumulate_seqlen_stats`` inside ``forward_step`` would inflate the
+    reported THD FLOPs by exactly the virtual-pipeline size. Gating here rather
+    than at every ``forward_step`` call site keeps entry points free of this
+    concern.
+
+    The override is scoped to the wrapped call and restored in a ``finally``,
+    so it cannot leak: a raising forward step (the rerun state machine retries
+    on failures) cannot strand the gate closed, an outer suspension (such as
+    ``evaluate``) is never overridden, and any update issued outside a wrapped
+    forward step still records unconditionally.
+    """
+    if getattr(forward_step_func, "_gates_seqlen_stats", False):
+        return forward_step_func
+
+    @functools.wraps(forward_step_func)
+    def wrapper(data_iterator, model, *args, **kwargs):
+        global _seqlen_stats_recording_enabled
+        previous = _seqlen_stats_recording_enabled
+        # ``vp_stage`` is None without interleaving and the chunk index with it.
+        _seqlen_stats_recording_enabled = previous and _get_vp_stage_or_none(model) in (None, 0)
+        try:
+            return forward_step_func(data_iterator, model, *args, **kwargs)
+        finally:
+            _seqlen_stats_recording_enabled = previous
+
+    wrapper._gates_seqlen_stats = True
+    return wrapper
+
+
+def _hybrid_model_flops(hybrid_models, pp_group, *, contribute=True, **kwargs):
+    """Sum contributing ranks' FLOPs, or return NaN if any rank lacks an estimator."""
+    error = None
+    unavailable = False
+    flops = 0.0
+    try:
+        for model in hybrid_models:
+            try:
+                estimate = model.estimate_flops(include_backward=True, **kwargs)
+            except NotImplementedError as exc:
+                # Core names the missing layer even when it is nested inside the decoder.
+                warnings.warn(f"FLOPs are unavailable. {exc}", RuntimeWarning, stacklevel=2)
+                unavailable = True
+                continue
+            if not math.isfinite(estimate) or estimate < 0:
+                raise ValueError("The local model returned an invalid FLOP estimate.")
+            flops += float(estimate)
+    except Exception as exc:
+        # All ranks must reach the collective before a local error can propagate.
+        error = exc
+    if not contribute:
+        flops = 0.0
+    if pp_group is not None and torch.distributed.get_world_size(pp_group) > 1:
+        device = "cpu"
+        if torch.cuda.is_available() and torch.distributed.get_backend(pp_group) != "gloo":
+            device = torch.cuda.current_device()
+        total = torch.tensor(
+            [flops, error is not None, unavailable], dtype=torch.float64, device=device
+        )
+        torch.distributed.all_reduce(total, group=pp_group)
+        flops, failed, unavailable = total.tolist()
+        if failed and error is None:
+            raise ValueError("A peer rank returned an invalid FLOP estimate or could not estimate.")
+    if error is not None:
+        raise error
+    if not math.isfinite(flops):
+        raise ValueError("The total FLOP estimate is not finite.")
+    return float("nan") if unavailable else flops
 
 
 def num_floating_point_operations(
@@ -846,6 +965,7 @@ def num_floating_point_operations(
     sequence_length,
     seqlen_squared_sum_in_batch=None,
     total_real_tokens_in_batch=None,
+    hybrid_models=None,
 ):
     """Compute the number of floating-point operations for one global batch.
 
@@ -872,7 +992,40 @@ def num_floating_point_operations(
             than ``batch_size * llm_seq_length`` whenever the dataloader added
             CP-alignment padding or end-of-sequence padding, so neither kind of
             padding shows up in the reported FLOPs.
+        hybrid_models: All local, unwrapped model chunks for a hybrid language backbone.
+
+    Returns:
+        Batch FLOPs, or NaN if a Hybrid layer has not implemented its estimator.
     """
+    llm_seq_length = sequence_length
+    if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
+        # Preserve T5's decoder-based estimate without exposing it to pipeline sizing.
+        llm_seq_length = model_config.decoder_seq_length
+    # Defaults: BSHD layout assumption (full causal mask, every sample length =
+    # llm_seq_length, no padding). For BSHD ``total_real_tokens = batch * s`` and
+    # ``seqlen_squared_sum = batch * s^2`` recover the original closed-form.
+    if seqlen_squared_sum_in_batch is None:
+        seqlen_squared_sum_in_batch = batch_size * llm_seq_length * llm_seq_length
+    if total_real_tokens_in_batch is None:
+        total_real_tokens_in_batch = batch_size * llm_seq_length
+
+    if hybrid_models:
+        group, contribute = hybrid_metrics_group(hybrid_models[0])
+        decoders = (
+            get_hybrid_decoder(chunk)
+            for chunk in hybrid_models
+            if not is_hybrid_encoder_stage(chunk, model_config)
+        )
+        return _hybrid_model_flops(
+            decoders,
+            group,
+            contribute=contribute,
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+        )
+    if hybrid_models is not None or hybrid_configured(model_config):
+        raise ValueError("Hybrid layer FLOP accounting requires constructed HybridModel chunks.")
+
     from megatron.core.transformer.attention import self_attention_flops
     from megatron.core.transformer.mlp import mlp_flops
     from megatron.core.transformer.moe.moe_layer import moe_flops
@@ -880,10 +1033,6 @@ def num_floating_point_operations(
     from megatron.training.vocab_utils import model_vocab_size
 
     transformer_cfg = model_config.transformer
-    llm_seq_length = sequence_length
-    if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
-        # Preserve T5's decoder-based estimate without exposing it to pipeline sizing.
-        llm_seq_length = model_config.decoder_seq_length
     group_query_attention = transformer_cfg.num_query_groups != transformer_cfg.num_attention_heads
     swiglu = (
         transformer_cfg.gated_linear_unit
@@ -895,14 +1044,6 @@ def num_floating_point_operations(
         make_vocab_size_divisible_by=model_config.make_vocab_size_divisible_by,
         tensor_model_parallel_size=transformer_cfg.tensor_model_parallel_size,
     )
-
-    # Defaults: BSHD layout assumption (full causal mask, every sample length =
-    # llm_seq_length, no padding). For BSHD ``total_real_tokens = batch * s`` and
-    # ``seqlen_squared_sum = batch * s^2`` recover the original closed-form.
-    if seqlen_squared_sum_in_batch is None:
-        seqlen_squared_sum_in_batch = batch_size * llm_seq_length * llm_seq_length
-    if total_real_tokens_in_batch is None:
-        total_real_tokens_in_batch = batch_size * llm_seq_length
 
     batch_stats = dict(
         total_real_tokens_in_batch=total_real_tokens_in_batch,
@@ -918,9 +1059,7 @@ def num_floating_point_operations(
             use_gdn2=transformer_cfg.experimental_attention_variant == "gdn2",
         )
 
-    def indexer_flops(
-        num_layers, *, hybrid_layer_pattern=None, mtp_num_layers=0, mtp_use_repeated_layer=False
-    ):
+    def indexer_flops(num_layers, *, mtp_num_layers=0, mtp_use_repeated_layer=False):
         from megatron.core.transformer.experimental_attention_variant.dsa import (
             dsa_indexer_flops,
             is_dsa_skip_topk_layer,
@@ -939,113 +1078,19 @@ def num_floating_point_operations(
                 for layer_number in layer_numbers
             )
 
-        if hybrid_layer_pattern is None:
-            mtp_num_layers = mtp_num_layers or 0
-            num_indexers = count_indexers(range(1, num_layers - mtp_num_layers + 1))
-            # MTP starts numbering at 1; repeated MTP executes layer 1 at every depth.
-            num_indexers += (
-                mtp_num_layers
-                if mtp_use_repeated_layer
-                else count_indexers(range(1, mtp_num_layers + 1))
-            )
-        else:
-            from megatron.core.models.hybrid.hybrid_layer_allocation import (
-                Symbols,
-                parse_hybrid_pattern,
-            )
-
-            parsed = parse_hybrid_pattern(hybrid_layer_pattern)
-
-            def count_pattern(pattern):
-                # All positions advance numbering; pipeline separators do not.
-                return count_indexers(
-                    i
-                    for i, symbol in enumerate(pattern.replace(Symbols.PIPE, ""), start=1)
-                    if symbol == Symbols.DS_ATTENTION
-                )
-
-            num_indexers = count_pattern(parsed.main_pattern or "")
-            if parsed.mtp_pattern:
-                # Each hybrid MTP depth restarts its template's numbering at 1.
-                num_indexers += parsed.mtp_num_depths * count_pattern(parsed.mtp_pattern)
+        mtp_num_layers = mtp_num_layers or 0
+        num_indexers = count_indexers(range(1, num_layers - mtp_num_layers + 1))
+        # MTP starts numbering at 1; repeated MTP executes layer 1 at every depth.
+        num_indexers += (
+            mtp_num_layers
+            if mtp_use_repeated_layer
+            else count_indexers(range(1, mtp_num_layers + 1))
+        )
 
         # The detached indexer has loss-dependent backward costs, unlike the layer's x3.
         return num_indexers * dsa_indexer_flops(
             transformer_cfg, include_backward=True, **batch_stats
         )
-
-    def hybrid_flops():
-        from megatron.core.models.hybrid.hybrid_layer_allocation import (
-            Symbols,
-            get_hybrid_layer_counts,
-            parse_hybrid_pattern,
-        )
-
-        counts = get_hybrid_layer_counts(model_config.hybrid_layer_pattern)
-        # Preserve the legacy pattern estimator's gating convention during the move.
-        attention_config = copy.copy(legacy_config)
-        attention_config.attention_output_gate = False
-        forward = 0
-        if counts[Symbols.ATTENTION]:
-            forward += counts[Symbols.ATTENTION] * self_attention_flops(
-                attention_config, **batch_stats
-            )
-        if counts[Symbols.MLP]:
-            forward += counts[Symbols.MLP] * mlp_flops(legacy_config, total_real_tokens_in_batch)
-        if counts[Symbols.MOE]:
-            forward += counts[Symbols.MOE] * moe_flops(legacy_config, total_real_tokens_in_batch)
-        if counts[Symbols.MAMBA]:
-            from megatron.core.ops.ssm.gdp.mixer import (
-                GatedDeltaProductMixer,
-                gated_delta_product_flops,
-            )
-            from megatron.core.ops.ssm.mamba2.mixer import mamba_mixer_flops
-
-            spec = getattr(model_config, "hybrid_stack_spec", None)
-            layer = getattr(getattr(spec, "submodules", None), "mamba_layer", None)
-            mixer = getattr(getattr(layer, "submodules", None), "mixer", None)
-            mixer_flops = (
-                gated_delta_product_flops
-                if getattr(mixer, "module", None) is GatedDeltaProductMixer
-                else mamba_mixer_flops
-            )
-            forward += counts[Symbols.MAMBA] * mixer_flops(
-                legacy_config, total_real_tokens_in_batch
-            )
-        if counts[Symbols.GDN]:
-            forward += counts[Symbols.GDN] * linear_attention_flops()
-        expanded = 0
-        if counts[Symbols.DS_ATTENTION]:
-            from megatron.core.transformer.experimental_attention_variant.dsa import (
-                dsa_attention_flops,
-            )
-
-            forward += counts[Symbols.DS_ATTENTION] * dsa_attention_flops(
-                legacy_config, **batch_stats
-            )
-            expanded += indexer_flops(
-                counts[Symbols.DS_ATTENTION], hybrid_layer_pattern=model_config.hybrid_layer_pattern
-            )
-        mtp_depths = transformer_cfg.mtp_num_layers or 0
-        if any(counts[symbol] for symbol in Symbols.DSV4_COMPRESS_RATIO_MAP):
-            mtp_depths = parse_hybrid_pattern(model_config.hybrid_layer_pattern).mtp_num_depths
-            expanded += _dsv4_attention_flops(
-                transformer_cfg, counts, total_real_tokens_in_batch, seqlen_squared_sum_in_batch
-            )
-            forward += (
-                2
-                * total_real_tokens_in_batch
-                * mtp_depths
-                * (3 * transformer_cfg.hidden_size + 2 * transformer_cfg.hidden_size**2)
-            )
-        forward += (
-            2
-            * total_real_tokens_in_batch
-            * transformer_cfg.hidden_size
-            * vocab_size
-            * (1 + mtp_depths)
-        )
-        return 3 * forward + expanded
 
     def transformer_flops():
         """Count layer executions and model-level work using Core's forward estimates."""
@@ -1169,7 +1214,7 @@ def num_floating_point_operations(
     # Keep legacy non-SiLU GLU accounting unchanged.
     legacy_config = copy.copy(transformer_cfg)
     legacy_config.gated_linear_unit = swiglu
-    return int(hybrid_flops() if is_hybrid_model(model_config) else transformer_flops())
+    return int(transformer_flops())
 
 
 def get_start_time_from_progress_log():
@@ -1247,6 +1292,12 @@ def preprocess_common_state_dict(common_state_dict):
 
     # Convert args key of type namespace to dictionary
     preprocessed_common_state_dict = copy.deepcopy(common_state_dict)
+    # This copy is only used for cross-rank comparison. Equal unavailable counts
+    # must compare equal; the checkpoint itself still retains the NaN value.
+    flops_key = 'num_floating_point_operations_so_far'
+    flops = preprocessed_common_state_dict.get(flops_key)
+    if isinstance(flops, float) and math.isnan(flops):
+        preprocessed_common_state_dict[flops_key] = None
     if 'args' in preprocessed_common_state_dict:
         preprocessed_common_state_dict['args'] = vars(preprocessed_common_state_dict['args'])
         # CLI launch metadata differs by rank and is absent in config-only runs.
@@ -1765,6 +1816,9 @@ def pretrain(
     callback_manager.callback_context.scheduler = opt_param_scheduler
     callback_manager.trigger("on_data_init_start")
 
+    # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
+    dataloader_state_groups = _dataloader_state_groups(model)
+
     # Data stuff. Dataset index / dataloader construction (GPTDataset/BlendedDataset
     # index building or loading from the cache) can be a multi-second chunk of
     # startup on its own -- the 'data_loading' span group exists exactly for this.
@@ -1794,6 +1848,7 @@ def pretrain(
                     iterators = build_train_valid_test_data_iterators(
                         vp_stage_train_valid_test_dataset_provider,
                         build_train_dataloader=build_train,
+                        **dataloader_state_groups,
                     )
                     train_data_iterator.append(iterators[0])
                     valid_data_iterator.append(iterators[1])
@@ -1801,7 +1856,9 @@ def pretrain(
             else:
                 train_data_iterator, valid_data_iterator, test_data_iterator = (
                     build_train_valid_test_data_iterators(
-                        train_valid_test_dataset_provider, build_train_dataloader=build_train
+                        train_valid_test_dataset_provider,
+                        build_train_dataloader=build_train,
+                        **dataloader_state_groups,
                     )
                 )
             if not build_train:
@@ -2594,6 +2651,10 @@ def setup_model_and_optimizer(
 
     model = _build_model_wrapper(wrap_with_ddp)
     unwrapped_model = unwrap_model(model)
+    primary_chunk = unwrapped_model[0]
+    if isinstance(primary_chunk, HybridModel) and primary_chunk.hybrid_layer_config_list is not None:
+        # Core can detach a shared root config before resolving MTP depth.
+        cfg.model.transformer = primary_chunk.config
 
     # Register default GTP prefetch chains and finalize capture scopes after DDP wrap, before the
     # first forward. Placed here (not in get_model) so it also covers the config-container
@@ -3122,6 +3183,10 @@ def train_step(
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
 
+    # Interleaved pipelining replays each micro-batch on every virtual chunk;
+    # gate the packed-sequence FLOPs stats so only the primary chunk records.
+    forward_step_func = _gate_seqlen_stats_by_vp_stage(forward_step_func)
+
     # OTel: set up per-step sub-span support.
     _otel_step_tracer = None
     if _otel_sg_enabled('forward_backward') or _otel_sg_enabled('optimizer'):
@@ -3131,7 +3196,7 @@ def train_step(
 
     rerun_state_machine = get_rerun_state_machine()
     packed_data_iterator = None
-    has_wrapped_data_iterator = False
+    first_attempt = True
     scheduled_num_microbatches = get_num_microbatches()
     rerun_data_iterator = data_iterator
     checkpoint = cfg.checkpoint
@@ -3200,7 +3265,7 @@ def train_step(
                     optim_instance._copy_main_params_to_param_buffer()
 
         if getattr(config, "sequence_packing_scheduler", None) is not None:
-            if not has_wrapped_data_iterator:
+            if first_attempt:
                 (
                     packed_data_iterator,
                     scheduled_num_microbatches,
@@ -3216,7 +3281,6 @@ def train_step(
                     total_real_tokens_in_batch,
                     seqlen_squared_sum_in_batch,
                 )
-                has_wrapped_data_iterator = True
                 rerun_data_iterator = packed_data_iterator
             forward_backward_data_iterator = packed_data_iterator
         else:
@@ -3253,7 +3317,14 @@ def train_step(
             if isinstance(model[0], FullyShardedDataParallelV2)
             else nullcontext()
         )
-        with grad_context, tensor_metric_context, _fb_cm, gradient_finalization_context:
+        seqlen_stats_context = nullcontext() if first_attempt else _suspend_seqlen_stats_recording()
+        with (
+            grad_context,
+            tensor_metric_context,
+            _fb_cm,
+            gradient_finalization_context,
+            seqlen_stats_context,
+        ):
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
                 data_iterator=forward_backward_data_iterator,
@@ -3267,6 +3338,7 @@ def train_step(
                 p2p_communicator=p2p_communicator,
                 pg_collection=pg_collection,
             )
+        first_attempt = False
         if save_activations_in_this_iteration:
             save_activations(iteration + 1)
             disable_activation_logging()
@@ -3438,6 +3510,76 @@ def train_step(
     )
 
 
+def _moe_loss_metric_names(*moe_configs) -> list[str]:
+    """Return the loss metrics enabled by any of the supplied router configs."""
+    routing_types = set()
+    for config in moe_configs:
+        configured_types = config.moe_router_load_balancing_type
+        if isinstance(configured_types, str):
+            routing_types.add(configured_types)
+        else:
+            routing_types.update(configured_types)
+
+    track_names = []
+    if "aux_loss" in routing_types:
+        track_names.append("load_balancing_loss")
+    if "seq_aux_loss" in routing_types:
+        track_names.append("seq_load_balancing_loss")
+    if "global_aux_loss" in routing_types:
+        track_names.append("global_load_balancing_loss")
+    if any(config.moe_z_loss_coeff is not None for config in moe_configs):
+        track_names.append("z_loss")
+    return track_names
+
+
+def _hybrid_config_list_moe_logging_metadata(chunks):
+    """Resolve the full decoder's router metrics once, including on encoder-only ranks."""
+    from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
+
+    if not chunks:
+        return None
+
+    decoders = map(get_hybrid_decoder, chunks)
+    decoder = next((decoder for decoder in decoders if decoder is not None), None)
+    entries = getattr(decoder, "hybrid_layer_config_list", None)
+    metadata = None
+    if entries is not None:
+        moe_configs = [entry for entry in entries if type(entry) is MoELayerConfig]
+        num_moe_layers = len(moe_configs)
+        if decoder.config.mtp_use_repeated_layer and decoder.mtp_num_depths > 1:
+            # The source list includes every depth, but shared routers contribute only once.
+            routers_per_depth = sum(
+                type(entry) is MoELayerConfig for entry in decoder.mtp_layer_config_list
+            )
+            num_moe_layers -= (decoder.mtp_num_depths - 1) * routers_per_depth
+        layers = decoder.config.num_layers + decoder.mtp_num_depths
+        num_hash_layers = max(decoder.config.moe_num_hash_layers, 0)
+        metadata = _moe_loss_metric_names(*moe_configs), layers, num_moe_layers, num_hash_layers
+
+    # All stages must agree on which tracker collectives to enter, even when only a
+    # remote decoder knows the config list supplied by the provider.
+    group, _ = hybrid_metrics_group(chunks[0])
+    if group is not None and (size := torch.distributed.get_world_size(group)) > 1:
+        by_rank = [None] * size
+        torch.distributed.all_gather_object(by_rank, metadata, group=group)
+        metadata = next((item for item in by_rank if item is not None), None)
+    return metadata
+
+
+def _hybrid_model_chunks_for_runtime_metrics(model, model_config):
+    """Return the local chunks when training a hybrid language backbone."""
+    if model:
+        chunks = unwrap_model(model)
+        if all(
+            get_hybrid_decoder(chunk) is not None or is_hybrid_encoder_stage(chunk, model_config)
+            for chunk in chunks
+        ):
+            return chunks
+    if hybrid_configured(model_config):
+        raise ValueError("Hybrid training requires constructed HybridModel chunks to estimate FLOPs.")
+    return None
+
+
 def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
     """Return tracker slots and active CSA indexer modules for loss logging."""
     transformer_cfg = model_config.transformer
@@ -3485,8 +3627,16 @@ def training_log(
     packed_sequence_stats: Optional[Dict[str, float]] = None,
     num_microbatches: int | None = None,
     embedding_min_norm_metrics: Dict[str, float] | None = None,
+    moe_logging_metadata: tuple[list[str], int, int, int] | None = None,
+    num_floating_point_operations_in_batch: float | None = None,
 ):
-    """Log training information such as losses, timing, ...."""
+    """Log training information such as losses, timing, ....
+
+    ``moe_logging_metadata`` contains metric names, tracker size, MoE layer count,
+    and the main-stack hash-router count. If omitted, use the model config
+    metadata. Compute batch FLOPs only if no count is supplied. Hybrid training
+    uses the constructed model chunks.
+    """
     callback_manager = normalize_callbacks(callback_manager)
     train_state = get_train_state()
     cfg = get_run_config()
@@ -3654,22 +3804,11 @@ def training_log(
         callback_manager.trigger("on_tensorboard_log")
     # Log MoE metrics.
     moe_log_string = ""
-    if cfg.model.transformer.num_moe_experts is not None:
-        moe_loss_scale = 1 / (num_microbatches or get_num_microbatches())
-        track_names = []
-        # A single load-balancing type is stored as a plain string; a substring test would
-        # then match "aux_loss" inside "seq_aux_loss" and "global_aux_loss".
-        load_balancing_types = cfg.model.transformer.moe_router_load_balancing_type
-        if isinstance(load_balancing_types, str):
-            load_balancing_types = [load_balancing_types]
-        if "aux_loss" in load_balancing_types:
-            track_names.append("load_balancing_loss")
-        if "seq_aux_loss" in load_balancing_types:
-            track_names.append("seq_load_balancing_loss")
-        if "global_aux_loss" in load_balancing_types:
-            track_names.append("global_load_balancing_loss")
-        if cfg.model.transformer.moe_z_loss_coeff is not None:
-            track_names.append("z_loss")
+    num_moe_layers = 0
+    if moe_logging_metadata is not None:
+        track_names, layers, num_moe_layers, num_hash_layers = moe_logging_metadata
+    elif cfg.model.transformer.num_moe_experts is not None:
+        track_names = _moe_loss_metric_names(cfg.model.transformer)
 
         if is_hybrid_model(cfg.model):
             from megatron.core.models.hybrid.hybrid_layer_allocation import (
@@ -3714,6 +3853,8 @@ def training_log(
 
         layers = cfg.model.transformer.num_layers + (cfg.model.transformer.mtp_num_layers or 0)
 
+    if num_moe_layers > 0:
+        moe_loss_scale = 1 / (num_microbatches or get_num_microbatches())
         moe_log_string = get_moe_metrics_tracker().report(
             loss_scale=moe_loss_scale,
             iteration=iteration,
@@ -3724,7 +3865,6 @@ def training_log(
             track_names=track_names,
             num_layers=layers,
             num_moe_layers=num_moe_layers,
-            moe_layer_freq=cfg.model.transformer.moe_layer_freq,
             num_hash_layers=num_hash_layers,
             pg_collection=pg_collection,
             total_loss_dict=total_loss_dict,
@@ -3780,15 +3920,21 @@ def training_log(
         elapsed_time_per_iteration = elapsed_time / total_iterations
         llm_world_size = cfg.get_model_world_size()
 
-        throughput = num_floating_point_operations(
-            cfg.model,
-            batch_size,
-            sequence_length=sequence_length,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-        ) / (elapsed_time_per_iteration * 10**12 * llm_world_size)
+        if num_floating_point_operations_in_batch is None:
+            num_floating_point_operations_in_batch = num_floating_point_operations(
+                cfg.model,
+                batch_size,
+                sequence_length=sequence_length,
+                seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+                total_real_tokens_in_batch=total_real_tokens_in_batch,
+                hybrid_models=_hybrid_model_chunks_for_runtime_metrics(model, cfg.model),
+            )
+        throughput = num_floating_point_operations_in_batch / (
+            elapsed_time_per_iteration * 10**12 * llm_world_size
+        )
 
-        one_logger_utils.track_e2e_metrics(cfg.logger.log_throughput, throughput)
+        log_throughput = cfg.logger.log_throughput and math.isfinite(throughput)
+        one_logger_utils.track_e2e_metrics(log_throughput, throughput if log_throughput else None)
 
         # We log to stdout after the first iteration (controlled by `is_first_iteration`)
         # to document initialization overhead. Log statistics to TensorBoard and
@@ -3813,7 +3959,7 @@ def training_log(
         log_string += ' elapsed time per iteration (ms): {:.1f} |'.format(
             elapsed_time_per_iteration * 1000.0
         )
-        if cfg.logger.log_throughput:
+        if log_throughput:
             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
             if cfg.logger.log_timers_to_tensorboard:
                 if writer:
@@ -3865,8 +4011,7 @@ def training_log(
                     log_string += ' {}: {:.6E} |'.format(key, avg)
                 if should_reset:
                     total_loss_dict[key] = torch.tensor([0.0], dtype=torch.float, device='cuda')
-        if cfg.model.transformer.num_moe_experts is not None and moe_log_string:
-            log_string += moe_log_string
+        log_string += moe_log_string
         log_string += f' loss scale: {loss_scale:.1f} |'
         if grad_norm is not None:
             log_string += f' grad norm: {grad_norm:.3f} |'
@@ -3901,7 +4046,7 @@ def training_log(
         callback_manager.callback_context.timers_to_log = timers_to_log
         callback_manager.callback_context.batch_size = batch_size
         callback_manager.callback_context.elapsed_time_per_iteration = elapsed_time_per_iteration
-        callback_manager.callback_context.throughput = throughput if cfg.logger.log_throughput else None
+        callback_manager.callback_context.throughput = throughput if log_throughput else None
         callback_manager.trigger("on_log")
         log_string += "".join(log_fragments)
         print_rank_last(log_string)
@@ -3921,7 +4066,7 @@ def training_log(
                 meter=_otel_telemetry_log.meter,
                 step_duration_ms=elapsed_time_per_iteration * 1000.0,
                 loss=_avg_loss,
-                throughput_tflops=throughput if cfg.logger.log_throughput else None,
+                throughput_tflops=throughput if log_throughput else None,
                 grad_norm=grad_norm,
                 learning_rate=learning_rate,
                 skipped_iters=_otel_skipped_iters_snapshot,
@@ -4538,6 +4683,15 @@ def train(
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
     train_state = get_train_state()
+    hybrid_models = _hybrid_model_chunks_for_runtime_metrics(model, cfg.model)
+    moe_logging_metadata = _hybrid_config_list_moe_logging_metadata(hybrid_models)
+    if (
+        moe_logging_metadata is not None
+        and isinstance(pg_collection, MultiModuleProcessGroupCollection)
+        and not pg_collection.has_language_model()
+    ):
+        # The independent encoder grid has no language routers to report.
+        moe_logging_metadata = ([], 0, 0, 0)
 
     fault_injector_config = cfg.fault_tolerance.fault_injector
 
@@ -5179,6 +5333,7 @@ def train(
             sequence_length=sequence_length,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
+            hybrid_models=hybrid_models,
         )
         num_floating_point_operations_since_last_log_event += num_floating_point_operations_in_batch
         train_state.num_floating_point_operations_so_far += num_floating_point_operations_in_batch
@@ -5252,13 +5407,13 @@ def train(
                     max_attention_logit,
                     pg_collection=model_pg_collection,
                     is_first_iteration=is_first_iteration,
-                    seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-                    total_real_tokens_in_batch=total_real_tokens_in_batch,
                     model=model,
                     callback_manager=callback_manager,
                     packed_sequence_stats=packed_sequence_stats,
                     num_microbatches=scheduled_num_microbatches,
                     embedding_min_norm_metrics=embedding_min_norm_metrics,
+                    moe_logging_metadata=moe_logging_metadata,
+                    num_floating_point_operations_in_batch=num_floating_point_operations_in_batch,
                 )
             # OTel: close the iteration-report super-span (parents params_norm + log;
             # its own uninstrumented time is the loss_scale sync + FLOPs bookkeeping).
@@ -5299,8 +5454,7 @@ def train(
             timers('interval-time', log_level=0).start(barrier=True)
             if cfg.logger.log_energy:
                 energy_monitor.resume()
-            if cfg.model.transformer.num_moe_experts is not None:
-                get_moe_metrics_tracker().clear()
+            get_moe_metrics_tracker().clear()
 
         # Miscellaneous post-training-step functions (e.g., FT heartbeats, GC).
         # Some of these only happen at specific iterations. Capture updated FLOPs accumulator
@@ -5521,7 +5675,9 @@ def evaluate(
     if eval_iters is None:
         eval_iters = cfg.validation.eval_iters
 
-    with torch.no_grad():
+    # Suspend packed-sequence FLOPs recording during evaluation so validation
+    # micro-batches cannot leak into the next training iteration.
+    with torch.no_grad(), _suspend_seqlen_stats_recording():
         iteration = 0
         if verbose:
             print_rank_0(f'Evaluating on {eval_iters * eval_batch_size} samples')
@@ -5972,10 +6128,33 @@ def broadcast_data_flags(*, do_train, do_valid, do_test):
     train_state.do_test = train_state.do_test or flags[2].item()
 
 
+def _dataloader_state_groups(model):
+    """Groups that index dataloader state, from the local model's process-group collection.
+
+    Mirrors the groups `save_checkpoint` is given: pp, and the data-distribution group (dp x
+    gtp_remat) the loader shards on. Empty for stock runs, which fall back to the MPU groups.
+    """
+    pg_collection = getattr(unwrap_model(model)[0], "pg_collection", None)
+    if pg_collection is None:
+        return {}
+    return {
+        "pp_group": getattr(pg_collection, "pp", None),
+        "dp_group": getattr(pg_collection, "dp_gtp_remat", None),
+    }
+
+
 def build_train_valid_test_data_iterators(
-    build_train_valid_test_datasets_provider, *, build_train_dataloader=True
+    build_train_valid_test_datasets_provider,
+    *,
+    build_train_dataloader=True,
+    pp_group=None,
+    dp_group=None,
 ):
-    """Build pretraining data iterators."""
+    """Build pretraining data iterators.
+
+    `pp_group` and `dp_group` (dp x gtp_remat) locate the dataloader state to restore; pass the
+    ones used on save. Unset falls back to the MPU groups.
+    """
 
     cfg = get_run_config()
 
@@ -6007,6 +6186,29 @@ def build_train_valid_test_data_iterators(
         train_data_iterator = _get_iterator(dl_type, train_dataloader)
     else:
         train_data_iterator = None
+
+    # Resume external-dataloader state saved by save_checkpoint. The model checkpoint has been
+    # loaded by now, so train_state.iteration is the iteration whose state we need. An initial
+    # finetune or pretrained-checkpoint load at iteration 0, or a fresh run with no --load at all,
+    # starts the data stream fresh; an ordinary --load that resolves to iteration 0 still looks
+    # for state, so strict mode catches it.
+    train_state = get_train_state()
+    starts_fresh = train_state.iteration == 0 and (
+        not cfg.checkpoint.load
+        or train_state.effective_finetune
+        or cfg.checkpoint.pretrained_checkpoint is not None
+    )
+    if train_data_iterator is not None and not starts_fresh:
+        dataloader_cfg = cfg.data.dataloader
+        dataloader_state_path = dataloader_cfg.dataloader_load or dataloader_cfg.dataloader_save
+        maybe_load_dataloader_state(
+            train_data_iterator,
+            train_state.iteration,
+            dataloader_state_path,
+            pp_group=pp_group,
+            dp_group=dp_group,
+            strict=dataloader_cfg.strict_dataloader_state_load,
+        )
 
     if valid_dataloaders is not None:
         # when using full validation, we need to override eval iters with the

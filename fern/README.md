@@ -39,10 +39,10 @@ in the step that deploys the site.
 
 ## Preview approval flow
 
-Authors keep their PR branches in forks. Once the existing copy-pr-bot process
-synchronizes an eligible PR into `pull-request/<number>`, documentation changes
-trigger the secretless preview-request workflow and its shared CI preflight.
-Draft PRs are excluded, matching the repository's ready-for-review process.
+Documentation changes trigger the preview-request workflow and its shared CI preflight
+when copy-pr-bot synchronizes an open PR to `pull-request/<number>`, including a draft
+from a fork. A maintainer can synchronize the draft by starting CI with `/ci <full-head-sha>`
+or requesting an Autobot review with `/review <full-head-sha>` in a PR comment.
 
 A successful request triggers the preview workflow from the default branch.
 It verifies the requesting workflow ID, the current synchronized branch SHA,
@@ -59,12 +59,12 @@ separately at the immutable synchronized SHA. Symlinks in those trees are reject
 and `fern.config.json` is replaced with the trusted CLI and organization settings.
 Changes to the CLI pin therefore take effect in previews after merging to `main`.
 
-After validation, a reviewer approves the `fern-preview` deployment in Actions.
-The workflow rechecks the PR and synchronized branch after approval and only then
-publishes. New commits supersede old requests and require a new approval; closed,
-draft, or superseded requests are skipped. If the PR changes during publishing,
-the workflow leaves its preview comment unchanged. Rerun the preview-request
-workflow for the current synchronized commit to request another preview.
+After validation and any approvals configured for the `fern-preview` environment,
+the workflow rechecks the PR and synchronized branch before publishing. Closing
+the PR or synchronizing a newer commit makes the old request ineligible. If the
+PR changes during publishing, the workflow leaves its preview comment unchanged.
+Rerun the preview-request workflow for the current synchronized commit to request
+another preview.
 
 Both workflows and their helper must first be merged to `main` before this flow
 can run. The existing test-queue approval is not used: it skips docs-only PRs.
