@@ -47,6 +47,13 @@ until that follow-up lands and its dependency and source guards are validated.
 The complete final assembly must keep both Megatron distributions excluded from
 dependency installation and verify source provenance after every installation.
 
+Image assembly runs provenance imports through `common/with_driverless_cuda.sh`.
+The wrapper exposes the native CUDA toolkit driver stub only to each build-time
+check, including the revision report and final import check. It removes the
+SONAME link when the command exits and does not change the image's runtime
+library path. Runtime verification and conversion still use the mounted NVIDIA
+driver. A successful build-time import does not validate GPU execution.
+
 The image contains `/opt/NeMo-FW/bridge_source.json` and full revision labels.
 For each conversion run, create a fresh observed report in its artifact directory:
 

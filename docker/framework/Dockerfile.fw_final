@@ -31,7 +31,8 @@ ARG MCORE_SHA
 ARG MCORE_REF
 ARG MBRIDGE_SHA
 ENV MCORE_SHA=${MCORE_SHA} MCORE_REF=${MCORE_REF} MBRIDGE_SHA=${MBRIDGE_SHA}
-RUN python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
+RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
 
 ##############################################################################
 ##
@@ -81,7 +82,7 @@ RUN chmod 755 /opt/NeMo-FW \
  && find /opt/NeMo-FW/stubs -type d -exec chmod 755 {} + \
  && find /opt/NeMo-FW/stubs -type f -exec chmod 644 {} +
 COPY docker/framework/common/preserve_base_runtime.py /opt/preserve_base_runtime.py
-RUN \
+RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
     cd /opt/NeMo-FW && \
     BASE_RUNTIME_UV_ARGS="" && \
     if [ "${MBRIDGE_PRESERVE_BASE_RUNTIME:-False}" = "True" ]; then \
@@ -90,10 +91,10 @@ RUN \
     uv sync --no-cache-dir --all-groups --inexact \
         --no-install-package megatron-core --no-install-package megatron-bridge ${BASE_RUNTIME_UV_ARGS} && \
     python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
-    python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
     uv pip list && \
     chmod +x print_sha.sh && \
-    ./print_sha.sh
+    bash /tmp/with_driverless_cuda.sh ./print_sha.sh
 
 ##############################################################################
 ##
@@ -126,13 +127,15 @@ RUN pip install "fastapi==0.139.1" \
     uv pip uninstall --python /usr/bin/python3 --system --break-system-packages \
         opencv-python-headless nvidia-dali-cuda130
 
-RUN python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
+RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
 
 # FFmpeg 9.0.1 fixes CVE-2026-65703, CVE-2026-64835, and CVE-2026-64834.
 # Upgrade the system installation that owns the bundled libraries without resolving dependencies.
-RUN uv pip install --python /usr/bin/python3 --system --break-system-packages --no-deps \
+RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
+    uv pip install --python /usr/bin/python3 --system --break-system-packages --no-deps \
     "pynvvideocodec==2.2.3" && \
-    python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
 
 # Remove PyTorch's bundled third-party onnx source tree (build artifact, not used at runtime).
 # The actual onnx Python package is managed above via pip/uv; this stale copy triggers CVE scanners.
@@ -189,12 +192,13 @@ RUN GO_GIT_VERSION=5.19.2 && \
 
 WORKDIR /workspace
 
-RUN --mount=type=bind,source=docker/framework/common/check_flash_attn_4.py,target=/opt/check_flash_attn_4.py \
+RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
+    --mount=type=bind,source=docker/framework/common/check_flash_attn_4.py,target=/opt/check_flash_attn_4.py \
     python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
-    python /opt/check_flash_attn_4.py && \
-    python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
+    bash /tmp/with_driverless_cuda.sh python /opt/check_flash_attn_4.py && \
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
     cd /opt/Megatron-Bridge && \
-    python /opt/NeMo-FW/bridge_source.py
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py
 
 ARG NVIDIA_BUILD_ID
 ENV NVIDIA_BUILD_ID=${NVIDIA_BUILD_ID:-<unknown>}

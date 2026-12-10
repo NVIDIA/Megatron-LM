@@ -90,6 +90,34 @@ class ContextTests(unittest.TestCase):
         self.assertIn('com.nvidia.bridge.source="NVIDIA/Megatron-LM"', bridge)
         self.assertIn("cd /opt/Megatron-Bridge &&", bridge)
 
+    def test_driverless_checks_are_run_local(self):
+        """Every provenance import uses the build-only helper without persisting it."""
+        wrapper = "bash /tmp/with_driverless_cuda.sh "
+        source = "source=docker/framework/common/with_driverless_cuda.sh"
+        for name in ("Dockerfile.bridge", "Dockerfile.fw_final"):
+            dockerfile = FRAMEWORK / name
+            commands = [line for line in instructions(dockerfile) if line.startswith("RUN ")]
+            for command in commands:
+                if "python /opt/NeMo-FW/bridge_source.py" not in command:
+                    continue
+                with self.subTest(file=name, command=command[:100]):
+                    self.assertIn(source, command)
+                    self.assertNotIn("&& python /opt/NeMo-FW/bridge_source.py", command)
+                    self.assertEqual(
+                        command.count("python /opt/NeMo-FW/bridge_source.py"),
+                        command.count(wrapper + "python /opt/NeMo-FW/bridge_source.py"),
+                    )
+                    if "./print_sha.sh" in command:
+                        self.assertIn(wrapper + "./print_sha.sh", command)
+                    if "python /opt/check_flash_attn_4.py" in command:
+                        self.assertIn(wrapper + "python /opt/check_flash_attn_4.py", command)
+            text = dockerfile.read_text()
+            self.assertNotIn("ENV LD_LIBRARY_PATH", text)
+            self.assertNotIn("COPY docker/framework/common/with_driverless_cuda.sh", text)
+        subprocess.run(
+            ["bash", "-n", str(FRAMEWORK / "common/with_driverless_cuda.sh")], check=True
+        )
+
     def test_base_stage_interface_is_preserved(self):
         """Existing stage selection remains compatible with the migrated base."""
         base = (FRAMEWORK / "Dockerfile.fw_base").read_text()
