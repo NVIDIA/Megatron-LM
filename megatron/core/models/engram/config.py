@@ -160,6 +160,11 @@ class EngramConfig:
     """Size in MiB of the workspace window the symmetric transport of each row group registers on
     every rank: the staging and receive slots of its exchanges and their completion flags."""
 
+    cuda_graph_lookup: bool = False
+    """Use fixed-capacity lookup for an application that captures its own CUDA graph.
+    The full-iteration training graph selects this path automatically. Warm up with the
+    capture shape before capture."""
+
     variant_spec: EngramVariant = field(init=False, repr=False)
     """Conventions of the selected variant, resolved from variant."""
 
