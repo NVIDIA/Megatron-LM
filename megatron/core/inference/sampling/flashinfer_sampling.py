@@ -202,18 +202,22 @@ class FlashInferSampling(Sampling):
     ) -> Tensor:
         """Per-row fp32 probabilities of the FlashInfer top-k / top-p sampling distribution.
 
-        FlashInfer's fused temperature softmax, then its top-k and top-p renorms (skipped when
-        no request in the batch uses the filter). The renorms run deterministically, so the
-        stored draft distribution q and the target p are bitwise reproducible and identical on
-        every TP rank, which sample from them with the same generator.
+        Top-k masks the logits, FlashInfer's fused temperature softmax renormalizes over the kept
+        set, then its top-p renorm runs (each filter is skipped when no request in the batch uses
+        it). Every step is deterministic, so the stored draft distribution q and the target p are
+        bitwise reproducible and identical on every TP rank, which sample from them with the same
+        generator. `top_k_mask_logits` then `softmax` equals `top_k_renorm_probs` of the softmax,
+        but the mask kernel selects its pivot with integer counts only, on every FlashInfer
+        release; `top_k_renorm_probs` sums the kept mass with float atomics across CTAs unless
+        given `is_deterministic=True`, which FlashInfer 0.6 does not accept.
         """
         temperature, top_k, top_p, _ = self._filter_params(
             context, logits.size(0), token_to_request_index
         )
-        probs = flashinfer.sampling.softmax(logits, temperature)
         no_top_k_batch, no_top_p_batch = context.active_sampling_filter_flags()
         if not no_top_k_batch:
-            probs = flashinfer.sampling.top_k_renorm_probs(probs, top_k, is_deterministic=True)
+            logits = flashinfer.sampling.top_k_mask_logits(logits, top_k)
+        probs = flashinfer.sampling.softmax(logits, temperature)
         if not no_top_p_batch:
             probs = flashinfer.sampling.top_p_renorm_probs(probs, top_p, is_deterministic=True)
         return probs
