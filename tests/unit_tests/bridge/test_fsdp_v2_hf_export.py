@@ -7,16 +7,21 @@ also cover TP x DP, PP x DP and HSDP; they skip on smaller machines.
 """
 
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import load_file, save_file
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.debug import _clear_sharding_prop_cache
 from transformers import ExaoneMoeConfig, LlamaConfig
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.conversion.fsdp_utils import _get_v2_parameter_group
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.param_mapping import HCAlphaMapping
+from megatron.bridge.conversion.utils import _get_v2_parameter_group
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
@@ -91,6 +96,69 @@ def _assert_equal(actual, expected):
     assert actual.keys() == expected.keys()
     for name in expected:
         torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0, msg=name)
+
+
+def test_hyper_connection_export_saves_current_v2_weights(tmp_path):
+    """Sibling alpha parameters must be gathered before HF concatenation and saving."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        device = torch.device("cuda", torch.cuda.current_device())
+        model = torch.nn.Module()
+        model.config = SimpleNamespace(share_embeddings_and_output_weights=False)
+        source = torch.tensor([0.125, 0.25, 0.5], device=device, dtype=torch.bfloat16)
+        for index, name in enumerate(("alpha_pre", "alpha_post", "alpha_res")):
+            model.register_parameter(name, torch.nn.Parameter(source[index : index + 1].clone()))
+
+        class AlphaBridge(MegatronModelBridge):
+            def mapping_registry(self):
+                return MegatronMappingRegistry()
+
+        bridge = AlphaBridge()
+
+        def tasks():
+            return [
+                WeightConversionTask(
+                    name,
+                    name,
+                    HCAlphaMapping(name, "model.layers.0.hc_scale", index),
+                    megatron_module=model,
+                    param_weight=param,
+                )
+                for index, (name, param) in enumerate(model.named_parameters())
+            ]
+
+        cached_compute_tasks = tasks()
+        mesh = DeviceMesh.from_group(parallel_state.get_data_parallel_group(), "cuda")
+        with fully_shard_context(FsdpContext(device=device)):
+            fully_shard(
+                model,
+                mesh=mesh,
+                placements=Placements(
+                    dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)]
+                ),
+            )
+        cached_sharded_tasks = tasks()
+        for update in (0.0, 0.125):
+            with torch.no_grad():
+                for param in model.parameters():
+                    param.to_local().add_(update)
+            # Do not refresh compute storage: export must read current main weights.
+            expected = {"model.layers.0.hc_scale": (source.float() + update).cpu()}
+            for conversion_tasks in (cached_sharded_tasks, cached_compute_tasks):
+                exported = dict(
+                    bridge.stream_weights_megatron_to_hf(
+                        model,
+                        SimpleNamespace(),
+                        conversion_tasks=conversion_tasks,
+                        show_progress=False,
+                    )
+                )
+                path = tmp_path / "model.safetensors"
+                save_file(exported, path)
+                _assert_equal(load_file(path), expected)
+    finally:
+        _clear_sharding_prop_cache()
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize(
