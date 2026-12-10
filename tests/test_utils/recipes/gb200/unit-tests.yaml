@@ -59,6 +59,7 @@ spec:
       --tag $TAG \
       --environment $ENVIRONMENT \
       --bucket $BUCKET \
+      --scope {scope} \
       --platform gb200 \
       --unit-test-repeat $UNIT_TEST_REPEAT \
       --log-dir {assets_dir}/logs/1/
@@ -82,6 +83,14 @@ spec:
 products:
   # Bound communicator state for CP/pipeline graph replay by using a fresh process.
   - test_case: [tests/unit_tests/transformer/test_cuda_graphs.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  # ~13 of the runtime-CP job's ~31 minutes; split out to keep each job near 25 min.
+  - test_case: [tests/unit_tests/context_parallel/runtime/test_gdn_parallel.py]
     products:
       - environment: [dev]
         tag: [latest]
@@ -199,6 +208,8 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # Kernel-compile bound: hash shards each recompile the same shapes (23+30 min vs 33
+  # unsharded), so it stays one job.
   - test_case: [tests/unit_tests/ssm/test_gated_delta_net.py]
     products:
       - environment: [dev]

@@ -11,7 +11,7 @@ import torch
 
 from megatron.core.tokenizers.utils.build_tokenizer import vocab_size_with_padding
 from megatron.training import training
-from megatron.training.checkpointing import save_grads
+from megatron.training.checkpointing import maybe_save_dataloader_state, save_grads
 from megatron.training.config import (
     CheckpointConfig,
     StragglerDetectionConfig,
@@ -51,14 +51,14 @@ from tests.unit_tests.test_utilities import Utils
     ],
 )
 def test_sample_counts_without_model_or_runtime(monkeypatch, overrides, phase, iteration, expected):
-    train = TrainingConfig(train_iters=10, train_samples=80, global_batch_size=8)
+    train = TrainingConfig(
+        train_iters=10, train_samples=80, global_batch_size=8, phase_transition_iterations=phase
+    )
     validation = ValidationConfig(eval_iters=2, eval_interval=5, **overrides)
     for name in ("get_args", "get_run_config", "get_train_state"):
         monkeypatch.setattr(training, name, Mock(side_effect=AssertionError("runtime access")))
     assert (
-        training.calculate_train_valid_test_num_samples(
-            train, validation, phase_transition_iterations=phase, iteration=iteration
-        )
+        training.calculate_train_valid_test_num_samples(train, validation, iteration=iteration)
         == expected
     )
     assert train.train_iters == 10
@@ -69,18 +69,26 @@ def mock_train_valid_test_datasets_provider(train_val_test_num_samples):
     return iter([1]), iter([2]), iter([3])
 
 
-@pytest.mark.parametrize("state", [None, SimpleNamespace(iteration=0)])
-def test_sample_counts_before_training_state(monkeypatch, run_config, state):
+@pytest.mark.parametrize(
+    "state,phases,expected_train",
+    [
+        (None, None, 80),
+        (SimpleNamespace(iteration=0), None, 80),
+        (SimpleNamespace(iteration=6), [5], 40),
+    ],
+)
+def test_sample_counts_before_training_state(
+    monkeypatch, run_config, state, phases, expected_train
+):
     run_config.train.train_iters = 10
     run_config.train.train_samples = 80
     run_config.train.global_batch_size = 8
+    run_config.train.phase_transition_iterations = phases
     run_config.validation.eval_iters = 2
     run_config.validation.eval_interval = 5
-    monkeypatch.setattr(
-        training, "get_args", lambda: SimpleNamespace(phase_transition_iterations=None)
-    )
+    monkeypatch.setattr(training, "get_args", Mock(side_effect=AssertionError("CLI args read")))
     monkeypatch.setattr(training, "get_train_state", lambda: state)
-    assert training.get_train_valid_test_num_samples() == (80, 48, 16)
+    assert training.get_train_valid_test_num_samples() == (expected_train, 48, 16)
 
 
 @pytest.mark.parametrize("enabled", [None, False, True])
@@ -172,6 +180,26 @@ class _LenDataloader:
 
 def mock_multi_valid_full_datasets_provider(train_val_test_num_samples):
     return (iter([1]), [_LenDataloader([2, 2]), _LenDataloader([20, 20, 20])], iter([3]))
+
+
+class _StatefulLoader:
+    """Fake restorable external loader: yields its cursor, then advances it."""
+
+    def __init__(self, cursor=0):
+        self.cursor = cursor
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.cursor += 1
+        return self.cursor
+
+    def save_state(self):
+        return {"cursor": self.cursor}
+
+    def restore_state(self, state):
+        self.cursor = state["cursor"]
 
 
 def create_test_args():
@@ -445,6 +473,108 @@ class TestTraining:
         assert train_state.consumed_train_samples == 10
         assert train_state.consumed_valid_samples == 0
 
+    def _configure_dataloader_resume(self, run_config, tmp_path, iteration, strict=False):
+        """Save a loader cursor of 100 at iteration 5, and resume at `iteration`."""
+        # pytest gives every rank its own tmp_path, but only data rank 0 creates the state
+        # directory (as on a shared filesystem). Use rank 0's path everywhere so the other
+        # ranks' saves do not fail and desynchronize the collectives that follow.
+        shared_dir = [str(tmp_path)]
+        torch.distributed.broadcast_object_list(shared_dir, src=0)
+        state_dir = shared_dir[0]
+        maybe_save_dataloader_state(
+            SimpleNamespace(iterable=_StatefulLoader(cursor=100)), 5, state_dir
+        )
+        dataloader_cfg = run_config.data.dataloader
+        dataloader_cfg.dataloader_save = state_dir
+        dataloader_cfg.strict_dataloader_state_load = strict
+        get_train_state().iteration = iteration
+        # Sample-based runs (train_samples set) cannot backfill consumed samples from the
+        # iteration, so mark them as already recorded, as a real checkpoint would.
+        get_train_state().consumed_train_samples = iteration * run_config.train.global_batch_size
+
+    @staticmethod
+    def _stateful_provider(num_samples):
+        return _StatefulLoader(), iter([2]), iter([3])
+
+    def test_build_iterators_restores_dataloader_state_at_model_iteration(
+        self, run_config, tmp_path
+    ):
+        """The saved cursor at a nonzero model iteration decides the first sample."""
+        run_config.data.dataloader.dataloader_type = 'external'
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=5)
+        train_iter, _, _ = build_train_valid_test_data_iterators(self._stateful_provider)
+        assert next(train_iter) == 101
+
+    def test_build_iterators_restores_with_the_groups_given(self, run_config, tmp_path):
+        """The pp and data-distribution groups used on save are the ones used to restore."""
+        run_config.data.dataloader.dataloader_type = 'external'
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=5)
+        pp_group, dp_group = object(), object()
+        with patch.object(training, "maybe_load_dataloader_state") as restore:
+            build_train_valid_test_data_iterators(
+                self._stateful_provider, pp_group=pp_group, dp_group=dp_group
+            )
+        restore.assert_called_once()
+        assert restore.call_args.args[1] == 5
+        assert restore.call_args.kwargs["pp_group"] is pp_group
+        assert restore.call_args.kwargs["dp_group"] is dp_group
+
+    def test_dataloader_state_groups_follow_the_save_groups(self):
+        """Restore groups come from the model's collection: pp, and dp x gtp_remat (not dp)."""
+        pgc = SimpleNamespace(pp=object(), dp=object(), dp_gtp_remat=object())
+        assert training._dataloader_state_groups([SimpleNamespace(pg_collection=pgc)]) == {
+            "pp_group": pgc.pp,
+            "dp_group": pgc.dp_gtp_remat,
+        }
+        assert training._dataloader_state_groups([torch.nn.Linear(1, 1)]) == {}
+
+    def test_build_iterators_wrong_iteration_does_not_restore(self, run_config, tmp_path):
+        """State saved for another iteration is not picked up (iteration is forwarded)."""
+        run_config.data.dataloader.dataloader_type = 'external'
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=6)
+        train_iter, _, _ = build_train_valid_test_data_iterators(self._stateful_provider)
+        assert next(train_iter) == 1
+
+    def test_build_iterators_strict_after_length_probe(self, run_config, tmp_path):
+        """A separate length probe is side-effect free and does not mask strict errors."""
+        run_config.data.dataloader.dataloader_type = 'external'
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=6, strict=True)
+        probe_train, _, _ = self._stateful_provider([1, 1, 1])
+        assert probe_train.cursor == 0
+        with pytest.raises(FileNotFoundError):
+            build_train_valid_test_data_iterators(self._stateful_provider)
+
+    def test_build_iterators_strict_ordinary_load_at_iteration_zero_raises(
+        self, run_config, tmp_path
+    ):
+        """An ordinary --load resolving to iteration 0 (e.g. no model checkpoint) still requires
+        dataloader state in strict mode."""
+        run_config.data.dataloader.dataloader_type = 'external'
+        run_config.checkpoint.load = "/checkpoints/model"
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=0, strict=True)
+        with pytest.raises(FileNotFoundError):
+            build_train_valid_test_data_iterators(self._stateful_provider)
+
+    def test_build_iterators_fresh_run_without_load_starts_fresh(self, run_config, tmp_path):
+        """With no --load, a strict run with an empty dataloader dir starts from the first sample."""
+        run_config.data.dataloader.dataloader_type = 'external'
+        run_config.checkpoint.load = None
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=0, strict=True)
+        train_iter, _, _ = build_train_valid_test_data_iterators(self._stateful_provider)
+        assert next(train_iter) == 1
+
+    @pytest.mark.parametrize("initial_load", ["finetune", "pretrained"])
+    def test_build_iterators_initial_load_starts_fresh(self, run_config, tmp_path, initial_load):
+        """An initial finetune or pretrained load at iteration 0 restores no state, even strict."""
+        run_config.data.dataloader.dataloader_type = 'external'
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=0, strict=True)
+        if initial_load == "finetune":
+            get_train_state().effective_finetune = True
+        else:
+            run_config.checkpoint.pretrained_checkpoint = "/checkpoints/initial"
+        train_iter, _, _ = build_train_valid_test_data_iterators(self._stateful_provider)
+        assert next(train_iter) == 1
+
     def test_params_norm_is_computed_only_when_it_can_be_logged(self, run_config):
         args = SimpleNamespace(
             log_params_norm=True, log_interval=20, tensorboard_dir=None, tensorboard_log_interval=1
@@ -616,16 +746,8 @@ class TestPackedSampleAccounting:
         assert train.train_iters == expected_iters
         assert calculator.get_current_global_batch_size() == (8 if schedule else 16)
 
-    @pytest.mark.parametrize(
-        "args,error,match",
-        [
-            (None, AssertionError, "args is not initialized"),
-            (SimpleNamespace(), AttributeError, "seq_length"),
-        ],
-    )
-    def test_sample_schedule_requires_sequence_length_args(
-        self, sample_schedule_state, args, error, match
-    ):
+    @pytest.mark.parametrize("args", [None, SimpleNamespace()])
+    def test_sample_schedule_uses_explicit_sequence_length(self, sample_schedule_state, args):
         from megatron.training.config import container
 
         set_args(args)
@@ -636,8 +758,8 @@ class TestPackedSampleAccounting:
             step_batch_size_schedule="0:8 32:16",
         )
 
-        with pytest.raises(error, match=match):
-            container.update_train_iters(train)
+        container.update_train_iters(train, seq_length=4)
+        assert train.train_iters == 3
 
     def test_sample_schedule_counts_iterations_before_calculator_init(self, sample_schedule_state):
         """65 samples on 0:8 32:16 is 7 iterations, and startup can still init afterwards."""
@@ -687,7 +809,7 @@ class TestPackedSampleAccounting:
         assert get_current_global_batch_size() == 32
 
     def test_sample_schedule_counts_token_thresholds_from_seq_length(self, sample_schedule_state):
-        """Token thresholds use args.seq_length: 32 tokens at length 4 is 8 samples."""
+        """Token thresholds use the supplied length: 32 tokens at length 4 is 8 samples."""
         from megatron.training.config import container
 
         set_args(SimpleNamespace(seq_length=4))
@@ -697,13 +819,14 @@ class TestPackedSampleAccounting:
             train_samples=32,
             step_batch_size_schedule="0:8 32:16",
         )
-        container.update_train_iters(train)
+        container.update_train_iters(train, seq_length=4)
         # Threshold 32 tokens is 8 samples, then batches of 16: 8 + 16 + 16.
         assert train.train_iters == 3
 
     def test_scheduler_steps_follow_sample_schedule_before_calculator_init(
         self, run_config, sample_schedule_state
     ):
+        run_config.model.transformer.max_seq_length_per_sample = 1
         run_config.train = TrainingConfig(
             micro_batch_size=2,
             global_batch_size=16,
