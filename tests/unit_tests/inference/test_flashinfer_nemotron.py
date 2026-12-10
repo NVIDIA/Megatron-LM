@@ -48,12 +48,17 @@ def test_nemotron_dispatch_requires_refit(monkeypatch):
         activation_func_tanh_clamp_scale=16.0,
         inference_flashinfer_mxfp8_token_capacity=None,
     )
+    config.inference_flashinfer_backend = "auto"
     with pytest.warns(UserWarning, match=r"FlashInfer 0\.7\.7"):
         assert not supports_flashinfer_nemotron(config)
     api.refit_nemotron_mxfp8_weights = lambda: None
     assert supports_flashinfer_nemotron(config)
     config.tensor_model_parallel_size = 2
     assert supports_flashinfer_nemotron(config)
+    for backend in ("trtllm", "cutlass"):
+        config.inference_flashinfer_backend = backend
+        assert not supports_flashinfer_nemotron(config)
+    config.inference_flashinfer_backend = "auto"
     config.expert_tensor_parallel_size = 2
     assert not supports_flashinfer_nemotron(config)
 

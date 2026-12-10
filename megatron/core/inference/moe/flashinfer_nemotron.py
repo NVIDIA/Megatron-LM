@@ -14,6 +14,7 @@ def supports_flashinfer_nemotron(config):
     """Select the FlashInfer Nemotron kernel only when it can serve and refit this configuration."""
     if not (
         config.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+        and getattr(config, "inference_flashinfer_backend", "auto") == "auto"
         and config.fp8
         and config.fp8_recipe == "mxfp8"
         and config.fp8_param
