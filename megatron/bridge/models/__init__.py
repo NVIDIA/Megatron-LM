@@ -2,6 +2,7 @@
 
 """Register the supported conversion families."""
 
+from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
 from megatron.bridge.models.beam.beam_bridge import BeamBridge
 from megatron.bridge.models.conversion.auto_bridge import AutoBridge
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
@@ -15,7 +16,6 @@ from megatron.bridge.models.conversion.param_mapping import (
     ReplicatedMapping,
     RowParallelMapping,
 )
-from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
 from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
 from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
 from megatron.bridge.models.diffusion_gemma.diffusion_gemma_bridge import DiffusionGemmaBridge
@@ -31,10 +31,6 @@ from megatron.bridge.models.llama.llama_bridge import LlamaBridge
 from megatron.bridge.models.minicpmo.minicpmo_bridge import MiniCPMOBridge
 from megatron.bridge.models.minimax_m3.minimax_m3_bridge import MiniMaxM3Bridge
 from megatron.bridge.models.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge
-from megatron.bridge.models.muse_spark_open.muse_spark_open_bridge import (
-    MuseSparkBridge,
-    MuseSparkTextBridge,
-)
 from megatron.bridge.models.nemotron_3.nemotron_3_bridge import Nemotron3Bridge
 from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLBridge
 from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
@@ -45,9 +41,18 @@ from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge, Qwen
 from megatron.bridge.models.sarvam import SarvamMLABridge, SarvamMoEBridge
 
 # isort: split
+from importlib.util import find_spec as _find_spec
+
 from packaging.version import Version as _Version
 from transformers import __version__ as _transformers_version
 
 # Inkling 2's configuration classes ship with Transformers 5.23.
 if _Version(_transformers_version) >= _Version("5.23"):
     from megatron.bridge.models.inkling.inkling2_bridge import Inkling2Bridge
+
+# Muse Spark Open's configuration classes ship in ``transformers.models.muse_spark``.
+if _find_spec("transformers.models.muse_spark") is not None:
+    from megatron.bridge.models.muse_spark_open.muse_spark_open_bridge import (
+        MuseSparkBridge,
+        MuseSparkTextBridge,
+    )

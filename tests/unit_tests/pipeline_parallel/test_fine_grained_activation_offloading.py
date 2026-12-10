@@ -1785,6 +1785,8 @@ def test_gpt_fine_grained_activation_offloading_correctness_and_memory(
         pytest.skip("MXFP8 requires Blackwell or newer")
     expert_parallel_size = config_overrides.get("expert_model_parallel_size", 1)
     is_te_moe = config_overrides.get("moe_megakernel_backend") == "te"
+    if is_te_moe and not is_te_min_version("2.21.0"):
+        pytest.skip("moe_megakernel_backend='te' requires Transformer Engine 2.21.0 or newer")
     if Utils.world_size % expert_parallel_size:
         pytest.skip(f"Requires a world size divisible by EP={expert_parallel_size}")
     _enable_te_cpu_offload_v1(monkeypatch)

@@ -106,7 +106,7 @@ def test_mok_accepts_key_supported_configurations(overrides, backend):
 
 
 def test_megakernel_backend_name_is_validated():
-    with pytest.raises(ValueError, match="must be None, 'mok' or 'cutemok'"):
+    with pytest.raises(ValueError, match="must be None, 'mok', 'cutemok' or 'te'"):
         _mok_transformer_config(moe_megakernel_backend="cute_mok")
 
 

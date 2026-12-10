@@ -809,6 +809,12 @@ def test_quantile_balancing_histogram_and_bias_replay(det_algos, masked, fused, 
     ``masked`` passes a ``qb_valid_mask`` (padded packed-sequence slots are False) so only
     the valid tokens contribute margin samples on the fused and the unfused path.
     """
+    if (
+        fused
+        and bias_space == "logit"
+        and not moe_utils.fused_topk_with_score_function_supports_logit_bias
+    ):
+        pytest.skip("requires the Transformer Engine logit-space QB fused-router API")
     seeded()
     num_tokens, num_experts, num_bins = 8192, 64, 128
     logits = torch.randn(num_tokens, num_experts, device="cuda", requires_grad=True)

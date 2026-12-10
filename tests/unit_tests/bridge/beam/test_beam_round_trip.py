@@ -5,11 +5,13 @@
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
-from transformers import BeamConfig
 
 from megatron.bridge.models import AutoBridge
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
+
+# Native Beam support ships in a newer Transformers release than the one this branch pins.
+BeamConfig = pytest.importorskip("transformers.models.beam").BeamConfig
 
 _FP8_MAX = 448.0
 # Tensors the published FP8 checkpoint keeps unquantized, as its compressed-tensors ``ignore`` list says.

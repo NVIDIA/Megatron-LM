@@ -17,8 +17,10 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import mappings
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.experimental_attention_variant.csa import CSAIndexer
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
+    fused_sparse_attention,
     packed_layout,
     packed_sparse_attention,
 )
@@ -199,8 +201,9 @@ def _run_attention(model, hidden, grad, packed, *, documents=None, cp_group=None
         # also contribute to real-token KV and parameter gradients. Keep every
         # real output/gradient and the original similarity assertions unchanged.
         assert torch.isfinite(output).all()
-        real_rows = _packed_real_rows(packed, hidden.shape[0], cp_group)
-        output = output.masked_fill(~real_rows[:, None, None], 0)
+        if packed is not None:
+            real_rows = _packed_real_rows(packed, hidden.shape[0], cp_group)
+            output = output.masked_fill(~real_rows[:, None, None], 0)
     else:
         output = _forward_per_document(model, hidden, *documents)
     output.backward(grad)
@@ -638,6 +641,8 @@ def test_packed_cp2_full_width_deterministic_replay(ratio, monkeypatch):
             cu_seqlens_kv_padded=cu,
             max_seqlen_q=256,
             max_seqlen_kv=256,
+            # DSv4 THD CP consumes the contiguous rank layout built by this fixture.
+            cp_partition_mode="contiguous",
         )
         whole = torch.randn(256, 1, 4096, dtype=torch.bfloat16, device="cuda")
         grad = torch.randn_like(whole)
@@ -645,7 +650,8 @@ def test_packed_cp2_full_width_deterministic_replay(ratio, monkeypatch):
         monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", None)
         observations = {}
         coverage = []
-        real_forward = packed_sparse_attention._csa_fwd_flash_mla
+        # CompressedSparseAttention launches FlashMLA through fused_sparse_attention.
+        real_forward = fused_sparse_attention._csa_fwd_flash_mla
         real_boundary_backward = cp_utils._LeftBoundaryExchange.backward
         real_reduce_scatter = mappings.dist_reduce_scatter_func
 
@@ -687,7 +693,7 @@ def test_packed_cp2_full_width_deterministic_replay(ratio, monkeypatch):
                     record_gradient(names[input_.shape[1]], input_[: 128 // ratio])
             return real_reduce_scatter(output, input_, **kwargs)
 
-        monkeypatch.setattr(packed_sparse_attention, "_csa_fwd_flash_mla", capture_forward)
+        monkeypatch.setattr(fused_sparse_attention, "_csa_fwd_flash_mla", capture_forward)
         monkeypatch.setattr(
             cp_utils._LeftBoundaryExchange, "backward", staticmethod(capture_boundary_backward)
         )
@@ -735,6 +741,129 @@ def test_packed_cp2_full_width_deterministic_replay(ratio, monkeypatch):
                     flush=True,
                 )
                 assert all(checked.values()), (ratio, replay, checked)
+    finally:
+        Utils.destroy_model_parallel()
+        torch.use_deterministic_algorithms(prior, warn_only=prior_warn)
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and HAVE_TE and HAVE_HADAMARD),
+    reason="needs CUDA, TE and the real Hadamard kernel",
+)
+def test_packed_cp2_deterministic_frozen_indexer_projections_replay_compressor_grad(monkeypatch):
+    """Frozen indexer Q/weight projections still route the compressor K grad deterministically.
+
+    Under CP the indexer-K gradient reaches the compressor only through the deferred
+    local-K edge. With frozen Q/weight projections no other indexer input needs a
+    gradient, so the atomic-free dK replacement must still run for that edge.
+    """
+    if Utils.world_size < 2:
+        pytest.skip("requires at least two ranks")
+    pytest.importorskip("flash_mla")
+    dsa = pytest.importorskip("cudnn.deepseek_sparse_attention")
+    backward_parameters = inspect.signature(dsa.DSA.sparse_attention_backward_wrapper).parameters
+    if "deterministic" not in backward_parameters:
+        pytest.skip("deterministic sparse-attention backward needs nvidia-cudnn-frontend >= 1.29")
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("deterministic cuDNN sparse attention requires SM10x")
+    prior = torch.are_deterministic_algorithms_enabled()
+    prior_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True)
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=2
+    )
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        torch.manual_seed(197)
+        model_parallel_cuda_manual_seed(197)
+        cfg = _make_config(
+            num_layers=1,
+            hidden_size=4096,
+            num_attention_heads=64,
+            v_head_dim=512,
+            qk_pos_emb_head_dim=64,
+            q_lora_rank=1024,
+            output_projection_groups=8,
+            output_projection_lora_rank=1024,
+            csa_compress_ratios=[4],
+            csa_window_size=128,
+            dsa_indexer_n_heads=64,
+            dsa_indexer_head_dim=128,
+            dsa_indexer_topk=512,
+            dsa_indexer_loss_coeff=0.01,
+            dsa_indexer_use_sparse_loss=True,
+            dsa_kernel_backend="cudnn",
+            context_parallel_size=2,
+            attention_cp_layout="contiguous",
+            linear_cp_layout="contiguous",
+            qk_layernorm=True,
+            apply_rope_fusion=True,
+            gradient_accumulation_fusion=False,
+            deterministic_mode=True,
+        )
+        model = _build_attention(cfg, 1, pg).cuda()
+        indexers = [module for module in model.modules() if isinstance(module, CSAIndexer)]
+        assert len(indexers) == 1
+        indexer = indexers[0]
+        frozen = list(indexer.linear_wq_b.parameters()) + list(
+            indexer.linear_weights_proj.parameters()
+        )
+        assert frozen
+        for parameter in frozen:
+            parameter.requires_grad_(False)
+        compressor = dict(indexer.compressor.named_parameters())
+        assert compressor and all(parameter.requires_grad for parameter in compressor.values())
+
+        cu = torch.tensor([0, 256], dtype=torch.int32, device="cuda")
+        packed = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu,
+            cu_seqlens_kv=cu,
+            cu_seqlens_q_padded=cu,
+            cu_seqlens_kv_padded=cu,
+            max_seqlen_q=256,
+            max_seqlen_kv=256,
+            cp_partition_mode="contiguous",
+        )
+        whole = torch.randn(256, 1, 4096, dtype=torch.bfloat16, device="cuda")
+        grad = torch.randn_like(whole)
+        rows = slice(pg.cp.rank() * 128, (pg.cp.rank() + 1) * 128)
+        monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", None)
+        replacement_calls = []
+        real_replacement = fused_sparse_attention._deterministic_sparse_indexer_grads_wk
+
+        def record_replacement(*args, **kwargs):
+            replacement_calls.append(kwargs.get("compute_grad_w"))
+            return real_replacement(*args, **kwargs)
+
+        monkeypatch.setattr(
+            fused_sparse_attention, "_deterministic_sparse_indexer_grads_wk", record_replacement
+        )
+        replays = []
+        for _ in range(2):
+            replacement_calls.clear()
+            model.zero_grad(set_to_none=True)
+            hidden = whole[rows].detach().clone().requires_grad_()
+            output, _ = model(hidden, attention_mask=None, packed_seq_params=packed)
+            output.backward(grad[rows])
+            # The indexer-K replacement must run although only the local-K edge needs grad.
+            assert replacement_calls, "deterministic indexer-K replacement was skipped"
+            assert all(parameter.grad is None for parameter in frozen)
+            grads = {}
+            for name, parameter in compressor.items():
+                assert parameter.grad is not None, f"Missing compressor gradient: {name}"
+                value = parameter.grad.detach().to(dtype=torch.float32, copy=True)
+                dist.all_reduce(value, group=pg.cp)
+                assert torch.isfinite(value).all(), name
+                grads[name] = value
+            assert any((value != 0).any() for value in grads.values())
+            replays.append(grads)
+        assert replays[0].keys() == replays[1].keys()
+        for name, first in replays[0].items():
+            second = replays[1][name]
+            assert torch.equal(
+                first.contiguous().view(torch.uint8), second.contiguous().view(torch.uint8)
+            ), name
     finally:
         Utils.destroy_model_parallel()
         torch.use_deterministic_algorithms(prior, warn_only=prior_warn)
@@ -800,6 +929,8 @@ def test_packed_deterministic_forward_grad_mode_parity(cp_size, loss_coeff, monk
             cu_seqlens_kv_padded=physical,
             max_seqlen_q=379,
             max_seqlen_kv=379,
+            # DSv4 THD CP consumes the contiguous rank layout built by this fixture.
+            cp_partition_mode="contiguous",
         )
         whole = torch.randn(512, 1, 256, dtype=torch.bfloat16, device="cuda")
         count = whole.shape[0] // cp_size
@@ -808,7 +939,8 @@ def test_packed_deterministic_forward_grad_mode_parity(cp_size, loss_coeff, monk
         positions = torch.arange(start, start + count, device="cuda")
         padding = ((positions >= 129) & (positions < 133)) | (positions >= 508)
         launches = []
-        real_forward = packed_sparse_attention._csa_fwd_flash_mla
+        # Both grad modes launch FlashMLA through the active fused_sparse_attention path.
+        real_forward = fused_sparse_attention._csa_fwd_flash_mla
 
         def capture_forward(query, kv, indices, scale, **kwargs):
             lengths = kwargs["topk_length"]
@@ -818,7 +950,7 @@ def test_packed_deterministic_forward_grad_mode_parity(cp_size, loss_coeff, monk
             assert (lengths[padding] == 0).all(), "padded rows must have no valid keys"
             return real_forward(query, kv, indices, scale, **kwargs)
 
-        monkeypatch.setattr(packed_sparse_attention, "_csa_fwd_flash_mla", capture_forward)
+        monkeypatch.setattr(fused_sparse_attention, "_csa_fwd_flash_mla", capture_forward)
         outputs = []
         for grad_enabled in (False, True, False, True):
             with torch.set_grad_enabled(grad_enabled):

@@ -87,15 +87,21 @@ def shell_environment(tmp_path: Path) -> dict[str, str]:
         "    print(json.dumps(recipe))\n"
         "else:\n"
         "    assert len(sys.argv) == 5\n"
-        "    assert query in ('[.products[].test_case[]]', '[.products[] | select(.testmon != false) | .test_case[]]')\n"
-        "    cases = [\n"
-        "        case\n"
+        "    assert query in (\n"
+        "        '[.products[].test_case[]]',\n"
+        "        '[.products[] | select(.testmon != false) | .test_case[]]',\n"
+        "        '[.products[] | select(.testmon != false)]',\n"
+        "    )\n"
+        "    products = [\n"
+        "        product\n"
         "        for product in recipe['products']\n"
         "        if not query.startswith('[.products[] | select')\n"
         "        or product.get('testmon') is not False\n"
-        "        for case in product['test_case']\n"
         "    ]\n"
-        "    print(json.dumps(cases))\n"
+        "    if query.endswith('.test_case[]]'):\n"
+        "        print(json.dumps([case for product in products for case in product['test_case']]))\n"
+        "    else:\n"
+        "        print(json.dumps(products))\n"
     )
     yq.chmod(0o755)
     for relative in (
@@ -248,6 +254,9 @@ def _matrix(entry: dict) -> SimpleNamespace:
 def test_sharded_products_run_as_one_uniquely_named_job_per_shard(tmp_path, shell_environment):
     """The workflow jq expands ``shards: N`` into N named jobs and N Testmon baselines."""
     recipe = tmp_path / "tests/test_utils/recipes/h100/unit-tests.yaml"
+    # The fixture symlinks the recipes; substitute a real file before writing so
+    # this test never mutates the tracked recipe.
+    recipe.unlink()
     recipe.write_text(
         json.dumps(
             {
@@ -269,9 +278,10 @@ def test_sharded_products_run_as_one_uniquely_named_job_per_shard(tmp_path, shel
         {"bucket": "b.py", "shard": "1/2"},
         {"bucket": "b.py", "shard": "2/2"},
         {"bucket": "c.py"},
-        {"bucket": "d.py", "shard": "1/3", "mode": "testmon-disabled"},
-        {"bucket": "d.py", "shard": "2/3", "mode": "testmon-disabled"},
-        {"bucket": "d.py", "shard": "3/3", "mode": "testmon-disabled"},
+        # The parse step keeps recipe opt-outs; select_unit_tests.py disables Testmon for them.
+        {"bucket": "d.py", "shard": "1/3"},
+        {"bucket": "d.py", "shard": "2/3"},
+        {"bucket": "d.py", "shard": "3/3"},
     ]
     workflow = yaml.safe_load((ROOT / ".github/workflows/_unit-tests.yml").read_text())
     names = [_render(workflow["jobs"]["run"]["name"], matrix=_matrix(e)) for e in entries]
@@ -415,7 +425,7 @@ PRE_SHARD_BUCKETS = ("tests/unit_tests/a/**/*.py", "tests/unit_tests/test_b.py")
 PRE_SHARD_CLI = {
     "testmon_cache.py": (
         '    identity_parser.add_argument("--shard", default="", help="Bucket shard <k>/<N>, if any")\n',
-        ", shard=args.shard\n",
+        "                shard=args.shard,\n",
     ),
     "testmon_selector.py": (
         '        child.add_argument("--shard", default="", help="Bucket shard <k>/<N>, if any")\n',
@@ -502,6 +512,7 @@ def test_new_planner_plans_unsharded_buckets_on_a_pre_shard_tree(tmp_path, monke
         "TARGET_BRANCH": "main",
         "TESTMON_GENERATION": "",
         "TESTMON_BASE_SHA": "",
+        "GITHUB_REPOSITORY": "NVIDIA/Megatron-LM",
         "PR_FILES_DIR": str(pr_files),
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_RUN_ID": "123",
@@ -606,6 +617,7 @@ def _plan_canned_selections(
         "SOURCE_SHA": "a" * 40,
         "TARGET_BRANCH": "main",
         "TESTMON_GENERATION": "",
+        "GITHUB_REPOSITORY": "NVIDIA/Megatron-LM",
         "PR_FILES_DIR": str(tmp_path / "pr-files"),
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_RUN_ID": "123",
@@ -714,8 +726,11 @@ def test_planner_decides_the_shards_of_a_bucket_together(
     assert ("no usable baseline" in caplog.text) == (other_shard == "full")
     assert ("different main generations" in caplog.text) == (other_shard == "older-generation")
     summary = (tmp_path / "summary").read_text()
-    summary_mode = "full" if shard_full else "selected"
-    assert f"| `{sharded}` [2/2] | {summary_mode} | true |" in summary
+    # The shard's summary row shows the combined decision and a GPU job for it.
+    row = next(line for line in summary.splitlines() if line.startswith(f"| `{sharded}` [2/2] |"))
+    summary_decision = "| full bucket: " if shard_full else "| 1 affected file(s), 0 mandatory |"
+    assert summary_decision in row
+    assert row.endswith("| Testmon reselects |")
 
 
 def _parse_step(job: str) -> dict:

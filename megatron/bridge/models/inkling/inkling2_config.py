@@ -112,8 +112,11 @@ class Inkling2ModelConfig(BridgeHybridModelConfig):
                 "Inkling2 attention and short convolutions use the static CP group; "
                 "dynamic context parallelism is not supported."
             )
+        # An unset linear_cp_layout (None) resolves to zigzag in the deferred
+        # TransformerConfig.__post_init__ that finalize() runs below.
         if config.context_parallel_size > 1 and (
-            config.attention_cp_layout != "zigzag" or config.linear_cp_layout != "zigzag"
+            config.attention_cp_layout != "zigzag"
+            or config.linear_cp_layout not in (None, "zigzag")
         ):
             raise ValueError(
                 "Inkling2 context parallelism indexes tokens in the zigzag split; set attention_cp_layout "

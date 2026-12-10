@@ -1281,8 +1281,13 @@ class TestMHCWithCudaGraphDevFeatures:
                 mhc_recompute_attn_cuda_graph_split=False,
             ),
             # Not the split: mHC recompute is off, so no eager checkpoint feeds the
-            # graph and the parent capture path runs unchanged.
-            dict(recompute_granularity=None, recompute_modules=[]),
+            # graph and the parent capture path runs unchanged. The switch comes off
+            # with it: the split requires mHC recompute and rejects it otherwise.
+            dict(
+                recompute_granularity=None,
+                recompute_modules=[],
+                mhc_recompute_attn_cuda_graph_split=False,
+            ),
         ],
     )
     def test_attention_scope_offloading_allowed_outside_the_split(self, extra_config):
@@ -1300,6 +1305,7 @@ class TestMHCWithCudaGraphDevFeatures:
         if (
             base.get("mhc_recompute_attn_cuda_graph_split") is False
             and base["cuda_graph_impl"] == "transformer_engine"
+            and base["recompute_granularity"] == "selective"
         ):
             # The exact [attn]+[mhc] shape without the switch warns that the
             # captured producer's checkpoint no longer pays; pin it.
@@ -2448,6 +2454,81 @@ class TestTransformerLayerWithHyperConnectionRecompute:
         assert all(actual is expected for actual, expected in zip(captured, router_output))
         (replay_residual.sum() + replay_h_res.sum() + replay_h_post.sum()).backward()
         assert residual.grad is not None and h_res.grad is not None and h_post.grad is not None
+
+    @staticmethod
+    def _te_moe_mhc_config(cuda_graph_modules):
+        config = _make_mhc_config(
+            hidden_size=32,
+            num_streams=4,
+            num_layers=1,
+            ffn_hidden_size=64,
+            moe_ffn_hidden_size=64,
+            num_moe_experts=4,
+            moe_router_topk=2,
+            moe_router_load_balancing_type="none",
+            moe_token_dispatcher_type="alltoall",
+        )
+        config.cuda_graph_impl = "transformer_engine"
+        config.cuda_graph_modules = cuda_graph_modules
+        return config
+
+    @pytest.mark.parametrize(
+        "cuda_graph_modules",
+        [[CudaGraphModule.moe], [CudaGraphModule.attn, CudaGraphModule.moe_router]],
+    )
+    def test_te_moe_graph_scopes_register_for_gpt_mhc_layer(self, cuda_graph_modules):
+        """GPT mHC layers keep whole-MoE TE capture and hook the MLP hyper connection once."""
+        layer = HyperConnectionTransformerLayer(
+            self._te_moe_mhc_config(cuda_graph_modules),
+            _make_mhc_layer_spec(
+                num_experts=4, moe_grouped_gemm=False, use_te_op_fuser=False
+            ).submodules,
+        )
+        submodules = layer._get_submodules_under_cudagraphs()
+        assert sum(module is layer.mlp_hyper_connection for module in submodules) == 1
+
+    def test_te_moe_graph_scope_is_rejected_for_hybrid_mhc_layer(self):
+        """Hybrid mHC TE graphs keep main's partial-MoE-only registration contract."""
+        config = self._te_moe_mhc_config([CudaGraphModule.moe])
+        config.is_hybrid_model = True
+        with pytest.raises(NotImplementedError, match="hybrid models"):
+            HyperConnectionTransformerLayer(
+                config,
+                _make_mhc_layer_spec(
+                    num_experts=4, moe_grouped_gemm=False, use_te_op_fuser=False
+                ).submodules,
+            )
+
+    @pytest.mark.parametrize(
+        "cuda_graph_modules",
+        [[CudaGraphModule.attn], [CudaGraphModule.moe_router], [CudaGraphModule.moe]],
+    )
+    def test_te_non_split_replay_routes_padding_mask(self, cuda_graph_modules):
+        """Non-split replay sends masks to the eager MLP or a reserved router input."""
+        from megatron.core.transformer.transformer_layer_mixins import _validate_mhc_te_graph_inputs
+
+        layer = HyperConnectionTransformerLayer(
+            self._te_moe_mhc_config(cuda_graph_modules),
+            _make_mhc_layer_spec(
+                num_experts=4, moe_grouped_gemm=False, use_te_op_fuser=False
+            ).submodules,
+        )
+        mask = torch.zeros(2, 8, dtype=torch.bool)
+        kwargs = {"padding_mask": mask, "mhc_recompute_manager": None}
+        _validate_mhc_te_graph_inputs(kwargs)
+        assert kwargs["padding_mask"] is mask
+        with pytest.raises(NotImplementedError, match="packed_seq_params"):
+            _validate_mhc_te_graph_inputs({"packed_seq_params": object()})
+
+        layer._te_cuda_graph_padding_mask_shape = None
+        if CudaGraphModule.attn in cuda_graph_modules:
+            # The router runs eagerly after the graph and consumes the caller's mask.
+            assert layer._te_cuda_graph_padding_mask(mask, mask.device) is None
+        else:
+            with pytest.raises(RuntimeError, match="captured without a padding_mask input"):
+                layer._te_cuda_graph_padding_mask(mask, mask.device)
+            layer._te_cuda_graph_padding_mask_shape = tuple(mask.shape)
+            assert layer._te_cuda_graph_padding_mask(mask, mask.device) is mask
 
     @pytest.mark.parametrize("norm_attr", ["input_layernorm", "pre_mlp_layernorm"])
     def test_residual_returning_layernorm_is_rejected(self, norm_attr):
