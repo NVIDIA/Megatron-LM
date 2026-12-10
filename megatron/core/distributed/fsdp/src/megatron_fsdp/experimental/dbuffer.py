@@ -569,7 +569,7 @@ class DBuffer:
                 )
             elif out.is_symmetric_memory:
                 symmetric_all_gather(
-                    inp.local_buffer, out.local_buffer, inp.offset - out.offset, group
+                    inp.local_buffer, out.local_buffer, inp.offset - out.offset, group, axis
                 )
             else:
                 chunks = self._peer_chunks(view, input_placements, axis)
