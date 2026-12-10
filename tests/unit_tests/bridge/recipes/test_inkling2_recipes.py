@@ -130,7 +130,6 @@ EXPECTED = {
     "optimizer.exp_avg_dtype": torch.float32,
     "optimizer.exp_avg_sq_dtype": torch.float32,
     "optimizer.use_distributed_optimizer": True,
-    "optimizer.use_precision_aware_optimizer": True,
     "optimizer.overlap_param_gather": False,
     "scheduler.lr_decay_style": "cosine",
     "scheduler.lr_decay_iters": 100,
@@ -140,6 +139,7 @@ EXPECTED = {
     "scheduler.end_weight_decay": 0.033,
     "scheduler.weight_decay_incr_style": "constant",
     "ddp.use_distributed_optimizer": True,
+    "ddp.grad_reduce_in_fp32": False,
     "ddp.overlap_grad_reduce": False,
     "ddp.overlap_param_gather": False,
     "ddp.average_in_collective": False,
@@ -212,9 +212,11 @@ def _value(cfg, dotted):
     return value
 
 
-# Bridge reduces gradients in BF16; on Megatron-LM main that fails in the precision-aware optimizer's
-# gradient norm, because Inkling 2's FP32 AttnRes queries add FP32 gradients to the BF16 ones (#10375).
-DIFFERENCES_FROM_BRIDGE = {"ddp.grad_reduce_in_fp32": True}
+# Bridge sets the precision-aware optimizer with FP32 master weights and moments, which with FP8 off it
+# runs as the distributed optimizer's FP32 master weights. On Megatron-LM main the flag moves them into
+# Transformer Engine's FusedAdam (#10043), where the gradient norm fails on Inkling 2's mixed BF16/FP32
+# gradients (#10375); off, the native optimizer takes Bridge's path.
+DIFFERENCES_FROM_BRIDGE = {"optimizer.use_precision_aware_optimizer": False}
 
 
 def test_finalized_recipe_matches_bridge(launch_size):
@@ -223,6 +225,8 @@ def test_finalized_recipe_matches_bridge(launch_size):
     actual = {key: _value(cfg, key) for key in EXPECTED}
     assert actual == EXPECTED
     assert {key: _value(cfg, key) for key in DIFFERENCES_FROM_BRIDGE} == DIFFERENCES_FROM_BRIDGE
+    # As in Bridge, the distributed optimizer holds the FP32 master weights.
+    assert not cfg.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8
 
 
 def test_pipeline_stages_hold_26_and_22_blocks(launch_size):

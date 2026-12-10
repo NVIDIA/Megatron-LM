@@ -95,14 +95,16 @@ def inkling2_small_pretrain_128gpu_gb200_bf16_config() -> PretrainConfigContaine
     cfg.optimizer.lr = 3e-5
     cfg.optimizer.min_lr = 3e-6
     cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
-    cfg.optimizer.use_precision_aware_optimizer = True
+    # Bridge's recipe turns on the precision-aware optimizer with FP32 master weights and moments;
+    # with FP8 off, Bridge keeps the master weights in the distributed optimizer. Since #10043,
+    # Megatron-LM keeps them in Transformer Engine's FusedAdam, where the gradient norm fails on
+    # Inkling 2's mixed BF16/FP32 gradients (Core bug, fix in #10375). Turned off, the optimizer
+    # takes Bridge's path, with the same numerics and memory.
+    cfg.optimizer.use_precision_aware_optimizer = False
     cfg.optimizer.overlap_param_gather = False
     cfg.scheduler.lr_warmup_iters = 40
     cfg.scheduler.lr_decay_iters = 100
-    # Bridge reduces gradients in BF16, but Inkling 2 keeps its AttnRes queries in FP32, and on
-    # Megatron-LM main the precision-aware optimizer's gradient norm fails on mixed BF16/FP32
-    # gradients (Core bug, fix in #10375). Reducing in FP32 keeps every gradient FP32.
-    cfg.ddp.grad_reduce_in_fp32 = True
+    cfg.ddp.grad_reduce_in_fp32 = False
     cfg.ddp.overlap_grad_reduce = False
     cfg.ddp.average_in_collective = False
     cfg.data.dataloader.num_workers = 8
