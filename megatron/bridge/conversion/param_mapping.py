@@ -43,9 +43,10 @@ import torch.distributed
 import torch.nn as nn
 from torch.distributed._tensor import DTensor
 
-from megatron.bridge.conversion.fsdp_utils import _megatron_fsdp_version
 from megatron.bridge.conversion.gtp import _get_mapping_shape, _is_gtp_param
 from megatron.bridge.conversion.utils import (
+    _materialize_full_weight,
+    _megatron_fsdp_version,
     get_module_and_param_from_name,
     is_modelopt_dynamic_module,
     remove_non_pickleables,
@@ -4572,8 +4573,8 @@ class HCAlphaMapping(MegatronParamMapping):
         parts = []
         for attr, weight in (
             ("alpha_pre", megatron_weights),
-            ("alpha_post", getattr(megatron_module, "alpha_post", None)),
-            ("alpha_res", getattr(megatron_module, "alpha_res", None)),
+            ("alpha_post", _materialize_full_weight(getattr(megatron_module, "alpha_post", None))),
+            ("alpha_res", _materialize_full_weight(getattr(megatron_module, "alpha_res", None))),
         ):
             parts.append(self.broadcast_from_pp_rank(weight, cache_key=f"{self.hf_param}_{attr}"))
         if parts[0] is None:

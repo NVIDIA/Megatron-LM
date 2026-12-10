@@ -59,10 +59,6 @@ from megatron.bridge.conversion.fp8_export import (
     detect_fp8_export_layout,
     get_fp8_export_tensors,
 )
-from megatron.bridge.conversion.fsdp_utils import (
-    _materialize_full_weight,
-    _reject_fsdp_v2_import,
-)
 from megatron.bridge.conversion.gtp import (
     _get_mapping_shape,
     _gtp_weight_load_context,
@@ -82,6 +78,8 @@ from megatron.bridge.conversion.transformers_compat import (
     rope_theta_from_hf,
 )
 from megatron.bridge.conversion.utils import (
+    _materialize_full_weight,
+    _reject_fsdp_v2_import,
     extract_sort_key,
     get_module_and_param_from_name,
     persistent_buffers,

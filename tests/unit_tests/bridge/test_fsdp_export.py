@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch.distributed.tensor import DTensor
 
-from megatron.bridge.conversion import fsdp_utils
+from megatron.bridge.conversion import utils
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.conversion.param_mapping import (
@@ -37,12 +37,12 @@ def test_version_and_rejection_detection(monkeypatch):
     v2_compute = torch.nn.Parameter(torch.ones(2))
     group = object()
     monkeypatch.setattr(
-        fsdp_utils,
+        utils,
         "_get_v2_parameter_group",
         lambda p: group if p is v2_dtensor or p is v2_compute else None,
     )
     for param, version in [(plain, 0), (v1, 1), (v2_dtensor, 2), (v2_compute, 2)]:
-        assert fsdp_utils._megatron_fsdp_version(param) == version
+        assert utils._megatron_fsdp_version(param) == version
         module = torch.nn.Module()
         module._parameters["weight"] = param
         assert _module_uses_fsdp(module) == (version != 0)
@@ -56,7 +56,7 @@ def test_materialize_cached_bindings_reads_current_main_weights(monkeypatch, dty
     group = SimpleNamespace(
         dtype=dtype, fsdp_parameters=[SimpleNamespace(sharded=sharded, unsharded=compute)]
     )
-    monkeypatch.setattr(fsdp_utils, "_get_v2_parameter_group", lambda p: group)
+    monkeypatch.setattr(utils, "_get_v2_parameter_group", lambda p: group)
     main = torch.tensor([1.003, 2.007, 3.011])
 
     def gather(param):
@@ -67,7 +67,7 @@ def test_materialize_cached_bindings_reads_current_main_weights(monkeypatch, dty
     for scale in [1, 2]:
         main.mul_(scale)
         for param in [sharded, compute]:
-            actual = fsdp_utils._materialize_full_weight(param)
+            actual = utils._materialize_full_weight(param)
             expected_dtype = torch.float32 if dtype == torch.uint8 else dtype
             torch.testing.assert_close(actual, main.to(expected_dtype), rtol=0, atol=0)
 
@@ -77,13 +77,13 @@ def test_materialize_dependency_and_unsupported_plain_shard(monkeypatch):
     group = SimpleNamespace(
         dtype=torch.bfloat16, fsdp_parameters=[SimpleNamespace(sharded=param, unsharded=param)]
     )
-    monkeypatch.setattr(fsdp_utils, "_get_v2_parameter_group", lambda p: group)
+    monkeypatch.setattr(utils, "_get_v2_parameter_group", lambda p: group)
     # Detection alone does not promise support for a future plain-shard Core API.
     with pytest.raises(TypeError, match="DTensor"):
-        fsdp_utils._materialize_full_weight(param)
+        utils._materialize_full_weight(param)
     monkeypatch.delattr(experimental, "uneven_dtensor_to_full_tensor")
     with pytest.raises(ImportError, match="NVIDIA/Megatron-LM#10324"):
-        fsdp_utils._materialize_full_weight(param)
+        utils._materialize_full_weight(param)
 
 
 def test_materialize_v1_and_plain(monkeypatch):
@@ -92,9 +92,9 @@ def test_materialize_v1_and_plain(monkeypatch):
     v1 = Mock(spec=DTensor)
     expected = torch.arange(4)
     monkeypatch.setattr(uneven_dtensor, "uneven_dtensor_to_full_tensor", lambda p: expected)
-    assert fsdp_utils._materialize_full_weight(v1) is expected
-    assert fsdp_utils._materialize_full_weight(expected) is expected
-    assert fsdp_utils._materialize_full_weight(None) is None
+    assert utils._materialize_full_weight(v1) is expected
+    assert utils._materialize_full_weight(expected) is expected
+    assert utils._materialize_full_weight(None) is None
 
 
 @pytest.mark.parametrize("version", [1, 2])
@@ -104,7 +104,7 @@ def test_materialize_v1_and_plain(monkeypatch):
 def test_tp_mapping_reconstructs_v1_and_v2_layouts(monkeypatch, version, mapping_type):
     module = torch.nn.Module()
     module.weight = torch.nn.Parameter(torch.zeros(4, 2))
-    monkeypatch.setattr(fsdp_utils, "_megatron_fsdp_version", lambda p: version)
+    monkeypatch.setattr(utils, "_megatron_fsdp_version", lambda p: version)
     monkeypatch.setattr(
         "megatron.bridge.conversion.param_mapping._megatron_fsdp_version", lambda p: version
     )
@@ -139,7 +139,7 @@ def test_v2_import_rejected_before_reading_weights(monkeypatch, streaming, wrapp
     if wrapped:
         model.ddp_config = SimpleNamespace(use_megatron_fsdp=True, megatron_fsdp_version=2)
     else:
-        monkeypatch.setattr(fsdp_utils, "_get_v2_parameter_group", lambda p: object())
+        monkeypatch.setattr(utils, "_get_v2_parameter_group", lambda p: object())
     bridge = _Bridge()
     with pytest.raises(NotImplementedError, match="convert-torch-dist-to-fsdp-dtensor"):
         if streaming:
@@ -150,7 +150,7 @@ def test_v2_import_rejected_before_reading_weights(monkeypatch, streaming, wrapp
 
 def test_v2_cached_compute_parameters_keep_native_export_guards(monkeypatch):
     module = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
-    monkeypatch.setattr(fsdp_utils, "_get_v2_parameter_group", lambda p: object())
+    monkeypatch.setattr(utils, "_get_v2_parameter_group", lambda p: object())
     mapping = AutoMapping("weight", "hf.weight")
     with pytest.raises(ValueError, match="does not support DTensor/FSDP"):
         mapping.local_hf_params(module.weight, global_param_name="weight", megatron_module=module)
