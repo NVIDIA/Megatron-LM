@@ -787,7 +787,7 @@ def test_2d_mesh_partial_row_atomic_reduce_scatter_to_row_atomic_row_atomic(
     replicated_buffer = fully_sharded_buffer.allgather(0).allgather(1)
 
     assert fully_sharded_buffer.placements == (RowAtomic(), RowAtomic())
-    local_range = layout.get_local_range(mesh, [RowAtomic(), RowAtomic()])
+    local_range = layout.get_local_range(mesh, (RowAtomic(), RowAtomic()))
     assert fully_sharded_buffer.offset == local_range.start
     assert fully_sharded_buffer.local_buffer.numel() == local_range.numel
     if shard_layout is ShardLayout.PADDED:

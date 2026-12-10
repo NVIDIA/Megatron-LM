@@ -45,6 +45,7 @@ established here.
 - [Optimizer](optimizer.md)
 - [Muon](muon.md)
 - [Runtime schedule](runtime_schedule.md)
+- [EP overlap integration](ep_overlap_integration.md)
 
 # API
 
@@ -296,7 +297,7 @@ optimizer.step()
 ```
 
 The MCore adapter starts in `REDUCE_OUTER` mode. Its `no_sync()` scopes temporarily
-select `SKIP_OUTER` for accumulation, and `finalize_model_grads()` waits after all
+select `REDUCE_INNER_ONLY` for accumulation, and `finalize_model_grads()` waits after all
 backward work. Scopes restore the previous mode; `finish_grad_sync()` waits for
 submitted reductions without launching skipped ones.
 

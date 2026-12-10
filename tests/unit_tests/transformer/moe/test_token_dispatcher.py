@@ -1248,9 +1248,12 @@ def test_dense_required_manager_takes_compact_probs(manager_cls):
 
 
 def test_hybridep_dispatch_passes_dense_routing_metadata(monkeypatch):
+    group = object()
+
     class FakeHybridEPBuffer:
         def __init__(self):
             self.kwargs = None
+            self.group = group
 
         def dispatch_with_permute(self, **kwargs):
             self.kwargs = kwargs
@@ -1270,7 +1273,7 @@ def test_hybridep_dispatch_passes_dense_routing_metadata(monkeypatch):
     topk_idx = torch.tensor([[0, 1], [2, 3]], dtype=torch.int16)
 
     fused_a2a.HybridEPDispatch.forward(
-        SimpleNamespace(), hidden, None, probs, object(), 2, topk_idx=topk_idx, num_of_experts=4
+        SimpleNamespace(), hidden, None, probs, group, 2, topk_idx=topk_idx, num_of_experts=4
     )
 
     assert fake_buffer.kwargs["topk_idx"] is topk_idx
