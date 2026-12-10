@@ -314,6 +314,8 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
     # MXFP8 alignment applies to the latent expert width, not model hidden size;
     # BF16 does not require either expert dimension to be divisible by 128.
     config = _make_bounded_mxfp8_config(
+        tensor_model_parallel_size=2 if latent else 1,
+        sequence_parallel=latent,
         hidden_size=192 if latent else 128,
         moe_latent_size=(128 if fp8 else 192) if latent else None,
         moe_ffn_hidden_size=192 if latent and not fp8 else 128,
