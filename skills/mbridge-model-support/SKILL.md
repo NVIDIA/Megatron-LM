@@ -1,0 +1,177 @@
+---
+name: mbridge-model-support
+description: Add a model family to Megatron-LM's megatron/bridge using HybridModel, Builder + Config, HF import/export, reference-logit validation, and basic checkpoint-loaded BSHD pretraining. Use for initial model support and architecture/parallelism feasibility; excludes performance tuning and production readiness.
+license: Apache-2.0
+metadata:
+  author: Chen Cui <chcui@nvidia.com>
+---
+
+# Bridge model support
+
+Deliver verified basic model capability that advanced users can adapt. Follow
+these four stages: model implementation, HF conversion, reference logits, and
+basic training. Record each stage's evidence and limitations separately.
+
+## Establish inputs and feasibility
+
+- Obtain the exact HF repository and revision, or local HF directory, and the
+  user's choice of **M-FSDP v2 or 5D** for the initial smoke test. Reuse decisions
+  already made. State language-only versus multimodal and speculative/MTP scope;
+  a text-only bridge is acceptable when selected.
+- Read the source config, reference model computation, and checkpoint index and
+  tensor metadata before designing the implementation. Respect excluded sources
+  and PRs. Prefer current [Bridge models](../../megatron/bridge/models) and
+  [builder APIs](../../megatron/bridge/conversion/model_builder.py) over older
+  Megatron-Bridge Provider examples.
+- Explain PP, TP, CP, and EP feasibility before choosing the parallel layout.
+  Check layer placement and cross-layer state for PP; head, projection, and FFN
+  divisibility for TP; masks, windows, positions, and communication/backend
+  restrictions for CP; expert count, dispatch, and expert TP for EP. Account for
+  combined TP/CP head constraints in every attention type. Do not multiply EP
+  into the dense world-size formula as an independent extra dimension.
+  Distinguish mathematical feasibility, kernel support, and measured support.
+- Reuse TE/cuDNN fused attention and normalization where the computation allows
+  it. Verify the *combination* of features on the actual runtime: for example,
+  asymmetric QK/V dimensions, GQA, sinks, sliding windows, CP, and backward.
+  Support for each feature separately does not establish their joint support.
+- Establish complete logical checkpoint size, destination, free space, and peak
+  temporary space before downloading, converting, exporting, or saving. Follow
+  the user's storage and cluster policies. Metadata inspection must not silently
+  download weights. Do not start a cluster job without task authorization.
+- For models over 100B parameters, iterate on a proxy before full-model checks.
+  Reduce layer count, hidden/FFN size, vocabulary, and expert count while retaining
+  unusual operators, representative layer types, relevant head dimensions, and
+  parallel divisibility. Initialize every proxy parameter explicitly, including
+  custom sinks and routers whose constructors may leave `torch.empty` contents.
+  Use meaningful norm weights and adversarial precision-sensitive buffers.
+
+## 1. Model implementation
+
+- Use **HybridModel and Builder + Config**, rather than introducing GPTModel or
+  Provider implementations. Inspect the actual builder lifecycle and nearby
+  Hybrid examples; legacy registrations elsewhere are not the target pattern.
+- Keep all model-specific directories under `megatron/bridge/models/<family>`:
+  modules, config, builder, mappings, validation scripts, recipes, and examples.
+  Focused tests belong in existing test directories. Do not create model-specific
+  directories under `examples`, `megatron/core`, or `megatron/training`.
+- Express new computation as a Bridge `MegatronModule`, static spec, composition,
+  or narrow subclass first. Change Core only for a demonstrated general need
+  that Bridge composition cannot cleanly express; identify other callers that
+  benefit and test the shared behavior.
+- Construct modules before weight loading, distributed wrapping, and optimizer
+  creation. Preserve initialization, device/dtype, explicit process groups,
+  TP attributes, checkpoint keys, PP ownership, parameters versus buffers,
+  trainability, and replica gradient reductions.
+- Expand attention/MLP schedules to Hybrid positions, and preserve global layer
+  indices across PP. Configure positional embeddings explicitly; do not assume
+  Hybrid defaults supply the reference RoPE behavior.
+- Provide `estimate_flops` for custom computation and compose existing estimators.
+  Use logical work and runtime sequence statistics; document approximations and
+  verify that the training accounting path actually calls the intended estimator.
+- Fusing operations is optional. Validate a new fused kernel against independent
+  unfused torch math, including relevant gradients. Follow the repository's
+  [testing and kernel coverage requirements](../mcore-testing/SKILL.md).
+
+## 2. HF import and export
+
+- Register through AutoBridge and use the same config/builder for conversion and
+  training. Map every selected parameter and persistent buffer in both directions;
+  report missing, unexpected, deliberately excluded, and padded tensors.
+- Inspect real names, shapes, and dtypes. Do not infer all quantized storage from
+  `quant_method`: fused projections and experts can use different formats.
+  Verify scale layout and packing before reusing a dequantization helper.
+- Fused tensors can retain source-TP interleaving and independently padded scale
+  grids. Dequantize at the original shard boundaries before reordering. Test
+  transforms against independent expected tensors; a successful round trip alone
+  can conceal matching import/export mistakes. Remove stale quantization metadata
+  from plain-weight exports.
+- Preserve FP32 exceptions, such as routing-correction biases, through export
+  **and HF reload** even when bulk weights are BF16. Test nearby values with a
+  large common offset that collapse in BF16. Inspect the reference loader's dtype
+  policy as well as saved tensor dtypes; keep loader metadata fixes separate from
+  model computation.
+- Preserve vocabulary padding/trimming, tied weights, grouped expert layouts,
+  and asymmetric Q/K/V shapes. For language-only extraction, project the config
+  and lazy weight selection together, and export a standalone reloadable model.
+- CPU import testing is acceptable. Exercise GPU export under M-FSDP v2, EP, PP,
+  and TP; record unsupported or untested cases explicitly. Reload both the HF
+  export and a saved Megatron checkpoint in fresh processes. Check reference
+  dependencies and loading options on the proxy before loading full weights.
+
+## 3. Reference logits and distributed correctness
+
+Provide a reusable model-owned validation entrypoint rather than a succession of
+one-off commands. Reuse shared helpers where available. Its inputs and results
+must identify:
+
+- Source/model revision, runtime versions, dtype, seed, exact input token IDs and
+  masks/positions, checkpoint, and parallel layout.
+- Parameter coverage; reference and Megatron logits; finite-value checks;
+  relative L2, maximum absolute error, cosine similarity, and top-token agreement.
+- Thresholds, measured results, pass/fail, and any replaced computation.
+
+Use `||Megatron - HF||_2 / ||HF||_2` as the primary logit metric, with FP64
+reductions. Reject a zero reference norm or nonfinite tensors explicitly. Use
+**1% relative L2** as the initial acceptance threshold unless the user specifies
+another value. Preserve raw measurements and distinguish numerical gate results
+from an explicit user acceptance decision; do not silently relax the gate.
+
+- Compare identical weights and inputs. An HF reference reloaded from a plain
+  export checks the imported computation; it does not independently validate a
+  source quantization transform. Keep independent conversion checks.
+- Validate M-FSDP v2, EP, PP, TP, requested CP modes, and representative combined
+  layouts. Record supported, unsupported, failed, and untested separately.
+  Forward agreement alone does not establish backward correctness.
+- Exercise masks at sliding-window and CP boundaries with sufficiently long
+  inputs. Assemble distributed outputs in original token/vocabulary order.
+  Convert both logit tensors to the reduction dtype **before** indexed CP
+  assembly; HF and Megatron can save logits in different dtypes.
+- Check relevant gradients, including custom attention parameters and routers.
+  Some references reject training mode: use eval-mode autograd where appropriate
+  and report that distinction. If TE CP backward requires training mode, zero
+  dropout can align the computation with an eval-only reference. Recheck frozen
+  parameters after loading, since a loader can replace them.
+- Check compatibility with the installed Transformers version. Prefer supported
+  explicit inputs, such as precomputed masks, over patching reference math.
+
+For a mismatch or a deep MoE model, follow
+[numerical diagnosis](references/numerical-validation.md). It specifies HF router
+replay, identical-input layer checks, and controlled precision experiments.
+Exercise diagnostic modes on the proxy before loading a full checkpoint.
+
+## 4. Basic training verification
+
+- Add a model-owned pretraining recipe explicitly marked **early, unoptimized**.
+  Run the native training entrypoint with a loaded checkpoint, ordinary routing,
+  and ordinary model arithmetic. Do not carry diagnostic router replay or HF
+  arithmetic substitutions into this check.
+- Use ordinary BSHD pretraining data, rather than packed THD data, for this first
+  check. A proxy is appropriate for a large model. State whether data are
+  synthetic, and keep the tokenizer and vocabulary consistent with the model.
+- Record sequence length, micro/global batch sizes, optimizer, learning rate,
+  seed, topology, and step count. A short run (for example, 20 optimizer steps)
+  should establish sensible initial loss and no immediate divergence. This is
+  not a convergence or performance result.
+- Provide a reusable result checker. Require all expected optimizer steps,
+  finite losses and nonzero finite gradient norms, no skipped/NaN steps, expected
+  consumed samples, checkpoint-load evidence, and a saved final checkpoint with
+  metadata and nonempty shards. Run it only after every training process exits
+  successfully; exit status alone is not the numerical check.
+- Choose and record loss bounds for the actual model/data before running.
+  `ln(vocab_size)` is useful for a random proxy on synthetic data, not a general
+  expected loss for pretrained models. Do not require a monotonic loss decrease
+  across different minibatches.
+- Build required dataset helper extensions inside the runtime container before
+  launch. Follow the [build skill](../mcore-build-and-dependency/SKILL.md) and,
+  when using Slurm, the [launch skill](../mcore-run-on-slurm/SKILL.md) together
+  with the user's cluster policies. Preserve per-node/rank failure logs.
+- Tear down model-parallel resources before the default distributed process
+  group. Check clean distributed exit as well as loss and checkpoint results.
+
+## Completion record
+
+Provide exact reproduction commands and a compact table for conversion, logits,
+backward, and basic training across the tested layouts. Include source/runtime
+versions, hardware, checkpoint coverage, metrics, and material limitations.
+Keep full-model versus proxy evidence distinct. Initial model support does not
+establish production readiness, full-model convergence, or performance.
