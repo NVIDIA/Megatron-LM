@@ -614,6 +614,7 @@ class RotaryEmbedding(nn.Module):
             cached_emb = self._cache.peek(emb_key)
             if cached_emb is not None:
                 emb, scale = cached_emb
+                register_capture_constant(emb)
             else:
                 emb, scale = self._compute_sharded_emb(seq_len, offset, packed_seq, cp_group)
             return self._compute_cos_sin(emb, scale, dtype, mscale=normalized_mscale)
