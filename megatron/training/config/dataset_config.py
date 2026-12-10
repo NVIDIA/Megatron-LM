@@ -90,6 +90,18 @@ class DataloaderConfig:
     """Drop the last incomplete micro-batch. Declared only for now: the training
     loop keeps its built-in value until the loader consumers read this config."""
 
+    dataloader_save: str | None = None
+    """Directory to save external-dataloader state to alongside each checkpoint. Only loaders
+    that implement `save_state`/`restore_state` write or read state."""
+
+    dataloader_load: str | None = None
+    """Directory to restore external-dataloader state from on resume. Defaults to
+    `dataloader_save` when unset."""
+
+    strict_dataloader_state_load: bool = False
+    """Fail on resume if external-dataloader state is missing or cannot be restored, instead of
+    continuing from the start of the dataloader."""
+
     def validate(self) -> None:
         """Check the loader settings without mutation."""
         if self.dataloader_type is not None and self.dataloader_type not in DATALOADER_TYPES:

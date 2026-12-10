@@ -1413,6 +1413,13 @@ class TransformerConfig(ModelParallelConfig):
     minimum of 2 per-graph warmup steps regardless of this value, because the first warmup builds
     the weight-prefetch chain and the second exercises the prefetch path before capture."""
 
+    cuda_graph_capture_eval: bool = False
+    """For cuda_graph_impl "local" only. When training graphs are captured, also capture one
+    forward-only graph per training input signature for eval-mode calls without autograd, such as
+    validation. Training graphs are never replayed in eval mode, so without this option those calls
+    run eagerly after capture. Megatron training enables it when validation runs during training
+    or when rl_training_cuda_graphs is set."""
+
     cuda_graph_pair_hybrid_layers: bool = False
     """With cuda_graph_impl="transformer_engine", capture each Hybrid mixer layer and the MoE or
     MLP layer that follows it as one CUDA graph instead of two, and also graph the layers of

@@ -617,6 +617,34 @@ def test_validation_is_read_only_and_finalization_runs_once(
 
 
 @pytest.mark.parametrize(
+    "eval_interval,eval_iters,rl_training_cuda_graphs,expected",
+    [
+        (10, 100, False, True),
+        (10, 0, False, False),
+        (None, 100, False, False),
+        (None, 0, True, True),
+    ],
+    ids=["periodic-validation", "no-eval-iters", "final-validation-only", "rl-training-graphs"],
+)
+def test_finalization_captures_eval_cuda_graphs_only_when_replayed(
+    monkeypatch, run_config, eval_interval, eval_iters, rl_training_cuda_graphs, expected
+):
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
+    run_config.model.transformer.cuda_graph_impl = "local"
+    run_config.train.micro_batch_size = 1
+    run_config.train.global_batch_size = 8
+    run_config.validation.eval_interval = eval_interval
+    run_config.validation.eval_iters = eval_iters
+    run_config.rl = RLConfig(
+        perform_rl_step=rl_training_cuda_graphs, rl_training_cuda_graphs=rl_training_cuda_graphs
+    )
+
+    run_config.finalize()
+
+    assert run_config.model.transformer.cuda_graph_capture_eval is expected
+
+
+@pytest.mark.parametrize(
     "model,message",
     [
         (None, "Training requires a model config"),
