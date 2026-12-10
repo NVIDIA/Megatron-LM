@@ -99,7 +99,12 @@ def _deepseek_v4_mxfp8_quant_recipe() -> RecipeConfig:
             "configs": {
                 "mxfp8_evaluate_bf16": {
                     "transformer_engine_config_type": "TEQuantizationParams",
-                    "training_recipe": {"fp8_quantization_recipe": "mxfp8"},
+                    # Keep the model's parameter storage: MXFP8 when the recipe gathers FP8
+                    # parameters, BF16 otherwise. Without this, the per-module recipe stores BF16.
+                    "training_recipe": {
+                        "fp8_quantization_recipe": "mxfp8",
+                        "inherit_model_init_context": True,
+                    },
                     "evaluation_recipe": {},
                 }
             },

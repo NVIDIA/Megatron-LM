@@ -3,6 +3,7 @@
 """DeepSeek-V4-Flash GB200 recipes build, serialize and finalize as native MLM configs."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -329,6 +330,30 @@ def test_recipe_keeps_bridge_precision(name, launch_size):
     else:
         assert model.fp8 is None and model.quant_recipe is None
         assert (model.dsa_indexer_loss_coeff, model.dsa_indexer_use_sparse_loss) == (0.01, True)
+
+
+@pytest.mark.parametrize("outer_fp8_storage", [True, False])
+@pytest.mark.parametrize("name", sorted(MXFP8))
+def test_mxfp8_quant_recipe_keeps_model_parameter_storage(name, outer_fp8_storage, launch_size):
+    """The per-module MXFP8 recipe stores parameters as the model-init context does.
+
+    The library recipes gather FP8 parameters, so the model is built with FP8 storage; the
+    other MXFP8 recipes are built with BF16 storage. Without inheritance, the per-module recipe
+    would build BF16 parameters in both cases.
+    """
+    te_ext = pytest.importorskip("megatron.core.extensions.transformer_engine")
+    from transformer_engine.pytorch.fp8 import FP8GlobalStateManager, fp8_model_init
+
+    cfg = build(name, launch_size)
+    assert cfg.ddp.fp8_param_gather is (name in LIBRARY)
+    recipe = cfg.model.transformer.quant_recipe
+    qparams = te_ext.TEQuantizationParams.parse_from_config(
+        SimpleNamespace(config=recipe.configs["mxfp8_evaluate_bf16"])
+    )
+    assert qparams.training_recipe.inherit_model_init_context
+    with fp8_model_init(enabled=outer_fp8_storage):
+        with te_ext._get_fp8_model_init_for_quant_params(qparams, training=True):
+            assert FP8GlobalStateManager.with_fp8_parameters() is outer_fp8_storage
 
 
 @pytest.mark.parametrize("name", RECIPES)

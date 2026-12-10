@@ -759,6 +759,64 @@ def test_mhc_proj_rms_compute_h_replays_fwd_bwd(backend):
     )
 
 
+@pytest.mark.skipif(not fused_mhc_kernels.is_cutile_available(), reason="cuTile unavailable")
+def test_mhc_cutile_deterministic_mode_skips_autotune(monkeypatch):
+    """With the optional cuTile autotuner installed, deterministic mode still uses fixed configs.
+
+    Timed candidates split their reductions differently (``SPLIT_K`` among them), so a timed
+    pick can change the arithmetic between processes. The stub fails if any launch times them.
+    """
+    from megatron.core import tuning
+
+    def autotune_launch(*args, **kwargs):
+        raise AssertionError("cuTile autotuning ran in deterministic mode")
+
+    monkeypatch.setattr(fused_mhc_kernels, "_CUTILE_EXPERIMENTAL_AVAILABLE", True)
+    monkeypatch.setattr(
+        fused_mhc_kernels,
+        "ct_experimental",
+        SimpleNamespace(autotune_launch=autotune_launch),
+        raising=False,
+    )
+    for name in dir(fused_mhc_kernels):
+        if name.endswith("_best_cfg"):
+            monkeypatch.setattr(fused_mhc_kernels, name, {})
+    tuning.set_deterministic_mode(True)
+    try:
+        seeded()
+        n = N
+        logits = _mhc_rand(S, B, N, N)
+        x = _mhc_rand(S, B, N, C)
+        h_pre = _mhc_rand(S, B, N)
+        h_res = _mhc_rand(S, B, N, N)
+        h_post = _mhc_rand(S, B, N)
+        x_post = _mhc_rand(S, B, C)
+        x_proj = _mhc_rand(S * B, n * C)
+        weight = _mhc_rand(n * n + 2 * n, n * C, dtype=torch.float32)
+        alphas = [_mhc_rand(1, dtype=torch.float32) for _ in range(3)]
+        bias = _mhc_rand(n * n + 2 * n, dtype=torch.float32)
+        cases = [
+            (lambda l: fused_mhc_kernels.fused_sinkhorn(l, 20, 1e-6, backend="cutile"), (logits,)),
+            (lambda a, h: fused_mhc_kernels.fused_h_aggregate(a, h, backend="cutile"), (x, h_pre)),
+            (
+                lambda r, o, p, y: fused_mhc_kernels.fused_h_post_bda(
+                    r, o, p, y, None, backend="cutile"
+                ),
+                (h_res, x, h_post, x_post),
+            ),
+            (
+                lambda a, w, p, q, r, b: fused_mhc_kernels.fused_proj_rms_compute_h(
+                    a, w, p, q, r, b, n, backend="cutile"
+                ),
+                (x_proj, weight, *alphas, bias),
+            ),
+        ]
+        for fn, args in cases:
+            assert_replays_bit_exact(fn, args, replays=3, what="mhc cuTile deterministic config")
+    finally:
+        tuning.set_deterministic_mode(None)
+
+
 def test_contiguous_thd_rope_and_teacher_replay():
     """Replay explicit packed positions and the packed streaming teacher LSE."""
     seeded()
