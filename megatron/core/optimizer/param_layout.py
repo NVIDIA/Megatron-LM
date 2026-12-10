@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Parameter layout dataclasses for optimizer-driven buffer layout.
 
@@ -60,6 +60,9 @@ class BufferKey:
         is_nvfp4: Whether the buffer holds NVFP4 parameters. NVFP4 and other quantized
             parameters (e.g. the MXFP8 non-expert linears of an FP4 model) share the uint8
             param_dtype but need separate buffers: NVFP4 packs two values per byte.
+        parallel_domain: Name of an extra parameter domain whose replica group is
+            registered in ``ProcessGroupCollection.parameter_replica_groups``, or None for
+            dense and expert parameters, whose buffers keep their previous keys.
     """
 
     param_dtype: torch.dtype
@@ -67,6 +70,12 @@ class BufferKey:
     is_expert_parallel: bool
     is_managed_by_layer_wise_optimizer: bool = False
     is_nvfp4: bool = False
+    parallel_domain: Optional[str] = None
+
+    @property
+    def domain(self) -> str:
+        """Replica domain of the buffer: the extra domain, else 'expert' or 'dense'."""
+        return self.parallel_domain or ('expert' if self.is_expert_parallel else 'dense')
 
 
 @dataclass
