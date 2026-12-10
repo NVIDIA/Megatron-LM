@@ -28,9 +28,7 @@ antipatterns that agents fall into a lot when writing tests.
   buffers, streams, hooks, or call order. A refactor that keeps behavior must
   not break a test.
 - Avoid mocks, patches, and spies. Prefer real modules, real process groups,
-  and real tensors. To force a schedule (e.g. a slow reduce-scatter), perturb the
-  real system, such as launching a sleep kernel on the stream, instead of
-  replacing a function. Use one only when there is no observable alternative, and
+  and real tensors. Use one only when there is no observable alternative, and
   keep it narrow.
 
 ## Keep tests DAMP, not DRY
