@@ -6,6 +6,7 @@ import inspect
 import logging
 import os
 import sys
+import threading
 import weakref
 from types import SimpleNamespace
 
@@ -206,7 +207,9 @@ def test_failed_nested_eval_recording_retries_with_a_fresh_runner(
 
 
 @pytest.mark.single_rank
-@pytest.mark.parametrize("failure_mode", ["outer-forward", "enqueue", "backward"])
+@pytest.mark.parametrize(
+    "failure_mode", ["outer-forward", "enqueue", "backward", "worker-backward"]
+)
 def test_failed_checkpoint_discards_only_its_new_graphs(
     eval_graph_manager, isolated_cuda_graph_record, monkeypatch, failure_mode
 ):
@@ -225,7 +228,7 @@ def test_failed_checkpoint_discards_only_its_new_graphs(
     metadata = x.cg_buffer_metadata
     assert metadata.input_use_count == 1
     manager.need_backward = True
-    manager.capture_eval_graphs = failure_mode == "backward"
+    manager.capture_eval_graphs = failure_mode in ("backward", "worker-backward")
     original_save = torch.autograd.function.FunctionCtx.save_for_backward
     monkeypatch.setattr(torch.autograd.function.FunctionCtx, "save_for_backward", original_save)
     # The failed runner returns a view sharing the preceding graph's input metadata.
@@ -233,9 +236,27 @@ def test_failed_checkpoint_discards_only_its_new_graphs(
 
     def outer(x):
         checkpoint(torch.neg, False, x)
-        if failure_mode == "backward":
+        if failure_mode in ("backward", "worker-backward"):
             with torch.enable_grad():
-                call_manager(x).sum().backward()
+                loss = call_manager(x).sum()
+            if failure_mode == "worker-backward":
+                # CUDA autograd runs backward on an engine worker thread without caller ContextVars.
+                worker_error = []
+
+                def run_backward():
+                    try:
+                        assert cuda_graphs_module._GRAPH_RECORDING_ROLLBACK.get() is None
+                        loss.backward()
+                    except BaseException as exc:  # pragma: no cover - surfaced below
+                        worker_error.append(exc)
+
+                worker = threading.Thread(target=run_backward)
+                worker.start()
+                worker.join()
+                if worker_error:
+                    raise worker_error[0]
+            else:
+                loss.backward()
             assert len(_CudagraphGlobalRecord.cudagraph_val_record) == 1
             assert any(entry[1] == "bwd" for entry in _CudagraphGlobalRecord.cudagraph_record)
         else:
@@ -275,6 +296,122 @@ def test_failed_checkpoint_discards_only_its_new_graphs(
     assert metadata.input_use_count == 1
     assert manager.cudagraph_runners == [first[0], retry[0]]
     assert not retry[0].get_mismatch_errors((retry_input,), {})
+
+
+@pytest.mark.single_rank
+def test_committed_forward_keeps_backward_record_across_failed_checkpoint(
+    eval_graph_manager, isolated_cuda_graph_record
+):
+    manager = eval_graph_manager
+    manager.train()
+    manager.need_backward = True
+    manager.reuse_cudagraphs = False
+    module = MegatronModule(config=None)
+
+    def call_manager(x):
+        return manager(module, (x,), {})
+
+    # A forward recorded inside a successful checkpoint commits once the checkpoint returns.
+    x = torch.ones(2, requires_grad=True)
+    with torch.no_grad():
+        committed_out = checkpoint(lambda value: torch.enable_grad()(call_manager)(value), False, x)
+    (committed_runner,) = manager.cudagraph_runners
+    assert committed_runner.status == cuda_graphs_module._GraphStatus.BWD_READY
+    assert committed_runner.fwd_graph_recorded
+    assert not committed_runner.bwd_graph_recorded
+
+    def failing_outer(value):
+        with torch.enable_grad():
+            committed_out.sum().backward()
+        raise RuntimeError("outer failed after committed backward")
+
+    with pytest.raises(RuntimeError, match="outer failed after committed backward"):
+        checkpoint(failing_outer, False, x)
+
+    assert committed_runner.status == cuda_graphs_module._GraphStatus.FWD_READY
+    assert committed_runner.bwd_graph_recorded
+    assert [entry[:2] for entry in _CudagraphGlobalRecord.cudagraph_record] == [
+        (committed_runner, "fwd"),
+        (committed_runner, "bwd"),
+    ]
+
+
+@pytest.mark.single_rank
+def test_failed_checkpoint_restores_reused_runner_status(
+    eval_graph_manager, isolated_cuda_graph_record, monkeypatch
+):
+    manager = eval_graph_manager
+    manager.train()
+    manager.need_backward = True
+    manager.reuse_cudagraphs = True
+    module = MegatronModule(config=None)
+
+    x = torch.ones(2, requires_grad=True)
+    manager(module, (x,), {}).sum().backward()
+    (runner,) = manager.cudagraph_runners
+    assert runner.status == cuda_graphs_module._GraphStatus.FWD_READY
+    assert runner.fwd_graph_recorded
+    assert runner.bwd_graph_recorded
+
+    def failing_outer(value):
+        with torch.enable_grad():
+            manager(module, (value,), {})
+        assert runner.status == cuda_graphs_module._GraphStatus.BWD_READY
+        raise RuntimeError("failed before backward")
+
+    with pytest.raises(RuntimeError, match="failed before backward"):
+        checkpoint(failing_outer, False, x)
+
+    assert runner.status == cuda_graphs_module._GraphStatus.FWD_READY
+    assert manager.cudagraph_runners == [runner]
+
+    # A succeeding checkpoint keeps BWD_READY so the caller's backward pass consumes it.
+    with torch.no_grad():
+        out = checkpoint(
+            lambda value: torch.enable_grad()(lambda v: manager(module, (v,), {}))(value), False, x
+        )
+    assert runner.status == cuda_graphs_module._GraphStatus.BWD_READY
+    out.sum().backward()
+    assert runner.status == cuda_graphs_module._GraphStatus.FWD_READY
+
+    replay_output = torch.tensor([5.0, 6.0])
+    monkeypatch.setattr(runner, "replay_graph_capture", lambda *args: replay_output)
+    monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", True)
+    with torch.no_grad():
+        assert manager(module, (x,), {}) is replay_output
+
+
+@pytest.mark.single_rank
+def test_failed_checkpoint_removes_discarded_gtp_runner_stream(
+    eval_graph_manager, isolated_cuda_graph_record, monkeypatch
+):
+    shared_stream = object()
+    monkeypatch.setattr(cuda_graphs_module, "_get_cuda_graph_stream", lambda: shared_stream)
+    monkeypatch.setattr(torch.cuda, "Event", lambda *args, **kwargs: object())
+
+    manager = eval_graph_manager
+    manager.reuse_cudagraphs = False
+    config = TransformerConfig(
+        num_layers=1, hidden_size=4, num_attention_heads=1, gtp_weight_remat_size=2
+    )
+    module = MegatronModule(config=config)
+
+    x = torch.ones(2)
+    with torch.no_grad():
+        checkpoint(lambda value: manager(module, (value,), {}), False, x)
+    (committed_runner,) = manager.cudagraph_runners
+    assert cuda_graphs_module._GTP_RUNNER_STREAMS == [shared_stream]
+
+    def failing_outer(value):
+        manager(module, (value,), {})
+        assert cuda_graphs_module._GTP_RUNNER_STREAMS == [shared_stream, shared_stream]
+        raise RuntimeError("gtp forward failed")
+
+    with pytest.raises(RuntimeError, match="gtp forward failed"):
+        checkpoint(failing_outer, False, x)
+
+    assert manager.cudagraph_runners == [committed_runner]
+    assert cuda_graphs_module._GTP_RUNNER_STREAMS == [shared_stream]
 
 
 @pytest.mark.single_rank

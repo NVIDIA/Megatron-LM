@@ -6,6 +6,7 @@ import inspect
 import logging
 import math
 import os
+import threading
 import time
 from collections import defaultdict
 from collections.abc import Iterator
@@ -110,7 +111,7 @@ except:
 _IS_GRAPH_CAPTURING = False
 _IS_GRAPH_WARMUP = False
 _IN_CHECKPOINT_FORWARD = ContextVar("in_checkpoint_forward", default=False)
-_GRAPH_RECORDING_ROLLBACK: ContextVar[ExitStack | None] = ContextVar(
+_GRAPH_RECORDING_ROLLBACK: ContextVar["_RecordingAttempt | None"] = ContextVar(
     "graph_recording_rollback", default=None
 )
 _CUDA_GRAPH_STREAM_POOL_SIZE = 3
@@ -328,6 +329,70 @@ def no_gc_during_capture(freeze: bool = False):
             gc.enable()
 
 
+class _RecordingAttempt:
+    """Provisional graph-recording scope that commits or rolls back as one unit.
+
+    Completed inner attempts transfer their rollback stack to their enclosing
+    attempt so a failing outer checkpoint can still unwind them. Autograd
+    backward nodes retain a reference to their forward's attempt because CUDA
+    backward runs on an engine worker thread that does not inherit ContextVars.
+    """
+
+    def __init__(self, parent: "_RecordingAttempt | None" = None):
+        self._parent = parent
+        self._stack = ExitStack()
+        self._lock = threading.Lock()
+        self._promoted = False
+        self._closed = False
+
+    def active_owner(self) -> "_RecordingAttempt | None":
+        """Return the active attempt currently owning this recording, or None if finalized."""
+        attempt: _RecordingAttempt | None = self
+        while attempt is not None:
+            with attempt._lock:
+                if attempt._promoted:
+                    attempt = attempt._parent
+                    continue
+                return None if attempt._closed else attempt
+        return None
+
+    def callback(self, func, *args, **kwargs) -> bool:
+        """Register a rollback callback on the active owner; return False if finalized."""
+        while True:
+            owner = self.active_owner()
+            if owner is None:
+                return False
+            with owner._lock:
+                if owner._promoted:
+                    continue
+                if owner._closed:
+                    return False
+                owner._stack.callback(func, *args, **kwargs)
+                return True
+
+    def commit(self) -> None:
+        """Promote callbacks into the parent attempt, or finalize them as durable."""
+        with self._lock:
+            if self._closed or self._promoted:
+                return
+            parent = self._parent
+            completed = self._stack.pop_all()
+            if parent is None:
+                self._closed = True
+                return
+            self._promoted = True
+        parent.callback(completed.close)
+
+    def rollback(self) -> None:
+        """Unwind all callbacks registered on this attempt."""
+        with self._lock:
+            if self._closed or self._promoted:
+                return
+            self._closed = True
+            pending = self._stack.pop_all()
+        pending.close()
+
+
 def _remove_by_identity(items: list[Any], item: Any) -> None:
     """Remove one item by object identity if it is still present."""
     for idx in range(len(items) - 1, -1, -1):
@@ -336,9 +401,10 @@ def _remove_by_identity(items: list[Any], item: Any) -> None:
             return
 
 
-def _append_with_rollback(items: list[Any], item: Any) -> None:
+def _append_with_rollback(
+    items: list[Any], item: Any, rollback: _RecordingAttempt | None = None
+) -> None:
     """Append an item, registering its rollback removal before publishing it."""
-    rollback = _GRAPH_RECORDING_ROLLBACK.get()
     if rollback is not None:
         rollback.callback(_remove_by_identity, items, item)
     items.append(item)
@@ -362,17 +428,18 @@ def checkpoint_graph_recording() -> Iterator[None]:
 @contextmanager
 def _graph_recording_attempt() -> Iterator[None]:
     """Keep an inner recording provisional until its caller returns successfully."""
-    parent = _GRAPH_RECORDING_ROLLBACK.get()
-    with ExitStack() as rollback:
-        token = _GRAPH_RECORDING_ROLLBACK.set(rollback)
-        try:
-            yield
-        finally:
-            _GRAPH_RECORDING_ROLLBACK.reset(token)
-        # The enclosed forward succeeded. Its caller can still fail before returning.
-        completed = rollback.pop_all()
-        if parent is not None:
-            parent.callback(completed.close)
+    attempt = _RecordingAttempt(_GRAPH_RECORDING_ROLLBACK.get())
+    token = _GRAPH_RECORDING_ROLLBACK.set(attempt)
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        _GRAPH_RECORDING_ROLLBACK.reset(token)
+        if succeeded:
+            attempt.commit()
+        else:
+            attempt.rollback()
 
 
 def is_graph_capturing():
@@ -773,15 +840,14 @@ class _CudagraphGlobalRecord:
         rollback = _GRAPH_RECORDING_ROLLBACK.get()
         if rollback is not None:
             rollback.callback(setattr, runner, "fwd_graph_recorded", False)
-        _append_with_rollback(cls.cudagraph_record, (runner, "fwd", args, kwargs, out))
+        _append_with_rollback(cls.cudagraph_record, (runner, "fwd", args, kwargs, out), rollback)
 
     @classmethod
-    def record_bwd_graph(cls, runner):
+    def record_bwd_graph(cls, runner, rollback: _RecordingAttempt | None = None):
         """Record a bwd graph to 'cudagraph_record"""
-        rollback = _GRAPH_RECORDING_ROLLBACK.get()
         if rollback is not None:
             rollback.callback(setattr, runner, "bwd_graph_recorded", False)
-        _append_with_rollback(cls.cudagraph_record, (runner, "bwd"))
+        _append_with_rollback(cls.cudagraph_record, (runner, "bwd"), rollback)
 
     @classmethod
     def record_val_graph(cls, runner, args, kwargs):
@@ -789,7 +855,9 @@ class _CudagraphGlobalRecord:
         rollback = _GRAPH_RECORDING_ROLLBACK.get()
         if rollback is not None:
             rollback.callback(setattr, runner, "fwd_graph_recorded", False)
-        _append_with_rollback(cls.cudagraph_val_record, (runner, "fwd", args, kwargs, None))
+        _append_with_rollback(
+            cls.cudagraph_val_record, (runner, "fwd", args, kwargs, None), rollback
+        )
 
     @classmethod
     def create_cudagraphs(cls):
@@ -1121,6 +1189,7 @@ class _CudagraphRecordNode(torch.autograd.Function):
         ), "Tried calling the fwd cudagraph when the bwd cudagraph was expected to be called next!"
 
         ctx.runner = runner
+        ctx.recording_attempt = _GRAPH_RECORDING_ROLLBACK.get()
         return inputs
 
     @staticmethod
@@ -1134,7 +1203,7 @@ class _CudagraphRecordNode(torch.autograd.Function):
         ), "Tried calling the bwd cudagraph when the fwd cudagraph was expected to be called next!"
         runner.status = _GraphStatus.FWD_READY
         if not runner.bwd_graph_recorded:
-            _CudagraphGlobalRecord.record_bwd_graph(runner)
+            _CudagraphGlobalRecord.record_bwd_graph(runner, rollback=ctx.recording_attempt)
             runner.bwd_graph_recorded = True
 
         return None, grads
@@ -2345,6 +2414,16 @@ class CudaGraphManager(torch.nn.Module):
                 # Only hooks from Mcore DDP, which take no args, should be called at this point.
                 hook(module)
 
+    def _append_runner(self, runner: _CudaGraphRunner, training: bool | None) -> None:
+        """Append a runner to this manager, tying GTP stream cleanup to provisional rollback."""
+        if training is not None:
+            rollback = _GRAPH_RECORDING_ROLLBACK.get()
+            if rollback is not None and getattr(runner, "gtp_remat", False):
+                rollback.callback(_remove_by_identity, _GTP_RUNNER_STREAMS, runner.stream)
+            _append_with_rollback(self.cudagraph_runners, runner, rollback)
+        else:
+            self.cudagraph_runners.append(runner)
+
     def get_cudagraph_runner(
         self, megatron_module, args, kwargs, reuse_cudagraphs, cache_key=None, training=None
     ):
@@ -2402,10 +2481,7 @@ class CudaGraphManager(torch.nn.Module):
                         runner.training = False
                     if self._num_warmup_steps is not None:
                         runner.num_warmup_steps = self._num_warmup_steps
-                    if training is not None:
-                        _append_with_rollback(self.cudagraph_runners, runner)
-                    else:
-                        self.cudagraph_runners.append(runner)
+                    self._append_runner(runner, training)
                     if cache_key is not None:
                         self.custom_cudagraphs_lookup_table[cache_key] = runner
         else:
@@ -2425,10 +2501,7 @@ class CudaGraphManager(torch.nn.Module):
                     self.func,
                     self.need_backward,
                 )
-                if training is not None:
-                    _append_with_rollback(self.cudagraph_runners, runner)
-                else:
-                    self.cudagraph_runners.append(runner)
+                self._append_runner(runner, training)
 
         if runner.mempool is None:
             runner.mempool = CudaGraphManager.global_mempool
@@ -2584,9 +2657,19 @@ class CudaGraphManager(torch.nn.Module):
         self.is_first_microbatch = False
         # If forward only, next replay should be a forward pass as well
         if is_inference_mode or not torch.is_grad_enabled() or not runner.fwd_graph_recorded:
-            runner.status = _GraphStatus.FWD_READY
+            next_status = _GraphStatus.FWD_READY
         else:
-            runner.status = _GraphStatus.BWD_READY
+            next_status = _GraphStatus.BWD_READY
+        if (
+            not _CudagraphGlobalRecord.cudagraph_created
+            and not is_inference_mode
+            and not self._inline_capture
+            and runner.status != next_status
+        ):
+            rollback = _GRAPH_RECORDING_ROLLBACK.get()
+            if rollback is not None:
+                rollback.callback(setattr, runner, "status", runner.status)
+        runner.status = next_status
 
         return out
 
