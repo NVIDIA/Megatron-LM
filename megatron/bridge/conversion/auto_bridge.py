@@ -1151,6 +1151,11 @@ class AutoBridge(Generic[MegatronModelT]):
         and weights to a directory that can be loaded with HuggingFace's
         from_pretrained methods.
 
+        With ``preserve_parameter_dtype=True``, converted tensors retain their dtypes
+        without source-format requantization, and the saved config describes floating
+        weights. Fold weight quantizers before calling this method for fake-quantized
+        evaluation; packed deployment uses ``save_hf_pretrained_modelopt()``.
+
         If the original model was loaded with trust_remote_code=True, any custom
         modeling files (e.g., modeling_*.py, configuration_*.py) will be preserved
         to ensure the saved model can be loaded properly.

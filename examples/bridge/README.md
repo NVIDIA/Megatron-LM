@@ -129,26 +129,6 @@ the older model-provider classes and APIs are not included.
 This port does not provide Bridge recipes, data pipelines,
 PEFT training, or a unified end-to-end training entrypoint.
 
-## Fake-quantized evaluation exports
-
-After folding ModelOpt weight quantizers, use `preserve_parameter_dtype=True` to
-write each live tensor without re-encoding it to the source checkpoint's
-quantized format. For DeepSeek-V4 this retains folded BF16 IQ2 values, FP32
-hyper-connection parameters, and integer routing tensors:
-
-```python
-import modelopt.torch.quantization as mtq
-
-for model in models:
-    mtq.fold_weight(model)
-bridge.save_hf_pretrained(models, "./fake_quant_hf", preserve_parameter_dtype=True)
-```
-
-`save_hf_weights()` accepts the same option. It cannot be combined with the global
-`weight_dtype` override. Enabled activation/KV-cache quantizers retain their
-existing sidecar export behavior. This produces floating-point evaluation weights;
-packed deployment continues to use `save_hf_pretrained_modelopt()`.
-
 ## Tests
 
 The migrated Bridge unit tests live under `tests/unit_tests/bridge`,
