@@ -18,7 +18,6 @@ def supports_flashinfer_nemotron(config):
         and config.fp8_recipe == "mxfp8"
         and config.fp8_param
         and config.bf16
-        and config.tensor_model_parallel_size == 1
         and config.expert_tensor_parallel_size == 1
         and config.expert_model_parallel_size == 4
         and config.inference_moe_token_dispatcher_type == 'nvls'

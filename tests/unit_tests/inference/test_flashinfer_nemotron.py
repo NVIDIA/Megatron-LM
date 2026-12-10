@@ -52,6 +52,10 @@ def test_nemotron_dispatch_requires_refit(monkeypatch):
         assert not supports_flashinfer_nemotron(config)
     api.refit_nemotron_mxfp8_weights = lambda: None
     assert supports_flashinfer_nemotron(config)
+    config.tensor_model_parallel_size = 2
+    assert supports_flashinfer_nemotron(config)
+    config.expert_tensor_parallel_size = 2
+    assert not supports_flashinfer_nemotron(config)
 
 
 @pytest.mark.skipif(
