@@ -22,7 +22,8 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache, reduce, wraps
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, packages_distributions, version
+from importlib.util import find_spec
 from types import TracebackType
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Type, TypeVar, Union
 
@@ -48,6 +49,7 @@ from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, set_checkpoint_parameter_id
 
 try:
+    from packaging.version import InvalidVersion
     from packaging.version import Version as PkgVersion
 
     HAVE_PACKAGING = True
@@ -72,7 +74,8 @@ except Exception:
     # This is a WAR for building docs, where torch is not actually imported
     _torch_version = PkgVersion("0.0.0") if HAVE_PACKAGING else "0.0.0"
 _te_version = None
-_fa_version = None
+# One cached FlashAttention version per family (see get_fa_version); None if unreadable.
+_fa_versions: Dict[int, Optional["PkgVersion"]] = {}
 _flashinfer_version = None
 _mamba_ssm_version = None
 _causal_conv1d_version = None
@@ -357,36 +360,141 @@ def is_torch_min_version(version, check_equality=True):
     return get_torch_version() > PkgVersion(version)
 
 
-def get_fa_version():
-    """Get Flash attention version from __version__; if not available use pip's. Use caching."""
-    if not HAVE_PACKAGING:
-        raise ImportError(
-            "packaging is not installed. Please install it with `pip install packaging`."
-        )
+# The import packages Megatron loads FlashAttention 3 from, in the order it tries them, and the
+# distribution names the FlashAttention 3 builds have shipped under.
+_FA3_MODULES = ("flash_attn_3", "flashattn_hopper")
+_FA3_DISTRIBUTIONS = ("flash-attn-3", "flashattn-hopper")
 
-    def get_fa_version_str():
-        import flash_attn as fa
 
+def _check_fa_family(family):
+    if family not in (2, 3, 4):
+        raise ValueError(f"FlashAttention family must be 2, 3 or 4, not {family!r}.")
+
+
+def _fa_majors(family):
+    """The major versions a family's package reports: flash-attn is FA1 and FA2."""
+    return (1, 2) if family == 2 else (family,)
+
+
+def _distribution_version(name):
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return None
+
+
+def _module_present(name):
+    try:
+        return find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _read_fa_version_str(family):
+    if family == 2:
+        try:
+            import flash_attn as fa
+        except ImportError:
+            return None
         if hasattr(fa, "__version__"):
             return str(fa.__version__)
-        else:
-            return version("flash-attn")
+        # An FA4-only install imports flash_attn as a namespace for flash_attn.cute, with no
+        # flash-attn distribution.
+        return _distribution_version("flash-attn")
+    if family == 3:
+        modules = [module for module in _FA3_MODULES if _module_present(module)]
+        if not modules:
+            return None
+        # A build's import package need not match its distribution name, so try the
+        # distributions that own these packages first, then the known FA3 distribution names.
+        owners = packages_distributions()
+        candidates = [dist for module in modules for dist in owners.get(module, ())]
+        for dist in dict.fromkeys(candidates + list(_FA3_DISTRIBUTIONS)):
+            if (version_str := _distribution_version(dist)) is not None:
+                return version_str
+        return None
+    return _distribution_version("flash-attn-4")
 
-    global _fa_version
-    if _fa_version is None:
-        _fa_version = PkgVersion(get_fa_version_str())
-    return _fa_version
 
+def get_fa_version(*, family=2):
+    """Get the installed version of one FlashAttention family, or None. Use caching.
 
-def is_fa_min_version(version, check_equality=True):
-    """Check if minimum version of `flash-attn` is installed."""
+    The FlashAttention generations are separate packages, each with its own version:
+
+    ======  ==================================  =================================
+    family  distribution                        import path
+    ======  ==================================  =================================
+    2       flash-attn (FA1 and FA2)            flash_attn
+    3       flash-attn-3, flashattn-hopper      flash_attn_3, flashattn_hopper
+    4       flash-attn-4                        flash_attn.cute
+    ======  ==================================  =================================
+
+    FA4 installs into the flash_attn namespace, but flash_attn.__version__ is FA2's version and
+    flash_attn.cute.__version__ is not FA4's, so family 4 reads the flash-attn-4 distribution.
+    Family 2 reads flash_attn.__version__, else the flash-attn distribution. Family 3 reads the
+    distribution of the FA3 build Megatron imports.
+
+    Args:
+        family: The FlashAttention generation, 2, 3 or 4. Keyword-only.
+
+    Returns:
+        The family's version, or None if that family is not installed or its version cannot be
+        read (or is not one of the family's major versions).
+
+    Raises:
+        ValueError: If family is not 2, 3 or 4.
+    """
     if not HAVE_PACKAGING:
         raise ImportError(
             "packaging is not installed. Please install it with `pip install packaging`."
         )
+    _check_fa_family(family)
+    if family not in _fa_versions:
+        fa_version = None
+        if (version_str := _read_fa_version_str(family)) is not None:
+            try:
+                fa_version = PkgVersion(version_str)
+            except InvalidVersion:
+                fa_version = None
+            if fa_version is not None and fa_version.major not in _fa_majors(family):
+                fa_version = None
+        _fa_versions[family] = fa_version
+    return _fa_versions[family]
+
+
+def is_fa_min_version(version, check_equality=True, *, family=2):
+    """Check if a minimum version of one FlashAttention family is installed.
+
+    Args:
+        version: The minimum version, such as "2.7.3" or "4.0.0b20". Its major version must
+            belong to family.
+        check_equality: Whether the minimum version itself passes.
+        family: The FlashAttention generation, 2 (flash-attn, the default), 3 or 4. Keyword-only.
+            See get_fa_version for the package each family reads.
+
+    Returns:
+        False if the family is not installed or its version cannot be read.
+
+    Raises:
+        ValueError: If family is not 2, 3 or 4, or version is not a version of that family.
+    """
+    if not HAVE_PACKAGING:
+        raise ImportError(
+            "packaging is not installed. Please install it with `pip install packaging`."
+        )
+    _check_fa_family(family)
+    min_version = PkgVersion(version)
+    if min_version.major not in _fa_majors(family):
+        raise ValueError(
+            f"{version} is not a FlashAttention {family} version. The FlashAttention families are "
+            "separate packages, so pass the family this version belongs to."
+        )
+    fa_version = get_fa_version(family=family)
+    if fa_version is None:
+        return False
     if check_equality:
-        return get_fa_version() >= PkgVersion(version)
-    return get_fa_version() > PkgVersion(version)
+        return fa_version >= min_version
+    return fa_version > min_version
 
 
 def get_mamba_version():
@@ -1153,8 +1261,7 @@ def make_tp_sharded_tensor_for_checkpoint(
             # over FP8 bytes). Dequantize to real BF16 so the checkpoint stores portable
             # high-precision values, not raw FP8 bytes mislabeled as BF16. Offsets above were
             # already read from the FP8 param's GTP attrs; shape is preserved by dequantize.
-            # (dequantize_gtp_native_fp8 restores the base FP8 class for the dequantize call —
-            # TE's tex.dequantize does not recognize the dynamic GTP_<Fp8Tensor> subclass.)
+            # dequantize_gtp_native_fp8 also handles older TE releases that reject subclasses.
             if is_float8tensor(tensor):
                 fp8_param = tensor
                 tensor = dequantize_gtp_native_fp8(tensor)
@@ -2676,6 +2783,7 @@ def _get_batch_on_this_cp_rank_per_sequence_balancing(
     METADATA_KEYS = (
         'cu_seqlens',
         'cu_seqlens_padded',
+        'packed_seqlen_stats',
         'dataset_id',
         'max_seqlen',
         'local_cp_size',
@@ -2912,12 +3020,12 @@ def _nvtx_range_get_func_path():
     Returns:
         str: Module path and function name joined by a dot
     """
-    # Get the caller's caller frame (go back 2 frames)
+    # Get the caller's caller frame (go back 2 frames). The frame itself holds both names:
+    # inspect.getframeinfo and inspect.getmodule would scan the code's line table and stat
+    # the source file on every call, which a forward pass makes hundreds of times.
     frame = inspect.currentframe().f_back.f_back
-    caller_func = inspect.getframeinfo(frame).function
-    module = inspect.getmodule(frame)
 
-    return f"{module.__name__}.{caller_func}"
+    return f"{frame.f_globals['__name__']}.{frame.f_code.co_name}"
 
 
 def nvtx_range_push(msg=None, suffix=None) -> None:

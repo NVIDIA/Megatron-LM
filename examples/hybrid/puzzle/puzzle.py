@@ -210,6 +210,7 @@ def main() -> None:
     )
     from megatron.training.arguments import parse_and_validate_args
     from megatron.training.global_vars import set_run_config
+    from megatron.training.losses import build_loss_func
     from pretrain_hybrid import forward_step, train_valid_test_datasets_provider
 
     set_startup_timestamps(program_start=program_start, main_entry=time.time())
@@ -225,7 +226,7 @@ def main() -> None:
         full_config,
         train_valid_test_datasets_provider,
         ModelType.encoder_or_decoder,
-        forward_step,
+        partial(forward_step, loss_func=build_loss_func(full_config)),
         store=store,
     )
 

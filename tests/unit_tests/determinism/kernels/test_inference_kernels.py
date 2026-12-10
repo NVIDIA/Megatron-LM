@@ -31,13 +31,64 @@ try:
 except ImportError:
     HAVE_TRITON = False
 
-pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and HAVE_TRITON), reason="needs a GPU and Triton"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not (torch.cuda.is_available() and HAVE_TRITON), reason="needs a GPU and Triton"
+    ),
+    pytest.mark.single_rank,
+]
 
 
 def _dev_scalar(value, dtype=torch.int32):
     return torch.tensor([value], dtype=dtype, device="cuda")
+
+
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+def test_expert_weight_build_protects_source_storage(precision, monkeypatch):
+    """Record source allocations before the builder can rebind their storage."""
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+    from megatron.core.inference.utils import InferenceMode
+    from megatron.core.transformer.moe.experts import InferenceGroupedMLP
+
+    weight = torch.ones(32, 32, device="cuda", dtype=torch.bfloat16)
+    if precision == "mxfp8":
+        weight = MXFP8Tensor.from_bf16(weight, backend="triton")
+    sources = (weight.data, weight.scale) if precision == "mxfp8" else (weight,)
+    recorded = []
+    record_stream = torch.Tensor.record_stream
+
+    def record(tensor, stream):
+        recorded.append((tensor.data_ptr(), stream))
+        record_stream(tensor, stream)
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", record)
+    side = torch.cuda.Stream()
+
+    def build():
+        assert recorded == [(tensor.data_ptr(), side) for tensor in sources]
+
+    experts = SimpleNamespace(
+        _concatenated_weights_built=False,
+        _EXPERT_WEIGHT_GROUPS=(("linear_fc1", "_fc1_weight"),),
+        num_local_experts=1,
+        linear_fc1=SimpleNamespace(weight0=weight),
+        _unwrap_mxfp8_weight=InferenceGroupedMLP._unwrap_mxfp8_weight,
+        _build_flashinfer_clamp_limit=lambda device: None,
+        _build_concatenated_mxfp8_weights=build,
+        _build_concatenated_weights=build,
+        _nvfp4_recipe=None,
+    )
+    monkeypatch.setattr(
+        InferenceGroupedMLP, "_expert_weights_use_mxfp8", lambda _: precision == "mxfp8"
+    )
+    with pytest.raises(RuntimeError, match="requires InferenceMode"):
+        InferenceGroupedMLP.build_inference_weights(experts)
+    side.wait_stream(torch.cuda.current_stream())
+    with InferenceMode.active(), torch.cuda.stream(side):
+        InferenceGroupedMLP.build_inference_weights(experts)
+        InferenceGroupedMLP.build_inference_weights(experts)
+    torch.cuda.current_stream().wait_stream(side)
+    assert len(recorded) == len(sources)
 
 
 @pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
@@ -141,9 +192,15 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
     assert error_l2 <= relative_l2
     assert_replays_bit_exact(run, (x,), backward=False, what=f"clamped_relu2_{precision}")
 
+    # Exercise the shortcut stream fork/join inside the existing graph replay test.
+    side = torch.cuda.Stream()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = run(x)
+        main = torch.cuda.current_stream()
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            captured = run(x)
+        main.wait_stream(side)
 
     def replay():
         graph.replay()
@@ -1064,6 +1121,64 @@ def test_mxfp8_swiglu_moe_replays():
 
 
 @pytest.mark.launch_on_gb200
+def test_mxfp8_topk2_moe_eager_matches_cuda_graph():
+    from megatron.core.inference.moe.fused_moe import (
+        HAVE_SCALED_GMM,
+        ActivationType,
+        mcore_fused_moe,
+    )
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+
+    if not HAVE_SCALED_GMM or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("MXFP8 scaled_grouped_mm requires PyTorch 2.10+ and Blackwell")
+
+    seeded()
+    capacity, live_tokens, hidden, experts = 128, 11, 128, 2
+
+    def weight():
+        quantized = [
+            MXFP8Tensor.from_bf16(
+                0.02 * torch.randn(hidden, hidden, device="cuda", dtype=torch.bfloat16),
+                backend="triton",
+            )
+            for _ in range(experts)
+        ]
+        return MXFP8Tensor(
+            data=torch.stack([item.data for item in quantized]).contiguous(),
+            scale=torch.stack([item.scale for item in quantized]).contiguous(),
+            dtype=torch.bfloat16,
+            backend="triton",
+        )
+
+    fc1, fc2 = weight(), weight()
+    hidden_states = torch.randn(capacity, hidden, device="cuda", dtype=torch.bfloat16)
+    probs = torch.softmax(torch.randn(capacity, experts, device="cuda"), dim=-1)
+    routes = torch.arange(experts, device="cuda").expand(capacity, -1).contiguous()
+    valid = _dev_scalar(live_tokens)
+
+    def run():
+        return mcore_fused_moe(
+            hidden_states, probs, fc1, fc2, ActivationType.SQUARED_RELU, experts, 0, valid, routes
+        )
+
+    eager = run()[:live_tokens].clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    graph.replay()
+    torch.cuda.synchronize()
+    replay = captured[:live_tokens].clone()
+    torch.testing.assert_close(replay, eager, rtol=0, atol=5.0e-3)
+
+    hidden_states.copy_(torch.randn_like(hidden_states))
+    eager = run()[:live_tokens].clone()
+    graph.replay()
+    torch.cuda.synchronize()
+    replay = captured[:live_tokens].clone()
+    torch.testing.assert_close(replay, eager, rtol=0, atol=5.0e-3)
+
+
+@pytest.mark.launch_on_gb200
 def test_torch_mxfp8_moe_is_batch_invariant():
     """A routed token must be bitwise stable as its expert loads change."""
     from megatron.core.inference.moe.fused_moe import (
@@ -1401,3 +1516,103 @@ def test_vllm_tiled_sum_matches_original_bits(topk, hidden, apply_weights):
             backward=False,
             what=f"ordinary tiled MoE sum topk={topk} hidden={hidden}",
         )
+
+
+# --- DSA-over-GQA inference ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "query_lengths,kv_lengths,num_decode",
+    [
+        ([1, 1, 1, 1], [700, 4096, 33, 1], 4),
+        ([300, 45], [300, 900], 0),
+        ([1, 1, 300], [2600, 9, 900], 2),
+    ],
+    ids=["decode", "prefill", "mixed"],
+)
+def test_dsa_gqa_deterministic_rows_replay(query_lengths, kv_lengths, num_decode, monkeypatch):
+    """Deterministic DSA inference selects every row's keys, decode rows included, with
+    FlashInfer's deterministic ragged top-k over Triton scores instead of GVR2 top-k.
+
+    The layer's backend dispatch (``dsa_inference_attention``) routes ``dsa_backend="triton"``
+    here. The indexer keys take four distinct values, so most scores tie at the top-k cutoff.
+    Eager calls and CUDA-graph replays at the static context bound, with the score buffer split
+    into windows, must be bit-exact.
+    """
+    from megatron.core.inference.contexts.attention_context.dsa_metadata import DSAMetadata
+    from megatron.core.transformer.experimental_attention_variant import dsa_gqa_inference
+    from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+        dsa_inference_attention,
+    )
+    from megatron.core.tuning import policy as tuning_policy
+
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
+    seeded()
+    heads, groups, head_dim, index_dim, topk = 16, 2, 128, 128, 512
+    page_size, bound = 256, 4096
+    # About 100 score rows per window at the graph bound, so prefill windows split requests.
+    monkeypatch.setattr(dsa_gqa_inference, "SCORE_BUFFER_BYTES", 100 * bound * 4)
+    requests, tokens = len(query_lengths) + 1, sum(query_lengths) + 3
+    max_pages = bound // page_size
+    num_pages = requests * max_pages
+    table = torch.randperm(num_pages, device="cuda").view(requests, max_pages).to(torch.int32)
+    keys = torch.randn(num_pages, page_size, groups, head_dim, device="cuda", dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    distinct = torch.randn(4, index_dim, device="cuda", dtype=torch.bfloat16)
+    index_keys = distinct[torch.randint(0, 4, (num_pages, page_size), device="cuda")]
+    query = torch.randn(tokens, heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    index_query = torch.randn(tokens, 1, 1, index_dim, device="cuda", dtype=torch.bfloat16)
+
+    metadata = DSAMetadata(max_requests=requests, max_tokens=tokens)
+    metadata.update(
+        query_lengths,
+        kv_lengths,
+        num_decode_requests=num_decode,
+        padded_tokens=tokens,
+        padded_requests=requests,
+        decode_only=num_decode == len(query_lengths),
+    )
+    metadata.transfer(table, non_blocking=False)
+    graphed = [False]
+    context = SimpleNamespace(
+        dsa_backend="triton",
+        num_speculative_tokens=0,
+        dsa_metadata=metadata,
+        max_sequence_length=bound,
+        using_cuda_graph_this_step=lambda: graphed[0],
+    )
+
+    dynamic_sparse_attention = dsa_inference_attention(context.dsa_backend)
+    assert dynamic_sparse_attention is dsa_gqa_inference.dynamic_sparse_attention
+
+    def attend():
+        return dynamic_sparse_attention(
+            query=query,
+            key_cache=keys,
+            value_cache=values,
+            index_query=index_query,
+            index_key_cache=index_keys,
+            inference_context=context,
+            index_topk=topk,
+            softmax_scale=head_dim**-0.5,
+        )
+
+    assert_replays_bit_exact(attend, (), backward=False, contention=True, what="DSA rows eager")
+
+    graphed[0] = True
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        attend()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = attend()
+
+    def replay():
+        graph.replay()
+        return captured
+
+    assert_replays_bit_exact(replay, (), backward=False, what="DSA rows graph")
+    # Native decode's FlashInfer scratch is never allocated.
+    assert metadata.topk_workspace is None
