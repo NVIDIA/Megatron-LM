@@ -808,7 +808,8 @@ class HybridStack(MegatronModule):
                     if mhc_manager is not None:
                         mhc_manager.is_last_layer_in_recompute_block = mhc_block_ends[layer_idx]
 
-                    if isinstance(layer, ShortcutMoEBlock):
+                    is_shortcut = isinstance(layer, ShortcutMoEBlock)
+                    if is_shortcut:
                         if layer.moe_local_idx is None:
                             raise RuntimeError(
                                 "A registered ShortcutMoEBlock is missing its MoE physical index."
@@ -823,7 +824,6 @@ class HybridStack(MegatronModule):
                             quant_context_factory=get_inner_quant_context,
                             residual_stream_recompute_plan=residual_stream_recompute_plan,
                         )
-                        inner_quant_context = nullcontext()
                     else:
                         if cp_layout_state is not None:
                             hidden_states, layer_packed_seq_params = cp_layout_state.prepare_layer(
@@ -834,10 +834,6 @@ class HybridStack(MegatronModule):
                             layer_padding_mask = cp_layout_state.get_layer_padding_mask(
                                 physical_layer_idx, padding_mask, padding_mask_by_layout
                             )
-                        # Layers have 1-indexed layer numbers attribute.
-                        inner_quant_context = get_inner_quant_context(
-                            layer_config, layer.layer_number - 1
-                        )
                     layer_cp_metadata = (
                         packed_sequence_cp_metadata
                         if type(layer_config) is layer_utils.MambaLayerConfig
@@ -860,16 +856,17 @@ class HybridStack(MegatronModule):
                         residual_stream_recompute_context=residual_stream_recompute_context,
                         mhc_recompute_manager=mhc_manager,
                     )
-                    residual_accumulator = hidden_states
-                    with inner_quant_context:
-                        hidden_states, aux_outputs = layer_utils.call_hybrid_layer(
-                            layer, hidden_states, layer_inputs
-                        )
-                        assert (
-                            aux_outputs.bias is None
-                        ), "HybridStack requires complete residual layers"
-
-                    if not isinstance(layer, ShortcutMoEBlock):
+                    if is_shortcut:
+                        hidden_states = layer(hidden_states, aux_inputs=layer_inputs)
+                    else:
+                        residual_accumulator = hidden_states
+                        with get_inner_quant_context(layer_config, layer.layer_number - 1):
+                            hidden_states, aux_outputs = layer_utils.call_hybrid_layer(
+                                layer, hidden_states, layer_inputs
+                            )
+                            assert (
+                                aux_outputs.bias is None
+                            ), "HybridStack requires complete residual layers"
                         observe_layer_residuals(layer, residual_accumulator, hidden_states)
                         if cp_layout_state is not None:
                             hidden_states = cp_layout_state.finalize_layer(

@@ -48,6 +48,7 @@ from megatron.core.transformer.hyper_connection_transformer_layer import (
     HyperConnectionTransformerLayer,
 )
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import (
     MegatronModule,
     convert_module_to_dtype_except_fp32_marked,
@@ -345,10 +346,12 @@ class TestMHCTEGraphs:
             if input_name == "padding_mask"
             else object()
         )
+        inputs = {input_name: unsupported}
+        if isinstance(layer, HyperConnectionHybridLayer) and method == "_te_cuda_graph_replay":
+            inputs = {"aux_inputs": AuxInputs(**inputs)}
         with pytest.raises(NotImplementedError, match=input_name):
             getattr(layer, method)(
-                hidden_states=torch.ones(8, 2, 256, device="cuda", dtype=torch.bfloat16),
-                **{input_name: unsupported},
+                hidden_states=torch.ones(8, 2, 256, device="cuda", dtype=torch.bfloat16), **inputs
             )
 
     @pytest.mark.parametrize(
@@ -778,7 +781,7 @@ def test_mhc_te_graphs_keep_custom_transformer_layers_eager(graphs):
             device="cuda",
             requires_grad=True,
         )
-        output, context = wrapper(hidden, attention_mask=None)
+        output, context = wrapper(hidden, AuxInputs())
         assert inner.forward_calls == 1
         assert context is None
         assert output.shape == hidden.shape

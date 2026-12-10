@@ -10,7 +10,7 @@ import torch
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid import shortcut_block as shortcut_module
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
-from megatron.core.transformer.layer_interface import LayerAuxOutputs
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
 from tests.unit_tests.models.test_shortcut_block import (
     _FakeCompute,
     _FakeMoE,
@@ -64,13 +64,9 @@ def test_overlap_rejects_unsupported_execution_before_dispatch(monkeypatch, fail
     with torch.inference_mode(), InferenceMode.active(), pytest.raises(RuntimeError, match=message):
         block(
             hidden_states=torch.ones(4, 1, 8),
-            attention_mask=None,
-            inference_context=context,
-            rotary_pos_emb=None,
-            sequence_len_offset=None,
-            packed_seq_params=None,
-            padding_mask=None,
-            quant_context_factory=lambda *args: nullcontext(),
+            aux_inputs=AuxInputs(
+                inference_context=context, quant_context_factory=lambda *args: nullcontext()
+            ),
         )
     assert not calls
 
@@ -129,16 +125,12 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     )
 
     class Compute(_FakeCompute):
-        def forward(self, hidden_states, **kwargs):
+        def layer_interface(self, hidden_states, aux_inputs):
             projected = hidden_states + 1
             cache.add_(projected * live_rows.view(rows, 1, 1))
             updates.add_(live_rows)
             output = projected * 2 + hidden_states
-            return output if predecessor == "gdp" else (output, None)
-
-        def layer_interface(self, hidden_states, aux_inputs):
-            output = self(hidden_states, inference_context=aux_inputs.inference_context)
-            return (output if predecessor == "gdp" else output[0]), LayerAuxOutputs()
+            return output, LayerAuxOutputs()
 
     class Dispatcher:
         routing_map = torch.ones(1, device="cuda")
@@ -187,13 +179,11 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     block.moe_layer.mlp.routed_experts_compute = lambda hidden, probs: (hidden + probs * 5, None)
     kwargs = dict(
         hidden_states=hidden,
-        attention_mask=None,
-        inference_context=context,
-        rotary_pos_emb=None,
-        sequence_len_offset=None,
-        packed_seq_params=None,
-        padding_mask=padding,
-        quant_context_factory=lambda *args: nullcontext(),
+        aux_inputs=AuxInputs(
+            inference_context=context,
+            padding_mask=padding,
+            quant_context_factory=lambda *args: nullcontext(),
+        ),
     )
     capture_stream = torch.cuda.Stream()
     capture_stream.wait_stream(torch.cuda.current_stream())
@@ -249,8 +239,8 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
         pass
 
     class Compute(_FakeCompute):
-        def forward(self, hidden_states, **kwargs):
-            return record("mixer", hidden_states + 1)
+        def layer_interface(self, hidden_states, aux_inputs):
+            return record("mixer", hidden_states + 1), LayerAuxOutputs()
 
     monkeypatch.setattr(shortcut_module, "MambaLayer", Compute)
     monkeypatch.setattr(shortcut_module, "NVLSAllGatherVDispatcher", Dispatcher)
@@ -297,13 +287,9 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
     with torch.inference_mode(), InferenceMode.active(), torch.cuda.stream(main):
         block(
             hidden_states=torch.ones(4, 1, config.hidden_size, device="cuda"),
-            attention_mask=None,
-            inference_context=context,
-            rotary_pos_emb=None,
-            sequence_len_offset=None,
-            packed_seq_params=None,
-            padding_mask=None,
-            quant_context_factory=lambda *args: nullcontext(),
+            aux_inputs=AuxInputs(
+                inference_context=context, quant_context_factory=lambda *args: nullcontext()
+            ),
         )
     torch.cuda.synchronize()
     for name in ("router", "dispatch", "mixer", "shared", "combine"):

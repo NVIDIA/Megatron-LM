@@ -266,6 +266,10 @@ def test_shortcut_owns_cp_layout_transitions(monkeypatch, residual_replay):
     def attn_forward(hidden_states, aux_inputs, **kwargs):
         observed["attn_packed"] = aux_inputs.packed_seq_params
         observed["cp_metadata"] = aux_inputs.packed_sequence_cp_metadata
+        assert aux_inputs.quant_context_factory is None
+        assert aux_inputs.cp_layout_state is None
+        assert aux_inputs.residual_stream_recompute_plan == ()
+        assert aux_inputs.attention_mask is attention_mask
         assert aux_inputs.residual_stream_recompute_context is attn_context
         return (hidden_states,)
 
@@ -315,9 +319,11 @@ def test_shortcut_owns_cp_layout_transitions(monkeypatch, residual_replay):
 
     cp_metadata = object()
     hidden_states = torch.zeros(2, 1, config.hidden_size)
-    output, aux_outputs = block.layer_interface(
+    attention_mask = torch.zeros(2, 2)
+    output = block(
         hidden_states,
         AuxInputs(
+            attention_mask=attention_mask,
             packed_seq_params="packed-input",
             packed_sequence_cp_metadata=cp_metadata,
             quant_context_factory=quant_context_factory,
@@ -328,7 +334,6 @@ def test_shortcut_owns_cp_layout_transitions(monkeypatch, residual_replay):
         ),
     )
 
-    assert aux_outputs.bias is None
     assert calls == [("prepare", 4), ("prepare", 5), ("prepare", 5), ("finalize", 5)]
     assert observed == {
         "attn_packed": "packed-4",
@@ -356,6 +361,8 @@ def test_inference_runs_paired_layer_atomically(monkeypatch):
     observed = {}
 
     def compute_forward(hidden_states, aux_inputs, **kwargs):
+        assert aux_inputs.attention_bias is bias
+        assert aux_inputs.quant_context_factory is None
         observed["compute_context"] = aux_inputs.inference_context
         return hidden_states + 1, LayerAuxOutputs()
 
@@ -395,17 +402,16 @@ def test_inference_runs_paired_layer_atomically(monkeypatch):
     monkeypatch.setattr(block, "_postprocess", postprocess)
 
     hidden_states = torch.zeros(2, 1, config.hidden_size)
+    bias = torch.ones(2, 2)
     InferenceMode.set_active()
     try:
         output = block(
             hidden_states=hidden_states,
-            attention_mask=None,
-            inference_context=inference_context,
-            rotary_pos_emb=None,
-            sequence_len_offset=None,
-            packed_seq_params=None,
-            padding_mask=None,
-            quant_context_factory=quant_context_factory,
+            aux_inputs=AuxInputs(
+                attention_bias=bias,
+                inference_context=inference_context,
+                quant_context_factory=quant_context_factory,
+            ),
         )
     finally:
         InferenceMode.unset_active()
@@ -631,13 +637,7 @@ def test_eager_overlap_matches_serial_output_and_gradients(monkeypatch):
         hidden_states = torch.arange(1.0, 5.0, requires_grad=True)
         output = block(
             hidden_states=hidden_states,
-            attention_mask=None,
-            inference_context=None,
-            rotary_pos_emb=None,
-            sequence_len_offset=None,
-            packed_seq_params=None,
-            padding_mask=None,
-            quant_context_factory=quant_context_factory,
+            aux_inputs=AuxInputs(quant_context_factory=quant_context_factory),
         )
         output.sum().backward()
         gradients = {
@@ -743,13 +743,7 @@ def test_shortcut_norm_recompute_and_offload(monkeypatch):
 
     output = block(
         hidden_states=hidden_states,
-        attention_mask=None,
-        inference_context=None,
-        rotary_pos_emb=None,
-        sequence_len_offset=None,
-        packed_seq_params=None,
-        padding_mask=None,
-        quant_context_factory=quant_context_factory,
+        aux_inputs=AuxInputs(quant_context_factory=quant_context_factory),
     )
     output.sum().backward()
 

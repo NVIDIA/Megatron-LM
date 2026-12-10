@@ -185,6 +185,9 @@ class TECudaGraphMixin:
         call's state cannot leak into another.
     """
 
+    # A composite layer can own the TE graph for its inner layer.
+    owns_te_cuda_graph = True
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         if self.config.cuda_graph_impl == "transformer_engine":
@@ -432,7 +435,7 @@ class TECudaGraphMixin:
         """
         Check if we should call the TE cudagraph path.
         """
-        if self.config.cuda_graph_impl != "transformer_engine":
+        if self.config.cuda_graph_impl != "transformer_engine" or not self.owns_te_cuda_graph:
             return False
         from megatron.core.transformer.cuda_graphs import is_graph_capturing
 

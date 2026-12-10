@@ -26,6 +26,7 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -475,7 +476,7 @@ def test_external_transformer_subclass_mhc_calls_custom_forward(gpu_model_parall
     inner = CustomTransformerLayer(config)
     wrapper = HyperConnectionHybridLayer(config, inner).cuda()
     hidden = torch.randn(4, 2, config.hidden_size * 2, device="cuda", requires_grad=True)
-    output, context = wrapper(hidden, attention_mask=None)
+    output, context = wrapper(hidden, AuxInputs())
     assert inner.forward_calls == 1
     assert context is None
     assert output.shape == hidden.shape

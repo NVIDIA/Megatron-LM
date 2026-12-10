@@ -10,6 +10,7 @@ import torch
 
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.layer_interface import AuxInputs
 
 pytestmark = pytest.mark.launch_on_gb200
 
@@ -117,15 +118,13 @@ def test_shortcut_uses_moe_layout_mask_for_routed_and_shared_paths(with_layout):
     output = ShortcutMoEBlock.forward(
         block,
         hidden_states=hidden,
-        attention_mask=None,
-        inference_context=None,
-        rotary_pos_emb=None,
-        sequence_len_offset=None,
-        packed_seq_params=input_packed,
-        padding_mask=input_mask,
-        quant_context_factory=lambda *args: nullcontext(),
-        cp_layout_state=layout if with_layout else None,
-        padding_mask_by_layout=masks_by_layout,
+        aux_inputs=AuxInputs(
+            packed_seq_params=input_packed,
+            padding_mask=input_mask,
+            quant_context_factory=lambda *args: nullcontext(),
+            cp_layout_state=layout if with_layout else None,
+            padding_mask_by_layout=masks_by_layout,
+        ),
     )
     torch.testing.assert_close(output, hidden)
     assert calls == ([("prepare", 4), ("prepare", 5), ("prepare", 5)] if with_layout else [])
