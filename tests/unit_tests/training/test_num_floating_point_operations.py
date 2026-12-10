@@ -203,12 +203,21 @@ def test_mla_forward_flops_with_optional_query_projection(q_lora_rank, expected)
     )
 
 
+@pytest.mark.parametrize(
+    "attention_variant,prefix",
+    [
+        (None, ""),
+        # A D layer makes the stack's attention variant DSA; the '+' layers stay dense MLA.
+        # Top-k 1 is below the sequence length, so sparse arithmetic would differ.
+        ("dsa", "D"),
+    ],
+)
 @pytest.mark.parametrize("q_lora_rank,mla_flops", [(None, 2222), (3, 2092)])
-def test_hybrid_flops_count_mla_layers(q_lora_rank, mla_flops):
-    """Each MLA ('+') layer in a hybrid pattern adds one MLA forward/backward."""
+def test_hybrid_flops_count_mla_layers(q_lora_rank, mla_flops, attention_variant, prefix):
+    """Each MLA ('+') layer in a hybrid pattern adds one dense MLA forward/backward."""
     transformer_kwargs = dict(
         transformer_cls=MLATransformerConfig,
-        experimental_attention_variant=None,
+        experimental_attention_variant=attention_variant,
         linear_attention_freq=None,
         multi_latent_attention=True,
         attention_output_gate=False,
@@ -220,6 +229,10 @@ def test_hybrid_flops_count_mla_layers(q_lora_rank, mla_flops):
         qk_head_dim=2,
         qk_pos_emb_head_dim=2,
         v_head_dim=3,
+        dsa_indexer_n_heads=2,
+        dsa_indexer_head_dim=4,
+        dsa_indexer_topk=1,
+        add_bias_linear=False,
     )
 
     def flops(pattern):
@@ -236,7 +249,8 @@ def test_hybrid_flops_count_mla_layers(q_lora_rank, mla_flops):
         )
 
     # mla_flops is the forward estimate from test_mla_forward_flops_with_optional_query_projection.
-    assert flops("+-+-") - flops("--") == 2 * 3 * mla_flops
+    # Any D layer and its indexer appear in both patterns and cancel.
+    assert flops(prefix + "+-+-") - flops(prefix + "--") == 2 * 3 * mla_flops
 
 
 @pytest.mark.parametrize(

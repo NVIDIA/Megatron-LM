@@ -994,7 +994,12 @@ def num_floating_point_operations(
         if counts[Symbols.MOE]:
             forward += counts[Symbols.MOE] * estimate(MoELayer)
         if counts[Symbols.MLA]:
-            forward += counts[Symbols.MLA] * estimate(MLASelfAttention)
+            from megatron.core.models.hybrid.layers.utils import create_layer_config
+
+            # Estimate with the '+' layer's own config, as the hybrid stack builds it: dense MLA,
+            # even when D layers in the same pattern set the stack's attention variant to DSA.
+            mla_config = create_layer_config(legacy_config, Symbols.MLA)
+            forward += counts[Symbols.MLA] * estimate(MLASelfAttention, mla_config)
         if counts[Symbols.MAMBA]:
             from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
             from megatron.core.ssm.mamba_mixer import MambaMixer
