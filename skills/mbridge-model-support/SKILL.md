@@ -1,6 +1,6 @@
 ---
 name: mbridge-model-support
-description: Guide model support in Megatron-LM through phased workflows. Phase 1 covers Bridge model implementation, HF conversion, reference logits, and basic BSHD training. Phases 2 and 3 are planned and not yet defined.
+description: Guide model support in Megatron-LM through phased workflows. Phase 1 covers Bridge model implementation, HF conversion, reference logits, and basic BSHD training. Phase 2 covers CP and THD correctness, full-model long-context SFT, and checkpoint resume. Phase 3 is planned and not yet defined.
 license: Apache-2.0
 metadata:
   author: Chen Cui <chcui@nvidia.com>
@@ -9,13 +9,13 @@ metadata:
 # Bridge model support
 
 Model support is organized into three phases. This skill currently provides
-**Phase 1 only**. Phases 2 and 3 will be added later; their scope and acceptance
+**Phase 1 and Phase 2**. Phase 3 will be added later; its scope and acceptance
 criteria have not been defined.
 
 | Phase | Scope | Guide / status |
 | --- | --- | --- |
 | 1 | Bridge and model implementation, HF import/export, reference logits, and basic training verification | [Phase 1 guide](references/phase-1-model-implementation.md) |
-| 2 | To be defined | Planned; guidance will be added later |
+| 2 | CP and THD correctness, real-data 128k SFT, and checkpoint resume | [Phase 2 guide](references/phase-2-training-verification.md) |
 | 3 | To be defined | Planned; guidance will be added later |
 
 For initial model support, read the Phase 1 guide and follow its four steps.
@@ -34,7 +34,13 @@ Use the bundled scripts for Phase 1 steps 3 and 4:
 existing real checkpoints. Proxy generation is model-specific: the implementing
 agent creates it when needed, then reuses these same validation scripts.
 
+For Phase 2, use [verify_layouts.py](scripts/verify_layouts.py) for CP/THD
+captures and [verify_resume.py](scripts/verify_resume.py) for native training and
+resume records. See [Phase 2 commands](references/running-training-verification.md)
+for their contracts and limitations.
+
 Report completion by phase. Successful basic training verification completes
 Phase 1; it does not establish completion of Phases 2 or 3, production readiness,
-full-model convergence, or performance qualification. Do not infer requirements
-for the future phases from those limitations.
+full-model convergence, or performance qualification. Proceed to the Phase 2
+guide for customer-workload training verification; use 128k THD SFT by default
+when no customer workload is specified. Phase 3 remains undefined.

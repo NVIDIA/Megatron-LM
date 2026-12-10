@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Shared CLI and runtime helpers for Phase 1 validation."""
+"""Shared CLI and runtime helpers for model-support validation."""
 
 import argparse
 import importlib

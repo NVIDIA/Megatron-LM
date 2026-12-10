@@ -3,7 +3,8 @@
 Deliver verified basic model capability that advanced users can adapt. All four
 steps below belong to **Phase 1**: model implementation, HF conversion, reference
 logits, and basic training. Record each step's evidence and limitations separately.
-Phases 2 and 3 will be defined later; completing this guide completes Phase 1 only.
+Continue with [Phase 2 training verification](phase-2-training-verification.md)
+after these steps. Completing this guide completes Phase 1 only.
 
 ## Establish inputs and feasibility
 
