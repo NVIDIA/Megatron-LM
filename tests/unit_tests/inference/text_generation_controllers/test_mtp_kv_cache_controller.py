@@ -257,6 +257,7 @@ def _make_controller(context, model, sp_enabled: bool = False, tp_size: int = 1)
     controller._mtp_commit_row_indices_buf = build_mtp_commit_row_indices(
         MAX_REQUESTS, controller.num_speculative_tokens, DEVICE
     )
+    controller._alloc_mtp_commit_graph_inputs(MAX_REQUESTS)
     return controller
 
 
@@ -893,7 +894,7 @@ class TestGraphedCommitPass:
         controller._compute_serial_mtp_and_sample(base_position=base_position)
         return base_position
 
-    def test_decode_only_graphed_step_takes_fixed_shape_commit(self):
+    def test_decode_only_graphed_step_replays_commit_graph(self):
         controller, model, context = self._setup()
         base_position = self._run(controller)
 
@@ -901,6 +902,8 @@ class TestGraphedCommitPass:
         controller._mtp_dummy_prefill_forward.assert_not_called()
         assert len(model.kv_write_calls) == 1
         call = model.kv_write_calls[0]
+        assert call["cache_key"] == ("mtp_commit", self.PADDED)
+        assert call["eager"] is False
         assert call["mtp_inference_context"] is context
 
         # Request r's slot j reads main row r*(S+1)+j and the input token one row later;
@@ -919,6 +922,50 @@ class TestGraphedCommitPass:
         assert args == (self.NUM_DECODE, self.PADDED)
         assert kwargs["accepted_counts"] is controller._accepted_token_counts_per_request
         assert kwargs["base_positions"] is base_position
+
+    def test_commit_inputs_are_slices_of_the_shared_graph_buffers(self):
+        """The gather writes straight into the static inputs every commit graph shares."""
+        controller, model, context = self._setup()
+        self._run(controller)
+        call = model.kv_write_calls[0]
+        rows = self.PADDED * self.NUM_SPEC
+        for name, buffer in (
+            ("hidden_states", controller._mtp_commit_hidden_buf),
+            ("next_token_ids", controller._mtp_commit_token_ids_buf),
+            ("position_ids", controller._mtp_commit_position_ids_buf),
+        ):
+            tensor = call[name]
+            assert tensor.data_ptr() == buffer.data_ptr(), name
+            assert tensor.numel() == rows * (HIDDEN_SIZE if name == "hidden_states" else 1)
+        assert not call["position_ids"].any()
+
+    def test_sequence_parallel_rank_gathers_its_own_shard(self):
+        """Under SP each rank's commit graph reads its shard of the rows: rank 1 of 2 takes the
+        second half, whose real rows come first and whose padding rows are zeroed."""
+        controller, model, context = self._setup()
+        controller._sp_enabled, controller._tp_size = True, 2
+        controller._alloc_mtp_commit_graph_inputs(MAX_REQUESTS)
+        patches = _identity_sp_patches()
+        rank = mock.patch(
+            "megatron.core.inference.text_generation_controllers.mtp_controller_mixin."
+            "get_pg_rank",
+            return_value=1,
+        )
+        with patches[0], patches[1], rank:
+            self._run(controller)
+
+        call = model.kv_write_calls[0]
+        stride = self.NUM_SPEC + 1
+        rows = [r * stride + j for r in range(self.NUM_DECODE) for j in range(self.NUM_SPEC)]
+        padding = (self.PADDED - self.NUM_DECODE) * self.NUM_SPEC
+        full = rows + [0] * padding
+        expected_hidden = torch.tensor(full[len(full) // 2 :], dtype=torch.float32, device=DEVICE)
+        assert torch.equal(call["hidden_states"][:, 0, 0], expected_hidden)
+        # Token ids are not sharded.
+        expected_tokens = torch.tensor(
+            [1000 + r + 1 for r in rows] + [0] * padding, dtype=torch.int64, device=DEVICE
+        )
+        assert torch.equal(call["next_token_ids"][0], expected_tokens)
 
     def test_async_compaction_reads_each_request_from_its_own_forward_rows(self):
         """The fixed-shape commit reads the pending forward's rows through the row map.
