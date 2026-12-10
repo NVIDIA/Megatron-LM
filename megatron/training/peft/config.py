@@ -75,9 +75,6 @@ class LoRAConfig:
     a2a_experimental: bool = False
     """Use the experimental all-to-all communication path for parallel adapters."""
 
-    use_transformer_engine_op_fuser: bool = False
-    """Fuse eligible LoRA branches with Transformer Engine operations at TP=1."""
-
     def validate(self) -> None:
         """Check settings without changing them or requiring an initialized runtime."""
         if not isinstance(self.dim, int) or self.dim <= 0:

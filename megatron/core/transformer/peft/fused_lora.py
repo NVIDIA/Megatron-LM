@@ -18,10 +18,11 @@
 
 """Optional Transformer Engine operation-fused LoRA branches (TP=1)."""
 
+from __future__ import annotations
+
 from typing import Any, Optional
 
 import torch
-import transformer_engine.pytorch as te
 from torch import nn
 
 from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject
@@ -31,11 +32,20 @@ from megatron.core.utils import get_pg_rank
 from .adapters import ParallelLinearAdapter
 from .lora import LoRALinear
 
+try:
+    import transformer_engine.pytorch as te
+
+    HAVE_TE = True
+except ImportError:
+    HAVE_TE = False
+
 
 class TEFusedLoRALinear(LoRALinear):
     """LoRA adapter wrapper using Transformer Engine operation fuser"""
 
     def __init__(self, to_wrap: nn.Module, adapter: nn.Module, *, pg_collection=None):
+        if not HAVE_TE:
+            raise ImportError("Fused LoRA requires Transformer Engine")
         super().__init__(to_wrap, adapter, pg_collection=pg_collection)
         self._fused_branches: Optional[tuple[te.ops.Sequential, te.ops.Sequential]] = None
         self._pending_fused_state = {}

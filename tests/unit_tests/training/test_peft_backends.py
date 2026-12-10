@@ -2,11 +2,17 @@
 
 """Restored LoRA backends preserve the unfused calculation."""
 
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
 import pytest
 import torch
 from torch import nn
 
 from megatron.core.extensions.transformer_engine import (
+    TEColumnParallelGroupedLinear,
     TELinear,
     TEQuantizationParams,
     TEQuantizationRecipe,
@@ -23,6 +29,28 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.peft import LoRAConfig
 from megatron.training.peft.transform import apply_lora
 from tests.unit_tests.test_utilities import Utils
+
+
+def test_fused_lora_import_without_transformer_engine():
+    code = textwrap.dedent("""
+        import sys
+        sys.modules["transformer_engine"] = None
+        sys.modules["apex"] = None
+        from megatron.core.transformer.peft.fused_lora import TEFusedLoRALinear
+
+        try:
+            TEFusedLoRALinear(None, None)
+        except ImportError as error:
+            assert "Fused LoRA requires Transformer Engine" in str(error)
+        else:
+            raise AssertionError("Selecting fused LoRA without TE must fail clearly")
+        """)
+    subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[3],
+        check=True,
+        timeout=60,
+    )
 
 
 @pytest.fixture
@@ -46,6 +74,7 @@ def make_fused_layer(groups, merge_only=False, dtype=torch.bfloat16, deferred_bi
         bf16=dtype == torch.bfloat16,
         params_dtype=dtype,
         gradient_accumulation_fusion=False,
+        use_transformer_engine_op_fuser=True,
     )
     model = nn.Module()
     model.proj = TELinear(
@@ -61,13 +90,7 @@ def make_fused_layer(groups, merge_only=False, dtype=torch.bfloat16, deferred_bi
     )
     apply_lora(
         model,
-        LoRAConfig(
-            target_modules=["proj"],
-            dim=32,
-            alpha=48,
-            lora_B_init_method="normal",
-            use_transformer_engine_op_fuser=True,
-        ),
+        LoRAConfig(target_modules=["proj"], dim=32, alpha=48, lora_B_init_method="normal"),
         pg_collection=groups,
     )
     layer = model.proj.cuda()
@@ -75,6 +98,42 @@ def make_fused_layer(groups, merge_only=False, dtype=torch.bfloat16, deferred_bi
     if merge_only:
         layer = TEFusedLoRAMergeLinear(layer.to_wrap, layer.adapter, pg_collection=groups)
     return layer
+
+
+@pytest.mark.parametrize("feature", ["mlp_fusion", "per_expert_capacity", "shared_outer_capacity"])
+def test_grouped_lora_rejects_unsupported_execution(groups, feature):
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_moe_experts=2,
+        gradient_accumulation_fusion=False,
+    )
+    model = nn.Module()
+    model.mlp = nn.Module()
+    model.mlp.experts = nn.Module()
+    model.mlp.experts.linear_fc1 = TEColumnParallelGroupedLinear(
+        2,
+        32,
+        64,
+        config=config,
+        init_method=config.init_method,
+        bias=False,
+        skip_bias_add=True,
+        is_expert=True,
+        pg_collection=groups,
+    )
+    peft = LoRAConfig(target_modules=["linear_fc1"])
+    if feature == "mlp_fusion":
+        config.use_transformer_engine_op_fuser = True
+        message = "Transformer Engine MLP fusion"
+    else:
+        config.moe_expert_rank_capacity_factor = 1.0
+        peft.share_expert_adapters = feature != "per_expert_capacity"
+        peft.experts_shared_outer_loras = feature == "shared_outer_capacity"
+        message = "static expert rank capacity"
+    with pytest.raises(NotImplementedError, match=message):
+        apply_lora(model, peft, pg_collection=groups)
 
 
 def test_fused_lora_preserves_deferred_bias_for_gelu(groups):

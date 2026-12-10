@@ -56,6 +56,21 @@ def _wrap(module, path, components, config, pg_collection):
         )(adapter.linear_out.weight)
         return LoRALinear(module, adapter, pg_collection=pg_collection)
     expert = is_expert_linear(path)
+    use_fuser = getattr(module.config, "use_transformer_engine_op_fuser", False)
+    if is_grouped_expert_linear(path):
+        if use_fuser:
+            raise NotImplementedError(
+                "Grouped expert LoRA does not support Transformer Engine MLP fusion; "
+                "disable transformer.use_transformer_engine_op_fuser"
+            )
+        if (
+            module.config.moe_expert_rank_capacity_factor is not None
+            and (not config.share_expert_adapters or config.experts_shared_outer_loras)
+        ):
+            raise NotImplementedError(
+                "Per-expert and shared-outer LoRA do not support static expert rank capacity; "
+                "unset moe_expert_rank_capacity_factor"
+            )
     attrs = get_adapter_attributes_from_linear(
         module,
         is_expert=expert,
@@ -176,9 +191,6 @@ def _wrap(module, path, components, config, pg_collection):
                 adapter.split_output_for_checkpoint = False
         return LoRALinearSplitFC1UpGate(module, adapters)
     adapter = make(attrs.out_features)
-    use_fuser = config.use_transformer_engine_op_fuser or getattr(
-        module.config, "use_transformer_engine_op_fuser", False
-    )
     if use_fuser and not (shared_outer or per_expert) and pg_collection.tp.size() == 1:
         from megatron.core.transformer.peft.fused_lora import (
             TEFusedLoRALinear,

@@ -40,6 +40,7 @@ def test_validation_does_not_modify_recipe():
     "feature,message",
     [
         ("qk_clip", "QK clipping"),
+        ("moe_virtual_expert_load_balance", "MoonEP"),
         ("delay_wgrad_compute", "deferred weight-gradient"),
         ("overlap_dispatch_backward_with_experts_wgrad", "deferred weight-gradient"),
     ],

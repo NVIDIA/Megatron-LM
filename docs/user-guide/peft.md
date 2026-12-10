@@ -62,7 +62,10 @@ constructing the optimizer. You do not need a separate PEFT training loop.
 | `lora_dtype` | `None` | Follow the base layer's dtype. An explicit dtype must match model precision or be `torch.float32`. |
 | `sequence_parallel_input_regather` | `False` | Reduce retained activation memory for eligible column-parallel adapters by gathering the input again during backward. Falls back when sequence parallelism or the required layout is unavailable. |
 | `a2a_experimental` | `False` | Enable the experimental all-to-all communication path for parallel adapters. |
-| `use_transformer_engine_op_fuser` | `False` | Fuse eligible LoRA branches with Transformer Engine operations at TP=1. Other layouts keep the ordinary adapter path. |
+
+LoRA follows `cfg.model.transformer.use_transformer_engine_op_fuser` for eligible
+TE operation-fused branches at TP=1; there is no separate PEFT fuser setting.
+Using `transformer_impl="transformer_engine"` alone does not enable operation fusion.
 
 ### Choose target modules
 
@@ -117,6 +120,12 @@ For grouped expert MLP layers, `share_expert_adapters=True` shares an adapter
 across local experts on each expert-parallel rank. Set it to `False` to create
 separate adapters for each local expert. All expert adapters currently require
 expert tensor parallelism of one; expert parallelism greater than one is supported.
+Grouped expert LoRA requires `transformer.use_transformer_engine_op_fuser=False`,
+because whole-MLP fusion bypasses adapter forwards. Per-expert and shared-outer
+adapters do not yet support static expert rank-capacity buffers
+(`moe_expert_rank_capacity_factor`). MoonEP (`moe_virtual_expert_load_balance`)
+is unsupported for all native PEFT runs, including attention-only LoRA, because
+frozen base expert weights have no gradient buffers.
 
 To share only the outer projections, set `experts_shared_outer_loras=True`:
 

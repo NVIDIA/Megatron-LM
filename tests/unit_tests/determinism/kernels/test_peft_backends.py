@@ -72,6 +72,7 @@ def test_lora_backends_replay(backend):
         model_parallel_cuda_manual_seed(123)
         groups = ProcessGroupCollection.use_mpu_process_groups()
         if backend.startswith("fused"):
+            # The factory selects fusion via TransformerConfig, as native recipes do.
             layer = make_fused_layer(groups, merge_only=backend == "fused_merge")
             inputs = (
                 torch.randn(256, 1, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True),

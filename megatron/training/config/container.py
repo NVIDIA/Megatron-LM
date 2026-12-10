@@ -608,6 +608,10 @@ class PretrainConfigContainer(ConfigContainerBase):
                 raise ValueError(
                     "QK clipping modifies frozen base weights and is incompatible with PEFT"
                 )
+            if transformer.moe_virtual_expert_load_balance:
+                raise ValueError(
+                    "Native PEFT does not support MoonEP: frozen expert weights have no main_grad"
+                )
             if (
                 transformer.delay_wgrad_compute
                 or transformer.overlap_dispatch_backward_with_experts_wgrad
