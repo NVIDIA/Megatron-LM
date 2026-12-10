@@ -159,6 +159,20 @@ class ContextTests(unittest.TestCase):
         for unneeded in ("xgrammar", "prometheus-fastapi-instrumentator", "python-multipart"):
             self.assertNotIn(unneeded, final)
 
+    def test_numba_preparation_preserves_the_selected_numpy(self):
+        """Repair inherited Numba after locked sync without resolving other packages."""
+        bridge = (FRAMEWORK / "Dockerfile.bridge").read_text()
+        sync = bridge.index("uv sync --locked")
+        install = bridge.index("uv pip install --python /opt/venv/bin/python --no-deps")
+        check = bridge.index("python -c 'import numba; import llvmlite'")
+        provenance = bridge.index("bash /tmp/with_driverless_cuda.sh python")
+        self.assertLess(sync, install)
+        self.assertLess(install, check)
+        self.assertLess(check, provenance)
+        self.assertIn('"numba==0.68.1" "llvmlite==0.50.0"', bridge)
+        self.assertNotIn("--no-install-package numpy", bridge)
+        self.assertNotIn("pip install numpy", bridge)
+
     def test_target_architecture_is_declared_before_use(self):
         """Automatic platform arguments need stage-local declarations before RUN."""
         declared = False

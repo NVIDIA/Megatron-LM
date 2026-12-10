@@ -99,6 +99,10 @@ override-dependencies = [
     "pytest==8.4.2",
     "wandb; sys_platform == 'never'",          # Preserved from the selected MLM runtime
     "omegaconf; sys_platform == 'never'",      # Keep the selected MLM Bridge dependency
+    # Keep the conversion layer's tested NumPy/Numba/LLVM combination intact.
+    "numpy; sys_platform == 'never'",
+    "numba; sys_platform == 'never'",
+    "llvmlite; sys_platform == 'never'",
     "lilcom==1.8.1",
     "onnx==1.21.0",                             # TRT-LLM hard dependency
     "pytest-coverage; sys_platform == 'never'",

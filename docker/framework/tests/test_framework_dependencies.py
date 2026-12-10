@@ -95,6 +95,15 @@ class FrameworkDependencyTests(unittest.TestCase):
                 )
                 self.assertNotIn(name, {dependency_name(item) for item in self.dependencies})
 
+    def test_final_sync_preserves_the_validated_numba_runtime(self):
+        """Final assembly cannot separate the selected NumPy from its Numba pair."""
+        for name in ("numpy", "numba", "llvmlite"):
+            with self.subTest(package=name):
+                self.assertEqual(
+                    [item for item in self.overrides if dependency_name(item) == name],
+                    [f"{name}; sys_platform == 'never'"],
+                )
+
     def test_validated_runtime_deferrals_survive(self):
         """Final sync must leave the validated GPU and telemetry runtime untouched."""
         protected = {
