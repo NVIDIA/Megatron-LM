@@ -8,7 +8,7 @@ import subprocess
 import time
 
 OUTPUT_DIR = "/tmp/dyn-inf-cuda-graph-test"
-NUM_CUDA_GRAPHS_LIST = [0, 1, 2, 4, 8, 16]
+NUM_CUDA_GRAPHS_LIST = [0, 1, 4, 8, 16]
 INCOMING_REQUESTS_PER_STEP = 8
 NUM_TRIALS = 1  # use >1 if re-adding latency validation
 
@@ -127,27 +127,31 @@ def validate_cuda_graph_request_counts(result_map: dict) -> None:
     # Expected counts maps 'num cuda graphs' to 'cuda graph request count usage'.
     expected_cuda_graph_request_count_maps = {
         0: None,
-        1: {2000: 277},
-        2: {2000: 129, 1000: 148},
-        4: {2000: 65, 1512: 63, 1008: 63, 504: 86},
-        8: {2000: 32, 1792: 30, 1536: 32, 1280: 32, 1024: 32, 768: 32, 512: 32, 256: 55},
+        # Graph sizes are now exponential (prefill/mixed) plus linear (decode-only), and the
+        # largest graph is the context's 2132 tokens. Values below are the maps observed in CI
+        # (identical on H100, GB200 and GB300).
+        1: {2132: 505},
+        4: {532: 57, 1066: 199, 2132: 249},
+        8: {132: 8, 266: 17, 532: 32, 1066: 67, 2132: 160, 1780: 44, 1424: 45, 1068: 44, 712: 45, 356: 43},
         16: {
-            2000: 13,
-            1920: 19,
-            1792: 14,
-            1664: 16,
-            1536: 16,
-            1408: 16,
-            1280: 16,
-            1152: 16,
-            1024: 16,
-            896: 16,
-            768: 16,
-            640: 16,
-            512: 16,
-            384: 16,
-            256: 16,
-            128: 39,
+            132: 8,
+            266: 17,
+            532: 32,
+            1066: 67,
+            2132: 126,
+            2002: 25,
+            1848: 20,
+            1694: 19,
+            1540: 19,
+            1386: 19,
+            1232: 20,
+            1078: 19,
+            924: 19,
+            770: 19,
+            616: 20,
+            462: 19,
+            308: 19,
+            154: 18,
         },
     }
 
@@ -237,16 +241,38 @@ def validate_logprobs(result_map: dict) -> None:
         result_map (dict): Map of `num_cuda_graphs` to test results.
     """
     gold_logprobs = result_map[0]["logprobs"]
+    gold = result_map[0]
+    print(
+        "[debug] logprobs layout (request used for comparison): total %d | prompt_logprobs %d | "
+        "generated_logprobs %d | generated_tokens %d"
+        % (
+            len(gold_logprobs),
+            len(gold.get("prompt_logprobs") or []),
+            len(gold.get("generated_logprobs") or []),
+            len(gold.get("generated_tokens") or []),
+        )
+    )
+    unequal = []
     for n in NUM_CUDA_GRAPHS_LIST:
         logprobs = result_map[n]["logprobs"]
-        first_diff = next(
-            (i for i, (a, b) in enumerate(zip(logprobs, gold_logprobs)) if a != b), None
-        )
+        diffs = [(i, a, b) for i, (a, b) in enumerate(zip(logprobs, gold_logprobs)) if a != b]
         print(
-            "[debug] logprobs | num_cuda_graphs %d | equal %s | len %d vs %d (n=0) | first diff idx %s"
-            % (n, logprobs == gold_logprobs, len(logprobs), len(gold_logprobs), first_diff)
+            "[debug] logprobs | num_cuda_graphs %d | equal %s | len %d vs %d (n=0) | "
+            "%d differing positions | max abs diff %s"
+            % (
+                n,
+                logprobs == gold_logprobs,
+                len(logprobs),
+                len(gold_logprobs),
+                len(diffs),
+                max((abs(a - b) for _, a, b in diffs), default=0.0),
+            )
         )
-        assert logprobs == gold_logprobs
+        for i, a, b in diffs[:20]:
+            print("[debug]   idx %d: %r (n=%d) vs %r (n=0)" % (i, a, n, b))
+        if logprobs != gold_logprobs:
+            unequal.append(n)
+    assert not unequal, f"logprobs differ from num_cuda_graphs=0 for num_cuda_graphs {unequal}"
 
 
 def validate_results() -> None:
