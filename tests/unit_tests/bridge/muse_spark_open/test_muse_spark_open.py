@@ -16,14 +16,14 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion.model_bridge import HFWeightTuple, MegatronModelBridge
-from megatron.bridge.models.muse_spark_open import (
+from megatron.bridge.conversion.model_bridge import HFWeightTuple, MegatronModelBridge
+from megatron.bridge.models.muse.muse_spark_open import (
     MuseSparkBridge,
     MuseSparkModel,
     MuseSparkModelBuilder,
     MuseSparkModelConfig,
 )
-from megatron.bridge.models.muse_spark_open.modeling_muse_spark_open.blocks import (
+from megatron.bridge.models.muse.muse_spark_open.modeling.blocks import (
     InputScaledRMSNorm,
     MuseSparkExperts,
     MuseSparkResidualGate,
@@ -382,7 +382,7 @@ def test_shared_expert_norm_checkpoint_uses_ordinary_tp_replicas():
     with (
         patch.object(TEGroupedMLP, "sharded_state_dict", return_value={key: "expert-tp-replica"}),
         patch(
-            "megatron.bridge.models.muse_spark_open.modeling_muse_spark_open.blocks.sharded_state_dict_default",
+            "megatron.bridge.models.muse.muse_spark_open.modeling.blocks.sharded_state_dict_default",
             return_value={key: "ordinary-tp-replica"},
         ) as shared_state,
     ):
@@ -458,7 +458,7 @@ def test_media_ids_are_replaced_before_text_embedding():
     ids = torch.tensor([[1, 120, 121, 122]])
     with (
         patch(
-            "megatron.bridge.models.muse_spark_open.modeling_muse_spark_open.model.slice_batch_for_context_parallel",
+            "megatron.bridge.models.muse.muse_spark_open.modeling.model.slice_batch_for_context_parallel",
             side_effect=lambda **kwargs: tuple(
                 kwargs[key]
                 for key in (
@@ -480,7 +480,7 @@ def test_media_ids_are_replaced_before_text_embedding():
 
 
 def test_text_config_retains_hybrid_schedules_and_serializes_selection(hf_config):
-    from megatron.bridge.models.muse_spark_open import MuseSparkTextBridge
+    from megatron.bridge.models.muse.muse_spark_open import MuseSparkTextBridge
 
     text = copy.deepcopy(hf_config.text_config)
     text.architectures = ["MuseSparkForCausalLM"]
