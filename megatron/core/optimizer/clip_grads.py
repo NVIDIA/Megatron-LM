@@ -56,10 +56,58 @@ from ..transformer.module import param_is_not_shared
 from ..utils import get_data_parallel_group_if_dtensor, to_local_if_dtensor
 
 
+def all_reduce_sum_fixed_order(
+    tensor: torch.Tensor, group: Optional[torch.distributed.ProcessGroup] = None
+) -> torch.Tensor:
+    """Sum ``tensor`` over ``group`` in a fixed order that does not depend on NCCL.
+
+    ``all_reduce(SUM)`` adds the per-rank values in an order that NCCL picks from the
+    topology. For ``NCCL_ALGO=Ring``, the ring order follows how the nodes spread over
+    racks or switches, so two jobs with the same ranks but a different node placement
+    can get totals that differ by one ULP. This function gathers every rank's value
+    in group-rank order, then each rank adds them with one fixed-order fp64 reduction
+    and casts the sum back to ``tensor.dtype``. All ranks get the same result, and the
+    result does not depend on the node placement.
+
+    The result stays on the device; this function adds no host synchronization.
+
+    Args:
+        tensor (torch.Tensor): The local partial. It must be identical in shape and
+            dtype on every rank of ``group``.
+        group (ProcessGroup, optional): The group to reduce over. ``None`` means the
+            default (world) group.
+
+    Returns:
+        torch.Tensor: The sum, with the same shape and dtype as ``tensor``. If ``group``
+        has one rank, this is ``tensor`` itself.
+    """
+    world_size = torch.distributed.get_world_size(group=group)
+    if world_size == 1:
+        return tensor
+    local = tensor.detach().reshape(-1).contiguous()
+    gathered = torch.empty(world_size * local.numel(), dtype=local.dtype, device=local.device)
+    torch.distributed.all_gather_into_tensor(gathered, local, group=group)
+    # One reduction kernel over a [world_size, numel] tensor: its order is fixed by the
+    # shape, not by the topology, and every rank runs it on the same gathered data.
+    total = gathered.view(world_size, local.numel()).sum(dim=0, dtype=torch.float64)
+    return total.to(tensor.dtype).view(tensor.shape)
+
+
+def _all_reduce_sum(
+    tensor: torch.Tensor, group: Optional[torch.distributed.ProcessGroup], fixed_order: bool
+) -> torch.Tensor:
+    """Sum ``tensor`` over ``group`` with NCCL, or in a fixed order if ``fixed_order``."""
+    if fixed_order:
+        return all_reduce_sum_fixed_order(tensor, group=group)
+    torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.SUM, group=group)
+    return tensor
+
+
 def get_grad_norm_fp32(
     grads_for_norm: Union[List[torch.Tensor], torch.Tensor],
     norm_type: Union[int, float] = 2,
     grad_stats_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+    deterministic: bool = False,
 ) -> Union[float, torch.Tensor]:
     """Calculate the p-norm of gradients in FP32 precision.
 
@@ -76,6 +124,11 @@ def get_grad_norm_fp32(
             'inf' for infinity norm. Defaults to 2.
         grad_stats_parallel_group (ProcessGroup, optional): The process group
             used for reducing gradient statistics (e.g., norms and zero counts).
+        deterministic (bool): If True, sum the per-rank partial norms in group-rank
+            order with fp64 accumulation (see ``all_reduce_sum_fixed_order``) instead
+            of with ``all_reduce(SUM)``. The total then does not depend on the NCCL
+            reduction order, which can change with the node placement. The inf-norm
+            (MAX) path is exact and does not change. Defaults to False.
 
     Returns:
         The total norm as a Python float or a single-element device tensor.
@@ -130,12 +183,8 @@ def get_grad_norm_fp32(
 
         # Sum across all data-parallel GPUs if using FSDP and then all model-parallel GPUs.
         if data_parallel_group:
-            torch.distributed.all_reduce(
-                total_norm, op=torch.distributed.ReduceOp.SUM, group=data_parallel_group
-            )
-        torch.distributed.all_reduce(
-            total_norm, op=torch.distributed.ReduceOp.SUM, group=grad_stats_parallel_group
-        )
+            total_norm = _all_reduce_sum(total_norm, data_parallel_group, deterministic)
+        total_norm = _all_reduce_sum(total_norm, grad_stats_parallel_group, deterministic)
         if multi_tensor_scale_tensor_impl is not None:
             total_norm = total_norm.pow(1.0 / norm_type)
         else:

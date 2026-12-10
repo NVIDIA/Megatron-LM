@@ -574,6 +574,13 @@ class OptimizerConfig:
     log_num_zeros_in_grad: bool = False
     """If true, calculate and log the number of zeros in gradient."""
 
+    deterministic_mode: bool = False
+    """If true, reduce the gradient-norm partials over ranks in a fixed order
+    (``all_gather`` plus an fp64 sum) instead of with ``all_reduce(SUM)``. NCCL picks the
+    reduction order from the topology, so the norm, the clip factor and the trained
+    weights can change with the node placement. Training sets this from
+    ``--deterministic-mode``."""
+
     barrier_with_L1_time: bool = False
     """If true, use barrier with level 1 time measurements."""
 
