@@ -260,9 +260,8 @@ def test_hybrid_stack_scopes_chunkwise_metadata_before_layer_calls(monkeypatch, 
     hidden_states = torch.randn(4, 2, 8, requires_grad=True)
     stack(
         hidden_states,
-        aux_inputs=AuxInputs(
-            packed_seq_params=PackedSeqParams(seq_idx=torch.zeros(8, dtype=torch.int32))
-        ),
+        attention_mask=None,
+        packed_seq_params=PackedSeqParams(seq_idx=torch.zeros(8, dtype=torch.int32)),
     )
     for index, layer in enumerate(layers):
         assert len(layer.calls) == (1 if recompute_method is None else 2)
@@ -380,7 +379,7 @@ def test_hybrid_model_passes_ids_to_decoder_only_for_hash_routing(
     assert output is hidden_states
     assert config.hash_moe_vocab_size == 128
     expected_input_ids = input_ids if expects_input_ids else None
-    assert decoder.kwargs["aux_inputs"].input_ids is expected_input_ids
+    assert decoder.kwargs["input_ids"] is expected_input_ids
 
 
 @pytest.mark.parametrize("pre_process", [True, False])
@@ -435,10 +434,10 @@ def test_hybrid_model_sequence_shards_hash_ids_with_decoder_input(monkeypatch, p
 
     assert len(scattered) == (2 if pre_process else 1)
     if pre_process:
-        assert torch.equal(decoder.kwargs["aux_inputs"].input_ids, input_ids[:, :2])
+        assert torch.equal(decoder.kwargs["input_ids"], input_ids[:, :2])
     else:
-        assert decoder.kwargs["aux_inputs"].input_ids is None
-    assert torch.equal(decoder.kwargs["aux_inputs"].padding_mask, padding_mask[:, :2])
+        assert decoder.kwargs["input_ids"] is None
+    assert torch.equal(decoder.kwargs["padding_mask"], padding_mask[:, :2])
 
 
 def test_hybrid_model_scatters_embedding_for_sequence_parallel(monkeypatch):
@@ -576,9 +575,7 @@ def test_hybrid_model_shards_each_layout_padding_mask(
     )
     for layout, mask in masks.items():
         expected = mask.chunk(2, dim=1)[tp_rank] if sequence_parallel else mask
-        torch.testing.assert_close(
-            decoder.kwargs["aux_inputs"].padding_mask_by_layout[layout], expected
-        )
+        torch.testing.assert_close(decoder.kwargs["padding_mask_by_layout"][layout], expected)
         # MTP and other consumers still need the original CP-only views.
         assert cp_batch.get_batch(layout)["padding_mask"] is mask
 

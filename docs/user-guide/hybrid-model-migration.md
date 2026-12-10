@@ -399,7 +399,7 @@ interchangeable layer. The method calls the module with the fields its computati
 uses and returns `(hidden_states, LayerAuxOutputs)`. Put a deferred output bias in
 `LayerAuxOutputs.bias`. A complete residual layer returns `LayerAuxOutputs()`.
 
-`AuxInputs` is a frozen dataclass. HybridModel and MTP pass it through to their
+`AuxInputs` is a frozen dataclass. HybridStack and MTP pass it through to their
 inner layers. When a layer changes an input, such as the padding mask for an MTP
 depth or the packed sequence parameters for a context-parallel layout, use
 `dataclasses.replace` to create the inputs for that call.

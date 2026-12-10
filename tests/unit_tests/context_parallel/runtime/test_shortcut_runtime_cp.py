@@ -78,8 +78,8 @@ def test_shortcut_uses_moe_layout_mask_for_routed_and_shared_paths(with_layout):
         route(hidden_states, padding_mask, packed_seq_params, recompute_context)
         return torch.zeros_like(hidden_states), None, hidden_states, ()
 
-    def attention(hidden_states, packed_seq_params, **kwargs):
-        assert packed_seq_params is (attn_packed if with_layout else input_packed)
+    def attention(hidden_states, aux_inputs):
+        assert aux_inputs.packed_seq_params is (attn_packed if with_layout else input_packed)
         return (hidden_states,)
 
     block = SimpleNamespace(

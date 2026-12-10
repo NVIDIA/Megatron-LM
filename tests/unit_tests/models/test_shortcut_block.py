@@ -13,7 +13,7 @@ from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
     group_layers_into_shortcut_blocks,
 )
-from megatron.core.transformer.layer_interface import LayerAuxOutputs
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -315,17 +315,20 @@ def test_shortcut_owns_cp_layout_transitions(monkeypatch, residual_replay):
 
     cp_metadata = object()
     hidden_states = torch.zeros(2, 1, config.hidden_size)
-    output = block(
+    output, aux_outputs = block.layer_interface(
         hidden_states,
-        packed_seq_params="packed-input",
-        packed_sequence_cp_metadata=cp_metadata,
-        quant_context_factory=quant_context_factory,
-        cp_layout_state=RecordingCPLayoutState(),
-        residual_stream_recompute_plan=[None] * 4 + [attn_context, moe_context],
-        padding_mask=input_padding_mask,
-        padding_mask_by_layout=masks_by_layout,
+        AuxInputs(
+            packed_seq_params="packed-input",
+            packed_sequence_cp_metadata=cp_metadata,
+            quant_context_factory=quant_context_factory,
+            cp_layout_state=RecordingCPLayoutState(),
+            residual_stream_recompute_plan=[None] * 4 + [attn_context, moe_context],
+            padding_mask=input_padding_mask,
+            padding_mask_by_layout=masks_by_layout,
+        ),
     )
 
+    assert aux_outputs.bias is None
     assert calls == [("prepare", 4), ("prepare", 5), ("prepare", 5), ("finalize", 5)]
     assert observed == {
         "attn_packed": "packed-4",

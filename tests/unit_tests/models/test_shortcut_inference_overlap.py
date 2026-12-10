@@ -10,6 +10,7 @@ import torch
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid import shortcut_block as shortcut_module
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
+from megatron.core.transformer.layer_interface import LayerAuxOutputs
 from tests.unit_tests.models.test_shortcut_block import (
     _FakeCompute,
     _FakeMoE,
@@ -69,7 +70,7 @@ def test_overlap_rejects_unsupported_execution_before_dispatch(monkeypatch, fail
             sequence_len_offset=None,
             packed_seq_params=None,
             padding_mask=None,
-            quant_context_factory=None,
+            quant_context_factory=lambda *args: nullcontext(),
         )
     assert not calls
 
@@ -134,6 +135,10 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
             updates.add_(live_rows)
             output = projected * 2 + hidden_states
             return output if predecessor == "gdp" else (output, None)
+
+        def layer_interface(self, hidden_states, aux_inputs):
+            output = self(hidden_states, inference_context=aux_inputs.inference_context)
+            return (output if predecessor == "gdp" else output[0]), LayerAuxOutputs()
 
     class Dispatcher:
         routing_map = torch.ones(1, device="cuda")

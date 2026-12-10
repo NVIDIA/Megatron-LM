@@ -4753,8 +4753,8 @@ class TestMultiTokenPredictionHybrid:
                     packed_seq_params=kwargs["packed_seq_params"],
                 )
 
-            def __call__(self, *, aux_inputs, **kwargs):
-                return self.forward_impl(aux_inputs=aux_inputs, **kwargs)
+            def __call__(self, **kwargs):
+                return self.forward_impl(**kwargs)
 
         def output_layer(output, **kwargs):
             return output, None
@@ -5000,18 +5000,15 @@ class TestMultiTokenPredictionHybrid:
         assert captured["mtp"]["input_ids"] is zigzag_input_ids
         assert captured["mtp"]["position_ids"] is zigzag_position_ids
         assert captured["mtp"]["mtp_input_mask"] is zigzag_mtp_input_mask
-        assert captured["mtp"]["aux_inputs"].packed_seq_params is zigzag_packed_seq_params
+        assert captured["mtp"]["packed_seq_params"] is zigzag_packed_seq_params
         assert (
-            captured["mtp"]["aux_inputs"].packed_seq_params_by_layout
-            is expected_packed_seq_params_by_layout
+            captured["mtp"]["packed_seq_params_by_layout"] is expected_packed_seq_params_by_layout
         )
-        assert captured["mtp"]["aux_inputs"].cp_layout_plan is cp_layout_plan
+        assert captured["mtp"]["cp_layout_plan"] is cp_layout_plan
         if with_mask:
-            torch.testing.assert_close(
-                captured["mtp"]["aux_inputs"].padding_mask, zigzag_padding_mask
-            )
+            torch.testing.assert_close(captured["mtp"]["padding_mask"], zigzag_padding_mask)
         else:
-            assert captured["mtp"]["aux_inputs"].padding_mask is None
+            assert captured["mtp"]["padding_mask"] is None
         assert captured["mtp_loss"]["labels"] is zigzag_labels
         assert captured["mtp_loss"]["loss_mask"] is zigzag_loss_mask
         assert captured["mtp_loss"]["packed_seq_params"] is zigzag_packed_seq_params

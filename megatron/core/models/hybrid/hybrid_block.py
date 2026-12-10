@@ -603,43 +603,56 @@ class HybridStack(MegatronModule):
 
     def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run a nested stack as one residual layer of an MTP depth."""
-        output = self(hidden_states, aux_inputs=aux_inputs)
+        output = self(
+            hidden_states=hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            rotary_pos_emb=aux_inputs.rotary_pos_emb,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            padding_mask=aux_inputs.padding_mask,
+            packed_seq_params_by_layout=aux_inputs.packed_seq_params_by_layout,
+            cp_layout_plan=aux_inputs.cp_layout_plan,
+        )
         assert isinstance(output, Tensor), "An MTP depth requires a single hidden state"
         return output, LayerAuxOutputs()
 
     def forward(
         self,
         hidden_states: Union[Tensor, WrappedTensor],
-        attention_mask: Tensor | None = None,
-        inference_context: BaseInferenceContext | None = None,
-        rotary_pos_emb: Tensor | None = None,
+        attention_mask: Tensor,
+        inference_context: Optional[BaseInferenceContext] = None,
+        rotary_pos_emb: Optional[Tensor] = None,
         *,
-        inference_params: BaseInferenceContext | None = None,
-        packed_seq_params: PackedSeqParams | None = None,
-        padding_mask: Tensor | None = None,
+        inference_params: Optional[BaseInferenceContext] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+        padding_mask=None,
         padding_mask_by_layout: dict[CPLayout, Tensor | None] | None = None,
         packed_seq_params_by_layout: dict[CPLayout, PackedSeqParams | None] | None = None,
         cp_layout_plan: THDCPLayoutPlan | None = None,
-        input_ids: Tensor | None = None,
-        aux_inputs: AuxInputs | None = None,
-    ) -> Tensor | tuple[Tensor, Tensor]:
-        """Run the hybrid layers, preserving the multistream output needed by MTP."""
-        if aux_inputs is None:
-            aux_inputs = AuxInputs(
-                attention_mask=attention_mask,
-                inference_context=deprecate_inference_params(inference_context, inference_params),
-                rotary_pos_emb=rotary_pos_emb,
-                packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
-                padding_mask_by_layout=padding_mask_by_layout,
-                packed_seq_params_by_layout=packed_seq_params_by_layout,
-                cp_layout_plan=cp_layout_plan,
-                input_ids=input_ids,
-            )
-        inference_context = aux_inputs.inference_context
-        packed_seq_params = aux_inputs.packed_seq_params
-        padding_mask = aux_inputs.padding_mask
-        padding_mask_by_layout = aux_inputs.padding_mask_by_layout
+        input_ids: Optional[Tensor] = None,
+    ):
+        """
+        Forward function of the HybridStack class.
+
+        It either returns the Loss values if labels are given or the
+            final hidden units
+
+        Args:
+            hidden_states (Union[Tensor, WrappedTensor]): the input tensor.
+                Can be passed as a WrappedTensor during inference to avoid an obsolete
+                reference in the calling function.
+            attention_mask (Tensor): the attention mask.
+            inference_context (BaseInferenceContext): the inference parameters.
+            rotary_pos_emb (Tensor, optional): the rotary positional embeddings.
+                Defaults to None.
+            input_ids (Tensor, optional): Token IDs forwarded to hash-routed
+                TransformerLayer instances and custom layers. Defaults to None.
+                Custom layers must accept None; HybridModel does not forward IDs to MTP stacks.
+        Returns:
+            Tensor: the output tensor.
+        """
+
+        inference_context = deprecate_inference_params(inference_context, inference_params)
         if self._has_custom_layers and (inference_context is not None or InferenceMode.is_active()):
             raise ValueError("Custom hybrid layers do not support inference contexts yet.")
 
@@ -649,8 +662,8 @@ class HybridStack(MegatronModule):
         if cp_layout_manager is not None:
             cp_layout_state = cp_layout_manager.build_forward_state(
                 packed_seq_params,
-                packed_seq_params_by_layout=aux_inputs.packed_seq_params_by_layout,
-                thd_plan=aux_inputs.cp_layout_plan,
+                packed_seq_params_by_layout=packed_seq_params_by_layout,
+                thd_plan=cp_layout_plan,
             )
 
         packed_sequence_cp_metadata = None
@@ -704,7 +717,7 @@ class HybridStack(MegatronModule):
                 device='cuda',
             )
         else:
-            sequence_len_offset = aux_inputs.sequence_len_offset
+            sequence_len_offset = None
 
         # If fp8_recipe is delayed, wrap the entire pass with get_fp8_context(),
         # otherwise do nothing extra at the outer level
@@ -751,7 +764,21 @@ class HybridStack(MegatronModule):
             if use_residual_stream_recompute
             else [None] * self.num_layers_per_pipeline_rank
         )
-        aux_inputs = replace(aux_inputs, sequence_len_offset=sequence_len_offset)
+
+        aux_inputs = AuxInputs(
+            attention_mask=attention_mask,
+            inference_context=inference_context,
+            rotary_pos_emb=rotary_pos_emb,
+            packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
+            padding_mask_by_layout=padding_mask_by_layout,
+            packed_seq_params_by_layout=packed_seq_params_by_layout,
+            cp_layout_plan=cp_layout_plan,
+            input_ids=input_ids,
+            sequence_len_offset=sequence_len_offset,
+            packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+        )
+
         with outer_fp8_context:
             if self.config.recompute_granularity == 'full' and self.training:
                 hidden_states = checkpointed_forward(
@@ -759,9 +786,7 @@ class HybridStack(MegatronModule):
                     hidden_states,
                     use_inner_quantization_context=(use_inner_fp8_context or use_fp4_context),
                     cp_layout_state=cp_layout_state,
-                    aux_inputs=replace(
-                        aux_inputs, packed_sequence_cp_metadata=packed_sequence_cp_metadata
-                    ),
+                    aux_inputs=aux_inputs,
                 )
             else:
                 for layer_idx, (physical_layer_idx, layer_config, layer) in enumerate(

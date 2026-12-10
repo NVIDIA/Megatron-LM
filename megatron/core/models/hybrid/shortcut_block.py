@@ -18,7 +18,6 @@ device-memory pressure from enabling Shortcut-MoE.
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
-from dataclasses import replace
 from typing import Callable, Sequence
 
 import torch
@@ -29,6 +28,7 @@ from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
@@ -586,7 +586,21 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
 
     def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Schedule both physical layers using the stack's execution context."""
-        output = self(hidden_states, aux_inputs=aux_inputs)
+        output = self(
+            hidden_states,
+            quant_context_factory=aux_inputs.quant_context_factory,
+            cp_layout_state=aux_inputs.cp_layout_state,
+            residual_stream_recompute_plan=aux_inputs.residual_stream_recompute_plan,
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            rotary_pos_emb=aux_inputs.rotary_pos_emb,
+            sequence_len_offset=aux_inputs.sequence_len_offset,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            padding_mask=aux_inputs.padding_mask,
+            padding_mask_by_layout=aux_inputs.padding_mask_by_layout,
+            input_ids=aux_inputs.input_ids,
+        )
         return output, LayerAuxOutputs()
 
     def forward(
@@ -604,37 +618,21 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
         *,
         attn_recompute_context: ResidualStreamRecomputeContext | None = None,
         moe_recompute_context: ResidualStreamRecomputeContext | None = None,
-        aux_inputs: AuxInputs | None = None,
-        **layer_inputs,
+        attention_mask: torch.Tensor | None = None,
+        rotary_pos_emb: (
+            torch.Tensor | tuple[torch.Tensor | None, torch.Tensor | None] | None
+        ) = None,
+        sequence_len_offset: torch.Tensor | int | None = None,
+        packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
+        input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the paired layers with their quantization and context-parallel settings.
 
         Inference uses the paired layer's full forward to update its cache or recurrent
         state. Training may split the layer into stages and overlap communication."""
 
-        if aux_inputs is None:
-            aux_inputs = AuxInputs(
-                inference_context=inference_context,
-                packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
-                padding_mask_by_layout=padding_mask_by_layout,
-                cp_layout_state=cp_layout_state,
-                quant_context_factory=quant_context_factory,
-                residual_stream_recompute_plan=residual_stream_recompute_plan,
-                **layer_inputs,
-            )
-        quant_context_factory = aux_inputs.quant_context_factory
         if quant_context_factory is None:
             raise ValueError("ShortcutMoEBlock requires a quantization context factory")
-        cp_layout_state = aux_inputs.cp_layout_state
-        residual_stream_recompute_plan = aux_inputs.residual_stream_recompute_plan
-        attention_mask = aux_inputs.attention_mask
-        rotary_pos_emb = aux_inputs.rotary_pos_emb
-        sequence_len_offset = aux_inputs.sequence_len_offset
-        inference_context = aux_inputs.inference_context
-        packed_seq_params = aux_inputs.packed_seq_params
-        padding_mask = aux_inputs.padding_mask
-        padding_mask_by_layout = aux_inputs.padding_mask_by_layout
         if residual_stream_recompute_plan:
             if self.attn_local_idx is None or self.moe_local_idx is None:
                 raise ValueError("Shortcut replay requires both physical layer indices.")
@@ -716,9 +714,13 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
         # Launch the input and attn of the attention layer
         paired_state = None  # initialize variable early to make pylint happy
         with quant_context_factory(attn_config, self.attn_layer_idx):
-            compute_inputs = replace(
-                aux_inputs,
+            compute_inputs = AuxInputs(
+                attention_mask=attention_mask,
                 inference_context=inference_context,
+                rotary_pos_emb=rotary_pos_emb,
+                sequence_len_offset=sequence_len_offset,
+                input_ids=input_ids,
+                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
                 packed_seq_params=packed_seq_params,
                 padding_mask=padding_mask,
                 residual_stream_recompute_context=attn_recompute_context,
