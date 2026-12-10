@@ -208,7 +208,17 @@ def test_failed_nested_eval_recording_retries_with_a_fresh_runner(
 
 @pytest.mark.single_rank
 @pytest.mark.parametrize(
-    "failure_mode", ["outer-forward", "enqueue", "backward", "worker-backward"]
+    "failure_mode",
+    [
+        "outer-forward",
+        "enqueue",
+        "backward",
+        "worker-backward",
+        pytest.param(
+            "cuda-backward",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+        ),
+    ],
 )
 def test_failed_checkpoint_discards_only_its_new_graphs(
     eval_graph_manager, isolated_cuda_graph_record, monkeypatch, failure_mode
@@ -216,19 +226,21 @@ def test_failed_checkpoint_discards_only_its_new_graphs(
     manager = eval_graph_manager
     manager.reuse_cudagraphs = False
     module = MegatronModule(config=None)
+    device = "cuda" if failure_mode == "cuda-backward" else "cpu"
 
     def call_manager(x):
         return manager(module, (x,), {})
 
     # A completed checkpoint must retain its place in the replay order.
-    x = torch.ones(2, requires_grad=True)
+    x = torch.ones(2, device=device, requires_grad=True)
     with torch.no_grad():
         checkpoint(call_manager, False, x)
     (first_record,) = _CudagraphGlobalRecord.cudagraph_record
     metadata = x.cg_buffer_metadata
     assert metadata.input_use_count == 1
     manager.need_backward = True
-    manager.capture_eval_graphs = failure_mode in ("backward", "worker-backward")
+    runs_backward = failure_mode in ("backward", "worker-backward", "cuda-backward")
+    manager.capture_eval_graphs = runs_backward
     original_save = torch.autograd.function.FunctionCtx.save_for_backward
     monkeypatch.setattr(torch.autograd.function.FunctionCtx, "save_for_backward", original_save)
     # The failed runner returns a view sharing the preceding graph's input metadata.
@@ -236,7 +248,7 @@ def test_failed_checkpoint_discards_only_its_new_graphs(
 
     def outer(x):
         checkpoint(torch.neg, False, x)
-        if failure_mode in ("backward", "worker-backward"):
+        if runs_backward:
             with torch.enable_grad():
                 loss = call_manager(x).sum()
             if failure_mode == "worker-backward":
@@ -286,7 +298,7 @@ def test_failed_checkpoint_discards_only_its_new_graphs(
     observer_after_failure = torch.autograd.function.FunctionCtx.save_for_backward
     manager.func = torch.neg
     with torch.no_grad():
-        retry_input = torch.ones(3)
+        retry_input = torch.ones(3, device=device)
         checkpoint(call_manager, False, retry_input)
     first, retry = _CudagraphGlobalRecord.cudagraph_record
     assert observer_after_failure is original_save
