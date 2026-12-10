@@ -619,6 +619,62 @@ def test_nixl_handle_polls_only_in_flight_transfers_and_releases_settled_ones(fa
     assert agent.checks == [2, 3, 4]
 
 
+@pytest.mark.parametrize("fail_release", [0, 1, 2], ids=["first", "middle", "last"])
+def test_nixl_handle_reports_release_failure_after_releasing_the_rest(fail_release):
+    """A failed release_xfer_handle is not swallowed: it is reported like a transfer
+    failure once every transfer has settled, every other handle is still released
+    exactly once, no handle is checked or released again, and later polls re-raise."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    class Agent:
+        def __init__(self):
+            self.checked = []
+            self.released = []
+
+        def check_xfer_state(self, xfer):
+            assert xfer not in self.released, "a released transfer was checked again"
+            self.checked.append(xfer)
+            return "DONE"
+
+        def release_xfer_handle(self, xfer):
+            self.released.append(xfer)
+            if xfer == fail_release:
+                raise RuntimeError("release boom")
+
+    agent = Agent()
+    handle = nixl_mod.NixlPullHandle(
+        agent=agent,
+        xfers=[0, 1, 2],
+        contexts=["a", "b", "c"],
+        submitted_at=0,
+        timeout_s=float("inf"),
+    )
+    failed = "abc"[fail_release]
+    with pytest.raises(RuntimeError, match=f"{failed}: release_xfer_handle failed: release boom"):
+        handle.poll()
+    assert agent.released == [0, 1, 2]
+    assert agent.checked == [0, 1, 2]
+    assert handle.settled == 3 and handle.done
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="release_xfer_handle failed"):
+            handle.poll()
+    assert agent.released == [0, 1, 2]
+    assert agent.checked == [0, 1, 2]
+
+
+def test_contiguous_block_runs_returns_named_runs():
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    runs = nixl_mod._contiguous_block_runs([4, 5, 6, 9, 10, 2], [0, 1, 2, 3, 4, 8])
+
+    assert runs == [
+        nixl_mod.BlockRun(src_start=4, dst_start=0, count=3),
+        nixl_mod.BlockRun(src_start=9, dst_start=3, count=2),
+        nixl_mod.BlockRun(src_start=2, dst_start=8, count=1),
+    ]
+    assert nixl_mod._contiguous_block_runs([], []) == []
+
+
 def test_nixl_pull_skips_a_pipeline_stage_without_kv_layers(monkeypatch):
     """Stage 1 of the hybrid pattern `*|-` holds no KV-cache layer but keeps one placeholder
     plane, so its metadata pairs `num_outer=2` with an empty layer range. A PP=1 decode reads

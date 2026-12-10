@@ -18,7 +18,7 @@ import logging
 import os
 import time
 from dataclasses import asdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -68,18 +68,26 @@ except ImportError:
     _HAVE_NIXL = False
 
 
-def _contiguous_block_runs(
-    src_block_ids: List[int], dst_block_ids: List[int]
-) -> List[tuple[int, int, int]]:
-    """Group block pairs into (src_start, dst_start, count) runs consecutive on both sides."""
-    runs: List[List[int]] = []
+class BlockRun(NamedTuple):
+    """``count`` consecutive blocks read from ``src_start`` into ``dst_start``."""
+
+    src_start: int
+    dst_start: int
+    count: int
+
+
+def _contiguous_block_runs(src_block_ids: List[int], dst_block_ids: List[int]) -> List[BlockRun]:
+    """Group block pairs into runs that are consecutive on both sides."""
+    runs: List[BlockRun] = []
     for src_b, dst_b in zip(src_block_ids, dst_block_ids):
         src_b, dst_b = int(src_b), int(dst_b)
-        if runs and src_b == runs[-1][0] + runs[-1][2] and dst_b == runs[-1][1] + runs[-1][2]:
-            runs[-1][2] += 1
-        else:
-            runs.append([src_b, dst_b, 1])
-    return [(src_b, dst_b, count) for src_b, dst_b, count in runs]
+        if runs:
+            last = runs[-1]
+            if src_b == last.src_start + last.count and dst_b == last.dst_start + last.count:
+                runs[-1] = last._replace(count=last.count + 1)
+                continue
+        runs.append(BlockRun(src_b, dst_b, 1))
+    return runs
 
 
 @functools.lru_cache(maxsize=256)
@@ -678,22 +686,22 @@ class NixlTransferBackend:
             if peer_bps == bps:
                 runs = _contiguous_block_runs(src_block_ids, dst_block_ids)
             else:
-                runs = [(int(s), int(d), 1) for s, d in zip(src_block_ids, dst_block_ids)]
-            for src_b, dst_b, count in runs:
+                runs = [BlockRun(int(s), int(d), 1) for s, d in zip(src_block_ids, dst_block_ids)]
+            for run in runs:
                 for i in range(n_outer):
                     src_o = src_o_start + i
                     dst_o = dst_o_start + i
                     src_tuples.append(
                         (
-                            peer_base + src_o * peer_os + src_b * peer_bps,
-                            count * peer_bps,
+                            peer_base + src_o * peer_os + run.src_start * peer_bps,
+                            run.count * peer_bps,
                             peer_device_id,
                         )
                     )
                     dst_tuples.append(
                         (
-                            self._buf_ptr + dst_o * local_os + dst_b * bps,
-                            count * bps,
+                            self._buf_ptr + dst_o * local_os + run.dst_start * bps,
+                            run.count * bps,
                             self._device_id,
                         )
                     )

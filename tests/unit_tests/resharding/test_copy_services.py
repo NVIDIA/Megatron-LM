@@ -454,6 +454,26 @@ def test_nixl_refit_write_error_releases_every_handle():
     assert sorted(agent.released) == ["peer1", "peer2"]
 
 
+def test_nixl_refit_release_failure_raises_after_every_write_settles():
+    """A WRITE whose handle cannot be released fails the refit, but only after every other
+    WRITE has settled and been released: a leaked NIXL handle is not silently tolerated."""
+
+    class _FailingReleaseAgent(_WriteAgent):
+        def release_xfer_handle(self, handle):
+            super().release_xfer_handle(handle)
+            if handle == "peer1":
+                raise RuntimeError("release boom")
+
+    agent = _FailingReleaseAgent({"peer1": ["DONE"], "peer2": ["PROC", "PROC", "DONE"]})
+    service = _nixl_source_service(agent, write_timeout_s=60.0)
+
+    with pytest.raises(
+        RuntimeError, match=r"WRITE to dst 1: release_xfer_handle failed: release boom"
+    ):
+        service.run()
+    assert sorted(agent.released) == ["peer1", "peer2"]
+
+
 def test_nixl_refit_stuck_write_times_out():
     """A WRITE that never reaches a terminal state raises instead of hanging the refit."""
     agent = _WriteAgent({"peer1": ["DONE"], "peer2": ["PROC"]})

@@ -10,8 +10,8 @@ tracks the handles posted on one agent and settles them in submission order:
 * each poll checks only the first transfer still in flight;
 * every transfer that reaches a terminal state (``DONE`` or ``ERR``) is released
   exactly once;
-* failures are collected and reported only after every transfer has settled, so no
-  handle is left unreleased behind the first error;
+* transfer failures and failed releases are collected and reported only after every
+  transfer has settled, so no handle is left unreleased behind the first error;
 * a transfer still in flight ``timeout_s`` after submission raises ``TimeoutError``
   instead of waiting forever. Its handle is not released, because the transport may
   still be accessing the buffers.
@@ -175,8 +175,9 @@ class NixlTransfers:
     timeout_s: float = DEFAULT_TIMEOUT_S
     done: bool = False
     error: Optional[str] = None
-    # xfers[:settled] reached a terminal state and were released; a poll re-checks
-    # only the transfers that are still in flight.
+    # Invariant: every transfer in xfers[:settled] reached a terminal state (DONE or
+    # ERR) and had release_xfer_handle called on it exactly once, whether or not that
+    # release succeeded. A poll re-checks only xfers[settled:].
     settled: int = 0
     failed_contexts: Optional[List[str]] = None
 
@@ -197,7 +198,9 @@ class NixlTransfers:
         """Return True once every transfer has settled, without blocking.
 
         Raises:
-            RuntimeError: every transfer has settled and at least one failed.
+            RuntimeError: every transfer has settled and at least one failed or could not
+                be released. Every terminal transfer is released before this is raised,
+                and later polls raise the same error.
             TimeoutError: a transfer is still in flight ``timeout_s`` after submission.
         """
         if self.done:
@@ -223,11 +226,16 @@ class NixlTransfers:
                 return False
             if state == "ERR":
                 self.failed_contexts = (self.failed_contexts or []) + [context]
+            # Terminal: count it as settled before the release so that a failing release
+            # is attempted once and never re-checked. The failure is reported like a
+            # transfer failure once every transfer has settled and been released.
             self.settled += 1
             try:
                 self.agent.release_xfer_handle(xfer)
-            except Exception:  # noqa: BLE001 - the transfer itself is terminal
-                logger.exception("NIXL release_xfer_handle failed (%s)", context)
+            except Exception as exc:  # noqa: BLE001 - raised below, after the rest settle
+                self.failed_contexts = (self.failed_contexts or []) + [
+                    f"{context}: release_xfer_handle failed: {exc}"
+                ]
 
         self.done = True
         if self.failed_contexts:
