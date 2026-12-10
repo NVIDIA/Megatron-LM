@@ -89,6 +89,7 @@ def llama3_8b_pretrain_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
