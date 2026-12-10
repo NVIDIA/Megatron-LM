@@ -208,6 +208,11 @@ def add_text_generate_ptq_args(parser):
             "(sensitivity scores, costs, calibration state) across runs."
         ),
     )
+    group.add_argument(
+        "--native-model-config",
+        action="store_true",
+        help="Build from the native model configuration saved in the input checkpoint.",
+    )
     add_modelopt_args(parser)
     return parser
 
@@ -489,7 +494,34 @@ if __name__ == "__main__":
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use config; remaining settings still use legacy args.
     check_arguments(args)
-    cfg = modelopt_inference_config_from_args(args)
+    if args.native_model_config:
+        from megatron.bridge.conversion.checkpoint import load_model_config
+        from megatron.post_training.model_config import apply_modelopt_model_config
+        from megatron.training.argument_utils import inference_cfg_container_from_args
+        from megatron.training.vocab_utils import model_vocab_size
+
+        model_config, _ = load_model_config(args.load)
+        transformer = model_config.transformer
+        for field in (
+            "tensor_model_parallel_size",
+            "pipeline_model_parallel_size",
+            "context_parallel_size",
+            "expert_model_parallel_size",
+            "expert_tensor_parallel_size",
+        ):
+            if getattr(transformer, field) != getattr(args, field):
+                raise ValueError(f"--native-model-config: checkpoint and CLI disagree on {field}")
+        transformer.max_seq_length_per_sample = args.seq_length
+        apply_modelopt_model_config(model_config, args)
+        cfg = inference_cfg_container_from_args(args, model_cfg=model_config)
+        cfg.tokenizer.padded_vocab_size = model_vocab_size(
+            model_config.vocab_size,
+            should_pad_vocab=model_config.should_pad_vocab,
+            make_vocab_size_divisible_by=model_config.make_vocab_size_divisible_by,
+            tensor_model_parallel_size=transformer.tensor_model_parallel_size,
+        )
+    else:
+        cfg = modelopt_inference_config_from_args(args)
     set_run_config(cfg)
     initialize_megatron(training=False)
 
