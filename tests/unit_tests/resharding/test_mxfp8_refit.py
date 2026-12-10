@@ -20,7 +20,9 @@ except ImportError:
     _HAVE_FLASHINFER = False
 
 from megatron.core.inference.moe.flashinfer_mxfp8 import (
+    HAVE_FLASHINFER_CUTLASS_MXFP8,
     HAVE_FLASHINFER_ROUTED_MXFP8,
+    prepare_cutlass_mxfp8_weights,
     prepare_routed_mxfp8_weights,
 )
 
@@ -283,14 +285,34 @@ class TestMXFP8ReshardTransform:
             assert buf.scale.data_ptr() == scale_ptr
             assert buf.backend == "triton"
 
-    @pytest.mark.skipif(
-        not HAVE_FLASHINFER_ROUTED_MXFP8, reason="test requires FlashInfer routed MXFP8"
+    @pytest.mark.parametrize(
+        ("backend", "rows", "prepare_weights"),
+        [
+            pytest.param(
+                "trtllm",
+                256,
+                prepare_routed_mxfp8_weights,
+                marks=pytest.mark.skipif(
+                    not HAVE_FLASHINFER_ROUTED_MXFP8, reason="test requires FlashInfer routed MXFP8"
+                ),
+                id="routed",
+            ),
+            pytest.param(
+                "cutlass",
+                128,
+                prepare_cutlass_mxfp8_weights,
+                marks=pytest.mark.skipif(
+                    not HAVE_FLASHINFER_CUTLASS_MXFP8,
+                    reason="test requires FlashInfer CUTLASS MXFP8",
+                ),
+                id="cutlass",
+            ),
+        ],
     )
-    @pytest.mark.parametrize(("clamp_scale", "rows"), [(None, 256), (16.0, 128)])
-    def test_flashinfer_moe_buffers_refresh_in_place(self, clamp_scale, rows, monkeypatch):
+    def test_flashinfer_moe_buffers_refresh_in_place(
+        self, backend, rows, prepare_weights, monkeypatch
+    ):
         """Refit updates FlashInfer weights in place without changing graph addresses."""
-        from flashinfer.fused_moe.core import ActivationType
-
         from megatron.core.inference.moe import InferenceGroupedGemmBackend
         from megatron.core.inference.moe.flashinfer_mxfp8 import flashinfer_routed_mxfp8_moe
         from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
@@ -309,8 +331,7 @@ class TestMXFP8ReshardTransform:
         grouped_mlp.num_local_experts = num_local_experts
         grouped_mlp.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.FLASHINFER
         grouped_mlp.config = Namespace()
-        grouped_mlp.config.inference_flashinfer_backend = "trtllm"
-        grouped_mlp._activation_clamp_scale = clamp_scale
+        grouped_mlp.config.inference_flashinfer_backend = backend
         grouped_mlp._concatenated_weights_built = False
         buffers = {}
         for linear_name in ("linear_fc1", "linear_fc2"):
@@ -333,26 +354,28 @@ class TestMXFP8ReshardTransform:
             grouped_mlp._fc1_weight.scale.data_ptr(),
             grouped_mlp._fc2_weight.scale.data_ptr(),
         )
-        activation = ActivationType.Relu2 if clamp_scale is None else ActivationType.ClampedRelu2
-        limit = (
-            None
-            if clamp_scale is None
-            else torch.full((num_local_experts,), clamp_scale, device="cuda")
-        )
-        hidden = torch.randn(512, rows, dtype=torch.bfloat16, device="cuda")
-        routing_map = torch.tensor([0, 1], device="cuda").expand(512, -1)
-        probs = torch.full((512, 2), 0.5, dtype=torch.float32, device="cuda")
-        before = flashinfer_routed_mxfp8_moe(
-            hidden,
-            routing_map,
-            probs,
-            grouped_mlp._fc1_weight,
-            grouped_mlp._fc2_weight,
-            num_experts=num_experts,
-            local_expert_offset=0,
-            activation_type=activation,
-            activation_clamp_limit=limit,
-        )
+        if backend == "trtllm":
+            hidden = torch.randn(512, rows, dtype=torch.bfloat16, device="cuda")
+            routing_map = torch.tensor([0, 1], device="cuda").expand(512, -1)
+            probs = torch.full((512, 2), 0.5, dtype=torch.float32, device="cuda")
+            before = flashinfer_routed_mxfp8_moe(
+                hidden,
+                routing_map,
+                probs,
+                grouped_mlp._fc1_weight,
+                grouped_mlp._fc2_weight,
+                num_experts=num_experts,
+                local_expert_offset=0,
+                activation_type=6,
+            )
+        else:
+            for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
+                stack = getattr(grouped_mlp, buf_name)
+                for i in range(num_local_experts):
+                    canonical = buffers[f"{linear_name}.weight{i}"]
+                    assert getattr(getattr(grouped_mlp, linear_name), f"weight{i}") is canonical
+                    assert canonical.data.data_ptr() == stack.data[i].data_ptr()
+                    assert canonical.scale.data_ptr() == stack.scale[i].data_ptr()
 
         transform = MXFP8ReshardTransform(
             convertible_params=set(buffers), persistent_buffers=buffers, backend="triton"
@@ -392,26 +415,47 @@ class TestMXFP8ReshardTransform:
             plan, source, torch.nn.Module(), LoopbackCopyService(), transform=transform
         )
         new_values = dict(source.named_parameters())
+        if backend == "cutlass":
+            for name, buffer in buffers.items():
+                reference = MXFP8Tensor.from_bf16(new_values[name], backend="triton")
+                assert torch.equal(buffer.data, reference.data)
+                assert torch.equal(buffer.scale, reference.scale)
+                linear_name, expert_name = name.split(".")
+                stack = getattr(
+                    grouped_mlp, "_fc1_weight" if linear_name == "linear_fc1" else "_fc2_weight"
+                )
+                expert_idx = int(expert_name.removeprefix("weight"))
+                assert torch.equal(stack.data[expert_idx], reference.data)
+                assert torch.equal(
+                    stack.scale[expert_idx].view(torch.uint8).reshape(-1),
+                    reference.scale.view(torch.uint8),
+                )
+
+        # Refits must be visible immediately, without restacking or refresh copies: CUTLASS
+        # shares the canonical storage and routed weights are written through.
         with monkeypatch.context() as patch:
 
             def forbidden_stack(*args, **kwargs):
                 pytest.fail("refit must not restack FlashInfer weights")
 
             patch.setattr(grouped_mlp, "_stack_mxfp8_linear_weight", forbidden_stack)
-            assert InferenceGroupedMLP.refresh_flashinfer_mxfp8_weights(grouped_mlp)
+            assert InferenceGroupedMLP.refresh_flashinfer_mxfp8_weights(grouped_mlp) is (
+                backend == "trtllm"
+            )
 
         references = {}
         for linear_name, flashinfer_weight in (
             ("linear_fc1", grouped_mlp._fc1_weight),
             ("linear_fc2", grouped_mlp._fc2_weight),
         ):
-            # Canonical storage is released; only the routed copy holds the weights.
-            assert buffers[f"{linear_name}.weight0"].data.untyped_storage().nbytes() == 1
+            if backend == "trtllm":
+                # Canonical storage is released; only the routed copy holds the weights.
+                assert buffers[f"{linear_name}.weight0"].data.untyped_storage().nbytes() == 1
             canonical = [
                 MXFP8Tensor.from_bf16(new_values[f"{linear_name}.weight{i}"], backend="triton")
                 for i in range(num_local_experts)
             ]
-            expected = prepare_routed_mxfp8_weights(
+            expected = prepare_weights(
                 MXFP8Tensor(
                     data=torch.stack([w.data for w in canonical]),
                     scale=torch.stack([w.scale for w in canonical]),
@@ -422,30 +466,29 @@ class TestMXFP8ReshardTransform:
             assert torch.equal(flashinfer_weight.data, expected.data)
             assert torch.equal(flashinfer_weight.scale, expected.scale)
 
-        actual = flashinfer_routed_mxfp8_moe(
-            hidden,
-            routing_map,
-            probs,
-            grouped_mlp._fc1_weight,
-            grouped_mlp._fc2_weight,
-            num_experts=num_experts,
-            local_expert_offset=0,
-            activation_type=activation,
-            activation_clamp_limit=limit,
-        )
-        expected = flashinfer_routed_mxfp8_moe(
-            hidden,
-            routing_map,
-            probs,
-            references["linear_fc1"],
-            references["linear_fc2"],
-            num_experts=num_experts,
-            local_expert_offset=0,
-            activation_type=activation,
-            activation_clamp_limit=limit,
-        )
-        assert not torch.equal(actual, before)
-        assert torch.equal(actual, expected)
+        if backend == "trtllm":
+            actual = flashinfer_routed_mxfp8_moe(
+                hidden,
+                routing_map,
+                probs,
+                grouped_mlp._fc1_weight,
+                grouped_mlp._fc2_weight,
+                num_experts=num_experts,
+                local_expert_offset=0,
+                activation_type=6,
+            )
+            expected = flashinfer_routed_mxfp8_moe(
+                hidden,
+                routing_map,
+                probs,
+                references["linear_fc1"],
+                references["linear_fc2"],
+                num_experts=num_experts,
+                local_expert_offset=0,
+                activation_type=6,
+            )
+            assert not torch.equal(actual, before)
+            assert torch.equal(actual, expected)
 
         assert data_ptrs == (
             grouped_mlp._fc1_weight.data.data_ptr(),
