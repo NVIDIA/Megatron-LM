@@ -2691,6 +2691,14 @@ class TransformerConfig(ModelParallelConfig):
                 if not math.isfinite(self.activation_func_tanh_clamp_scale):
                     raise ValueError("FlashInfer ClampedRelu2 requires a finite clamp scale.")
                 if mxfp8_enabled:
+                    if self.num_moe_experts % 4 or self.num_moe_experts <= self.moe_router_topk:
+                        if self.inference_flashinfer_backend == "trtllm":
+                            raise ValueError(
+                                "FlashInfer TRT-LLM requires num_moe_experts divisible by 4 and "
+                                "greater than moe_router_topk. Use --inference-flashinfer-backend "
+                                "cutlass for this clamped MXFP8 configuration."
+                            )
+                        self.inference_flashinfer_backend = "cutlass"
                     expert_hidden = (
                         self.moe_latent_size
                         if self.moe_latent_size is not None
