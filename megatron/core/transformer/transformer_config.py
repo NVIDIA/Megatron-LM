@@ -2085,6 +2085,54 @@ class TransformerConfig(ModelParallelConfig):
             return None
         return math.lcm(self.tensor_model_parallel_size, self.batch_invariant_peer_tp_size)
 
+    def _validate_dsv4_attention(self):
+        """Validate the attention implementation selected for a DSv4 model."""
+        assert self.multi_latent_attention, "DSv4 Hybrid requires multi_latent_attention."
+        assert self.csa_compress_ratios is not None, "csa_compress_ratios must be set"
+        mtp_layers = self.mtp_num_layers or 0
+        minimum_len = self.num_layers + mtp_layers
+        assert len(self.csa_compress_ratios) >= minimum_len, (
+            f"csa_compress_ratios length ({len(self.csa_compress_ratios)}) must be at least "
+            f"num_layers + mtp_num_layers "
+            f"({self.num_layers} + {mtp_layers} = {minimum_len})"
+        )
+        assert all(
+            ratio in [0, 4, 128] for ratio in self.csa_compress_ratios
+        ), "csa_compress_ratios must be 0, 4, or 128"
+        assert (
+            self.tensor_model_parallel_size == 1
+        ), "DSv4 Hybrid Attention only supports TP size 1."
+        if self.context_parallel_size > 1 and self.attention_cp_layout != "contiguous":
+            raise ValueError("DSv4 context parallelism requires attention_cp_layout='contiguous'.")
+        if self.dynamic_context_parallel:
+            raise ValueError("DSv4 dynamic context parallelism is not supported yet.")
+        assert not self.qk_clip, "QK clipping is not supported with DSv4 Hybrid Attention."
+        if self.dsa_kernel_backend == "tilelang":
+            raise ValueError(
+                "dsv4_hybrid does not support dsa_kernel_backend='tilelang'; use 'cudnn' "
+                "for fused CSA kernels or 'none' for the PyTorch fallback."
+            )
+        _validate_dsa_kernel_backend_dependencies(self.dsa_kernel_backend)
+        if self.dsa_kernel_backend == "cudnn":
+            sm = torch.cuda.get_device_capability()
+            assert sm[0] >= 9, (
+                "dsa_kernel_backend='cudnn' requires SM90+ (Hopper or later), "
+                f"but current device has compute capability {sm[0]}.{sm[1]}."
+            )
+            uses_ratio4_indexer = 4 in self.csa_compress_ratios and not self.csa_dense_mode
+            indexer_loss_enabled = (self.dsa_indexer_loss_coeff or 0.0) > 0
+            if (
+                sm[0] == 9
+                and uses_ratio4_indexer
+                and indexer_loss_enabled
+                and not self.dsa_indexer_use_sparse_loss
+            ):
+                raise ValueError(
+                    "DSv4 with fused DSA and dense indexer loss is not supported on SM90 "
+                    "because the cuDNN Frontend SM90 dense DSA kernels are not reliable for "
+                    "this path. Use sparse indexer loss or set dsa_kernel_backend='none'."
+                )
+
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
@@ -2411,53 +2459,7 @@ class TransformerConfig(ModelParallelConfig):
                     "dsa_indexer_loss_coeff=0 or dsa_indexer_kpool=1."
                 )
         elif self.experimental_attention_variant == "dsv4_hybrid":
-            assert self.multi_latent_attention, "DSv4 Hybrid requires multi_latent_attention."
-            assert self.csa_compress_ratios is not None, "csa_compress_ratios must be set"
-            mtp_layers = self.mtp_num_layers or 0
-            minimum_len = self.num_layers + mtp_layers
-            assert len(self.csa_compress_ratios) >= minimum_len, (
-                f"csa_compress_ratios length ({len(self.csa_compress_ratios)}) must be at least "
-                f"num_layers + mtp_num_layers "
-                f"({self.num_layers} + {mtp_layers} = {minimum_len})"
-            )
-            assert all(
-                ratio in [0, 4, 128] for ratio in self.csa_compress_ratios
-            ), "csa_compress_ratios must be 0, 4, or 128"
-            assert (
-                self.tensor_model_parallel_size == 1
-            ), "DSv4 Hybrid Attention only supports TP size 1."
-            if self.context_parallel_size > 1 and self.attention_cp_layout != "contiguous":
-                raise ValueError(
-                    "DSv4 context parallelism requires attention_cp_layout='contiguous'."
-                )
-            if self.dynamic_context_parallel:
-                raise ValueError("DSv4 dynamic context parallelism is not supported yet.")
-            assert not self.qk_clip, "QK clipping is not supported with DSv4 Hybrid Attention."
-            if self.dsa_kernel_backend == "tilelang":
-                raise ValueError(
-                    "dsv4_hybrid does not support dsa_kernel_backend='tilelang'; use 'cudnn' "
-                    "for fused CSA kernels or 'none' for the PyTorch fallback."
-                )
-            _validate_dsa_kernel_backend_dependencies(self.dsa_kernel_backend)
-            if self.dsa_kernel_backend == "cudnn":
-                sm = torch.cuda.get_device_capability()
-                assert sm[0] >= 9, (
-                    "dsa_kernel_backend='cudnn' requires SM90+ (Hopper or later), "
-                    f"but current device has compute capability {sm[0]}.{sm[1]}."
-                )
-                uses_ratio4_indexer = 4 in self.csa_compress_ratios and not self.csa_dense_mode
-                indexer_loss_enabled = (self.dsa_indexer_loss_coeff or 0.0) > 0
-                if (
-                    sm[0] == 9
-                    and uses_ratio4_indexer
-                    and indexer_loss_enabled
-                    and not self.dsa_indexer_use_sparse_loss
-                ):
-                    raise ValueError(
-                        "DSv4 with fused DSA and dense indexer loss is not supported on SM90 "
-                        "because the cuDNN Frontend SM90 dense DSA kernels are not reliable for "
-                        "this path. Use sparse indexer loss or set dsa_kernel_backend='none'."
-                    )
+            self._validate_dsv4_attention()
             self.hetereogenous_dist_checkpoint = True
 
         if self.gdn_pre_gated_delta_rule_fusion and self.experimental_attention_variant != "gdn":
