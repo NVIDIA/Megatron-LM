@@ -897,7 +897,9 @@ def _kernel_make_viewless_tensor(inp, requires_grad):
     data, without linking the viewed tensor, referenced via the '._base'
     field.
     """
-    out = torch.empty((1,), dtype=inp.dtype, device=inp.device, requires_grad=requires_grad)
+    # Zero elements: the placeholder takes no device memory (and so never makes the caching
+    # allocator grow) before `.data` points it at `inp`'s storage.
+    out = torch.empty((0,), dtype=inp.dtype, device=inp.device, requires_grad=requires_grad)
     out.data = inp.data
     return out
 
