@@ -1192,10 +1192,14 @@ class TransformerConfig(ModelParallelConfig):
     moe_enable_deepep: bool = False
     """[Experimental] Enable DeepEP for efficient token dispatching and combine in MoE models."""
 
-    moe_flex_dispatcher_backend: Literal['deepep', 'deepepv2', 'hybridep', 'ncclep'] = "deepep"
-    """[Experimental] The backend to use for flex token dispatcher. The default is "deepep".
-    Options are "deepep", "deepepv2", "hybridep", and "ncclep". Currently only "hybridep"
-    backend supports the MNNVL case. "ncclep" uses NVIDIA NCCL Expert Parallelism via
+    moe_flex_dispatcher_backend: Optional[Literal['deepep', 'deepepv2', 'hybridep', 'ncclep']] = (
+        None
+    )
+    """[Experimental] The backend to use for flex token dispatcher. Options are "deepep",
+    "deepepv2", "hybridep", and "ncclep". When unset, the flex dispatcher uses "ncclep" ("deepep"
+    with the deprecated moe_enable_deepep); other dispatchers leave it unset. "deepep" (DeepEP v1)
+    is deprecated: it still runs but warns, and "ncclep" replaces it. The "hybridep" and "ncclep"
+    backends support the MNNVL case. "ncclep" uses NVIDIA NCCL Expert Parallelism via
     TransformerEngine's transformer_engine.pytorch.ep API."""
 
     moe_virtual_expert_load_balance: bool = False
@@ -2902,15 +2906,23 @@ class TransformerConfig(ModelParallelConfig):
         if self.moe_enable_deepep:
             if self.moe_token_dispatcher_type != "flex":
                 raise ValueError("DeepEP backend is only supported with flex token dispatcher.")
-            if self.moe_flex_dispatcher_backend != "deepep":
+            if self.moe_flex_dispatcher_backend not in (None, "deepep"):
                 raise ValueError("Only one backend is supported for flex token dispatcher.")
             self.moe_flex_dispatcher_backend = "deepep"
             warnings.warn(
-                "moe_enable_deepep is deprecated."
+                "moe_enable_deepep is deprecated. "
                 "Please use --moe-flex-dispatcher-backend=deepep instead."
             )
 
         if self.moe_token_dispatcher_type == "flex":
+            if self.moe_flex_dispatcher_backend is None:
+                self.moe_flex_dispatcher_backend = "ncclep"
+            elif self.moe_flex_dispatcher_backend == "deepep":
+                warn_single_rank(
+                    "moe_flex_dispatcher_backend='deepep' (DeepEP v1) is deprecated and will be "
+                    "removed in a future release. Use 'ncclep', the default flex backend, instead.",
+                    FutureWarning,
+                )
             if self.moe_pad_expert_input_to_capacity and (
                 self.moe_enable_deepep or self.moe_flex_dispatcher_backend in ("deepep", "deepepv2")
             ):
