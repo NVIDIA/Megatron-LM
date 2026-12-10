@@ -1076,6 +1076,22 @@ def test_gdp_l2norm_and_cumsum_replay():
     )
 
 
+@pytest.mark.single_rank
+def test_gdp_l2norm_rows_do_not_depend_on_row_count():
+    """Each row of l2norm_fwd is the same whatever the number of rows.
+
+    The autotuner is keyed on the feature size only, so one config serves every row count.
+    A row's result must not change between a small and a large batch.
+    """
+    from megatron.core.ssm.ops.gdp.common import l2norm_fwd
+
+    seeded()
+    x = torch.randn(140000, 128, device="cuda", dtype=torch.bfloat16)
+    full = l2norm_fwd(x)
+    for rows in (1, 17, 2048, 70000):
+        torch.testing.assert_close(l2norm_fwd(x[:rows]), full[:rows], rtol=0, atol=0)
+
+
 # --- Gated Delta Net (deterministic torch path vs FLA) ---------------------------------------
 
 
