@@ -19,6 +19,7 @@ import math
 import os
 import sys
 import traceback
+import warnings
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
@@ -71,6 +72,7 @@ from megatron.core.models.gpt.experimental_attention_variant_module_specs import
     is_gated_delta_net_variant,
     is_linear_attention_variant,
 )
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.msc_utils import maybe_msc
 from megatron.core.num_microbatches_calculator import (
     destroy_num_microbatches_calculator,
@@ -148,10 +150,17 @@ from megatron.training.callbacks import (
     CallbackManager,
     normalize_callbacks,
 )
+from megatron.training.checkpoint_manager import (
+    CheckpointLoadContext,
+    CheckpointSaveContext,
+    get_checkpoint_manager,
+    set_checkpoint_manager,
+)
 from megatron.training.checkpointing import (
     checkpoint_exists,
     get_loaded_iteration,
     load_checkpoint,
+    maybe_load_dataloader_state,
     save_checkpoint,
     save_grads,
 )
@@ -172,6 +181,12 @@ from megatron.training.logging.packed_sequence_stats import (
     update_packed_sequence_stats,
 )
 from megatron.training.models import ModelConfig, T5ModelConfig
+from megatron.training.models.hybrid import (
+    get_hybrid_decoder,
+    hybrid_configured,
+    hybrid_metrics_group,
+    is_hybrid_encoder_stage,
+)
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
 # Local.
@@ -184,7 +199,6 @@ from .activation_logging import (
     save_activations,
     save_tokens_per_expert,
 )
-from .async_utils import maybe_finalize_async_save
 from .dgrad_logging import disable_dgrad_logging, enable_dgrad_logging, save_dgrads
 from .global_vars import (
     destroy_global_vars,
@@ -911,23 +925,44 @@ def _gate_seqlen_stats_by_vp_stage(forward_step_func):
     return wrapper
 
 
-def _dsv4_attention_flops(transformer_cfg, layer_counts, total_tokens, seqlen_squared_sum):
-    """Aggregate the layer-owned DSv4 estimates with the training multiplier."""
-    from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        dsv4_attention_flops,
-    )
-
-    forward = 0
-    for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items():
-        if layer_counts[symbol]:
-            forward += layer_counts[symbol] * dsv4_attention_flops(
-                transformer_cfg,
-                compress_ratio=ratio,
-                total_real_tokens_in_batch=total_tokens,
-                seqlen_squared_sum_in_batch=seqlen_squared_sum,
-            )
-    return 3 * forward
+def _hybrid_model_flops(hybrid_models, pp_group, *, contribute=True, **kwargs):
+    """Sum contributing ranks' FLOPs, or return NaN if any rank lacks an estimator."""
+    error = None
+    unavailable = False
+    flops = 0.0
+    try:
+        for model in hybrid_models:
+            try:
+                estimate = model.estimate_flops(include_backward=True, **kwargs)
+            except NotImplementedError as exc:
+                # Core names the missing layer even when it is nested inside the decoder.
+                warnings.warn(f"FLOPs are unavailable. {exc}", RuntimeWarning, stacklevel=2)
+                unavailable = True
+                continue
+            if not math.isfinite(estimate) or estimate < 0:
+                raise ValueError("The local model returned an invalid FLOP estimate.")
+            flops += float(estimate)
+    except Exception as exc:
+        # All ranks must reach the collective before a local error can propagate.
+        error = exc
+    if not contribute:
+        flops = 0.0
+    if pp_group is not None and torch.distributed.get_world_size(pp_group) > 1:
+        device = "cpu"
+        if torch.cuda.is_available() and torch.distributed.get_backend(pp_group) != "gloo":
+            device = torch.cuda.current_device()
+        total = torch.tensor(
+            [flops, error is not None, unavailable], dtype=torch.float64, device=device
+        )
+        torch.distributed.all_reduce(total, group=pp_group)
+        flops, failed, unavailable = total.tolist()
+        if failed and error is None:
+            raise ValueError("A peer rank returned an invalid FLOP estimate or could not estimate.")
+    if error is not None:
+        raise error
+    if not math.isfinite(flops):
+        raise ValueError("The total FLOP estimate is not finite.")
+    return float("nan") if unavailable else flops
 
 
 def num_floating_point_operations(
@@ -937,6 +972,7 @@ def num_floating_point_operations(
     sequence_length,
     seqlen_squared_sum_in_batch=None,
     total_real_tokens_in_batch=None,
+    hybrid_models=None,
 ):
     """Compute the number of floating-point operations for one global batch.
 
@@ -963,7 +999,40 @@ def num_floating_point_operations(
             than ``batch_size * llm_seq_length`` whenever the dataloader added
             CP-alignment padding or end-of-sequence padding, so neither kind of
             padding shows up in the reported FLOPs.
+        hybrid_models: All local, unwrapped model chunks for a hybrid language backbone.
+
+    Returns:
+        Batch FLOPs, or NaN if a Hybrid layer has not implemented its estimator.
     """
+    llm_seq_length = sequence_length
+    if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
+        # Preserve T5's decoder-based estimate without exposing it to pipeline sizing.
+        llm_seq_length = model_config.decoder_seq_length
+    # Defaults: BSHD layout assumption (full causal mask, every sample length =
+    # llm_seq_length, no padding). For BSHD ``total_real_tokens = batch * s`` and
+    # ``seqlen_squared_sum = batch * s^2`` recover the original closed-form.
+    if seqlen_squared_sum_in_batch is None:
+        seqlen_squared_sum_in_batch = batch_size * llm_seq_length * llm_seq_length
+    if total_real_tokens_in_batch is None:
+        total_real_tokens_in_batch = batch_size * llm_seq_length
+
+    if hybrid_models:
+        group, contribute = hybrid_metrics_group(hybrid_models[0])
+        decoders = (
+            get_hybrid_decoder(chunk)
+            for chunk in hybrid_models
+            if not is_hybrid_encoder_stage(chunk, model_config)
+        )
+        return _hybrid_model_flops(
+            decoders,
+            group,
+            contribute=contribute,
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+        )
+    if hybrid_models is not None or hybrid_configured(model_config):
+        raise ValueError("Hybrid layer FLOP accounting requires constructed HybridModel chunks.")
+
     from megatron.core.transformer.attention import self_attention_flops
     from megatron.core.transformer.mlp import mlp_flops
     from megatron.core.transformer.moe.moe_layer import moe_flops
@@ -971,10 +1040,6 @@ def num_floating_point_operations(
     from megatron.training.vocab_utils import model_vocab_size
 
     transformer_cfg = model_config.transformer
-    llm_seq_length = sequence_length
-    if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
-        # Preserve T5's decoder-based estimate without exposing it to pipeline sizing.
-        llm_seq_length = model_config.decoder_seq_length
     group_query_attention = transformer_cfg.num_query_groups != transformer_cfg.num_attention_heads
     swiglu = (
         transformer_cfg.gated_linear_unit
@@ -986,14 +1051,6 @@ def num_floating_point_operations(
         make_vocab_size_divisible_by=model_config.make_vocab_size_divisible_by,
         tensor_model_parallel_size=transformer_cfg.tensor_model_parallel_size,
     )
-
-    # Defaults: BSHD layout assumption (full causal mask, every sample length =
-    # llm_seq_length, no padding). For BSHD ``total_real_tokens = batch * s`` and
-    # ``seqlen_squared_sum = batch * s^2`` recover the original closed-form.
-    if seqlen_squared_sum_in_batch is None:
-        seqlen_squared_sum_in_batch = batch_size * llm_seq_length * llm_seq_length
-    if total_real_tokens_in_batch is None:
-        total_real_tokens_in_batch = batch_size * llm_seq_length
 
     batch_stats = dict(
         total_real_tokens_in_batch=total_real_tokens_in_batch,
@@ -1009,9 +1066,7 @@ def num_floating_point_operations(
             use_gdn2=transformer_cfg.experimental_attention_variant == "gdn2",
         )
 
-    def indexer_flops(
-        num_layers, *, hybrid_layer_pattern=None, mtp_num_layers=0, mtp_use_repeated_layer=False
-    ):
+    def indexer_flops(num_layers, *, mtp_num_layers=0, mtp_use_repeated_layer=False):
         from megatron.core.transformer.experimental_attention_variant.dsa import (
             dsa_indexer_flops,
             is_dsa_skip_topk_layer,
@@ -1030,113 +1085,19 @@ def num_floating_point_operations(
                 for layer_number in layer_numbers
             )
 
-        if hybrid_layer_pattern is None:
-            mtp_num_layers = mtp_num_layers or 0
-            num_indexers = count_indexers(range(1, num_layers - mtp_num_layers + 1))
-            # MTP starts numbering at 1; repeated MTP executes layer 1 at every depth.
-            num_indexers += (
-                mtp_num_layers
-                if mtp_use_repeated_layer
-                else count_indexers(range(1, mtp_num_layers + 1))
-            )
-        else:
-            from megatron.core.models.hybrid.hybrid_layer_allocation import (
-                Symbols,
-                parse_hybrid_pattern,
-            )
-
-            parsed = parse_hybrid_pattern(hybrid_layer_pattern)
-
-            def count_pattern(pattern):
-                # All positions advance numbering; pipeline separators do not.
-                return count_indexers(
-                    i
-                    for i, symbol in enumerate(pattern.replace(Symbols.PIPE, ""), start=1)
-                    if symbol == Symbols.DS_ATTENTION
-                )
-
-            num_indexers = count_pattern(parsed.main_pattern or "")
-            if parsed.mtp_pattern:
-                # Each hybrid MTP depth restarts its template's numbering at 1.
-                num_indexers += parsed.mtp_num_depths * count_pattern(parsed.mtp_pattern)
+        mtp_num_layers = mtp_num_layers or 0
+        num_indexers = count_indexers(range(1, num_layers - mtp_num_layers + 1))
+        # MTP starts numbering at 1; repeated MTP executes layer 1 at every depth.
+        num_indexers += (
+            mtp_num_layers
+            if mtp_use_repeated_layer
+            else count_indexers(range(1, mtp_num_layers + 1))
+        )
 
         # The detached indexer has loss-dependent backward costs, unlike the layer's x3.
         return num_indexers * dsa_indexer_flops(
             transformer_cfg, include_backward=True, **batch_stats
         )
-
-    def hybrid_flops():
-        from megatron.core.models.hybrid.hybrid_layer_allocation import (
-            Symbols,
-            get_hybrid_layer_counts,
-            parse_hybrid_pattern,
-        )
-
-        counts = get_hybrid_layer_counts(model_config.hybrid_layer_pattern)
-        # Preserve the legacy pattern estimator's gating convention during the move.
-        attention_config = copy.copy(legacy_config)
-        attention_config.attention_output_gate = False
-        forward = 0
-        if counts[Symbols.ATTENTION]:
-            forward += counts[Symbols.ATTENTION] * self_attention_flops(
-                attention_config, **batch_stats
-            )
-        if counts[Symbols.MLP]:
-            forward += counts[Symbols.MLP] * mlp_flops(legacy_config, total_real_tokens_in_batch)
-        if counts[Symbols.MOE]:
-            forward += counts[Symbols.MOE] * moe_flops(legacy_config, total_real_tokens_in_batch)
-        if counts[Symbols.MAMBA]:
-            from megatron.core.ssm.gated_delta_product import (
-                GatedDeltaProductMixer,
-                gated_delta_product_flops,
-            )
-            from megatron.core.ssm.mamba_mixer import mamba_mixer_flops
-
-            spec = getattr(model_config, "hybrid_stack_spec", None)
-            layer = getattr(getattr(spec, "submodules", None), "mamba_layer", None)
-            mixer = getattr(getattr(layer, "submodules", None), "mixer", None)
-            mixer_flops = (
-                gated_delta_product_flops
-                if getattr(mixer, "module", None) is GatedDeltaProductMixer
-                else mamba_mixer_flops
-            )
-            forward += counts[Symbols.MAMBA] * mixer_flops(
-                legacy_config, total_real_tokens_in_batch
-            )
-        if counts[Symbols.GDN]:
-            forward += counts[Symbols.GDN] * linear_attention_flops()
-        expanded = 0
-        if counts[Symbols.DS_ATTENTION]:
-            from megatron.core.transformer.experimental_attention_variant.dsa import (
-                dsa_attention_flops,
-            )
-
-            forward += counts[Symbols.DS_ATTENTION] * dsa_attention_flops(
-                legacy_config, **batch_stats
-            )
-            expanded += indexer_flops(
-                counts[Symbols.DS_ATTENTION], hybrid_layer_pattern=model_config.hybrid_layer_pattern
-            )
-        mtp_depths = transformer_cfg.mtp_num_layers or 0
-        if any(counts[symbol] for symbol in Symbols.DSV4_COMPRESS_RATIO_MAP):
-            mtp_depths = parse_hybrid_pattern(model_config.hybrid_layer_pattern).mtp_num_depths
-            expanded += _dsv4_attention_flops(
-                transformer_cfg, counts, total_real_tokens_in_batch, seqlen_squared_sum_in_batch
-            )
-            forward += (
-                2
-                * total_real_tokens_in_batch
-                * mtp_depths
-                * (3 * transformer_cfg.hidden_size + 2 * transformer_cfg.hidden_size**2)
-            )
-        forward += (
-            2
-            * total_real_tokens_in_batch
-            * transformer_cfg.hidden_size
-            * vocab_size
-            * (1 + mtp_depths)
-        )
-        return 3 * forward + expanded
 
     def transformer_flops():
         """Count layer executions and model-level work using Core's forward estimates."""
@@ -1260,7 +1221,7 @@ def num_floating_point_operations(
     # Keep legacy non-SiLU GLU accounting unchanged.
     legacy_config = copy.copy(transformer_cfg)
     legacy_config.gated_linear_unit = swiglu
-    return int(hybrid_flops() if is_hybrid_model(model_config) else transformer_flops())
+    return int(transformer_flops())
 
 
 def get_start_time_from_progress_log():
@@ -1338,6 +1299,12 @@ def preprocess_common_state_dict(common_state_dict):
 
     # Convert args key of type namespace to dictionary
     preprocessed_common_state_dict = copy.deepcopy(common_state_dict)
+    # This copy is only used for cross-rank comparison. Equal unavailable counts
+    # must compare equal; the checkpoint itself still retains the NaN value.
+    flops_key = 'num_floating_point_operations_so_far'
+    flops = preprocessed_common_state_dict.get(flops_key)
+    if isinstance(flops, float) and math.isnan(flops):
+        preprocessed_common_state_dict[flops_key] = None
     if 'args' in preprocessed_common_state_dict:
         preprocessed_common_state_dict['args'] = vars(preprocessed_common_state_dict['args'])
         # CLI launch metadata differs by rank and is absent in config-only runs.
@@ -1420,6 +1387,21 @@ def _get_train_full_dataset_sample_count(args, dataset_provider):
     if total_num_samples is None:
         raise ValueError("--train-full-dataset resolved to an empty training dataset")
     return int(total_num_samples)
+
+
+def _finalize_async_saves_at_exit(terminate: bool) -> None:
+    """Blocking-finalize async saves through the checkpoint manager.
+
+    ``initialize_megatron`` starts Megatron's native persistent checkpoint worker regardless of
+    which manager is selected. After the selected manager finalizes, close any native queue the
+    trainer still owns. This is a no-op if the manager already closed it (the closed queue
+    reference is cleared) or if the queue was never created.
+    """
+    get_checkpoint_manager().finalize_async_saves(blocking=True, terminate=terminate)
+    if terminate:
+        from megatron.training.async_utils import maybe_finalize_async_save
+
+        maybe_finalize_async_save(blocking=True, terminate=True)
 
 
 def pretrain(
@@ -1946,6 +1928,124 @@ def pretrain(
             train_state.do_valid,
             train_state.do_test,
             cfg_container.data.dataloader.dataloader_type or 'single',
+    # Retain bootstrap groups for model setup without changing the schedule's
+    # caller-provided pg_collection/p2p_communicator pair.
+    model_pg_collection = pg_collection
+    if isinstance(initialized_pg_collection, ProcessGroupCollection):
+        if model_pg_collection is None:
+            model_pg_collection = initialized_pg_collection
+        elif cfg_container.dist.create_separate_param_all_gather_groups:
+            model_pg_collection.dp_cp_ag = initialized_pg_collection.dp_cp_ag
+            model_pg_collection.expt_dp_ag = initialized_pg_collection.expt_dp_ag
+
+    # Model, optimizer, and learning rate.
+    timers('model-and-optimizer-setup', log_level=0).start(barrier=True)
+    with _otel_managed_span('model_init', 'megatron.startup.model_init', is_goodput_span=True):
+        model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
+            model_type,
+            model_provider_func=model_provider,
+            checkpointing_context=checkpointing_context,
+            cfg_container=cfg_container,
+            pg_collection=(
+                model_pg_collection
+                if model_pg_collection is not None
+                else ProcessGroupCollection.use_mpu_process_groups()
+            ),
+        )
+    timers('model-and-optimizer-setup').stop()
+    print_datetime('after model, optimizer, and learning rate ' 'scheduler are built')
+    model_cfg = get_model_config(model[0])
+
+    callback_manager.callback_context.model = model
+    callback_manager.callback_context.optimizer = optimizer
+    callback_manager.callback_context.scheduler = opt_param_scheduler
+    callback_manager.trigger("on_data_init_start")
+
+    # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
+    dataloader_state_groups = _dataloader_state_groups(model)
+
+    # Data stuff. Dataset index / dataloader construction (GPTDataset/BlendedDataset
+    # index building or loading from the cache) can be a multi-second chunk of
+    # startup on its own -- the 'data_loading' span group exists exactly for this.
+    # This shares scope with the existing perfetto-native trace_region; the two
+    # tracing systems are independent.
+    app_metrics['app_build_dataiters_start_time'] = one_logger_utils.get_timestamp_in_ms()
+    timers('train/valid/test-data-iterators-setup', log_level=0).start(barrier=True)
+    if next_train_iterator is None or train_valid_test_dataset_provider is not None:
+        with _otel_managed_span(
+            'data_loading', 'megatron.startup.dataloader', is_goodput_span=True
+        ):
+            # A caller-provided next_train_iterator owns the training data;
+            # the provider's validation/test data (and the default run_eval over it) still works.
+            build_train = next_train_iterator is None
+            if cfg_container.model.transformer.virtual_pipeline_model_parallel_size is not None:
+                train_data_iterator = []
+                valid_data_iterator = []
+                test_data_iterator = []
+                for vp_stage in range(len(model)):
+                    dataset_provider_parameters = inspect.signature(train_valid_test_dataset_provider).parameters
+                    assert "vp_stage" in dataset_provider_parameters, \
+                        "vp_stage must be a kwarg in train_valid_test_dataset_provider when using virtual pipeline parallelism"
+                    vp_stage_train_valid_test_dataset_provider = \
+                        functools.partial(train_valid_test_dataset_provider, vp_stage=vp_stage)
+                    if getattr(train_valid_test_dataset_provider, 'is_distributed', False):
+                        vp_stage_train_valid_test_dataset_provider.is_distributed = True
+                    iterators = build_train_valid_test_data_iterators(
+                        vp_stage_train_valid_test_dataset_provider,
+                        build_train_dataloader=build_train,
+                        **dataloader_state_groups,
+                    )
+                    train_data_iterator.append(iterators[0])
+                    valid_data_iterator.append(iterators[1])
+                    test_data_iterator.append(iterators[2])
+            else:
+                train_data_iterator, valid_data_iterator, test_data_iterator = (
+                    build_train_valid_test_data_iterators(
+                        train_valid_test_dataset_provider,
+                        build_train_dataloader=build_train,
+                        **dataloader_state_groups,
+                    )
+                )
+            if not build_train:
+                train_data_iterator = None
+    else:
+        # Caller-managed training data with no datasets at all (e.g. RL rollouts).
+        # The flags follow the hooks: train when there are iterations, validate only when
+        # the caller supplied run_eval (no data exists for the default one), never test.
+        backfill_consumed_samples_from_iteration()
+        train_data_iterator = valid_data_iterator = test_data_iterator = None
+        broadcast_data_flags(
+            do_train=(cfg_container.train.train_iters or 0) > 0,
+            do_valid=run_eval is not None
+            and (
+                cfg_container.validation.full_validation or cfg_container.validation.eval_iters > 0
+            ),
+            do_test=False,
+        )
+    timers('train/valid/test-data-iterators-setup').stop()
+    print_datetime('after dataloaders are built')
+    app_metrics['app_build_dataiters_finish_time'] = one_logger_utils.get_timestamp_in_ms()
+
+    # The dataloader path's hooks:
+    # keep the iterator the loop started with and validate with evaluate_and_print_results.
+    if next_train_iterator is None:
+
+        def next_train_iterator(iteration, current_iterator):
+            return current_iterator
+
+    if run_eval is None:
+        run_eval = functools.partial(
+            evaluate_and_print_results,
+            forward_step_func=forward_step_func,
+            data_iterator=valid_data_iterator,
+            model=model,
+            process_non_loss_data_func=process_non_loss_data_func,
+            config=model_cfg,
+            non_loss_data_func=non_loss_data_func,
+            pg_collection=pg_collection,
+            p2p_communicator=p2p_communicator,
+            callback_manager=callback_manager,
+            is_test=False,
         )
 
         # Print setup timing.
@@ -2693,6 +2793,10 @@ def setup_model_and_optimizer(
 
     model = _build_model_wrapper(wrap_with_ddp)
     unwrapped_model = unwrap_model(model)
+    primary_chunk = unwrapped_model[0]
+    if isinstance(primary_chunk, HybridModel) and primary_chunk.hybrid_layer_config_list is not None:
+        # Core can detach a shared root config before resolving MTP depth.
+        cfg.model.transformer = primary_chunk.config
 
     # Register default GTP prefetch chains and finalize capture scopes after DDP wrap, before the
     # first forward. Placed here (not in get_model) so it also covers the config-container
@@ -2832,6 +2936,12 @@ def setup_model_and_optimizer(
         save_checkpoint(
             train_state.iteration, model, None, None, train_state.num_floating_point_operations_so_far
         )
+        # This save bypasses the checkpoint manager, so the manager's finalizer never sees the
+        # native async queue. Drain it here so the checkpoint metadata is published. The
+        # queue may be shared with later saves, so drain it without closing; it is closed at exit.
+        from megatron.training.async_utils import maybe_finalize_async_save
+
+        maybe_finalize_async_save(blocking=True, terminate=False)
         torch.distributed.barrier()
         del dense_model_for_upcycling
         # CPU offload keeps separate optimizer copies of FP32 parameters as well.
@@ -2853,24 +2963,28 @@ def setup_model_and_optimizer(
         with _otel_managed_span('load_checkpoint', 'megatron.checkpoint.load', is_goodput_span=True):
 
             ckpt_pgc = getattr(unwrapped_model[0], "pg_collection", None)
-            train_state.iteration, train_state.num_floating_point_operations_so_far = load_checkpoint(
-                model,
-                optimizer,
-                opt_param_scheduler,
-                checkpointing_context=checkpointing_context,
-                restore_training_state=True,
-                record_finetune=True,
-                skip_load_to_model_and_opt=HAVE_FSDP2
-                and isinstance(cfg.ddp, TorchFullyShardedDataParallelConfig)
-                and cfg.checkpoint.ckpt_format == "torch_dist",
-                tp_group=ckpt_pgc.tp if ckpt_pgc is not None else None,
-                pp_group=ckpt_pgc.pp if ckpt_pgc is not None else None,
-                # Replica_id must match the save path (see save_checkpoint_and_time): use the
-                # gtp_remat-inclusive group, not replicate dp_cp, or gtp_remat peers collide.
-                dp_cp_group=getattr(ckpt_pgc, "dp_cp_gtp_remat", None),
-                dp_group=ckpt_pgc.dp if ckpt_pgc is not None else None,
-                expt_dp_group=ckpt_pgc.expt_dp if ckpt_pgc is not None else None,
-                rng_state_key_prefix=getattr(unwrapped_model[0], "rng_state_key_prefix", ""),
+            train_state.iteration, train_state.num_floating_point_operations_so_far = (
+                get_checkpoint_manager().load(
+                    CheckpointLoadContext(
+                        model=model,
+                        optimizer=optimizer,
+                        opt_param_scheduler=opt_param_scheduler,
+                        checkpointing_context=checkpointing_context,
+                        restore_training_state=True,
+                        record_finetune=True,
+                        tp_group=ckpt_pgc.tp if ckpt_pgc is not None else None,
+                        pp_group=ckpt_pgc.pp if ckpt_pgc is not None else None,
+                        # Replica_id must match the save path (see save_checkpoint_and_time): use
+                        # the gtp_remat-inclusive group, not replicate dp_cp, or gtp_remat peers
+                        # collide.
+                        dp_cp_group=getattr(ckpt_pgc, "dp_cp_gtp_remat", None),
+                        dp_group=ckpt_pgc.dp if ckpt_pgc is not None else None,
+                        expt_dp_group=ckpt_pgc.expt_dp if ckpt_pgc is not None else None,
+                        rng_state_key_prefix=getattr(unwrapped_model[0], "rng_state_key_prefix", ""),
+                        train_state=train_state,
+                        config=cfg,
+                    )
+                )
             )
             train_state.resume_iteration = train_state.iteration
             train_state.resume_num_floating_point_operations = (
@@ -3548,6 +3662,76 @@ def train_step(
     )
 
 
+def _moe_loss_metric_names(*moe_configs) -> list[str]:
+    """Return the loss metrics enabled by any of the supplied router configs."""
+    routing_types = set()
+    for config in moe_configs:
+        configured_types = config.moe_router_load_balancing_type
+        if isinstance(configured_types, str):
+            routing_types.add(configured_types)
+        else:
+            routing_types.update(configured_types)
+
+    track_names = []
+    if "aux_loss" in routing_types:
+        track_names.append("load_balancing_loss")
+    if "seq_aux_loss" in routing_types:
+        track_names.append("seq_load_balancing_loss")
+    if "global_aux_loss" in routing_types:
+        track_names.append("global_load_balancing_loss")
+    if any(config.moe_z_loss_coeff is not None for config in moe_configs):
+        track_names.append("z_loss")
+    return track_names
+
+
+def _hybrid_config_list_moe_logging_metadata(chunks):
+    """Resolve the full decoder's router metrics once, including on encoder-only ranks."""
+    from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
+
+    if not chunks:
+        return None
+
+    decoders = map(get_hybrid_decoder, chunks)
+    decoder = next((decoder for decoder in decoders if decoder is not None), None)
+    entries = getattr(decoder, "hybrid_layer_config_list", None)
+    metadata = None
+    if entries is not None:
+        moe_configs = [entry for entry in entries if type(entry) is MoELayerConfig]
+        num_moe_layers = len(moe_configs)
+        if decoder.config.mtp_use_repeated_layer and decoder.mtp_num_depths > 1:
+            # The source list includes every depth, but shared routers contribute only once.
+            routers_per_depth = sum(
+                type(entry) is MoELayerConfig for entry in decoder.mtp_layer_config_list
+            )
+            num_moe_layers -= (decoder.mtp_num_depths - 1) * routers_per_depth
+        layers = decoder.config.num_layers + decoder.mtp_num_depths
+        num_hash_layers = max(decoder.config.moe_num_hash_layers, 0)
+        metadata = _moe_loss_metric_names(*moe_configs), layers, num_moe_layers, num_hash_layers
+
+    # All stages must agree on which tracker collectives to enter, even when only a
+    # remote decoder knows the config list supplied by the provider.
+    group, _ = hybrid_metrics_group(chunks[0])
+    if group is not None and (size := torch.distributed.get_world_size(group)) > 1:
+        by_rank = [None] * size
+        torch.distributed.all_gather_object(by_rank, metadata, group=group)
+        metadata = next((item for item in by_rank if item is not None), None)
+    return metadata
+
+
+def _hybrid_model_chunks_for_runtime_metrics(model, model_config):
+    """Return the local chunks when training a hybrid language backbone."""
+    if model:
+        chunks = unwrap_model(model)
+        if all(
+            get_hybrid_decoder(chunk) is not None or is_hybrid_encoder_stage(chunk, model_config)
+            for chunk in chunks
+        ):
+            return chunks
+    if hybrid_configured(model_config):
+        raise ValueError("Hybrid training requires constructed HybridModel chunks to estimate FLOPs.")
+    return None
+
+
 def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
     """Return tracker slots and active CSA indexer modules for loss logging."""
     transformer_cfg = model_config.transformer
@@ -3595,8 +3779,16 @@ def training_log(
     packed_sequence_stats: Optional[Dict[str, float]] = None,
     num_microbatches: int | None = None,
     embedding_min_norm_metrics: Dict[str, float] | None = None,
+    moe_logging_metadata: tuple[list[str], int, int, int] | None = None,
+    num_floating_point_operations_in_batch: float | None = None,
 ):
-    """Log training information such as losses, timing, ...."""
+    """Log training information such as losses, timing, ....
+
+    ``moe_logging_metadata`` contains metric names, tracker size, MoE layer count,
+    and the main-stack hash-router count. If omitted, use the model config
+    metadata. Compute batch FLOPs only if no count is supplied. Hybrid training
+    uses the constructed model chunks.
+    """
     callback_manager = normalize_callbacks(callback_manager)
     train_state = get_train_state()
     cfg = get_run_config()
@@ -3778,22 +3970,11 @@ def training_log(
             callback_manager.trigger("on_experiment_log")
     # Log MoE metrics.
     moe_log_string = ""
-    if cfg.model.transformer.num_moe_experts is not None:
-        moe_loss_scale = 1 / (num_microbatches or get_num_microbatches())
-        track_names = []
-        # A single load-balancing type is stored as a plain string; a substring test would
-        # then match "aux_loss" inside "seq_aux_loss" and "global_aux_loss".
-        load_balancing_types = cfg.model.transformer.moe_router_load_balancing_type
-        if isinstance(load_balancing_types, str):
-            load_balancing_types = [load_balancing_types]
-        if "aux_loss" in load_balancing_types:
-            track_names.append("load_balancing_loss")
-        if "seq_aux_loss" in load_balancing_types:
-            track_names.append("seq_load_balancing_loss")
-        if "global_aux_loss" in load_balancing_types:
-            track_names.append("global_load_balancing_loss")
-        if cfg.model.transformer.moe_z_loss_coeff is not None:
-            track_names.append("z_loss")
+    num_moe_layers = 0
+    if moe_logging_metadata is not None:
+        track_names, layers, num_moe_layers, num_hash_layers = moe_logging_metadata
+    elif cfg.model.transformer.num_moe_experts is not None:
+        track_names = _moe_loss_metric_names(cfg.model.transformer)
 
         if is_hybrid_model(cfg.model):
             from megatron.core.models.hybrid.hybrid_layer_allocation import (
@@ -3838,6 +4019,8 @@ def training_log(
 
         layers = cfg.model.transformer.num_layers + (cfg.model.transformer.mtp_num_layers or 0)
 
+    if num_moe_layers > 0:
+        moe_loss_scale = 1 / (num_microbatches or get_num_microbatches())
         moe_log_string = get_moe_metrics_tracker().report(
             loss_scale=moe_loss_scale,
             iteration=iteration,
@@ -3848,7 +4031,6 @@ def training_log(
             track_names=track_names,
             num_layers=layers,
             num_moe_layers=num_moe_layers,
-            moe_layer_freq=cfg.model.transformer.moe_layer_freq,
             num_hash_layers=num_hash_layers,
             pg_collection=pg_collection,
             total_loss_dict=total_loss_dict,
@@ -3904,15 +4086,21 @@ def training_log(
         elapsed_time_per_iteration = elapsed_time / total_iterations
         llm_world_size = cfg.get_model_world_size()
 
-        throughput = num_floating_point_operations(
-            cfg.model,
-            batch_size,
-            sequence_length=sequence_length,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-        ) / (elapsed_time_per_iteration * 10**12 * llm_world_size)
+        if num_floating_point_operations_in_batch is None:
+            num_floating_point_operations_in_batch = num_floating_point_operations(
+                cfg.model,
+                batch_size,
+                sequence_length=sequence_length,
+                seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+                total_real_tokens_in_batch=total_real_tokens_in_batch,
+                hybrid_models=_hybrid_model_chunks_for_runtime_metrics(model, cfg.model),
+            )
+        throughput = num_floating_point_operations_in_batch / (
+            elapsed_time_per_iteration * 10**12 * llm_world_size
+        )
 
-        one_logger_utils.track_e2e_metrics(cfg.logger.log_throughput, throughput)
+        log_throughput = cfg.logger.log_throughput and math.isfinite(throughput)
+        one_logger_utils.track_e2e_metrics(log_throughput, throughput if log_throughput else None)
 
         # We log to stdout after the first iteration (controlled by `is_first_iteration`)
         # to document initialization overhead. Log statistics to TensorBoard and
@@ -3937,7 +4125,7 @@ def training_log(
         log_string += ' elapsed time per iteration (ms): {:.1f} |'.format(
             elapsed_time_per_iteration * 1000.0
         )
-        if cfg.logger.log_throughput:
+        if log_throughput:
             log_string += f' throughput per GPU (TFLOP/s/GPU): {throughput:.1f} |'
             if cfg.logger.log_timers_to_tensorboard:
                 if tensorboard_writer:
@@ -3989,8 +4177,7 @@ def training_log(
                     log_string += ' {}: {:.6E} |'.format(key, avg)
                 if should_reset:
                     total_loss_dict[key] = torch.tensor([0.0], dtype=torch.float, device='cuda')
-        if cfg.model.transformer.num_moe_experts is not None and moe_log_string:
-            log_string += moe_log_string
+        log_string += moe_log_string
         log_string += f' loss scale: {loss_scale:.1f} |'
         if grad_norm is not None:
             log_string += f' grad norm: {grad_norm:.3f} |'
@@ -4025,7 +4212,7 @@ def training_log(
         callback_manager.callback_context.timers_to_log = timers_to_log
         callback_manager.callback_context.batch_size = batch_size
         callback_manager.callback_context.elapsed_time_per_iteration = elapsed_time_per_iteration
-        callback_manager.callback_context.throughput = throughput if cfg.logger.log_throughput else None
+        callback_manager.callback_context.throughput = throughput if log_throughput else None
         callback_manager.trigger("on_log")
         log_string += "".join(log_fragments)
         print_rank_last(log_string)
@@ -4045,7 +4232,7 @@ def training_log(
                 meter=_otel_telemetry_log.meter,
                 step_duration_ms=elapsed_time_per_iteration * 1000.0,
                 loss=_avg_loss,
-                throughput_tflops=throughput if cfg.logger.log_throughput else None,
+                throughput_tflops=throughput if log_throughput else None,
                 grad_norm=grad_norm,
                 learning_rate=learning_rate,
                 skipped_iters=_otel_skipped_iters_snapshot,
@@ -4303,26 +4490,33 @@ def save_checkpoint_and_time(
 
         # Save checkpoint.
         with _otel_managed_span('checkpoint', 'megatron.checkpoint.save', is_goodput_span=True, **{'megatron.iteration': iteration}):
-            save_checkpoint(
-                iteration,
-                model,
-                optimizer,
-                opt_param_scheduler,
-                num_floating_point_operations_so_far,
-                checkpointing_context,
-                non_persistent_ckpt=non_persistent_ckpt,
-                train_data_iterator=train_data_iterator,
-                preprocess_common_state_dict_fn=preprocess_common_state_dict,
-                tp_group=tp_group,
-                pp_group=pp_group,
-                dp_cp_group=dp_cp_group,
-                dp_group=dp_group,
-                dp_gtp_remat_group=dp_gtp_remat_group,
-                expt_dp_group=expt_dp_group,
-                rng_state_key_prefix=rng_state_key_prefix,
-                cp_group=cp_group,
-                on_saved=on_saved,
-            )
+            # One reentrant FT section covers the manager and the native save_checkpoint, so each
+            # successful save is counted once and a failed save is not counted.
+            with ft_integration.checkpoint_save_section():
+                get_checkpoint_manager().save(
+                    CheckpointSaveContext(
+                        iteration=iteration,
+                        model=model,
+                        optimizer=optimizer,
+                        opt_param_scheduler=opt_param_scheduler,
+                        num_floating_point_operations_so_far=num_floating_point_operations_so_far,
+                        checkpointing_context=checkpointing_context,
+                        non_persistent_ckpt=non_persistent_ckpt,
+                        train_data_iterator=train_data_iterator,
+                        preprocess_common_state_dict_fn=preprocess_common_state_dict,
+                        tp_group=tp_group,
+                        pp_group=pp_group,
+                        dp_cp_group=dp_cp_group,
+                        dp_group=dp_group,
+                        dp_gtp_remat_group=dp_gtp_remat_group,
+                        expt_dp_group=expt_dp_group,
+                        rng_state_key_prefix=rng_state_key_prefix,
+                        cp_group=cp_group,
+                        on_saved=on_saved,
+                        train_state=get_train_state(),
+                        config=get_run_config(),
+                    )
+                )
 
             # Stop timer and compute time elapsed to save checkpoint. Stop timer before timers.log() call as it resets the timer.
             # Since timer.log() reports the min & max time, we do not need a barrier here.
@@ -4662,6 +4856,15 @@ def train(
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
     train_state = get_train_state()
+    hybrid_models = _hybrid_model_chunks_for_runtime_metrics(model, cfg.model)
+    moe_logging_metadata = _hybrid_config_list_moe_logging_metadata(hybrid_models)
+    if (
+        moe_logging_metadata is not None
+        and isinstance(pg_collection, MultiModuleProcessGroupCollection)
+        and not pg_collection.has_language_model()
+    ):
+        # The independent encoder grid has no language routers to report.
+        moe_logging_metadata = ([], 0, 0, 0)
 
     fault_injector_config = cfg.fault_tolerance.fault_injector
 
@@ -5014,7 +5217,7 @@ def train(
         # on the worker), and shows up as a per-iteration gap near checkpoint
         # boundaries. Cheap most iterations, blocks when finalizing.
         with _otel_managed_span('checkpoint', 'megatron.checkpoint.save.finalize', is_goodput_span=True):
-            maybe_finalize_async_save(blocking=False)
+            get_checkpoint_manager().finalize_async_saves(blocking=False)
         ft_integration.on_checkpointing_end(is_async_finalization=True)
         # Update the timeout for all process groups after initialization
         # We update the timeout after the first successful iteration,
@@ -5303,6 +5506,7 @@ def train(
             sequence_length=sequence_length,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
+            hybrid_models=hybrid_models,
         )
         num_floating_point_operations_since_last_log_event += num_floating_point_operations_in_batch
         train_state.num_floating_point_operations_so_far += num_floating_point_operations_in_batch
@@ -5376,13 +5580,13 @@ def train(
                     max_attention_logit,
                     pg_collection=model_pg_collection,
                     is_first_iteration=is_first_iteration,
-                    seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-                    total_real_tokens_in_batch=total_real_tokens_in_batch,
                     model=model,
                     callback_manager=callback_manager,
                     packed_sequence_stats=packed_sequence_stats,
                     num_microbatches=scheduled_num_microbatches,
                     embedding_min_norm_metrics=embedding_min_norm_metrics,
+                    moe_logging_metadata=moe_logging_metadata,
+                    num_floating_point_operations_in_batch=num_floating_point_operations_in_batch,
                 )
             # OTel: close the iteration-report super-span (parents params_norm + log;
             # its own uninstrumented time is the loss_scale sync + FLOPs bookkeeping).
@@ -5423,8 +5627,7 @@ def train(
             timers('interval-time', log_level=0).start(barrier=True)
             if cfg.logger.log_energy:
                 energy_monitor.resume()
-            if cfg.model.transformer.num_moe_experts is not None:
-                get_moe_metrics_tracker().clear()
+            get_moe_metrics_tracker().clear()
 
         # Miscellaneous post-training-step functions (e.g., FT heartbeats, GC).
         # Some of these only happen at specific iterations. Capture updated FLOPs accumulator
@@ -5497,7 +5700,7 @@ def train(
     # async worker (if enabled) if the code is meant to exit and not return from this
     # function.
     with _otel_managed_span('checkpoint', 'megatron.checkpoint.exit_finalize', is_goodput_span=True):
-        maybe_finalize_async_save(blocking=True, terminate=should_exit)
+        _finalize_async_saves_at_exit(terminate=should_exit)
     ft_integration.on_checkpointing_end(is_async_finalization=True)
 
     if cfg.logger.log_energy:
@@ -6102,10 +6305,33 @@ def broadcast_data_flags(*, do_train, do_valid, do_test):
     train_state.do_test = train_state.do_test or flags[2].item()
 
 
+def _dataloader_state_groups(model):
+    """Groups that index dataloader state, from the local model's process-group collection.
+
+    Mirrors the groups `save_checkpoint` is given: pp, and the data-distribution group (dp x
+    gtp_remat) the loader shards on. Empty for stock runs, which fall back to the MPU groups.
+    """
+    pg_collection = getattr(unwrap_model(model)[0], "pg_collection", None)
+    if pg_collection is None:
+        return {}
+    return {
+        "pp_group": getattr(pg_collection, "pp", None),
+        "dp_group": getattr(pg_collection, "dp_gtp_remat", None),
+    }
+
+
 def build_train_valid_test_data_iterators(
-    build_train_valid_test_datasets_provider, *, build_train_dataloader=True
+    build_train_valid_test_datasets_provider,
+    *,
+    build_train_dataloader=True,
+    pp_group=None,
+    dp_group=None,
 ):
-    """Build pretraining data iterators."""
+    """Build pretraining data iterators.
+
+    `pp_group` and `dp_group` (dp x gtp_remat) locate the dataloader state to restore; pass the
+    ones used on save. Unset falls back to the MPU groups.
+    """
 
     cfg = get_run_config()
 
@@ -6137,6 +6363,29 @@ def build_train_valid_test_data_iterators(
         train_data_iterator = _get_iterator(dl_type, train_dataloader)
     else:
         train_data_iterator = None
+
+    # Resume external-dataloader state saved by save_checkpoint. The model checkpoint has been
+    # loaded by now, so train_state.iteration is the iteration whose state we need. An initial
+    # finetune or pretrained-checkpoint load at iteration 0, or a fresh run with no --load at all,
+    # starts the data stream fresh; an ordinary --load that resolves to iteration 0 still looks
+    # for state, so strict mode catches it.
+    train_state = get_train_state()
+    starts_fresh = train_state.iteration == 0 and (
+        not cfg.checkpoint.load
+        or train_state.effective_finetune
+        or cfg.checkpoint.pretrained_checkpoint is not None
+    )
+    if train_data_iterator is not None and not starts_fresh:
+        dataloader_cfg = cfg.data.dataloader
+        dataloader_state_path = dataloader_cfg.dataloader_load or dataloader_cfg.dataloader_save
+        maybe_load_dataloader_state(
+            train_data_iterator,
+            train_state.iteration,
+            dataloader_state_path,
+            pp_group=pp_group,
+            dp_group=dp_group,
+            strict=dataloader_cfg.strict_dataloader_state_load,
+        )
 
     if valid_dataloaders is not None:
         # when using full validation, we need to override eval iters with the
