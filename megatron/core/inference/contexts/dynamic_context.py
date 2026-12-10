@@ -54,7 +54,7 @@ from .base_context import BaseInferenceContext
 from .gpu_view import ContextGPUView
 from .kv_block_allocator import MAX_CACHED_PROMPT_TOP_N_LOGPROBS, KVBlockAllocator
 from .mamba_replay_metadata import MambaReplayMetadata
-from .mamba_slot_allocator import MambaSlotAllocator
+from .mamba_slot_allocator import MambaSlotAllocator, _zero_slot_runs
 from .mtp_context_mixin import MTPContextMixin
 from .prefix_cache_block_state import PrefixCacheBlockState
 from .prefix_cache_registry import PrefixCacheRegistry
@@ -3395,10 +3395,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # Batch-zero newly allocated Mamba slots.
         if self._pending_mamba_zeros:
-            device = self.mamba_conv_states.device
-            indices = torch.tensor(self._pending_mamba_zeros, dtype=torch.long, device=device)
-            self.mamba_conv_states[:, indices] = 0.0
-            self.mamba_ssm_states[:, indices] = 0.0
+            # Slices of consecutive slots: no index tensor or gather to allocate per step.
+            _zero_slot_runs(self.mamba_conv_states, self._pending_mamba_zeros)
+            _zero_slot_runs(self.mamba_ssm_states, self._pending_mamba_zeros)
             self._pending_mamba_zeros.clear()
 
     def transfer_bookkeeping_to_gpu(
