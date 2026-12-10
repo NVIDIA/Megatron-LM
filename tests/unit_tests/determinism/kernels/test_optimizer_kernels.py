@@ -529,3 +529,34 @@ def test_bf16_master_copy_replays(recipe):
     assert_replays_bit_exact(
         copy, masters, replays=4, backward=False, contention=True, what=f"{recipe} master copy"
     )
+
+
+def test_mixed_optimizer_zero_counts_follow_each_child():
+    """Plain Muon and precision-aware Adam expose gradients through different attributes."""
+    from megatron.core import parallel_state
+    from megatron.core.optimizer.optimizer import ChainedOptimizer, FP32Optimizer
+
+    Utils.initialize_model_parallel()
+    try:
+        group = parallel_state.get_data_parallel_group()
+        config = OptimizerConfig(use_precision_aware_optimizer=True, log_num_zeros_in_grad=True)
+        matrix, table = [torch.nn.Parameter(torch.ones(4, device='cuda')) for _ in range(2)]
+        matrix.grad = torch.tensor([0, 0, 1, 1], dtype=matrix.dtype, device=matrix.device)
+        table.grad = torch.ones_like(table)
+        table.decoupled_grad = torch.ones_like(table)
+        children = []
+        for param, child_config in [
+            (matrix, config.without_precision_aware_optimizer()),
+            (table, config),
+        ]:
+            child = FP32Optimizer(torch.optim.Adam([param]), child_config, None)
+            child.grad_stats_parallel_group = group
+            children.append(child)
+        chain = ChainedOptimizer(children)
+
+        for zeros in (1, 3, 0):
+            table.decoupled_grad.fill_(1)
+            table.decoupled_grad[:zeros].zero_()
+            assert int(chain.count_zeros()) == (2 + zeros) * group.size()
+    finally:
+        Utils.destroy_model_parallel()
