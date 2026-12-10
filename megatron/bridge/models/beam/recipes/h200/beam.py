@@ -20,9 +20,13 @@
 The recipe follows Bridge's beam_pretrain_128gpu_h200_bf16_config at
 b690617f90af2419fcaf372dd31dda4a5712ce90, adapted to native MLM config ownership. No
 separate Bridge package is required. It is a from-scratch mock training preset for 16 H200
-nodes: TP2 with sequence parallelism, EP128 with the all-to-all dispatcher and full
-recompute of every layer. The precision-aware optimizer keeps BF16 gradients and Adam moments
-with FP32 master weights, which is what fits 501B parameters on 128 H200 GPUs.
+nodes: TP2 with sequence parallelism, EP128 with the all-to-all dispatcher, full recompute of
+every layer, and the precision-aware optimizer with FP32 master weights and BF16 Adam moments.
+
+One setting differs from Bridge's: gradients are reduced in FP32, not BF16. Beam keeps its
+router weights in FP32, and on Megatron-LM main the precision-aware optimizer's gradient norm
+fails on mixed BF16/FP32 gradients (Megatron Core bug, fix in #10375). Reducing in FP32 keeps
+every gradient FP32.
 
 Constructing the recipe reads only the Hugging Face config of reflection/Beam-1.0-501B-A23B
 at the revision Bridge pins (or its cached copy); no weights are downloaded. Training loads
@@ -84,7 +88,10 @@ def beam_pretrain_128gpu_h200_bf16_config() -> PretrainConfigContainer:
     cfg.optimizer.main_grads_dtype = torch.bfloat16
     cfg.optimizer.exp_avg_dtype = torch.bfloat16
     cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
-    cfg.ddp.grad_reduce_in_fp32 = False
+    # Bridge reduces gradients in BF16, but on Megatron-LM main the precision-aware optimizer's
+    # gradient norm fails on mixed BF16/FP32 gradients (Core bug, fix in #10375). Reducing in
+    # FP32 keeps every gradient FP32.
+    cfg.ddp.grad_reduce_in_fp32 = True
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_model = BEAM_HF_MODEL_ID
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"

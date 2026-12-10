@@ -246,7 +246,6 @@ H200_EXPECTED = {
     "optimizer.main_grads_dtype": torch.bfloat16,
     "optimizer.exp_avg_dtype": torch.bfloat16,
     "optimizer.exp_avg_sq_dtype": torch.bfloat16,
-    "ddp.grad_reduce_in_fp32": False,
     "ddp.check_for_large_grads": False,
     "ddp.bucket_size": None,
     "model.transformer.tensor_model_parallel_size": 2,
@@ -259,6 +258,11 @@ H200_EXPECTED = {
     "model.transformer.use_te_rng_tracker": False,
 }
 
+# Bridge reduces the H200 recipe's gradients in BF16. On Megatron-LM main the precision-aware
+# optimizer's gradient norm fails on Beam's mixed BF16/FP32 gradients (fix in #10375), so the
+# native recipe reduces them in FP32.
+H200_DIFFERENCES_FROM_BRIDGE = {"ddp.grad_reduce_in_fp32": True}
+
 
 def _value(cfg, dotted):
     value = cfg
@@ -268,19 +272,21 @@ def _value(cfg, dotted):
 
 
 @pytest.mark.parametrize(
-    "module,name,world_size,expected,data_parallel",
+    "module,name,world_size,expected,differences,data_parallel",
     [
-        pytest.param(*GB200, GB200_EXPECTED, 16, id="gb200"),
-        pytest.param(*H200, H200_EXPECTED, 64, id="h200"),
+        pytest.param(*GB200, GB200_EXPECTED, {}, 16, id="gb200"),
+        pytest.param(*H200, H200_EXPECTED, H200_DIFFERENCES_FROM_BRIDGE, 64, id="h200"),
     ],
 )
 def test_finalized_recipe_matches_bridge(
-    module, name, world_size, expected, data_parallel, launch_size
+    module, name, world_size, expected, differences, data_parallel, launch_size
 ):
+    """Bridge's values, apart from the recorded differences."""
     launch_size(world_size)
     cfg = getattr(module, name)()
     cfg.finalize()
     assert {key: _value(cfg, key) for key in expected} == expected
+    assert {key: _value(cfg, key) for key in differences} == differences
     assert cfg.get_data_parallel_size() == data_parallel
 
 
