@@ -6,11 +6,13 @@
 import importlib.util
 import json
 import marshal
+import os
 import py_compile
 import struct
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -530,6 +532,186 @@ assert cache.read_bytes() == before
                             str(level),
                             verifier,
                         ],
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_nan_constant_coalescing_is_rejected(self):
+        """Equal NaN bits do not make two distinct constants interchangeable."""
+        self.source.write_text(
+            "values = (1e1000 - 1e1000, 1e1000 - 1e1000)\nresult = len(set(values))\n"
+        )
+        py_compile.compile(str(self.source), doraise=True)
+        data = self.cache.read_bytes()
+        code = marshal.loads(data[16:])
+        pair = next(value for value in code.co_consts if isinstance(value, tuple))
+        self.assertIsNot(pair[0], pair[1])
+        changed = code.replace(
+            co_consts=tuple(
+                (pair[0], pair[0]) if value is pair else value for value in code.co_consts
+            )
+        )
+        original_result, changed_result = {}, {}
+        exec(code, original_result)  # pylint: disable=exec-used
+        exec(changed, changed_result)  # pylint: disable=exec-used
+        self.assertEqual(original_result["result"], 2)
+        self.assertEqual(changed_result["result"], 1)
+        self.cache.write_bytes(data[:16] + marshal.dumps(changed))
+        with self.assertRaisesRegex(ValueError, "bytecode does not match source"):
+            SOURCE.check_bytecode_cache(self.cache)
+
+    def test_non_string_aliases_are_bijective(self):
+        """Reject merged and split numeric, bytes and container constants."""
+        for factory in (
+            lambda: float("nan"),
+            lambda: bytes(bytearray(b"selected")),
+            lambda: tuple([float("nan")]),
+        ):
+            first, second = factory(), factory()
+            with self.subTest(type=type(first)):
+                self.assertFalse(SOURCE.same_constant_graph((first, second), (first, first)))
+                self.assertFalse(SOURCE.same_constant_graph((first, first), (first, second)))
+        self.assertTrue(SOURCE.same_constant_graph(("?", "?"), (chr(63), "?")))
+
+    def test_unordered_constants_preserve_later_alias_constraints(self):
+        """Ambiguous equal-bit NaNs need global matching across later constants."""
+        first, second = float("nan"), float("nan")
+        other_first, other_second = float("nan"), float("nan")
+        left_set, right_set = frozenset((first, second)), frozenset((other_first, other_second))
+        for anchor in (other_first, other_second):
+            with self.subTest(anchor=id(anchor)):
+                self.assertTrue(SOURCE.same_constant_graph((left_set, first), (right_set, anchor)))
+                self.assertFalse(
+                    SOURCE.same_constant_graph(
+                        (left_set, first, first), (right_set, other_first, other_second)
+                    )
+                )
+        large = frozenset(range(1500))
+        self.assertTrue(SOURCE.same_constant_graph(large, marshal.loads(marshal.dumps(large))))
+
+    def test_balanced_unordered_aliases_require_global_rollback(self):
+        """Equal reference counts cannot choose the later ordered anchors."""
+        first = frozenset(float("nan") for _ in range(4))
+        second = frozenset(float("nan") for _ in range(4))
+        expected = (first, tuple(first))
+        observed = (second, tuple(reversed(tuple(second))))
+        self.assertEqual(marshal.dumps(expected, 2), marshal.dumps(observed, 2))
+        self.assertTrue(SOURCE.same_constant_graph(expected, observed))
+
+    def test_balanced_unordered_topology_mismatch_is_rejected(self):
+        """Reject equal-valued, equal-degree graphs with different connectivity."""
+        left = [float("nan") for _ in range(8)]
+        right = [float("nan") for _ in range(8)]
+        cycle = frozenset((left[i], left[(i + 1) % 8]) for i in range(8))
+        split = frozenset((right[i], right[(i // 4) * 4 + (i + 1) % 4]) for i in range(8))
+        self.assertEqual(marshal.dumps(cycle, 2), marshal.dumps(split, 2))
+        self.assertFalse(SOURCE.same_constant_graph(cycle, split))
+
+    def test_large_valid_cache_matching_has_bounded_storage(self):
+        """Distinct and ambiguous members must not retain quadratic list copies."""
+        count = 6000
+        for ambiguous in (False, True):
+            with self.subTest(ambiguous=ambiguous):
+                members = (
+                    ["1e1000 - 1e1000"] * count
+                    if ambiguous
+                    else [repr(f"member_{i}") for i in range(count)]
+                )
+                self.source.write_text(
+                    "def member(x):\n    return x in {" + ",".join(members) + "}\n"
+                )
+                py_compile.compile(str(self.source), doraise=True)
+                tracemalloc.start()
+                try:
+                    SOURCE.check_bytecode_cache(self.cache)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                # The old suffix-copy stack exceeds 250 MiB for this fixture.
+                self.assertLess(peak, 64 * 1024 * 1024)
+
+    def test_large_ambiguous_compiler_cache_is_supported(self):
+        """A thousand equal-bit NaNs must not consume the Python call stack."""
+        self.source.write_text(
+            "def member(x):\n    return x in {"
+            + ",".join("1e1000 - 1e1000" for _ in range(1100))
+            + "}\n"
+        )
+        py_compile.compile(str(self.source), doraise=True)
+        SOURCE.check_bytecode_cache(self.cache)
+
+    def test_ambiguous_internal_alias_mutation_is_rejected(self):
+        """Prune changed member identities before exploring symmetric permutations."""
+        self.source.write_text(
+            "def member(x):\n    return x in {"
+            + ",".join("(1e1000 - 1e1000,1e1000 - 1e1000)" for _ in range(12))
+            + "}\n"
+        )
+        py_compile.compile(str(self.source), doraise=True)
+        data = self.cache.read_bytes()
+        code = marshal.loads(data[16:])
+        nested = next(value for value in code.co_consts if isinstance(value, type(code)))
+        members = next(value for value in nested.co_consts if isinstance(value, frozenset))
+        first, *others = members
+        changed_members = frozenset([*others, (first[0], first[0])])
+        changed_nested = nested.replace(
+            co_consts=tuple(
+                changed_members if value is members else value for value in nested.co_consts
+            )
+        )
+        changed = code.replace(
+            co_consts=tuple(
+                changed_nested if value is nested else value for value in code.co_consts
+            )
+        )
+        self.cache.write_bytes(data[:16] + marshal.dumps(changed))
+        with self.assertRaisesRegex(ValueError, "bytecode does not match source"):
+            SOURCE.check_bytecode_cache(self.cache)
+
+    def test_constant_matching_work_exhaustion_fails_closed(self):
+        """A finite comparison budget is never an acceptance path."""
+        with patch.object(SOURCE, "MAX_CONSTANT_MATCH_STEPS", 1):
+            with self.assertRaisesRegex(ValueError, "Invalid conversion bytecode cache"):
+                SOURCE.check_bytecode_cache(self.cache)
+
+    def test_nested_and_unordered_cache_constants_across_processes(self):
+        """Real compiler graphs remain valid across optimization and hash seeds."""
+        self.source.write_text(
+            "value = 3.14\nvalues = {3.14, 2.71, 1.0}\n"
+            "nans = {1e1000 - 1e1000, 1e1000 - 1e1000, 1e1000 - 1e1000}\n"
+            "def nested():\n    return (b'payload', (3.14, -0.0), frozenset({'a', 'b', 'c'}))\n"
+        )
+        writer = (
+            "import py_compile,sys; "
+            "py_compile.compile(sys.argv[1], optimize=int(sys.argv[2]), doraise=True)"
+        )
+        reader = """
+import importlib.util,pathlib,sys
+spec=importlib.util.spec_from_file_location('guard',sys.argv[1])
+guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
+level=int(sys.argv[3])
+cache=pathlib.Path(importlib.util.cache_from_source(sys.argv[2], optimization=str(level) if level else ''))
+guard.check_bytecode_cache(cache)
+"""
+        for level in (0, 1, 2):
+            for seed in ("1", "2", "random"):
+                with self.subTest(level=level, seed=seed):
+                    subprocess.run(
+                        [sys.executable, "-c", writer, str(self.source), str(level)],
+                        env={**os.environ, "PYTHONHASHSEED": "0"},
+                        check=True,
+                    )
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            "-c",
+                            reader,
+                            str(Path(SOURCE.__file__).resolve()),
+                            str(self.source),
+                            str(level),
+                        ],
+                        env={**os.environ, "PYTHONHASHSEED": seed},
                         text=True,
                         capture_output=True,
                     )

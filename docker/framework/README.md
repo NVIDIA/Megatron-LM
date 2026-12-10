@@ -73,9 +73,12 @@ For each conversion run, create a fresh observed report in its artifact director
 
 The verifier checks real `AutoBridge` imports and editable distribution metadata.
 Generated Python caches must match freshly compiled tracked source, including
-nested code and source filenames. The comparison normalizes marshal interning
-and reference-sharing state across interpreters. Malformed, trailing or altered
-bytecode still fails verification.
+nested code and source filenames. The comparison normalizes string interning across
+interpreters while preserving non-string constant sharing, including nested and
+unordered constants. Unordered matching uses shared member pools and iterative
+rollback, without retaining a copied pool for each choice. It rejects caches that
+exceed one million matching steps. An unusually ambiguous valid cache can hit this
+fail-closed work limit. Malformed, trailing or altered bytecode still fails verification.
 Fixture tests verify the guard's behavior, not a real image or conversion run:
 
 ```bash
