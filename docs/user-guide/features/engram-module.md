@@ -45,3 +45,6 @@ hidden_states = hidden_states + self.engram(hidden_states, input_ids)
 The loss on the updated states backpropagates through the fusion, input states and all
 trainable table rows. The distributed lookup routes row gradients back to the rank that
 owns each row. Pass the host's raw IDs to every pipeline stage containing an Engram layer.
+
+The Qwen PLE variant hashes raw token IDs, resets its history at EOS and uses
+Qwen's projection and normalization conventions. See [Use the Qwen PLE module](qwen-ple.md).
