@@ -3,6 +3,8 @@
 import enum
 import functools
 import logging
+import sys
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -244,6 +246,30 @@ class TestLocate:
         """Test _locate with valid path."""
         result = _locate("builtins.str")
         assert result == str
+
+    def test_locate_traverses_module_alias(self, monkeypatch):
+        module = ModuleType("locate_test_module")
+        module.alias = logging
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+        assert _locate("locate_test_module.alias.getLogger") is logging.getLogger
+
+    def test_locate_rejects_traversal_through_non_module(self):
+        with pytest.raises(ImportError, match="non-module object"):
+            _locate("builtins.str.upper")
+
+    def test_locate_rejects_instance_before_reading_property(self, monkeypatch):
+        class Holder:
+            @property
+            def value(self):
+                pytest.fail("The resolver read an attribute on an instance")
+
+        module = ModuleType("locate_test_module")
+        module.holder = Holder()
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+        with pytest.raises(ImportError, match="non-module object"):
+            _locate("locate_test_module.holder.value")
 
     def test_locate_empty_path(self):
         """Test _locate with empty path."""

@@ -495,7 +495,8 @@ def _locate(path: str) -> Any:
     Locate an object by name or dotted path, importing as necessary.
     This function attempts to import modules starting from the most specific path
     (back to front), making it possible to import objects where the final component
-    could be either a module or an attribute of the previous module.
+    could be either a module or an attribute of the previous module. Only modules
+    can be traversed to reach that final component.
     """
     if path == "":
         raise ImportError("Empty path")
@@ -519,6 +520,11 @@ def _locate(path: str) -> Any:
             # If this isn't the full path, get the remaining attributes
             remaining_parts = parts[i:]
             for part in remaining_parts:
+                if not inspect.ismodule(obj):
+                    raise ImportError(
+                        f"Cannot resolve '{path}': cannot look up '{part}' "
+                        f"on a non-module object of type '{type(obj).__name__}'."
+                    )
                 try:
                     obj = getattr(obj, part)
                 except AttributeError as exc_attr:
