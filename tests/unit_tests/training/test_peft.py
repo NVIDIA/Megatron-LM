@@ -122,6 +122,59 @@ def test_setup_can_rebuild_one_peft_recipe(monkeypatch, run_config):
         assert model[0].adapter.linear_out.weight.requires_grad
 
 
+def test_setup_resumes_adapter_state_from_custom_storage(monkeypatch, run_config):
+    from megatron.training import training
+
+    Utils.initialize_model_parallel()
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        run_config.validation.skip_train = True
+        run_config.model.peft = LoRAConfig(target_modules=["0"], dim=2)
+        run_config.checkpoint.load = "memory://adapter-run"
+        run_config.checkpoint.pretrained_checkpoint = "/base/already-loaded"
+        state = SimpleNamespace(iteration=0, consumed_train_samples=0, effective_finetune=False)
+
+        def make_builder(config):
+            model = nn.Sequential(nn.Linear(4, 4))
+            model.pg_collection = groups
+            chunks = [model]
+            for hook in config.pre_wrap_hooks:
+                chunks = hook(chunks)
+            return SimpleNamespace(build_distributed_models=lambda **kwargs: chunks)
+
+        class MemoryManager:
+            def load(self, ctx):
+                with torch.no_grad():
+                    for name, parameter in ctx.model[0].named_parameters():
+                        if ctx.adapter_key_filter(name):
+                            parameter.fill_(0.25)
+                ctx.train_state.consumed_train_samples = 56
+                return 7, 1234
+
+        monkeypatch.setattr(GPTModelConfig, "get_builder_cls", lambda self: make_builder)
+        monkeypatch.setattr(training, "get_checkpoint_manager", MemoryManager)
+        monkeypatch.setattr(training, "get_args", lambda: SimpleNamespace())
+        monkeypatch.setattr(training, "get_train_state", lambda: state)
+        monkeypatch.setattr(training, "get_timers", Mock())
+        monkeypatch.setattr(training, "get_one_logger", lambda: None)
+        monkeypatch.setattr(training, "has_nvidia_modelopt", False)
+        monkeypatch.setattr(training, "report_memory", Mock())
+        monkeypatch.setattr(training, "get_num_microbatches", lambda: 1)
+        monkeypatch.setattr(training, "get_current_global_batch_size", lambda: 1)
+        monkeypatch.setattr(training, "update_num_microbatches", Mock())
+        monkeypatch.setattr("megatron.training.utils.start_memory_history_recording", Mock())
+        monkeypatch.setattr("megatron.training.peft.utils.load_base_weights", Mock())
+        model, _, _ = training.setup_model_and_optimizer(None, cfg_container=run_config)
+        assert state.iteration == state.resume_iteration == 7
+        assert state.consumed_train_samples == 56
+        assert state.num_floating_point_operations_so_far == 1234
+        assert not state.effective_finetune
+        for parameter in model[0][0].adapter.parameters():
+            torch.testing.assert_close(parameter, torch.full_like(parameter, 0.25))
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("projections", [("gate",), ("up",), ("gate", "up")])
 def test_canonical_mlp_outputs_gradients_and_checkpoint(projections, tmp_path_dist_ckpt):
     Utils.initialize_model_parallel(1, 1)

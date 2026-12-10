@@ -186,7 +186,6 @@ from megatron.training.models.hybrid import (
     hybrid_metrics_group,
     is_hybrid_encoder_stage,
 )
-from megatron.training.peft.utils import adapter_checkpoint_exists
 from megatron.training.peft.utils import checkpoint_kwargs as peft_checkpoint_kwargs
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
@@ -2851,9 +2850,7 @@ def setup_model_and_optimizer(
 
     if (
         cfg.checkpoint.load is not None or cfg.checkpoint.pretrained_checkpoint is not None
-    ) and not getattr(args, 'moe_use_upcycling', False) and (
-        peft_config is None or adapter_checkpoint_exists(cfg.checkpoint, checkpointing_context)
-    ):
+    ) and not getattr(args, 'moe_use_upcycling', False):
         one_logger and one_logger.log_metrics(
             {'load_checkpoint_start_time': one_logger_utils.get_timestamp_in_ms()}
         )

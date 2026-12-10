@@ -72,6 +72,83 @@ def test_ep_shared_adapters_count_once_in_gradient_and_parameter_norms(run_confi
         Utils.destroy_model_parallel()
 
 
+def test_shared_expert_gradients_and_checkpoint_with_empty_rank(tmp_path_dist_ckpt, monkeypatch):
+    if Utils.world_size < 2:
+        pytest.skip("Requires two expert-parallel ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2, expert_tensor_parallel_size=1)
+    precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=2,
+            num_moe_experts=4,
+            expert_model_parallel_size=2,
+            expert_tensor_parallel_size=1,
+            gated_linear_unit=True,
+            gradient_accumulation_fusion=False,
+        )
+        adapter = ParallelLinearAdapter(
+            8,
+            16,
+            4,
+            alpha=8,
+            base_linear_name="mlp.experts.linear_fc1",
+            is_expert=True,
+            activation="identity",
+            row_init_method="normal",
+            model_parallel_config=config,
+            pg_collection=groups,
+        ).cuda()
+        assert enable_expert_parallel_grad_sync_in_finalize(adapter) == 2
+        x = torch.randn(0 if groups.ep.rank() == 0 else 5, 8, device="cuda", requires_grad=True)
+        ref_x = x.detach().clone().requires_grad_()
+        a = adapter.linear_in.weight.detach().clone().requires_grad_()
+        b = adapter.linear_out.weight.detach().clone().requires_grad_()
+        expected = F.linear(F.linear(ref_x, a), b) * 2
+        actual = adapter(x)
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(actual)
+        actual.backward(grad)
+        expected.backward(grad)
+        # No DDP wrapper here; exercise the production extra EP reduction separately.
+        monkeypatch.setattr(peft_utils, "finalize_model_grads", lambda *args, **kwargs: None)
+        peft_utils.finalize_model_grads_with_expert_adapter_sync(
+            [adapter], pg_collection=ProcessGroupCollection(), ep_group=groups.ep
+        )
+        torch.distributed.all_reduce(a.grad, group=groups.ep)
+        torch.distributed.all_reduce(b.grad, group=groups.ep)
+        torch.testing.assert_close(x.grad, ref_x.grad)
+        torch.testing.assert_close(adapter.linear_in.weight.grad, a.grad)
+        torch.testing.assert_close(adapter.linear_out.weight.grad, b.grad)
+        torch.optim.SGD(adapter.parameters(), lr=0.01).step()
+
+        metadata = {"dp_cp_group": groups.expt_dp}
+        state = adapter.sharded_state_dict(metadata=metadata)
+        for name in ("linear_in.weight", "linear_out.weight"):
+            assert isinstance(state[name], ShardedTensorFactory)
+            assert all(shard.global_shape[0] == 4 for shard in state[name].build())
+        saved = {name: p.detach().clone() for name, p in adapter.named_parameters()}
+        expected_after_step = adapter(x).detach()
+        dist_checkpointing.save(state, str(tmp_path_dist_ckpt))
+        with torch.no_grad():
+            for parameter in adapter.parameters():
+                parameter.zero_()
+        loaded = dist_checkpointing.load(
+            adapter.sharded_state_dict(metadata=metadata), str(tmp_path_dist_ckpt)
+        )
+        adapter.load_state_dict(loaded)
+        for name, parameter in adapter.named_parameters():
+            torch.testing.assert_close(parameter, saved[name], rtol=0, atol=0)
+        torch.testing.assert_close(adapter(x), expected_after_step, rtol=0, atol=0)
+    finally:
+        torch.set_float32_matmul_precision(precision)
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("input_is_parallel", [False, True])
 @pytest.mark.parametrize("empty_rank", [False, True])
 def test_shared_outer_gradients_and_checkpoint(

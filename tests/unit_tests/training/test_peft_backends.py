@@ -171,6 +171,66 @@ def test_fused_lora_preserves_bf16_override_inside_fp8(groups):
     assert torch.isfinite(x.grad).all()
 
 
+@pytest.mark.parametrize("backend", ["input_regather", "row_a2a"])
+def test_parallel_lora_matches_ordinary_communication(backend):
+    if Utils.world_size < 2:
+        pytest.skip("Requires two tensor-parallel ranks")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        row_parallel = backend == "row_a2a"
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=2,
+            tensor_model_parallel_size=2,
+            sequence_parallel=True,
+            gradient_accumulation_fusion=False,
+        )
+        kwargs = dict(
+            in_features=8,
+            out_features=8,
+            dim=4,
+            alpha=8,
+            input_is_parallel=row_parallel,
+            activation="identity",
+            base_linear_name="linear_fc2" if row_parallel else "linear_fc1",
+            row_init_method="normal",
+            model_parallel_config=config,
+            pg_collection=groups,
+            disable_sequence_parallel_comm=False,
+        )
+        ordinary = ParallelLinearAdapter(**kwargs).cuda()
+        optimized = ParallelLinearAdapter(
+            **kwargs,
+            sequence_parallel_input_regather=not row_parallel,
+            a2a_experimental=row_parallel,
+        ).cuda()
+        optimized.load_state_dict(ordinary.state_dict())
+        # Distinct sequence shards for regather; distinct hidden shards for row A2A.
+        x = torch.randn(8, 1, 4 if row_parallel else 8, device="cuda") + groups.tp.rank()
+        x.requires_grad_()
+        ref_x = x.detach().clone().requires_grad_()
+        if not row_parallel:
+            assert optimized._sequence_parallel_input_regather_eligibility(x) == (True, None)
+        actual, expected = optimized(x), ordinary(ref_x)
+        # A2A flattens token dimensions; LoRALinear restores the base output shape.
+        actual = actual.reshape_as(expected)
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(actual)
+        actual.backward(grad)
+        expected.backward(grad)
+        torch.testing.assert_close(x.grad, ref_x.grad)
+        for parameter, reference in zip(optimized.parameters(), ordinary.parameters()):
+            torch.testing.assert_close(parameter.grad, reference.grad)
+    finally:
+        torch.set_float32_matmul_precision(precision)
+        Utils.destroy_model_parallel()
+
+
 def test_shared_expert_lora_rejects_etp_greater_than_one():
     if Utils.world_size < 2:
         pytest.skip("Requires two tensor-parallel ranks")

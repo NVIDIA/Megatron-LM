@@ -204,6 +204,16 @@ class DefaultCheckpointManager:
         """Load a checkpoint with ``load_checkpoint``."""
         from megatron.training.checkpointing import load_checkpoint
 
+        if ctx.adapter_key_filter is not None:
+            from megatron.training.peft.utils import adapter_checkpoint_exists
+
+            # Only the native manager can interpret native checkpoint trackers.
+            # Custom managers decide whether their own storage contains adapter state.
+            if not adapter_checkpoint_exists(self.checkpoint_config, ctx.checkpointing_context):
+                if ctx.record_finetune and ctx.train_state is not None:
+                    ctx.train_state.effective_finetune = True
+                return 0, 0
+
         # The PEFT pre-wrap hook already loaded the base. Resume adapter state only,
         # including non-persistent checkpoints before the first persistent save.
         load_kwargs = {"pretrained_checkpoint": None} if ctx.adapter_key_filter is not None else {}

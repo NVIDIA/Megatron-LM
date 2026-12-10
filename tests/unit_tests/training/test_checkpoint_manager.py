@@ -217,9 +217,12 @@ class TestDefaultCheckpointManager:
             **groups,
         )
 
-        with patch(
-            "megatron.training.checkpointing.load_checkpoint", return_value=(5, 6)
-        ) as load_checkpoint:
+        with (
+            patch("megatron.training.peft.utils.adapter_checkpoint_exists", return_value=True),
+            patch(
+                "megatron.training.checkpointing.load_checkpoint", return_value=(5, 6)
+            ) as load_checkpoint,
+        ):
             result = cm.DefaultCheckpointManager(_config()).load(ctx)
 
         assert result == (5, 6)
@@ -246,6 +249,26 @@ class TestDefaultCheckpointManager:
             assert load_checkpoint.call_args.kwargs["pretrained_checkpoint"] is None
         else:
             assert "pretrained_checkpoint" not in load_checkpoint.call_args.kwargs
+
+    def test_new_adapter_run_does_not_reload_the_base(self):
+        config = _config()
+        config.pretrained_checkpoint = "/base/already-loaded-by-pre-wrap-hook"
+        state = SimpleNamespace(effective_finetune=False)
+        ctx = cm.CheckpointLoadContext(
+            model=[],
+            optimizer=None,
+            opt_param_scheduler=None,
+            adapter_key_filter=lambda key: ".adapter." in key,
+            train_state=state,
+            record_finetune=True,
+        )
+        with (
+            patch("megatron.training.peft.utils.adapter_checkpoint_exists", return_value=False),
+            patch("megatron.training.checkpointing.load_checkpoint") as load_checkpoint,
+        ):
+            assert cm.DefaultCheckpointManager(config).load(ctx) == (0, 0)
+        load_checkpoint.assert_not_called()
+        assert state.effective_finetune
 
     def test_contexts_carry_full_train_state_and_config(self):
         train_state, config = Mock(), Mock()
