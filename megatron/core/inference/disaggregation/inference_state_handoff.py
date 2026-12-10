@@ -31,6 +31,7 @@ from megatron.core.inference.disaggregation.pending_handoff_imports import (
     HandoffRequestMetadata,
     PendingKvImport,
     PendingSSMImport,
+    publishable_block_count,
 )
 from megatron.core.inference.disaggregation.ssm_reshard import SSMShardLayout, SSMStateDims
 from megatron.core.inference.disaggregation.transfer_backends.base import (
@@ -55,6 +56,38 @@ if TYPE_CHECKING:
     from megatron.core.inference.sampling_params import SamplingParams
 
 _SSM_STATE_KINDS = ("conv", "recurrent")
+
+
+def _pack_block_hash_salt(block_hash_salt: dict[int, str]) -> list[tuple[int, str]]:
+    """Encode an integer-keyed salt map without MessagePack map keys."""
+    return sorted(block_hash_salt.items())
+
+
+def _unpack_block_hash_salt(packed_salt) -> dict[int, str] | None:
+    """Decode and validate a position-to-salt sequence from handoff metadata."""
+    if packed_salt is None:
+        return None
+    if isinstance(packed_salt, dict):
+        entries = packed_salt.items()
+    elif isinstance(packed_salt, (list, tuple)):
+        entries = packed_salt
+    else:
+        raise TypeError("block_hash_salt must be a mapping or sequence of (position, salt) pairs.")
+    block_hash_salt = {}
+    for entry in entries:
+        if (
+            not isinstance(entry, (list, tuple))
+            or len(entry) != 2
+            or type(entry[0]) is not int
+            or entry[0] < 0
+            or not isinstance(entry[1], str)
+        ):
+            raise TypeError("block_hash_salt entries must be (non-negative int, str) pairs.")
+        position, salt = entry
+        if position in block_hash_salt:
+            raise ValueError(f"Duplicate block_hash_salt position: {position}.")
+        block_hash_salt[position] = salt
+    return block_hash_salt
 
 
 @dataclass(frozen=True)
@@ -298,8 +331,9 @@ class InferenceStateHandoffMixin:
         if self.context.is_hybrid_model:
             if role == "decode" and self.context.mamba_slot_allocator is not None:
                 raise RuntimeError(
-                    "A hybrid decode handoff writes directly into live SSM state; "
-                    "do not configure prefix_caching_mamba_gb on the decode engine"
+                    "A hybrid decode handoff writes directly into live SSM state, but "
+                    "this context allocated a Mamba prefix cache; build it with "
+                    "InferenceConfig.disaggregation_role='decode'"
                 )
         if self.context.kv_cache_management_mode != KVCacheManagementMode.PERSIST:
             raise ValueError(
@@ -342,7 +376,9 @@ class InferenceStateHandoffMixin:
         tp_size = get_pg_size(self.pg_collection.tp)
         tp_rank = get_pg_rank(self.pg_collection.tp)
 
-        # Compute this PP rank's global attention- and SSM-layer ranges.
+        # Compute this PP rank's global attention- and SSM-layer ranges. A stage without
+        # KV-cache layers reports 0 and owns an empty range, though its buffer keeps a
+        # placeholder plane.
         pp_size = get_pg_size(self.pg_collection.pp)
         pp_rank = get_pg_rank(self.pg_collection.pp)
         local_num_layers = self.context.num_attention_layers
@@ -403,12 +439,20 @@ class InferenceStateHandoffMixin:
                     f"SSM state shape implies {nheads_global} global heads, "
                     f"but model config specifies {configured_nheads}"
                 )
+            # Mamba2 stores recurrent state as [heads, headdim, d_state]; Gated DeltaProduct
+            # stores [heads, d_state, headdim] and packs H value and key conv bands.
+            num_householder = int(getattr(self.context, "gdp_num_householder", 0) or 0)
+            if num_householder > 0:
+                d_state, headdim = int(ssm_shape[-2]), int(ssm_shape[-1])
+            else:
+                headdim, d_state = int(ssm_shape[-2]), int(ssm_shape[-1])
             ssm_dims = SSMStateDims(
                 nheads=nheads_global,
-                headdim=int(ssm_shape[-2]),
-                d_state=int(ssm_shape[-1]),
+                headdim=headdim,
+                d_state=d_state,
                 ngroups=int(model_config.mamba_num_groups),
                 d_conv=int(conv_shape[-1]),
+                num_householder=max(1, num_householder),
             )
             ssm_layout = SSMShardLayout(
                 global_rank=rank,
@@ -744,7 +788,7 @@ class InferenceStateHandoffMixin:
             kv_meta = dict(kv_meta)
         kv_meta["resume_tokens"] = prepared.resume_tokens
         if request.block_hash_salt is not None:
-            kv_meta["block_hash_salt"] = request.block_hash_salt
+            kv_meta["block_hash_salt"] = _pack_block_hash_salt(request.block_hash_salt)
         if prepared.resume_log_probs:
             kv_meta["resume_log_probs"] = prepared.resume_log_probs
         if ssm_meta is not None:
@@ -850,6 +894,11 @@ class InferenceStateHandoffMixin:
         if self._kv_transfer_agent is None:
             raise RuntimeError("KV handoff received without a transfer backend")
 
+        block_hash_salt = _unpack_block_hash_salt(kv_meta.get("block_hash_salt"))
+        if block_hash_salt is not None:
+            kv_meta = dict(kv_meta)
+            kv_meta["block_hash_salt"] = block_hash_salt
+
         resume_tokens = (
             [int(token) for token in kv_meta.get("resume_tokens", [])]
             if isinstance(kv_meta, dict)
@@ -879,7 +928,7 @@ class InferenceStateHandoffMixin:
 
         prompt_tensor = torch.tensor(prompt, dtype=torch.int64)
         hashes = compute_block_hashes_batched(
-            prompt_tensor, self.context.block_size_tokens, cache_salt=kv_meta.get("block_hash_salt")
+            prompt_tensor, self.context.block_size_tokens, cache_salt=block_hash_salt
         )
         num_blocks = transfer_block_count(kv_meta, src_block_ids)
         expected_blocks = (
@@ -944,9 +993,13 @@ class InferenceStateHandoffMixin:
         if self.context.num_prefill_requests or self.context.chunked_prefill_request_id != -1:
             return False
         allocator = self.context.kv_block_allocator
-        cached_blocks = self._find_cached_handoff_prefix(handoff.hashes, handoff.num_blocks)
+        cached_blocks, shared_block_count = self._find_cached_handoff_prefix(
+            handoff.hashes, handoff.num_blocks, handoff.prompt
+        )
 
-        hashes_to_import = handoff.hashes[len(cached_blocks) : handoff.num_blocks]
+        hashes_to_import = handoff.hashes[
+            len(cached_blocks) : publishable_block_count(handoff.num_blocks, shared_block_count)
+        ]
         num_blocks_to_import = handoff.num_blocks - len(cached_blocks)
         resume_tokens = handoff.resume_tokens
         resume_log_probs = handoff.resume_log_probs
@@ -989,7 +1042,8 @@ class InferenceStateHandoffMixin:
         allocated_blocks = [int(block) for block in allocated_blocks_tensor.tolist()]
         imported_blocks = allocated_blocks[:num_blocks_to_import]
         continuation_blocks = allocated_blocks[num_blocks_to_import:]
-        self.context._initialize_mha_value_pages(continuation_blocks)
+        # The transfer writes the imported blocks; only the decode continuation needs zeroing.
+        self.context._queue_kv_page_zeroing(continuation_blocks)
         local_blocks = cached_blocks + imported_blocks
         owned_blocks_tensor = torch.tensor(
             local_blocks + continuation_blocks, dtype=torch.int32, device="cpu"
@@ -1051,6 +1105,7 @@ class InferenceStateHandoffMixin:
             block_hash_salt=handoff.kv_meta.get("block_hash_salt"),
             request_metadata=handoff.request_metadata,
             cached_prefix_block_count=len(cached_blocks),
+            shared_block_count=shared_block_count,
             handle=handle,
             future=handoff.future,
             ssm=ssm_import,
@@ -1095,19 +1150,41 @@ class InferenceStateHandoffMixin:
             if self._pending_handoff_hash_owners.get(block_hash) == request_id:
                 self._pending_handoff_hash_owners.pop(block_hash)
 
-    def _find_cached_handoff_prefix(self, hashes: list[int], num_blocks: int) -> list[int]:
+    def _find_cached_handoff_prefix(
+        self, hashes: list[int], num_blocks: int, prompt: list[int]
+    ) -> tuple[list[int], int | None]:
         """Find the contiguous handoff prefix already cached on decode.
 
+        With the MTP KV cache, a block's final draft slot pairs its last token with the token
+        after the block, which the block hash does not cover. As in the local prefix match
+        (`_mtp_trim_prefix_match`), a cached block is reused only while that token matches this
+        prompt's; the imported copy of a declined block, and every block after it, stay private.
+
         Side: decode engine; pull and push transport paths.
+
+        Returns:
+            (tuple): the cached block ids to reuse, and how many leading prompt blocks this
+            import may publish in the prefix cache (None: no limit, nothing was declined).
         """
 
+        mtp_next_token = None
+        if getattr(self.context, "enable_mtp_kv_cache", False):
+            mtp_next_token = self.context.kv_block_allocator.pc_state.block_mtp_next_token
+        block_size = self.context.block_size_tokens
         cached_blocks = []
-        for block_hash in hashes[:num_blocks]:
+        for index, block_hash in enumerate(hashes[:num_blocks]):
             block_id = self.context.prefix_cache_registry.kv_hash_to_block_id.get(block_hash)
             if block_id is None:
                 break
+            if mtp_next_token is not None:
+                next_index = (index + 1) * block_size
+                our_next = int(prompt[next_index]) if next_index < len(prompt) else -1
+                producer_next = int(mtp_next_token[block_id])
+                if producer_next < 0 or producer_next != our_next:
+                    # Another request owns this hash with a different draft slot.
+                    return cached_blocks, len(cached_blocks)
             cached_blocks.append(int(block_id))
-        return cached_blocks
+        return cached_blocks, None
 
     def _handoff_capacity_available(self, num_blocks: int, cached_blocks: list[int]) -> bool:
         """Check capacity in the rank-local mirror of model-parallel allocator state.
@@ -1235,7 +1312,8 @@ class InferenceStateHandoffMixin:
         allocator = self.context.kv_block_allocator
         local_blocks = pending.local_blocks
         cached_prefix_block_count = pending.cached_prefix_block_count
-        registration_end = min(len(local_blocks), len(pending.hashes))
+        hashed_block_count = min(len(local_blocks), len(pending.hashes))
+        registration_end = publishable_block_count(hashed_block_count, pending.shared_block_count)
         num_hashes_to_register = registration_end - cached_prefix_block_count
 
         if num_hashes_to_register > 0:
@@ -1245,11 +1323,24 @@ class InferenceStateHandoffMixin:
                 pending.hashes[block_idx - 1] if block_idx > 0 else 0
                 for block_idx in range(cached_prefix_block_count, registration_end)
             ]
-            allocator.register_kv_block_hashes(
+            registered = allocator.register_kv_block_hashes(
                 local_blocks[cached_prefix_block_count:registration_end],
                 pending.hashes[cached_prefix_block_count:registration_end],
                 parent_hashes=parent_hashes,
             )
+            if getattr(self.context, "enable_mtp_kv_cache", False):
+                # The token each imported block's final draft slot is paired with, as the local
+                # prefill records it: the prompt's next token, or -1 at the end of the prompt.
+                block_size = self.context.block_size_tokens
+                newly_registered = set(registered)
+                for block_idx in range(cached_prefix_block_count, registration_end):
+                    block_id = local_blocks[block_idx]
+                    if block_id not in newly_registered:
+                        continue
+                    next_index = (block_idx + 1) * block_size
+                    allocator.pc_state.block_mtp_next_token[block_id] = (
+                        int(pending.prompt[next_index]) if next_index < len(pending.prompt) else -1
+                    )
         self._release_handoff_hash_reservations(
             pending.request_id, pending.hashes[cached_prefix_block_count:registration_end]
         )
@@ -1271,11 +1362,14 @@ class InferenceStateHandoffMixin:
             pending.sampling_params,
             offload_params=pending.offload_params,
             precomputed_block_hashes=(
-                pending.hashes[:registration_end] if registration_end > 0 else None
+                pending.hashes[:hashed_block_count] if hashed_block_count > 0 else None
             ),
         )
 
         request = self.get_request(pending.request_id)
+        if registration_end < hashed_block_count:
+            # Keep the unpublished suffix private for any later registration (e.g. recompute).
+            request.mtp_private_suffix_start = registration_end
         # The precomputed hashes already use this salt. Retain it for extending
         # the chain after eviction, without hashing the same prompt twice.
         request.block_hash_salt = pending.block_hash_salt
@@ -1314,6 +1408,11 @@ class InferenceStateHandoffMixin:
                 if first_token in self._terminating_token_ids(request) or stop_word_hit:
                     # Preserve the cause even when the matched string was stripped.
                     request.finish_reason = "stop"
+                if self.context.num_speculative_tokens > 0 and request.generated_tokens:
+                    # The prefill engine's step emitted this token; record it as a collocated
+                    # engine would, after stop-word trimming, so acceptance_step_lengths sums
+                    # to the generated length.
+                    request.acceptance_step_lengths.append(1)
 
             request.num_cached_tokens = len(pending.prompt)
             finished = request.finish_reason == "stop" or (
@@ -1376,7 +1475,9 @@ class InferenceStateHandoffMixin:
         Side: decode engine; pull and push transport paths.
         """
 
-        registration_end = min(len(pending.local_blocks), len(pending.hashes))
+        registration_end = publishable_block_count(
+            min(len(pending.local_blocks), len(pending.hashes)), pending.shared_block_count
+        )
         owned_blocks = pending.local_blocks + pending.continuation_blocks
         if owned_blocks:
             block_tensor = torch.tensor(owned_blocks, dtype=torch.int32, device="cpu")
