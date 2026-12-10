@@ -253,6 +253,13 @@ python -m torch.distributed.run --standalone --nproc-per-node=1 -m pytest -q \
   requests and pending cleanup before stopping all ranks.
 - Decode health probes wait up to five seconds for fresh progress from the
   engine's scheduling loop, without scheduling prompt prefill on a decode engine.
+- When a generation epoch is set, a completed generation's final chunk carries
+  `engine_data.policy_epoch`: the `[token_index, epoch]` boundaries of the
+  weights that generated it (one at admission, one more per
+  `set_generation_epoch` while it ran). Clients receive it in
+  `nvext.engine_data` by requesting `nvext.extra_fields: ["engine_data"]`.
+  Without an epoch, and on partial or cancelled chunks, there is no
+  `engine_data`.
 - Engine failures are returned as errors, including failures received through
   the normal final-result channel. Selected-token logprobs and
   `sampling_options.include_stop_str_in_output` are supported; nonzero
