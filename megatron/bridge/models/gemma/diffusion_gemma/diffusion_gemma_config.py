@@ -109,12 +109,6 @@ class DiffusionGemmaModelConfig(Gemma4VLModelConfig):
     its own coin, and the first pass runs whenever the probability is positive, so every rank runs
     the same forwards."""
 
-    diffusion_self_conditioning_shared_draw: bool = False
-    """Draw one coin per microbatch, shared by every rank that runs the forward's collectives
-    together, and skip the first pass when it says no. Each example keeps the configured probability
-    and the skipped passes save their cost, but the examples of a microbatch (with one microbatch per
-    rank, a whole step) share the outcome, which adds step-to-step gradient variance."""
-
     diffusion_decoder_loss_weight: float = 1.0
     diffusion_encoder_loss_weight: float = 1.0
     """Weights of the denoising loss and of the encoder's next-token loss on the clean target."""
