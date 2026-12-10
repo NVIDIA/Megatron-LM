@@ -16,7 +16,7 @@ from torch.nn import functional as F
 
 from examples.bridge.ergo.parallel_fixture import write_fixture
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion.model_bridge import _megatron_local_name_to_global
+from megatron.bridge.conversion.model_bridge import _megatron_local_name_to_global
 from megatron.core import parallel_state as mpu
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2

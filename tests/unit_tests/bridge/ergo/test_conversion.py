@@ -8,8 +8,8 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
 from megatron.bridge.models.ergo.conversion import copy_ergo_rows
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource, StateDict
 
 
 @pytest.fixture
@@ -201,9 +201,9 @@ def test_mxfp4_source_manifest_detects_missing_scale_and_unused_weight():
 
 def test_full_ergo_config_round_trips_through_128_hybrid_layers():
     from megatron.bridge import AutoBridge
+    from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
     from megatron.bridge.models.ergo.ergo_bridge import ErgoBridge
     from megatron.bridge.models.ergo.hf_config import ErgoConfig
-    from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
 
     # Full release geometry; this test builds only metadata, with no parameters.
     source = ErgoConfig(

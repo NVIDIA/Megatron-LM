@@ -12,8 +12,8 @@ import torch
 from safetensors.torch import load_file
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion.checkpoint import temporary_distributed_context
-from megatron.bridge.models.conversion.utils import unwrap_model
+from megatron.bridge.conversion.checkpoint import temporary_distributed_context
+from megatron.bridge.conversion.utils import unwrap_model
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 

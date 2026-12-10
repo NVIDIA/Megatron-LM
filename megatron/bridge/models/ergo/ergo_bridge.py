@@ -10,14 +10,14 @@ from pathlib import Path
 import torch
 from torch.distributed.tensor import DTensor
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, MegatronWeightTuple
-from megatron.bridge.models.conversion.param_mapping import (
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge, MegatronWeightTuple
+from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     ConcatenatedQKVMapping,
     ReplicatedMapping,
 )
-from megatron.bridge.models.conversion.utils import unwrap_model
+from megatron.bridge.conversion.utils import unwrap_model
 from megatron.bridge.models.ergo.conversion import (
     ErgoWeightShapeError,
     copy_ergo_rows,

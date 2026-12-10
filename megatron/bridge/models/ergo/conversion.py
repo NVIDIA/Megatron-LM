@@ -13,8 +13,8 @@ from pathlib import Path
 
 import torch
 
-from megatron.bridge.models.conversion.quantization_utils import dequantize_mxfp4_e2m1_packed
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.conversion.quantization_utils import dequantize_mxfp4_e2m1_packed
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.utils.common import extract_expert_number_from_param
 
 

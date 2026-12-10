@@ -8,8 +8,8 @@ from typing import ClassVar
 
 import torch
 
-from megatron.bridge.models.hybrid import BridgeHybridModelBuilder, BridgeHybridModelConfig
-from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.models.common.hybrid import BridgeHybridModelBuilder, BridgeHybridModelConfig
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.utils import is_layer_window_attention

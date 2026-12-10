@@ -6,7 +6,7 @@ import shutil
 from copy import copy
 from pathlib import Path
 
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 
 
 class ErgoPretrained(PreTrainedCausalLM):
