@@ -90,6 +90,12 @@ Groups have the following constraints:
 - EP overlap requires built-in layers. It does not support MTP, mHC connections,
   wide residual streams or MoE shortcut connections.
 
+Code that reads a pattern segment parses it with `HybridLayerPattern.parse()`.
+`layers` lists one symbol per physical layer, and `schedule_group_sizes` lists
+the number of layers in each schedule entry. `validate_segment_layers()` and
+`select_pipeline_segment()` return one layer config per physical layer, so their
+callers do not handle brackets.
+
 ## 2. How to Convert a Checkpoint
 
 There are two ways to bring `GPTModel` weights into a `HybridModel` run. Both

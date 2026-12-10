@@ -67,17 +67,16 @@ def _get_hash_moe_layer_threshold(
         return 0
 
     from megatron.core.models.hybrid.hybrid_layer_allocation import (
+        HybridLayerPattern,
         PipelineSplit,
         Symbols,
-        flatten_layer_type_list,
-        parse_segment_layers,
     )
     from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 
     if isinstance(main_pattern, str) or main_pattern is None:
-        global_layers = flatten_layer_type_list(
-            parse_segment_layers((main_pattern or '').replace(Symbols.PIPE, ''))
-        )
+        global_layers = HybridLayerPattern.parse(
+            (main_pattern or '').replace(Symbols.PIPE, '')
+        ).layers
     else:
         global_layers = [entry for entry in main_pattern if entry is not PipelineSplit]
     moe_layer_numbers = [
@@ -94,9 +93,7 @@ def _get_hash_moe_layer_threshold(
 
 
 def _validate_hash_moe_pipeline_placement(
-    layer_type_list: Sequence[
-        str | tuple[str, ...] | TransformerConfig | tuple[TransformerConfig, ...]
-    ],
+    layer_type_list: Sequence[str | TransformerConfig],
     layer_offset: int,
     hash_moe_layer_threshold: int,
     pre_process: bool,
@@ -105,14 +102,12 @@ def _validate_hash_moe_pipeline_placement(
     if hash_moe_layer_threshold <= 0 or pre_process:
         return
 
-    from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, flatten_layer_type_list
+    from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
     from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 
     local_hash_layer_numbers = [
         layer_offset + local_layer_number
-        for local_layer_number, layer_type in enumerate(
-            flatten_layer_type_list(layer_type_list), start=1
-        )
+        for local_layer_number, layer_type in enumerate(layer_type_list, start=1)
         if (layer_type == Symbols.MOE or type(layer_type) is MoELayerConfig)
         and layer_offset + local_layer_number <= hash_moe_layer_threshold
     ]
@@ -324,8 +319,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             PipelineSplit,
             parse_hybrid_layer_config_list,
             parse_hybrid_pattern,
-            select_pipeline_segment,
             select_pipeline_segment_from_config_list,
+            select_pipeline_segment_pattern,
         )
 
         self.mtp_pattern = None
@@ -334,6 +329,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         self._mtp_uses_mla = self.config.multi_latent_attention
         logging_pg_kwargs = _hybrid_logging_pg_kwargs(self.pg_collection)
         mtp_overlap_configs = (self.config,)
+        schedule_group_sizes = None
         if self.hybrid_layer_config_list is not None:
             if self.config.pipeline_model_parallel_layout is not None:
                 raise ValueError(
@@ -429,15 +425,19 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     "Use hybrid_layer_pattern with '/' separators (e.g., 'M*M*/MM/MM') "
                     "or hybrid_layer_config_list with MTPSplit markers."
                 )
-            layer_config_list, layer_offset = select_pipeline_segment(
+            segment_pattern, layer_offset = select_pipeline_segment_pattern(
                 parsed_pattern.main_pattern or '',
-                self.config,
                 self.pg_collection.pp,
                 vp_stage,
                 first_stage_layers=self.config.num_layers_in_first_pipeline_stage,
                 last_stage_layers=self.config.num_layers_in_last_pipeline_stage,
                 **logging_pg_kwargs,
             )
+            layer_utils.validate_tp_comm_overlap(self.config, "".join(segment_pattern.layers))
+            layer_config_list = segment_pattern.layer_configs(self.config)
+            # Brackets only group EP-overlap schedule entries.
+            if segment_pattern.has_groups:
+                schedule_group_sizes = segment_pattern.schedule_group_sizes
 
         # Validate the full architecture, including MTP heads on other pipeline stages.
         if self.config.mtp_kl_loss_weight > 0 and (
@@ -563,6 +563,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 use_cpu_initialization=self.config.use_cpu_initialization,
                 cp_group=self.pg_collection.cp,
             )
+        # Only grouped patterns pass schedule_group_sizes, so other stack specs see main's kwargs.
+        schedule_kwargs = (
+            {} if schedule_group_sizes is None else {"schedule_group_sizes": schedule_group_sizes}
+        )
         self.decoder = build_module(
             hybrid_stack_spec,
             self.config,
@@ -574,6 +578,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             pg_collection=self.pg_collection,
             hash_moe_layer_threshold=hash_moe_layer_threshold or None,
             name="decoder",
+            **schedule_kwargs,
         )
 
         # MTP block - uses mtp_block_spec from hybrid_stack_spec.submodules

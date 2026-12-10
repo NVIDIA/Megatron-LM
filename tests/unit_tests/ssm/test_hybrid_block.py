@@ -13,7 +13,11 @@ from megatron.core.extensions.transformer_engine import TEDotProductAttention
 from megatron.core.inference.config import MambaInferenceStateConfig
 from megatron.core.models.hybrid.fine_grained_callables import build_hybrid_stack_callables
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
-from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, validate_segment_layers
+from megatron.core.models.hybrid.hybrid_layer_allocation import (
+    HybridLayerPattern,
+    Symbols,
+    validate_segment_layers,
+)
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     gated_delta_product_stack_spec,
     hybrid_inference_stack_spec,
@@ -56,8 +60,17 @@ def _make_pg_collection():
 
 
 def _num_physical_layers(layer_pattern: str) -> int:
-    """Number of physical layers in a segment pattern (bracketed groups flattened)."""
-    return len(layer_pattern.replace(Symbols.GROUP_START, '').replace(Symbols.GROUP_END, ''))
+    """Number of physical layers in a segment pattern."""
+    return HybridLayerPattern.parse(layer_pattern).num_layers()
+
+
+def _stack_layer_kwargs(layer_pattern: str, config) -> dict:
+    """HybridStack layer arguments for a segment pattern, including its schedule groups."""
+    pattern = HybridLayerPattern.parse(layer_pattern)
+    kwargs = {"layer_config_list": pattern.layer_configs(config)}
+    if pattern.has_groups:
+        kwargs["schedule_group_sizes"] = pattern.schedule_group_sizes
+    return kwargs
 
 
 @pytest.mark.parametrize("pp_layer_offset", [0, 5])
@@ -273,7 +286,7 @@ def test_group_inference_offsets_match_flat_layers(monkeypatch, layer_pattern, p
         HybridStack(
             config,
             hybrid_stack_spec.submodules,
-            layer_config_list=validate_segment_layers(pattern, config),
+            **_stack_layer_kwargs(pattern, config),
             pp_layer_offset=pp_layer_offset,
             post_process=False,
             pg_collection=_make_pg_collection(),
@@ -320,7 +333,7 @@ def test_group_inference_state_matches_flat_layers(monkeypatch, layer_pattern):
         stack = HybridStack(
             config,
             hybrid_stack_spec.submodules,
-            layer_config_list=validate_segment_layers(pattern, config),
+            **_stack_layer_kwargs(pattern, config),
             post_process=False,
             pg_collection=_make_pg_collection(),
         )
@@ -927,12 +940,11 @@ class TestHybridBlock:
             use_cpu_initialization=True,
             **config_kwargs,
         )
-        layer_config_list = validate_segment_layers(layer_pattern, transformer_config)
         modules = stack_spec.submodules
         return HybridStack(
             transformer_config,
             modules,
-            layer_config_list=layer_config_list,
+            **_stack_layer_kwargs(layer_pattern, transformer_config),
             pp_layer_offset=0,
             pg_collection=self.get_pg_collection(),
         )
@@ -1024,11 +1036,10 @@ class TestHybridBlock:
             attention_dropout=0.0,
             use_cpu_initialization=True,
         )
-        layer_config_list = validate_segment_layers(layer_pattern, transformer_config)
         return HybridStack(
             transformer_config,
             hybrid_stack_spec.submodules,
-            layer_config_list=layer_config_list,
+            **_stack_layer_kwargs(layer_pattern, transformer_config),
             pp_layer_offset=0,
             pg_collection=self.get_pg_collection(),
         )
@@ -1048,11 +1059,10 @@ class TestHybridBlock:
             attention_dropout=0.0,
             use_cpu_initialization=True,
         )
-        layer_config_list = validate_segment_layers(layer_pattern, transformer_config)
         return HybridStack(
             transformer_config,
             hybrid_stack_spec.submodules,
-            layer_config_list=layer_config_list,
+            **_stack_layer_kwargs(layer_pattern, transformer_config),
             pp_layer_offset=0,
             pg_collection=self.get_pg_collection(
                 required_pgs=[
@@ -1223,7 +1233,7 @@ class TestHybridBlock:
         block = HybridStack(
             config,
             wide_residual_hybrid_stack_spec.submodules,
-            layer_config_list=validate_segment_layers(layer_pattern, config),
+            **_stack_layer_kwargs(layer_pattern, config),
             pp_layer_offset=pp_layer_offset,
             post_layer_norm=False,
             post_process=False,
@@ -1559,11 +1569,13 @@ class TestHybridBlock:
             num_attention_heads=4,
             use_cpu_initialization=True,
         )
-        layer_config_list = validate_segment_layers(layer_pattern, transformer_config)
+        pattern = HybridLayerPattern.parse(layer_pattern)
+        layer_config_list = pattern.layer_configs(transformer_config)
         block = HybridStack(
             transformer_config,
             hybrid_stack_spec.submodules,
             layer_config_list=layer_config_list,
+            schedule_group_sizes=pattern.schedule_group_sizes,
             pp_layer_offset=0,
             pg_collection=self.get_pg_collection(),
         )
@@ -1576,11 +1588,13 @@ class TestHybridBlock:
             MLPLayer,
         ]
         assert [layer.layer_number for layer in block.layers] == [1, 2, 3, 4]
-        assert block.layers[1].config is layer_config_list[1][0]
-        assert block.layers[2].config is layer_config_list[1][1]
+        assert all(
+            layer.config is layer_config
+            for layer, layer_config in zip(block.layers, layer_config_list)
+        )
 
     def test_group_layer_type_list_builds_flat_physical_layers(self):
-        """The deprecated symbol constructor preserves the same schedule boundaries."""
+        """The deprecated symbol constructor accepts the same schedule boundaries."""
         transformer_config = TransformerConfig(
             hidden_size=256, num_layers=3, num_attention_heads=4, use_cpu_initialization=True
         )
@@ -1588,13 +1602,39 @@ class TestHybridBlock:
             block = HybridStack(
                 transformer_config,
                 hybrid_stack_spec.submodules,
-                layer_type_list=[Symbols.MAMBA, (Symbols.ATTENTION, Symbols.MLP)],
+                layer_type_list=[Symbols.MAMBA, Symbols.ATTENTION, Symbols.MLP],
+                schedule_group_sizes=(1, 2),
                 pp_layer_offset=0,
                 pg_collection=self.get_pg_collection(),
             )
         assert block.schedule_group_sizes == (1, 2)
         assert block.layer_type_list == ['M', '*', '-']
         assert [layer.layer_number for layer in block.layers] == [1, 2, 3]
+
+    @pytest.mark.parametrize(
+        ("layer_pattern", "schedule_group_sizes", "match"),
+        [
+            ("*-", (1,), "do not partition"),
+            ("*-", (0, 2), "do not partition"),
+            ("E*", (2,), "last"),
+        ],
+    )
+    def test_invalid_schedule_groups_raise(self, layer_pattern, schedule_group_sizes, match):
+        transformer_config = TransformerConfig(
+            hidden_size=256,
+            num_layers=2,
+            num_attention_heads=4,
+            num_moe_experts=2,
+            use_cpu_initialization=True,
+        )
+        with pytest.raises(ValueError, match=match):
+            HybridStack(
+                transformer_config,
+                hybrid_stack_spec.submodules,
+                layer_config_list=validate_segment_layers(layer_pattern, transformer_config),
+                schedule_group_sizes=schedule_group_sizes,
+                pg_collection=self.get_pg_collection(),
+            )
 
     @pytest.mark.parametrize("stack_spec", [hybrid_stack_spec, hybrid_inference_stack_spec])
     @pytest.mark.parametrize("grouped_pattern", ["[*-]", "M[*-]", "[M*-]", "[**-]"])
@@ -1614,7 +1654,7 @@ class TestHybridBlock:
             block = HybridStack(
                 transformer_config,
                 stack_spec.submodules,
-                layer_config_list=validate_segment_layers(layer_pattern, transformer_config),
+                **_stack_layer_kwargs(layer_pattern, transformer_config),
                 pp_layer_offset=pp_layer_offset,
                 pg_collection=self.get_pg_collection(),
             )

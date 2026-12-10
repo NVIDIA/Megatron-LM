@@ -24,6 +24,7 @@ from transformers import PretrainedConfig
 from megatron.bridge.conversion.param_mapping import MegatronParamMapping
 from megatron.bridge.conversion.transformers_compat import full_attention_interval_from_hf
 from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
+from megatron.core.models.hybrid.hybrid_layer_allocation import HybridLayerPattern
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.transformer.enums import LayerType
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -115,8 +116,7 @@ def configure_qwen35_hybrid(config_kwargs: dict[str, Any], text_config: Pretrain
 
 def qwen35_hf_layer_config(pattern: str) -> dict[str, Any]:
     """Recover HF block counts and attention order from a finalized Hybrid pattern."""
-    # Pipes and EP-overlap group brackets are scheduling syntax, not layers.
-    main_pattern = pattern.split("/")[0].translate(str.maketrans("", "", "|[]"))
+    main_pattern = HybridLayerPattern.parse(pattern.split("/")[0].replace("|", "")).layers
     return {
         "num_hidden_layers": len(main_pattern) // 2,
         "layer_types": [

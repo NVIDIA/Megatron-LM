@@ -30,7 +30,11 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_block import HybridStack
-from megatron.core.models.hybrid.hybrid_layer_allocation import MTPSplit, validate_segment_layers
+from megatron.core.models.hybrid.hybrid_layer_allocation import (
+    HybridLayerPattern,
+    MTPSplit,
+    validate_segment_layers,
+)
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.num_microbatches_calculator import (
@@ -1563,9 +1567,10 @@ class TestGroupedHybridStackCudagraphs:
         _CudagraphGlobalRecord.cudagraph_record = []
 
     def get_hybrid_block(self, layer_pattern, cuda_graph_impl):
+        pattern = HybridLayerPattern.parse(layer_pattern)
         transformer_config = TransformerConfig(
             hidden_size=256,  # The Mamba layer places several constraints on this
-            num_layers=len(layer_pattern.replace("[", "").replace("]", "")),
+            num_layers=pattern.num_layers(),
             num_attention_heads=4,
             use_cpu_initialization=True,
             cuda_graph_impl=cuda_graph_impl,
@@ -1573,7 +1578,8 @@ class TestGroupedHybridStackCudagraphs:
         return HybridStack(
             transformer_config,
             hybrid_stack_spec.submodules,
-            layer_config_list=validate_segment_layers(layer_pattern, transformer_config),
+            layer_config_list=pattern.layer_configs(transformer_config),
+            schedule_group_sizes=pattern.schedule_group_sizes,
             pp_layer_offset=0,
             pg_collection=ProcessGroupCollection.use_mpu_process_groups(
                 required_pgs=['tp', 'pp', 'cp']
